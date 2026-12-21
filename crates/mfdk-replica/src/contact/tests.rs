@@ -1,0 +1,2833 @@
+use openraft::CommittedLeaderId;
+
+use super::*;
+
+const MS: u64 = 1_000_000;
+const T: Timing = Timing {
+    w: 8 * MS,
+    g: 6 * MS,
+    d: 10 * MS,
+    m: 0,
+    cap: 80 * MS,
+};
+
+fn named(ids: &[NodeId]) -> crate::baseline::Named {
+    crate::baseline::Named {
+        order: ids.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn id(term: u64, index: u64) -> LogId<NodeId> {
+    LogId::new(CommittedLeaderId::new(term, 1), index)
+}
+
+fn config(sets: &[&[NodeId]]) -> Config {
+    let mut c = Config::default();
+    for set in sets {
+        c.sets.push(Fixed::from_slice(set).unwrap()).unwrap();
+    }
+    c
+}
+
+// A singleton's contact core counts one engine, itself, so a fault on
+// a command is a majority of the engines.
+#[test]
+fn a_contact_of_one_counts_one_engine() {
+    assert_eq!(Contact::alone(1, T).engines(), 1);
+}
+
+/// Voters 1..=n in one configuration.
+/// Names `v` the baseline from 0 in `c`'s view and records a committed
+/// verdict that agreed with it: in a set of two engines, a mismatch
+/// with it diverges a resuming voter.
+fn trust(c: &mut Contact, v: NodeId) {
+    let named = crate::baseline::Named {
+        order: vec![v],
+        key: c.own.key.unwrap_or_default(),
+        versions: c.own.versions.unwrap_or_default(),
+    };
+    let _ = c.baselines.push(Order::new(0, &named, false));
+    let _ = c.verified.push(v);
+}
+
+fn mesh(n: u64) -> Vec<Contact> {
+    let ids: std::vec::Vec<_> = (1..=n).collect();
+    (1..=n)
+        .map(|me| {
+            let mut c = Contact::new(me, Role::Engine, T);
+            c.set_config(config(&[&ids]), &[]);
+            c
+        })
+        .collect()
+}
+
+/// Every voter reports at `now`; a report crosses unless its link is
+/// cut, and arrives at once.
+fn round(cs: &mut [Contact], now: u64, cut: &[(NodeId, NodeId)]) {
+    let mut sent = std::vec::Vec::new();
+    for c in cs.iter_mut() {
+        let from = c.me;
+        c.period(now, |to, r| sent.push((from, to, r.clone())));
+    }
+    for (from, to, r) in sent {
+        if cut.contains(&(from, to)) || cut.contains(&(to, from)) {
+            continue;
+        }
+        if let Some(c) = cs.iter_mut().find(|c| c.me == to) {
+            c.fold(&r, now, now);
+        }
+    }
+}
+
+fn rounds(cs: &mut [Contact], from: u64, to: u64, cut: &[(NodeId, NodeId)]) {
+    for now in (from..=to).step_by(PERIOD as usize) {
+        round(cs, now, cut);
+    }
+}
+
+// A diverged, built engine asks to resync while a donor commits on its
+// key. The leader commits the resync while the voters it hears other
+// than that engine are a majority of every set, another engine of its
+// key commits, and every other engine is heard, built and not filling,
+// and committing, withdrawn, or diverged and waiting for its own: one
+// down, filling or unbuilt holds it, so a resync never takes a second
+// engine out at once.
+#[test]
+fn a_resync_needs_a_quorum_without_the_engine_and_a_donor() {
+    let mut cs = mesh(5);
+    super::departures::built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!cs[3].ask_resync(20 * MS), "not diverged");
+    cs[3].diverge();
+    cs[1].diverge();
+    cs[2].withdraw(0);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(cs[3].ask_resync(40 * MS));
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert_eq!(
+        cs[0].grant(60 * MS, &[]),
+        [(4, Class::Resync)],
+        "3 is withdrawn"
+    );
+    cs[2].resume();
+    rounds(&mut cs, 62 * MS, 80 * MS, &[]);
+    assert_eq!(
+        cs[0].grant(80 * MS, &[]),
+        [(4, Class::Resync)],
+        "2 is diverged"
+    );
+    cs[2].set_built(true, true);
+    rounds(&mut cs, 81 * MS, 81 * MS, &[]);
+    assert_eq!(cs[0].grant(81 * MS, &[]), [], "3 is filling");
+    cs[2].set_built(true, false);
+    let five: std::vec::Vec<_> = (1..=4).map(|v| (5, v)).collect();
+    rounds(&mut cs, 82 * MS, 100 * MS, &five);
+    assert_eq!(cs[0].grant(100 * MS, &[]), [], "5 is down");
+    cs[4].set_built(false, false);
+    rounds(&mut cs, 102 * MS, 120 * MS, &[]);
+    assert_eq!(cs[0].grant(120 * MS, &[]), [], "5 is unbuilt");
+    for k in [0, 2, 4] {
+        cs[k].set_built(true, false);
+        cs[k].diverge();
+    }
+    rounds(&mut cs, 122 * MS, 140 * MS, &[]);
+    assert_eq!(cs[0].grant(140 * MS, &[]), [], "no donor commits");
+    cs[3].set_built(false, false);
+    assert!(!cs[3].resync(140 * MS), "an unbuilt one joins as it does");
+}
+
+// At N = 3, 2 is diverged and 3 withdrawn by a late tick, so only 1
+// commits: 3's mismatch with 1 alone diverges nobody. 2 resyncs beside
+// 1 and 3, which keep their stores and votes, and once its fresh
+// incarnation commits, 3 resumes on a unit equal to both, so 1 does
+// not commit alone from then on.
+#[test]
+fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
+    let mut cs = mesh(3);
+    super::departures::built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[1].diverge();
+    cs[2].withdraw(0);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(cs[1].ask_resync(40 * MS));
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+    cs[1] = Contact::new(2, Role::Engine, T);
+    cs[1].set_config(config(&[&[1, 2, 3]]), &[]);
+    super::departures::built(&mut cs[1..2]);
+    for c in &mut cs[..2] {
+        c.set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        c.record_unit(unit(TICK.index, 5));
+    }
+    cs[2].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+    round(&mut cs, 62 * MS, &[]);
+    cs[2].record_unit(unit(TICK.index, 5));
+    rounds(&mut cs, 64 * MS, 80 * MS, &[]);
+    assert_eq!(cs[2].withdrawn(), None, "3 resumed");
+}
+
+// A roll replaces the engines one step at a time, and between two
+// steps the replaced ones report the new revision: the leader commits
+// no resync then, so a step does not land beside one. An engine that
+// reports no revision passes, and the witness, of another
+// StatefulSet, is left out.
+#[test]
+fn a_resync_waits_for_the_engines_to_roll() {
+    let mut cs = mesh(3);
+    super::departures::built(&mut cs);
+    cs[0].set_revision(1);
+    cs[1].set_revision(1);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[1].diverge();
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(cs[1].ask_resync(40 * MS));
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    let resync = [(2, Class::Resync)];
+    assert_eq!(cs[0].grant(60 * MS, &[]), resync, "3 reports none");
+    cs[2].set_revision(2);
+    rounds(&mut cs, 62 * MS, 80 * MS, &[]);
+    assert_eq!(cs[0].grant(80 * MS, &[]), [], "the engines roll");
+    cs[0].set_revision(2);
+    cs[1].set_revision(2);
+    rounds(&mut cs, 82 * MS, 100 * MS, &[]);
+    assert_eq!(cs[0].grant(100 * MS, &[]), resync, "the roll is done");
+    let mut w = Contact::new(3, Role::Witness, T);
+    w.set_config(config(&[&[1, 2, 3]]), &[]);
+    w.set_revision(3);
+    cs[2] = w;
+    rounds(&mut cs, 102 * MS, 120 * MS, &[]);
+    assert_eq!(
+        cs[0].grant(120 * MS, &[]),
+        resync,
+        "the witness is left out"
+    );
+}
+
+// 1 and 2 are withdrawn while 3, whose input differs, still commits,
+// as when 3 diverged and the others fell behind. Each compares its
+// unit with 3's alone and finds it different: one peer is no majority
+// of three engines, so neither diverges, resumes or asks a resync, and
+// the divergence does not cascade into the engines that are right.
+#[test]
+fn two_withdrawn_engines_never_resync_on_a_lone_committer_that_differs() {
+    let mut cs = mesh(3);
+    super::departures::built(&mut cs);
+    cs[0].withdraw(0);
+    cs[1].withdraw(0);
+    cs[2].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+    cs[2].record_unit(unit(TICK.index, 6));
+    for c in &mut cs[..2] {
+        c.await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+    }
+    round(&mut cs, 0, &[]);
+    for c in &mut cs[..2] {
+        c.record_unit(unit(TICK.index, 5));
+    }
+    rounds(&mut cs, 2 * MS, 20 * MS, &[]);
+    for c in &mut cs[..2] {
+        assert!(!c.diverged());
+        assert_eq!(c.withdrawn(), Some(0));
+        assert!(!c.ask_resync(20 * MS));
+    }
+}
+
+// In a set of two engines the one committing peer outvotes a resuming
+// engine only as the baseline in force and once a committed verdict
+// agreed with it: a fresh or rebuilt baseline leaves it withdrawn.
+#[test]
+fn a_two_engine_mismatch_diverges_only_against_a_verified_baseline() {
+    for (verified, diverged) in [(false, false), (true, true)] {
+        let mut cs = mesh(2);
+        trust(&mut cs[0], 2);
+        if !verified {
+            cs[0].verified.clear();
+        }
+        cs[1].set_built(true, false);
+        cs[0].withdraw(0);
+        cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        cs[1].record_unit(unit(TICK.index, 5));
+        cs[0].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        round(&mut cs, 0, &[]);
+        cs[0].record_unit(unit(TICK.index, 6));
+        assert_eq!(cs[0].diverged(), diverged, "{verified}");
+        assert_eq!(cs[0].withdrawn(), Some(0), "{verified}");
+        let compared = cs[0].unit_resume(&TICK, Unit::at(TICK.index, TICK.start));
+        let expect = match diverged {
+            true => crate::verify::Resume::Diverged,
+            false => crate::verify::Resume::Wait,
+        };
+        assert_eq!(compared, expect, "{verified}");
+    }
+}
+
+#[test]
+fn a_naming_with_no_baseline_leaves_the_set_unnamed() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    assert!(!c.unnamed(0), "nothing named yet");
+    let none = crate::baseline::Named::default();
+    let _ = c.baselines.push(Order::new(0, &none, false));
+    assert!(c.unnamed(0) && c.baseline(0).is_none());
+    let one = crate::baseline::Named {
+        order: vec![2],
+        ..none
+    };
+    let _ = c.baselines.push(Order::new(5, &one, false));
+    assert!(!c.unnamed(5));
+}
+
+// An engine that reports its state unbuilt, as while it rebuilds, or
+// diverged is verified again only by a later verdict.
+#[test]
+fn an_unbuilt_or_diverged_report_clears_verified() {
+    for diverge in [false, true] {
+        let mut cs = mesh(2);
+        cs[1].set_built(true, false);
+        let _ = cs[0].verified.push(2);
+        round(&mut cs, 0, &[]);
+        assert!(cs[0].verified(2));
+        match diverge {
+            true => cs[1].diverge(),
+            false => cs[1].set_built(false, false),
+        }
+        round(&mut cs, 2 * MS, &[]);
+        assert!(!cs[0].verified(2), "{diverge}");
+    }
+}
+
+// A diverged engine with no donor committing on its key rebuilds in
+// place: built, withdrawn from tick 0 and no longer diverged, so a
+// naming may pick it. Beside a donor it rebuilds nothing, an unbuilt
+// one joins as it does, and one that departs leaves.
+#[test]
+fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
+    let mut cs = mesh(3);
+    super::departures::built(&mut cs);
+    cs[0].diverge();
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!cs[0].rebuild(20 * MS), "beside a donor");
+    cs[1].diverge();
+    cs[2].diverge();
+    cs[0].set_built(false, false);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(!cs[0].rebuild(40 * MS), "unbuilt");
+    cs[0].set_built(true, false);
+    assert!(cs[0].rebuild(40 * MS));
+    assert!(!cs[0].diverged() && cs[0].withdrawn() == Some(0));
+    assert!(!cs[0].rebuild(40 * MS), "once");
+    cs[1].depart(Some(Class::Resync), true);
+    assert!(!cs[1].rebuild(40 * MS), "it leaves");
+    assert!(cs[2].rebuild(40 * MS));
+}
+
+// A lone voter can have a majority in its current group. Readiness
+// requires contact with two of three or three of five configured voters.
+#[test]
+fn a_lone_first_voter_is_short_of_a_configured_majority() {
+    for configured in [3, 5] {
+        for heard in 1..=configured {
+            let mut cs = mesh(configured);
+            cs.iter_mut()
+                .for_each(|c| c.set_booked(configured as usize));
+            if heard == 1 {
+                cs[0].set_config(config(&[&[1]]), &[]);
+            }
+            rounds(&mut cs[..heard as usize], 0, 20 * MS, &[]);
+            (2..=configured).for_each(|id| cs[0].name(id, &(id - 1).to_string()));
+            if heard == 1 {
+                assert!(cs[0].majority_contact(20 * MS));
+            }
+            assert_eq!(
+                cs[0].booked_majority(20 * MS),
+                2 * heard > configured,
+                "{heard} of {configured} heard"
+            );
+        }
+    }
+}
+
+// Reports can arrive before admission. Only promotion changes
+// whether those same reports count toward initial readiness.
+#[test]
+fn a_group_of_one_is_not_ready_on_the_learners_it_hears() {
+    let mut cs = mesh(3);
+    cs.iter_mut().for_each(|c| c.set_booked(3));
+    cs[0].set_booking(&[2, 3]);
+    cs[0].set_config(config(&[&[1]]), &[]);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    (2..=3).for_each(|id| cs[0].name(id, &(id - 1).to_string()));
+    assert!(cs[0].majority_contact(20 * MS) && cs[0].in_contact(3, 20 * MS));
+    assert!(!cs[0].booked_majority(20 * MS), "before admission");
+    cs[0].set_config(config(&[&[1]]), &[2, 3]);
+    assert!(!cs[0].booked_majority(20 * MS), "before promotion");
+    cs[0].set_config(config(&[&[1, 2, 3]]), &[]);
+    assert!(cs[0].booked_majority(20 * MS));
+}
+
+// Two incarnations of one slot, both heard within w during a swap,
+// count as that slot once: of five configured voters, slot 0 hearing slot 1
+// before and after its restart is two, short of a majority, and a
+// third slot heard makes it.
+#[test]
+fn a_slot_heard_in_two_incarnations_counts_once() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_booked(5);
+    c.set_config(config(&[&[1, 2, 3, 4, 5], &[1, 12, 3, 4, 5]]), &[]);
+    c.fold(&report(2, 1, &[], None), MS, MS);
+    c.fold(&report(12, 1, &[], None), 2 * MS, 2 * MS);
+    c.name(12, "1");
+    c.name(2, "1");
+    assert!(c.in_contact(2, 2 * MS) && c.in_contact(12, 2 * MS));
+    assert!(!c.booked_majority(2 * MS), "slot 1 twice");
+    c.fold(&report(3, 1, &[], None), 3 * MS, 3 * MS);
+    c.name(3, "2");
+    assert!(c.booked_majority(3 * MS));
+}
+
+// Each peer's slot is the one its own `Hello` names: the old
+// incarnation of slot 1 accepted after the new one leaves the new one
+// counted once the old one falls silent.
+#[test]
+fn a_new_incarnation_counts_after_the_old_one_is_accepted_again() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_booked(5);
+    c.set_config(config(&[&[1, 2, 3, 4, 5], &[1, 12, 3, 4, 5]]), &[]);
+    c.fold(&report(12, 1, &[], None), MS, MS);
+    c.name(12, "1");
+    c.fold(&report(2, 1, &[], None), MS, MS);
+    c.name(2, "1");
+    let later = 2 * MS + T.w;
+    c.fold(&report(12, 2, &[], None), later, later);
+    c.fold(&report(3, 1, &[], None), later, later);
+    c.name(3, "2");
+    assert!(!c.in_contact(2, later) && c.in_contact(12, later));
+    assert!(c.booked_majority(later), "slots 0, 1 and 2 of five");
+}
+
+// A core comes from a built engine of the joiner's key and config
+// hash, heard and not diverged; a committing one before a withdrawn
+// one of a lower id.
+#[test]
+fn the_donor_is_a_built_engine_of_the_joiners_key_committing_first() {
+    let mut cs = mesh(7);
+    cs[5] = Contact::new(6, Role::Witness, T);
+    cs[5].set_config(config(&[&[1, 2, 3, 4, 5, 6, 7]]), &[]);
+    for c in cs.iter_mut() {
+        c.set_identity([1; 32], Default::default(), [7; 32]);
+        c.set_built(true, false);
+        c.set_processed(Some(MS), None);
+    }
+    cs[0].set_built(false, false);
+    cs[1].withdraw(0);
+    cs[2].set_identity([2; 32], Default::default(), [7; 32]);
+    cs[3].diverge();
+    cs[6].set_identity([1; 32], Default::default(), [8; 32]);
+    rounds(&mut cs, 0, 10 * MS, &[]);
+    assert_eq!(cs[0].donor(10 * MS), Some(5));
+    // A witness and an engine of another config hash give none.
+    cs[4].set_built(false, false);
+    cs[1].set_built(false, false);
+    rounds(&mut cs, 12 * MS, 14 * MS, &[]);
+    assert_eq!(cs[0].donor(14 * MS), None);
+    cs[1].set_built(true, false);
+    rounds(&mut cs, 16 * MS, 20 * MS, &[]);
+    assert_eq!(cs[0].donor(20 * MS), Some(2), "withdrawn, still built");
+    let silent = 20 * MS + T.silence() + PERIOD;
+    rounds(&mut cs, 22 * MS, silent, &[(1, 2)]);
+    assert_eq!(cs[0].donor(silent), None);
+    assert_eq!(
+        cs[1].donor(silent),
+        None,
+        "no other built engine of its key"
+    );
+}
+
+// Tick 0 of a 50p output with M = 10 ms: ends at 20 ms, due at 30 ms.
+const END: u64 = 20 * MS;
+const DUE: u64 = 30 * MS;
+
+#[test]
+fn a_follower_cut_off_is_fenced_and_the_rest_keep_passing() {
+    let mut cs = mesh(3);
+    rounds(&mut cs, 0, DUE, &[(3, 1), (3, 2)]);
+    let passed: std::vec::Vec<_> = cs.iter().map(|c| c.passed(0, END, DUE, DUE)).collect();
+    assert_eq!(passed, [true, true, false]);
+}
+
+#[test]
+fn only_echoes_of_reports_sent_at_or_after_end_minus_w_count() {
+    let mut cs = mesh(3);
+    // Every link cut from just before end - w: the last echoes are of
+    // reports sent before it.
+    let all = [(1, 2), (1, 3), (2, 3)];
+    rounds(&mut cs, 0, END - T.w - PERIOD, &[]);
+    rounds(&mut cs, END - T.w, DUE, &all);
+    assert!(cs.iter().all(|c| !c.passed(0, END, DUE, DUE)));
+    // A tick that ends one period earlier passed on the same echoes.
+    let end = END - 2 * PERIOD;
+    assert!(cs.iter().all(|c| c.passed(0, end, DUE, DUE)));
+}
+
+#[test]
+fn an_echo_from_a_voter_that_held_this_one_silent_after_due_minus_g_does_not_count() {
+    let mut cs = mesh(3);
+    rounds(&mut cs, 0, 10 * MS, &[]);
+    // 3 is cut off for longer than w + D, so 1 and 2 hold it silent,
+    // then heals before the tick ends.
+    let away = [(3, 1), (3, 2)];
+    rounds(&mut cs, 12 * MS, 12 * MS + T.silence() + PERIOD, &away);
+    let back = 12 * MS + T.silence() + 2 * PERIOD;
+    rounds(&mut cs, back, back + 10 * MS, &[]);
+    let end = back;
+    // Silence ended at `back`: a tick due within g after it is not
+    // passed on 3, one due later is.
+    assert!(!cs[2].passed(0, end, back + T.g, back + 10 * MS));
+    assert!(cs[2].passed(0, end, back + T.g + 1, back + 10 * MS));
+    assert!(cs[0].passed(0, end, back + T.g, back + 10 * MS));
+}
+
+#[test]
+fn a_configuration_named_by_a_voter_heard_is_counted_too() {
+    // 1 has not stored the joint configuration that adds 4 and 5; 2 has.
+    let mut cs = mesh(3);
+    let joint = config(&[&[1, 2, 3], &[1, 2, 3, 4, 5]]);
+    cs[1].set_config(joint.clone(), &[]);
+    rounds(&mut cs, 0, DUE, &[]);
+    // No echo from 4 or 5: {1, 2, 3} of five is a majority, but 1
+    // counts the new set only through 2's report.
+    assert!(cs[0].passed(0, END, DUE, DUE));
+    let mut cs4 = mesh(3);
+    cs4[1].set_config(joint, &[]);
+    rounds(&mut cs4, 0, DUE, &[(1, 3)]);
+    // Echoes from {1, 2} only: a majority of {1, 2, 3}, not of the
+    // five.
+    assert!(!cs4[0].passed(0, END, DUE, DUE));
+}
+
+#[test]
+fn a_configuration_named_only_by_a_silent_voter_does_not_constrain() {
+    let mut cs = mesh(3);
+    cs[2].set_config(config(&[&[1, 2, 3], &[3, 4, 5]]), &[]);
+    rounds(&mut cs, 0, 2 * PERIOD, &[]);
+    rounds(&mut cs, 3 * PERIOD, DUE + T.silence(), &[(3, 1), (3, 2)]);
+    let now = DUE + T.silence();
+    assert!(cs[0].silent(3, now));
+    let end = now - 2 * PERIOD;
+    assert!(cs[0].passed(0, end, now, now));
+}
+
+// Every report carries what the restart rules read of its sender.
+#[test]
+fn a_report_carries_its_senders_standing() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[&[1, 2, 3]]), &[]);
+    let standing = Standing {
+        incarnation_seq: 7,
+        group_epoch: Some(9),
+        vote: None,
+        held: true,
+        leads: true,
+        leader: true,
+    };
+    c.set_standing(standing);
+    let mut sent = Vec::new();
+    c.period(0, |_, r| sent.push(r.standing));
+    assert_eq!(sent, [standing; 2]);
+}
+
+// A report tells its addressee whether the sender's newest
+// configuration names the addressee's incarnation, voter or learner.
+#[test]
+fn a_report_says_how_the_senders_configuration_names_its_addressee() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[&[1, 2]]), &[3]);
+    c.set_booking(&[4]);
+    c.set_names([(2, Names::This), (3, Names::Another)]);
+    let mut sent = Vec::new();
+    c.period(0, |to, r| sent.push((to, r.names)));
+    sent.sort_by_key(|s| s.0);
+    let named = [(2, Names::This), (3, Names::Another), (4, Names::Unnamed)];
+    assert_eq!(sent, named);
+}
+
+#[test]
+fn a_voter_outside_every_configuration_stops_reporting() {
+    let mut c = Contact::new(4, Role::Engine, T);
+    c.set_config(config(&[&[1, 2, 3]]), &[]);
+    let mut sent = 0;
+    c.period(0, |_, _| sent += 1);
+    assert_eq!(sent, 0);
+    // A learner reports.
+    c.set_config(config(&[&[1, 2, 3]]), &[4]);
+    c.period(PERIOD, |_, _| sent += 1);
+    assert_eq!(sent, 3);
+}
+
+// Every configuration change that replaces a member frees its slot:
+// without that, the slots run out after as many replacements as a
+// report relays and the newest member is never heard.
+#[test]
+fn a_replaced_member_leaves_its_slot_to_the_replacement() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    for round in 0..2 * crate::report::HEARD as u64 {
+        let (two, three) = (2 + 2 * round, 3 + 2 * round);
+        c.set_config(config(&[&[1, two, three]]), &[]);
+        for (seq, from) in [(1, two), (2, three)] {
+            c.fold(&report(from, seq, &[], None), MS, MS);
+            assert!(c.heard(from).is_some(), "member {from} heard");
+        }
+    }
+    assert_eq!(c.peers.len(), 2);
+}
+
+#[test]
+fn a_voter_restarted_on_its_store_is_heard_at_once() {
+    let mut cs = mesh(3);
+    rounds(&mut cs, 0, 100 * MS, &[]);
+    // 3 restarts 50 ms later: the same id, a new core.
+    let back = 150 * MS;
+    cs[2] = Contact::new(3, Role::Engine, T);
+    cs[2].set_config(config(&[&[1, 2, 3]]), &[]);
+    // With 1 and 2 cut apart, each needs 3 for a majority.
+    round(&mut cs, back, &[(1, 2)]);
+    assert!(!cs[0].silent(3, back), "its first report counts");
+    round(&mut cs, back + PERIOD, &[(1, 2)]);
+    let end = back + 2 * PERIOD;
+    let due = end + 10 * MS;
+    assert!(cs[2].passed(0, end, due, back + PERIOD));
+    assert!(cs[0].passed(0, end, due, back + PERIOD));
+    // An echo of a report of the earlier process is no round trip.
+    let mut stats = Stats::default();
+    cs[2].stats(&mut stats);
+    let longest = |h: &Histogram| h.quantile(1_000_000);
+    assert!(stats.rtt.iter().all(|(_, _, h)| longest(h) < Some(MS)));
+}
+
+// A leader adds an incarnation only once a quorum was heard after it
+// first heard it: after a minority loss the rest keep reporting and
+// pass at once; after a majority loss only the leader is heard since.
+#[test]
+fn a_quorum_heard_after_an_instant_outlived_it() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[&[1, 2, 3]]), &[]);
+    c.fold(&report(2, 1, &[], None), 10 * MS, 10 * MS);
+    assert!(!c.heard_after(20 * MS), "a majority lost before 20");
+    c.fold(&report(3, 1, &[], None), 30 * MS, 30 * MS);
+    assert!(c.heard_after(20 * MS), "a majority heard since 20");
+    assert!(!c.heard_after(30 * MS), "only the leader heard since 30");
+}
+
+/// A report from `from` that lists `listed` and knows `committed`.
+fn report(
+    from: NodeId,
+    seq: u64,
+    listed: &[(LogId<NodeId>, u64)],
+    committed: Option<LogId<NodeId>>,
+) -> Report {
+    let mut r = Report {
+        from,
+        seq,
+        committed,
+        ..Report::default()
+    };
+    for &(log_id, apply_ns) in listed {
+        r.listed.push(Listed { log_id, apply_ns }).unwrap();
+    }
+    r
+}
+
+fn held(c: &Contact, log_id: LogId<NodeId>) -> Option<Held> {
+    c.known()
+        .iter()
+        .find(|k| k.log_id == log_id)
+        .map(|k| k.held)
+}
+
+// An entry at 100 ms has its apply deadline at 100 - w - 2g = 80 ms.
+const A: u64 = 100 * MS;
+const DEADLINE: u64 = A - 20 * MS;
+
+#[test]
+fn a_commit_known_before_the_deadline_holds_the_entry_in_time() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.stored(id(1, 5), A, None, 10 * MS);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+    c.committed(id(1, 5), A, None, DEADLINE - 1);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
+    assert!(!c.unresolved_through(A, DEADLINE));
+}
+
+// An entry that builds the lane is held in time only where the lane
+// is built by its deadline, so that the leader decides one no engine
+// built on in time.
+#[test]
+fn a_building_entry_is_in_time_only_with_the_lane_built_by_its_deadline() {
+    for built in [false, true] {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.stored(id(1, 5), A, None, 10 * MS);
+        c.committed(id(1, 5), A, None, 20 * MS);
+        c.set_building(vec![5], 20 * MS);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
+        if built {
+            c.set_building(Vec::new(), DEADLINE - 1);
+        }
+        c.period(DEADLINE, |_, _| {});
+        let held = held(&c, id(1, 5));
+        assert_eq!(
+            held,
+            Some(if built {
+                Held::InTime
+            } else {
+                Held::Unresolved
+            })
+        );
+        assert_eq!(c.unresolved_here().count(), usize::from(!built));
+    }
+    // Told after its deadline passed, the entry is held unresolved at
+    // once.
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.committed(id(1, 5), A, None, 20 * MS);
+    c.set_building(vec![5], DEADLINE);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+}
+
+#[test]
+fn a_commit_known_at_the_deadline_leaves_the_entry_unresolved() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.stored(id(1, 5), A, None, 10 * MS);
+    c.committed(id(1, 5), A, None, DEADLINE);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    assert!(c.unresolved_through(A, DEADLINE));
+    assert!(!c.unresolved_through(A - 1, DEADLINE));
+    // Its reducer holds the entry; one held in time it applies.
+    c.committed(id(1, 6), A, None, DEADLINE - 1);
+    assert_eq!(c.unresolved_here().collect::<Vec<_>>(), [5]);
+}
+
+#[test]
+fn an_entry_first_learned_after_its_deadline_is_unresolved_with_its_commit() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.fold(
+        &report(2, 1, &[(id(1, 5), A)], Some(id(1, 5))),
+        DEADLINE + 1,
+        DEADLINE + 1,
+    );
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+}
+
+#[test]
+fn a_report_folded_after_it_arrived_is_judged_at_its_arrival() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let listing = report(2, 1, &[(id(1, 5), A)], Some(id(1, 5)));
+    c.fold(&listing, DEADLINE, DEADLINE - 1);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+}
+
+#[test]
+fn a_commit_learned_only_from_the_other_follower_counts_by_the_deadline() {
+    // The leader never reaches 1; 2 lists the entry and knows it
+    // committed.
+    let mut early = Contact::new(1, Role::Engine, T);
+    let listing = report(2, 1, &[(id(1, 5), A)], Some(id(1, 6)));
+    early.fold(&listing, DEADLINE - 1, DEADLINE - 1);
+    assert_eq!(held(&early, id(1, 5)), Some(Held::InTime));
+
+    // Listed in time, its commit learned from 2 only after the deadline.
+    let mut late = Contact::new(1, Role::Engine, T);
+    late.fold(
+        &report(2, 1, &[(id(1, 5), A)], Some(id(1, 4))),
+        10 * MS,
+        10 * MS,
+    );
+    assert_eq!(held(&late, id(1, 5)), Some(Held::Awaited));
+    late.fold(
+        &report(2, 2, &[(id(1, 5), A)], Some(id(1, 5))),
+        DEADLINE,
+        DEADLINE,
+    );
+    assert_eq!(held(&late, id(1, 5)), Some(Held::Unresolved));
+}
+
+#[test]
+fn the_committed_entry_at_an_index_drops_the_others() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.stored(id(1, 5), A, None, 10 * MS);
+    c.fold(
+        &report(2, 1, &[(id(2, 5), A + MS)], Some(id(2, 5))),
+        20 * MS,
+        20 * MS,
+    );
+    assert_eq!(held(&c, id(1, 5)), None, "overwritten, never committed");
+    assert_eq!(held(&c, id(2, 5)), Some(Held::InTime));
+    // A commit with no apply point drops them too.
+    c.fold(&report(2, 2, &[(id(2, 6), A)], None), 21 * MS, 21 * MS);
+    c.note_commit(id(3, 6));
+    assert_eq!(held(&c, id(2, 6)), None);
+}
+
+// The old leader 1 stored X at index 5 on itself and on 2, and lost
+// it. A new leader's entries overwrite X on 1 from index 5, and 1's
+// commit index passes 5 in one step; 2, cut off from the new leader,
+// still stores X with a commit index below 5.
+#[test]
+fn an_entry_the_log_overwrote_is_never_listed_with_a_later_commit() {
+    let mut cs = mesh(2);
+    // Its apply deadline is at 30 ms.
+    let x = id(1, 5);
+    for c in &mut cs {
+        c.note_commit(id(1, 4));
+        c.stored(x, 50 * MS, None, 10 * MS);
+    }
+    round(&mut cs, 10 * MS, &[]);
+    assert_eq!(held(&cs[1], x), Some(Held::Awaited));
+    cs[0].truncated(5);
+    cs[0].note_commit(id(2, 6));
+    rounds(&mut cs, 12 * MS, 20 * MS, &[]);
+    assert_eq!(held(&cs[1], x), Some(Held::Awaited), "not committed");
+    // 2 still lists x under its stale view of 1's commit index; 1
+    // does not learn it again.
+    assert_eq!(held(&cs[0], x), None);
+}
+
+fn stored_entry(
+    log_id: LogId<NodeId>,
+    floor_ns: u64,
+    apply_at: u64,
+) -> openraft::Entry<crate::TypeConfig> {
+    use crate::entry::{Body, CommandId, Envelope, Late, Principal, Receipt, Stamp, When};
+    let envelope = Envelope {
+        id: CommandId([0; 16]),
+        idem: None,
+        principal: Principal::default(),
+        name: "cut".into(),
+        digest: [0; 32],
+        args: vec![],
+        requested: When::Immediate,
+        late: Late::Earliest,
+        expires: None,
+        preempt: false,
+        received: Receipt { replica: 1, tai: 0 },
+    };
+    let stamp = Stamp {
+        apply_at,
+        floor: floor_ns,
+        lead: 0,
+        late_by: 0,
+        term: 1,
+    };
+    let body = Body::Commands(vec![(envelope, stamp)]);
+    let entry = crate::entry::Entry {
+        e_ns: floor_ns,
+        floor_ns,
+        body,
+    };
+    openraft::Entry {
+        log_id,
+        payload: EntryPayload::Normal(entry.encode().unwrap()),
+    }
+}
+
+// A fault Void carries its apply point A_v, so it is held from there
+// like any entry with one: a tick from A_v waits on its commit, and a
+// commit known too late leaves it unresolved. A verdict that lets the
+// command stand applies at commit.
+#[test]
+fn a_fault_void_is_held_from_its_apply_point() {
+    use crate::decide::Stage;
+    use crate::entry::{Body, Entry};
+    let verdict = |index, void| {
+        let entry = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::FaultVerdict {
+                slot: (MS, 2, 0),
+                void,
+            },
+        };
+        openraft::Entry::<crate::TypeConfig> {
+            log_id: id(1, index),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        }
+    };
+    let void = verdict(5, Some((Stage::Process, A)));
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.follow(Change::Stored(&void), 10 * MS);
+    c.follow(Change::Stored(&verdict(6, None)), 10 * MS);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+    assert_eq!(held(&c, id(1, 6)), None);
+    c.follow(Change::Committed(&void), DEADLINE);
+    assert!(c.unresolved_through(A, DEADLINE));
+}
+
+#[test]
+fn a_truncation_drops_the_overwritten_entry_before_its_replacement_is_held() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    // Stored, never committed: its floor already counts.
+    c.follow(Change::Stored(&stored_entry(id(1, 5), 7 * MS, A)), 10 * MS);
+    assert_eq!(
+        (held(&c, id(1, 5)), c.floor()),
+        (Some(Held::Awaited), Some(7 * MS))
+    );
+    c.follow(Change::Truncated(5), 11 * MS);
+    assert_eq!(held(&c, id(1, 5)), None);
+    c.follow(Change::Stored(&stored_entry(id(2, 5), 3 * MS, A)), 12 * MS);
+    assert_eq!(held(&c, id(2, 5)), Some(Held::Awaited));
+    assert_eq!(c.floor(), Some(7 * MS), "the floor never falls");
+}
+
+#[test]
+fn an_entry_held_at_a_restart_raises_the_floor_and_awaits_nothing() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.follow(Change::Held(&stored_entry(id(1, 5), 9 * MS, A)), 10 * MS);
+    assert_eq!((held(&c, id(1, 5)), c.floor()), (None, Some(9 * MS)));
+}
+
+// A voter restarted on its store lists what it stores above its
+// snapshot, so the storing majority's echo can carry it, and learns
+// each commit as the state machine applies it.
+#[test]
+fn a_stored_entry_is_listed_and_its_commit_followed() {
+    let mut cs = mesh(2);
+    let e = stored_entry(id(1, 5), 9 * MS, A);
+    cs[0].follow(Change::Stored(&e), 10 * MS);
+    let mut listed = None;
+    // Listed once its apply point is within the cap and w of now.
+    cs[0].period(30 * MS, |_, r| listed = Some(r.listed.clone()));
+    assert_eq!(listed.unwrap()[0].log_id, id(1, 5));
+    cs[0].follow(Change::Committed(&e), DEADLINE - 1);
+    assert_eq!(held(&cs[0], id(1, 5)), Some(Held::InTime));
+    let blank = openraft::Entry::<crate::TypeConfig> {
+        log_id: id(1, 6),
+        payload: EntryPayload::Blank,
+    };
+    cs[0].follow(Change::Committed(&blank), DEADLINE);
+    let mut committed = None;
+    cs[0].period(DEADLINE, |_, r| committed = r.committed);
+    assert_eq!(committed, Some(id(1, 6)));
+}
+
+#[test]
+fn an_entry_applied_and_forgotten_is_not_learned_again() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.committed(id(1, 5), A, None, 10 * MS);
+    c.forget_through(A, 11 * MS);
+    c.fold(&report(2, 1, &[(id(1, 5), A)], None), 11 * MS, 11 * MS);
+    assert_eq!(held(&c, id(1, 5)), None);
+    // Above the commit index a listed entry is learned.
+    c.fold(&report(2, 2, &[(id(1, 6), A)], None), 12 * MS, 12 * MS);
+    assert_eq!(held(&c, id(1, 6)), Some(Held::Awaited));
+}
+
+#[test]
+fn an_entry_a_peer_could_not_list_holds_ticks_from_its_apply_point() {
+    let mut c = mesh(2).remove(0);
+    let mut r = report(2, 1, &[], None);
+    r.unlisted_min = Some(A);
+    c.fold(&r, 10 * MS, 10 * MS);
+    assert!(c.unresolved_through(A, 11 * MS));
+    assert!(!c.unresolved_through(A - 1, 11 * MS));
+    // A later report that lists everything clears it.
+    c.fold(&report(2, 2, &[], None), 12 * MS, 12 * MS);
+    assert!(!c.unresolved_through(A, 13 * MS));
+}
+
+#[test]
+fn a_full_listing_names_the_lowest_apply_point_left_out() {
+    let mut cs = mesh(2);
+    for i in 1..=70 {
+        cs[0].stored(id(1, i), i * MS, None, 0);
+    }
+    let mut seen = None;
+    cs[0].period(MS, |_, r| seen = Some(r.clone()));
+    let r = seen.unwrap();
+    assert_eq!(r.listed.len(), 64);
+    assert_eq!(r.listed[0].apply_ns, MS);
+    assert_eq!(r.unlisted_min, Some(65 * MS));
+}
+
+#[test]
+fn the_stamping_floor_only_grows() {
+    let mut cs = mesh(2);
+    cs[1].raise_floor(50 * MS);
+    round(&mut cs, 0, &[]);
+    assert_eq!(cs[0].floor(), Some(50 * MS));
+    cs[0].raise_floor(40 * MS);
+    cs[1].raise_floor(30 * MS);
+    round(&mut cs, PERIOD, &[]);
+    assert_eq!(cs[0].floor(), Some(50 * MS));
+}
+
+#[test]
+fn each_entry_reports_its_slack_once_when_its_commit_is_known() {
+    let mut c = mesh(2).remove(0);
+    c.stored(id(1, 5), A, None, 10 * MS);
+    c.committed(id(1, 5), A, None, DEADLINE - 3 * MS);
+    // Late: learned committed 2 ms past its deadline.
+    c.fold(
+        &report(2, 1, &[(id(1, 6), A)], Some(id(1, 6))),
+        DEADLINE + 2 * MS,
+        DEADLINE + 2 * MS,
+    );
+    c.fold(
+        &report(2, 2, &[(id(1, 6), A)], Some(id(1, 6))),
+        DEADLINE + 3 * MS,
+        DEADLINE + 3 * MS,
+    );
+    let mut sent = None;
+    c.period(DEADLINE + 4 * MS, |_, r| sent = Some(r.slack.clone()));
+    let slack: std::vec::Vec<_> = sent
+        .unwrap()
+        .iter()
+        .map(|s| (s.log_index, s.slack_ns))
+        .collect();
+    assert_eq!(slack, [(5, 3 * MS as i64), (6, -2 * MS as i64)]);
+}
+
+#[test]
+fn a_slack_record_that_finds_the_queue_full_is_counted() {
+    let mut c = mesh(2).remove(0);
+    for i in 0..=SLACK as u64 {
+        c.committed(id(1, 5 + i), A, None, DEADLINE - 3 * MS);
+    }
+    assert_eq!(c.slack_dropped(), 1);
+    let mut sent = 0;
+    c.period(DEADLINE, |_, r| sent = r.slack.len());
+    assert_eq!(sent, SLACK);
+}
+
+#[test]
+fn e_is_the_most_advanced_counted_processed_end_aged_on_the_own_clock() {
+    let mut cs = mesh(3);
+    cs[0].set_processed(Some(100 * MS), Some(MS));
+    cs[1].set_processed(Some(104 * MS), Some(30 * MS));
+    cs[2].set_processed(Some(90 * MS), None);
+    // Two rounds measure the clocks, the third reports them verified.
+    for _ in 0..3 {
+        round(&mut cs, 0, &[]);
+    }
+    assert_eq!(cs[0].estimate(3 * MS), Some(107 * MS));
+    assert_eq!(cs[0].build_lead(3 * MS), 30 * MS);
+    // 2 silent: no longer counted.
+    assert_eq!(cs[0].estimate(T.silence()), Some(100 * MS));
+    assert_eq!(cs[0].build_lead(T.silence()), MS);
+}
+
+#[test]
+fn a_raise_takes_effect_at_its_apply_point_once_held_in_time() {
+    let raised = Timing { w: 12 * MS, ..T };
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.stored(id(1, 7), A, Some(raised), MS);
+    // Before its commit is known, an entry after it is judged under the
+    // old guard.
+    c.stored(id(1, 8), A + 10 * MS, None, MS);
+    assert_eq!(c.timing(A).w, T.w);
+    c.committed(id(1, 7), A, Some(raised), 2 * MS);
+    assert_eq!(c.timing(A - 1).w, T.w);
+    assert_eq!(c.timing(A).w, raised.w);
+    // Entry 8's deadline moved from 90 to 86 ms; an entry at A logged
+    // before the raise keeps the old one.
+    c.stored(id(1, 6), A, None, 2 * MS);
+    c.committed(id(1, 6), A, None, 79 * MS);
+    assert_eq!(held(&c, id(1, 6)), Some(Held::InTime));
+    c.committed(id(1, 8), A + 10 * MS, None, 87 * MS);
+    assert_eq!(held(&c, id(1, 8)), Some(Held::Unresolved));
+}
+
+// A change of w at A, 100 ms, between 8 and 12 ms with g 6 ms: its
+// deadlines are 80 ms under 8 and 76 ms under 12. Either way it moves,
+// a commit known by 76 ms holds it in time and one known at 76 ms
+// leaves it unresolved, so it never takes effect there.
+#[test]
+fn a_change_of_timing_is_held_by_the_earlier_of_its_deadlines() {
+    let wide = Timing { w: 12 * MS, ..T };
+    for (from, to) in [(T, wide), (wide, T)] {
+        for (at, held_as, w) in [
+            (76 * MS - 1, Held::InTime, to.w),
+            (76 * MS, Held::Unresolved, from.w),
+        ] {
+            let mut c = Contact::new(1, Role::Engine, from);
+            c.stored(id(1, 7), A, Some(to), MS);
+            c.committed(id(1, 7), A, Some(to), at);
+            assert_eq!(held(&c, id(1, 7)), Some(held_as), "{from:?} {at}");
+            assert_eq!(c.timing(A).w, w, "{from:?} {at}");
+        }
+    }
+}
+
+// A change's commit learned from a peer's listing before this voter
+// stores it is judged without the change; once stored, a commit known
+// between its two deadlines, 77 ms, is late and the change not taken.
+#[test]
+fn a_change_listed_before_it_is_stored_is_judged_again_by_the_earlier_deadline() {
+    let raised = Timing { w: 12 * MS, ..T };
+    let mut c = Contact::new(1, Role::Engine, T);
+    let listing = report(2, 1, &[(id(1, 7), A)], Some(id(1, 7)));
+    c.fold(&listing, 77 * MS, 77 * MS);
+    assert_eq!(held(&c, id(1, 7)), Some(Held::InTime));
+    c.stored(id(1, 7), A, Some(raised), 78 * MS);
+    assert_eq!(held(&c, id(1, 7)), Some(Held::Unresolved));
+    assert_eq!(c.timing(A).w, T.w);
+}
+
+// The leader stamps with the largest values in force at any apply
+// point from E on: a change stored and not committed counts from E up
+// to its apply point, one in force before E does not.
+#[test]
+fn the_largest_timing_from_e_counts_every_change_ahead_committed_or_not() {
+    let low = Timing { m: 0, ..T };
+    let high = Timing { m: 40 * MS, ..T };
+    let mut c = Contact::new(1, Role::Engine, high);
+    c.stored(id(1, 7), A, Some(low), MS);
+    assert_eq!(c.largest_from(A - 1).m, high.m, "a lowering ahead");
+    c.committed(id(1, 7), A, Some(low), 2 * MS);
+    assert_eq!(c.largest_from(A - 1).m, high.m, "in force at E");
+    assert_eq!(c.largest_from(A).m, low.m, "E at the lowering");
+    c.stored(id(1, 8), 2 * A, Some(high), 3 * MS);
+    assert_eq!(c.largest_from(A).m, high.m, "a raise not committed");
+    assert_eq!(
+        c.largest_from(2 * A - 1).lead_min(),
+        crate::observe::COMMIT_NS + high.m + high.guard()
+    );
+}
+
+// The least lead covers the leader's commit, 4 ms, never the
+// function's compute time: a function declaring 500 us still gets
+// c + M + w + 2g.
+#[test]
+fn the_least_lead_is_the_commit_time_not_the_compute_time() {
+    let t = Timing { m: MS, ..T };
+    assert_eq!(t.lead_min(), 25 * MS);
+}
+
+#[test]
+fn a_voter_heard_only_through_another_is_relayed_one_hop() {
+    let mut cs = mesh(3);
+    cs[2].set_ready(true);
+    rounds(&mut cs, 0, 4 * PERIOD, &[(1, 3)]);
+    let (at, own) = cs[0].heard(3).expect("relayed by 2");
+    assert!(own.ready && at > 0);
+    // 2 relays what it heard from 3 directly, never a relay of its own.
+    let mut relayed = None;
+    cs[1].period(5 * PERIOD, |to, r| {
+        if to == 3 {
+            relayed = Some(
+                r.heard
+                    .iter()
+                    .map(|h| h.voter)
+                    .collect::<std::vec::Vec<_>>(),
+            );
+        }
+    });
+    assert_eq!(relayed.unwrap(), [1, 3]);
+}
+
+/// Rounds in which voter i's clock reads true time plus `offsets[i]`
+/// and every report takes `delay`.
+fn skewed(cs: &mut [Contact], offsets: &[i64], from: u64, to: u64, delay: u64) {
+    let local = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+    for t in (from..to).step_by(PERIOD as usize) {
+        let mut sent = std::vec::Vec::new();
+        for (i, c) in cs.iter_mut().enumerate() {
+            c.period(local(i, t), |to, r| sent.push((to as usize - 1, r.clone())));
+        }
+        for (to, r) in sent {
+            let at = local(to, t + delay);
+            cs[to].fold(&r, at, at);
+        }
+    }
+}
+
+const START: u64 = 1_000 * MS;
+
+// g is 6 ms: 0 and 4 ms are within it, 0 and 8 ms are not, so the
+// middle voter is within g of all and each outer one of a majority.
+// At 7 ms and -7 ms, 0 is within g of nobody and 7 of nobody.
+#[test]
+fn a_clock_within_g_of_a_majority_is_verified() {
+    let mut cs = mesh(3);
+    let offsets = [0, 4 * MS as i64, 8 * MS as i64];
+    skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+    let at = |i: usize| START + 10 * PERIOD + offsets[i] as u64;
+    assert!((0..3).all(|i| cs[i].clock_verified(at(i))));
+    let (offset, delay) = cs[0].clock_offset(3).unwrap();
+    assert_eq!((offset, delay), (8 * MS as i64, 100_000));
+
+    let mut cs = mesh(3);
+    let offsets = [0, 7 * MS as i64, -7 * MS as i64];
+    skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+    let at = |i: usize| {
+        (START + 10 * PERIOD)
+            .checked_add_signed(offsets[i])
+            .unwrap()
+    };
+    assert!((0..3).all(|i| !cs[i].clock_verified(at(i))));
+}
+
+// Within g by its estimate, but not once the exchange's one-way delay
+// is added: 5.5 ms plus 0.6 ms is past 6 ms.
+#[test]
+fn the_one_way_delay_counts_against_the_guard() {
+    let mut cs = mesh(2);
+    let offsets = [0, 5_500_000];
+    skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 600_000);
+    assert!(!cs[0].clock_verified(START + 10 * PERIOD));
+    let mut cs = mesh(2);
+    skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 400_000);
+    assert!(cs[0].clock_verified(START + 10 * PERIOD));
+}
+
+// A step drops every exchange on both sides: the stepped voter is
+// unverified until fresh exchanges place it again, and so is a peer
+// that needs it for its majority.
+#[test]
+fn a_clock_step_drops_the_exchanges_on_every_side() {
+    let mut cs = mesh(2);
+    let end = START + 10 * PERIOD;
+    skewed(&mut cs, &[0, 0], START, end, 100_000);
+    assert!(cs[0].clock_verified(end) && cs[1].clock_verified(end));
+    cs[1].clock_step(end);
+    assert!(!cs[1].clock_verified(end));
+    assert!(cs[1].clock_offset(1).is_none());
+    skewed(&mut cs, &[0, 0], end, end + PERIOD, 100_000);
+    assert!(cs[0].clock_offset(2).is_none(), "the peer dropped them");
+    skewed(&mut cs, &[0, 0], end + PERIOD, end + 4 * PERIOD, 100_000);
+    assert!(cs[0].clock_verified(end + 4 * PERIOD));
+    assert!(cs[1].clock_verified(end + 4 * PERIOD));
+}
+
+// A step that leaves a voter's clock more than g from every peer, ahead
+// or behind, keeps it unverified for as long as the offset lasts, far
+// past the 64 exchanges an estimate draws on: each fresh exchange
+// places it outside g. Back within g after a second step, it verifies.
+#[test]
+fn a_step_past_g_keeps_the_voter_unverified_while_it_lasts() {
+    let past = (T.g + MS) as i64;
+    for off in [past, -past] {
+        let mut cs = mesh(3);
+        let end = START + 10 * PERIOD;
+        skewed(&mut cs, &[0, 0, 0], START, end, 100_000);
+        assert!(cs[1].clock_verified(end));
+        let local = |t: u64| t.checked_add_signed(off).unwrap();
+        cs[1].clock_step(local(end));
+        let back = end + 200 * PERIOD;
+        for t in (end..back).step_by(PERIOD as usize) {
+            skewed(&mut cs, &[0, off, 0], t, t + PERIOD, 100_000);
+            let at = local(t + PERIOD);
+            assert!(!cs[1].clock_verified(at), "{off} ns off at {t}");
+        }
+        assert!(cs[1].clock_offset(1).is_some(), "fresh exchanges");
+        cs[1].clock_step(back);
+        skewed(&mut cs, &[0, 0, 0], back, back + 4 * PERIOD, 100_000);
+        assert!(cs[1].clock_verified(back + 4 * PERIOD), "{off} ns back");
+    }
+}
+
+// The witness's contact thread runs the step detector at each wake:
+// TAI moving 10 ms against the monotonic clock between two wakes is a
+// step, which drops the exchanges; the same advance on both clocks is
+// none.
+#[test]
+fn a_wake_across_a_clock_step_drops_the_exchanges() {
+    let at = |mono: u64, tai: u64| mfdk_time::Reading {
+        monotonic_before: mono,
+        tai,
+        monotonic_after: mono + 1_000,
+    };
+    let end = START + 10 * PERIOD;
+    for (jump, stepped) in [(0, false), (10 * MS, true)] {
+        let mut cs = mesh(2);
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        cs[1].wake(at(0, end - PERIOD));
+        cs[1].wake(at(PERIOD, end + jump));
+        assert_eq!(cs[1].clock_offset(1).is_none(), stepped, "{jump}");
+        assert_eq!(cs[1].clock_verified(end), !stepped, "{jump}");
+    }
+}
+
+// A clock steps back while a report is in flight: the stepped voter's
+// report left before its step, or the peer received before its step.
+// Either exchange would place the peer closer than it is.
+#[test]
+fn an_exchange_across_a_backward_step_counts_on_neither_side() {
+    let end = START + 10 * PERIOD;
+    let send = |c: &mut Contact, now| {
+        let mut out = None;
+        c.period(now, |_, r| out = Some(r.clone()));
+        out.unwrap()
+    };
+    // 1 steps back 2 ms; its report takes 1.5 ms each way.
+    let mut cs = mesh(2);
+    skewed(&mut cs, &[0, 0], START, end, 100_000);
+    let r = send(&mut cs[0], end);
+    cs[1].fold(&r, end + 1_500_000, end + 1_500_000);
+    cs[0].clock_step(end + 500_000 - 2 * MS);
+    let r = send(&mut cs[1], end + 1_500_000);
+    cs[0].fold(&r, end + MS, end + MS);
+    assert_eq!(cs[0].clock_offset(2), None);
+    // 2 steps back 10 ms after receiving and sends 0.8 ms later.
+    let mut cs = mesh(2);
+    skewed(&mut cs, &[0, 0], START, end, 100_000);
+    let r = send(&mut cs[0], end);
+    cs[1].fold(&r, end + 100_000, end + 100_000);
+    cs[1].clock_step(end + 200_000 - 10 * MS);
+    let r = send(&mut cs[1], end + MS - 10 * MS);
+    cs[0].fold(&r, end + 1_200_000, end + 1_200_000);
+    assert_eq!(cs[0].clock_offset(2), None);
+}
+
+// However close its clock reads, a peer at another kernel TAI offset
+// is not within g.
+#[test]
+fn a_peer_at_another_tai_offset_is_not_within_g() {
+    let mut cs = mesh(2);
+    cs[1].set_tai_offset(37);
+    skewed(&mut cs, &[0, 0], START, START + 10 * PERIOD, 100_000);
+    assert!(!cs[0].clock_verified(START + 10 * PERIOD));
+    cs[0].set_tai_offset(37);
+    assert!(cs[0].clock_verified(START + 10 * PERIOD));
+}
+
+#[test]
+fn e_counts_only_engines_whose_clock_is_verified() {
+    let mut cs = mesh(3);
+    cs[0].set_processed(Some(100 * MS), None);
+    cs[1].set_processed(Some(104 * MS), None);
+    cs[2].set_processed(Some(90 * MS), None);
+    let offsets = [0, 13 * MS as i64, 0];
+    skewed(&mut cs, &offsets, START, START + 5 * PERIOD, 100_000);
+    let now = START + 5 * PERIOD;
+    assert_eq!(cs[0].estimate(now), Some(100 * MS));
+    let mut cs = mesh(3);
+    cs[1].set_processed(Some(104 * MS), None);
+    skewed(&mut cs, &[0, 0, 0], START, START + 5 * PERIOD, 100_000);
+    assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+}
+
+fn unit(unit: u64, hash: u64) -> UnitRecord {
+    UnitRecord {
+        output: 0,
+        unit,
+        hash,
+        fingerprint: 1,
+        whole: true,
+    }
+}
+
+// A unit is judged only once every engine producing reported it; one
+// that withdrew is left out, so a diverged replica is not named again.
+#[test]
+fn a_unit_waits_for_every_engine_producing() {
+    let mut cs = mesh(3);
+    cs[0].record_unit(unit(40, 5));
+    cs[1].record_unit(unit(40, 5));
+    round(&mut cs, 0, &[]);
+    assert_eq!(cs[0].unit_records(0, 40, 0), None);
+    cs[2].withdraw(0);
+    round(&mut cs, PERIOD, &[]);
+    let records = cs[0].unit_records(0, 40, PERIOD).unwrap();
+    assert_eq!(records, [(1, unit(40, 5)), (2, unit(40, 5))]);
+    cs[2].record_unit(unit(40, 5));
+    round(&mut cs, 2 * PERIOD, &[]);
+    assert!(cs[0].committers(0, 40).is_empty());
+}
+
+#[test]
+fn the_oldest_unit_record_leaves_first() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    for u in 0..=UNITS as u64 {
+        c.record_unit(unit(u, u));
+    }
+    assert_eq!(c.units_by(1, 0).len(), UNITS);
+    assert_eq!(c.units_by(1, 0)[0].unit, 1);
+}
+
+// A verdict short of a majority of the configured engines, as when
+// two of three were compared, withdraws the engine it names instead:
+// it may resume on a later unit and never resyncs on it. The engines
+// it agreed with are verified, the one it named is not.
+#[test]
+fn a_verdict_without_a_majority_withdraws_the_engine_it_names() {
+    let entry = crate::entry::Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: crate::entry::Body::UnitVerdict {
+            output: 0,
+            unit: 40,
+            diverged: vec![1],
+            agreed: vec![2],
+            majority: false,
+        },
+    };
+    let entry = openraft::Entry {
+        log_id: id(1, 5),
+        payload: EntryPayload::Normal(entry.encode().unwrap()),
+    };
+    let mut cs = mesh(3);
+    let _ = cs[0].verified.push(1);
+    cs[0].follow(Change::Committed(&entry), MS);
+    assert!(!cs[0].diverged());
+    assert_eq!(cs[0].withdrawn(), Some(0));
+    assert!(cs[0].verified(2) && !cs[0].verified(1));
+}
+
+#[test]
+fn a_committed_unit_verdict_naming_this_voter_diverges_it() {
+    let verdict = |unit, index, diverged: std::vec::Vec<NodeId>| {
+        let entry = crate::entry::Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: crate::entry::Body::UnitVerdict {
+                output: 0,
+                unit,
+                diverged,
+                agreed: vec![],
+                majority: true,
+            },
+        };
+        openraft::Entry {
+            log_id: id(1, index),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        }
+    };
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.follow(Change::Committed(&verdict(40, 5, vec![2])), MS);
+    assert!(!c.diverged());
+    c.follow(Change::Committed(&verdict(41, 6, vec![1, 3])), MS);
+    assert!(c.diverged() && c.withdrawn() == Some(0));
+    // The verdict that diverged it is the one its log line names, and
+    // a later one names the same divergence.
+    assert_eq!(c.diverged_by(), Some((41, 6)));
+    c.follow(Change::Committed(&verdict(42, 7, vec![1])), MS);
+    assert_eq!(c.diverged_by(), Some((41, 6)));
+    c.took_state();
+    assert!(!c.diverged() && c.diverged_by().is_none());
+}
+
+// Each engine declares g = 2 ms; 3's clock drifted 8 ms off the
+// others'. It requires the g it declares, so it stays unverified
+// instead of raising the set's g to its offset.
+#[test]
+fn an_engine_requires_the_g_it_declares_however_far_its_clock_is() {
+    let mut cs = mesh(3);
+    for c in &mut cs {
+        c.declare_guard(2 * MS);
+    }
+    let offsets = [0, 0, 8 * MS as i64];
+    skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+    let now = START + 10 * PERIOD;
+    let g: std::vec::Vec<_> = cs[0]
+        .requirements(now)
+        .iter()
+        .map(|(v, r)| (*v, r.g))
+        .collect();
+    assert_eq!(g, [(1, 2 * MS), (2, 2 * MS), (3, 2 * MS)]);
+    assert!(!cs[2].clock_verified(now + 8 * MS));
+}
+
+fn margin_timings() -> crate::observe::Timings {
+    let floor = Requirement {
+        w: 8 * MS,
+        g: 2 * MS,
+        m: 4 * MS,
+    };
+    crate::observe::Timings::new(floor, 20 * MS, true, 1, 50 * MS)
+}
+
+// An input readable 29.5 ms after its tick, as one read from a
+// replicated upstream is: the margin it requires is 32 ms, and the
+// leader raises M to it. One later than the arrival windows span is
+// alarmed.
+#[test]
+fn a_late_input_raises_the_margin() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[&[1]]), &[]);
+    for i in 0..mfdk_time::window::MEASURED {
+        c.record_arrival(0, 29_500_000, i * 10_000);
+    }
+    let now = mfdk_time::window::MEASURED * 10_000;
+    c.period(now, |_, _| {});
+    let required = c.requirements(now);
+    assert_eq!(required[0].1.m, 32 * MS);
+    let current = crate::observe::derive(Requirement::default(), 20 * MS, true);
+    let seen = margin_timings().observe(
+        current,
+        &required,
+        crate::observe::Floors::default(),
+        |_| true,
+        now,
+    );
+    assert_eq!(seen.to.map(|t| t.m), Some(32 * MS));
+
+    for i in 0..mfdk_time::window::MEASURED {
+        let late = if i < 2 { 5_000_000_000 } else { MS };
+        c.record_arrival(1, late, now + i);
+    }
+    c.period(now + MS, |_, _| {});
+    let required = c.requirements(now + MS);
+    let seen = margin_timings().observe(
+        current,
+        &required,
+        crate::observe::Floors::default(),
+        |_| true,
+        now,
+    );
+    assert_eq!(seen.exceeds, [1]);
+}
+
+// Input 1 is late on 2 of its own 10^4 arrivals, past its p99.99;
+// pooled with input 0's 10^4 punctual ones, they would sit at 1 in 10^4
+// and leave M alone.
+#[test]
+fn each_input_counts_its_own_arrivals() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    for i in 0..mfdk_time::window::MEASURED {
+        c.record_arrival(0, MS, i);
+        let late = if i < 2 { 29_500_000 } else { MS };
+        c.record_arrival(1, late, i);
+    }
+    c.period(mfdk_time::window::MEASURED, |_, _| {});
+    let own = c.requirements(mfdk_time::window::MEASURED);
+    assert_eq!(own[0].1.m, 32 * MS);
+}
+
+// A 25p input arrives fewer times in 270 s than a window needs to
+// count as measured. Its window keeps longer than 10^4 arrivals take,
+// so from the 10^4th on every period reports the margin it requires.
+#[test]
+fn a_25p_input_requires_a_measured_margin() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let every = 40 * MS;
+    c.arrival_period(0, every, 0);
+    for i in 0..20_000 {
+        let now = i * every;
+        c.record_arrival(0, 29_500_000, now);
+        if i + 1 >= MEASURED && i % 100 == 0 {
+            c.period(now, |_, _| {});
+            assert_eq!(c.requirements(now)[0].1.m, 32 * MS, "arrival {i}");
+        }
+    }
+}
+
+// A 29.97p period is no whole number of ns, so the one the window is
+// set with is rounded down; each arrival is recorded up to 1 ms after
+// it became readable, and one is never recorded. From the 10^4th
+// arrival recorded on, every report still requires a measured margin.
+#[test]
+fn a_2997p_input_stays_measured_through_jitter_and_a_missed_arrival() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let end = |i: u64| i * 1_001_000_000_000 / 30_000;
+    c.arrival_period(0, end(1), 0);
+    let (late, missed) = (29_500_000, 12_345);
+    let mut recorded = 0;
+    let mut report = 0;
+    for i in 0..25_000u64 {
+        let jitter = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) % MS;
+        let at = end(i + 1) + late + jitter;
+        while report < at {
+            if recorded >= MEASURED {
+                c.period(report, |_, _| {});
+                let m = c.requirements(report)[0].1.m;
+                assert_eq!(m, 32 * MS, "arrival {i}, report at {report}");
+            }
+            report += PERIOD;
+        }
+        if i != missed {
+            c.record_arrival(0, late, at);
+            recorded += 1;
+        }
+    }
+}
+
+// 2's clock runs 30 ms behind, beyond the silence time of 18 ms, yet
+// its reports arrive every period: it counts, and with 3 it takes the
+// input down.
+#[test]
+fn an_engine_heard_counts_whatever_its_clock_reads() {
+    let mut cs = mesh(3);
+    cs[0].set_readable(1);
+    let offsets = [0, -30 * MS as i64, 0];
+    skewed(&mut cs, &offsets, START, START + 5 * PERIOD, 100_000);
+    assert_eq!(cs[0].readable_vote(0, START + 5 * PERIOD), Some(false));
+}
+
+// Three engines read input 2; two stop reading it, the vote is down,
+// and the leader's liveness takes it down after the hold. Once two
+// read it again it comes back up.
+#[test]
+fn an_input_unreadable_on_a_majority_goes_down_and_comes_back_up() {
+    let mut cs = mesh(3);
+    for c in &mut cs {
+        c.set_readable(0b100);
+    }
+    round(&mut cs, 0, &[]);
+    assert_eq!(cs[0].readable_vote(2, 0), Some(true));
+    assert_eq!(cs[0].readable_vote(64, 0), None);
+    let mut live = crate::observe::Liveness::new(20 * MS);
+    cs[1].set_readable(0);
+    round(&mut cs, PERIOD, &[]);
+    assert_eq!(cs[0].readable_vote(2, PERIOD), Some(true), "one of three");
+    cs[2].set_readable(0);
+    let mut down = None;
+    for t in (2 * PERIOD..100 * MS).step_by(PERIOD as usize) {
+        round(&mut cs, t, &[]);
+        if let Some(to) = live.observe(2, true, cs[0].readable_vote(2, t), t) {
+            down = Some((to, t));
+            break;
+        }
+    }
+    assert_eq!(down, Some((false, 2 * PERIOD + 60 * MS)));
+    cs[1].set_readable(0b100);
+    let mut up = None;
+    for t in (100 * MS..200 * MS).step_by(PERIOD as usize) {
+        round(&mut cs, t, &[]);
+        up = up.or(live
+            .observe(2, false, cs[0].readable_vote(2, t), t)
+            .map(|to| (to, t)));
+    }
+    assert_eq!(up, Some((true, 160 * MS)));
+}
+
+// Two engines and a witness: with the other engine gone, the survivor
+// alone takes the input down.
+#[test]
+fn a_survivor_of_two_engines_decides_alone() {
+    let mut cs = mesh(3);
+    cs[2] = Contact::new(3, Role::Witness, T);
+    cs[2].set_config(config(&[&[1, 2, 3]]), &[]);
+    cs[0].set_readable(0);
+    cs[1].set_readable(1);
+    round(&mut cs, 0, &[]);
+    assert_eq!(cs[0].readable_vote(0, 0), None, "one of two each way");
+    let gone = T.silence() + PERIOD;
+    round(&mut cs, gone, &[(1, 2), (2, 1), (2, 3), (3, 2)]);
+    assert_eq!(cs[0].readable_vote(0, gone), Some(false));
+}
+
+// A clock verdict on 2 takes it out of E; one clearing it brings it
+// back.
+#[test]
+fn a_voter_judged_off_the_clocks_leaves_e() {
+    let verdict = |out| {
+        let entry = crate::entry::Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: crate::entry::Body::ClockVerdict { voter: 2, out },
+        };
+        openraft::Entry {
+            log_id: id(1, 5),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        }
+    };
+    let mut cs = mesh(2);
+    cs[1].set_processed(Some(104 * MS), None);
+    skewed(&mut cs, &[0, 0], START, START + 5 * PERIOD, 100_000);
+    let now = START + 5 * PERIOD;
+    assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+    cs[0].follow(Change::Committed(&verdict(true)), now);
+    assert_eq!(cs[0].estimate(now), None);
+    cs[0].follow(Change::Committed(&verdict(false)), now);
+    assert!(cs[0].estimate(now).is_some());
+}
+
+// A timing entry held in time changes the timing from its apply point.
+#[test]
+fn a_timing_entry_changes_the_timing_from_its_apply_point() {
+    let raised = Timing { w: 12 * MS, ..T };
+    let entry = crate::entry::Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: crate::entry::Body::Timing {
+            timing: raised,
+            apply_ns: A,
+        },
+    };
+    let entry = openraft::Entry {
+        log_id: id(1, 7),
+        payload: EntryPayload::Normal(entry.encode().unwrap()),
+    };
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.follow(Change::Stored(&entry), MS);
+    c.follow(Change::Committed(&entry), 2 * MS);
+    assert_eq!(c.next_timing(A - 1), Some(A));
+    assert_eq!(c.next_timing(A), None);
+    assert_eq!((c.timing(A - 1), c.timing(A)), (T, raised));
+}
+
+#[test]
+fn input_records_travel_in_reports() {
+    let mut cs = mesh(2);
+    let record = InputRecord {
+        input: 1,
+        history_ns: 140 * MS,
+        flow: 9,
+    };
+    cs[1].set_inputs(&[record]);
+    round(&mut cs, 0, &[]);
+    assert_eq!(cs[0].input_records(0), [(2, record)]);
+}
+
+/// `rtt` round trips from 1 to a peer of `role`, and as many periods of
+/// jitter.
+fn measured(role: Role, rtt: u64) -> Contact {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[&[1, 2, 3]]), &[]);
+    for i in 0..mfdk_time::window::MEASURED {
+        let now = i * PERIOD;
+        c.record_jitter(0, now);
+        c.period(now, |_, _| {});
+        let mut r = report(2, i + 1, &[], None);
+        r.own.role = role;
+        r.sent_at = now + MS;
+        r.echo = Some(Echo {
+            seq: i + 1,
+            received_at: now + MS,
+            silent_at: None,
+        });
+        c.fold(&r, now + rtt, now + rtt);
+    }
+    c
+}
+
+#[test]
+fn a_slow_witness_leaves_the_required_w_alone() {
+    let now = mfdk_time::window::MEASURED * PERIOD;
+    let fast = measured(Role::Engine, 100_000).required_w(now).unwrap();
+    assert_eq!(fast, 2 * PERIOD + 2 * MS + 150_000 + 50_000);
+    let slow = 5 * MS;
+    let mut c = measured(Role::Engine, slow);
+    let raised = c.required_w(now).unwrap();
+    assert_eq!(raised, 2 * PERIOD + 2 * MS + slow + 50_000 + 50_000);
+    c.period(now, |_, _| {});
+    assert_eq!(
+        c.requirements(now)[0],
+        (
+            1,
+            Requirement {
+                w: raised,
+                ..Requirement::default()
+            }
+        )
+    );
+    assert_eq!(
+        measured(Role::Witness, slow).required_w(now),
+        None,
+        "no engine peer measured"
+    );
+}
+
+const TICK: Tick = Tick {
+    output: 0,
+    index: 1,
+    start: 0,
+    end: END,
+    due: DUE,
+};
+
+fn status(c: &mut Contact, kind: Kind, digest: u64, rank: u8, silence: &[NodeId]) {
+    let silence = Fixed::from_slice(silence).unwrap();
+    c.set_status(&TICK, kind, digest, rank, silence, u64::MAX);
+}
+
+// A shadow voter reports its ticks withheld, so its peers commit
+// through on that, but they do not hold back its own resume: the
+// first unit whose hash equals a committed one resumes it.
+#[test]
+fn a_shadow_voter_resumes_on_its_first_matching_unit() {
+    let mut cs = mesh(2);
+    let own = unit(TICK.index, 5);
+    status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+    cs[1].record_unit(own);
+    cs[0].set_shadow(true);
+    status(&mut cs[0], Kind::Withheld, 0, 1, &[]);
+    cs[0].record_unit(own);
+    round(&mut cs, 0, &[]);
+    assert_eq!(
+        cs[0].unit_resume(&TICK, Unit::at(TICK.index, TICK.start)),
+        crate::verify::Resume::Resume
+    );
+    // Outside shadow the same withheld tick waits.
+    cs[0].set_shadow(false);
+    status(&mut cs[0], Kind::Withheld, 0, 1, &[]);
+    assert_eq!(
+        cs[0].unit_resume(&TICK, Unit::at(TICK.index, TICK.start)),
+        crate::verify::Resume::Wait
+    );
+}
+
+// A voter in shadow with no hashed output leaves it at a unit that
+// started at or after the first tick of its output reported there,
+// once established: not before that tick is reported, not on a unit
+// begun before it, not before its join is done, and not outside
+// shadow.
+#[test]
+fn an_unverified_voter_leaves_shadow_at_a_unit_whole_there_once_joined() {
+    let mut cs = mesh(1);
+    let c = &mut cs[0];
+    c.set_built(true, false);
+    let first = Tick {
+        start: 5 * MS,
+        ..TICK
+    };
+    let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
+    c.set_shadow(true);
+    assert!(!c.leave_shadow_unverified(at(first.start)), "none reported");
+    c.set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    assert!(
+        !c.leave_shadow_unverified(at(first.start - 1)),
+        "begun before"
+    );
+    assert!(!c.leave_shadow_unverified([(1, Some(Unit::at(0, first.start)))].into_iter()));
+    assert!(
+        !c.leave_shadow_unverified([(0, None)].into_iter()),
+        "no unit"
+    );
+    c.set_joined(first.start + 1);
+    assert!(
+        !c.leave_shadow_unverified(at(first.start)),
+        "before the join"
+    );
+    assert!(c.shadow());
+    assert!(c.leave_shadow_unverified(at(first.start + 1)));
+    assert!(!c.shadow());
+    assert!(
+        !c.leave_shadow_unverified(at(first.start + 1)),
+        "outside shadow"
+    );
+}
+
+// A voter's join counts only once its state is built, and a hand-off
+// of the set's state starts it again: a unit begun before the hand-off
+// holds samples computed without that state, so it does not take the
+// voter out of shadow unverified, whether the voter joined missing its
+// state or joined built and took the set's state since. A unit begun
+// at the join after the hand-off does.
+#[test]
+fn an_unverified_voter_leaves_shadow_on_no_unit_begun_before_a_hand_off() {
+    let first = Tick {
+        start: 5 * MS,
+        ..TICK
+    };
+    let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
+    for missing in [true, false] {
+        let mut cs = mesh(1);
+        let c = &mut cs[0];
+        c.set_shadow(true);
+        c.set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        c.set_built(!missing, false);
+        c.set_joined(first.start);
+        if missing {
+            assert!(
+                !c.leave_shadow_unverified(at(first.start)),
+                "joined missing its state"
+            );
+        }
+        c.took_state();
+        c.set_joined(first.start + 2 * MS);
+        assert!(
+            !c.leave_shadow_unverified(at(first.start + MS)),
+            "begun before the hand-off, missing {missing}"
+        );
+        assert!(c.leave_shadow_unverified(at(first.start + 2 * MS)));
+    }
+    // A state no longer built drops the join.
+    let mut cs = mesh(1);
+    let c = &mut cs[0];
+    c.set_built(true, false);
+    c.set_joined(first.start);
+    assert!(c.established(first.start));
+    c.set_built(false, false);
+    assert!(!c.established(first.start));
+}
+
+// A joiner whose outputs are all L2 hashes nothing, so it leaves the
+// shadow its hand-off put it in unverified: at its first unit that
+// started past the last tick it withheld before the hand-off, once
+// its join is done again since. Not at a unit begun before, and not
+// before that join.
+#[test]
+fn an_unverified_joiner_leaves_shadow_at_its_first_whole_unit_once_joined() {
+    let mut cs = mesh(1);
+    let c = &mut cs[0];
+    let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
+    c.set_built(false, false);
+    c.diverge();
+    c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    c.took_state();
+    assert!(c.shadow(), "a hand-off puts it in shadow");
+    c.set_joined(TICK.end + MS);
+    assert!(!c.leave_shadow_unverified(at(TICK.start)), "begun before");
+    assert!(!c.leave_shadow_unverified(at(TICK.end)), "before the join");
+    assert!(c.leave_shadow_unverified(at(TICK.end + MS)));
+    assert!(!c.shadow());
+    assert_eq!(c.withdrawn(), None);
+}
+
+// A hash of a tick withheld in shadow is compared to resume the voter
+// and carried in no report, so once the voter resumes no verdict
+// counts it: a unit of a tick it withheld, whose committers differ,
+// waits for the voter's record rather than taking its hash as the
+// majority.
+#[test]
+fn a_unit_withheld_in_shadow_counts_in_no_verdict() {
+    let mut cs = mesh(3);
+    for c in &mut cs[..2] {
+        status(c, Kind::Committed, 0, 0, &[]);
+    }
+    cs[0].record_unit(unit(TICK.index, 1));
+    cs[1].record_unit(unit(TICK.index, 2));
+    cs[2].set_shadow(true);
+    cs[2].record_shadow_unit(unit(TICK.index, 2));
+    cs[2].resume();
+    cs[2].record_shadow_unit(unit(TICK.index + 1, 2));
+    round(&mut cs, 0, &[]);
+    assert_eq!(cs[0].unit_records(0, TICK.index, 0), None);
+    assert!(cs[2].units_by(3, 0).is_empty());
+}
+
+// A joiner in shadow starts mid-unit: an audio page spans many ticks,
+// and one that began before the joiner's first tick holds samples it
+// did not compute, so its hash differs from the committed one without
+// the state differing. Such a unit waits; one that began at the first
+// tick is compared.
+#[test]
+fn a_shadow_voter_waits_on_a_unit_begun_before_its_first_tick() {
+    use crate::verify::Resume;
+    let mut cs = mesh(2);
+    trust(&mut cs[0], 2);
+    cs[1].set_built(true, false);
+    status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+    cs[1].record_unit(unit(TICK.index, 5));
+    cs[0].set_shadow(true);
+    cs[0].record_unit(unit(TICK.index, 6));
+    round(&mut cs, 0, &[]);
+    let first = Tick {
+        start: 5 * MS,
+        ..TICK
+    };
+    assert_eq!(
+        cs[0].unit_resume(&first, Unit::at(first.index, first.start)),
+        Resume::Wait
+    );
+    cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    assert_eq!(
+        cs[0].unit_resume(&first, Unit::at(first.index, TICK.start)),
+        Resume::Wait
+    );
+    assert_eq!(
+        cs[0].unit_resume(&first, Unit::at(first.index, first.start)),
+        Resume::Diverged
+    );
+}
+
+// An audio tick longer than a page completes two: tick 3 of 1920
+// samples completes pages 5 and 6. Each is its own unit, so the
+// withdrawn voter compares page 6 with page 6 alone, and a peer's
+// page 5 that differs from it decides nothing.
+#[test]
+fn a_tick_that_completes_two_pages_compares_each_on_its_own() {
+    use crate::verify::Resume;
+    let mut cs = mesh(2);
+    trust(&mut cs[0], 2);
+    cs[1].set_built(true, false);
+    let tick = Tick { index: 3, ..TICK };
+    cs[0].withdraw(0);
+    cs[1].set_status(&tick, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+    cs[1].record_unit(unit(5, 7));
+    cs[1].record_unit(unit(6, 5));
+    cs[0].record_unit(unit(6, 5));
+    round(&mut cs, 0, &[]);
+    let page = Unit::at(6, tick.start);
+    assert_eq!(cs[0].unit_resume(&tick, page), Resume::Resume);
+    cs[1].record_unit(unit(6, 6));
+    round(&mut cs, 0, &[]);
+    assert_eq!(cs[0].unit_resume(&tick, page), Resume::Diverged);
+}
+
+// Every output keeps its withheld bound, the seventeenth too: a unit
+// of it that began before its last withheld tick ended waits, and one
+// that began after resumes.
+#[test]
+fn a_withheld_bound_holds_past_sixteen_outputs() {
+    use crate::verify::Resume;
+    let mut cs = mesh(2);
+    let last = Tick { output: 16, ..TICK };
+    cs[0].withdraw(0);
+    for output in 0..=16 {
+        let tick = Tick { output, ..TICK };
+        cs[0].set_status(&tick, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    }
+    cs[1].set_status(&last, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+    let record = UnitRecord {
+        output: 16,
+        ..unit(TICK.index, 5)
+    };
+    cs[1].record_unit(record);
+    cs[0].record_unit(record);
+    round(&mut cs, 0, &[]);
+    let begun = |start| cs[0].unit_resume(&last, Unit::at(TICK.index, start));
+    assert_eq!(begun(TICK.start), Resume::Wait);
+    assert_eq!(begun(TICK.end), Resume::Resume);
+}
+
+// The shadow bound is each output's own. A joiner's first tick of a
+// long-tick output reported first starts before its first tick of a
+// short-tick one; a unit of the second output that began in between
+// holds samples the joiner did not compute and waits.
+#[test]
+fn a_shadow_voter_waits_on_each_outputs_own_first_tick() {
+    use crate::verify::Resume;
+    let mut cs = mesh(2);
+    trust(&mut cs[0], 2);
+    cs[1].set_built(true, false);
+    let audio = |t: Tick| Tick { output: 1, ..t };
+    status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+    cs[1].set_status(&audio(TICK), Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+    cs[1].record_unit(UnitRecord {
+        output: 1,
+        ..unit(TICK.index, 5)
+    });
+    cs[0].set_shadow(true);
+    cs[0].record_unit(UnitRecord {
+        output: 1,
+        ..unit(TICK.index, 6)
+    });
+    round(&mut cs, 0, &[]);
+    cs[0].set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    let first = audio(Tick {
+        start: 5 * MS,
+        ..TICK
+    });
+    assert_eq!(
+        cs[0].unit_resume(&first, Unit::at(first.index, TICK.start)),
+        Resume::Wait
+    );
+    cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    assert_eq!(
+        cs[0].unit_resume(&first, Unit::at(first.index, TICK.start)),
+        Resume::Wait
+    );
+    assert_eq!(
+        cs[0].unit_resume(&first, Unit::at(first.index, first.start)),
+        Resume::Diverged
+    );
+}
+
+const SECOND: Tick = Tick {
+    index: 2,
+    start: END,
+    end: 2 * END,
+    due: DUE + END,
+    ..TICK
+};
+
+// A report that arrives late carries two ticks committed and the units
+// of both, which the withdrawn voter awaits. A unit that differs
+// diverges it, older or newer than an equal one: the newer is how the
+// onset of a divergence looks. Only when both are equal does it resume.
+#[test]
+fn an_awaited_unit_that_differs_outweighs_an_equal_one_in_one_report() {
+    for (hashes, diverged) in [([5, 6], true), ([6, 5], true), ([5, 5], false)] {
+        let mut cs = mesh(2);
+        trust(&mut cs[0], 2);
+        cs[1].set_built(true, false);
+        cs[0].withdraw(0);
+        for (tick, hash) in [TICK, SECOND].iter().zip(hashes) {
+            cs[1].set_status(tick, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+            cs[1].record_unit(unit(tick.index, 5));
+            cs[0].record_unit(unit(tick.index, hash));
+            cs[0].await_unit(tick, Unit::at(tick.index, tick.start));
+        }
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].diverged(), diverged, "{hashes:?}");
+        assert_eq!(cs[0].withdrawn(), diverged.then_some(0), "{hashes:?}");
+    }
+}
+
+// A unit is hashed from what was committed, so the withdrawn voter
+// records its own after deciding the tick, and after the committer's
+// report arrived: its record alone decides then, equal resuming it and
+// different diverging it. A unit it records sampled never decides and
+// is no longer awaited.
+#[test]
+fn a_unit_recorded_after_its_tick_is_decided_resumes_the_voter() {
+    for (hash, diverged) in [(5, false), (6, true)] {
+        let mut cs = mesh(2);
+        trust(&mut cs[0], 2);
+        cs[1].set_built(true, false);
+        cs[0].withdraw(0);
+        cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        cs[1].record_unit(unit(TICK.index, 5));
+        cs[0].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].withdrawn(), Some(0), "no record of its own yet");
+        cs[0].record_unit(unit(TICK.index, hash));
+        assert_eq!(cs[0].diverged(), diverged, "{hash}");
+        assert_eq!(cs[0].withdrawn(), diverged.then_some(0), "{hash}");
+    }
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.withdraw(0);
+    c.await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+    c.record_unit(UnitRecord {
+        whole: false,
+        ..unit(TICK.index, 5)
+    });
+    assert!(c.awaited.is_empty());
+}
+
+// A peer's status of a tick leaves its reports at the status's end,
+// and the voter's own record of a unit can land later than that. The
+// peer seen committing the tick when the voter decided it still
+// counts: its record decides the unit, equal resuming the voter and
+// different diverging it.
+#[test]
+fn a_unit_recorded_after_the_committers_status_ended_resumes_the_voter() {
+    let until = 10 * MS;
+    for (hash, diverged) in [(5, false), (6, true)] {
+        let mut cs = mesh(2);
+        trust(&mut cs[0], 2);
+        cs[1].set_built(true, false);
+        cs[0].withdraw(0);
+        cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), until);
+        round(&mut cs, 0, &[]);
+        cs[0].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        cs[1].record_unit(unit(TICK.index, 5));
+        round(&mut cs, until + 1, &[]);
+        assert!(cs[0].committers(0, TICK.index).is_empty(), "status ended");
+        assert_eq!(cs[0].withdrawn(), Some(0), "no record of its own yet");
+        cs[0].record_unit(unit(TICK.index, hash));
+        assert_eq!(cs[0].diverged(), diverged, "{hash}");
+        assert_eq!(cs[0].withdrawn(), diverged.then_some(0), "{hash}");
+    }
+}
+
+// The end of the last withheld tick only moves later, so a unit that
+// started before it never decides and is not awaited.
+#[test]
+fn a_unit_begun_before_the_last_withheld_tick_is_not_awaited() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.withdraw(0);
+    c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    for tick in [TICK, SECOND] {
+        c.record_unit(unit(tick.index, 5));
+        c.await_unit(&tick, Unit::at(tick.index, tick.start));
+    }
+    let awaited: std::vec::Vec<_> = c.awaited.iter().map(|a| (a.0, a.1, a.2)).collect();
+    assert_eq!(
+        awaited,
+        [(0, SECOND.index, Unit::at(SECOND.index, SECOND.start))]
+    );
+}
+
+// The units awaited were decided in a shadow or a withdrawal the voter
+// has left, or under a state an install replaced: every way out drops
+// them, so no report folded later compares them.
+#[test]
+fn every_way_out_of_shadow_drops_the_awaited_units() {
+    let exits: [fn(&mut Contact); 4] = [
+        Contact::resume,
+        Contact::diverge,
+        |c| c.installed(id(1, 9)),
+        |c| c.set_shadow(false),
+    ];
+    for (exit, name) in exits
+        .into_iter()
+        .zip(["resume", "diverge", "install", "set_shadow"])
+    {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_shadow(true);
+        c.record_unit(unit(TICK.index, 5));
+        c.await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        assert_eq!(c.awaited.len(), 1, "{name}");
+        exit(&mut c);
+        assert!(c.awaited.is_empty(), "{name}");
+    }
+}
+
+// Voter 1 holds the tick with digest 7 at rank 1; 2 and 3 report.
+fn judged(two: (Kind, u64, u8), three: (Kind, u64, u8)) -> Evidence {
+    let mut cs = mesh(3);
+    status(&mut cs[1], two.0, two.1, two.2, &[]);
+    status(&mut cs[2], three.0, three.1, three.2, &[]);
+    round(&mut cs, DUE, &[]);
+    cs[0].evidence(&TICK, 7, 1, DUE)
+}
+
+#[test]
+fn a_held_tick_commits_through_on_each_kind_of_evidence() {
+    use Kind::{Committed, Held, Withheld};
+    let none = Evidence::Through(Ids::new());
+    assert_eq!(judged((Withheld, 0, 0), (Held, 7, 0)), none);
+    assert_eq!(judged((Committed, 7, 0), (Held, 9, 2)), none);
+    assert_eq!(judged((Held, 9, 2), (Withheld, 9, 2)), none);
+    // Held with another digest at a higher rank: no evidence yet.
+    assert_eq!(judged((Held, 9, 0), (Withheld, 0, 0)), Evidence::Wait);
+    // Nor at the same rank: a voter gives evidence only to one it
+    // ranks before.
+    assert_eq!(judged((Held, 9, 1), (Withheld, 0, 0)), Evidence::Wait);
+    // Committed with another digest withholds that tick.
+    assert_eq!(
+        judged((Committed, 0, 0), (Withheld, 0, 0)),
+        Evidence::Withhold
+    );
+}
+
+// A withdrawn voter commits through on evidence too, so its
+// withdrawal says nothing of the tick: only its status does.
+#[test]
+fn a_withdrawn_voter_without_a_status_is_no_evidence() {
+    let mut cs = mesh(3);
+    status(&mut cs[2], Kind::Withheld, 0, 0, &[]);
+    cs[1].withdraw(0);
+    cs[1].set_processed(Some(END), None);
+    round(&mut cs, DUE, &[]);
+    assert_eq!(cs[0].evidence(&TICK, 7, 1, DUE), Evidence::Wait);
+    status(&mut cs[1], Kind::Committed, 9, 2, &[]);
+    round(&mut cs, DUE + PERIOD, &[]);
+    assert_eq!(
+        cs[0].evidence(&TICK, 7, 1, DUE + PERIOD),
+        Evidence::Withhold
+    );
+}
+
+// 3 is gone. Silence counts once a majority, 1 included, held it
+// silent in reports sent at or after the tick's due time.
+#[test]
+fn silence_counts_from_a_majority_of_reports_at_or_after_the_due_time() {
+    let mut cs = mesh(3);
+    rounds(&mut cs, 0, 2 * PERIOD, &[]);
+    status(&mut cs[1], Kind::Held, 7, 2, &[]);
+    let away = [(3, 1), (3, 2)];
+    let silent_from = 2 * PERIOD + T.silence();
+    let due = silent_from + 4 * PERIOD;
+    let tick = Tick { due, ..TICK };
+    rounds(&mut cs, 3 * PERIOD, due - PERIOD, &away);
+    // Both hold 3 silent, but 2's last report predates the due time.
+    assert_eq!(cs[0].evidence(&tick, 7, 1, due), Evidence::Wait);
+    round(&mut cs, due, &away);
+    let three = Fixed::from_slice(&[3]).unwrap();
+    assert_eq!(cs[0].evidence(&tick, 7, 1, due), Evidence::Through(three));
+}
+
+// 1 alone holds 3 silent: 2 still hears 3, so it is no silence.
+#[test]
+fn silence_held_by_this_voter_alone_is_no_evidence() {
+    let mut cs = mesh(3);
+    rounds(&mut cs, 0, 2 * PERIOD, &[]);
+    status(&mut cs[1], Kind::Held, 7, 2, &[]);
+    let due = 2 * PERIOD + T.silence() + 4 * PERIOD;
+    let tick = Tick { due, ..TICK };
+    rounds(&mut cs, 3 * PERIOD, due, &[(3, 1)]);
+    assert!(cs[0].silent(3, due));
+    assert_eq!(cs[0].evidence(&tick, 7, 1, due), Evidence::Wait);
+}
+
+#[test]
+fn a_commit_through_on_this_voters_silence_withholds_and_names_it() {
+    let mut cs = mesh(3);
+    status(&mut cs[1], Kind::Committed, 7, 0, &[1]);
+    status(&mut cs[2], Kind::Held, 7, 2, &[]);
+    round(&mut cs, DUE, &[]);
+    assert_eq!(cs[0].evidence(&TICK, 7, 1, DUE), Evidence::Withhold);
+    assert_eq!(cs[0].named(0), Some(TICK.index));
+    assert_eq!(cs[2].named(0), None);
+}
+
+#[test]
+fn statuses_travel_as_runs_and_unresolved_entries_by_index() {
+    let mut c = mesh(2).remove(0);
+    let tick = |output, index| Tick {
+        output,
+        index,
+        ..TICK
+    };
+    let mut set = |output, index, kind, digest| {
+        c.set_status(&tick(output, index), kind, digest, 0, Ids::new(), u64::MAX)
+    };
+    for i in 0..4 {
+        set(0, i, Kind::Committed, 0);
+    }
+    set(0, 4, Kind::Held, 7);
+    set(1, 2, Kind::Withheld, 0);
+    // A later status of a tick replaces the earlier one.
+    set(0, 4, Kind::Committed, 0);
+    c.stored(id(1, 5), A, None, 10 * MS);
+    c.committed(id(1, 5), A, None, DEADLINE);
+    let mut sent = None;
+    c.period(DEADLINE, |_, r| sent = Some(r.clone()));
+    let r = sent.unwrap();
+    let runs: std::vec::Vec<_> = r.status.iter().map(|s| (s.output, s.from, s.to)).collect();
+    assert_eq!(runs, [(0, 0, 5), (1, 2, 3)]);
+    assert_eq!(r.unresolved[..], [5]);
+}
+
+#[test]
+fn the_unresolved_digest_is_equal_for_equal_unresolved_entries() {
+    let mut a = mesh(2).remove(0);
+    let mut b = mesh(2).remove(1);
+    assert_eq!(a.unresolved_digest(A, DEADLINE), 0);
+    for c in [&mut a, &mut b] {
+        c.stored(id(1, 5), A, None, 10 * MS);
+        c.committed(id(1, 5), A, None, DEADLINE);
+    }
+    let d = a.unresolved_digest(A, DEADLINE);
+    assert_ne!(d, 0);
+    assert_eq!(d, b.unresolved_digest(A, DEADLINE));
+    b.stored(id(1, 6), A, None, 10 * MS);
+    b.committed(id(1, 6), A, None, DEADLINE);
+    assert_ne!(d, b.unresolved_digest(A, DEADLINE));
+    assert_eq!(b.unresolved_digest(A - 1, DEADLINE), 0);
+}
+
+// A 50p output beside a 1 ms one whose status changes every tick: more
+// statuses than the record preallocates, more runs than a report
+// carries. The slow output's status stays in every report until its
+// `until`, then leaves.
+#[test]
+fn a_slow_outputs_status_stays_in_the_reports_until_its_until() {
+    let mut c = mesh(2).remove(0);
+    let video = Tick {
+        output: 0,
+        index: 100,
+        ..TICK
+    };
+    c.set_status(&video, Kind::Committed, 0, 0, Ids::new(), 40 * MS);
+    for i in 0..2 * TICKS as u64 {
+        let audio = Tick {
+            output: 1,
+            index: 2_000 + i,
+            ..TICK
+        };
+        c.set_status(&audio, Kind::Committed, i % 2, 0, Ids::new(), 40 * MS);
+    }
+    let mut sent = None;
+    c.period(40 * MS, |_, r| sent = Some(r.status.clone()));
+    let runs = sent.take().unwrap();
+    assert_eq!(runs.len(), RUNS);
+    assert!(
+        runs.iter().any(|r| (r.output, r.from) == (0, 100)),
+        "{runs:?}"
+    );
+    c.period(40 * MS + 1, |_, r| sent = Some(r.status.clone()));
+    assert!(sent.unwrap().is_empty());
+}
+
+// 1 applied entry 5 and decided the tick holding it; 2's commit index
+// is below 5, so 1 keeps listing it to 2 until 2 reports it committed.
+#[test]
+fn an_applied_entry_stays_listed_to_a_voter_whose_commit_is_below_it() {
+    let mut cs = mesh(2);
+    cs[0].stored(id(1, 5), A, None, 10 * MS);
+    cs[0].committed(id(1, 5), A, None, 10 * MS);
+    cs[1].note_commit(id(1, 4));
+    round(&mut cs, 30 * MS, &[]);
+    cs[0].forget_through(A, 30 * MS);
+    let mut listed = None;
+    cs[0].period(32 * MS, |_, r| listed = Some(r.listed.clone()));
+    assert_eq!(listed.unwrap()[0].log_id, id(1, 5));
+    cs[1].note_commit(id(1, 5));
+    round(&mut cs, 34 * MS, &[]);
+    cs[0].forget_through(A, 34 * MS);
+    assert_eq!(held(&cs[0], id(1, 5)), None);
+}
+
+// Restarted at 100 ms on a store holding entry 5 above its snapshot,
+// applied at 50 ms, its commit known before this voter processed a
+// tick: replay applies it before the first, so it degrades none. One
+// applying after the restart whose deadline passed is unresolved as
+// ever.
+#[test]
+fn an_entry_restored_above_the_snapshot_and_applied_before_the_restart_degrades_nothing() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let now = 100 * MS;
+    c.follow(Change::Restored(&stored_entry(id(1, 5), 0, 50 * MS)), now);
+    c.follow(Change::Restored(&stored_entry(id(1, 6), 0, now + MS)), now);
+    c.follow(Change::Committed(&stored_entry(id(1, 5), 0, 50 * MS)), now);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
+    assert_eq!(c.unresolved_digest(now, now), 0);
+    assert_eq!(held(&c, id(1, 6)), Some(Held::Unresolved));
+    let mut listed = None;
+    c.set_config(config(&[&[1, 2]]), &[]);
+    c.period(now, |_, r| listed = Some(r.listed.clone()));
+    assert_eq!(listed.unwrap().len(), 2, "both listed");
+}
+
+// The same store, entry 5 not yet committed. Until its commit is known
+// it is awaited, past its deadline too, and degrades every tick; once
+// this voter processed a tick that lacks it, its commit leaves it
+// unresolved.
+#[test]
+fn a_restored_entry_committed_after_a_tick_was_processed_is_unresolved() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let now = 100 * MS;
+    let e = stored_entry(id(1, 5), 0, 50 * MS);
+    c.follow(Change::Restored(&e), now);
+    c.period(now + 20 * MS, |_, _| {});
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+    assert_ne!(c.unresolved_digest(now, now + 20 * MS), 0);
+    c.set_processed(Some(now + 20 * MS), None);
+    c.follow(Change::Committed(&e), now + 30 * MS);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+}
+
+// A restored entry a leader's snapshot covers never commits in this
+// log: the snapshot replaces it. Without the install it stays awaited
+// and degrades every later tick.
+#[test]
+fn an_installed_snapshot_settles_the_entries_it_covers() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let now = 100 * MS;
+    let covered = stored_entry(id(1, 5), 0, 50 * MS);
+    let above = stored_entry(id(1, 7), 0, 400 * MS);
+    c.follow(Change::Restored(&covered), now);
+    c.follow(Change::Stored(&above), now);
+    assert_ne!(c.unresolved_digest(now, now + 20 * MS), 0);
+    c.follow(Change::Installed(id(1, 6)), now + 10 * MS);
+    assert_eq!(held(&c, id(1, 5)), None);
+    assert_eq!(c.unresolved_digest(now, now + 20 * MS), 0);
+    assert_eq!(held(&c, id(1, 7)), Some(Held::Awaited));
+    assert_eq!(c.last_committed(), Some(id(1, 6)));
+}
+
+// A joiner learns the rank order and the timing from the snapshot it
+// installs; without them it ranks first under every order and keeps
+// the timing it started with.
+#[test]
+fn a_restored_snapshot_gives_the_rank_order_and_the_timing() {
+    let raised = Timing { w: 12 * MS, ..T };
+    let observed = crate::observe::Observed {
+        timing: vec![(50 * MS, raised)],
+        baselines: vec![(40 * MS, named(&[3, 1, 2])), (90 * MS, named(&[2, 3, 1]))],
+        ..Default::default()
+    };
+    let mut c = Contact::new(1, Role::Engine, T);
+    assert_eq!(c.rank(60 * MS), 0);
+    c.restore(&observed);
+    assert_eq!(
+        [c.rank(30 * MS), c.rank(60 * MS), c.rank(90 * MS)],
+        [0, 1, 2]
+    );
+    assert_eq!([c.timing(40 * MS), c.timing(50 * MS)], [T, raised]);
+}
+
+// A voter that joined by a snapshot cut after a `Restart` never
+// decodes the entry: the restored state raises its stamping floor to
+// the start, so as leader it stamps no command before the start tick.
+#[test]
+fn a_restored_restart_raises_the_stamping_floor_to_its_start() {
+    let observed = crate::observe::Observed {
+        restarted: Some((crate::restart::Cause::MajorityLost, 0, 500 * MS)),
+        ..Default::default()
+    };
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.restore(&observed);
+    assert_eq!(c.floor(), Some(500 * MS));
+}
+
+// A restored `Restart` holds the leader's commands, before its start
+// and after it, until an engine peer it hears reports itself built.
+#[test]
+fn a_restored_restart_holds_until_an_engine_peer_reports_itself_built() {
+    let observed = crate::observe::Observed {
+        restarted: Some((crate::restart::Cause::MajorityLost, 0, 500 * MS)),
+        ..Default::default()
+    };
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[&[1, 2, 3]]), &[]);
+    c.restore(&observed);
+    assert!(c.restart_unbuilt(400 * MS), "before its start");
+    assert!(c.restart_unbuilt(600 * MS), "after it");
+    let built = |seq| {
+        let mut r = report(2, seq, &[], None);
+        r.own.role = Role::Engine;
+        r.own.built = true;
+        r
+    };
+    // The old group's engine, built before the start.
+    c.fold(&built(1), 400 * MS, 400 * MS);
+    assert!(c.restart_unbuilt(400 * MS), "built before the start");
+    c.set_built(true, false);
+    assert!(c.restart_unbuilt(450 * MS), "this voter, before the start");
+    c.set_built(false, false);
+    c.fold(&built(2), 600 * MS, 600 * MS);
+    assert!(!c.restart_unbuilt(600 * MS), "an engine peer built since");
+}
+
+// An order committed above the snapshot reaches the core before the
+// caller may get to restore. Learned past its deadline, it ranks this
+// voter last, and a restore that holds the same order keeps that.
+#[test]
+fn a_restore_after_a_late_commit_keeps_the_order_late() {
+    use crate::entry::{Body, Entry};
+    const AT: u64 = 90 * MS;
+    let order = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::Baseline {
+            order: vec![2, 1, 3],
+            key: [0; 32],
+            versions: Default::default(),
+            apply_ns: AT,
+        },
+    };
+    let raft = openraft::Entry::<crate::TypeConfig> {
+        log_id: id(1, 7),
+        payload: EntryPayload::Normal(order.encode().unwrap()),
+    };
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.follow(Change::Committed(&raft), AT);
+    assert_eq!(c.rank(AT), 3, "learned late");
+    c.restore(&crate::observe::Observed {
+        baselines: vec![(40 * MS, named(&[1, 2, 3])), (AT, named(&[2, 1, 3]))],
+        ..Default::default()
+    });
+    assert_eq!([c.rank(40 * MS), c.rank(AT)], [0, 3]);
+}
+
+// A snapshot replaces the function state: a diverged voter installing
+// one is no longer diverged, and stays withdrawn until it resumes.
+#[test]
+fn installing_a_snapshot_ends_a_divergence() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.diverge();
+    c.installed(id(1, 9));
+    assert!(!c.diverged());
+    assert_eq!(c.withdrawn(), Some(0));
+    c.resume();
+    assert_eq!(c.withdrawn(), None);
+}
+
+// A joiner missing its signal state diverges on each tick it decides.
+// Taking the set's state replayed ends that and withdraws the voter,
+// whether or not it decided a tick before: it resumes on a matching
+// unit as after an install.
+#[test]
+fn taking_a_replayed_state_ends_a_divergence() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_built(false, false);
+    c.diverge();
+    c.took_state();
+    assert!(!c.diverged());
+    assert!(c.built() && !c.own.diverged);
+    assert_eq!(c.withdrawn(), Some(0));
+    c.resume();
+    assert_eq!(c.withdrawn(), None);
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_built(false, false);
+    c.took_state();
+    assert_eq!(c.withdrawn(), Some(0));
+}
+
+// A divergence found after the hand-off is the voter's own and stays:
+// taking the state ends only the one its missing state caused.
+#[test]
+fn a_divergence_after_taking_the_state_is_kept() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_built(false, false);
+    c.took_state();
+    c.diverge();
+    c.resume();
+    assert!(c.diverged());
+    assert_eq!(c.withdrawn(), Some(0));
+}
+
+// Six orders restored into four slots: the newest four stay, and an
+// order older than all four held is skipped, whichever comes first.
+#[test]
+fn a_restore_past_four_orders_keeps_the_newest_four() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let orders: Vec<_> = (1..=6u64).map(|i| (i * 10 * MS, named(&[i, 1]))).collect();
+    c.restore(&crate::observe::Observed {
+        baselines: orders.clone(),
+        ..Default::default()
+    });
+    let ranks = |c: &Contact| (1..=6u64).map(|i| c.rank(i * 10 * MS)).collect::<Vec<_>>();
+    // Before 30 ms no order held applies: rank 0.
+    assert_eq!(ranks(&c), [0, 0, 1, 1, 1, 1]);
+    let mut late_first = Contact::new(1, Role::Engine, T);
+    let newest: Vec<_> = orders[2..].to_vec();
+    late_first.restore(&crate::observe::Observed {
+        baselines: newest,
+        ..Default::default()
+    });
+    late_first.restore(&crate::observe::Observed {
+        baselines: orders[..2].to_vec(),
+        ..Default::default()
+    });
+    assert_eq!(ranks(&late_first), ranks(&c));
+    assert_eq!(c.baselines.len(), 4);
+    assert_eq!(c.baselines[0].at, 30 * MS);
+}
+
+pub(crate) fn naming(
+    order: &[NodeId],
+    key: u8,
+    at: u64,
+    index: u64,
+) -> openraft::Entry<crate::TypeConfig> {
+    use crate::entry::{Body, Entry};
+    let e = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::Baseline {
+            order: order.to_vec(),
+            key: [key; 32],
+            versions: Default::default(),
+            apply_ns: at,
+        },
+    };
+    openraft::Entry {
+        log_id: id(1, index),
+        payload: EntryPayload::Normal(e.encode().unwrap()),
+    }
+}
+
+fn keyed(order: &[NodeId], key: u8, at: u64) -> openraft::Entry<crate::TypeConfig> {
+    naming(order, key, at, at / MS)
+}
+// A voter of another key than the baseline's is mismatched from the
+// naming's apply point; a naming of its own key ends that.
+#[test]
+fn a_voter_is_mismatched_while_the_baseline_has_another_key() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    assert!(!c.version_mismatch(0), "no key, no mismatch");
+    c.set_identity([1; 32], Default::default(), [7; 32]);
+    c.follow(Change::Committed(&keyed(&[2, 1], 2, 40 * MS)), 0);
+    assert!(!c.version_mismatch(40 * MS - 1));
+    assert!(c.version_mismatch(40 * MS));
+    c.follow(Change::Committed(&keyed(&[1, 2], 1, 80 * MS)), 0);
+    assert!(!c.version_mismatch(80 * MS));
+}
+
+// The leader orders no client command while a member reports another
+// config hash; a silent one counts for nothing.
+#[test]
+fn a_member_reporting_another_config_hash_is_a_mismatch_while_heard() {
+    let mut cs = mesh(3);
+    for (i, c) in cs.iter_mut().enumerate() {
+        let hash = if i == 2 { [9; 32] } else { [7; 32] };
+        c.set_identity([1; 32], Default::default(), hash);
+    }
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].config_mismatch(20 * MS));
+    assert!(!cs[0].config_mismatch(200 * MS), "silent");
+    let mut same = mesh(3);
+    for c in &mut same {
+        c.set_identity([1; 32], Default::default(), [7; 32]);
+    }
+    rounds(&mut same, 0, 20 * MS, &[]);
+    assert!(!same[0].config_mismatch(20 * MS));
+}
+
+// A learner is judged by its own report: one of another config hash,
+// or one not heard, does not report the leader's; a witness reports
+// none and is judged by its role.
+#[test]
+fn each_voter_is_judged_by_the_config_hash_it_reports() {
+    let mut cs = mesh(3);
+    cs[0].set_config_hash([7; 32]);
+    cs[1].set_config_hash([7; 32]);
+    cs[2].set_config_hash([9; 32]);
+    assert!(!cs[0].same_config(3), "not heard");
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].same_config(2));
+    assert!(!cs[0].same_config(3));
+    let mut witnessed = mesh(3);
+    witnessed[0].set_config_hash([7; 32]);
+    witnessed[2] = Contact::new(3, Role::Witness, T);
+    witnessed[2].set_config(config(&[&[1, 2, 3]]), &[]);
+    rounds(&mut witnessed, 0, 20 * MS, &[]);
+    assert!(witnessed[0].same_config(3));
+    assert!(!witnessed[0].same_config(2), "no config hash reported");
+}
+
+// Only a voter heard reporting a config hash, other than the one this
+// voter has, is configured otherwise: one of the same hash, a witness,
+// one not heard, and any while this voter has none, are not.
+#[test]
+fn only_a_heard_voter_of_another_config_hash_is_configured_otherwise() {
+    let mut cs = mesh(3);
+    cs[0].set_config_hash([7; 32]);
+    cs[1].set_config_hash([7; 32]);
+    cs[2].set_config_hash([9; 32]);
+    assert!(!cs[0].other_config(3), "not heard");
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!cs[0].other_config(2));
+    assert!(cs[0].other_config(3));
+    let mut unset = mesh(2);
+    unset[1].set_config_hash([9; 32]);
+    rounds(&mut unset, 0, 20 * MS, &[]);
+    assert!(!unset[0].other_config(2), "no config hash of its own");
+    let mut none = mesh(2);
+    none[0].set_config_hash([7; 32]);
+    rounds(&mut none, 0, 20 * MS, &[]);
+    assert!(none[0].other_config(2), "an engine reporting none");
+    let mut witnessed = mesh(3);
+    witnessed[0].set_config_hash([7; 32]);
+    witnessed[2] = Contact::new(3, Role::Witness, T);
+    witnessed[2].set_config(config(&[&[1, 2, 3]]), &[]);
+    rounds(&mut witnessed, 0, 20 * MS, &[]);
+    assert!(!witnessed[0].other_config(3), "a witness reports none");
+}
+
+// A leader asked to swap a slot's later incarnation in before it heard
+// that incarnation's report waits for it: only the report says whether
+// the incarnation is configured as the leader is.
+#[test]
+fn a_later_incarnation_is_swappable_once_heard_with_the_leaders_hash() {
+    let mut cs = mesh(3);
+    cs[0].set_config_hash([7; 32]);
+    cs[1].set_config_hash([7; 32]);
+    cs[2].set_config_hash([9; 32]);
+    assert!(!cs[0].swappable(2), "not heard yet");
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].swappable(2));
+    assert!(!cs[0].swappable(3), "another config hash");
+    let mut witnessed = mesh(3);
+    witnessed[0].set_config_hash([7; 32]);
+    witnessed[2] = Contact::new(3, Role::Witness, T);
+    witnessed[2].set_config(config(&[&[1, 2, 3]]), &[]);
+    rounds(&mut witnessed, 0, 20 * MS, &[]);
+    assert!(witnessed[0].swappable(3), "a witness");
+}
+
+const VIDEO: crate::baseline::Splice = crate::baseline::Splice {
+    output: 0,
+    rate: match mfdk_time::Rate::new(50, 1) {
+        Some(r) => r,
+        None => panic!(),
+    },
+    ticks: 1,
+};
+
+// A named baseline that withholds from the naming's apply point, or
+// has not processed its first unit from P once a counted replica
+// processed past its start bound, is stalled; one that commits is
+// not. P is the first grain at or after the apply point, here 20 ms
+// for a naming at 10 ms, so the bound is 40 + D + w + L = 98 ms.
+#[test]
+fn a_baseline_committing_nothing_past_its_start_bound_is_stalled() {
+    const AT: u64 = 10 * MS;
+    let math = mfdk_time::Harness;
+    let lead = 40 * MS;
+    let bound = 40 * MS + T.d + T.w + lead;
+    let current = |c: &Contact, now| c.current(&math, &[VIDEO], lead, now).unwrap();
+    let named_set = || {
+        let mut cs = mesh(3);
+        for c in &mut cs {
+            c.set_built(true, false);
+            c.follow(Change::Committed(&keyed(&[2, 1, 3], 1, AT)), 0);
+        }
+        cs
+    };
+    let mut cs = named_set();
+    cs[1].set_processed(Some(bound - 1), None);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    let (named, silent, stalled) = current(&cs[0], 20 * MS);
+    assert_eq!(
+        (named.order, silent, stalled),
+        (vec![2, 1, 3], false, false)
+    );
+    // The baseline withdrew at the apply point: withheld for a cause.
+    cs[1].withdraw(AT);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(current(&cs[0], 40 * MS).2);
+    // The leader processed past the start bound while the baseline
+    // processed nothing; the apply point plus one unit, D, w and L
+    // is not the bound.
+    let mut cs = named_set();
+    cs[0].set_processed(Some(AT + 20 * MS + T.d + T.w + lead), None);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!current(&cs[0], 20 * MS).2);
+    cs[0].set_processed(Some(bound), None);
+    assert!(current(&cs[0], 20 * MS).2);
+    // A baseline whose ticks stopped before P while it still reports
+    // does not count as committing.
+    cs[1].set_processed(Some(AT), None);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(current(&cs[0], 40 * MS).2, "stuck");
+    cs[1].set_processed(Some(bound), None);
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert!(!current(&cs[0], 60 * MS).2, "it commits");
+    let candidates = cs[0].candidates(60 * MS);
+    assert_eq!(
+        candidates.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert!(candidates[1].committing && !candidates[2].committing);
+}
+
+// The start bound lapses on any counted replica's processed end,
+// whatever its clock: with every clock unverified, so that nobody
+// commits, the baseline still stalls.
+#[test]
+fn a_start_bound_lapses_with_every_clock_unverified() {
+    const AT: u64 = 10 * MS;
+    let math = mfdk_time::Harness;
+    let lead = 40 * MS;
+    let bound = 40 * MS + T.d + T.w + lead;
+    let mut cs = mesh(3);
+    for c in &mut cs {
+        c.set_built(true, false);
+        c.follow(Change::Committed(&keyed(&[2, 1, 3], 1, AT)), 0);
+    }
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    let unverified = |cs: &mut [Contact], now| {
+        for c in cs.iter_mut() {
+            c.clock_step(now);
+        }
+        round(cs, now + PERIOD, &[]);
+        assert!(cs.iter().all(|c| !c.clock_verified(now + PERIOD)));
+    };
+    let stalled = |c: &Contact, now| c.current(&math, &[VIDEO], lead, now).unwrap().2;
+    cs[2].set_processed(Some(bound - 1), None);
+    unverified(&mut cs, 20 * MS);
+    assert!(!stalled(&cs[0], 20 * MS + PERIOD), "not past the bound");
+    cs[2].set_processed(Some(bound), None);
+    unverified(&mut cs, 30 * MS);
+    assert!(stalled(&cs[0], 30 * MS + PERIOD));
+}
+
+// A committed run naming the baseline's silence counts while its
+// sender is heard and the run reaches P; a run from before P, or the
+// last report of a voter now held silent, renames nothing.
+#[test]
+fn only_a_heard_peers_run_from_p_names_the_baseline_silent() {
+    let math = mfdk_time::Harness;
+    let mut cs = mesh(3);
+    for c in &mut cs {
+        c.follow(Change::Committed(&keyed(&[1, 2, 3], 1, 40 * MS)), 0);
+    }
+    let tick = |index: u64| Tick {
+        output: 0,
+        index,
+        start: index * 20 * MS,
+        end: (index + 1) * 20 * MS,
+        due: (index + 1) * 20 * MS + 10 * MS,
+    };
+    let on_silence_of_1 = || Ids::from_slice(&[1]).unwrap();
+    let silent = |c: &Contact, now| c.current(&math, &[VIDEO], 0, now).unwrap().1;
+    cs[1].set_status(&tick(1), Kind::Committed, 0, 1, on_silence_of_1(), u64::MAX);
+    rounds(&mut cs, 0, 40 * MS, &[]);
+    assert!(!silent(&cs[2], 40 * MS), "tick 1 starts before P");
+    cs[1].set_status(&tick(2), Kind::Committed, 0, 1, on_silence_of_1(), u64::MAX);
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert!(silent(&cs[2], 60 * MS));
+    let gone = [(2, 1), (2, 3), (1, 2), (3, 2)];
+    rounds(&mut cs, 62 * MS, 300 * MS, &gone);
+    assert!(!silent(&cs[2], 300 * MS), "2 departed");
+}
+
+// An engine that processed no tick yet can still apply an entry at any
+// point, and a witness fixes none.
+#[test]
+fn an_engine_that_processed_no_tick_is_past_no_point() {
+    let mut cs = mesh(2);
+    cs[0].set_processed(Some(A), None);
+    round(&mut cs, 0, &[]);
+    assert!(!cs[0].processed_past(A, 0), "2 processed nothing");
+    cs[1].set_processed(Some(A), None);
+    round(&mut cs, PERIOD, &[]);
+    assert!(cs[0].processed_past(A, PERIOD));
+    let witness = Contact::new(3, Role::Witness, T);
+    assert!(!witness.processed_past(0, 0));
+}

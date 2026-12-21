@@ -42,6 +42,8 @@ pub mod secrets;
 pub mod selfcheck;
 pub mod single;
 pub mod start;
+#[cfg(test)]
+mod test_support;
 pub mod verifier;
 
 use std::io::Write;
@@ -731,10 +733,7 @@ struct ClockDomain {
     block_max: u64,
 }
 
-/// The descriptor's one clock domain at the booking's `values`, refused
-/// unless its execution is the entry point's `execution`.
-/// The booking's write-ahead, ns, from its resolved `timing`: `aheadMs`,
-/// none where the booking sets it 0 or not at all.
+/// The configured write-ahead in nanoseconds, zero when absent.
 fn ahead_ns(timing: &Value) -> u64 {
     timing["aheadMs"]
         .as_u64()
@@ -742,6 +741,7 @@ fn ahead_ns(timing: &Value) -> u64 {
         .saturating_mul(1_000_000)
 }
 
+/// Resolves the single clock domain and checks its execution mode against the entry point.
 fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<ClockDomain, Exit> {
     let domains = descriptor["components"][0]["domains"]
         .as_object()
@@ -887,15 +887,16 @@ where
         Some(_) => "lockstep",
     };
     let component = &booking.descriptor["components"][0];
+    let clock = clock_domain(&booking.descriptor, &booking.values, execution)?;
     let ClockDomain {
-        name,
+        ref name,
         rate,
         block,
         depth,
         compute,
         compute_us,
         block_max,
-    } = clock_domain(&booking.descriptor, &booking.values, execution)?;
+    } = clock;
     redundant_unbounded(
         &booking.descriptor,
         booking.replica.as_ref(),
@@ -998,8 +999,7 @@ where
         .filter(|(_, spec)| declared.iter().any(|out| follows(out, spec)))
         .map(|(i, _)| i)
         .collect();
-    let audio = |out: &&Value| out["geometry"].get("channels").is_some();
-    let continuous = declared.iter().any(audio);
+    let continuous = declared.iter().copied().any(audio_output);
     let tau = tick_ns(rate, block);
     let guard = replica::guard(&booking.descriptor);
     // Every output is pending until the lane runs, from before the first
@@ -1222,34 +1222,10 @@ where
         Some(_) => Profile::Replicated,
         None => Profile::Singleton,
     };
-    let mut schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)
-        .map_err(|e| {
-            Exit::refused(match e {
-                ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
-                ScheduleError::Overflow => {
-                    format!("domain {name}: a tick of block {block} does not fit the timeline")
-                }
-            })
-        })?;
-    schedule.allow_raise(raise);
-    // A singleton writes ahead of the clock by the configured aheadMs, within
-    // the declared maximum and fixed for its life; the start check refused
-    // one for a replica.
     let ahead = ahead_ns(&booking.timing);
-    schedule
-        .write_ahead(ahead)
-        .map_err(|_| Exit::refused(format!("domain {name}: write-ahead past the timeline")))?;
+    let mut schedule = clock.schedule(math, continuous, profile, timing, raise, ahead)?;
     obs.write_ahead(ahead);
-    let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
-        .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
-    let discrete: Vec<bool> = declared.iter().map(|out| !audio(out)).collect();
-    // An audio output switches keys on a page boundary, a grain output at
-    // every tick: the fence decides each tick by them, and the leader
-    // names a baseline by them.
-    let splices: Vec<Splice> = (0..)
-        .zip(&discrete)
-        .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
-        .collect();
+    let (tick_rate, discrete, splices) = output_timing(name, rate, block, &declared)?;
     // The leader's copy, which gives each tick's instants: set up as the
     // lane's is, its margin moved to each entry's.
     let led = schedule;
@@ -1627,16 +1603,7 @@ where
                 json!({"tick": i, "first": first}),
             );
         }
-        // What the verifier reads back of each member flow, the lane's order.
-        let verified: Vec<verifier::Output> = outputs
-            .iter()
-            .zip(&booking.outputs)
-            .map(|(o, b)| verifier::Output {
-                flow: o.def.id.clone(),
-                hashed: Hashed::of(&o.def.essence, &component["outputs"][b.entry]),
-                foreign: AtomicBool::new(false),
-            })
-            .collect();
+        let verified = verification_outputs(&outputs, &booking.outputs, component);
         let (fence, decider, catch) = match &replica {
             Some((r, _)) => {
                 let hashed = verified.iter().map(|o| o.hashed).collect();
@@ -2892,6 +2859,84 @@ fn probed(probe: &mut Readiness, ready: bool, majority: bool, booked: bool, now:
     probe.observe(ready && booked, ready && majority, now)
 }
 
+fn audio_output(out: &Value) -> bool {
+    out["geometry"].get("channels").is_some()
+}
+
+fn output_timing(
+    name: &str,
+    rate: Rate,
+    block: u64,
+    declared: &[&Value],
+) -> Result<(Rate, Vec<bool>, Vec<Splice>), Exit> {
+    let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
+        .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
+    let discrete: Vec<bool> = declared.iter().map(|out| !audio_output(out)).collect();
+    // An audio output switches keys on a page boundary, a grain output at
+    // every tick: the fence decides each tick by them, and the leader
+    // names a baseline by them.
+    let splices: Vec<Splice> = (0..)
+        .zip(&discrete)
+        .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
+        .collect();
+    Ok((tick_rate, discrete, splices))
+}
+
+fn verification_outputs(
+    outputs: &[OutputSpec],
+    ports: &[start::Booked],
+    component: &Value,
+) -> Vec<verifier::Output> {
+    // What the verifier reads back of each member flow, the lane's order.
+    outputs
+        .iter()
+        .zip(ports)
+        .map(|(o, b)| verifier::Output {
+            flow: o.def.id.clone(),
+            hashed: Hashed::of(&o.def.essence, &component["outputs"][b.entry]),
+            foreign: AtomicBool::new(false),
+        })
+        .collect()
+}
+
+impl ClockDomain {
+    fn schedule<M: IndexMath>(
+        &self,
+        math: M,
+        continuous: bool,
+        profile: Profile,
+        timing: Timing,
+        raise: u64,
+        ahead: u64,
+    ) -> Result<Schedule<M>, Exit> {
+        let ClockDomain {
+            ref name,
+            rate,
+            block,
+            depth,
+            ..
+        } = *self;
+        let mut schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)
+            .map_err(|e| {
+                Exit::refused(match e {
+                    ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
+                    ScheduleError::Overflow => {
+                        format!("domain {name}: a tick of block {block} does not fit the timeline")
+                    }
+                })
+            })?;
+        schedule.allow_raise(raise);
+        // A singleton writes ahead of the clock by the configured aheadMs, within
+        // the declared maximum and fixed for its life; the start check refused
+        // one for a replica.
+
+        schedule
+            .write_ahead(ahead)
+            .map_err(|_| Exit::refused(format!("domain {name}: write-ahead past the timeline")))?;
+        Ok(schedule)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2938,7 +2983,6 @@ mod tests {
         assert_eq!(ahead_ns(&json!({"aheadMs": most})), most * 1_000_000);
     }
 
-    use mfdk_rt::fault::Record;
     use mfdk_rt::halt::{HaltView, Halts};
     use mfdk_rt::ring::ring;
     use mfdk_time::Harness;
@@ -3196,8 +3240,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
-        let record: &'static Record = Box::leak(Box::new(record));
+        let record = crate::test_support::fault_record(dir.path());
         let view = Arc::new(HaltView::default());
         let (faults, _faults) = ring(4);
         let (skips, _skips) = ring(8);

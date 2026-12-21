@@ -454,8 +454,9 @@ fn child() -> bool {
     let mut single = run(dir);
     let phase = std::env::var(PHASE).unwrap();
     if phase.starts_with("crash") {
-        assert_eq!(post(single.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
-        assert_eq!(single.params(single.first + 100), 4);
+        let applied = single.set(4);
+        assert_eq!(single.params(applied), 4);
+        assert_eq!(single.params(applied.max(single.first + 100)), 4);
         let at = std::env::var(ABORT).unwrap();
         match phase.as_str() {
             "crash" => post(
@@ -637,8 +638,9 @@ fn a_journal_with_records_makes_a_later_start() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = run(dir.path());
     assert!(first.first_start, "an empty journal is a first start");
-    assert_eq!(post(first.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
-    assert_eq!(first.params(first.first + 60), 4);
+    let applied = first.set(4);
+    assert_eq!(first.params(applied), 4);
+    assert_eq!(first.params(applied.max(first.first + 60)), 4);
     first.end();
     let again = run(dir.path());
     assert!(

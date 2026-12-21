@@ -57,7 +57,7 @@ use crate::fault::InCall;
 use crate::fpenv;
 use crate::lane::{
     self, Commits, Fate, Fence, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop,
-    TickInputs, TickOutputs, Verdict,
+    Verdict,
 };
 use crate::params::{Margins, Take};
 use crate::schedule::{Next, Profile, Schedule};
@@ -493,25 +493,12 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         } else {
             lane.place()
         };
-        lane.commit_inputs(tick);
-        let Take::Params(params) = lane.params.take(tick) else {
-            unreachable!("params covering the tick");
-        };
-        let inputs = TickInputs(&lane.inputs);
-        let mut outputs = TickOutputs {
-            outputs: &lane.outputs,
-            scratch: &mut lane.scratch,
-            tick,
-            place,
-        };
-        let mut t =
-            Tick::new(range, times.start, &inputs, &mut outputs).with_members(&lane.members);
-        if let Some(records) = lane.records.as_deref() {
-            t = t.with_records(records);
-        }
-        let mode = fpenv::is_set();
-        let call = self.enter.as_mut().map(|e| e.enter(times.start));
-        let result = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)));
+        let (mode, call, result) = lane.with_tick(tick, range, times.start, place, |t, params| {
+            let mode = fpenv::is_set();
+            let call = self.enter.as_mut().map(|e| e.enter(times.start));
+            let result = catch_unwind(AssertUnwindSafe(|| process(t, params)));
+            (mode, call, result)
+        });
         // Recorded as a fatal signal is, so the restart halts here.
         if let (Err(_), Some(call)) = (&result, &call)
             && let Err(e) = call.write()

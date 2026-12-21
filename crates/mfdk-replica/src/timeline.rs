@@ -797,35 +797,7 @@ impl Commands {
             self.pending.extend(due.drain(k..));
             slot
         });
-        // A cancel past the faulted command stays, with its target.
-        for ((slot, cancel), target) in cancels {
-            if faulted.is_some_and(|f| slot > f) {
-                self.pending.insert(slot, cancel);
-                self.pending.extend(target);
-            } else if let Some((at, t)) = target {
-                let restamps = self.restamps.remove(&(at.1, at.2));
-                // A target admitted before this replica's state was
-                // installed has no record here: it is kept from its
-                // envelope, its lead and lateness unknown.
-                if self.record_of(t.id).is_none() {
-                    let stamp = Stamp {
-                        apply_at: at.0,
-                        floor: 0,
-                        lead: 0,
-                        late_by: 0,
-                        term: 0,
-                    };
-                    self.remember(at.1, &t, &stamp);
-                    if let Some(r) = self.records.get_mut(&t.id) {
-                        r.restamps = restamps.unwrap_or(0).into();
-                    }
-                }
-                self.settle((cancel.id, Settled::Applied));
-                self.outcome((at.1, t.id, Admitted::Refused("cancelled")));
-            } else {
-                self.outcome((slot.1, cancel.id, Admitted::Refused("too_late")));
-            }
-        }
+        self.settle_cancels(cancels, faulted);
         let changed = self.changed;
         let replaced = state.is_some();
         let before = match state {
@@ -876,6 +848,37 @@ impl Commands {
         self.through = self.through.max(through);
         self.observed.prune(self.through);
         Some(due)
+    }
+    fn settle_cancels(&mut self, cancels: Vec<Cancel>, faulted: Option<Slot>) {
+        // A cancel past the faulted command stays, with its target.
+        for ((slot, cancel), target) in cancels {
+            if faulted.is_some_and(|f| slot > f) {
+                self.pending.insert(slot, cancel);
+                self.pending.extend(target);
+            } else if let Some((at, t)) = target {
+                let restamps = self.restamps.remove(&(at.1, at.2));
+                // A target admitted before this replica's state was
+                // installed has no record here: it is kept from its
+                // envelope, its lead and lateness unknown.
+                if self.record_of(t.id).is_none() {
+                    let stamp = Stamp {
+                        apply_at: at.0,
+                        floor: 0,
+                        lead: 0,
+                        late_by: 0,
+                        term: 0,
+                    };
+                    self.remember(at.1, &t, &stamp);
+                    if let Some(r) = self.records.get_mut(&t.id) {
+                        r.restamps = restamps.unwrap_or(0).into();
+                    }
+                }
+                self.settle((cancel.id, Settled::Applied));
+                self.outcome((at.1, t.id, Admitted::Refused("cancelled")));
+            } else {
+                self.outcome((slot.1, cancel.id, Admitted::Refused("too_late")));
+            }
+        }
     }
 
     /// Takes out and records in one call, with `reduce` applying the
@@ -1652,7 +1655,7 @@ pub(crate) mod tests {
     use openraft::CommittedLeaderId;
 
     use super::*;
-    use crate::entry::{Idem, Late, Principal, Receipt, Stamp, Void, When};
+    use crate::entry::{Stamp, Void, When};
 
     const S: u64 = 1_000_000_000;
 
@@ -1661,24 +1664,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn command(id: u8, key: Option<&str>, apply_at: u64) -> (Envelope, Stamp) {
-        let envelope = Envelope {
-            id: CommandId([id; 16]),
-            idem: key.map(|k| Idem {
-                iss: "iss".into(),
-                sub: "sub".into(),
-                key: k.into(),
-                payload: [0; 32],
-            }),
-            principal: Principal::default(),
-            name: "cut".into(),
-            digest: [1; 32],
-            args: vec![id],
-            requested: When::Immediate,
-            late: Late::Earliest,
-            expires: None,
-            preempt: false,
-            received: Receipt { replica: 1, tai: 0 },
-        };
+        let mut envelope = crate::admission::tests::envelope(id, key, 0);
+        envelope.args = vec![id];
         let stamp = Stamp {
             apply_at,
             floor: S,
@@ -2536,7 +2523,7 @@ pub(crate) mod tests {
         c.apply(at(index), Some(&verdict)).unwrap();
     }
 
-    fn ids(due: &[(Slot, Envelope)]) -> Vec<u8> {
+    pub(crate) fn ids(due: &[(Slot, Envelope)]) -> Vec<u8> {
         due.iter().map(|(_, e)| e.id.0[0]).collect()
     }
 

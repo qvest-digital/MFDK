@@ -242,8 +242,7 @@ mod tests {
     #[test]
     fn a_panic_halts_processing_at_its_tick_until_the_commands_resume_it() {
         let dir = tempfile::tempdir().unwrap();
-        let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
-        let record: &'static Record = Box::leak(Box::new(record));
+        let record = crate::test_support::fault_record(dir.path());
         let view = Arc::new(HaltView::default());
         let (tx, mut rx) = ring(4);
         let (skip, mut skips) = ring(8);

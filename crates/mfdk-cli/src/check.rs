@@ -110,11 +110,7 @@ impl Options {
         let mut merge = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            let mut value = || {
-                args.next()
-                    .cloned()
-                    .ok_or_else(|| format!("{arg} takes a value"))
-            };
+            let mut value = || crate::option_value(arg, &mut args);
             match arg.as_str() {
                 "--require" => {
                     let name = value()?;

@@ -3484,22 +3484,16 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio_tungstenite::tungstenite::Message;
 
-    let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
-    let ty = from_vocabulary(&common::state_type(), &serde_json::Map::new()).unwrap();
-    let states = [json!({"value": 5}), json!({"value": 5, "hidden": 1})];
-    let states = states.map(|s| codec::encode(&ty, &s).unwrap());
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
     // A stream past its hello, whose replica's pings a task of its own
     // answers, so it stays open however long the test takes between
     // reads: what it sends, and what it received.
     type Stream = (UnboundedSender<Value>, UnboundedReceiver<Value>);
-    let open = |r: &Replica, resume: Option<&str>, topics: &[&str]| -> Stream {
+    fn open_stream(
+        runtime: &tokio::runtime::Runtime,
+        r: &Replica,
+        resume: Option<&str>,
+        topics: &[&str],
+    ) -> Stream {
         let addr = r.api.unwrap();
         let ws = runtime.block_on(async {
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -3536,6 +3530,20 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         }
         out.send(hello).unwrap();
         (out, received)
+    }
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let ty = from_vocabulary(&common::state_type(), &serde_json::Map::new()).unwrap();
+    let states = [json!({"value": 5}), json!({"value": 5, "hidden": 1})];
+    let states = states.map(|s| codec::encode(&ty, &s).unwrap());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let open = |r: &Replica, resume: Option<&str>, topics: &[&str]| {
+        open_stream(&runtime, r, resume, topics)
     };
     let next = |ws: &mut Stream| {
         let message = runtime.block_on(async { tokio::time::timeout(STUCK, ws.1.recv()).await });

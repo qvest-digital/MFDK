@@ -45,3 +45,16 @@ fn main() -> ExitCode {
         }
     }
 }
+
+fn option_value(arg: &str, args: &mut std::slice::Iter<'_, String>) -> Result<String, String> {
+    args.next()
+        .cloned()
+        .ok_or_else(|| format!("{arg} takes a value"))
+}
+fn all_arches(value: &str) -> Result<bool, String> {
+    match value {
+        "all" => Ok(true),
+        "host" => Ok(false),
+        other => Err(format!("--arch is host or all, not {other}")),
+    }
+}

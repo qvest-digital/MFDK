@@ -670,30 +670,7 @@ impl Setup {
             .ok_or_else(|| Error::Describe("the state has no maxBytes".into()))?;
         let stateless = component["state"]["class"] == "stateless";
 
-        // The booked ports: each literal port, and the members given for
-        // each family, resolved as the runtime resolves a booking's.
-        let mut booked: [Vec<&str>; 2] = Default::default();
-        for (side, ports) in booked.iter_mut().zip(["inputs", "outputs"]) {
-            for port in component[ports].as_array().into_iter().flatten() {
-                let name = port["name"].as_str().unwrap_or_default();
-                match port.get("namePattern") {
-                    None => side.push(name),
-                    Some(_) => {
-                        side.extend(given.get(name).into_iter().flatten().map(String::as_str))
-                    }
-                }
-            }
-        }
-        let members = resolve(&descriptor, &values, &booked[0], &booked[1])
-            .map_err(|e| Error::Describe(format!("members: {e}")))?;
-        for (family, names) in given {
-            let got = members.inputs.get(family).or(members.outputs.get(family));
-            if !got.is_some_and(|got| names.iter().all(|n| got.contains(n))) {
-                return Err(Error::Describe(format!(
-                    "members of {family}: not a family, or a name it does not take"
-                )));
-            }
-        }
+        let members = resolve_members(&descriptor, &values, given)?;
         let expand = |port: &Value, members: &Members| match port.get("namePattern") {
             None => vec![port["name"].as_str().unwrap_or_default().to_owned()],
             Some(_) => members
@@ -838,9 +815,7 @@ impl Setup {
         {
             return Err(Error::UnknownInput(unknown.clone()));
         }
-        // The function's own handle for the domain compares by name; the
-        // harness needs one name that lives as long.
-        let domain = Domain::new(Box::leak(name.clone().into_boxed_str()));
+        let domain = Domain::new(domain_name(name));
         Ok(Setup {
             domain,
             rate,
@@ -1094,9 +1069,62 @@ pub(crate) fn config_of<F: Component>(value: &Value) -> Result<F::Config, String
     F::Config::decode(&bytes).map_err(|e| e.to_string())
 }
 
+fn resolve_members(
+    descriptor: &Value,
+    values: &Value,
+    given: &BTreeMap<String, Vec<String>>,
+) -> Result<Families, Error> {
+    // Resolve literal ports and the supplied members of each family.
+    let component = &descriptor["components"][0];
+    let mut names_by_side: [Vec<&str>; 2] = Default::default();
+    for (side, ports) in names_by_side.iter_mut().zip(["inputs", "outputs"]) {
+        for port in component[ports].as_array().into_iter().flatten() {
+            let name = port["name"].as_str().unwrap_or_default();
+            match port.get("namePattern") {
+                None => side.push(name),
+                Some(_) => side.extend(given.get(name).into_iter().flatten().map(String::as_str)),
+            }
+        }
+    }
+    let members = resolve(descriptor, values, &names_by_side[0], &names_by_side[1])
+        .map_err(|e| Error::Describe(format!("members: {e}")))?;
+    for (family, names) in given {
+        let got = members.inputs.get(family).or(members.outputs.get(family));
+        if !got.is_some_and(|got| names.iter().all(|n| got.contains(n))) {
+            return Err(Error::Describe(format!(
+                "members of {family}: not a family, or a name it does not take"
+            )));
+        }
+    }
+    Ok(members)
+}
+
+fn domain_name(name: &str) -> &'static str {
+    // Domain needs a static name. Reuse it across harness runs.
+    static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut names = NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = names.get(name) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(kept);
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_runs_share_the_domain_name() {
+        let a = domain_name("video");
+        let b = domain_name(&String::from("video"));
+        assert!(std::ptr::eq(a, b));
+        assert_eq!(domain_name("audio"), "audio");
+    }
 
     // A cut lends each channel in two fragments, neither empty, as a live
     // read that wraps lends them; no cut, or one sample, lends it whole.

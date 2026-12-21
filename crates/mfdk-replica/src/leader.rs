@@ -406,34 +406,16 @@ impl Leader {
         let faults = contact.faults(now);
         let placed = placed(log);
         let mut entries = Vec::new();
-        // A decision in this leader's log, committed or not, or handed to
-        // it, is not made again; one never handed is. A second decision on
-        // one entry would read its moved commands as taken out here.
-        let mut decided: BTreeSet<u64> = log
-            .iter()
-            .filter_map(|(_, e)| match e.body {
-                Body::Decide { index, .. } => Some(index),
-                _ => None,
-            })
-            .collect();
-        self.handed.retain(|i| !decided.contains(i));
-        decided.extend(&self.handed);
+        let decided = self.decided_indices(log);
         'entries: for &index in unresolved.difference(&decided) {
             // A fault Void stands where some voter took it in time, or at or
             // past the restamp point, and is restamped once none can take
             // it in time. It has no envelope and nothing supersedes it, so
             // it is never voided, however often it was late.
             if let Some((a_v, count)) = commands.void_at(index) {
-                let verdict = if contact.applied_by_some(index, a_v, now) || a_v >= restamp_at {
-                    Verdict::Stands
-                } else if let Some(apply_ns) = void_at
-                    && contact.processed_or_holding(index, a_v, now)
-                {
-                    Verdict::Restamp {
-                        apply_ns,
-                        count: count.saturating_add(1),
-                    }
-                } else {
+                let Some(verdict) =
+                    void_verdict(contact, index, (a_v, count), now, restamp_at, void_at)
+                else {
                     continue;
                 };
                 entries.push(Entry {
@@ -527,6 +509,21 @@ impl Leader {
         entries
     }
 
+    fn decided_indices(&mut self, log: &[(u64, Entry)]) -> BTreeSet<u64> {
+        // A decision in this leader's log, committed or not, or handed to
+        // it, is not made again; one never handed is. A second decision on
+        // one entry would read its moved commands as taken out here.
+        let mut decided: BTreeSet<u64> = log
+            .iter()
+            .filter_map(|(_, e)| match e.body {
+                Body::Decide { index, .. } => Some(index),
+                _ => None,
+            })
+            .collect();
+        self.handed.retain(|i| !decided.contains(i));
+        decided.extend(&self.handed);
+        decided
+    }
     /// Decides, at `now`, each command a fault falls on that an engine
     /// voter counted at `now` reports ([`Contact::faults`]): one
     /// [`Body::FaultVerdict`] each, for the caller to append, by
@@ -1080,6 +1077,28 @@ fn void_stamp(stamp: Stamp, e: u64) -> Option<u64> {
     (stamp.apply_at.saturating_add(1) >= e.saturating_add(stamp.lead)).then_some(stamp.apply_at)
 }
 
+fn void_verdict(
+    contact: &Contact,
+    index: u64,
+    (a_v, count): (u64, u8),
+    now: u64,
+    restamp_at: u64,
+    void_at: Option<u64>,
+) -> Option<Verdict> {
+    let verdict = if contact.applied_by_some(index, a_v, now) || a_v >= restamp_at {
+        Verdict::Stands
+    } else if let Some(apply_ns) = void_at
+        && contact.processed_or_holding(index, a_v, now)
+    {
+        Verdict::Restamp {
+            apply_ns,
+            count: count.saturating_add(1),
+        }
+    } else {
+        return None;
+    };
+    Some(verdict)
+}
 #[cfg(test)]
 mod tests {
     use mfdk_time::{Harness, Rate};
@@ -1087,7 +1106,7 @@ mod tests {
     use super::*;
     use crate::admission::RETENTION;
     use crate::contact::Timing;
-    use crate::entry::{Idem, Late, MAX_ENTRY, Principal, Receipt, When};
+    use crate::entry::{Late, MAX_ENTRY, When};
     use crate::report::Role;
 
     const MS: u64 = 1_000_000;
@@ -1133,27 +1152,10 @@ mod tests {
     }
 
     fn envelope(id: u8, key: Option<&str>, received: u64, args: usize) -> Envelope {
-        Envelope {
-            id: CommandId([id; 16]),
-            idem: key.map(|k| Idem {
-                iss: "iss".into(),
-                sub: "sub".into(),
-                key: k.into(),
-                payload: [0; 32],
-            }),
-            principal: Principal::default(),
-            name: "cut".into(),
-            digest: [1; 32],
-            args: vec![0; args],
-            requested: When::Immediate,
-            late: Late::Earliest,
-            expires: None,
-            preempt: false,
-            received: Receipt {
-                replica: 1,
-                tai: received,
-            },
-        }
+        let mut e = crate::admission::tests::envelope(id, key, 0);
+        e.args = vec![0; args];
+        e.received.tai = received;
+        e
     }
 
     const CUT: &[(String, CommandDigest)] = &[];
@@ -1187,15 +1189,8 @@ mod tests {
             fingerprint: 1,
             whole: true,
         };
-        let exchange = |cs: &mut Vec<Contact>, now| {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
-        };
+        let exchange =
+            |cs: &mut Vec<Contact>, now| crate::contact::departures::exchange(cs, now, &[]);
         cs[0].record_unit(unit(5));
         cs[1].record_unit(unit(5));
         exchange(&mut cs, NOW);
@@ -1418,13 +1413,7 @@ mod tests {
             })
             .collect();
         for now in (NOW..=NOW + 10 * MS).step_by(crate::contact::PERIOD as usize) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
         }
         cs
     }
@@ -2237,13 +2226,7 @@ mod tests {
                 c.set_inputs(records);
             }
             for now in (from..from + 60 * MS).step_by(period) {
-                let mut sent = Vec::new();
-                for c in cs.iter_mut() {
-                    c.period(now, |to, r| sent.push((to, r.clone())));
-                }
-                for (to, r) in sent {
-                    cs[to as usize - 1].fold(&r, now, now);
-                }
+                crate::contact::departures::exchange(cs, now, &[]);
                 let passes: Passes<'_> = &|_, _, d| d != "B";
                 let followed = (2, 20 * MS, &[0, 1][..], passes);
                 for e in l.inputs(
@@ -2734,13 +2717,7 @@ mod tests {
         cs[2].depart(Some(Class::Roll), true);
         let at = NOW + 20 * MS;
         for now in (NOW + 12 * MS..=at).step_by(crate::contact::PERIOD as usize) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
         }
         let mut l = leader();
         let entries = l.depart(&Harness, &mut cs[0], 1, at);
@@ -2781,13 +2758,7 @@ mod tests {
         let mut entered = Vec::new();
         let period = crate::contact::PERIOD as usize;
         for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
             for e in l.inputs(
                 &Harness,
                 &mut cs[0],
@@ -2939,13 +2910,7 @@ mod tests {
                 if now == NOW + 150 * MS {
                     cs[0].note_commit(LogId::new(CommittedLeaderId::new(1, 1), 1));
                 }
-                let mut sent = Vec::new();
-                for c in cs.iter_mut() {
-                    c.period(now, |to, r| sent.push((to, r.clone())));
-                }
-                for (to, r) in sent {
-                    cs[to as usize - 1].fold(&r, now, now);
-                }
+                crate::contact::departures::exchange(&mut cs, now, &[]);
                 // Until 100 ms on, this replica reads another flow.
                 let own = |_, _| (now >= NOW + 100 * MS).then(|| "def".to_string());
                 for e in l.inputs(
@@ -3011,13 +2976,7 @@ mod tests {
         let mut entered = Vec::new();
         let period = crate::contact::PERIOD as usize;
         for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
             let own = |_, _| Some("def".to_string());
             for e in l.inputs(
                 &Harness,

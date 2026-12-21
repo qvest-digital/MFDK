@@ -369,10 +369,10 @@ impl Open<'_, '_> {
 mod tests {
     use std::cell::Cell;
     use std::ffi::CString;
-    use std::path::PathBuf;
+
     use std::sync::mpsc;
     use std::time::{Instant, SystemTime};
-    use std::{env, fs, ptr};
+    use std::{fs, ptr};
 
     use mfdk_describe::describe::Fill;
     use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
@@ -383,32 +383,7 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
-    fn libmxl() -> Libmxl {
-        let runtime = env::var_os("MFDK_DOMAIN_RUNTIME").expect("a runtime prefix");
-        // SAFETY: the path names libmxl, whose initialisers need nothing
-        // from the caller.
-        unsafe { Libmxl::new(PathBuf::from(runtime).join("lib/libmxl.so.1")) }.unwrap()
-    }
-
-    /// A domain directory of the test's own, removed when dropped.
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn new(name: &str) -> Self {
-            let id = std::process::id();
-            let dir = PathBuf::from(format!("/dev/shm/mfdk-arrivals-{id}-{name}"));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Dir(dir)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
+    use crate::test_support::{Dir, libmxl};
     /// Sets the stop when dropped, so that a failed check ends the
     /// observer and its scope joins it.
     struct Stop<'a>(&'a AtomicBool);
@@ -545,7 +520,7 @@ mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn a_video_grain_is_timed_by_the_write_that_completes_it() {
         let libmxl = libmxl();
-        let dir = Dir::new("slices");
+        let dir = Dir::new("arrivals", "slices");
         let rate = Rate::new(50, 1).unwrap();
         let flow = def(0, rate, video());
         let upstream = Upstream::new(&libmxl, &dir.0, &flow);
@@ -590,7 +565,7 @@ mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn a_grain_written_before_its_end_is_timed_below_zero() {
         let libmxl = libmxl();
-        let dir = Dir::new("ahead");
+        let dir = Dir::new("arrivals", "ahead");
         let rate = Rate::new(50, 1).unwrap();
         let flow = def(0, rate, video());
         let upstream = Upstream::new(&libmxl, &dir.0, &flow);
@@ -630,7 +605,7 @@ mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn an_input_is_seen_with_its_flow_and_readable_while_it_arrives() {
         let libmxl = libmxl();
-        let dir = Dir::new("seen");
+        let dir = Dir::new("arrivals", "seen");
         let rate = Rate::new(10, 1).unwrap();
         let flow = def(0, rate, Essence::Data { max_bytes: 16 });
         let absent = def(1, rate, Essence::Data { max_bytes: 16 });
@@ -679,7 +654,7 @@ mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn a_partial_head_grain_is_read_again_only_after_a_write() {
         let libmxl = libmxl();
-        let dir = Dir::new("partial");
+        let dir = Dir::new("arrivals", "partial");
         let rate = Rate::new(50, 1).unwrap();
         let flow = def(0, rate, video());
         let upstream = Upstream::new(&libmxl, &dir.0, &flow);
@@ -720,7 +695,7 @@ mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn every_index_the_head_passed_is_timed() {
         let libmxl = libmxl();
-        let dir = Dir::new("burst");
+        let dir = Dir::new("arrivals", "burst");
         let (rate, samples) = (Rate::new(50, 1).unwrap(), Rate::new(48_000, 1).unwrap());
         let data = def(0, rate, Essence::Data { max_bytes: 16 });
         let audio = def(1, samples, Essence::Audio { channels: 1 });
@@ -782,7 +757,7 @@ mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn audio_is_never_timed_before_it_was_readable() {
         let libmxl = libmxl();
-        let dir = Dir::new("clock");
+        let dir = Dir::new("arrivals", "clock");
         let (rate, samples) = (Rate::new(50, 1).unwrap(), Rate::new(48_000, 1).unwrap());
         let audio = def(0, samples, Essence::Audio { channels: 1 });
         let writers = Domain::open(&libmxl, &dir.0).unwrap();
@@ -832,7 +807,7 @@ mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn a_recreated_input_is_reopened_by_the_lane_and_the_observer() {
         let libmxl = libmxl();
-        let dir = Dir::new("recreated");
+        let dir = Dir::new("arrivals", "recreated");
         let rate = Rate::new(50, 1).unwrap();
         let flow = def(0, rate, Essence::Data { max_bytes: 16 });
         let input = spec(&flow, Format::Data);

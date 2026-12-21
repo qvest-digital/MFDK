@@ -2550,54 +2550,7 @@ impl Describe {
         }
         once("/auth/roles", roles.iter().copied())?;
         put("auth", json!({"roles": roles}));
-        let flavour = self.image_flavour.as_deref().unwrap_or("base");
-        name("/image/flavour", flavour)?;
-        put("image", json!({"flavour": flavour}));
-        let platforms = match &self.platforms {
-            None => json!({"values": ["linux/amd64", "linux/arm64"]}),
-            Some((values, reason)) => {
-                if values.is_empty() {
-                    return Err(DescribeError::new("/platforms/values", "no platform"));
-                }
-                once("/platforms/values", values.iter().map(|p| p.name()))?;
-                if values.len() == 2 {
-                    return Err(DescribeError::new(
-                        "/platforms/values",
-                        "both platforms are the default, not a narrowing",
-                    ));
-                }
-                if reason.trim().is_empty() {
-                    return Err(DescribeError::new(
-                        "/platforms/reason",
-                        "a narrowing needs a reason",
-                    ));
-                }
-                let mut values = values.clone();
-                values.sort();
-                let values: Vec<_> = values.into_iter().map(Platform::name).collect();
-                json!({"values": values, "reason": reason})
-            }
-        };
-        put("platforms", platforms);
-        if !self.cpu_baselines.is_empty() {
-            let mut baselines = Map::new();
-            for (platform, baseline, reason) in &self.cpu_baselines {
-                let at = format!("/cpuBaseline/{}", platform.arch());
-                if baselines.contains_key(platform.arch()) {
-                    return Err(DescribeError::new(at, "a second baseline for the platform"));
-                }
-                name(&format!("{at}/baseline"), baseline)?;
-                if reason.trim().is_empty() {
-                    return Err(DescribeError::new(
-                        format!("{at}/reason"),
-                        "a raised baseline needs a reason",
-                    ));
-                }
-                let entry = json!({"baseline": baseline, "reason": reason});
-                baselines.insert(platform.arch().to_owned(), entry);
-            }
-            put("cpuBaseline", Value::Object(baselines));
-        }
+        self.image_keys(&mut put)?;
         let mut secrets = Vec::new();
         for (i, (secret, keys)) in self.secrets.iter().enumerate() {
             let at = format!("/secrets/{i}");
@@ -2735,6 +2688,57 @@ impl Describe {
             put("referenceEssence", output.into());
         }
         Ok(keys)
+    }
+    fn image_keys(&self, put: &mut impl FnMut(&str, Value)) -> Result<(), DescribeError> {
+        let flavour = self.image_flavour.as_deref().unwrap_or("base");
+        name("/image/flavour", flavour)?;
+        put("image", json!({"flavour": flavour}));
+        let platforms = match &self.platforms {
+            None => json!({"values": ["linux/amd64", "linux/arm64"]}),
+            Some((values, reason)) => {
+                if values.is_empty() {
+                    return Err(DescribeError::new("/platforms/values", "no platform"));
+                }
+                once("/platforms/values", values.iter().map(|p| p.name()))?;
+                if values.len() == 2 {
+                    return Err(DescribeError::new(
+                        "/platforms/values",
+                        "both platforms are the default, not a narrowing",
+                    ));
+                }
+                if reason.trim().is_empty() {
+                    return Err(DescribeError::new(
+                        "/platforms/reason",
+                        "a narrowing needs a reason",
+                    ));
+                }
+                let mut values = values.clone();
+                values.sort();
+                let values: Vec<_> = values.into_iter().map(Platform::name).collect();
+                json!({"values": values, "reason": reason})
+            }
+        };
+        put("platforms", platforms);
+        if !self.cpu_baselines.is_empty() {
+            let mut baselines = Map::new();
+            for (platform, baseline, reason) in &self.cpu_baselines {
+                let at = format!("/cpuBaseline/{}", platform.arch());
+                if baselines.contains_key(platform.arch()) {
+                    return Err(DescribeError::new(at, "a second baseline for the platform"));
+                }
+                name(&format!("{at}/baseline"), baseline)?;
+                if reason.trim().is_empty() {
+                    return Err(DescribeError::new(
+                        format!("{at}/reason"),
+                        "a raised baseline needs a reason",
+                    ));
+                }
+                let entry = json!({"baseline": baseline, "reason": reason});
+                baselines.insert(platform.arch().to_owned(), entry);
+            }
+            put("cpuBaseline", Value::Object(baselines));
+        }
+        Ok(())
     }
 
     /// Refuses a port name declared twice in one direction: a claim's

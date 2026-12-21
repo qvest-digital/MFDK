@@ -398,7 +398,10 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     // remote, and its rows are the local main's.
     ok(mfdk(&dir, &config).args(["bless", "--dry-run", "--arch", "host"]));
 
-    // The runner the bless built, booked as the chart books a singleton.
+    run_singleton(&dir);
+}
+
+fn run_singleton(dir: &Path) {
     let bin = target()
         .join(Platform::host().triple)
         .join("release")

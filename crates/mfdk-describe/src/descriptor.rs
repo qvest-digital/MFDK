@@ -49,51 +49,8 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         .take();
 
     // A field of the state is a member of `struct` in the state's type.
-    let state_fields = "/components/0/state/type/struct";
-    let state = F::State::ty();
-    state.validate_state().map_err(vocab(state_fields))?;
-    let state_struct = match &state {
-        Type::Named { ty, .. } => ty,
-        other => other,
-    };
-    let mut state_entry = d.state_entry()?;
-    if d.state_class == StateClass::Unbounded && !F::mfdk_snapshot() {
-        return Err(DescribeError::new(
-            "/components/0/state/class",
-            "an unbounded component's type derives mfdk::Snapshot: a donor copies its \
-             signal state to a joiner by it",
-        ));
-    }
-    state_entry["type"] = state_struct
-        .vocabulary_refs(Docs::Include, &mut types)
-        .map_err(vocab(state_fields))?;
-    let Some(version) = <F::State as State>::mfdk_version() else {
-        return Err(DescribeError::new(
-            "/components/0/state",
-            "the state type needs #[mfdk(version = N)]",
-        ));
-    };
-    state_entry["version"] = version.into();
-    default_state_decodes::<F::State>()?;
-
-    let mut commands = Map::new();
-    for command in F::Command::commands() {
-        let at = format!("/components/0/commands/{}", escape_pointer(&command.name));
-        if command.keys.is_empty() {
-            return Err(DescribeError::new(
-                format!("{at}/keys"),
-                "a command names at least one key it writes",
-            ));
-        }
-        let mut entry = command
-            .entry(Docs::Include)
-            .map_err(vocab(&format!("{at}/args")))?;
-        entry["digest"] = key::command_digest(&command)
-            .map_err(vocab(&format!("{at}/args")))?
-            .into();
-        commands.insert(command.name, entry);
-    }
-
+    let state_entry = state_schema::<F>(&d, &mut types)?;
+    let commands = command_schema::<F>()?;
     let (profile, replicas) = d.render_profile()?;
     let redundant = d.profile_decl().redundant();
     let mut domains = Map::new();
@@ -987,6 +944,58 @@ pub fn assert_current<F: Component>(dir: &str) {
     if let Err(e) = check::<F>(Path::new(dir), bless) {
         panic!("{e}");
     }
+}
+
+fn state_schema<F: Component>(d: &Describe, types: &mut Refs) -> Result<Value, DescribeError> {
+    let state_fields = "/components/0/state/type/struct";
+    let state = F::State::ty();
+    state.validate_state().map_err(vocab(state_fields))?;
+    let state_struct = match &state {
+        Type::Named { ty, .. } => ty,
+        other => other,
+    };
+    let mut state_entry = d.state_entry()?;
+    if d.state_class == StateClass::Unbounded && !F::mfdk_snapshot() {
+        return Err(DescribeError::new(
+            "/components/0/state/class",
+            "an unbounded component's type derives mfdk::Snapshot: a donor copies its \
+             signal state to a joiner by it",
+        ));
+    }
+    state_entry["type"] = state_struct
+        .vocabulary_refs(Docs::Include, types)
+        .map_err(vocab(state_fields))?;
+    let Some(version) = <F::State as State>::mfdk_version() else {
+        return Err(DescribeError::new(
+            "/components/0/state",
+            "the state type needs #[mfdk(version = N)]",
+        ));
+    };
+    state_entry["version"] = version.into();
+    default_state_decodes::<F::State>()?;
+
+    Ok(state_entry)
+}
+fn command_schema<F: Component>() -> Result<Map<String, Value>, DescribeError> {
+    let mut commands = Map::new();
+    for command in F::Command::commands() {
+        let at = format!("/components/0/commands/{}", escape_pointer(&command.name));
+        if command.keys.is_empty() {
+            return Err(DescribeError::new(
+                format!("{at}/keys"),
+                "a command names at least one key it writes",
+            ));
+        }
+        let mut entry = command
+            .entry(Docs::Include)
+            .map_err(vocab(&format!("{at}/args")))?;
+        entry["digest"] = key::command_digest(&command)
+            .map_err(vocab(&format!("{at}/args")))?
+            .into();
+        commands.insert(command.name, entry);
+    }
+
+    Ok(commands)
 }
 
 #[cfg(test)]

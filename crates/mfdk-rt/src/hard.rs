@@ -15,7 +15,7 @@ use mfdk_time::IndexMath;
 
 use crate::clock::{self, Clock};
 use crate::fpenv;
-use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs, TickOutputs};
+use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop};
 use crate::params::Take;
 use crate::schedule::{Next, Profile};
 
@@ -223,24 +223,12 @@ fn compute<P, M: IndexMath>(
         }
         Take::Params(_) => {}
     }
-    lane.commit_inputs(tick);
-    let Take::Params(params) = lane.params.take(tick) else {
-        unreachable!("params covering the tick");
-    };
-    let inputs = TickInputs(&lane.inputs);
-    let mut outputs = TickOutputs {
-        outputs: &lane.outputs,
-        scratch: &mut lane.scratch,
-        tick,
-        place,
-    };
-    let mut t = Tick::new(range, times.start, &inputs, &mut outputs).with_members(&lane.members);
-    if let Some(records) = lane.records.as_deref() {
-        t = t.with_records(records);
-    }
-    let mode = fpenv::is_set();
-    let outcome = catch_unwind(AssertUnwindSafe(|| step.process(tick, &mut t, params)))
-        .map_err(|_| Stop::Fault { tick })?;
+    let (mode, outcome) = lane.with_tick(tick, range, times.start, place, |t, params| {
+        let mode = fpenv::is_set();
+        let outcome = catch_unwind(AssertUnwindSafe(|| step.process(tick, t, params)))
+            .map_err(|_| Stop::Fault { tick })?;
+        Ok((mode, outcome))
+    })?;
     let mode = mode && fpenv::is_set();
     lane.next = tick + 1;
     if unprepared {

@@ -3726,26 +3726,7 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
     let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
     let mut v = started(&ca, &dirs, commands).await;
-    // Advertise only the relay for 3. Joining the server alone would
-    // leave a connection already polling free to read another append.
-    let relay = listener().await;
-    let target = std::mem::replace(&mut v[2].addr, relay.local_addr().unwrap().to_string());
-    let (cut, mut stop) = tokio::sync::oneshot::channel();
-    let forwarding = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            let (mut peer, _) = tokio::select! {
-                _ = &mut stop => break,
-                accepted = relay.accept() => accepted.unwrap(),
-            };
-            let target = target.clone();
-            connections.spawn(async move {
-                let mut voter = TcpStream::connect(target).await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut peer, &mut voter).await;
-            });
-        }
-        connections.shutdown().await;
-    });
+    let (cut, forwarding) = relay_for(&mut v[2].addr).await;
     form(&v).await;
     let addrs: Vec<_> = v.iter().map(|x| x.addr.clone()).collect();
     let contacts = Contacts::start(&v[..3], false).await;
@@ -3961,4 +3942,33 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     for x in v.into_iter().chain([four]) {
         x.stop().await;
     }
+}
+
+async fn relay_for(
+    addr: &mut String,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    // Advertise only the relay for 3. Joining the server alone would
+    // leave a connection already polling free to read another append.
+    let relay = listener().await;
+    let target = std::mem::replace(addr, relay.local_addr().unwrap().to_string());
+    let (cut, mut stop) = tokio::sync::oneshot::channel();
+    let forwarding = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (mut peer, _) = tokio::select! {
+                _ = &mut stop => break,
+                accepted = relay.accept() => accepted.unwrap(),
+            };
+            let target = target.clone();
+            connections.spawn(async move {
+                let mut voter = TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut peer, &mut voter).await;
+            });
+        }
+        connections.shutdown().await;
+    });
+    (cut, forwarding)
 }

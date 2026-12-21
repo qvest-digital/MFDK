@@ -390,46 +390,15 @@ fn page_hash(reader: &Reader<'_, '_>, page: u64) -> Option<u64> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
-    use std::{env, fs};
-
+    use crate::test_support::{Dir, libmxl};
     use mfdk_mxl::flow::FlowDef;
     use mfdk_mxl::member_flow_id;
     use mfdk_time::Mxl;
-    use mxl_sys::Libmxl;
     use serde_json::json;
 
     use super::*;
 
     const SEED: u64 = 0x5eed;
-
-    pub(crate) fn libmxl() -> Libmxl {
-        let runtime = env::var_os("MFDK_DOMAIN_RUNTIME").expect("a runtime prefix");
-        // SAFETY: the path names libmxl, whose initialisers need nothing
-        // from the caller.
-        unsafe { Libmxl::new(PathBuf::from(runtime).join("lib/libmxl.so.1")) }.unwrap()
-    }
-
-    /// An empty domain directory, removed when dropped.
-    pub(crate) struct Dir(pub(crate) PathBuf);
-
-    impl Dir {
-        pub(crate) fn new(name: &str) -> Dir {
-            let dir = PathBuf::from(format!(
-                "/dev/shm/mfdk-verifier-{}-{name}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Dir(dir)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     pub(crate) fn def(slot: u32, rate: Rate, essence: Essence) -> FlowDef {
         FlowDef {
@@ -593,7 +562,7 @@ pub(crate) mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn a_committed_grain_is_hashed_from_its_member_flow() {
         let libmxl = libmxl();
-        let dir = Dir::new("grains");
+        let dir = Dir::new("verifier", "grains");
         let domain = Domain::open(&libmxl, &dir.0).unwrap();
         let math = Mxl::new(&libmxl);
         let rate = Rate::new(50, 1).unwrap();
@@ -673,7 +642,7 @@ pub(crate) mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn an_interlaced_output_reads_back() {
         let libmxl = libmxl();
-        let dir = Dir::new("fields");
+        let dir = Dir::new("verifier", "fields");
         let domain = Domain::open(&libmxl, &dir.0).unwrap();
         let math = Mxl::new(&libmxl);
         let rate = Rate::new(25, 1).unwrap();
@@ -704,7 +673,7 @@ pub(crate) mod tests {
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn a_set_whose_l2_output_differs_is_not_diverged() {
         let libmxl = libmxl();
-        let dir = Dir::new("l2");
+        let dir = Dir::new("verifier", "l2");
         let domain = Domain::open(&libmxl, &dir.0).unwrap();
         let math = Mxl::new(&libmxl);
         let rate = Rate::new(50, 1).unwrap();
@@ -758,7 +727,7 @@ pub(crate) mod tests {
     fn an_audio_page_is_hashed_once_every_tick_of_it_committed() {
         const BLOCK: u64 = 480;
         let libmxl = libmxl();
-        let dir = Dir::new("pages");
+        let dir = Dir::new("verifier", "pages");
         let domain = Domain::open(&libmxl, &dir.0).unwrap();
         let math = Mxl::new(&libmxl);
         let rate = Rate::new(48_000, 1).unwrap();

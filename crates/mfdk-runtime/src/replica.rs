@@ -657,12 +657,7 @@ impl Replica {
         let component = &s.descriptor["components"][0];
         let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
         let keys = command_keys(component);
-        let known: BTreeMap<String, CommandDigest> = component["commands"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, c)| Some((name.clone(), digest(c["digest"].as_str()?)?)))
-            .collect();
+        let known = crate::replica::command_digests(component);
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
@@ -670,16 +665,7 @@ impl Replica {
         timeline::guard(&store, known.clone()).map_err(exit)?;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
-        let identity = store.identity(mfdk_replica::fresh).map_err(exit)?;
-        let id = node_id(&cluster, &slot, identity.incarnation);
-        let seat = Seat {
-            cluster: cluster.clone(),
-            slot: slot.clone(),
-            incarnation: identity.incarnation,
-        };
-        // Read after the incarnation, which empties a store that holds
-        // records but no incarnation.
-        let fresh = store.is_empty();
+        let (seat, id, incarnation_seq, fresh) = store_identity(&store, cluster, &slot)?;
         let peers = peers(&need("MFDK_PEERS")?, &slot)?;
         #[expect(
             deprecated,
@@ -767,7 +753,7 @@ impl Replica {
         let emptied = fresh && s.replica.slot == 0 && claim.is_none();
         let hello = Hello {
             slot: slot.clone(),
-            incarnation_seq: identity.seq,
+            incarnation_seq,
             node: id,
             wire: WIRE,
             digests: known.clone().into_iter().collect(),
@@ -869,9 +855,7 @@ impl Replica {
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;
-            let drained = served.clone();
-            runtime.spawn(async move { drained.drain().await });
-            runtime.spawn(mfdk_api::serve(listener, Arc::new(api), served));
+            served.spawn(&runtime, listener, api);
         } else {
             // Nothing takes them: the records alone are kept.
             commands.get().keep_outcomes(false);
@@ -884,7 +868,7 @@ impl Replica {
             let member = Member {
                 addr: own_log.clone(),
                 slot: slot.clone(),
-                incarnation_seq: identity.seq,
+                incarnation_seq,
             };
             Boot {
                 claim,
@@ -923,7 +907,7 @@ impl Replica {
                 endpoint.epochs().clone(),
                 slot.clone(),
                 id,
-                identity.seq,
+                incarnation_seq,
                 true,
                 logs,
                 emptied,
@@ -1708,15 +1692,7 @@ impl<M: Marker + Send + Sync> Form<M> {
     /// task of its own, one at a time, so no copy of it commits after it.
     async fn turn(&mut self) {
         let deadline = tokio::time::Instant::now() + TURN;
-        if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
-            return;
-        }
-        if let Err(e) = self.rejoin.period(&self.raft, &self.exchange).await {
-            *self.rejoined.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit(e));
-            return;
-        }
-        if let Some(boot) = self.boot.take() {
-            self.boot = self.boot(boot).await;
+        if self.advance_startup().await {
             return;
         }
         let m = self.raft.metrics().borrow().clone();
@@ -1919,6 +1895,21 @@ impl<M: Marker + Send + Sync> Form<M> {
         if let Some(to) = to {
             let _ = within(deadline, self.raft.change_membership(to, false)).await;
         }
+    }
+    /// Returns true when startup or rejoin consumes this turn.
+    async fn advance_startup(&mut self) -> bool {
+        if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
+            return true;
+        }
+        if let Err(e) = self.rejoin.period(&self.raft, &self.exchange).await {
+            *self.rejoined.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit(e));
+            return true;
+        }
+        if let Some(boot) = self.boot.take() {
+            self.boot = self.boot(boot).await;
+            return true;
+        }
+        false
     }
 }
 
@@ -2758,6 +2749,31 @@ fn reset(contact: &mut Contact) {
     }
 }
 
+pub(crate) fn command_digests(component: &Value) -> BTreeMap<String, CommandDigest> {
+    component["commands"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, c)| Some((name.clone(), digest(c["digest"].as_str()?)?)))
+        .collect()
+}
+
+fn store_identity(
+    store: &Store,
+    cluster: String,
+    slot: &str,
+) -> Result<(Seat, NodeId, u64, bool), Exit> {
+    let identity = store.identity(mfdk_replica::fresh).map_err(exit)?;
+    let id = node_id(&cluster, slot, identity.incarnation);
+    let seat = Seat {
+        cluster,
+        slot: slot.to_owned(),
+        incarnation: identity.incarnation,
+    };
+    // Reading the incarnation can empty a store with no identity.
+    Ok((seat, id, identity.seq, store.is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3593,15 +3609,13 @@ mod tests {
     fn both_verifiers_report_the_commands_each_reducer_applied() {
         use crate::common::function::{Cmd, Config, Counter, commands, commit, enable, timeline};
         use crate::reducer::Reducer;
-        use crate::verifier::{
-            Output, Verifier,
-            tests::{Dir, def, libmxl},
-        };
+        use crate::test_support::{Dir, libmxl};
+        use crate::verifier::{Output, Verifier, tests::def};
         use mfdk_mxl::{domain::Domain, flow::Essence};
         use mfdk_time::Harness;
 
         let lib = libmxl();
-        let dir = Dir::new("entries");
+        let dir = Dir::new("verifier", "entries");
         let domain = Domain::open(&lib, &dir.0).unwrap();
         let rate = Rate::new(50, 1).unwrap();
         let data = def(0, rate, Essence::Data { max_bytes: 8 });
@@ -3787,8 +3801,7 @@ mod tests {
     #[test]
     fn a_tick_the_catch_skipped_reaches_the_decider_as_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
-        let record: &'static Record = Box::leak(Box::new(record));
+        let record = crate::test_support::fault_record(dir.path());
         let view = Arc::new(HaltView::default());
         view.publish(Halts::new([Some((20, 40)), None]), None);
         let (fault, _faults) = ring(4);
