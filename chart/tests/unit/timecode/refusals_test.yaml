@@ -66,7 +66,22 @@ tests:
   - it: refuses an NMOS NetworkPolicy that admits nobody
     set: {networkPolicy: {nmosFrom: []}}
     asserts:
-      - failedTemplate: {errorMessage: "mfdk: networkPolicy.nmosFrom is empty while NMOS is on"}
+      - failedTemplate: {errorMessage: "mfdk: networkPolicy.nmosFrom is empty while NMOS is on; list the namespaces that may reach the port, also those a NetworkPolicy of your own admits"}
+  - it: refuses a route a NetworkPolicy admits nobody to
+    set: {networkPolicy: {apiFrom: []}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: networkPolicy.apiFrom is empty while the route is on; list the namespaces that may reach the port, also those a NetworkPolicy of your own admits"}
+  - it: refuses a ServiceMonitor a NetworkPolicy admits nobody to
+    set: {networkPolicy: {opsFrom: []}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: networkPolicy.opsFrom is empty while the ServiceMonitor is on; list the namespaces that may reach the port, also those a NetworkPolicy of your own admits"}
+  - it: renders a NetworkPolicy that admits nobody to what is off
+    set:
+      ingress: {httproute: {enabled: false}}
+      monitoring: {serviceMonitor: {enabled: false}}
+      networkPolicy: {apiFrom: [], opsFrom: []}
+    asserts:
+      - notFailedTemplate: {}
   - it: refuses a route host label past 63 characters
     release: {name: a-release-name-long-enough-to-overflow}
     set: {ingress: {hostnameSuffix: -a-suffix-long-enough-to-overflow-the-dns-label}}
