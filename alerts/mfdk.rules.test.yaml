@@ -373,6 +373,219 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r, input: in}
       - {eval_time: 4m, alertname: MfdkInputRefused, exp_alerts: []}
+  # A lost input alerts after a minute, naming the input, and clears once
+  # it reads again; one lost for 30 s, a live one and a refused one do not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_input_state{namespace="a", release="r", pod="r-0", input="in", state="filled"}'
+        values: '1x8 0x10'
+      - series: 'mfdk_input_state{namespace="a", release="r", pod="r-0", input="blip", state="filled"}'
+        values: '0x2 1x2 0x14'
+      - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="in", state="filled"}'
+        values: '0x18'
+      - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="in", state="live"}'
+        values: '1x18'
+      - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="no", state="refused"}'
+        values: '1x18'
+    alert_rule_test:
+      - {eval_time: 45s, alertname: MfdkInputLost, exp_alerts: []}
+      - eval_time: 1m15s
+        alertname: MfdkInputLost
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, input: in}
+      - {eval_time: 4m, alertname: MfdkInputLost, exp_alerts: []}
+  # The leader r-0's margin stays at the ceiling for 2m, then the lead
+  # moves to r-1, whose requirement fits, and r-0 keeps its last value.
+  # Release s is a singleton at the ceiling, which has no role; q's leader
+  # is at it for 30 s.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_raise_capped{namespace="a", release="r", pod="r-0", field="margin_ceiling"}'
+        values: '1x30'
+      - series: 'mfdk_replica_raise_capped{namespace="a", release="r", pod="r-1", field="margin_ceiling"}'
+        values: '0x30'
+      - series: 'mfdk_replica_role{namespace="a", release="r", pod="r-0", role="leader"}'
+        values: '1x8 0x21'
+      - series: 'mfdk_replica_role{namespace="a", release="r", pod="r-1", role="leader"}'
+        values: '0x8 1x21'
+      - series: 'mfdk_replica_raise_capped{namespace="a", release="s", pod="s-0", field="margin_ceiling"}'
+        values: '1x12 0x17'
+      - series: 'mfdk_replica_raise_capped{namespace="a", release="q", pod="q-0", field="margin_ceiling"}'
+        values: '1x2 0x27'
+      - series: 'mfdk_replica_role{namespace="a", release="q", pod="q-0", role="leader"}'
+        values: '1x30'
+    alert_rule_test:
+      - {eval_time: 45s, alertname: MfdkMarginCeiling, exp_alerts: []}
+      - eval_time: 1m15s
+        alertname: MfdkMarginCeiling
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, field: margin_ceiling}
+          - exp_labels: {severity: warning, namespace: a, release: s, field: margin_ceiling}
+      - eval_time: 2m45s
+        alertname: MfdkMarginCeiling
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: s, field: margin_ceiling}
+      - {eval_time: 4m, alertname: MfdkMarginCeiling, exp_alerts: []}
+  # r-1 withholds fenced and s-1 withheld for 2m while a peer commits.
+  # j-1 joins, fenced for 30 s. No replica of w commits. c-1 is cut off,
+  # its clock unverified. In h, h-0's lane is not built, its state the one
+  # it registered, and h-1 withholds.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_output_member_state{namespace="a", release="r", pod="r-0", output="o", state="committing"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="r", pod="r-0"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="r", pod="r-0", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="r", pod="r-1", output="o", state="fenced"}'
+        values: '1x8 0x11'
+      - series: 'mfdk_output_member_state{namespace="a", release="r", pod="r-1", output="o", state="committing"}'
+        values: '0x8 1x11'
+      - series: 'mfdk_clock_verified{namespace="a", release="r", pod="r-1"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="r", pod="r-1", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="s", pod="s-0", output="o", state="committing"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="s", pod="s-0"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="s", pod="s-0", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="s", pod="s-1", output="o", state="withheld"}'
+        values: '1x8 0x11'
+      - series: 'mfdk_output_member_state{namespace="a", release="s", pod="s-1", output="o", state="committing"}'
+        values: '0x8 1x11'
+      - series: 'mfdk_clock_verified{namespace="a", release="s", pod="s-1"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="s", pod="s-1", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="j", pod="j-0", output="o", state="committing"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="j", pod="j-0"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="j", pod="j-0", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="j", pod="j-1", output="o", state="fenced"}'
+        values: '1x2 0x17'
+      - series: 'mfdk_output_member_state{namespace="a", release="j", pod="j-1", output="o", state="committing"}'
+        values: '0x2 1x17'
+      - series: 'mfdk_clock_verified{namespace="a", release="j", pod="j-1"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="j", pod="j-1", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-0", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-0", output="o", state="withheld"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="w", pod="w-0"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="w", pod="w-0", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-1", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-1", output="o", state="fenced"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="w", pod="w-1"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="w", pod="w-1", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="c", pod="c-0", output="o", state="committing"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="c", pod="c-0"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="c", pod="c-0", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="c", pod="c-1", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="c", pod="c-1", output="o", state="fenced"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="c", pod="c-1"}'
+        values: '0x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="c", pod="c-1", state="producing"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="h", pod="h-0", output="o", state="committing"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="h", pod="h-0"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="h", pod="h-0", state="producing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="h", pod="h-1", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="h", pod="h-1", output="o", state="fenced"}'
+        values: '1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="h", pod="h-1"}'
+        values: '1x20'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="h", pod="h-1", state="producing"}'
+        values: '1x20'
+    alert_rule_test:
+      - {eval_time: 45s, alertname: MfdkReplicaWithholdsAlone, exp_alerts: []}
+      - eval_time: 1m15s
+        alertname: MfdkReplicaWithholdsAlone
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, output: o, pod: r-1}
+          - exp_labels: {severity: warning, namespace: a, release: s, output: o, pod: s-1}
+      - {eval_time: 4m, alertname: MfdkReplicaWithholdsAlone, exp_alerts: []}
+  # Release k rolls to another compatibility key for 5m: k-2 commits under
+  # the new key, and k-0 withholds until its own pod is replaced. In e the
+  # same roll ends with e-0 still withholding, which alerts a minute after.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_output_member_state{namespace="a", release="k", pod="k-2", output="o", state="committing"}'
+        values: '1x40'
+      - series: 'mfdk_output_member_state{namespace="a", release="k", pod="k-0", output="o", state="fenced"}'
+        values: '1x20 0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="k", pod="k-0", output="o", state="committing"}'
+        values: '0x20 1x20'
+      - series: 'mfdk_clock_verified{namespace="a", release="k", pod="k-0"}'
+        values: '1x40'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="k", pod="k-0", state="producing"}'
+        values: '1x40'
+      - series: 'mfdk_build_info{namespace="a", release="k", pod="k-0"}'
+        values: '1x40'
+      - series: 'mfdk_clock_verified{namespace="a", release="k", pod="k-2"}'
+        values: '1x40'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="k", pod="k-2", state="producing"}'
+        values: '1x40'
+      - series: 'mfdk_build_info{namespace="a", release="k", pod="k-2"}'
+        values: '1x40'
+      - series: 'kube_statefulset_status_update_revision{namespace="a", statefulset="k", revision="k-2"}'
+        values: '1x40'
+      - series: 'kube_statefulset_status_current_revision{namespace="a", statefulset="k", revision="k-1"}'
+        values: '1x20 _x20'
+      - series: 'kube_statefulset_status_current_revision{namespace="a", statefulset="k", revision="k-2"}'
+        values: '_x21 1x19'
+      - series: 'mfdk_output_member_state{namespace="a", release="e", pod="e-2", output="o", state="committing"}'
+        values: '1x40'
+      - series: 'mfdk_output_member_state{namespace="a", release="e", pod="e-0", output="o", state="fenced"}'
+        values: '1x40'
+      - series: 'mfdk_output_member_state{namespace="a", release="e", pod="e-0", output="o", state="committing"}'
+        values: '0x40'
+      - series: 'mfdk_clock_verified{namespace="a", release="e", pod="e-0"}'
+        values: '1x40'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="e", pod="e-0", state="producing"}'
+        values: '1x40'
+      - series: 'mfdk_build_info{namespace="a", release="e", pod="e-0"}'
+        values: '1x40'
+      - series: 'mfdk_clock_verified{namespace="a", release="e", pod="e-2"}'
+        values: '1x40'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="e", pod="e-2", state="producing"}'
+        values: '1x40'
+      - series: 'mfdk_build_info{namespace="a", release="e", pod="e-2"}'
+        values: '1x40'
+      - series: 'kube_statefulset_status_update_revision{namespace="a", statefulset="e", revision="e-2"}'
+        values: '1x40'
+      - series: 'kube_statefulset_status_current_revision{namespace="a", statefulset="e", revision="e-1"}'
+        values: '1x20 _x20'
+      - series: 'kube_statefulset_status_current_revision{namespace="a", statefulset="e", revision="e-2"}'
+        values: '_x21 1x19'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: MfdkReplicaWithholdsAlone, exp_alerts: []}
+      - {eval_time: 5m, alertname: MfdkReplicaWithholdsAlone, exp_alerts: []}
+      - eval_time: 6m30s
+        alertname: MfdkReplicaWithholdsAlone
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: e, output: o, pod: e-0}
   # The peer CA of release r expires in 100 days until a new install's,
   # valid for five years, replaces it at 3h; q's has four years left.
   # Release l's leaf, issued at 0 for 24 h, is never reissued; m's is

@@ -354,6 +354,7 @@ only the namespace of their PrometheusRule.
 | `MfdkForeignWriter` | critical | a container of the release last exited 73, a second writer of its member flow, kept for 15 min; reads kube-state-metrics |
 | `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
 | `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
+| `MfdkReplicaWithholdsAlone` | warning | a replica withheld or fenced an output for 1 min, its clock verified, while a producing replica of the release commits it; names the pod. Silent while a StatefulSet of the release rolls, since a roll to another compatibility key makes the old key's replicas withhold; the roll is read from kube-state-metrics |
 | `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |
 | `MfdkReplicaRejoining` | warning | a pod rejoined by exit 75 more than twice in 30 min, every cause together |
 | `MfdkRollRefused` | warning | a roll gate Job of the release failed, kept for 15 min after it went; reads kube-state-metrics |
@@ -368,6 +369,8 @@ only the namespace of their PrometheusRule.
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
+| `MfdkInputLost` | warning | an input has read its fill for 1 min: `mfdk_input_state{state="filled"}`, its flow absent or not advancing |
+| `MfdkMarginCeiling` | warning | for 1 min the margin or contact window an instance requires has been above its raise allowance: `mfdk_replica_raise_capped` of a set's leader or of a singleton. In a set it clears once the requirement fits, and is silent while the witness leads; a singleton's stays until it restarts |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, the lane has been building for 1 min, or a class-3 joiner has been too slow to join for 1 min |
 | `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
