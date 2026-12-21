@@ -179,7 +179,7 @@ changed it, is withheld with reason `Fpenv`; a singleton commits.
 | id | what fails | where |
 |---|---|---|
 | MFDK-LNT-001 | a clock, randomness, environment, file or network I/O, a thread, a hash container, a std transcendental, run-time CPU-feature detection, an x86 approximate reciprocal or reciprocal square root | `crates/mfdk-lint/compute/clippy.toml`, for a compute crate |
-| MFDK-LNT-002 | a lock, a wait, a sleep, a yield, a lazy initialisation, a flow open or a format call | `crates/mfdk-rt/clippy.toml` |
+| MFDK-LNT-002 | a lock, a wait, a sleep, a yield, a lazy initialisation, a flow open or a format call | `crates/mfdk-rt/clippy.toml`, and for a function's library in `mfdk check` |
 | MFDK-LNT-003 | a `libm` without `force-soft-floats`, a `num-traits` with `std`, in the release binary's graph outside `mfdk`'s own dependencies | `mfdk_lint::float_math` over `cargo tree -e normal,no-proc-macro --prune mfdk --prefix none --format '{p}\|{f}'` |
 | MFDK-LNT-004 | `cfg!`, `#[cfg]`, `#[cfg_attr]`, `cfg_if!` or `cfg_select!` in or on a `describe` of `impl Component`, or a `cfg` on a module around it | `mfdk_lint::describe` over a source file |
 
@@ -189,3 +189,6 @@ entry whose path does not resolve, so each list has a probe that uses
 every entry once, and `.github/scripts/lint_probes.py` fails CI unless
 clippy flags each there. An entry that exists on one arch only is checked
 on that arch.
+
+`mfdk check`'s rt step holds a function's hard-rt `process` to the
+same gates: [RT gates and budget](../reference/check.md#rt-gates-and-budget).

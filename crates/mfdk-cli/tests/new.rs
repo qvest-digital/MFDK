@@ -403,7 +403,7 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
             (Some("pass"), _)
                 | (
                     Some("skip"),
-                    Some("ci" | "first_release" | "provisional" | "not_built" | "not_requested")
+                    Some("ci" | "first_release" | "provisional" | "no_toolchain" | "not_requested")
                 )
         );
         assert!(fine, "{r:#}");
@@ -430,6 +430,84 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     ok(mfdk(&dir, &config).args(["bless", "--dry-run", "--arch", "host"]));
 
     run_singleton(&dir);
+}
+
+/// The rt results of `mfdk check` in `dir` on the host, each status and
+/// reason, and the rt findings.
+fn rt_check(dir: &Path, config: &Path) -> (Vec<(String, String)>, Vec<String>) {
+    let out = mfdk(dir, config)
+        .args(["check", "--format", "json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!("{e}: {}", String::from_utf8_lossy(&out.stderr));
+    });
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    let results = report["results"].as_array().unwrap().iter();
+    let rt = results
+        .filter(|r| r["step"] == "rt" && r["triple"] == Platform::host().triple)
+        .map(|r| (text(&r["status"]), text(&r["reason"])))
+        .collect();
+    let findings = report["findings"].as_array().unwrap().iter();
+    let found = findings
+        .filter(|f| f["step"] == "rt")
+        .map(|f| text(&f["message"]))
+        .collect();
+    (rt, found)
+}
+
+// A fresh scaffold passes every probe of the rt step, RealtimeSanitizer
+// on the pinned nightly among them, and its soak times `process`; an
+// allocation in `process` fails the no-allocation test and
+// RealtimeSanitizer both.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl and the nightly RealtimeSanitizer builds on"]
+fn a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    let out = new(tmp.path(), &config, "demo");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dir = tmp.path().join("demo");
+    let pair = |s: &str, r: &str| (s.to_owned(), r.to_owned());
+    let (rt, found) = rt_check(&dir, &config);
+    assert_eq!(
+        rt,
+        [
+            pair("pass", ""),
+            pair("pass", "the no-allocation test"),
+            pair("pass", "the no-allocation test under RealtimeSanitizer"),
+            pair("pass", "the soak"),
+        ]
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("process at block 1 over 100000 ticks: p50 "),
+        "{found:?}"
+    );
+
+    let lib = dir.join("src/lib.rs");
+    let source = fs::read_to_string(&lib).unwrap();
+    let allocating = source.replace(
+        "self.ticks += 1;",
+        "self.ticks += std::hint::black_box(vec![1u64])[0];",
+    );
+    assert_ne!(source, allocating);
+    fs::write(&lib, allocating).unwrap();
+    let (rt, _) = rt_check(&dir, &config);
+    assert_eq!(
+        rt[1..3],
+        [
+            pair("fail", "the no-allocation test failed"),
+            pair(
+                "fail",
+                "the no-allocation test under RealtimeSanitizer failed"
+            ),
+        ]
+    );
 }
 
 fn run_singleton(dir: &Path) {

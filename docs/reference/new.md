@@ -125,6 +125,7 @@ the variable, which both cells and the `ci` job then run in.
 | `compute/` | the deterministic code the function crate calls, its dependencies the allowlist, `libm` pinned with software floats, and the MFDK's MFDK-LNT-001 list as its `clippy.toml` |
 | `mfdk.descriptor.json`, `mfdk.lock.json` | blessed |
 | `tests/golden/count.json` and its rows | one scenario with a command |
+| `tests/no_alloc.rs` | the RT gates of `process` that [`mfdk check`](check.md#rt-gates-and-budget) runs: no allocation or free, and a `soak` it times |
 | `Dockerfile`, `.dockerignore` | the function's image: built in the builder image of the MFDK version for the target platform, its binary given `cap_ipc_lock` and `cap_sys_nice`, on the runtime image of that version; the build arguments `BUILDER` and `RUNTIME` name other images |
 | `.github/workflows/ci.yml` | a native cell per arch in the builder image running fmt and [`mfdk check`](check.md), uploading its report and native golden rows, and a job merging the cells' reports |
 | `.github/workflows/release-please.yml` | release-please on each push to `main`, with the token in the secret `RELEASE_PLEASE_TOKEN`, else `GITHUB_TOKEN`, whose release PR and tag start no workflow, so neither the PR's CI nor `release.yml` runs |

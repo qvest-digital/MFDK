@@ -123,7 +123,7 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     container: rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       NIGHTLY: nightly-2026-12-16
@@ -153,6 +153,16 @@ jobs:
           --target "$(rustc "+$NIGHTLY" -vV | sed -n 's/^host: //p')"
           -p mfdk-rt -p mfdk-runtime -p mfdk-example-timecode --test no_alloc
           -- --include-ignored
+
+      # mfdk check's rt step on a fresh scaffold: every probe passes,
+      # RealtimeSanitizer on the nightly above among them, and an
+      # allocation in process fails it.
+      - name: Scaffold rt step
+        run: |
+          set -eu
+          rustup toolchain install
+          cargo test --locked -p mfdk-cli --test new -- --ignored --exact \
+            a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process
 
   repository:
     runs-on: ubuntu-24.04
@@ -464,7 +474,8 @@ jobs:
           echo "$sha  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
           ACTIONLINT="$RUNNER_TEMP/actionlint" \
-            cargo test --locked -p mfdk-cli --test new -- --include-ignored
+            cargo test --locked -p mfdk-cli --test new -- --include-ignored \
+              --skip a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process
 
       - name: Native rows
         if: ${{ !cancelled() }}
