@@ -53,19 +53,17 @@ helm install <release> oci://<image>/charts/<function> --version <version>
 ```
 
 The chart names the image by the index's digest and carries the library
-chart in `charts/`, so it installs without the library's repository,
-also once the library is published.
+chart in `charts/`, so it installs without the library's repository.
 Its `values.yaml` and `values.schema.json` describe every option of an
 instance ([Chart](chart.md)).
 
-## Before the MFDK's first release
+## Image versions
 
-No builder or runtime image and no library chart is published yet, so a
-function's release sets the repository variables `MFDK_BUILDER` and
-`MFDK_RUNTIME`, which its `release.yml` passes as `builder` and
-`runtime`, to images built from the pinned commit with
-`images/build.sh`. The witness image `mfdk-witness` the chart names at
-2w is not published either, so an instance cannot run at 2w until then.
+The scaffold pins the workflow by commit and the images by version.
+For a commit other than the [release](images.md#release) commit, set
+`MFDK_BUILDER` and `MFDK_RUNTIME` to images built from the pinned
+commit, even if the version matches a release. The chart at 2w also
+needs the witness image at the chart contract version.
 
 ## The MFDK's test
 

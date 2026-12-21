@@ -8,10 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  # The images, the index and the chart of the tag, by the MFDK this
-  # function pins. Until the MFDK publishes its builder and runtime images
-  # at that commit, the repository variables MFDK_BUILDER and MFDK_RUNTIME
-  # name the images to build with.
+  # The workflow follows the pinned commit. For an unreleased commit,
+  # both image variables must name builds from that commit.
   release:
     permissions:
       contents: read
