@@ -495,6 +495,16 @@ fn to_record(id: CommandId, r: &CommandRecord) -> Record {
 }
 
 impl<R: Route> Served<R> {
+    pub(crate) fn spawn(
+        self: Arc<Self>,
+        runtime: &tokio::runtime::Runtime,
+        listener: tokio::net::TcpListener,
+        api: mfdk_api::Api,
+    ) {
+        let drained = self.clone();
+        runtime.spawn(async move { drained.drain().await });
+        runtime.spawn(mfdk_api::serve(listener, Arc::new(api), self));
+    }
     /// The backend of the replica `route` names, whose state is of the type the
     /// vocabulary form `state` names among `types`.
     #[allow(clippy::too_many_arguments)]

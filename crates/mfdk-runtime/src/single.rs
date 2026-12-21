@@ -52,7 +52,7 @@ use crate::arrivals::{Seen, own, records};
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::replica::api::{self, Alone, Fixed};
-use crate::replica::{Live, digest, exit, fault_record};
+use crate::replica::{Live, exit, fault_record};
 
 /// What a singleton's log starts from.
 pub struct Start<'a> {
@@ -157,12 +157,7 @@ impl Single {
         let dir =
             PathBuf::from(var("MFDK_STORE").ok_or_else(|| Exit::refused("MFDK_STORE is not set"))?);
         let component = &start.descriptor["components"][0];
-        let known: BTreeMap<String, CommandDigest> = component["commands"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, c)| Some((name.clone(), digest(c["digest"].as_str()?)?)))
-            .collect();
+        let known = crate::replica::command_digests(component);
         let decls = api::decls(component);
         let mut commands = Commands::new(known.clone(), start.config_hash, decls.clone());
         commands.follow(start.followed.clone());
@@ -263,9 +258,7 @@ impl Single {
         )
         .map(Arc::new)
         .map_err(Exit::refused)?;
-        let drained = served.clone();
-        runtime.spawn(async move { drained.drain().await });
-        runtime.spawn(mfdk_api::serve(listener, Arc::new(api), served));
+        served.spawn(&runtime, listener, api);
         self.runtime = Some(runtime);
         Ok(())
     }
