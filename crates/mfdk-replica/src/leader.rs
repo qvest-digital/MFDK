@@ -975,10 +975,6 @@ impl Leader {
     }
 }
 
-/// The keys of each `set` command of `placed` later in the log than index
-/// `index` that applies after `a`, at or before `restamp_at`: a restamp of
-/// a command at `a` to `restamp_at` would revert it. `sets` says whether a
-/// command is a `set`.
 /// The log index, input, digest and apply point of the flow the entry at
 /// `index` of `log` gives, an `InputFlow` or a decision that restamped
 /// one, with how often it was restamped.
@@ -1023,6 +1019,10 @@ pub fn building_lead(restamps: u8) -> u64 {
     W_ARM_NS << restamps.min(3)
 }
 
+/// The keys of each `set` command of `placed` later in the log than index
+/// `index` that applies after `a`, at or before `restamp_at`: a restamp of
+/// a command at `a` to `restamp_at` would revert it. `sets` says whether a
+/// command is a `set`.
 fn reverted(
     placed: &BTreeMap<Slot, &Envelope>,
     index: u64,
