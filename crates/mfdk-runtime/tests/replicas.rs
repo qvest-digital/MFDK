@@ -1865,16 +1865,47 @@ fn retried(attempt: fn() -> Result<(), String>) {
 }
 
 /// Decides ticks past `tick` on every fence until every engine committed
-/// one.
+/// one. A lane that diverged commits again only once it installs a
+/// snapshot or takes the set's state, which no caller drives, so it
+/// fails at once, naming the indices observed unresolved while waiting.
+/// The lane holds those entries back until a decision arrives.
 fn committing(fences: &mut [Lane], tick: &mut u64) {
     let deadline = Instant::now() + STUCK;
+    let mut history = vec![Vec::new(); fences.len()];
     while Instant::now() < deadline {
         *tick += 1;
         if !decide(fences, *tick, [0; 3]).0.contains(&false) {
             return;
         }
+        for (k, (_, _, exchange)) in fences.iter().enumerate() {
+            let held = &mut history[k];
+            let diverged = exchange.with(|c, _| {
+                for index in c.unresolved_here() {
+                    if !held.contains(&index) {
+                        held.push(index);
+                    }
+                }
+                c.diverged()
+            });
+            assert!(
+                !diverged,
+                "lane {k} diverged by tick {tick}, after holding unresolved {held:?}"
+            );
+        }
     }
-    panic!("no tick committed");
+    let lanes: Vec<_> = fences
+        .iter()
+        .enumerate()
+        .map(|(k, (_, _, exchange))| {
+            let (withdrawn, unresolved) =
+                exchange.with(|c, _| (c.withdrawn(), c.unresolved_here().collect::<Vec<_>>()));
+            format!("lane {k}: withdrawn {withdrawn:?}, unresolved {unresolved:?}")
+        })
+        .collect();
+    panic!(
+        "no tick committed on every lane by tick {tick}: {}",
+        lanes.join(", ")
+    );
 }
 
 /// Drives the departure of replica `k` of `replicas`, which have each a
@@ -3276,6 +3307,15 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
 // every replica answers not applied once the wait runs out.
 #[test]
 fn every_replica_answers_one_view_under_one_cursor() {
+    check_view_cursor(false);
+}
+
+#[test]
+fn the_cursor_follows_a_restamped_command() {
+    check_view_cursor(true);
+}
+
+fn check_view_cursor(restamp: bool) {
     use mfdk_api::Cursor;
     use mfdk_api::activation::parse_time;
     use mfdk_describe::codec;
@@ -3295,13 +3335,19 @@ fn every_replica_answers_one_view_under_one_cursor() {
     };
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    let (at, record) = leading(&replicas, || {
+    let (at, applied) = leading(&replicas, || {
         committing(&mut fences, &mut tick);
         let api = replicas[0].api.unwrap();
-        let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "1:0"}}"#;
+        // Keep the first deadline ahead of the live leader while the
+        // test drives the reducers through both boundaries.
+        let soon = json!({"args": {"to": 5}, "activation": {
+            "mode": "activate_scheduled_relative",
+            "requested_time": if restamp { "60:0" } else { "1:0" }
+        }})
+        .to_string();
         let deadline = Instant::now() + STUCK;
         let (status, record) = loop {
-            let (status, body) = keyed(api, "POST", "/api/v1/commands/set", soon, Some("v1"));
+            let (status, body) = keyed(api, "POST", "/api/v1/commands/set", &soon, Some("v1"));
             if status != 409 && status != 503 {
                 break (status, body);
             }
@@ -3309,43 +3355,110 @@ fn every_replica_answers_one_view_under_one_cursor() {
             committing(&mut fences, &mut tick);
         };
         assert_eq!(status, 202, "{record}");
-        // Each timeline is taken up to now as a reducer would, which sets
-        // the value once the command is due; this set runs none.
-        let mut state: Vec<Vec<u8>> = vec![Vec::new(); replicas.len()];
-        while state.iter().any(Vec::is_empty) {
-            assert!(Instant::now() < deadline, "the command never came due");
-            committing(&mut fences, &mut tick);
-            for (r, s) in replicas.iter().zip(&mut state) {
+        let activation =
+            |r: &Value| parse_time(r["activation"]["activation_time"].as_str().unwrap()).unwrap();
+        let initial = activation(&record);
+        let at = if restamp {
+            let mut wait_for = |at| {
+                while replicas
+                    .iter()
+                    .any(|r| r.commands.timeline().lock().unwrap().next_due(0) != Some(at))
+                {
+                    assert!(Instant::now() < deadline, "command never pending at {at}");
+                    committing(&mut fences, &mut tick);
+                }
+            };
+            wait_for(initial);
+            let l = leader(&replicas);
+            let index = {
+                let c = replicas[l].commands.timeline().lock().unwrap();
+                let (&(_, index, _), _) = c.pending().next().unwrap();
+                index
+            };
+            // No reducer may apply the command at its original boundary.
+            for r in &replicas {
                 let mut c = r.commands.timeline().lock().unwrap();
                 c.advance(
-                    tai_now(),
-                    |_| false,
+                    initial,
+                    |i| i == index,
                     |due| {
-                        if !due.is_empty() {
-                            *s = changed.clone();
-                        }
-                        s.clone()
+                        assert!(due.is_empty());
+                        Vec::<u8>::new()
                     },
                 );
             }
+            let apply_ns = initial + 2_000 * MS;
+            let decision = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::Decide {
+                    index,
+                    verdicts: vec![mfdk_replica::entry::Verdict::Restamp { apply_ns, count: 1 }],
+                },
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(replicas[l].raft.client_write(decision.encode().unwrap()))
+                .unwrap();
+            wait_for(apply_ns);
+
+            for r in &replicas {
+                let mut c = r.commands.timeline().lock().unwrap();
+                c.advance(
+                    apply_ns,
+                    |_| false,
+                    |due| {
+                        assert_eq!(due.len(), 1);
+                        changed.clone()
+                    },
+                );
+            }
+            apply_ns
+        } else {
+            // Each timeline is taken up to now as a reducer would, which sets
+            // the value once the command is due; this set runs none.
+            let mut state: Vec<Vec<u8>> = vec![Vec::new(); replicas.len()];
+            while state.iter().any(Vec::is_empty) {
+                assert!(Instant::now() < deadline, "the command never came due");
+                committing(&mut fences, &mut tick);
+                for (r, s) in replicas.iter().zip(&mut state) {
+                    let mut c = r.commands.timeline().lock().unwrap();
+                    c.advance(
+                        tai_now(),
+                        |_| false,
+                        |due| {
+                            if !due.is_empty() {
+                                *s = changed.clone();
+                            }
+                            s.clone()
+                        },
+                    );
+                }
+            }
+            let at = tai_now();
+            for r in &replicas {
+                let mut c = r.commands.timeline().lock().unwrap();
+                c.advance(at, |_| false, |_| changed.clone());
+            }
+            at
+        };
+        // Admission can precede a restamp. Read the final apply point.
+        let path = format!("/api/v1/commands/{}", record["id"].as_str().unwrap());
+        let (status, record) = http(api, "GET", &path, "");
+        assert_eq!(status, 200, "{record}");
+        let applied = activation(&record);
+        if restamp {
+            assert_ne!(initial, applied);
         }
-        let at = tai_now();
-        for r in &replicas {
-            let mut c = r.commands.timeline().lock().unwrap();
-            c.advance(at, |_| false, |_| changed.clone());
-        }
-        (at, record)
+        (at, applied)
     });
     let (status, view) = read(&replicas[0], None);
     assert_eq!(status, 200, "{view}");
     let cursor = view["cursor"].as_str().unwrap().to_owned();
     let c = Cursor::parse(&cursor).expect("a cursor");
-    let applied = record["activation"]["activation_time"].as_str().unwrap();
-    assert_eq!(
-        c.at,
-        parse_time(applied).unwrap(),
-        "the command's apply point"
-    );
+    assert_eq!(c.at, applied, "the command's apply point");
     assert_ne!(c.epoch, 0);
     let canonical = mfdk_describe::jcs::to_vec(&view["view"]).unwrap();
     assert_eq!(c.hash, xxhash_rust::xxh3::xxh3_64(&canonical));
