@@ -88,7 +88,7 @@ tick thread.
 | `slack` | timer slack 1 ns | every thread |
 | `pin` | the thread's CPU from the plan | hard-rt tick threads, when the plan pins |
 | `stack lock` | `mlock` of the thread's own stack, a mapping made after `setup::lock`, which maps all of it on the node of the CPU it is pinned to | every thread |
-| `fifo` | SCHED_FIFO at the thread's priority (see the scheduler's priorities) | hard-rt tick threads and the pull clock in capabilities mode |
+| `fifo` | SCHED_FIFO at the thread's priority (see the scheduler's priorities) | hard-rt tick threads in every mode, pull clock only with `rt.mode: capabilities` |
 | `signals` | every signal blocked but SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, which a fault raises: the kernel forces a blocked hardware fault to its default action, past the fault record's handler | every thread |
 
 The setup helper can set a contact priority. The runtime leaves

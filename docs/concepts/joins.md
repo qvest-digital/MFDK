@@ -64,6 +64,9 @@ sequenceDiagram
     D->>D: wait for a tick k0 whose successor starts at or after it
     D-->>J: CoreHead(k0, next, compute version, length)
     D-->>J: the bytes, in chunks
+    break permanent core refusal
+        J->>J: release purges, stop retrying and stay unbuilt
+    end
     loop k0 + 1, k0 + 2, ... until caught up
         J->>J: replay: commands from the seed and the log, inputs from history
     end
@@ -76,8 +79,6 @@ sequenceDiagram
     else failed otherwise and retried
         J->>J: drop the replay, releasing the purges
         J->>J: wait 1 s, doubling up to 30 s, then seed again
-    else refused for good
-        J->>J: drop the replay, releasing the purges; rebuild
     end
 ```
 
@@ -94,7 +95,8 @@ sequenceDiagram
   chunks of 1 MiB. A core of more than the declared
   `state.signalMaxBytes`, which is at most `CORE_MAX` (256 MiB), or of
   another `COMPUTE_VERSION`, or one that does not decode, is refused
-  for good and the joiner rebuilds.
+  for good. The joiner logs `replica.core_refused`, stops retrying
+  and stays running with its state unbuilt.
 - **Replay.** The replay's copy of the command log takes the seed's
   state and every committed entry above it, tick by tick in apply order
   with the log's restamps and voids, as the live reducer does. It never

@@ -86,11 +86,16 @@ defaults are where the chart and the image put them:
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: a panic caught by `PullTick::run`, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
+| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
 | 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+
+On a pull domain, `PullTick::run` catches a panic and returns
+`Err(Stop::Fault { tick })`. The [timecode loop](../../examples/timecode/src/main.rs)
+propagates the error with `?`. If the loop returns `Ok(())` instead,
+the runtime treats it as `Stop::Stopped` (exit 0).
 
 On a hard-rt singleton, the tick thread catches a panic in `process`,
 halts processing and sends the fault to the

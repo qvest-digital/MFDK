@@ -65,9 +65,9 @@ so the reducer can halt on the record before deriving again.
 | pull thread | a soft-rt pull domain | each `PullTick::run` call, the function's work on a tick |
 | replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process`, each flagged `replay` |
 
-A panic `PullTick::run` catches is written to the record before the
-host exits, as a fatal signal is, so a restart halts there; a failed
-write is said once on stderr. Code on the pull thread outside `run`, its
+When `PullTick::run` catches a panic, it writes the record before
+[returning the error](runtime.md#exit-codes) so a restart halts there.
+It reports a failed write once on stderr. Code on the pull thread outside `run`, its
 set-up and the code between ticks among it, and threads a function or a
 library starts are not recorded.
 

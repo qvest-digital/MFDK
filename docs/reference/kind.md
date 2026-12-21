@@ -79,6 +79,13 @@ node=$(yq -r '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
 ref=$(yq -r '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 witness=ghcr.io/qvest-digital/mfdk-witness:$version
+docker image inspect "$witness" --format '{{.Id}}'
+```
+
+If Docker prints an image ID, stop. The build would replace that tag.
+Continue in the same shell only if Docker reports no such image.
+
+```sh
 images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
 curl -fsSL -o target/mxlflowredundancysets.yaml \
   "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"

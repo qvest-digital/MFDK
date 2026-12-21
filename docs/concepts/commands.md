@@ -175,8 +175,7 @@ after the cancel, and refuses the cancel `too_late` otherwise. The
 claimed target keeps its place in the pending set and its lock until
 an entry's E passes the cancel's slot; a decision on the cancel moves
 the claim, and a void drops it. E passing the cancel releases the
-target and its lock, so a command replacing the target before the
-target's time is admitted at once.
+target and its lock.
 
 While the cancel is unresolved, the timeline holds its target even
 past the target's apply point. The following cases start with a
@@ -209,16 +208,16 @@ stateDiagram-v2
     [*] --> Held: scheduled command admitted
     Held --> Held: a restamp moves it, before the decision's own floor passes it
     Held --> [*]: an entry whose floor P passes the apply point
-    Held --> Released: an entry whose E passes its cancel
-    Released --> Held: the cancel restamped to or past it, or voided
-    Released --> [*]: an entry whose E passes it
+    Held --> [*]: an entry whose E passes its cancel
     Held --> [*]: the command voided
 ```
 
-From the release on, every new command applies after the locked one.
-A locked command that turns out late after its release is voided
-`activation_late` and never restamped: a command admitted since may set
-what it sets.
+Once E passes the cancel, a replacement can apply before A. If the
+cancel is restamped before A, the target returns to the pending set
+without its lock. No decision restores a released lock.
+
+If the floor has passed a late scheduled command with a lock and
+no voter applied it, the leader voids it with `activation_late`.
 
 ## Enabling commands
 
