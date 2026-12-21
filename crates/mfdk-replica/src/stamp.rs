@@ -223,7 +223,7 @@ impl Lead {
             return;
         }
         let since = *self.lower_since.get_or_insert(now);
-        if now - since >= HISTORY && now - self.fell_at >= MINUTE {
+        if now.saturating_sub(since) >= HISTORY && now.saturating_sub(self.fell_at) >= MINUTE {
             self.ticks -= 1;
             self.fell_at = now;
         }
@@ -484,5 +484,7 @@ mod tests {
         l.advance(&Harness, 11 * MINUTE);
         l.advance(&Harness, 15 * MINUTE);
         assert_eq!(l.ticks(), 3, "room for only four minutes");
+        l.advance(&Harness, 5 * MINUTE);
+        assert_eq!(l.ticks(), 3, "the clock stepped back");
     }
 }

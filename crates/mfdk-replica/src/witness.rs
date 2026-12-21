@@ -235,6 +235,8 @@ pub fn stranded(
 /// assert!(r.observe(false, false, 2), "established, unhealthy since 2");
 /// assert!(!r.observe(false, false, 2 + T_UNREADY_NS));
 /// assert!(r.observe(false, true, 3 + T_UNREADY_NS));
+/// assert!(r.observe(false, false, 4 + T_UNREADY_NS));
+/// assert!(r.observe(false, false, 0), "its clock stepped back");
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Readiness {
@@ -252,7 +254,7 @@ impl Readiness {
             self.unhealthy_since = None;
         }
         let since = *self.unhealthy_since.get_or_insert(now);
-        now - since < T_UNREADY_NS
+        now.saturating_sub(since) < T_UNREADY_NS
     }
 }
 

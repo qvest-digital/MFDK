@@ -51,16 +51,31 @@ pub fn tai_now() -> u64 {
     clock(libc::CLOCK_TAI)
 }
 
-fn sleep_until(tai: u64) {
+/// The period after the one at `at`, on the clock that now reads `now`: on
+/// its grid again once it ran late or the clock stepped back, so that the
+/// jitter is measured from a period the clock reaches.
+fn next_after(at: u64, now: u64) -> u64 {
+    let next = at + PERIOD;
+    match next <= now || next > now + PERIOD {
+        true => now.next_multiple_of(PERIOD),
+        false => next,
+    }
+}
+
+/// Sleeps until the clock `tai` reads `at`, one period at most: a step of
+/// the clock back delays no more than one report.
+fn sleep_until(tai: fn() -> u64, at: u64) {
+    let wait = at.saturating_sub(tai()).min(PERIOD);
+    let end = clock(libc::CLOCK_MONOTONIC) + wait;
     let ts = libc::timespec {
-        tv_sec: (tai / 1_000_000_000) as libc::time_t,
-        tv_nsec: (tai % 1_000_000_000) as libc::c_long,
+        tv_sec: (end / 1_000_000_000) as libc::time_t,
+        tv_nsec: (end % 1_000_000_000) as libc::c_long,
     };
     // SAFETY: `ts` is a valid timespec, and with TIMER_ABSTIME the
     // remainder pointer is not used, so it may be null.
     while unsafe {
         libc::clock_nanosleep(
-            libc::CLOCK_TAI,
+            libc::CLOCK_MONOTONIC,
             libc::TIMER_ABSTIME,
             &ts,
             std::ptr::null_mut(),
@@ -499,8 +514,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let mut periods = 0;
     let mut next = (shared.tai)().next_multiple_of(PERIOD);
     while !shared.stop.load(Ordering::Relaxed) {
-        // `next` is on the exchange's clock, the sleep on the kernel's.
-        sleep_until(tai_now() + next.saturating_sub((shared.tai)()));
+        sleep_until(shared.tai, next);
         let mut contact = lock(&shared.contact);
         newest_config(raft, &mut seen, &mut contact);
         let heard = peer_ids(inboxes, outboxes);
@@ -584,11 +598,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
             raft.runtime_config().heartbeat(on);
         }
         shared.may_lead.store(gate.may_lead(), Ordering::Relaxed);
-        next += PERIOD;
-        let late = (shared.tai)();
-        if next <= late {
-            next = late.next_multiple_of(PERIOD);
-        }
+        next = next_after(next, (shared.tai)());
     }
 }
 
@@ -826,6 +836,19 @@ mod tests {
         m: 0,
         cap: 80 * MS,
     };
+
+    // The clock reads an hour less than when the period was set: the thread
+    // still sleeps one period at most, and the next one is near again.
+    #[test]
+    fn a_period_past_a_step_back_is_near() {
+        let hour = 3_600_000 * MS;
+        let before = clock(libc::CLOCK_MONOTONIC);
+        sleep_until(|| 0, 10_000 * MS);
+        assert!(clock(libc::CLOCK_MONOTONIC) - before < 5_000 * MS);
+        assert_eq!(next_after(hour, hour + 1), hour + PERIOD);
+        assert_eq!(next_after(hour, hour + 3 * PERIOD - 1), hour + 3 * PERIOD);
+        assert_eq!(next_after(hour, 5 * PERIOD - 1), 5 * PERIOD);
+    }
 
     // A break is dated on the clock that dates the reports, not on the
     // kernel's: on a clock behind it, every later report would count as

@@ -23,7 +23,9 @@ flowchart LR
   IO -- "TLS, contact listener" --> P[peers]
 ```
 
-The contact thread wakes at each multiple of p on the TAI clock. It folds
+The contact thread wakes at each multiple of p on the TAI clock, and
+sleeps no longer than p, so a step of that clock back does not stop its
+reports. It folds
 the newest report from each peer, builds and encodes one report per
 addressee, and runs the quorum gate. A newer report replaces one not yet
 sent or folded. The thread does not allocate while the core stays within
