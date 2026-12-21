@@ -297,6 +297,24 @@ pub struct Set {
     pub seats: Vec<Seat>,
 }
 
+pub struct RunningWitness<'a> {
+    pub raft: mfdk_replica::Raft,
+    runtime: &'a tokio::runtime::Runtime,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningWitness<'_> {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Err(e) = self.runtime.block_on(&mut self.task)
+            && !thread::panicking()
+        {
+            panic!("witness failed: {e}");
+        }
+    }
+}
+
 impl Set {
     pub fn new(name: &str, engines: u32, witness: bool) -> Set {
         let dir = PathBuf::from(format!("/dev/shm/mfdk-{NAME}-{}-{name}-set", process::id()));
@@ -377,8 +395,9 @@ impl Set {
         pki::tls(provider, &ca, at, "127.0.0.1", every, Default::default()).unwrap()
     }
 
-    /// Starts the witness on `runtime`.
-    pub fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
+    /// Runs the witness rules alongside the engines. The log can arrive
+    /// after startup, so a later turn must announce the group.
+    pub fn witness<'a>(&self, runtime: &'a tokio::runtime::Runtime) -> RunningWitness<'a> {
         let (_, log, contact) = self.voters.last().unwrap();
         let (acceptor, connector) = self.tls(witness::SLOT);
         let peers = self.voters[..self.engines.len()]
@@ -400,7 +419,30 @@ impl Set {
             timing: WITNESS_START,
             draw: || unreachable!("the store records its incarnation"),
         };
-        runtime.block_on(Witness::start(params)).unwrap()
+        let mut witness = runtime.block_on(Witness::start(params)).unwrap();
+        let raft = witness.raft.clone();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn(async move {
+            loop {
+                witness
+                    .turn(mfdk_replica::exchange::tai_now())
+                    .await
+                    .unwrap();
+                if tokio::time::timeout(witness::TURN, &mut stopped)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            witness.stop().await;
+        });
+        RunningWitness {
+            raft,
+            runtime,
+            stop: Some(stop),
+            task,
+        }
     }
 
     /// Has every engine read the set's StatefulSet from an API server on
