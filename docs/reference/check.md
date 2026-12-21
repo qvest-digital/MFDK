@@ -12,7 +12,8 @@ mfdk check --merge <report.json> <report.json>...
 
 ```mermaid
 flowchart LR
-  skills -- off the pin --> refused["exit 3"]
+  skills -- drift --> refused["fail, exit 3"]
+  skills -- unusable metadata --> invalid["error, exit 2"]
   skills -- current --> env[environment] --> build[build]
   build -- host triple built --> unit[unit] --> golden[golden] --> keys[keys]
   build -- not built --> skipped["unit, golden, keys: skip build"]
@@ -24,8 +25,8 @@ flowchart LR
 
 | step | what it runs | ids |
 |---|---|---|
-| skills | the project skills and `.mfdk-skills.json` are the ones this `mfdk` ships, else the check refuses and runs no other step ([skills](skills.md)) | MFDK-SKL-001 |
-| environment | `Cargo.lock` holds each content pin of the BOM at its version and checksum and no other version of it, and an `mfdk` package; one pinned by git is at the commit this `mfdk` was built from | MFDK-PIN-001 |
+| skills | compare the project skills and `.mfdk-skills.json` with the shipped set. Drift (`fail`) and unusable metadata (`error`) both stop the check. See [Recovery](skills.md#recovery). | MFDK-SKL-001 |
+| environment | `Cargo.lock` holds each content pin of the BOM at its version and checksum and no other version of it, and an `mfdk` package. Only a CLI built with `MFDK_SOURCE_REV` checks that the git revision matches that value | MFDK-PIN-001 |
 | build | `cargo build --release --locked --target <triple>` of the binary for every declared platform; `cargo clippy --workspace --all-targets --locked -- -D warnings`, which takes the compute crate's `clippy.toml`; per triple, the float math of the binary's graph with `mfdk`'s own dependencies pruned, at the features the build unifies; every `describe` of `impl Component` in the sources | MFDK-LNT-001, -003, -004 ([deny lists](../concepts/rt-setup.md)) |
 | unit | `cargo test --workspace --locked` on the host, `mfdk_descriptor_is_current` included; a run of zero tests fails | |
 | golden | the dry run of [`mfdk bless`](../concepts/goldens.md) for the host's triple, against the merge base with `--base` | MFDK-DET-002, MFDK-GLD-001 |
@@ -102,9 +103,9 @@ instead of the result lines with `--format json`.
 | exit | when |
 |---|---|
 | 0 | every result passed or skipped, and every `--require` step has a result and skipped only for an exempt reason |
-| 1 | a result failed, or a `--require` step has no result or skipped for another reason |
-| 2 | a result is `error`, or the manifest names no package; this outranks 1 |
-| 3 | refused: the skills are not this `mfdk`'s; `mfdk skills sync` writes them |
+| 1 | a step other than skills failed, or a `--require` step has no result or skipped for another reason |
+| 2 | a step reports `error` (including an invalid skills manifest), or the package manifest names no package |
+| 3 | the skills step reports `fail` for missing or changed skills or a missing or stale manifest |
 
 The exempt skip reasons are `ci`, `no_previous`, `emulation` and
 `mfdk_ci`; of those, this `mfdk`'s steps report only `ci`. So
@@ -116,10 +117,11 @@ The exempt skip reasons are `ci`, `no_previous`, `emulation` and
 
 `mfdk check --merge` reads one report per CI cell. Each result a report
 skipped with reason `ci` counts only where another report has a `pass`
-of the same step, id and triple. It exits 1 on one that none has, and
-with the highest exit code of the reports otherwise.
+of the same step, id and triple. The merge takes the highest reported
+exit code, treating a missing or invalid code as 2. An unmet CI skip
+raises the exit code to at least 1.
 
 ## What it does not check
 
-The command also leaves skills in `.agents/skills/` that this `mfdk`
-does not ship, the host's RT grants and `/dev/shm` unchecked.
+The skills step ignores files outside both the shipped set and the
+manifest. The check also skips the host's RT grants and `/dev/shm`.

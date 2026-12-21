@@ -54,19 +54,24 @@ A sync
 - links `.claude/skills` when nothing is at that path;
 - prints every path it writes or removes, or `the skills are current`.
 
-Files beside the shipped ones, such as a user's own skills, are never
-read or touched. A manifest that is no `mfdk-skills/v1` JSON is an
-error, exit 2.
+Sync leaves files outside both the shipped set and the manifest alone.
+An invalid manifest format is an error (exit 2).
 
 The sync loads no libmxl, so the `mfdk` of
 [Install the command line](../guides/install.md#2-install-the-command-line)
 runs it on the host, where `--user` writes to the user's `$HOME`.
 
-`mfdk check` refuses with exit 3 while a project skill or the manifest
-differs from what this `mfdk` ships (MFDK-SKL-001), and runs no other
-step ([`mfdk check`](check.md)).
-
 Every `mfdk` command a skill names is parsed in the crate's tests: a
 command in a code block by the parser of its verb, a command in the text
 against its verb's usage. A skill naming a verb or a flag the CLI lacks fails
 the build.
+
+## Recovery
+
+If [`mfdk check`](check.md#exit-codes) reports skills drift (exit 3),
+run `mfdk skills sync`. If sync refuses to overwrite a local edit,
+move the named file outside the skills directory to preserve the edit,
+then run sync again.
+
+If the skills step reports an error (exit 2), fix the reported path
+or restore a valid `.mfdk-skills.json` before retrying.

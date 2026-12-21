@@ -1091,7 +1091,10 @@ fn merge(paths: &[PathBuf]) -> ExitCode {
             .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
         match report {
             Ok(r) if r["format"] == "mfdk-check-report/v1" => {
-                let exit = r["exit"].as_u64().map_or(2, |e| e.min(2) as u8);
+                let exit = match r["exit"].as_u64() {
+                    Some(code @ 0..=3) => code as u8,
+                    _ => 2,
+                };
                 if exit != 0 {
                     println!("{}: exit {exit}", path.display());
                 }

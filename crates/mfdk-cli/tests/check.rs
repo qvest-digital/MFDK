@@ -569,3 +569,32 @@ fn merge_meets_each_ci_skip_with_the_other_cells_pass() {
         "{stdout}"
     );
 }
+
+#[test]
+fn merge_preserves_a_skills_refusal_and_rejects_unknown_exit_codes() {
+    let tmp = repository();
+    let dir = tmp.path();
+    fs::write(dir.join(".agents/skills/mfdk-check/SKILL.md"), "edited\n").unwrap();
+    let (_, mut report) = check(dir, &[]);
+    assert_eq!(report["exit"], 3);
+    let path = dir.join("report.json");
+    let other = dir.join("other.json");
+    fs::write(
+        &other,
+        r#"{"format":"mfdk-check-report/v1","exit":0,"results":[]}"#,
+    )
+    .unwrap();
+    let merge = |report: &Value| {
+        fs::write(&path, report.to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_mfdk"))
+            .args(["check", "--merge"])
+            .args([&path, &other])
+            .output()
+            .unwrap()
+    };
+    let out = merge(&report);
+    exit(&out, 3);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("report.json: exit 3"));
+    report["exit"] = 4.into();
+    exit(&merge(&report), 2);
+}
