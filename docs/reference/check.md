@@ -5,7 +5,7 @@ result. It runs in the function's checkout with cargo; its golden step
 runs golden mode, which loads libmxl from `/opt/mxl`.
 
 ```
-mfdk check [--require <step>]... [--format json] [--base <ref>] [--breaking]
+mfdk check [--kind] [--builder <image>] [--runtime <image>] [--require <step>]... [--format json] [--base <ref>] [--breaking]
            [--manifest-path <Cargo.toml>]
 mfdk check --merge <report.json> <report.json>...
 ```
@@ -17,7 +17,7 @@ flowchart LR
   skills -- current --> env[environment] --> build[build]
   build -- host triple built --> unit[unit] --> golden[golden] --> keys[keys]
   build -- not built --> skipped["unit, golden, keys: skip build"]
-  keys --> nb["rt, budget: skip not_built"] --> dec[decisions] --> kind["kind: skip not_built"]
+  keys --> nb["rt, budget: skip not_built"] --> dec[decisions] --> kind["kind on request"]
   skipped --> nb
 ```
 
@@ -34,7 +34,7 @@ flowchart LR
 | rt | not run: `skip` with reason `not_built`. No no-allocation test, RealtimeSanitizer or measured `process` time | |
 | budget | not run: `skip` with reason `not_built`. No measured compute time against `compute_us`; the admission check of the declared figure fails `describe`, so the descriptor test | |
 | decisions | the descriptor's provisional marks: `skip` with reason `provisional`, naming each by JSON pointer, while one remains | MFDK-DEC-001 |
-| kind | not run: `skip` with reason `not_built`. No kind suite | |
+| kind | [Install and test the native image](#kind) on request | [Kind cases](kind.md#cases) |
 
 `--breaking` marks the change breaking, so MFDK-KEY-003 passes a changed
 or dropped command at the same version; a scaffold's CI passes it when
@@ -62,6 +62,38 @@ without its target, or the host builder, whose linker refuses the other
 arch. `observed` says which, and that the CI cell of that triple builds
 it. A first run off the builder where everything else passes exits 0.
 
+## Kind
+
+`--kind` runs the [kind runner](kind.md) on the host. `--require kind`
+also runs it and fails on a missing image. Both need Docker, kind,
+kubectl, Helm and `mfdk-kind` on PATH. Use the same MFDK checkout as
+the function. From that checkout:
+
+```sh
+cargo install --locked --path crates/mfdk-kind
+export MFDK_LIBRARY="$PWD/chart/mfdk-chart"
+```
+
+From the function directory, [check the cluster name](kind.md) first.
+The runner deletes a leftover cluster of that name. With libmxl
+installed on the host, run `mfdk check --kind`.
+
+Docker builds the function from its Dockerfile. The CLI pulls missing
+`BUILDER` and `RUNTIME` images. Override either with `--builder <image>`
+or `--runtime <image>`. The report records both choices. For a witness,
+the CLI loads the matching local [witness image](kind.md#running-it)
+if present. Otherwise the nodes need to pull it.
+
+The runner checks node readiness, each offered mode, a descriptor
+mismatch and [applicable replacement and configuration cases](kind.md#cases).
+It saves evidence under `target/mfdk/check/kind` before teardown.
+Each case contributes its status, observations and evidence paths to
+the check report. The [function run](kind.md#releases-and-readiness)
+uses a shared node directory and soft RT. A missing or unexpected
+case or a failed local image removal gives exit 2. A removal error
+names the image and keeps the case results.
+The other triple gets a `ci` skip for MFDK-KND-001.
+
 ## Results
 
 Each result has a step, a check id or `null`, a triple or `null`, a
@@ -83,6 +115,8 @@ status, a one-line reason, and what was expected and observed.
 | `not_declared` | the host's platform is not declared |
 | `golden` | keys: the golden step computed no rows |
 | `no_previous`, `emulation`, `mfdk_ci` | accepted by `--require` but never emitted by these steps |
+| `not_requested` | add `--kind` to run the cluster checks |
+| `no_image` | a builder or runtime image is absent and cannot be pulled |
 | `not_built` | a step this `mfdk` has no code for |
 
 `error` with reason `no_baseline` is a history to compare with that is
@@ -110,8 +144,8 @@ instead of the result lines with `--format json`.
 The exempt skip reasons are `ci`, `no_previous`, `emulation` and
 `mfdk_ci`; of those, this `mfdk`'s steps report only `ci`. So
 `--require decisions` fails while a provisional mark remains,
-`--require keys` fails before the first release, and `--require rt`,
-`budget` or `kind` always fails.
+`--require keys` fails before the first release, and requiring `rt` or
+`budget` always fails.
 
 ## Merging the CI cells
 

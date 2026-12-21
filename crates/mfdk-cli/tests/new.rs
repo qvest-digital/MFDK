@@ -403,7 +403,7 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
             (Some("pass"), _)
                 | (
                     Some("skip"),
-                    Some("ci" | "first_release" | "provisional" | "not_built")
+                    Some("ci" | "first_release" | "provisional" | "not_built" | "not_requested")
                 )
         );
         assert!(fine, "{r:#}");

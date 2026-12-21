@@ -34,6 +34,9 @@ Each result has a `step`, an `id`, a `triple`, a `status`, a one-line
 - `skip`: the check did not run. Never read it as a pass.
   - `ci`: the other arch's tests and goldens, which its own CI cell runs.
   - `provisional`: decisions left to the user; list them, decide none.
+  - `not_requested`: `--kind` starts a scratch cluster. Check the
+    cluster name before running it. `--require kind` also runs it.
+  - `no_image`: check the named Dockerfile pin or image override.
   - `not_built`: a step this `mfdk` has no code for.
   - `build`, `first_release`, `not_declared`, `golden`: what the reason
     says.

@@ -69,7 +69,7 @@ mfdk
 ```
 
 It prints its usage, `usage: mfdk bless [--arch host|all] ...`,
-`mfdk check [--require <step>]... ...`, `mfdk new <name> ...` and
+`mfdk check [--kind] ...`, `mfdk new <name> ...` and
 `mfdk skills sync [--user]`, and exits with status 2. `bless` records
 golden rows, [Golden rows](../concepts/goldens.md), `check` runs a
 function's checks in one run, [`mfdk check`](../reference/check.md),

@@ -16,18 +16,22 @@ fn repo() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-/// The StatefulSets `helm template` renders for a booking in `mode`.
-fn sets(descriptor: &[u8], mode: Mode) -> Vec<Value> {
+/// The StatefulSets `helm template` renders in `mode`.
+fn sets(descriptor: &[u8], mode: Mode, function: bool) -> Vec<Value> {
     let d: Value = serde_json::from_slice(descriptor).unwrap();
     let dir = std::env::temp_dir().join(format!(
-        "mfdk-kind-readiness-{}-{}",
+        "mfdk-kind-readiness-{}-{}-{function}",
         std::process::id(),
         mode.name()
     ));
     let library = repo().join("chart/mfdk-chart");
     let chart = release::chart(descriptor, "fn:test", &library, &dir).unwrap();
     let values = dir.join("values.json");
-    std::fs::write(&values, release::values(&d, mode, "ns1").to_string()).unwrap();
+    std::fs::write(
+        &values,
+        release::values(&d, mode, "ns1", function).to_string(),
+    )
+    .unwrap();
     let args = [
         "template",
         "r",
@@ -57,7 +61,7 @@ fn the_handle_holds_when_each_rendered_set_has_its_ready_minimum() {
     let descriptor = std::fs::read(repo().join("examples/timecode/mfdk.descriptor.json")).unwrap();
     let d: Value = serde_json::from_slice(&descriptor).unwrap();
     for mode in Mode::offered(&d) {
-        let sets = sets(&descriptor, mode);
+        let sets = sets(&descriptor, mode, false);
         let want = if mode == Mode::TwoPlusWitness { 2 } else { 1 };
         assert_eq!(sets.len(), want, "mode {}", mode.name());
         // The engine count the cold-install case requires is the one the
@@ -102,6 +106,61 @@ fn the_handle_holds_when_each_rendered_set_has_its_ready_minimum() {
                         mode.name()
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs helm"]
+fn function_profiles_render_only_their_own_keys_and_engine_counts() {
+    let mut d: Value =
+        serde_json::from_str(include_str!("../../../examples/count/mfdk.descriptor.json")).unwrap();
+    for choices in [
+        vec!["singleton"],
+        vec!["lockstep"],
+        vec!["singleton", "lockstep"],
+    ] {
+        for witness in [false, true] {
+            d["components"][0]["profile"] =
+                json!({"values":choices,"default":choices[0],"persistent":false,"witness":witness});
+            for mode in Mode::offered(&d) {
+                let rendered = sets(&serde_json::to_vec(&d).unwrap(), mode, true);
+                let mut engines = 0;
+                let mut witnesses = 0;
+                for set in rendered {
+                    if set["metadata"]["name"].as_str().unwrap().ends_with("-w") {
+                        witnesses += 1;
+                        assert_eq!(set["spec"]["replicas"], 1);
+                        continue;
+                    }
+                    engines += 1;
+                    assert_eq!(
+                        set["spec"]["replicas"],
+                        mode.engines(&d),
+                        "{choices:?} {witness} {mode:?}"
+                    );
+                    let pod = &set["spec"]["template"]["spec"];
+                    let engine = &pod["containers"][0];
+                    assert_eq!(engine["resources"]["requests"]["cpu"], "1");
+                    assert!(engine["resources"]["limits"].get("cpu").is_none());
+                    assert!(
+                        engine["securityContext"]["capabilities"]
+                            .get("add")
+                            .is_none()
+                    );
+                    assert!(
+                        pod["volumes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|v| v["name"] == "mxl"
+                                && v["hostPath"]
+                                    == json!({"path":"/run/mxl/domain","type":"Directory"}))
+                    );
+                }
+                assert_eq!(engines, 1);
+                assert_eq!(witnesses, usize::from(mode == Mode::TwoPlusWitness));
             }
         }
     }

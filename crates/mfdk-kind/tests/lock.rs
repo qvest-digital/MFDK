@@ -152,3 +152,32 @@ fn a_failed_create_deletes_nothing() {
         s.calls()
     );
 }
+
+// A node check that already failed still needs proof of teardown.
+#[test]
+fn failed_node_check_still_checks_that_kind_removed_the_cluster() {
+    let s = Scratch::new("failed-nodes");
+    let script = s.dir.join("bin/kind");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+echo "$*" >> "$KIND_LOG"
+case "$1 $2" in
+"create cluster") echo "$4" > "$KIND_STATE" ;;
+"get clusters") cat "$KIND_STATE" 2>/dev/null || true ;;
+esac
+"#,
+    )
+    .unwrap();
+    let kubectl = s.dir.join("bin/kubectl");
+    std::fs::write(&kubectl, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = s.command("out").output().unwrap();
+    assert_eq!(run.status.code(), Some(2));
+    assert!(s.calls().last().unwrap().starts_with("get clusters"));
+    assert!(
+        stdout(&run).contains("listed after teardown"),
+        "{}",
+        stdout(&run)
+    );
+}

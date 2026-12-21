@@ -31,7 +31,7 @@ manual smoke test and substitute an unused name throughout.
 mfdk-kind --descriptor FILE --node-image REF --case MFDK-KND-001
 mfdk-kind --descriptor FILE --library DIR --node-image REF \
     --image REF [--load REF]... [--crd FILE]... [--case ID]... \
-    [--checkout DIR] [--out DIR]
+    [--function] [--checkout DIR] [--out DIR]
 ```
 
 | flag | what it gives |
@@ -42,7 +42,8 @@ mfdk-kind --descriptor FILE --library DIR --node-image REF \
 | `--image` | the function's image, which the chart's pods run |
 | `--load` | an image copied onto every node, repeated |
 | `--crd` | a CustomResourceDefinition applied before the installs, repeated |
-| `--case` | a case to run, repeated; without it every case runs |
+| `--case` | a case to run, repeated. The default runs all cases |
+| `--function` | select cases for a function instead of listing cases with `--case` |
 | `--checkout` | the checkout the cluster is named after, `.` by default |
 | `--out` | where the report and evidence go, `target/mfdk/kind` under the checkout by default |
 
@@ -97,7 +98,7 @@ cargo run --locked -p mfdk-kind -- \
 ```
 
 Without `--case`, a successful timecode run prints one `Pass` line for
-each of the seven [cases](#cases), then the report path, and exits 0.
+each [case](#cases), then the report path, and exits 0.
 
 ## Cluster
 
@@ -125,14 +126,20 @@ the cluster is.
 
 ## Releases and readiness
 
-The function chart is rendered from the descriptor with `--image` and
-the library chart at `--library`, as [`mfdk-render`](chart.md#rendering-a-chart)
-renders it, not taken from a published bundle. The runner sets these
-chart values: the mode's
-`redundancy` keys, one configured output id per declared output, and an
-in-memory `emptyDir` per pod as the MXL domain. An output id is a
-version 4 shaped UUID from a hash of the namespace and the port, so a
-rerun uses the same ids.
+The runner renders the descriptor with `--image` and `--library` as
+[`mfdk-render`](chart.md#rendering-a-chart) does. It sets only the mode
+keys the profile offers. A lockstep-only profile gets its default
+engine count. Each output id is a stable UUID derived from the
+namespace and port.
+
+The kit uses an in-memory `emptyDir` per pod. With `--function`, the
+runner installs the pinned mxl-k8s chart with CSI off. The kernel
+domain filesystem is disabled by default.
+The runner waits for the agent and checks that each engine pod mounts the
+node's `/run/mxl/domain` at `/run/mxl`. The cold install result records
+the path. Hard-RT functions run with `rt.mode=none` and no derived RT
+CPU request. The result reports the downgrade to soft RT. Strict
+requirements can still prevent readiness and fail the case.
 
 The runner evaluates the [readiness expression](chart.md#readiness)
 on each StatefulSet in the release, binding the object as a dynamic
@@ -141,6 +148,13 @@ integer and string literals without escapes, field selection, map and
 list indexing, `has()`, `int()`, `string()`, `!`, `&&`, `||`,
 comparisons and `?:`. Any other construct is an error, which reads as
 not ready.
+
+With `--function`, the runner always checks nodes, cold installs and a
+descriptor mismatch. It tests engine replacement for replicated modes,
+witness replacement for 2 + W, a breaking upgrade for a replicated
+mode with a changeable breaking rate or flag, and write-ahead for a
+singleton with at least 20 ms available. It checks NMOS registration
+when IS-04 is on and the profile offers a replicated mode.
 
 The cases that install the function run in the order MFDK-RED-009,
 MFDK-CFG-004, MFDK-RED-001, MFDK-RED-007, MFDK-CFG-003, MFDK-CFG-005,
@@ -194,8 +208,11 @@ image with the chart contract version the chart names, and runs every
 case on `examples/timecode`'s descriptor. Before that, `cargo test -p
 mfdk-kind --test readiness -- --ignored`, which needs helm, renders the
 timecode chart in each mode and checks that the readiness expression holds over each
-rendered StatefulSet exactly when it has its `ready-min` ready pods. The
-job uploads `target/mfdk/kind/` as `kind-<arch>`, after a step that
+rendered StatefulSet exactly when it has its `ready-min` ready pods.
+When the builder succeeds, the job also runs the generated counter
+with `--function` and checks the cases, domain path and RT setting.
+
+The job uploads `target/mfdk/kind/` as `kind-<arch>`, after a step that
 fails the job, and skips the upload, if any file there is named like a
 kubeconfig or holds `client-key-data`, `PRIVATE KEY`, or `token:`
 with a value of 16 or more characters, quoted or not. The chart's own
@@ -218,7 +235,7 @@ chart fixture. Both cases run the same image.
 ### Media by index
 
 [The media smoke test](../../chart/tests/media.sh) runs separately from
-the seven cases on both architectures. It builds gain and v210 and adds
+the kind cases on both architectures. It builds gain and v210 and adds
 each binary and its lock file to an image with the domain runtime. A
 [source and reader](../../crates/mfdk-mxl/examples/media.rs) share the
 engine's in-memory MXL domain in each pod.

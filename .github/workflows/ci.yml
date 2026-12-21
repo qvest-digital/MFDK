@@ -660,13 +660,14 @@ jobs:
 
   # The kind cases against this arch's images from the images job.
   kind:
-    needs: images
+    needs: [images, builder]
+    if: ${{ !cancelled() && needs.images.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       HELM_VERSION: v4.2.2
       KIND_VERSION: v0.33.0
@@ -730,6 +731,29 @@ jobs:
           --load mfdk-smoke-timecode:ci
           --load ghcr.io/qvest-digital/mfdk-witness:0.0.0
           --crd "$RUNNER_TEMP/crd.yaml"
+
+      - uses: actions/download-artifact@v4
+        if: needs.builder.result == 'success'
+        with:
+          name: demo-kind-${{ runner.arch }}
+          path: ${{ runner.temp }}/demo-kind
+
+      - name: Generated function
+        if: needs.builder.result == 'success'
+        run: |
+          demo="$RUNNER_TEMP/demo-kind"
+          docker load -i "$demo/image.tar"
+          cargo run --locked -p mfdk-kind -- --function \
+            --descriptor "$demo/mfdk.descriptor.json" --library chart/mfdk-chart \
+            --checkout "$demo" --out target/mfdk/kind/demo \
+            --node-image "$NODE_IMAGE" \
+            --image mfdk-demo:ci --load mfdk-demo:ci \
+            --load ghcr.io/qvest-digital/mfdk-witness:0.0.0
+          jq -e '([.results[] | select(.status == "pass") | .id] |
+            contains(["MFDK-KND-001","MFDK-RED-009","MFDK-CFG-004","MFDK-RED-001","MFDK-RED-007"])) and
+            any(.results[]; .id == "MFDK-RED-009" and
+              (.observed | contains("/run/mxl/domain") and contains("rt.mode=none")))' \
+            target/mfdk/kind/demo/report.json
 
       - name: MXL video and audio by index
         run: chart/tests/media.sh mfdk-smoke-timecode:ci "$RUNNER_TEMP/crd.yaml"
@@ -909,6 +933,16 @@ jobs:
           docker buildx build --builder default --load -t mfdk-demo:ci \
             --build-arg BUILDER=mfdk-builder:host --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
           images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
+
+          mkdir "$RUNNER_TEMP/demo-kind"
+          cp "$w/demo/mfdk.descriptor.json" "$RUNNER_TEMP/demo-kind/"
+          docker save mfdk-demo:ci -o "$RUNNER_TEMP/demo-kind/image.tar"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-kind-${{ runner.arch }}
+          path: ${{ runner.temp }}/demo-kind
+          retention-days: 1
 
       # The scaffold and the images it builds with, for release-test.
       - name: Release inputs

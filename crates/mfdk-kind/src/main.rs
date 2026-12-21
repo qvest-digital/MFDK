@@ -6,31 +6,25 @@
 //! ```text
 //! mfdk-kind --descriptor FILE --library DIR --node-image REF
 //!     [--image REF] [--load REF]... [--crd FILE]... [--case ID]...
-//!     [--checkout DIR] [--out DIR]
+//!     [--function] [--checkout DIR] [--out DIR]
 //! ```
 //!
 //! `--image` is the function's image, `--load` each image copied onto
 //! the nodes, `--crd` each CustomResourceDefinition the chart's objects
-//! need. Without `--case`, every case runs.
+//! need. `--function` selects applicable cases instead of the full suite.
 
 use std::path::PathBuf;
 
 use mfdk_kind::cases::{self, Run};
 use mfdk_kind::cluster::{self, Cluster, Infra};
 use mfdk_kind::release;
-use mfdk_kind::report::{self, Outcome, Status};
+use mfdk_kind::report::{self, Outcome};
 use serde_json::Value;
 
-const CASES: [&str; 8] = [
-    "MFDK-KND-001",
-    "MFDK-RED-009",
-    "MFDK-RED-001",
-    "MFDK-RED-007",
-    "MFDK-CFG-003",
-    "MFDK-CFG-004",
-    "MFDK-CFG-005",
-    "MFDK-NMS-001",
-];
+use mfdk_kind::selection::CASES;
+
+// renovate: datasource=docker depName=ghcr.io/qvest-digital/mxl-k8s/charts/mxl-k8s versioning=semver
+const DOMAIN_VERSION: &str = "1.1.0-rc.68";
 
 /// A case that installs the function.
 type Case = fn(&Run) -> Outcome;
@@ -48,6 +42,7 @@ const INSTALLED: [(&str, Case); 7] = [
 
 #[derive(Default)]
 struct Args {
+    function: bool,
     descriptor: Option<PathBuf>,
     library: Option<PathBuf>,
     node_image: Option<String>,
@@ -63,6 +58,10 @@ fn args() -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
+        if flag == "--function" {
+            a.function = true;
+            continue;
+        }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--descriptor" => a.descriptor = Some(value.into()),
@@ -78,6 +77,9 @@ fn args() -> Result<Args, String> {
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
+    if a.function && !a.cases.is_empty() {
+        return Err("--function selects its own cases".into());
+    }
     if a.cases.is_empty() {
         a.cases = CASES.map(String::from).to_vec();
     }
@@ -85,7 +87,7 @@ fn args() -> Result<Args, String> {
 }
 
 fn main() {
-    let a = match args() {
+    let mut a = match args() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("mfdk-kind: {e}");
@@ -98,7 +100,12 @@ fn main() {
         .clone()
         .unwrap_or_else(|| checkout.join("target/mfdk/kind"));
     let outcomes = match prepare(&a, &checkout) {
-        Ok((name, descriptor, bytes)) => run(&a, &name, &descriptor, &bytes, &out),
+        Ok((name, descriptor, bytes)) => {
+            if a.function {
+                a.cases.retain(|id| cases::eligible(&descriptor, id));
+            }
+            run(&a, &name, &descriptor, &bytes, &out)
+        }
         Err(e) => a.cases.iter().map(|c| Outcome::error(id(c), &e)).collect(),
     };
     for o in &outcomes {
@@ -130,6 +137,9 @@ fn prepare(a: &Args, checkout: &std::path::Path) -> Result<(String, Value, Vec<u
     let bytes = std::fs::read(file).map_err(|e| Infra(format!("{}: {e}", file.display())))?;
     let descriptor =
         serde_json::from_slice(&bytes).map_err(|e| Infra(format!("{}: {e}", file.display())))?;
+    if release::Mode::offered(&descriptor).is_empty() {
+        return Err(Infra("descriptor offers no mode".into()));
+    }
     Ok((cluster::name(checkout)?, descriptor, bytes))
 }
 
@@ -168,6 +178,7 @@ fn run(
         other,
         out,
         workers,
+        function: a.function,
     };
     if wanted("MFDK-KND-001") {
         let none = std::path::Path::new("");
@@ -186,8 +197,8 @@ fn run(
         Ok(()) => outcomes.iter_mut().for_each(|o| cases::torn_down(o, name)),
         Err(e) => {
             eprintln!("mfdk-kind: {e}");
-            let passed = |o: &&mut Outcome| o.id == "MFDK-KND-001" && o.status == Status::Pass;
-            for o in outcomes.iter_mut().filter(passed) {
+            let node_check = |o: &&mut Outcome| o.id == "MFDK-KND-001";
+            for o in outcomes.iter_mut().filter(node_check) {
                 let evidence = std::mem::take(&mut o.evidence);
                 *o = Outcome::error(o.id, &e);
                 o.evidence = evidence;
@@ -215,6 +226,21 @@ fn setup(
         .ok_or_else(|| Infra("--library is required".into()))?;
     for image in &a.load {
         cluster.load(image)?;
+    }
+    if a.function {
+        cluster.helm(&[
+            "install",
+            "mxl",
+            "oci://ghcr.io/qvest-digital/mxl-k8s/charts/mxl-k8s",
+            "--version",
+            DOMAIN_VERSION,
+            "--namespace",
+            "mxl",
+            "--create-namespace",
+            "--set",
+            "agent.csi.enabled=false",
+            "--wait",
+        ])?;
     }
     for crd in &a.crd {
         cluster.kubectl(&["apply", "--server-side", "-f", crd])?;

@@ -14,13 +14,15 @@
 //! keys         against the highest vX.Y.Z tag below HEAD                 MFDK-KEY-001..003
 //! rt, budget   not run: `skip` with reason `not_built`
 //! decisions    the descriptor's provisional marks                        MFDK-DEC-001
-//! kind         not run: `skip` with reason `not_built`
+//! kind         on request: a scratch cluster and the native image
 //! ```
 //!
 //! The other declared triple's unit and golden results are `skip` with
 //! reason `ci`: only a native run of that arch, CI's other cell, runs
 //! them; `mfdk check --merge` over both cells' reports checks that it
 //! did.
+
+mod kind;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -90,6 +92,9 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     require: Vec<Step>,
+    kind: bool,
+    builder: Option<String>,
+    runtime: Option<String>,
     json: bool,
     base: Option<String>,
     /// The change is marked breaking, as a `!` in a pull request's title
@@ -104,6 +109,9 @@ impl Options {
     pub fn parse(args: &[String]) -> Result<Options, String> {
         let mut options = Options {
             require: Vec::new(),
+            kind: false,
+            builder: None,
+            runtime: None,
             json: false,
             base: None,
             breaking: false,
@@ -115,6 +123,9 @@ impl Options {
         while let Some(arg) = args.next() {
             let mut value = || crate::option_value(arg, &mut args);
             match arg.as_str() {
+                "--kind" => options.kind = true,
+                "--builder" => options.builder = Some(value()?),
+                "--runtime" => options.runtime = Some(value()?),
                 "--require" => {
                     let name = value()?;
                     let step = Step::ALL.into_iter().find(|s| s.name() == name);
@@ -138,6 +149,10 @@ impl Options {
         }
         if merge && options.merge.len() < 2 {
             return Err("--merge takes the reports of two cells or more".into());
+        }
+        options.kind |= options.require.contains(&Step::Kind);
+        if !options.kind && (options.builder.is_some() || options.runtime.is_some()) {
+            return Err("--builder and --runtime need --kind or --require kind".into());
         }
         Ok(options)
     }
@@ -172,6 +187,7 @@ struct Outcome {
     reason: String,
     expected: String,
     observed: String,
+    evidence: Vec<String>,
 }
 
 impl Outcome {
@@ -184,6 +200,7 @@ impl Outcome {
             reason: reason.lines().next().unwrap_or_default().to_owned(),
             expected: String::new(),
             observed: String::new(),
+            evidence: Vec::new(),
         }
     }
 
@@ -207,7 +224,7 @@ impl Outcome {
             "reason": self.reason,
             "expected": self.expected,
             "observed": self.observed,
-            "evidence": [],
+            "evidence": self.evidence,
         })
     }
 }
@@ -368,7 +385,7 @@ fn check(function: &Function, options: &Options) -> Report {
         &mut report,
     );
     decisions(function, &mut report);
-    not_built(Step::Kind, "the kind suite", &mut report);
+    kind::check(function, options, built, &triples, &mut report);
     report
 }
 
@@ -1200,14 +1217,8 @@ mod tests {
         assert_eq!(report(&[], std::slice::from_ref(&provisional)).exit(), 0);
         assert_eq!(report(&[Step::Decisions], &[provisional]).exit(), 1);
         assert_eq!(report(&[Step::Keys], &[pass]).exit(), 1);
-        // A step with no code is never a pass: required, it exits 1.
-        let mut r = report(&[Step::Kind], &[]);
-        not_built(Step::Kind, "the kind suite", &mut r);
-        assert_eq!(
-            (r.outcomes[0].status, r.outcomes[0].reason.as_str()),
-            (Status::Skip, "not_built")
-        );
-        assert_eq!(r.exit(), 1);
+        let unavailable = outcome(Step::Kind, Status::Skip, "no_image");
+        assert_eq!(report(&[Step::Kind], &[unavailable]).exit(), 1);
         for reason in EXEMPT {
             let skip = outcome(Step::Keys, Status::Skip, reason);
             assert_eq!(report(&[Step::Keys], &[skip]).exit(), 0, "{reason}");
