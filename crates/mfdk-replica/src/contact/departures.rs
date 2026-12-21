@@ -1,0 +1,410 @@
+use super::*;
+use crate::depart::{Class, Departure};
+
+const MS: u64 = 1_000_000;
+const T: Timing = Timing {
+    w: 8 * MS,
+    g: 6 * MS,
+    d: 10 * MS,
+    m: 0,
+    cap: 80 * MS,
+};
+
+/// Voters 1 to 3, `witness` the witness if any, in contact up to
+/// `until`, each report from a voter of `cut` lost.
+fn mesh(witness: Option<NodeId>) -> std::vec::Vec<Contact> {
+    let mut config = Config::default();
+    config
+        .sets
+        .push(Fixed::from_slice(&[1, 2, 3]).unwrap())
+        .unwrap();
+    (1..=3)
+        .map(|me| {
+            let role = if Some(me) == witness {
+                Role::Witness
+            } else {
+                Role::Engine
+            };
+            let mut c = Contact::new(me, role, T);
+            c.set_config(config.clone(), &[]);
+            c
+        })
+        .collect()
+}
+
+pub(crate) fn exchange(cs: &mut [Contact], now: u64, cut: &[NodeId]) {
+    let mut sent = std::vec::Vec::new();
+    for c in cs.iter_mut() {
+        c.period(now, |to, r| sent.push((to, r.clone())));
+    }
+    for (to, r) in sent {
+        if !cut.contains(&r.from) {
+            cs[to as usize - 1].fold(&r, now, now);
+        }
+    }
+}
+fn rounds(cs: &mut [Contact], from: u64, until: u64, cut: &[NodeId]) {
+    for now in (from..=until).step_by(PERIOD as usize) {
+        exchange(cs, now, cut);
+    }
+}
+
+fn id(index: u64) -> LogId<NodeId> {
+    LogId::new(openraft::CommittedLeaderId::new(1, 1), index)
+}
+
+fn departure(voter: NodeId, class: Class) -> Departure {
+    Departure {
+        voter,
+        class,
+        apply_ns: 0,
+    }
+}
+
+fn built(cs: &mut [Contact]) {
+    let versions = crate::report::Versions::default();
+    for c in cs.iter_mut() {
+        c.set_identity([0; 32], versions, [0; 32]);
+        c.set_built(true, false);
+        c.set_processed(Some(MS), None);
+    }
+}
+
+// At 2 + W a diverged engine beside an engine that commits resyncs: the
+// witness commits nothing but votes, so with it the set keeps its
+// quorum while the engine is gone.
+#[test]
+fn a_diverged_engine_resyncs_at_2_plus_w() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[1].diverge();
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(cs[1].ask_resync(40 * MS));
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+}
+
+// At 2 + W with engine 2 diverged and engine 1 departing for a roll,
+// the roll's Departure commits first, on the leader's view and the
+// witness's alike, and the resync waits until that slot's new
+// incarnation is swapped in: past the gate's bound the roll would
+// leave ungated while the resyncing slot was out.
+#[test]
+fn a_roll_goes_before_a_resync() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[1].diverge();
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(cs[1].ask_resync(40 * MS));
+    cs[0].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert_eq!(cs[0].grant(60 * MS, &[]), [(1, Class::Roll)]);
+    assert_eq!(cs[2].grant(60 * MS, &[]), [(1, Class::Roll)]);
+    for c in cs.iter_mut() {
+        c.note_departure(id(4), departure(1, Class::Roll), true);
+    }
+    rounds(&mut cs, 62 * MS, 80 * MS, &[1]);
+    assert_eq!(cs[2].grant(80 * MS, &[]), [], "1 is out, not swapped");
+    let mut swapped = Config::default();
+    swapped
+        .sets
+        .push(Fixed::from_slice(&[2, 3, 4]).unwrap())
+        .unwrap();
+    cs.push(Contact::new(4, Role::Engine, T));
+    for c in cs.iter_mut() {
+        c.set_config(swapped.clone(), &[]);
+    }
+    built(&mut cs);
+    rounds(&mut cs, 82 * MS, 100 * MS, &[1]);
+    assert_eq!(cs[2].grant(100 * MS, &[]), [(2, Class::Resync)]);
+}
+
+// At N = 3 with two engines diverged, both ask to resync and the gate
+// passes one: only that one leaves, at its Departure's apply. The
+// other's waits until the first slot's new incarnation is swapped in
+// for the old one.
+#[test]
+fn two_diverged_engines_resync_one_at_a_time() {
+    let mut cs = mesh(None);
+    built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[1].diverge();
+    cs[2].diverge();
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(cs[1].ask_resync(40 * MS) && cs[2].ask_resync(40 * MS));
+    assert!(!cs[1].ask_resync(40 * MS), "once");
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+    assert_eq!(cs[0].grant(60 * MS, &[(2, Class::Resync)]), []);
+    let resync = Departure {
+        voter: 2,
+        class: Class::Resync,
+        apply_ns: 70 * MS,
+    };
+    for c in cs.iter_mut() {
+        c.note_departure(id(4), resync, false);
+    }
+    assert_eq!(cs[0].grant(60 * MS, &[]), [], "2's is outstanding");
+    assert!(!cs[1].resynced(70 * MS), "not committed");
+    for c in cs.iter_mut() {
+        c.note_departure(id(4), resync, true);
+    }
+    assert!(!cs[1].resynced(70 * MS - 1), "before its apply");
+    assert!(cs[1].resynced(70 * MS) && !cs[2].resynced(70 * MS));
+    rounds(&mut cs, 62 * MS, 80 * MS, &[2]);
+    assert_eq!(cs[0].grant(80 * MS, &[]), [], "2 is gone, not swapped");
+    let mut swapped = Config::default();
+    swapped
+        .sets
+        .push(Fixed::from_slice(&[1, 3, 4]).unwrap())
+        .unwrap();
+    cs.push(Contact::new(4, Role::Engine, T));
+    for c in cs.iter_mut() {
+        c.set_config(swapped.clone(), &[]);
+    }
+    built(&mut cs);
+    rounds(&mut cs, 82 * MS, 100 * MS, &[2]);
+    assert_eq!(cs[0].grant(100 * MS, &[]), [(3, Class::Resync)]);
+}
+
+// Two roll departures at once: the lower id passes, the other waits
+// behind it while the leader's grant, its log or the departing voter's
+// report holds it outstanding. An eviction takes no gate.
+#[test]
+fn the_gate_passes_one_roll_at_a_time_and_an_eviction_at_once() {
+    let mut cs = mesh(None);
+    cs[1].depart(Some(Class::Roll), true);
+    cs[2].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    let now = 20 * MS;
+    assert_eq!(cs[0].grant(now, &[]), [(2, Class::Roll)]);
+    assert_eq!(cs[0].grant(now, &[(2, Class::Roll)]), []);
+    cs[0].note_departure(id(4), departure(2, Class::Roll), false);
+    assert_eq!(cs[0].grant(now, &[]), []);
+
+    let mut cs = mesh(None);
+    cs[1].depart(Some(Class::Roll), true);
+    cs[1].note_departure(id(4), departure(2, Class::Roll), true);
+    cs[2].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[0].grant(now, &[]), [], "2 reports its own committed");
+
+    cs[2].depart(Some(Class::Eviction), false);
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert_eq!(cs[0].grant(30 * MS, &[]), [(3, Class::Eviction)]);
+}
+
+// A voter out of contact closes the gate to a roll, which would leave
+// the set without a majority; once it is heard again the roll passes.
+#[test]
+fn the_gate_holds_a_roll_while_a_voter_is_out_of_contact() {
+    let mut cs = mesh(None);
+    cs[1].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[3]);
+    assert_eq!(cs[0].grant(40 * MS, &[]), []);
+    rounds(&mut cs, 42 * MS, 50 * MS, &[]);
+    assert_eq!(cs[0].grant(50 * MS, &[]), [(2, Class::Roll)]);
+}
+
+// The leader's own roll waits while another voter's is pending, though
+// its id is lower, and passes once it is the only one.
+#[test]
+fn the_leaders_own_departure_passes_last() {
+    let mut cs = mesh(None);
+    cs[0].depart(Some(Class::Roll), true);
+    cs[1].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[0].grant(20 * MS, &[]), [(2, Class::Roll)]);
+    let mut cs = mesh(None);
+    cs[0].depart(Some(Class::Eviction), false);
+    cs[1].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[0].grant(20 * MS, &[]), [(2, Class::Roll)]);
+    let mut cs = mesh(None);
+    cs[0].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[0].grant(20 * MS, &[]), [(1, Class::Roll)]);
+}
+
+// At 2 + W a witness's roll passes before an engine's pending with it.
+#[test]
+fn the_witness_passes_the_gate_first() {
+    let mut cs = mesh(Some(3));
+    cs[1].depart(Some(Class::Roll), true);
+    cs[2].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[0].grant(20 * MS, &[]), [(3, Class::Roll)]);
+}
+
+// A stop, all departing and a voter still classifying ask for nothing.
+#[test]
+fn only_a_classified_departure_that_requests_one_is_granted() {
+    for class in [None, Some(Class::Stop), Some(Class::AllDeparting)] {
+        let mut cs = mesh(None);
+        cs[1].depart(class, false);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert_eq!(cs[0].grant(20 * MS, &[]), [], "{class:?}");
+    }
+}
+
+#[test]
+fn departures_follow_the_log_and_the_configuration() {
+    let mut c = mesh(None).remove(0);
+    c.depart(Some(Class::ScaleIn), false);
+    c.note_departure(id(4), departure(1, Class::ScaleIn), false);
+    c.note_departure(id(5), departure(3, Class::ScaleIn), false);
+    assert_eq!(c.departure(), Some((0, false)));
+    assert!(c.leaving().is_empty());
+    c.note_departure(id(4), departure(1, Class::ScaleIn), true);
+    assert_eq!(c.departure(), Some((0, true)));
+    assert!(c.departing.unwrap().committed);
+    assert_eq!(c.leaving(), [1]);
+    c.truncated(5);
+    c.note_departure(id(6), departure(2, Class::Roll), false);
+    c.installed(id(6));
+    assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
+    // Removed from the configuration, it keeps its own Departure, so it
+    // withholds from A and leaves once it committed; another voter's
+    // goes. A voter scaled in stays leaving, so no leader adds it back.
+    c.note_departure(id(7), departure(3, Class::Roll), true);
+    c.note_departure(id(8), departure(6, Class::ScaleIn), true);
+    let mut config = Config::default();
+    config
+        .sets
+        .push(Fixed::from_slice(&[2, 4, 5]).unwrap())
+        .unwrap();
+    c.set_config(config, &[]);
+    assert_eq!(c.departure(), Some((0, true)));
+    assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
+    assert_eq!(c.leaving(), [1, 6]);
+}
+
+// An unknown departure, its API unread at SIGTERM, that committed is
+// the leader's to classify: once it scales the voter in, the voter is
+// leaving and no longer unclassified. An uncommitted one is not yet.
+#[test]
+fn a_committed_unknown_departure_is_classified_by_the_leader() {
+    let mut c = mesh(None).remove(0);
+    c.note_departure(id(4), departure(2, Class::Unknown), false);
+    c.note_departure(id(5), departure(3, Class::Unknown), true);
+    assert_eq!(c.unclassified(), [3]);
+    c.note_departure(id(4), departure(2, Class::Unknown), true);
+    assert_eq!(c.unclassified(), [2, 3]);
+    c.scale_in(3);
+    assert_eq!(c.unclassified(), [2]);
+    assert_eq!(c.leaving(), [3]);
+}
+
+// A diverged engine takes the leadership over from nobody: it commits
+// nothing, so a set it led would stall.
+#[test]
+fn a_diverged_engine_is_no_successor() {
+    let mut cs = mesh(None);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].successor(2, 20 * MS));
+    cs[1].diverge();
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(!cs[0].successor(2, 30 * MS));
+    assert!(cs[0].successor(3, 30 * MS));
+    // At 2 + W the one test serves a departing engine's hand-over and
+    // the witness's alike: neither hands over to a diverged engine.
+    let mut cs = mesh(Some(3));
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].has_successor(20 * MS) && cs[2].has_successor(20 * MS));
+    cs[1].diverge();
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(!cs[0].has_successor(30 * MS), "a departing engine leads on");
+    assert!(cs[2].has_successor(30 * MS), "the witness has engine 1");
+    cs[0].diverge();
+    rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+    assert!(!cs[2].has_successor(40 * MS), "the witness leads on");
+}
+
+#[test]
+fn all_departing_successor_and_a_producing_peer_read_the_reports() {
+    let mut cs = mesh(None);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!cs[0].all_departing());
+    assert!(cs[0].successor(2, 20 * MS) && !cs[0].successor(1, 20 * MS));
+    // Unheard for longer than w but not yet held silent, 2 stays a
+    // successor; held silent, it is none.
+    let gap = 20 * MS + T.w + 2 * PERIOD;
+    assert!(!cs[0].in_contact(2, gap) && cs[0].successor(2, gap));
+    assert!(!cs[0].successor(2, 20 * MS + T.silence()));
+    assert!(cs[0].has_successor(20 * MS));
+    cs[1].depart(None, false);
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(
+        !cs[0].successor(2, 30 * MS),
+        "a departing engine takes nothing over"
+    );
+    assert!(!cs[0].all_departing());
+    cs[2].depart(None, false);
+    rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+    assert!(cs[0].all_departing());
+    assert!(!cs[0].has_successor(40 * MS));
+    assert!(!cs[0].peer_produces(40 * MS));
+    // A single voter has nobody departing beside it.
+    let mut one = Contact::new(1, Role::Engine, T);
+    let mut config = Config::default();
+    config.sets.push(Fixed::from_slice(&[1]).unwrap()).unwrap();
+    one.set_config(config, &[]);
+    assert!(!one.all_departing());
+}
+
+// At 2 + W an engine's other set is the witness and the witness's an
+// engine; one heard within w counts. At N no voter has another role.
+#[test]
+fn the_other_set_is_a_voter_of_the_other_role_in_contact() {
+    let mut cs = mesh(Some(3));
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].other_set(20 * MS) && cs[2].other_set(20 * MS));
+    rounds(&mut cs, 22 * MS, 40 * MS, &[3]);
+    assert!(!cs[0].other_set(40 * MS), "the witness out of contact");
+    assert!(cs[2].other_set(40 * MS), "the engines still heard");
+    let mut n = mesh(None);
+    rounds(&mut n, 0, 20 * MS, &[]);
+    assert!(!n[0].other_set(20 * MS));
+}
+
+#[test]
+fn a_producing_peer_commits_and_does_not_depart() {
+    let mut cs = mesh(None);
+    for c in &mut cs {
+        c.set_built(true, false);
+        c.set_processed(Some(MS), None);
+    }
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].peer_produces(20 * MS));
+    cs[1].depart(Some(Class::Unknown), true);
+    cs[2].depart(Some(Class::Unknown), true);
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(!cs[0].peer_produces(30 * MS));
+}
+
+// A diverged voter resyncs from a peer committing on its own key: one
+// of another key holds a state of another build.
+#[test]
+fn a_committing_donor_commits_on_this_voters_key() {
+    let mut cs = mesh(None);
+    let versions = crate::report::Versions::default();
+    for c in &mut cs {
+        c.set_identity([0; 32], versions, [0; 32]);
+        c.set_built(true, false);
+        c.set_processed(Some(MS), None);
+    }
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].committing_donor(20 * MS));
+    cs[0].set_identity([1; 32], versions, [0; 32]);
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(!cs[0].committing_donor(30 * MS), "another key");
+    cs[1].set_identity([1; 32], versions, [0; 32]);
+    rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+    assert!(cs[0].committing_donor(40 * MS));
+    cs[1].withdraw(0);
+    rounds(&mut cs, 42 * MS, 50 * MS, &[]);
+    assert!(!cs[0].committing_donor(50 * MS), "built, not committing");
+}

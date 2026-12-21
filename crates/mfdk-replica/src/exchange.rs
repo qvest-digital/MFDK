@@ -499,17 +499,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         sleep_until(next);
         let mut contact = lock(&shared.contact);
         newest_config(raft, &mut seen, &mut contact);
-        let ids = inboxes
-            .iter()
-            .chain(outboxes)
-            .map(|b| b.peer())
-            .filter(|&id| id != 0);
-        let mut heard = Ids::new();
-        for id in ids {
-            if !heard.contains(&id) && heard.push(id).is_err() {
-                break;
-            }
-        }
+        let heard = peer_ids(inboxes, outboxes);
         if heard != booking {
             contact.set_booking(&heard);
             booking = heard;
@@ -529,37 +519,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         contact.record_jitter(now.saturating_sub(next), now);
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
-        let mut latest = lock(&shared.latest);
-        for (slot, latest) in inboxes.iter().zip(latest.iter_mut()) {
-            // A report counts from the node its own connection's `Hello`
-            // names, so an older incarnation accepted after the live one
-            // leaves the live one's reports counted.
-            if let Some((len, at, node)) = slot.take(&mut frame[..])
-                && let Ok(report) = decode(&frame[..len])
-                && report.from == node
-            {
-                contact.name(report.from, &slot.name);
-                contact.fold(&report, at, now);
-                *latest = Some(Latest {
-                    node: report.from,
-                    standing: report.standing,
-                    echoes: report.echo.map(|e| e.seq),
-                    names: report.names,
-                    config: report.config.id,
-                    at,
-                });
-            }
-            // A peer held silent broke contact as one whose stream ended;
-            // a report from before its contact last broke no longer counts.
-            if latest.is_some_and(|l| contact.silent(l.node, now)) {
-                slot.broke_at.fetch_max(now, Ordering::AcqRel);
-            }
-            let broke_at = slot.broke_at.load(Ordering::Acquire);
-            if latest.is_some_and(|l| l.at <= broke_at) {
-                *latest = None;
-            }
-        }
-        drop(latest);
+        receive_reports(shared, &mut contact, inboxes, &mut frame[..], now);
         let epoch = shared.epochs.header();
         contact.period(now, |to, report| {
             if let Some(slot) = outboxes.iter().find(|s| s.peer() == to) {
@@ -749,6 +709,60 @@ async fn read_reports(
             endpoint.epochs().note(from, epoch);
         } else if endpoint.epochs().admit(Kind::Report, from, epoch)? {
             slot.put(&buf[..len], tai_now(), from);
+        }
+    }
+}
+
+fn peer_ids(inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot>]) -> Ids {
+    let ids = inboxes
+        .iter()
+        .chain(outboxes)
+        .map(|b| b.peer())
+        .filter(|&id| id != 0);
+    let mut heard = Ids::new();
+    for id in ids {
+        if !heard.contains(&id) && heard.push(id).is_err() {
+            break;
+        }
+    }
+    heard
+}
+
+fn receive_reports(
+    shared: &Shared,
+    contact: &mut Contact,
+    inboxes: &[Arc<Slot>],
+    frame: &mut [u8],
+    now: u64,
+) {
+    let mut latest = lock(&shared.latest);
+    for (slot, latest) in inboxes.iter().zip(latest.iter_mut()) {
+        // A report counts from the node its own connection's `Hello`
+        // names, so an older incarnation accepted after the live one
+        // leaves the live one's reports counted.
+        if let Some((len, at, node)) = slot.take(frame)
+            && let Ok(report) = decode(&frame[..len])
+            && report.from == node
+        {
+            contact.name(report.from, &slot.name);
+            contact.fold(&report, at, now);
+            *latest = Some(Latest {
+                node: report.from,
+                standing: report.standing,
+                echoes: report.echo.map(|e| e.seq),
+                names: report.names,
+                config: report.config.id,
+                at,
+            });
+        }
+        // A peer held silent broke contact as one whose stream ended;
+        // a report from before its contact last broke no longer counts.
+        if latest.is_some_and(|l| contact.silent(l.node, now)) {
+            slot.broke_at.fetch_max(now, Ordering::AcqRel);
+        }
+        let broke_at = slot.broke_at.load(Ordering::Acquire);
+        if latest.is_some_and(|l| l.at <= broke_at) {
+            *latest = None;
         }
     }
 }
