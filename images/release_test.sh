@@ -1,12 +1,14 @@
 #!/bin/bash
 # Runs the setup and publish scripts of function-release.yml on the cases
 # each must refuse, and on one it must pass, against the registry at
-# $REGISTRY. Needs crane, jq, yq and docker buildx.
+# $REGISTRY, and the comparison with the previous release in the builder
+# image $BUILDER. Needs crane, jq, yq, git and docker buildx.
 set -eu
 wf=$(dirname "$0")/../.github/workflows/function-release.yml
 step() { yq -r ".jobs.$1.steps[] | select(.id == \"$2\") | .run" "$wf"; }
 plan=$(step setup plan)
 merge=$(step publish merge)
+change=$(step publish change)
 t=$(mktemp -d)
 fail() { echo "FAIL: $*"; exit 1; }
 
@@ -68,3 +70,37 @@ RUNNER_TEMP="$t" IMAGE="$REGISTRY/ok" VERSION=1 PLATFORMS="$both" GITHUB_OUTPUT=
 grep -q "^index=$REGISTRY/ok@sha256:" "$t/out" || fail "the good case wrote $(cat "$t/out")"
 [ "$(crane ls "$REGISTRY/ok")" = 1 ] || fail "the good case tags $(crane ls "$REGISTRY/ok")"
 echo "ok: the index of both platforms, tagged 1 only"
+
+# release DIR TAG COMMANDS: commits a descriptor declaring COMMANDS, a
+# JSON object's members, and tags it.
+release() {
+  mkdir -p "$1"
+  [ -d "$1/.git" ] || git -C "$1" init -q
+  printf '{"function":{"name":"x"},"components":[{"profile":{"values":["singleton"],"default":"singleton"},"commands":{%s}}]}\n' \
+    "$3" > "$1/mfdk.descriptor.json"
+  git -C "$1" add -A
+  GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com \
+    git -C "$1" commit -qm "$2"
+  git -C "$1" tag "$2"
+}
+compare_env=(RUNNER_TEMP="$t" GITHUB_STEP_SUMMARY="$t/summary" BUILDER="$BUILDER")
+
+release "$t/first" v1.0.0 '"hold":{}'
+: > "$t/out"
+(cd "$t/first" && env "${compare_env[@]}" VERSION=1.0.0 GITHUB_OUTPUT="$t/out" bash -c "$change") > "$t/log" 2>&1 \
+  || fail "the first release: $(cat "$t/log")"
+grep -q "No previous release" "$t/log" || fail "the first release: $(cat "$t/log")"
+echo "ok: the first release compares with nothing"
+
+release "$t/minor" v1.0.0 '"hold":{},"reset":{}'
+release "$t/minor" v1.1.0 '"reset":{}'
+(cd "$t/minor" && refuses "a dropped command without a major version" "1.1.0: the command hold was removed since 1.0.0" "$change" \
+  "${compare_env[@]}" VERSION=1.1.0)
+
+release "$t/major" v1.0.0 '"hold":{},"reset":{}'
+release "$t/major" v2.0.0 '"reset":{}'
+: > "$t/out"
+(cd "$t/major" && env "${compare_env[@]}" VERSION=2.0.0 GITHUB_OUTPUT="$t/out" bash -c "$change") > "$t/log" 2>&1 \
+  || fail "the major version: $(cat "$t/log")"
+[ "$(cat "$t/out")" = "change=roll" ] || fail "the major version wrote $(cat "$t/out")"
+echo "ok: a major version drops a command, change roll"

@@ -34,6 +34,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -60,15 +61,29 @@ jobs:
           # The golden dry run compares with the rows at the merge base.
           fetch-depth: 0
 
-      - name: Checks
+      # A change marked breaking: a `!` in the pull request's title or in a
+      # commit subject since the last v* tag, the marker release-please
+      # bumps the major version for.
+      - id: breaking
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -eu
           # The checkout belongs to the runner's user, not the container's.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2> /dev/null || true)
+          if { printf '%s\n' "$TITLE" | head -n 1; git log --format=%s "${last:+$last..}HEAD"; } \
+            | grep -Eq '^[a-z]+(\([^)]*\))?!:'; then
+            echo "flag=--breaking" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checks
+        run: |
+          set -eu
           # Without --all, which also formats local path dependencies,
           # the MFDK checkout of a path pin among them.
           cargo fmt --check
-          mfdk check --base origin/main
+          mfdk check --base origin/main ${{ steps.breaking.outputs.flag }}
 
       - name: Report
         if: ${{ !cancelled() }}
@@ -158,10 +173,34 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     uses: qvest-digital/MFDK/.github/workflows/function-release.yml@0123456789abcdef0123456789abcdef01234567
     with:
       builder: ${{ vars.MFDK_BUILDER }}
       runtime: ${{ vars.MFDK_RUNTIME }}
+
+  # The change class from the previous release, in the release's notes.
+  notes:
+    needs: release
+    if: needs.release.outputs.change != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGE: ${{ needs.release.outputs.change }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/notes.md"
+          # A re-run finds the line already there.
+          if grep -q '^Change class from the previous release:' "$RUNNER_TEMP/notes.md"; then
+            exit 0
+          fi
+          printf '\nChange class from the previous release: `%s`\n' "$CHANGE" >> "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
 ==> .dockerignore <==
 /.git
 /target

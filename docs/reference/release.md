@@ -10,7 +10,7 @@ calls it on each `v*` tag ([`mfdk new`](new.md)).
 ```mermaid
 flowchart LR
   setup["setup<br/>platforms, image, version"] --> build["build, one job per platform<br/>Dockerfile, --mfdk-selfcheck, archive"]
-  build --> publish["publish<br/>push by digest, index, chart"]
+  build --> publish["publish<br/>compare, push by digest, index, chart,<br/>attestations"]
 ```
 
 ## Inputs
@@ -22,11 +22,15 @@ flowchart LR
 | `builder` | the `BUILDER` default of the function's `Dockerfile` | the [builder](images.md#builder) image the build uses and `mfdk-render` runs in |
 | `runtime` | the `RUNTIME` default of the function's `Dockerfile` | the runtime image the function's image starts from |
 | `directory` | `.` | the function's directory in the checkout |
+| `attest` | `true` | attest the index and the chart where the repository allows it ([Attestations](#attestations)) |
 | `source-artifact`, `images-artifact`, `local-registry` | `""`, `""`, `false` | for the MFDK's own test: the function directory and the images from artifacts, and a registry on `localhost:5000` |
 
-The caller grants `packages: write`, which the pushes need. The outputs
-are `index`, the index as `<image>@<digest>`, `chart`,
-`oci://<image>/charts/<function>`, and `version`.
+The caller grants `packages: write`, which the pushes need, and
+`id-token: write` and `attestations: write`, which the attestations
+need. The outputs are `index`, the index as `<image>@<digest>`, `chart`,
+`oci://<image>/charts/<function>`, `chart-digest`, the digest of the
+chart's manifest, `version`, `change`, the change class from the
+previous release, and `attested`.
 
 ## Jobs
 
@@ -38,7 +42,10 @@ are `index`, the index as `<image>@<digest>`, `chart`,
   from the inputs that are not empty, starts the image with
   `--mfdk-selfcheck`, which must exit 0, and uploads it as the artifact
   `function-image-<arch>`.
-- `publish` runs only when every `build` job passed. It pushes each image
+- `publish` runs only when every `build` job passed. Before it pushes
+  anything, it compares the descriptor with the previous release's
+  ([Change from the previous release](#change-from-the-previous-release)).
+  It pushes each image
   by its digest, with no tag, through crane, pinned by version and
   checksum, builds the index over those digests and checks it, and only
   then tags it `<image>:<version>`. It fails, before any tag, when an
@@ -46,7 +53,60 @@ are `index`, the index as `<image>@<digest>`, `chart`,
   or the index does not list exactly the declared platforms. It then
   runs `mfdk-render` in the builder with the index as the image and the
   builder's library chart, packages the chart with `helm package` and
-  pushes it with `helm push` to `oci://<image>/charts`.
+  pushes it with `helm push` to `oci://<image>/charts`. In a public
+  repository it attests the index and the chart ([Attestations](#attestations)).
+
+## Change from the previous release
+
+The previous release is the highest `v*` tag reachable from the commit
+released that does not point at it. `publish` reads that tag's
+`mfdk.descriptor.json` in the function's directory and runs
+`mfdk-compare` in the builder:
+
+```
+mfdk-compare --descriptor FILE --version VERSION --previous FILE --previous-version VERSION
+```
+
+It prints `change: <class>` and a line for each command of the previous
+release the descriptor changed or dropped. The class is the highest the
+step reaches at the default values
+([Change classes](../concepts/change-classes.md)): `breaking` when the
+config hash of the defaults in the default mode differs, `key` when the
+key components or the `key` values of the defaults differ, else `roll`.
+An instance's own values and the extension pins of the lock are not
+compared.
+
+A changed or dropped command needs a major version: a higher major
+version, or below 1.0.0 a higher minor version. Without one
+`mfdk-compare` exits 1 and the release stops before anything is pushed.
+A new command needs none. [`mfdk check`](check.md) holds a branch to
+the same rule against its package version, or with `--breaking`, which a
+scaffold's CI passes for a `!` in the pull request's title or in a
+commit subject since the last `v*` tag, accepts the change. Without a previous release,
+or without a descriptor at its tag, nothing is compared and `change` is
+empty.
+
+The class goes into the job summary and the output `change`. A
+scaffold's `release.yml` appends it to the GitHub release's notes in a
+job of its own, the one granted `contents: write`.
+
+## Attestations
+
+`publish` attests the index and the chart with `actions/attest`: a SLSA
+build provenance attestation per subject, signed through Sigstore and
+stored with the repository's attestations. A private repository, a
+pull request from a fork and a run with `attest` false skip them: a
+private repository has attestations only on some GitHub plans, which
+the run cannot tell, and a fork's pull request gets no OIDC token. The
+output `attested` says whether they were made. The signer is
+`function-release.yml` at the commit the caller pins, not at a
+`refs/tags/v*` ref until the MFDK cuts releases, so
+`--signer-workflow` checks the workflow's path only:
+
+```sh
+gh attestation verify oci://<image>@<digest> --repo <owner>/<repository> \
+  --signer-workflow qvest-digital/MFDK/.github/workflows/function-release.yml
+```
 
 ```sh
 helm install <release> oci://<image>/charts/<function> --version <version>
@@ -76,6 +136,11 @@ containerd at it for `localhost:5000`, and runs `helm install` of the
 pushed chart with its default mode, an MXL volume and a flow per output.
 With `rt.smt=false`, the engine requests three CPUs and leaves one for
 system pods.
+On a release-please PR it first verifies the attestations of the index
+and the chart with `gh attestation verify` against
+`function-release.yml` as the signer. `release-test` attests only
+there, `attest` false elsewhere: each attestation of a public
+repository is a permanent entry in Sigstore's public transparency log.
 It passes when the release's StatefulSets have rolled out and its pods
 are ready.
 
@@ -84,7 +149,8 @@ workflow's own `setup` and `publish` scripts against a registry on
 `localhost:5000`: a platform without a runner, an image outside
 ghcr.io, a missing image and an image of another platform, none of
 which tags anything, and the index of both platforms, tagged with the
-version only.
+version only. The builder's `mfdk-compare` skips comparison on a first
+release and refuses a dropped command without a major version.
 
 All three run where the `builder` job runs, and on every release-please
 PR.

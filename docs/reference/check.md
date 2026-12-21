@@ -5,7 +5,7 @@ result. It runs in the function's checkout with cargo; its golden step
 runs golden mode, which loads libmxl from `/opt/mxl`.
 
 ```
-mfdk check [--require <step>]... [--format json] [--base <ref>]
+mfdk check [--require <step>]... [--format json] [--base <ref>] [--breaking]
            [--manifest-path <Cargo.toml>]
 mfdk check --merge <report.json> <report.json>...
 ```
@@ -27,11 +27,17 @@ flowchart LR
 | build | `cargo build --release --locked --target <triple>` of the binary for every declared platform; `cargo clippy --workspace --all-targets --locked -- -D warnings`, which takes the compute crate's `clippy.toml`; per triple, the float math of the binary's graph with `mfdk`'s own dependencies pruned, at the features the build unifies; every `describe` of `impl Component` in the sources | MFDK-LNT-001, -003, -004 ([deny lists](../concepts/rt-setup.md)) |
 | unit | `cargo test --workspace --locked` on the host, `mfdk_descriptor_is_current` included; a run of zero tests fails | |
 | golden | the dry run of [`mfdk bless`](../concepts/goldens.md) for the host's triple, against the merge base with `--base` | MFDK-DET-002, MFDK-GLD-001 |
-| keys | against the highest `vX.Y.Z` tag reachable from HEAD that does not point at HEAD: a golden row at a key that tag's rows hold, with other output hashes (001) or the same outputs and another state hash (002); a command of that tag's `mfdk.lock.json` whose digest changed or that is gone (003). A new command passes | MFDK-KEY-001..003 |
+| keys | against the highest `vX.Y.Z` tag reachable from HEAD that does not point at HEAD: a golden row at a key that tag's rows hold, with other output hashes (001) or the same outputs and another state hash (002); a command of that tag's `mfdk.lock.json` whose digest changed or that is gone, unless the package's version is a major version over the tag's: a higher major version, or below 1.0.0 a higher minor version, the rule of a [release](release.md#change-from-the-previous-release) (003). A new command passes | MFDK-KEY-001..003 |
 | rt | not run: `skip` with reason `not_built`. No no-allocation test, RealtimeSanitizer or measured `process` time | |
 | budget | not run: `skip` with reason `not_built`. No measured compute time against `compute_us`; the admission check of the declared figure fails `describe`, so the descriptor test | |
 | decisions | the descriptor's provisional marks: `skip` with reason `provisional`, naming each by JSON pointer, while one remains | MFDK-DEC-001 |
 | kind | not run: `skip` with reason `not_built`. No kind suite | |
+
+`--breaking` marks the change breaking, so MFDK-KEY-003 passes a changed
+or dropped command at the same version; a scaffold's CI passes it when
+the pull request's title or a commit subject since the last `v*` tag
+carries the `!` release-please bumps the major version for.
+Editing the pull request title reruns the check.
 
 `--base` is the ref whose merge base with HEAD holds the merged rows,
 as for `mfdk bless`: by default `origin/HEAD`, else, in a repository

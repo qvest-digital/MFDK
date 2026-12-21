@@ -7,7 +7,10 @@ name: function-release
 #
 #   setup -> build (one job per platform) -> publish
 #
-# The caller grants `packages: write` for the pushes.
+# publish compares the descriptor with the previous release's before it
+# pushes anything, and attests the index and the chart in a public
+# repository. The caller grants `packages: write` for the pushes and
+# `id-token: write` and `attestations: write` for the attestations.
 
 on:
   workflow_call:
@@ -46,6 +49,10 @@ on:
         description: Push to a registry on localhost:5000 and upload its storage as the artifact function-registry.
         type: boolean
         default: false
+      attest:
+        description: Attest the index and the chart where the repository allows it.
+        type: boolean
+        default: true
     outputs:
       index:
         description: The image index, <image>@<digest>.
@@ -56,6 +63,15 @@ on:
       version:
         description: The version of the index tag and the chart.
         value: ${{ jobs.setup.outputs.version }}
+      chart-digest:
+        description: The digest of the chart's OCI manifest.
+        value: ${{ jobs.publish.outputs.chart-digest }}
+      change:
+        description: The change class from the previous release, roll, key or breaking; empty without one.
+        value: ${{ jobs.publish.outputs.change }}
+      attested:
+        description: Whether the index and the chart carry build provenance attestations.
+        value: ${{ jobs.publish.outputs.attested }}
 
 permissions:
   contents: read
@@ -184,16 +200,28 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     outputs:
       index: ${{ steps.merge.outputs.index }}
       chart: ${{ steps.chart.outputs.chart }}
+      chart-digest: ${{ steps.chart.outputs.digest }}
+      change: ${{ steps.change.outputs.change }}
+      attested: ${{ steps.attest-chart.outcome == 'success' }}
     env:
+      # A private repository and a pull request from a fork skip them: a
+      # private repository has attestations only on some GitHub plans,
+      # which the run cannot tell, and a fork's pull request gets no OIDC
+      # token.
+      ATTEST: ${{ inputs.attest && github.event.repository.visibility == 'public' && !github.event.pull_request.head.repo.fork }}
       CRANE_VERSION: v0.22.1
       IMAGE: ${{ inputs.local-registry && format('localhost:5000/{0}', needs.setup.outputs.image) || needs.setup.outputs.image }}
       VERSION: ${{ needs.setup.outputs.version }}
     steps:
       - if: inputs.source-artifact == ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
       - if: inputs.source-artifact != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -238,6 +266,29 @@ jobs:
           TOKEN: ${{ github.token }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
+      # Before anything is pushed. The previous release is the highest v*
+      # tag below the one released; a changed or dropped command needs a
+      # major version.
+      - id: change
+        name: Compare with the previous release
+        working-directory: ${{ inputs.directory }}
+        env:
+          BUILDER: ${{ needs.setup.outputs.builder }}
+        run: |
+          set -eu
+          previous=$( (git tag --merged HEAD --no-contains HEAD --list 'v[0-9]*' --sort=-v:refname 2> /dev/null || true) | head -n 1)
+          if [ -z "$previous" ] || ! git show "$previous:./mfdk.descriptor.json" > "$RUNNER_TEMP/previous.json" 2> /dev/null; then
+            echo "No previous release to compare with." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          status=0
+          docker run --rm -v "$PWD:/function:ro" -v "$RUNNER_TEMP/previous.json:/previous.json:ro" "$BUILDER" \
+            mfdk-compare --descriptor /function/mfdk.descriptor.json --version "$VERSION" \
+            --previous /previous.json --previous-version "${previous#v}" > "$RUNNER_TEMP/change.txt" || status=$?
+          cat "$RUNNER_TEMP/change.txt"
+          { echo "Compared with $previous:"; echo; sed 's/^/    /' "$RUNNER_TEMP/change.txt"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = 0 ] || exit "$status"
+          echo "change=$(sed -n 's/^change: //p' "$RUNNER_TEMP/change.txt")" >> "$GITHUB_OUTPUT"
       - id: merge
         name: Push and merge
         env:
@@ -270,7 +321,15 @@ jobs:
             exit 1
           fi
           docker buildx imagetools create -t "$IMAGE:$VERSION" "${refs[@]}"
-          echo "index=$IMAGE@$(crane digest "$IMAGE:$VERSION")" | tee -a "$GITHUB_OUTPUT"
+          digest=$(crane digest "$IMAGE:$VERSION")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "index=$IMAGE@$digest" | tee -a "$GITHUB_OUTPUT"
+      - if: env.ATTEST == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          create-storage-record: false
 
       # The chart names the index by digest and carries the builder's
       # library chart, so it installs without the library's repository.
@@ -284,7 +343,7 @@ jobs:
           TOKEN: ${{ github.token }}
           LOCAL: ${{ inputs.local-registry }}
         run: |
-          set -eu
+          set -euo pipefail
           out=$RUNNER_TEMP/chart
           mkdir -p "$out"
           docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
@@ -298,8 +357,21 @@ jobs:
               else
                 echo "$TOKEN" | helm registry login "${IMAGE%%/*}" -u "$GITHUB_ACTOR" --password-stdin
                 helm push "/out/$FUNCTION-$VERSION.tgz" "oci://$IMAGE/charts"
-              fi'
+              fi' 2>&1 | tee "$RUNNER_TEMP/push.txt"
+          digest=$(sed -n 's/^Digest: //p' "$RUNNER_TEMP/push.txt")
+          if [ -z "$digest" ]; then
+            echo "::error::helm push printed no digest"
+            exit 1
+          fi
+          echo "digest=$digest" | tee -a "$GITHUB_OUTPUT"
           echo "chart=oci://$IMAGE/charts/$FUNCTION" | tee -a "$GITHUB_OUTPUT"
+      - id: attest-chart
+        if: env.ATTEST == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}/charts/${{ needs.setup.outputs.function }}
+          subject-digest: ${{ steps.chart.outputs.digest }}
+          create-storage-record: false
 
       - if: inputs.local-registry
         name: Stop the registry

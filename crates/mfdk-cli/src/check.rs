@@ -27,6 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
 
+use mfdk_describe::descriptor::command_step;
 use mfdk_golden::{Platform, Row, Table, check as golden};
 use serde_json::{Value, json};
 
@@ -88,6 +89,9 @@ pub struct Options {
     require: Vec<Step>,
     json: bool,
     base: Option<String>,
+    /// The change is marked breaking, as a `!` in a pull request's title
+    /// marks it for release-please.
+    breaking: bool,
     manifest: PathBuf,
     /// The reports of each CI cell, to check against each other.
     merge: Vec<PathBuf>,
@@ -99,6 +103,7 @@ impl Options {
             require: Vec::new(),
             json: false,
             base: None,
+            breaking: false,
             manifest: "Cargo.toml".into(),
             merge: Vec::new(),
         };
@@ -124,6 +129,7 @@ impl Options {
                     other => return Err(format!("--format is json, not {other}")),
                 },
                 "--base" => options.base = Some(value()?),
+                "--breaking" => options.breaking = true,
                 "--manifest-path" => options.manifest = value()?.into(),
                 "--merge" => merge = true,
                 flag if flag.starts_with('-') => return Err(format!("unknown argument {flag}")),
@@ -336,7 +342,7 @@ fn check(function: &Function, options: &Options) -> Report {
     if built {
         unit(function, &triples, &mut report);
         let rows = golden_step(function, options.base.as_deref(), &mut report);
-        keys(function, rows.as_deref(), &mut report);
+        keys(function, rows.as_deref(), options.breaking, &mut report);
     } else {
         let why = format!("{host} did not build");
         for step in [Step::Unit, Step::Golden, Step::Keys] {
@@ -855,20 +861,6 @@ fn last_release(merged: &str, at_head: &str) -> Option<String> {
         .map(|(_, t)| t.to_owned())
 }
 
-/// MFDK-KEY-003: each command of the `released` lock whose entry the
-/// current lock `now` changed or dropped. A new command passes.
-fn command_changes(released: &Value, now: &Value) -> Vec<String> {
-    let mut bad = Vec::new();
-    for (name, digest) in released["commands"].as_object().into_iter().flatten() {
-        match now["commands"].get(name) {
-            Some(d) if d == digest => {}
-            Some(_) => bad.push(format!("the command {name} changed")),
-            None => bad.push(format!("the command {name} was removed")),
-        }
-    }
-    bad
-}
-
 /// MFDK-KEY-001 and -002: the native rows whose key the release's rows
 /// hold with other output hashes, and those with the same outputs and
 /// another state hash.
@@ -884,7 +876,7 @@ fn content_changes(native: &[Row], released: &Table) -> (Vec<String>, Vec<String
     (outputs, state)
 }
 
-fn keys(function: &Function, native: Option<&[Row]>, report: &mut Report) {
+fn keys(function: &Function, native: Option<&[Row]>, breaking: bool, report: &mut Report) {
     let step = Step::Keys;
     let ids = ["MFDK-KEY-001", "MFDK-KEY-002", "MFDK-KEY-003"];
     let all = |report: &mut Report, status, reason: &str, observed: &str| {
@@ -958,17 +950,50 @@ fn keys(function: &Function, native: Option<&[Row]>, report: &mut Report) {
             }
         },
     }
+    // MFDK-KEY-003: a released command changed or dropped needs a major
+    // version of the package, by the rule of a release's mfdk-compare,
+    // or a change marked breaking, which release-please bumps to one.
+    let tagged = tag.trim_start_matches('v');
     report.push(match (released, now) {
-        (Ok(released), Ok(now)) => match command_changes(&released, &now).as_slice() {
-            [] => Outcome::new(step, Some(ids[2]), Status::Pass, &at),
-            bad => Outcome::new(
-                step,
-                Some(ids[2]),
-                Status::Fail,
-                &format!("{} {at}", bad[0]),
-            )
-            .saw("each command of the release unchanged", &bad.join("\n")),
-        },
+        (Ok(released), Ok(now)) => {
+            let step_of = command_step(
+                &released["commands"],
+                tagged,
+                &now["commands"],
+                &function.version,
+            );
+            match step_of {
+                None => Outcome::new(
+                    step,
+                    Some(ids[2]),
+                    Status::Error,
+                    &format!(
+                        "the package version {} is no MAJOR.MINOR.PATCH",
+                        function.version
+                    ),
+                ),
+                Some(s) if !s.refused() => Outcome::new(step, Some(ids[2]), Status::Pass, &at),
+                Some(_) if breaking => Outcome::new(
+                    step,
+                    Some(ids[2]),
+                    Status::Pass,
+                    &format!("{at}, marked breaking"),
+                ),
+                Some(s) => Outcome::new(
+                    step,
+                    Some(ids[2]),
+                    Status::Fail,
+                    &format!(
+                        "{} {at} without a major version: {} over {tagged}",
+                        s.changes[0], function.version
+                    ),
+                )
+                .saw(
+                    "each command of the release unchanged, or a major version",
+                    &s.changes.join("\n"),
+                ),
+            }
+        }
         (Err(e), _) | (_, Err(e)) => Outcome::new(step, Some(ids[2]), Status::Error, &e),
     });
 }
@@ -1074,6 +1099,12 @@ mod tests {
 
     fn outcome(step: Step, status: Status, reason: &str) -> Outcome {
         Outcome::new(step, None, status, reason)
+    }
+
+    #[test]
+    fn breaking_marks_the_change() {
+        assert!(!parse(&[]).unwrap().breaking);
+        assert!(parse(&["--breaking"]).unwrap().breaking);
     }
 
     fn report(required: &[Step], outcomes: &[Outcome]) -> Report {
@@ -1243,18 +1274,6 @@ dependencies = [
         assert_eq!(last_release(merged, "v0.10.0\n"), Some("v0.9.1".into()));
         assert_eq!(last_release("vx\n", ""), None);
         assert_eq!(last_release("", ""), None);
-    }
-
-    #[test]
-    fn a_changed_or_removed_command_breaks_the_key_and_a_new_one_does_not() {
-        let released = json!({"commands": {"a": "sha256:1", "b": "sha256:2"}});
-        let same = json!({"commands": {"a": "sha256:1", "b": "sha256:2", "c": "sha256:3"}});
-        assert!(command_changes(&released, &same).is_empty());
-        let changed = json!({"commands": {"a": "sha256:9"}});
-        assert_eq!(
-            command_changes(&released, &changed),
-            ["the command a changed", "the command b was removed"]
-        );
     }
 
     #[test]
