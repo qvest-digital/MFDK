@@ -239,7 +239,7 @@ impl Set {
             Some(match name {
                 "MFDK_CLUSTER_ID" => CLUSTER.into(),
                 "MFDK_STORE" => self.path(&k.to_string()).display().to_string(),
-                "MFDK_PEER_LISTEN" => log.clone(),
+                "MFDK_PEER_LISTEN" => more(name).unwrap_or_else(|| log.clone()),
                 "MFDK_CONTACT_LISTEN" => contact.clone(),
                 "MFDK_PEERS" => peers.clone(),
                 "MFDK_TLS_CERT" => self.path("cert.pem").display().to_string(),

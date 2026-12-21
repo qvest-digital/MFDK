@@ -2176,6 +2176,19 @@ fn a_joint_configuration_its_leader_left_is_completed_by_the_next() {
     panic!("the lost leader completed its change each time");
 }
 
+// Allow the first start to hear every slot while the last two log
+// addresses stay free for a stalled listener or a later start.
+fn contact_only(set: &Set) -> Vec<Replica> {
+    (3..5)
+        .map(|k| {
+            set.engine_with(k, [7; 32], tai_now, set.marker.clone(), |name| {
+                (name == "MFDK_PEER_LISTEN").then(|| "127.0.0.1:0".into())
+            })
+            .unwrap()
+        })
+        .collect()
+}
+
 // openraft answers an add only once its entry commits or is truncated,
 // and one a leader entered as its quorum went silent may never be: the
 // restart rules, which run at the start of every turn, would stop with
@@ -2193,8 +2206,10 @@ fn the_restart_rules_run_on_while_an_add_cannot_commit() {
 
 fn an_add_cannot_commit() -> Result<(), String> {
     let set = Set::new(5, false);
+    let reports = contact_only(&set);
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &replicas.iter().map(|r| r.id).collect());
+    reports.into_iter().for_each(Replica::stop);
     let l = leader(&replicas);
     let followers = || replicas.iter().enumerate().filter(|(k, _)| *k != l);
     for (_, r) in followers() {
@@ -2205,7 +2220,7 @@ fn an_add_cannot_commit() -> Result<(), String> {
     for (_, r) in followers() {
         runtime.block_on(r.raft.shutdown()).unwrap();
     }
-    let fresh = set.engine(3, [7; 32]).unwrap();
+    let fresh = again(&set, 3);
     let m = || replicas[l].raft.metrics().borrow().clone();
     let added = || {
         m().membership_config
@@ -2272,6 +2287,7 @@ fn a_peer_a_turn_did_not_reach_is_dialled_at_the_next() {
             l
         })
         .collect();
+    let reports = contact_only(&set);
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     // Accepted and held open, unanswered, as the kernel's backlog would.
     let mut held = Vec::new();
@@ -2294,7 +2310,7 @@ fn a_peer_a_turn_did_not_reach_is_dialled_at_the_next() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    for r in replicas {
+    for r in replicas.into_iter().chain(reports) {
         r.stop();
     }
 }
