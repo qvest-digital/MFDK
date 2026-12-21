@@ -109,6 +109,7 @@ async fn three(ca: &Ca) -> Vec<Voter> {
             seat: None,
         };
         let (endpoint, _) = Endpoint::new(hello, false);
+        endpoint.epochs().set(Some(1), 0, 0);
         let (acceptor, connector) = ca.tls();
         let network = Network::new(connector.clone(), endpoint.clone());
         let config = Arc::new(mfdk_replica::config());
@@ -135,6 +136,10 @@ async fn three(ca: &Ca) -> Vec<Voter> {
             endpoint,
         )
         .unwrap();
+        exchange.set_standing(mfdk_replica::report::Standing {
+            group_epoch: Some(1),
+            ..Default::default()
+        });
         voters.push(Voter {
             raft,
             exchange,

@@ -142,10 +142,19 @@ struct Exchange {
     rtt: u64,
 }
 
+/// A report outside this log can answer a restart vote and identify
+/// the configuration of a prospective member, but cannot fence a tick.
+struct RestartPeer {
+    echo: Echo,
+    role: Role,
+    config_hash: Option<[u8; 32]>,
+}
+
 struct Peer {
     id: NodeId,
     /// The booked slot its `Hello` names.
     slot: Option<String>,
+    restart: Option<RestartPeer>,
     last: Option<Report>,
     /// When `last` arrived.
     rx_at: u64,
@@ -809,6 +818,9 @@ impl Contact {
         let Some(mine) = self.own.config_hash else {
             return false;
         };
+        if let Some(p) = self.peer(voter).and_then(|p| p.restart.as_ref()) {
+            return p.role == Role::Engine && p.config_hash != Some(mine);
+        }
         (self.heard(voter))
             .is_some_and(|(_, own)| own.role == Role::Engine && own.config_hash != Some(mine))
     }
@@ -816,7 +828,8 @@ impl Contact {
     /// Whether a later incarnation `voter` may be swapped in for its
     /// slot's earlier one: once heard, and not configured otherwise.
     pub fn swappable(&self, voter: NodeId) -> bool {
-        self.heard(voter).is_some() && !self.other_config(voter)
+        (self.peer(voter).is_some_and(|p| p.restart.is_some()) || self.heard(voter).is_some())
+            && !self.other_config(voter)
     }
 
     /// A digest of the revision this voter's pod runs, for its reports.
@@ -1961,6 +1974,20 @@ impl Contact {
         self.awaited.clear();
     }
 
+    pub(crate) fn hear_restart(&mut self, r: &Report, at: u64) {
+        if let Some(p) = self.peer_mut(r.from) {
+            p.restart = Some(RestartPeer {
+                echo: Echo {
+                    seq: r.seq,
+                    received_at: at,
+                    silent_at: Some(at),
+                },
+                role: r.own.role,
+                config_hash: r.own.config_hash,
+            });
+        }
+    }
+
     /// Folds a report that arrived at `received_at` into what this voter
     /// knows, judged at the later of `received_at` and `now`. A report not
     /// newer than the sender's last one is ignored. The units this voter
@@ -2025,6 +2052,7 @@ impl Contact {
                 });
             }
         }
+        peer.restart = None;
         peer.rx_at = received_at;
         peer.last = Some(report.clone());
         if !report.own.built || report.own.diverged {
@@ -2067,6 +2095,7 @@ impl Contact {
                 self.peers.push(Peer {
                     id,
                     slot: None,
+                    restart: None,
                     last: None,
                     rx_at: 0,
                     silent_until: None,
@@ -2112,6 +2141,17 @@ impl Contact {
         }
     }
 
+    // A learner can report the log for catch-up. Only a voter can
+    // supply an echo for a quorum, even across a membership change.
+    fn voter_echo(&self, voter: NodeId) -> Option<Echo> {
+        let p = self.peer(voter)?;
+        let r = p.last.as_ref()?;
+        if p.restart.is_some() || !r.config.contains(voter) {
+            return None;
+        }
+        r.echo
+    }
+
     /// Whether the tick from `start` to `end`, due at `due`, passed the
     /// fence: in every set of every counted configuration, a majority, this
     /// voter included, echoed a report it sent at or after `end - w`. An
@@ -2122,8 +2162,7 @@ impl Contact {
         let from = end.saturating_sub(t.w);
         let void_from = due.saturating_sub(t.g);
         let echoed = |v: NodeId| {
-            let echo = self.peer(v).and_then(|p| p.last.as_ref()?.echo);
-            echo.is_some_and(|e| {
+            self.voter_echo(v).is_some_and(|e| {
                 self.sent_at(e.seq).is_some_and(|s| s >= from)
                     && e.silent_at.is_none_or(|s| s < void_from)
             })
@@ -2137,15 +2176,23 @@ impl Contact {
             })
     }
 
-    /// Whether every set of this voter's configuration has a majority, this
-    /// voter included, heard directly within w of `now`.
+    /// A majority of every counted set, including this voter where
+    /// named, echoed a report sent within w of `now`.
     pub fn majority_contact(&self, now: u64) -> bool {
+        let w = self.timing(now).w;
+        let heard = |&&v: &&NodeId| {
+            v == self.me
+                || self
+                    .voter_echo(v)
+                    .and_then(|e| self.sent_at(e.seq))
+                    .is_some_and(|sent| now.saturating_sub(sent) < w)
+        };
         !self.config.sets.is_empty()
             && self
-                .config
-                .sets
+                .counted(now)
                 .iter()
-                .all(|set| 2 * set.iter().filter(|&&v| self.in_contact(v, now)).count() > set.len())
+                .flat_map(|c| &c.sets)
+                .all(|set| 2 * set.iter().filter(heard).count() > set.len())
     }
 
     /// Whether a majority of every set of this voter's configuration, this
@@ -3057,7 +3104,16 @@ impl Contact {
 
     /// Builds this period's report for every addressee and hands each to
     /// `send`, then drops the slack records they carried.
-    pub fn period(&mut self, now: u64, mut send: impl FnMut(NodeId, &Report)) {
+    pub fn period(&mut self, now: u64, send: impl FnMut(NodeId, &Report)) {
+        self.exchange_period(now, false, send);
+    }
+
+    pub(crate) fn exchange_period(
+        &mut self,
+        now: u64,
+        fresh: bool,
+        mut send: impl FnMut(NodeId, &Report),
+    ) {
         self.expire(now);
         // The periods on the TAI clock, so a voter restarted on its store
         // numbers its reports above those of its earlier process.
@@ -3099,6 +3155,9 @@ impl Contact {
                     p.silent_until
                 },
             });
+            if fresh {
+                out.echo = p.restart.as_ref().map(|r| r.echo);
+            }
             let above = p.last.as_ref().and_then(|r| r.committed).map(|c| c.index);
             out.listed.clear();
             out.unlisted_min = None;
