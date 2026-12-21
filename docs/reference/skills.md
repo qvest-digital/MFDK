@@ -45,11 +45,22 @@ A sync
 - refuses with exit 3, before anything is written, where a file is in
   the way that it did not write: any other digest. The message names
   each such file;
+- refuses with exit 3, before a skill file is read or anything is
+  written, where the manifest is a symbolic link or names a path that is not below the
+  skills directory, and in a project where the skills directory
+  resolves outside the project; and before anything is written where a
+  file it writes or removes, a directory of that file below the skills
+  directory, or `.claude` for the link, is a symbolic link;
 - links `.claude/skills` when nothing is at that path;
 - prints every path it writes or removes, or `the skills are current`.
 
 Files beside the shipped ones, such as a user's own skills, are never
-read or touched.
+read or touched. A manifest that is no `mfdk-skills/v1` JSON is an
+error, exit 2.
+
+The sync loads no libmxl, so the `mfdk` of
+[Install the command line](../guides/install.md#2-install-the-command-line)
+runs it on the host, where `--user` writes to the user's `$HOME`.
 
 `mfdk check` refuses with exit 3 while a project skill or the manifest
 differs from what this `mfdk` ships (MFDK-SKL-001), and runs no other

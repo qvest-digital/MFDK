@@ -104,6 +104,10 @@ any commit identity set there. Check the identity again before scaffolding.
 - **Tests of what it computes.** A harness runs the function offline.
   Golden rows pin its output per CPU architecture, and `mfdk bless` writes
   and checks them: [Golden rows](docs/concepts/goldens.md).
+- **Skills for coding agents.** `mfdk` ships four: `mfdk new` commits
+  three into the function, `mfdk skills sync` updates them, and
+  `mfdk check` refuses skills other than the ones its `mfdk` ships:
+  [Skills](docs/reference/skills.md).
 - **Observability.** Metrics, JSON logs, health probes, status pages,
   dashboards and alert rules:
   [Observability](docs/reference/observability.md).

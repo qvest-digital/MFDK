@@ -215,8 +215,8 @@ file outside the paths listed above.
 | `mfdk-demo` | a function `mfdk new` scaffolds, built by its own `Dockerfile`; the `builder` job builds and starts it |
 
 The `builder` CI job, which runs where the images, the domain runtime,
-the crates, the timecode example, the schemas, the skills, the BOM, the toolchain
-or CI changed, builds
+the crates, the alerts, the dashboards, the chart, the timecode example,
+the schemas, the skills, the BOM, the toolchain or CI changed, builds
 the builder on each arch and runs
 `images/builder_test.sh` in it: a check that its `mfdk` names the
 commit, `mfdk new --arch all` on the checkout, which blesses the
