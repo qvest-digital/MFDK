@@ -107,7 +107,7 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
 | `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
-| `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
+| `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on; the seed is required, as every NMOS id derives from it |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
 | `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
@@ -301,7 +301,7 @@ The engine's environment:
 | `MFDK_PUBLIC_ORIGIN`, `MFDK_SESSION_KEYS` | with `oidc` and the route: `https://` and the route host, and the mounted session keys |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
-| `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
+| `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL`, `MFDK_NMOS_INSTANCE`, `MFDK_NMOS_CONTROL` | with IS-04 on; the label is `<release> <namespace>`, the instance `<release>`, the control `http://<release>.<namespace>:8080/api/v1` ([NMOS IS-04](../concepts/nmos.md#configuration)) |
 | `MFDK_STORE` | `/var/lib/mfdk/store` at 1, the singleton's journal directory |
 | `MFDK_SECRETS` | `/etc/mfdk/secrets`, with a declared secret; each secret's Secret is mounted at `/etc/mfdk/secrets/<secret>` |
 

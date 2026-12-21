@@ -392,6 +392,21 @@ its new pin.
 git -C "$checkout" switch "$original"
 ```
 
+## A running set
+
+Snapshot format 9 requires a fresh set, even with NMOS off. Stop every
+old engine and witness before starting the new set with empty stores.
+A rolling upgrade or rollback across this boundary is unsafe. Older
+builds cannot read the two new registration entries. Each build refuses
+snapshots of another format with exit 78.
+
+**Replacement loses state.** The chart stores logs and snapshots in
+memory volumes that disappear with the pods. The new set starts from
+the chart values without the previous command history or saved state.
+
+The function name `nmos` is reserved. Set `nmos.clusterSeed` whenever
+the Node API runs, even without a registry. See [Deploy](deploy.md).
+
 ## Optional CI and publication
 
 The default image tags match only when `$new` is the release commit for

@@ -541,6 +541,8 @@ pub(crate) fn exit(e: Error) -> Exit {
 /// A running replica's control plane.
 pub struct Replica {
     pub id: NodeId,
+    /// Its slot in the set.
+    pub slot: u32,
     pub raft: Raft,
     pub store: Store,
     pub exchange: Arc<Exchange>,
@@ -614,6 +616,42 @@ pub struct Replica {
 }
 
 impl Replica {
+    /// Its current Raft term.
+    pub fn term(&self) -> u64 {
+        self.raft.metrics().borrow().current_term
+    }
+
+    /// Whether it leads within its quorum lease, as the NMOS registrar
+    /// does, with an entry of its term committed and applied as the
+    /// leader's turn requires: every registrar or registration an earlier
+    /// leader got committed is then in its state.
+    pub fn leads(&self) -> bool {
+        let m = self.raft.metrics().borrow().clone();
+        let applied = m.last_applied.map(|a| a.index);
+        let caught_up = self.exchange.with(|c, _| {
+            c.last_committed().is_some_and(|l| {
+                l.leader_id.term == m.current_term && applied.is_some_and(|a| a >= l.index)
+            })
+        });
+        m.state == ServerState::Leader && self.exchange.may_lead() && caught_up
+    }
+
+    /// Commits a control entry stamped now; false if it did not commit
+    /// within a turn, as when it no longer leads.
+    pub fn commit(&self, body: Body) -> bool {
+        let now = tai_now();
+        let entry = Entry {
+            e_ns: now,
+            floor_ns: now,
+            body,
+        };
+        let Ok(bytes) = entry.encode() else {
+            return false;
+        };
+        let write = async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
+        matches!(self.runtime.block_on(write), Ok(Ok(_)))
+    }
+
     /// Opens the store, refusing one of another format or another config
     /// hash and one holding a command digest this build lacks, exit 78,
     /// takes or draws its incarnation, and starts the log, the peer
@@ -942,6 +980,7 @@ impl Replica {
         });
         drop(entered);
         Ok(Replica {
+            slot: s.replica.slot,
             id,
             raft,
             store,

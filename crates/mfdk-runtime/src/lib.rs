@@ -35,6 +35,7 @@ pub mod class3;
 pub mod exit;
 pub mod ext;
 pub mod inputs;
+pub mod nmos;
 pub mod obs;
 pub mod reducer;
 pub mod replica;
@@ -50,7 +51,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
@@ -1339,6 +1340,8 @@ where
     let replay = joining
         .as_ref()
         .map(|_| Reduction::new(&booking.config, at, &math));
+    // Each output's name and flow definition, of the lane built last.
+    let mut sent: Vec<(String, mfdk_mxl::flow::FlowDef)> = Vec::new();
     let (mut built_lane, built, first, mut reducer, verified, mut decider, catch, halted, steps) = loop {
         let built = if followed.is_empty() {
             None
@@ -1630,6 +1633,10 @@ where
             .as_ref()
             .and_then(|f| f.clock())
             .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
+        sent = outputs
+            .iter()
+            .map(|o| (o.name.clone(), o.def.clone()))
+            .collect();
         let lane = lane(
             &domain,
             schedule,
@@ -1702,6 +1709,24 @@ where
     if let Some((r, _)) = &replica {
         r.exchange.with(|c, now| c.set_building(Vec::new(), now));
     }
+    // The member flows' write lateness and earliest commit come from the
+    // set's starting timing, or a singleton's starting margin.
+    let base = replica.as_ref().map_or(
+        mfdk_replica::contact::Timing {
+            w: 0,
+            g: 0,
+            d: 0,
+            m,
+            cap: 0,
+        },
+        |(_, t)| *t,
+    );
+    let nmos = nmos_node(
+        &booking,
+        &sent,
+        (raise, base),
+        replica.as_ref().map(|(r, _)| r),
+    )?;
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
     let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
     drop(live);
@@ -1986,6 +2011,14 @@ where
                 return e;
             }
         }
+        if let Some((n, served)) = &nmos {
+            let (stop, r) = (&stop, replica.as_ref().map(|(r, _)| r));
+            let margin = &*margin_in_force;
+            let spawned = control.spawn(s, "nmos", move || n.run(r, margin, served, stop));
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
         // The lane's threads, then the release of its writers: from a
         // signal on, all of it within T_drain.
         let lane_end = s.spawn(|| {
@@ -2142,6 +2175,13 @@ where
                 match &replica {
                     Some((r, _)) => {
                         let d = r.depart(|n| env::var(n).ok(), r.departure);
+                        // Only a stop of the whole set takes the Node off
+                        // the registry; a roll keeps it.
+                        if let (Some((n, _)), Class::Stop | Class::AllDeparting) =
+                            (&nmos, d.class())
+                        {
+                            n.delete();
+                        }
                         let gate = if d.gated() { ", gated" } else { "" };
                         let class = class_name(d.class());
                         log(
@@ -2527,6 +2567,62 @@ fn role_name(state: openraft::ServerState) -> &'static str {
         ServerState::Learner => "learner",
         ServerState::Shutdown => "shutdown",
     }
+}
+
+/// With NMOS IS-04 on, its configuration with the function's ports, whose
+/// member flows include the raise allowance `raise` and were built from the
+/// timing `base`, and the documents the Node API answers, which it serves
+/// from here on.
+fn nmos_node<F: mfdk_describe::describe::Component>(
+    booking: &start::Booking<F>,
+    outputs: &[(String, mfdk_mxl::flow::FlowDef)],
+    (raise, base): (u64, mfdk_replica::contact::Timing),
+    replica: Option<&replica::Replica>,
+) -> Result<Option<(nmos::Nmos, Arc<nmos::Served>)>, Exit> {
+    let started = mfdk_replica::exchange::tai_now();
+    let Some(mut n) = nmos::Nmos::from_env(&booking.descriptor, |v| env::var(v).ok(), started)?
+    else {
+        return Ok(None);
+    };
+    (n.raise, n.base) = (raise, base);
+    let ports = &booking.descriptor["components"][0];
+    for b in &booking.outputs {
+        let flow = outputs.iter().find(|(name, _)| *name == b.name);
+        if let (Some(o), "sender") = (
+            flow,
+            ports["outputs"][b.entry]["nmos"].as_str().unwrap_or(""),
+        ) {
+            n.senders.push(mfdk_nmos::Sender {
+                name: b.name.clone(),
+                flow: o.1.clone(),
+            });
+        }
+    }
+    for b in &booking.inputs {
+        n.receivers
+            .extend(nmos::receiver(&b.name, &ports["inputs"][b.entry]));
+    }
+    if n.registries.is_empty() {
+        log(
+            events::NMOS_UNREGISTERED,
+            "NMOS is on and MFDK_NMOS_REGISTRY is empty: the Node API is served, nothing registers",
+            Value::Null,
+        );
+    }
+    let served = Arc::new(Mutex::new(n.resources(replica)));
+    let listen = env::var("MFDK_NMOS_LISTEN").unwrap_or_else(|_| format!("0.0.0.0:{}", nmos::PORT));
+    let bound = mfdk_obs::ops::bind(Some(&listen));
+    let listener = bound.map_err(|e| Exit::refused(format!("MFDK_NMOS_LISTEN {listen}: {e}")))?;
+    let shared = Arc::clone(&served);
+    let routes = mfdk_nmos::node::routes(move || {
+        shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    });
+    mfdk_obs::ops::serve_any_origin(listener, routes)
+        .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))?;
+    Ok(Some((n, served)))
 }
 
 fn class_name(class: Class) -> &'static str {

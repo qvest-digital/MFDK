@@ -79,6 +79,8 @@ a part works; reference pages list what it holds.
   the self-check, the image smoke and what a release publishes.
 - [Observability](reference/observability.md): probes, status pages,
   metrics, the JSON log, dashboards and alert rules.
+- [NMOS IS-04](concepts/nmos.md): the resources an instance serves on
+  the Node API, their ids and versions, and registration with a registry.
 - [Command HTTP API](reference/http-api.md): the routes, the checks
   before the log, the problem registry, the OpenAPI document and the
   view stream.

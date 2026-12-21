@@ -181,6 +181,10 @@ spec:
           value: {{ .Values.nmos.clusterSeed | quote }}
         - name: MFDK_NMOS_NODE_LABEL
           value: {{ printf "%s %s" .Release.Name .Release.Namespace | quote }}
+        - name: MFDK_NMOS_INSTANCE
+          value: {{ .Release.Name | quote }}
+        - name: MFDK_NMOS_CONTROL
+          value: {{ printf "http://%s.%s:8080/api/v1" .Release.Name .Release.Namespace | quote }}
         {{- end }}
         {{- with .Values.mfdk.secrets }}
         - name: MFDK_SECRETS

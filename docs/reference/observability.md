@@ -298,6 +298,9 @@ runtime leaves it as the environment gives it.
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
 | `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
 | `auth.refused` | info | a command request without a valid identity; `method` and `target` |
+| `nmos.unregistered` | warn | NMOS is on and nothing registers: with no registry configured the Node API is served, with no `MFDK_NMOS_INSTANCE` it is not either |
+| `nmos.registered` | info | the registrar registered resources anew; `registry` |
+| `nmos.registry_failed` | warn | a registry did not answer or refused a resource; `registry` |
 
 ### A function's log records
 
