@@ -2574,19 +2574,19 @@ fn role_name(state: openraft::ServerState) -> &'static str {
 /// timing `base`, and the documents the Node API answers, which it serves
 /// from here on.
 fn nmos_node<F: mfdk_describe::describe::Component>(
-    booking: &start::Booking<F>,
+    instance: &start::Booking<F>,
     outputs: &[(String, mfdk_mxl::flow::FlowDef)],
     (raise, base): (u64, mfdk_replica::contact::Timing),
     replica: Option<&replica::Replica>,
 ) -> Result<Option<(nmos::Nmos, Arc<nmos::Served>)>, Exit> {
     let started = mfdk_replica::exchange::tai_now();
-    let Some(mut n) = nmos::Nmos::from_env(&booking.descriptor, |v| env::var(v).ok(), started)?
+    let Some(mut n) = nmos::Nmos::from_env(&instance.descriptor, |v| env::var(v).ok(), started)?
     else {
         return Ok(None);
     };
     (n.raise, n.base) = (raise, base);
-    let ports = &booking.descriptor["components"][0];
-    for b in &booking.outputs {
+    let ports = &instance.descriptor["components"][0];
+    for b in &instance.outputs {
         let flow = outputs.iter().find(|(name, _)| *name == b.name);
         if let (Some(o), "sender") = (
             flow,
@@ -2598,9 +2598,24 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
             });
         }
     }
-    for b in &booking.inputs {
-        n.receivers
-            .extend(nmos::receiver(&b.name, &ports["inputs"][b.entry]));
+    for b in &instance.inputs {
+        let port = &ports["inputs"][b.entry];
+        if port["nmos"] == "receiver" {
+            let key = port["name"].as_str().unwrap_or_default();
+            let offset = instance.timing["inputs"][key]["offset"]
+                .as_u64()
+                .unwrap_or(0);
+            let mut receiver = nmos::receiver(&b.name, port, instance.plan.entry(key).as_ref())
+                .ok_or_else(|| {
+                    Exit::refused(format!(
+                        "invalid receiver constraints or group for {}",
+                        b.name
+                    ))
+                })?;
+            receiver.read_lateness_ns = base.m as i64 - ahead_ns(&instance.timing) as i64;
+            receiver.offset = offset;
+            n.receivers.push(receiver);
+        }
     }
     if n.registries.is_empty() {
         log(
@@ -2739,6 +2754,23 @@ fn fill(entry: &Value, constant: impl FnOnce() -> Vec<u8>) -> (Fill, Vec<u8>) {
     }
 }
 
+/// Each direction has its own set, filled as the expanded ports are read.
+fn port_hint(
+    port: &Value,
+    name: &str,
+    hints: &mut std::collections::BTreeSet<String>,
+) -> Result<String, Exit> {
+    let hint = mfdk_nmos::caps::hint(port, name)
+        .ok_or_else(|| Exit::refused(format!("invalid group for {name}")))?;
+    if !port["nmos"].is_null() && !hints.insert(hint.clone()) {
+        return Err(Exit::refused(format!(
+            "duplicate {} group hint {hint}",
+            port["nmos"]
+        )));
+    }
+    Ok(hint)
+}
+
 /// The output specs of a booking: each booked output's flow, a family
 /// member's from its family's entry, its geometry resolved from the
 /// booking's config, or for a geometry that follows an input from the
@@ -2754,6 +2786,7 @@ fn outputs<'c>(
 ) -> Result<Vec<OutputSpec>, Exit> {
     let function = descriptor["function"]["name"].as_str().unwrap_or_default();
     let declared = &descriptor["components"][0]["outputs"];
+    let mut hints = std::collections::BTreeSet::new();
     let mut specs = Vec::new();
     for Booked { name, id, entry } in booked {
         let out = &declared[entry];
@@ -2794,7 +2827,7 @@ fn outputs<'c>(
             def: FlowDef {
                 id: id.clone(),
                 label: format!("{function} {name}"),
-                group_hint: format!("{function}:{name}"),
+                group_hint: port_hint(out, name, &mut hints)?,
                 lateness: None,
                 its_shift: Vec::new(),
                 rate,
@@ -2834,10 +2867,14 @@ fn inputs(
     constant: impl Fn(Port<'_>) -> Vec<u8>,
 ) -> Result<Vec<InputSpec>, Exit> {
     let declared = &descriptor["components"][0]["inputs"];
+    let mut hints = std::collections::BTreeSet::new();
     booked
         .iter()
         .map(|Booked { name, id, entry }| {
             let input = &declared[entry];
+            if input["nmos"] == "receiver" {
+                port_hint(input, name, &mut hints)?;
+            }
             let keys = &timing["inputs"][input["name"].as_str().unwrap_or_default()];
             let caps = match &input["caps"] {
                 Value::String(_) => planned(input["name"].as_str().unwrap_or_default()),
@@ -4028,6 +4065,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn group_roles_are_unique_per_direction_after_expansion() {
+        let mut family =
+            json!({"namePattern":"^mic-[0-9]$","kind":"audio","group":"mix","nmos":"receiver"});
+        let sender = json!({"kind":"audio","group":"mix","role":"Audio","nmos":"sender"});
+        for names in [["mic-1", "mic-2"], ["mic-2", "mic-1"]] {
+            let mut receivers = std::collections::BTreeSet::new();
+            let mut senders = std::collections::BTreeSet::new();
+            let first = port_hint(&family, names[0], &mut receivers).unwrap();
+            assert_eq!(port_hint(&sender, "main", &mut senders).unwrap(), first);
+            assert!(port_hint(&family, names[1], &mut receivers).is_err());
+            assert!(port_hint(&sender, "aux", &mut senders).is_err());
+            family["role"] = json!("Audio");
+        }
+    }
+
     // An output family's members are outputs of the family's entry, each
     // on its own flow; every output takes its declared default fill.
     #[test]
@@ -4059,7 +4112,7 @@ mod tests {
                 specs[1].def.label.as_str(),
                 specs[1].def.group_hint.as_str()
             ),
-            ("fn aux-0", "fn:aux-0")
+            ("fn aux-0", "aux-0:Data")
         );
     }
 

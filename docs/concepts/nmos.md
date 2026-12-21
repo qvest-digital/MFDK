@@ -39,8 +39,7 @@ and earliest commit. Changes in D and w move only write lateness.
 A proposal changes neither. Write-ahead and input offsets stay fixed
 for the instance. The Flow keeps the signed times and each input's
 shift. A singleton publishes its raised margin on the next refresh.
-A Receiver takes every format its input
-accepts. Senders and receivers take the transport
+Senders and receivers take the transport
 `urn:x-nmos:transport:mxl`. The Node's and the Device's label is
 `MFDK_NMOS_NODE_LABEL`, `<instance> <namespace>` by default.
 
@@ -136,3 +135,44 @@ Snapshot format 9 requires a [fresh set](../guides/upgrade.md#a-running-set).
 
 Registry discovery by DNS-SD is not implemented: only the configured
 URLs are used.
+
+## Port groups and receiver capabilities
+
+A Sender, its Flow and its MXL member share the BCP-002 group hint
+`urn:x-nmos:tag:grouphint/v1.0`. Receivers use the same convention.
+The value is `<group>:<role>`. The group defaults to the individual
+port name, including for a family member. The role defaults to
+`Video`, `Audio` or `Data` (also for events). Set the same group on
+related ports. After expanding families, startup rejects duplicate roles
+within a group among Senders or among Receivers. A Sender and a Receiver
+can share a role. Leave the group unset for a family with multiple
+members so each gets its own group. Neither part can be blank
+or contain a colon.
+
+For example, with IS-04 enabled, pair a video input with an audio input
+by calling `.group("feed")` on both. To distinguish two audio inputs,
+add `.role("Main")` and `.role("Alternate")`.
+
+```rust
+d.input(video)
+    .formats(["video/v210"])
+    .caps(Caps::video(["video/v210"]).frame(1920, 1080))
+    .group("feed")
+    .nmos_receiver();
+```
+
+Audio Receivers require `audio/` media types and video Receivers
+require `video/` media types. Ancillary `video/smpte291` is data.
+The flow format must also match the Receiver kind.
+
+The Receiver advertises every declared format unless static or
+[planned caps](../reference/declarations.md) select a subset.
+BCP-004 `caps.media_types` lists that selection. One entry in
+`caps.constraint_sets` combines the media types with maximum video
+width and height or an exact audio channel count. In the example a
+1280 by 720 frame fits. A 1920 by 1200 frame exceeds the height limit.
+
+The Receiver tag `urn:x-mfdk:read-lateness-ns` is the current margin
+minus write-ahead in signed nanoseconds. A margin change updates it
+with the resource version. `urn:x-mfdk:read-offset` is the input's
+content offset in index units.

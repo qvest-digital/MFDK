@@ -109,7 +109,8 @@ any commit identity set there. Check the identity again before scaffolding.
   `mfdk check` refuses versions that differ from the ones shipped with
   the CLI. See [Skills](docs/reference/skills.md).
 - **[NMOS IS-04](docs/concepts/nmos.md).** When enabled, every engine
-  serves the same instance resources on the Node API. One process
+  serves the same resources, including receiver capabilities and port
+  groups, on the Node API. One process
   registers them with the configured registry.
 - **Observability.** Metrics, JSON logs, health probes, status pages,
   dashboards and alert rules:

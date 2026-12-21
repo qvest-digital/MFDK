@@ -499,6 +499,8 @@
           "properties": {"min": {"$ref": "#/$defs/count"}, "max": {"$ref": "#/$defs/expr"}}
         },
         "fill": {"$ref": "#/$defs/fill"},
+        "group": {"type":"string","pattern":"^[^:]+$"},
+        "role": {"type":"string","pattern":"^[^:]+$"},
         "nmos": {"const": "receiver"}
       }
     },
@@ -539,6 +541,8 @@
         "capacity": {"type": "integer", "minimum": 1},
         "maxEventBytes": {"type": "integer", "minimum": 1},
         "fill": {"$ref": "#/$defs/fill"},
+        "group": {"type":"string","pattern":"^[^:]+$"},
+        "role": {"type":"string","pattern":"^[^:]+$"},
         "nmos": {"const": "sender"}
       },
       "allOf": [

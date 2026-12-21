@@ -32,6 +32,12 @@ with its own table and a type name.
 | `MFDK_T_RATIONAL` | `rational` | `mfdk_rational` |
 | `MFDK_T_STRUCT` | a named struct | a nested struct |
 
+From minor 8, `mfdk_input_desc` and `mfdk_output_desc` accept optional
+`group` and `role` strings for [port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities).
+For audio or video inputs, `cap_formats` with `ncap_formats` selects
+a subset of `formats`. Set both `max_width` and `max_height` for video
+or `channels` for audio. Zero leaves a limit unset.
+
 `mfdk_d_domain_ahead_ms` declares, from minor 5, how far ahead of the
 clock a domain declared before may write at most
 ([timing keys](descriptor.md#timing-keys)).

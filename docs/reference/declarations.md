@@ -180,6 +180,8 @@ and `mfdk_derive`: not generic and never inlined, so every binary that
 runs the function calls the same compiled code.
 
 An input declared with `InputDecl::caps_from_plan()` gets its
-capabilities from `Component::plan` instead of a fixed list.
+capabilities from `Component::plan` instead of a fixed list. Both forms
+use a nonempty subset of the input formats and positive limits. See
+[receiver capabilities](../concepts/nmos.md#port-groups-and-receiver-capabilities).
 [Change classes](../concepts/change-classes.md#the-sweep) explains
 how the build checks the plan.

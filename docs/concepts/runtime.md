@@ -185,8 +185,8 @@ output flows publish
 ([Flows of the process](mxl-io.md#flows-of-the-process)), follow from
 it. Each output writes
 the flow id `io.json` gives its port, its geometry resolved from the
-instance's config, labelled `<function> <port>` with the group hint
-`<function>:<port>`. The first tick is due at least 50 ms after the
+instance's config, labelled `<function> <port>` with the
+[group hint](nmos.md#port-groups-and-receiver-capabilities) `<group>:<role>`. The first tick is due at least 50 ms after the
 start. A singleton's params come from its
 [live reducer](reducer.md) as an engine's do, over the commands its
 journal holds.

@@ -836,11 +836,44 @@ pub unsafe extern "C" fn mfdk_d_input(
             MFDK_KIND_EVENT => b.describe.input(In::<mfdk::Event>::new(name)),
             other => return Err(format!("input {name}: no kind {other}")),
         };
+        if x.ncap_formats != 0 || x.max_width != 0 || x.max_height != 0 || x.channels != 0 {
+            let subset = if x.ncap_formats == 0 {
+                formats.clone()
+            } else {
+                // SAFETY: the caller supplies ncap_formats pointers to strings.
+                unsafe {
+                    items(x.cap_formats, x.ncap_formats, "cap_formats")?
+                        .iter()
+                        .map(|f| text(*f, "a cap format"))
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            };
+            let mut caps = match x.kind {
+                MFDK_KIND_VIDEO => mfdk::Caps::video(subset),
+                MFDK_KIND_AUDIO => mfdk::Caps::audio(subset),
+                _ => return Err("caps require audio or video".into()),
+            };
+            if x.max_width != 0 || x.max_height != 0 {
+                caps = caps.frame(x.max_width, x.max_height);
+            }
+            if x.channels != 0 {
+                caps = caps.channels(x.channels);
+            }
+            decl.caps(caps);
+        }
         if !formats.is_empty() {
             decl.formats(formats);
         }
         if let Some(f) = fill(x.fill)? {
             decl.fill(f);
+        }
+        // SAFETY: the caller supplies nullable strings for the declaration.
+        let (group, role) = unsafe { (opt_text(x.group, "group")?, opt_text(x.role, "role")?) };
+        if let Some(group) = group {
+            decl.group(group);
+        }
+        if let Some(role) = role {
+            decl.role(role);
         }
         if x.nmos {
             decl.nmos_receiver();
@@ -950,6 +983,14 @@ pub unsafe extern "C" fn mfdk_d_output(
         }
         if x.kind == MFDK_KIND_EVENT && (x.capacity != 0 || x.max_event_bytes != 0) {
             decl.capacity(x.capacity, x.max_event_bytes);
+        }
+        // SAFETY: the caller supplies nullable strings for the declaration.
+        let (group, role) = unsafe { (opt_text(x.group, "group")?, opt_text(x.role, "role")?) };
+        if let Some(group) = group {
+            decl.group(group);
+        }
+        if let Some(role) = role {
+            decl.role(role);
         }
         if x.nmos {
             decl.nmos_sender();

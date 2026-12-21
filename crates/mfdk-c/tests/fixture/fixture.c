@@ -255,12 +255,13 @@ static mfdk_status au_describe(void* user, mfdk_describer* d) {
     mfdk_d_input(d,
                  &(mfdk_input_desc){.struct_size = sizeof(mfdk_input_desc), .kind = MFDK_KIND_AUDIO,
                                     .name = "in", .formats = AU_FORMATS, .nformats = 1,
+                                    .group = "mix", .role = "Main", .channels = 1,
                                     .fill = MFDK_FILL_SILENCE},
                  &AU_IN);
     mfdk_d_output(d,
                   &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
                                       .kind = MFDK_KIND_AUDIO, .name = "out", .domain = "a",
-                                      .format = "audio/float32", .channels = 1},
+                                      .format = "audio/float32", .channels = 1, .group = "mix"},
                   &AU_OUT);
     mfdk_d_signal_state(d, sizeof(float));
     return mfdk_d_state(d, 1, no_fields, 0, 0);
@@ -285,6 +286,24 @@ static mfdk_outcome au_process(void* user, mfdk_tick* t, const void* params) MFD
     for (size_t i = 0; i + 4 <= s.len1; i += 4) memcpy(s.data1 + i, &value, 4);
     return MFDK_WRITE;
 }
+
+static mfdk_status wrong_media(void* user, mfdk_describer* d) {
+    static const char* const formats[] = {"video/v210"};
+    mfdk_port port;
+    au_describe(user, d);
+    mfdk_d_nmos(d, MFDK_NMOS_IS04);
+    return mfdk_d_input(d, &(mfdk_input_desc){.struct_size = sizeof(mfdk_input_desc),
+                        .kind = MFDK_KIND_AUDIO, .name = "mic", .formats = formats,
+                        .nformats = 1, .nmos = true}, &port);
+}
+
+const mfdk_function fx_wrong_media = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = wrong_media,
+    .reduce = reduce,
+    .derive = derive,
+    .process = au_process,
+};
 
 const mfdk_function fx_audio = {
     .struct_size = sizeof(mfdk_function),
