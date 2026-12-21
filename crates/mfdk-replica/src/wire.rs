@@ -213,12 +213,21 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
 /// assert_eq!(used, buf.len());
 /// ```
 pub fn frame<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
-    let body = postcard::to_stdvec(value).map_err(invalid)?;
-    if body.len() > MAX_FRAME {
-        return Err(invalid(format!("frame of {} bytes", body.len())));
+    let buf = framed(value)?;
+    let len = buf.len() - 4;
+    if len > MAX_FRAME {
+        return Err(invalid(format!("frame of {len} bytes")));
     }
+    Ok(buf)
+}
+
+/// As [`frame`], of any length its prefix holds: for a file, which
+/// [`unframe`] reads whole.
+pub(crate) fn framed<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    let body = postcard::to_stdvec(value).map_err(invalid)?;
+    let len = u32::try_from(body.len()).map_err(invalid)?;
     let mut buf = Vec::with_capacity(4 + body.len());
-    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(&body);
     Ok(buf)
 }
