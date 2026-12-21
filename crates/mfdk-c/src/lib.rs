@@ -125,16 +125,10 @@ fn descriptor_bytes() -> Result<Vec<u8>, String> {
     jcs::to_vec(&d).map_err(|e| e.to_string())
 }
 
-/// Declares `table`, checks it as the descriptor does, and leaves it in
-/// force.
+/// Declares `table` and checks it as the descriptor does.
 fn declare(table: mfdk_function) -> Result<Vec<u8>, String> {
-    let decl = Arc::new(decl::declare(table)?);
-    decl::set_current(Some(decl));
-    let bytes = descriptor_bytes();
-    if bytes.is_err() {
-        decl::set_current(None);
-    }
-    bytes
+    decl::set_current(Some(Arc::new(decl::declare(table)?)));
+    descriptor_bytes()
 }
 
 /// Declares `table` as the process's one function, for the runtime or
@@ -142,13 +136,27 @@ fn declare(table: mfdk_function) -> Result<Vec<u8>, String> {
 /// its descriptor bytes.
 #[doc(hidden)]
 pub fn hold(table: mfdk_function) -> Result<Vec<u8>, (mfdk_status, String)> {
+    held(|| declare(table))
+}
+
+/// What `declare` returns, the process's one function held unless it
+/// refuses or panics.
+fn held(
+    declare: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, (mfdk_status, String)> {
+    struct Undo;
+    impl Drop for Undo {
+        fn drop(&mut self) {
+            release();
+        }
+    }
     if RUNTIME.swap(true, Ordering::AcqRel) {
         return Err((MFDK_ERR_STATE, "a runtime exists".into()));
     }
-    declare(table).map_err(|e| {
-        RUNTIME.store(false, Ordering::Release);
-        (MFDK_ERR_DESCRIBE, e)
-    })
+    let undo = Undo;
+    let bytes = declare().map_err(|e| (MFDK_ERR_DESCRIBE, e))?;
+    std::mem::forget(undo);
+    Ok(bytes)
 }
 
 /// Ends what [`hold`] began.
@@ -173,23 +181,17 @@ pub unsafe extern "C" fn mfdk_describe_json(
     let Some(table) = (unsafe { decl::read(func) }) else {
         return MFDK_ERR_ARG;
     };
-    guard(|| {
-        if RUNTIME.swap(true, Ordering::AcqRel) {
-            return MFDK_ERR_STATE;
+    guard(|| match hold(table) {
+        Ok(bytes) => {
+            release();
+            out.0 = bytes;
+            OK
         }
-        let result = declare(table);
-        decl::set_current(None);
-        RUNTIME.store(false, Ordering::Release);
-        match result {
-            Ok(bytes) => {
-                out.0 = bytes;
-                OK
-            }
-            Err(e) => {
-                out.0 = e.into_bytes();
-                MFDK_ERR_DESCRIBE
-            }
+        Err((MFDK_ERR_DESCRIBE, e)) => {
+            out.0 = e.into_bytes();
+            MFDK_ERR_DESCRIBE
         }
+        Err((status, _)) => status,
     })
 }
 
@@ -1060,13 +1062,13 @@ pub unsafe extern "C" fn mfdk_pull_next(
         let Some(p) = (unsafe { pull(p) }) else {
             return MFDK_ERR_ARG;
         };
-        match p.next() {
-            Ok((index, late)) => {
         // Checked before a tick is taken.
         // SAFETY: NULL or the caller's struct.
         if unsafe { decl::read(out) }.is_none() {
             return MFDK_ERR_ARG;
         }
+        match p.next() {
+            Ok((index, late)) => {
                 let info = mfdk_pull_info {
                     struct_size: 0,
                     index,
@@ -1360,6 +1362,22 @@ mod tests {
             let marked = if i < 3 { (0, 0) } else { (3, 5) };
             assert_eq!((u64_at(g, 24), u64_at(g, 32)), marked, "tick {i}");
         }
+    }
+
+    // A panic while a function is declared leaves none held: the next one
+    // declares.
+    #[test]
+    fn a_panic_while_declaring_leaves_no_function_held() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let panicked = guard(|| {
+            let _ = held(|| panic!("a declaration that panics"));
+            OK
+        });
+        assert_eq!(panicked, MFDK_ERR_PANIC);
+        // SAFETY: the fixture's table is a static the C code initialises.
+        let next = hold(unsafe { fx_events });
+        release();
+        assert!(next.is_ok(), "{next:?}");
     }
 
     #[test]
