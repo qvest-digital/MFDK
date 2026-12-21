@@ -389,6 +389,18 @@ pub enum Body {
         formed_ns: u64,
         cause: crate::restart::Cause,
     },
+    /// The engine at `ordinal`, whose pod address is `pod_ip`, registers
+    /// the instance in NMOS from this entry on: its leader, committed
+    /// before it registers.
+    Registrar { ordinal: u32, pod_ip: String },
+    /// What the registrar named at `registrar_at` registered: each
+    /// resource's type, id and version, which a successor continues from.
+    /// Applied only while that registrar is the one named, so a deposed
+    /// registrar's late write changes nothing.
+    Registered {
+        registrar_at: u64,
+        held: Vec<(String, String, String)>,
+    },
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -441,7 +453,10 @@ impl Body {
                 })
                 .min(),
             Body::Baseline { apply_ns, .. } => Some(*apply_ns),
-            Body::UnitVerdict { .. } | Body::ClockVerdict { .. } => None,
+            Body::UnitVerdict { .. }
+            | Body::ClockVerdict { .. }
+            | Body::Registrar { .. }
+            | Body::Registered { .. } => None,
             Body::FaultVerdict { void, .. } => void.map(|(_, apply_ns)| apply_ns),
             Body::Departure(d) => Some(d.apply_ns),
             Body::Restart { start_ns, .. } => Some(*start_ns),
@@ -677,6 +692,46 @@ mod tests {
             body: Body::Commands(commands),
         };
         assert_eq!(entry.encode().unwrap_err().max, MAX_ENTRY);
+    }
+
+    // The NMOS entries are the last variants, so an older build reads
+    // every earlier entry as before and refuses these, exit 78, as it
+    // refuses a variant past the last it knows.
+    #[test]
+    fn the_nmos_entries_round_trip_and_a_later_variant_is_refused() {
+        let held = vec![("node".into(), "n".into(), "5:1".into())];
+        for body in [
+            Body::Registrar {
+                ordinal: 1,
+                pod_ip: "10.0.0.1".into(),
+            },
+            Body::Registered {
+                registrar_at: 5,
+                held,
+            },
+        ] {
+            let entry = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body,
+            };
+            let bytes = entry.encode().unwrap();
+            assert_eq!(Entry::decode(&bytes).unwrap(), entry);
+        }
+        let mut later = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Registered {
+                registrar_at: 0,
+                held: Vec::new(),
+            },
+        }
+        .encode()
+        .unwrap();
+        later[2] += 1;
+        let err = Entry::decode(&later).unwrap_err();
+        assert!(matches!(err, Error::EntryUndecodable(_)));
+        assert_eq!(err.exit_code(), 78);
     }
 
     #[test]
