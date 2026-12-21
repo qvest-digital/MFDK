@@ -1,8 +1,8 @@
 # MFDK
 
-The Media Function Development Kit (MFDK) is a Rust library, with a C
-ABI, for writing media functions: programs that produce, read, analyse or
-process media streams. A function reads and writes its streams as
+The Media Function Development Kit (MFDK) is a Rust library with a C
+application binary interface (ABI) for writing media functions.
+These programs produce, read, analyse or process media streams as
 [Media eXchange Layer (MXL)](https://github.com/dmf-mxl/mxl) flows, media in shared memory in
 which every grain or sample has an index. The function declares its
 inputs, outputs, parameters and commands, and writes the code for one
@@ -19,10 +19,10 @@ C ABI and file formats can change. CI tests amd64 and arm64.
 ## Where to start
 
 1. [Install](docs/guides/install.md): get the source and create `demo`.
-2. Optionally run the [examples](examples/README.md) in `MFDK/`.
+2. Read [Terms](#terms), then optionally run the [examples](examples/README.md) in `MFDK/`.
 3. [Your first function](docs/guides/first-function.md): change the
    counter in `functions/demo/` and test it.
-4. [Terms](#terms) and [documentation](docs/README.md).
+4. Explore the [documentation](docs/README.md).
 5. For contributors only: [AGENTS.md](AGENTS.md), the rules for changing
    this repository.
 
@@ -45,8 +45,8 @@ any commit identity set there. Check the identity again before scaffolding.
 - **Clock domain, tick:** the clock a function's ports run on, with a
   rate, and one step of it; a 48 kHz audio input on a 50/1 domain reads
   960 samples a tick.
-- **hard-rt, pull:** on a hard-rt domain the runtime owns the tick thread;
-  on a soft-rt pull domain the function's own loop asks for each tick.
+- **Real time (RT):** on a hard-rt domain the runtime owns the tick thread.
+  On a soft-rt pull domain the function's own loop asks for each tick.
 - **Instance:** one deployment of a function, with its values: parameters,
   mode, and the flows its ports read and write.
 - **Descriptor:** the function's declaration as canonical JSON, which
@@ -92,7 +92,8 @@ any commit identity set there. Check the identity again before scaffolding.
 - **Commands over HTTP**, with an OpenAPI document built from the
   descriptor: [Command HTTP API](docs/reference/http-api.md). It takes
   the identities `MFDK_AUTH_MODE` sets up, `oidc`, `token` or `off`;
-  unset, it refuses every request 401.
+  unset, otherwise valid REST requests get 401. See [Identity and
+  roles](docs/reference/http-api.md#identity-and-roles) for exceptions.
 - **Tests of what it computes.** A harness runs the function offline.
   Golden rows pin its output per CPU architecture, and `mfdk bless` writes
   and checks them: [Golden rows](docs/concepts/goldens.md).

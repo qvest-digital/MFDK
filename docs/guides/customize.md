@@ -59,9 +59,10 @@ Error: UPGRADE FAILED: execution error at (tcgen/templates/function.yaml:1:4): m
 singleton, lockstep N and 2 + W. A lockstep or 2 + W instance with a
 configured output renders an `MxlFlowRedundancySet` per
 output flow, a custom resource of
-[mxl-k8s](https://github.com/qvest-digital/mxl-k8s), so it installs only
-on a cluster that runs mxl-k8s; on the kind cluster here Helm refuses it
-with `no matches for kind "MxlFlowRedundancySet"`. The fresh install
+[mxl-k8s](https://github.com/qvest-digital/mxl-k8s). The cluster needs
+the resource definition (CRD) to accept it. The lockstep exercise
+installs the CRD and checks engine readiness. Observing merged output
+also needs the controller running. The fresh install
 a mode change needs removes the release and installs it again with the
 mode's keys:
 
@@ -130,6 +131,9 @@ for both conditions (created and Ready) on all three pods before
 sending the command.
 
 ### Optional authenticated jam
+
+This step uses `kubectl`, `curl`, `yq`, `base64 -d`, `seq`, `grep`, `cat`,
+`sleep` and a shell with `kill` and `wait`.
 
 The command API is on the `api` port, 8080, which kubectl forwards to
 local port 18080. `jam` needs the `operator`

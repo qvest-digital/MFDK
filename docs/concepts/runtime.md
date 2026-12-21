@@ -157,6 +157,14 @@ Before rolling back or deleting a pod, read the
 
 ## The lane
 
+If a Ready engine is idle, check `startHold` in `/status`. For
+`inputs_pending`, check the listed flows. For `lane_building`, check
+`/delivering` for pending outputs. For `opening`, check the engine's
+[build errors](#build-errors). See [Readiness](#readiness) for when
+a held engine can be ready.
+
+### Rate and timing
+
 The domain's rate and block come from the descriptor, a parameter taken
 at the instance's value. A singleton's schedule has the margin below,
 and a tick's hold D, its contact window w and J are 0. C is the declared
@@ -217,6 +225,8 @@ takes from the bootstrap marker. The singleton does not measure
 its inputs' arrival or raise M from it, so an input that arrives later
 than M is filled on every tick.
 
+### Geometry from an input
+
 An output that follows an input's geometry takes it from the input's
 committed flow, so its lane is built only once that flow is committed:
 
@@ -253,6 +263,8 @@ both. The geometry is taken from the definition's media fields, as
 `Absent`. After a restart that empties the store, the lane waits for
 the flow again.
 
+### A late build entry
+
 The building entry, learned past its deadline by every engine, is
 decided by the leader:
 
@@ -270,6 +282,8 @@ record, so a replica that applies it records the build where every
 other one does; an engine that already built its lane on the earlier
 entry keeps or builds it again as below. The leader logs each restamp,
 `replica.build_restamped`, with its count.
+
+### Waiting for inputs and first writes
 
 While the lane waits the start is held: `/status` carries `startHold`,
 naming each followed input still pending and why, `absent` with no
@@ -306,6 +320,8 @@ until every output has written its first tick: `startHold` names the
 reason and, after the MXL domain failed the build, its error, and
 `mfdk_replica_start_held{reason="lane_building"}` is 1.
 
+### Which input definition the build uses
+
 The build is on each followed input's definition in force at the
 record's apply point, which are those of the log up to the entry that
 sets the start tick. While the lane builds, the leader stamps a followed
@@ -340,6 +356,8 @@ building entry recorded
      no:  the lane runs; a restamp before its first tick moves that
           tick
 ```
+
+### Build errors
 
 Every error in building a lane that follows its inputs is a failed
 build, a member flow that exists with another definition included,
@@ -540,7 +558,8 @@ check its leaf by.
 The chart renders every one of them for a lockstep or 2 + W instance,
 and `MFDK_AUTH_MODE` with its mode's variables only where `auth.mode`
 is set ([Chart](../reference/chart.md)); without it an engine starts
-and answers every command API request 401.
+and answers otherwise valid REST requests with 401. See [Identity and
+roles](../reference/http-api.md#identity-and-roles) for exceptions.
 
 ## Threads
 

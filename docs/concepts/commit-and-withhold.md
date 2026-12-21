@@ -232,9 +232,12 @@ Each turn enables the digests every voter announces and the set has not
 enabled, takes the floor P from the estimate E and raises it in the
 contact core, stamps each command, and packs the commands into entries.
 Without an estimate the queue waits, and so it does while a member or
-learner the leader hears reports a config hash other than its own. A
-command held so gets no answer until the hashes agree; its client sees
-only its own timeout. A command is refused before the log when:
+learner the leader hears reports a config hash other than its own.
+The receiving replica still enforces the [receipt deadline](commands.md#receipt).
+After 2 s without both stamping and local admission it returns HTTP 503
+`not_applied`. Retry with the same payload and `Idempotency-Key`.
+
+A command is refused before the log when:
 
 | refusal | condition |
 | --- | --- |

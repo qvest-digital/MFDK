@@ -115,6 +115,11 @@ sequenceDiagram
   (the fit requirement without the 50 ms reserve, floored at zero).
   The least time left bounds replay. With no known live span the
   budget has no history bound.
+  Convert the offset `d` from input indices to time at the input rate.
+  At 50 grains/s, one grain is 20 ms. With a 20 ms margin, that offset,
+  9 ms of compute, 20 ms of catch-up and no upstream timing tag, the
+  [history requirement](runtime.md#exit-codes) is 119 ms including the
+  reserve. Replay subtracts a 69 ms window from the available span.
 - **Speed.** `Budget::judge` judges the replay from its eighth tick and
   50 ms of input on. At its measured speed it must catch up while the
   first inputs it read stay in the history less the read window:

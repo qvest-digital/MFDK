@@ -1,5 +1,7 @@
 # Examples
 
+See [Terms](../README.md#terms) for real time (RT), pull and golden rows.
+
 Six functions, each a crate of the workspace, in the order to read them.
 Each one's `src/lib.rs` starts with what it does, and its
 `mfdk.descriptor.json` is what it declares. CI builds and tests all of
@@ -20,7 +22,7 @@ the runtime withholds its result.
 | [stubdev](stubdev/) | a function on a device behind an extension: the extension hooks, a device fault that makes a tick `Suspect`, and a device absent at start |
 | [probe](probe/) | a function that computes nothing: an input family reading other writers' flows, whose commit windows its input metrics show |
 
-The timecode generator is also written in C, as a test of the C ABI:
+The timecode generator also tests the C application binary interface (ABI):
 [tcgen.c](../crates/mfdk-c/tests/c/tcgen.c), whose descriptor equals the
 Rust one. [C ABI](../docs/reference/c-abi.md) explains it.
 

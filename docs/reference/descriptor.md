@@ -452,11 +452,12 @@ family; no key names one member. `aheadMs` above the declared
 at most one `ahead.maxMs`. The config hash takes the `breaking` keys,
 each only where it differs from its baseline: `raiseMs` 1, `aheadMs` 0,
 each offset 0. The declared `ahead.maxMs` only bounds `aheadMs`, so a
-domain that newly declares `ahead`, configured at 0, keeps its hash. A
-change of a key, or of a declared offset, starts a new instance of the
-function rather than rolling it, and timing at the baseline hashes as
-one made before the timing keys existed. A set configured before them
-whose component declares a non-zero initial offset hashes anew once: its
+domain that newly declares `ahead`, configured at 0, keeps its hash.
+Changing only `floorMs` rolls the instance and preserves its config
+hash. A breaking timing change requires a fresh instance. Timing at
+baseline hashes as it did before timing keys existed. A set from
+before those keys whose component declares a non-zero initial offset
+hashes anew once: its
 upgrade halts at exit 78 on the first restarted pod, and the operator
 installs it afresh. The runtime reads each
 input's offset and floor from these keys.

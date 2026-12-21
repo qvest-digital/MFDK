@@ -2,7 +2,7 @@
 
 This guide runs the timecode example on a local Kubernetes cluster made
 with [kind](https://kind.sigs.k8s.io), installed with Helm. It needs the
-image from the [build guide](build.md), and kind, kubectl and Helm. It was
+image from the [build guide](build.md), kind, kubectl, Helm and curl. It was
 run with kind 0.32 and its default node image, Kubernetes 1.36.1, and with
 Helm 4.2.
 
@@ -57,8 +57,8 @@ published yet, so the dependency is packaged from the source.
 
 An instance's values say which image runs, where the MXL domain is, and
 which flow each port writes. The MXL domain is shared memory between the
-processes on one node; here it is an `emptyDir` in memory. The flow id is
-any UUID:
+processes on one node. Here an in-memory `emptyDir` is private to the
+pod. Choose any UUID for the flow:
 
 ```sh
 mkdir -p target
@@ -128,10 +128,13 @@ of them:
 by the elapsed seconds between timestamps. At the default 50 ticks
 per second, expect about 250 more ticks after five seconds.
 
-A singleton and each replica of a lockstep set serve the command API on
-the `api` port, 8080, to the identities the chart's `auth` keys set up. With `auth.mode` unset, the default and what this guide's
-values leave, it refuses every request 401: [Identity and
-roles](../reference/http-api.md#identity-and-roles).
+This checks the process and tick rate. To read a flow from another
+pod, [share a domain](../reference/chart.md#share-a-flow-between-two-functions).
+
+The singleton and each replica serve the command API on port 8080.
+With `auth.mode` unset as here, otherwise valid REST requests get 401.
+See [Identity and roles](../reference/http-api.md#identity-and-roles)
+for exceptions.
 
 ## 7. Remove it
 
