@@ -347,6 +347,54 @@ fn a_replaced_singleton_starts_at_the_markers_margin() {
     assert_eq!(reinstalled, first, "a reinstall took the earlier marker");
 }
 
+// A live instance has a worker that must stop before libmxl unloads,
+// including when an assertion unwinds the test.
+struct HeldWriter<'a> {
+    lib: &'a Libmxl,
+    instance: mxl_sys::mxlInstance,
+    writer: mxl_sys::mxlFlowWriter,
+}
+
+impl<'a> HeldWriter<'a> {
+    fn open(libmxl: &'a Libmxl, path: &std::ffi::CStr, json: &std::ffi::CStr) -> Self {
+        let mut config = mxlFlowConfigInfo::default();
+        let mut created = false;
+        // SAFETY: both strings outlive the calls, the out-pointers are valid
+        // and the guard releases the handles before the library unloads.
+        unsafe {
+            let instance = libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr());
+            assert!(!instance.is_null());
+            let mut held = HeldWriter {
+                lib: libmxl,
+                instance,
+                writer: ptr::null_mut(),
+            };
+            let status = libmxl.mxlCreateFlowWriter(
+                instance,
+                json.as_ptr(),
+                ptr::null(),
+                &mut held.writer,
+                &mut config,
+                &mut created,
+            );
+            assert_eq!((status, created), (MXL_STATUS_OK, false));
+            held
+        }
+    }
+}
+
+impl Drop for HeldWriter<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns both handles and borrows the loaded library.
+        unsafe {
+            if !self.writer.is_null() {
+                self.lib.mxlReleaseFlowWriter(self.instance, self.writer);
+            }
+            self.lib.mxlDestroyInstance(self.instance);
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn another_producer_of_the_flow_ends_the_process_with_73() {
@@ -368,36 +416,22 @@ fn another_producer_of_the_flow_ends_the_process_with_73() {
     let rate = Rate::new(50, 1).unwrap();
     let mxl = Mxl::new(&libmxl);
     let ahead = mxl.index_at(rate, mxl.now()) + 50;
-    let mut writer = ptr::null_mut();
-    let mut config = mxlFlowConfigInfo::default();
-    let mut created = false;
     let mut info = mxlGrainInfo::default();
     let mut payload = ptr::null_mut();
     // SAFETY: the strings are NUL-terminated and outlive the calls, the
     // out-pointers are valid, and the writer and the instance are released
     // once, after the grain they open is committed.
     unsafe {
-        let instance = libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr());
-        assert!(!instance.is_null());
-        let status = libmxl.mxlCreateFlowWriter(
-            instance,
-            json.as_ptr(),
-            ptr::null(),
-            &mut writer,
-            &mut config,
-            &mut created,
-        );
-        assert_eq!(status, MXL_STATUS_OK);
-        let status = libmxl.mxlFlowWriterOpenGrain(writer, ahead, &mut info, &mut payload);
+        let held = HeldWriter::open(&libmxl, &path, &json);
+        let status = libmxl.mxlFlowWriterOpenGrain(held.writer, ahead, &mut info, &mut payload);
         assert_eq!(status, MXL_STATUS_OK);
         info.validSlices = info.totalSlices;
         assert_eq!(
-            libmxl.mxlFlowWriterCommitGrain(writer, &info),
+            libmxl.mxlFlowWriterCommitGrain(held.writer, &info),
             MXL_STATUS_OK
         );
         let code = wait(&mut child, Duration::from_secs(5));
-        libmxl.mxlReleaseFlowWriter(instance, writer);
-        libmxl.mxlDestroyInstance(instance);
+        drop(held);
         assert_eq!(code, Some(73));
     }
 }
@@ -446,26 +480,13 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
     let path = CString::new(dir.to_str().unwrap()).unwrap();
     let json = CString::new(domain.flow_def(&flow).unwrap()).unwrap();
     let mxl = Mxl::new(&libmxl);
-    let mut writer = ptr::null_mut();
-    let mut config = mxlFlowConfigInfo::default();
-    let mut created = false;
     let mut info = mxlGrainInfo::default();
     let mut payload = ptr::null_mut();
     // SAFETY: the strings are NUL-terminated and outlive the calls, the
     // out-pointers are valid, each grain opened is committed before the
     // next opens, and the writer and the instance are released once.
     unsafe {
-        let instance = libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr());
-        assert!(!instance.is_null());
-        let status = libmxl.mxlCreateFlowWriter(
-            instance,
-            json.as_ptr(),
-            ptr::null(),
-            &mut writer,
-            &mut config,
-            &mut created,
-        );
-        assert_eq!((status, created), (MXL_STATUS_OK, false));
+        let held = HeldWriter::open(&libmxl, &path, &json);
         // The process ends; the flow stays, held by the writer here.
         assert_eq!(libc::kill(old.id() as i32, libc::SIGTERM), 0);
         assert_eq!(wait(&mut old, Duration::from_secs(5)), Some(0));
@@ -484,9 +505,12 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
             let said = lines(&mut child);
             (child, said)
         };
-        // Only the engine taking over can break the lease.
-        let engine = set.as_ref().map_or(&b, |set| &set.engines[0]);
-        let mut children = process::Engines(vec![spawn(engine)]);
+        // Slot 0 needs every peer before it can start. Only slot 0
+        // opens the held member's definition and breaks the lease.
+        let engines = set
+            .as_ref()
+            .map_or(std::slice::from_ref(&b), |s| &s.engines);
+        let mut children = process::Engines(engines.iter().map(spawn).collect());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let lease = libc::fcntl(fd, libc::F_GETLEASE);
@@ -500,11 +524,11 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
         let now = mxl.now();
         let ahead = mxl.index_at(rate, now + 500_000_000);
         for i in mxl.index_at(rate, now) + 1..=ahead {
-            let status = libmxl.mxlFlowWriterOpenGrain(writer, i, &mut info, &mut payload);
+            let status = libmxl.mxlFlowWriterOpenGrain(held.writer, i, &mut info, &mut payload);
             assert_eq!(status, MXL_STATUS_OK);
             info.validSlices = info.totalSlices;
             assert_eq!(
-                libmxl.mxlFlowWriterCommitGrain(writer, &info),
+                libmxl.mxlFlowWriterCommitGrain(held.writer, &info),
                 MXL_STATUS_OK
             );
         }
@@ -531,8 +555,7 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
                 h => break h,
             }
         };
-        libmxl.mxlReleaseFlowWriter(instance, writer);
-        libmxl.mxlDestroyInstance(instance);
+        drop(held);
         assert!(logged, "{num}/{den}: missing {selected}");
         let head = head.unwrap();
         assert!(
@@ -540,7 +563,6 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
             "{num}/{den}: the head went from {ahead} to {head}, not past it"
         );
         if let Some(set) = &set {
-            children.0.extend(set.engines[1..].iter().map(spawn));
             for (_, said) in &children.0[1..] {
                 wait_for(said, "mfdk: ready");
             }
