@@ -1347,12 +1347,15 @@ impl Contact {
     /// Takes the clock reading of a wake of the witness's contact thread:
     /// the witness runs no tick, so a step of TAI against the monotonic
     /// clock past `g/2` is a [`Contact::clock_step`] at the reading's TAI
-    /// instant. An engine's scheduler detects its steps.
+    /// instant. An engine's scheduler detects its steps. The entries
+    /// applied by then are forgotten here, as an engine forgets them at
+    /// each tick it decides ([`Contact::forget_through`]).
     pub fn wake(&mut self, reading: mfdk_time::Reading) {
         let g = self.timing(reading.tai).g;
         if self.steps.wake(reading, g / 2).is_some() {
             self.clock_step(reading.tai);
         }
+        self.forget_through(reading.tai, reading.tai);
     }
 
     /// The offset of `peer`'s clock against this voter's, from the

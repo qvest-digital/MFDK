@@ -3403,3 +3403,31 @@ fn a_decided_entry_is_no_longer_kept_for_a_voter_that_is_gone() {
     cs[0].follow(Change::Committed(&decided(101, 5)), 200 * MS);
     assert!(cs[0].settled.iter().all(|k| k.log_id.index != 5));
 }
+
+// A witness decides no tick, so its wake forgets what every voter
+// committed; else it would keep each entry of its uptime.
+#[test]
+fn a_witness_forgets_what_every_voter_committed() {
+    let mut cs = mesh(2);
+    cs[0] = Contact::new(1, Role::Witness, T);
+    cs[0].set_config(config(&[&[1, 2]]), &[]);
+    let wake = |c: &mut Contact, at: u64| {
+        c.wake(mfdk_time::Reading {
+            monotonic_before: at,
+            tai: at,
+            monotonic_after: at,
+        })
+    };
+    cs[0].committed(id(1, 5), A, None, 10 * MS);
+    wake(&mut cs[0], A);
+    let listed = |c: &mut Contact, at| {
+        let mut n = 0;
+        c.period(at, |_, r| n = r.listed.len());
+        n
+    };
+    assert_eq!(listed(&mut cs[0], A), 1, "2 has not reported it");
+    cs[1].note_commit(id(1, 5));
+    round(&mut cs, A + MS, &[]);
+    wake(&mut cs[0], A + 2 * MS);
+    assert_eq!((cs[0].known().len(), cs[0].settled.len()), (0, 0));
+}
