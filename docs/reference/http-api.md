@@ -305,8 +305,13 @@ The headers a command request reads:
 
 | Header | Meaning |
 | --- | --- |
-| `Idempotency-Key` | at most 256 bytes, scoped to issuer and subject. The same payload returns the original record only while retained. The shared 384 KiB limit can evict the oldest keys before the 15 minute stamping-floor limit |
+| `Idempotency-Key` | At most 256 bytes, scoped to issuer and subject. Reusing the key with the same payload returns the original record only while the server retains it. |
 | `Prefer: respond-async` | answer once the command is admitted, without waiting for the reducer |
+
+[Admission](../concepts/commands.md#admission) retains records for
+15 minutes of stamping floor time. The shared 384 KiB limit can evict
+the oldest records sooner. A retry after expiry or eviction can run the
+command again. The [Rust client](#rust-client) never resends an attempted write.
 
 Without `Prefer: respond-async`, an immediate command is answered once
 it is final. One still not final 2 s after its apply point, moved by

@@ -357,16 +357,20 @@ by its bound, a tick after k0's; b is the latency bound below.
 - Video and data, and a domain without outputs, which the lane gates
   as video, `s = tau - C - w`. Tick k0 + 1 waits for k0 to settle, at
   the latest at k0's withhold instant, w after k0's bound.
-- Audio, `s = min(tau, max(b, tau - w)) - C`. Tick k0 + 1 computes at
-  its due whether k0 settled or not, so the copy runs only after k0
-  settled by then, or by its withhold instant where that comes first:
-  tau - C up to a tick of b, b - C up to b + w, tau - C - w above it.
-  tau - C has k0 + 1 done by the due of k0 + 2.
+- Audio, `s = min(tau, max(b, tau - w)) - C`. Tick k0 + 1 computes
+  when due even if k0 has yet to settle.
 
-The catch-up budget's term `(1 + budget) tau - C` never binds: it
-exceeds tau - C. The audio slack falls from a tick of b to one of
-b + w, so `Admission::copy_blocks` adds the last block whose tick is at
-most b + w and the one after it to the two blocks checked. At 50/1 with
+  | Tick duration | Audio slack |
+  |---|---|
+  | `tau <= b` | `tau - C` |
+  | `b < tau <= b + w` | `b - C` |
+  | `tau > b + w` | `tau - C - w` |
+
+The catch-up term `(1 + budget) tau - C` always exceeds `tau - C`.
+At fixed C the middle interval is flat. At depth one, b is fixed
+and C scales with block size, so slack can fall as blocks grow.
+For audio at that depth, `Admission::copy_blocks` also checks the
+last block at or below b + w and the next block if in range. At 50/1 with
 half a tick of compute the slack is 2 ms, a copy of 4 MB; at 25/1 with
 1 ms of compute 31 ms, 62 MB; at 48 kHz with 1 ms blocks and half a
 tick of compute 0.5 ms, 1 MB. 2 GB/s is the rate of a `memcpy`; a list

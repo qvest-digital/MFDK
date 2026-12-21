@@ -11,6 +11,11 @@ durations it names, `M`, `K`, `D`, `C`, `J` and `w`, are those of
 [A tick's instants](scheduler.md#a-ticks-instants), and `g` and the
 timing values are those of [Timing](verification.md#timing).
 
+For an idle engine, check [held starts](#the-lane) and
+[permanent core refusal](joins.md#in-the-runtime). For a fault, see
+[corrective commands](faults.md#halting-on-a-fault) and
+[rollback restrictions](faults.md#replay-failures-and-rollback).
+
 ```text
 main thread                         other threads
   --mfdk-describe: print, exit 0
@@ -157,11 +162,15 @@ Before rolling back or deleting a pod, read the
 
 ## The lane
 
-If a Ready engine is idle, check `startHold` in `/status`. For
-`inputs_pending`, check the listed flows. For `lane_building`, check
-`/delivering` for pending outputs. For `opening`, check the engine's
-[build errors](#build-errors). See [Readiness](#readiness) for when
-a held engine can be ready.
+Check `startHold` in `/status` even if the engine is [ready](#readiness).
+
+| Condition | What happens |
+|---|---|
+| `inputs_pending` | The lane waits for inputs. Check the listed flows. |
+| `lane_building` | Start stays held through the first writes. Check `/delivering`. |
+| `opening` | The engine retries a [failed build](#build-errors) while its peers run. |
+| [Permanent core refusal](joins.md#in-the-runtime) | The joiner stays up with its state unbuilt. Retries stop. |
+| Build failure with no followed input | The process [exits](#exit-codes) with the error's code. |
 
 ### Rate and timing
 

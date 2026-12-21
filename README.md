@@ -4,9 +4,12 @@ The Media Function Development Kit (MFDK) is a Rust library with a C
 application binary interface (ABI) for writing media functions.
 These programs produce, read, analyse or process media streams as
 [Media eXchange Layer (MXL)](https://github.com/dmf-mxl/mxl) flows, media in shared memory in
-which every grain or sample has an index. The function declares its
-inputs, outputs, parameters and commands, and writes the code for one
-tick, one block of indices. MFDK runs that code at the flow's rate, reads
+which every grain or sample has an index. In progressive video a grain
+is one frame. Interlaced video runs at the field rate. Audio counts
+samples. See [MXL I/O](docs/concepts/mxl-io.md).
+
+A function declares its inputs, outputs, parameters and commands.
+Its code processes one tick, a block of indices. MFDK runs that code at the flow's rate, reads
 and writes the flows, applies each command at a set tick, and runs the
 function as one process or as a set of replicas that write the same
 output.
@@ -40,8 +43,9 @@ any commit identity set there. Check the identity again before scaffolding.
 
 ## Terms
 
-- **Flow, grain, sample:** an MXL flow is one stream; a video or data flow
-  is a series of grains, one per index, an audio flow a series of samples.
+- **Flow, grain, sample:** one stream of indexed units. A video index
+  identifies a frame or field, a data index a grain and an audio index
+  a sample ([MXL I/O](docs/concepts/mxl-io.md)).
 - **Clock domain, tick:** the clock a function's ports run on, with a
   rate, and one step of it; a 48 kHz audio input on a 50/1 domain reads
   960 samples a tick.

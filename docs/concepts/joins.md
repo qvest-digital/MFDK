@@ -353,8 +353,7 @@ flowchart LR
   peers (`Contact::took_state`). Missing its state, the joiner counted
   as diverged on every tick it decided; the hand-off ends that
   divergence, as a snapshot install ends one, and puts the voter in
-  [shadow](#shadow), withdrawn, until a unit it computed there equals a
-  committed one or a rank order names it first. The decider reads the
+  [shadow](#shadow), withdrawn until it resumes. The decider reads the
   missing state under the lock the hand-off takes, so a tick decided
   across the hand-off does not diverge the joiner again. A stop ends the
   join, and so does a reset plan, which closes the hand-off slot. Every
@@ -458,15 +457,16 @@ change.
 
 ## Shadow
 
-A replica in shadow computes and hashes every tick and commits none:
-`withhold::step` withholds each, so its peers commit through on that.
-Its own resume does not wait for those ticks. The first unit that
-started at or after the first tick of its output it reported in shadow,
-each output counted on its own, and whose hash equals a committed one,
-resumes it and ends shadow, and so does a rank order learned in time
-that names it first (`Contact::set_shadow`). A
-unit that started earlier, such as an audio page the joiner entered
-midway, holds samples it did not compute, so it waits. The replica
+A replica in shadow computes ticks but commits none. Its peers
+can commit through on that evidence. For [resumption](verification.md#resume)
+only whole units computed in shadow count. A sampled video hash cannot
+decide resumption. An audio unit is a page. L2 outputs produce no hash.
+
+For each output, comparison starts with units begun at or after its
+first tick reported in shadow. A matching whole unit can end shadow,
+as can a rank order learned in time that names the replica first
+(`Contact::set_shadow`). A page begun before shadow contains samples
+the joiner did not compute, so it cannot decide. The replica
 decides each tick in shadow as it comes due, before the peers that
 commit it have reported it, so the contact thread compares the unit
 again as each of their reports arrives (`Contact::await_unit`); it

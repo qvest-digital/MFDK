@@ -222,15 +222,16 @@ flowchart LR
   RX[received commands] --> Q[queue]
   Q --> T[turn]
   C[contact: E, floor, slack] --> T
-  H[Hello digests of every voter] --> T
+  H[Hello digests from engine voters and learners] --> T
   T -- "EnableCommands" --> LOG[log]
   T -- "Commands, at most 128 KiB each" --> LOG
   T -- "refused" --> A[answers]
 ```
 
-Each turn enables the digests every voter announces and the set has not
-enabled, takes the floor P from the estimate E and raises it in the
-contact core, stamps each command, and packs the commands into entries.
+A turn [enables commands](commands.md#enabling-commands) whose digests
+every engine voter and learner in the current configuration announces.
+The witness has no part in this check. The leader raises the contact
+core's floor P from the estimate E, stamps commands and packs them into entries.
 Without an estimate the queue waits, and so it does while a member or
 learner the leader hears reports a config hash other than its own.
 The receiving replica still enforces the [receipt deadline](commands.md#receipt).
@@ -242,7 +243,7 @@ A command is refused before the log when:
 | refusal | condition |
 | --- | --- |
 | `idempotency_expired` | keyed, and received more than the retention less 60 s before E |
-| not enabled | its digest is not enabled and not announced by every voter |
+| `command_unavailable` | the digest is not enabled and at least one engine voter or learner has yet to announce it |
 | `schedule_full` | the pending set has no room for it once E released what it passed |
 
 ## Decisions

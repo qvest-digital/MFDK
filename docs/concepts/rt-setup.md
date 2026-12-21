@@ -114,7 +114,19 @@ CPU quota is unlimited or the same; otherwise every thread runs on the
 whole allowed set and the step is `Off`. A request without a limit that
 matches the allowed set is the shared pool, not exclusive CPUs.
 
+A component supports one clock domain. With one hard-rt domain and
+four allowed CPUs, a plan with SMT pairs (0, 2) and (1, 3) gives:
+
+```text
+domain rank 0 -> cpu 3   sibling 1 stays idle
+non-RT set    -> 0 2
 ```
+
+The following two-domain example illustrates the scheduler algorithm
+only. The [descriptor](../reference/descriptor.md#checks) rejects a
+second domain.
+
+```text
 allowed 0..7, SMT pairs (c, c+4), two hard-rt domains
 
 domain rank 0 -> cpu 7   sibling 3 stays idle
