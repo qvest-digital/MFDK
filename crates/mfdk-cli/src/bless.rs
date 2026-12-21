@@ -571,8 +571,8 @@ impl Function {
         } else {
             Err(Fail(
                 2,
-                "error no_baseline: no --base, and neither origin/HEAD nor a local main; \
-                 --base HEAD takes this branch's own commit"
+                "error no_baseline: no --base, and none of origin/HEAD, origin/main and a \
+                 local main; --base HEAD takes this branch's own commit"
                     .into(),
             ))
         }

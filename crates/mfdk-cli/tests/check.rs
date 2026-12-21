@@ -280,39 +280,61 @@ fn a_change_since_the_release_fails_the_keys_and_a_major_version_passes_the_comm
     assert_eq!(result(&report, "keys", Some("MFDK-KEY-001")).0, "fail");
 }
 
-// With no origin/HEAD the merged rows are origin/main's, else the local
-// main's, and a review finding says which; with neither there is no
-// base, and the error names --base HEAD.
+// The merged rows are those at the merge base with --base, else
+// origin/HEAD, else origin/main, else the local main, a review finding
+// naming a fallback; with none of them there is no base, and the error
+// names --base HEAD. Main holds a row the branch's binary no longer
+// computes, so each base shows in the golden step's outcome.
 #[test]
-fn without_origin_head_the_base_is_origin_main_or_the_local_main() {
+fn the_base_is_the_given_ref_else_origin_head_else_origin_main_else_main() {
     let tmp = repository();
     let dir = tmp.path();
-    let (out, report) = check(dir, &[]);
-    exit(&out, 0);
-    let notice = report["findings"].as_array().unwrap().iter().any(|f| {
-        f["step"] == "golden"
-            && f["fix"] == "review"
-            && f["message"].as_str().unwrap().contains("local main")
-    });
-    assert!(notice, "{report:#}");
+    git(dir, &["checkout", "-q", "-b", "work"]);
+    write(dir, "src/main.rs", &main_rs("changed"));
+    write(dir, "tests/golden/s.rows.json", &rows("changed"));
+    git(dir, &["commit", "-q", "-am", "changed"]);
+    let notice = |report: &Value, which: &str| {
+        report["findings"].as_array().unwrap().iter().any(|f| {
+            f["step"] == "golden"
+                && f["fix"] == "review"
+                && f["message"].as_str().unwrap().contains(which)
+        })
+    };
+    let golden = |report: &Value| result(report, "golden", Some("MFDK-GLD-001")).0.to_owned();
 
-    // A remote that names no default branch: its main.
-    git(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    git(dir, &["branch", "-m", "main", "work"]);
+    git(dir, &["update-ref", "refs/remotes/origin/work", "work"]);
+    git(
+        dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/work",
+        ],
+    );
+    git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
     let (out, report) = check(dir, &[]);
     exit(&out, 0);
-    let messages: Vec<&str> = report["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|f| f["message"].as_str())
-        .collect();
-    assert!(
-        messages.iter().any(|m| m.contains("origin/main's")),
-        "{report:#}"
+    assert!(!notice(&report, "no origin/HEAD"), "{report:#}");
+    let (out, report) = check(dir, &["--base", "main"]);
+    exit(&out, 1);
+    assert_eq!(golden(&report), "fail");
+
+    git(
+        dir,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
     );
+    git(dir, &["branch", "-f", "main", "work"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 1);
+    assert_eq!(golden(&report), "fail");
+    assert!(notice(&report, "origin/main's"), "{report:#}");
 
     git(dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    assert!(notice(&report, "the local main's"), "{report:#}");
+
+    git(dir, &["branch", "-D", "main"]);
     let (out, report) = check(dir, &[]);
     exit(&out, 2);
     let (status, reason) = result(&report, "golden", Some("MFDK-GLD-001"));
