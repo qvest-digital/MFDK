@@ -305,6 +305,7 @@ fn planned_caps(d: &Describe, plan: &Plan) -> Result<(), DescribeError> {
         let at = format!("/components/0/inputs/{i}/caps");
         match (&input.caps, plan.caps.get(input.name)) {
             (Some(None), Some(caps)) => {
+                caps.check_formats(&input.formats, &at)?;
                 caps.render(input.kind, &at)?;
             }
             (Some(None), None) => {
@@ -1240,6 +1241,20 @@ pub struct Caps {
 }
 
 impl Caps {
+    fn check_formats(&self, allowed: &[String], at: &str) -> Result<(), DescribeError> {
+        if self
+            .formats
+            .iter()
+            .any(|f| !f.is_empty() && !allowed.contains(f))
+        {
+            return Err(DescribeError::new(
+                format!("{at}/formats"),
+                "caps name an undeclared format",
+            ));
+        }
+        Ok(())
+    }
+
     fn new<'a>(kind: &'static str, formats: impl IntoIterator<Item = &'a str>) -> Self {
         Caps {
             kind,
@@ -1286,11 +1301,17 @@ impl Caps {
             if kind != Video::NAME {
                 return refuse(format!("{at}/frame"), "a frame is a video input's");
             }
+            if width == 0 || height == 0 {
+                return refuse(format!("{at}/frame"), "a frame needs positive dimensions");
+            }
             caps["frame"] = json!({"width": width, "height": height});
         }
         if let Some(channels) = self.channels {
             if kind != Audio::NAME {
                 return refuse(format!("{at}/channels"), "channels are an audio input's");
+            }
+            if channels == 0 {
+                return refuse(format!("{at}/channels"), "a channel count must be positive");
             }
             caps["channels"] = channels.into();
         }
@@ -1310,10 +1331,70 @@ pub struct InputDecl {
     offset: u64,
     margin: Margin,
     fill: Option<Fills>,
+    group: Option<&'static str>,
+    role: Option<&'static str>,
     pub(crate) nmos: bool,
 }
 
+/// Whether an IS-04 receiver of this kind can list the media type.
+///
+/// ```
+/// use mfdk_describe::describe::receiver_media_type;
+/// assert!(receiver_media_type("data", "video/smpte291"));
+/// assert!(!receiver_media_type("audio", "video/v210"));
+/// ```
+pub fn receiver_media_type(kind: &str, media: &str) -> bool {
+    let Some((top, sub)) = media.split_once('/') else {
+        return false;
+    };
+    if top.is_empty()
+        || sub.is_empty()
+        || sub.contains('/')
+        || media.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    match kind {
+        "video" => top == "video" && media != "video/smpte291",
+        "audio" => top == "audio",
+        "data" | "event" => media == "video/smpte291" || !matches!(top, "audio" | "video"),
+        _ => false,
+    }
+}
+
+fn grouping(
+    port: &mut Value,
+    at: &str,
+    group: Option<&str>,
+    role: Option<&str>,
+) -> Result<(), DescribeError> {
+    for (key, value) in [("group", group), ("role", role)] {
+        if let Some(value) = value {
+            if value.trim().is_empty() || value.contains(':') {
+                return Err(DescribeError::new(
+                    format!("{at}/{key}"),
+                    "a group or role needs text without a colon",
+                ));
+            }
+            port[key] = value.into();
+        }
+    }
+    Ok(())
+}
+
 impl InputDecl {
+    /// Set the group shared by related ports. Defaults to the member name.
+    pub fn group(&mut self, group: &'static str) -> &mut Self {
+        self.group = Some(group);
+        self
+    }
+
+    /// Override the default group role (Video, Audio or Data).
+    pub fn role(&mut self, role: &'static str) -> &mut Self {
+        self.role = Some(role);
+        self
+    }
+
     pub fn formats<'a>(&mut self, formats: impl IntoIterator<Item = &'a str>) -> &mut Self {
         self.formats = formats.into_iter().map(str::to_owned).collect();
         self
@@ -1375,6 +1456,12 @@ impl InputDecl {
         }
         for (i, format) in self.formats.iter().enumerate() {
             name(&format!("{at}/formats/{i}"), format)?;
+            if self.nmos && !receiver_media_type(self.kind, format) {
+                return Err(DescribeError::new(
+                    format!("{at}/formats/{i}"),
+                    "invalid receiver media type for this kind",
+                ));
+            }
         }
         if self.card.is_some() && self.pattern.is_none() {
             return Err(DescribeError::new(at, "a cardinality bounds a family"));
@@ -1382,7 +1469,10 @@ impl InputDecl {
         let caps_at = format!("{at}/caps");
         let caps = match &self.caps {
             Some(None) => json!("plan"),
-            Some(Some(caps)) => caps.render(self.kind, &caps_at)?,
+            Some(Some(caps)) => {
+                caps.check_formats(&self.formats, &caps_at)?;
+                caps.render(self.kind, &caps_at)?
+            }
             None => {
                 let formats = self.formats.iter().map(String::as_str);
                 Caps::new(self.kind, formats).render(self.kind, &caps_at)?
@@ -1415,6 +1505,7 @@ impl InputDecl {
         if let Some(fill) = &self.fill {
             input["fill"] = fill.render(&format!("{at}/fill"))?;
         }
+        grouping(&mut input, at, self.group, self.role)?;
         if self.nmos {
             input["nmos"] = "receiver".into();
         }
@@ -1607,10 +1698,24 @@ pub struct OutputDecl {
     anc: Vec<(u8, u8)>,
     capacity: Option<(u32, u32)>,
     fill: Option<Fills>,
+    group: Option<&'static str>,
+    role: Option<&'static str>,
     pub(crate) nmos: bool,
 }
 
 impl OutputDecl {
+    /// Set the group shared by related ports. Defaults to the member name.
+    pub fn group(&mut self, group: &'static str) -> &mut Self {
+        self.group = Some(group);
+        self
+    }
+
+    /// Override the default group role (Video, Audio or Data).
+    pub fn role(&mut self, role: &'static str) -> &mut Self {
+        self.role = Some(role);
+        self
+    }
+
     pub fn domain(&mut self, domain: Domain) -> &mut Self {
         self.domain = Some(domain.0);
         self
@@ -1772,6 +1877,7 @@ impl OutputDecl {
         if let Some(fill) = &self.fill {
             output["fill"] = fill.render(&format!("{at}/fill"))?;
         }
+        grouping(&mut output, at, self.group, self.role)?;
         if self.nmos {
             output["nmos"] = "sender".into();
         }
@@ -2315,6 +2421,8 @@ impl Describe {
             offset: 0,
             margin: Margin::Auto,
             fill: None,
+            group: None,
+            role: None,
             nmos: false,
         });
         self.inputs.last_mut().expect("pushed")
@@ -2335,6 +2443,8 @@ impl Describe {
             anc: Vec::new(),
             capacity: None,
             fill: None,
+            group: None,
+            role: None,
             nmos: false,
         });
         self.outputs.last_mut().expect("pushed")
@@ -3030,6 +3140,37 @@ mod tests {
     const SRC: In<Video> = In::new("src");
     const MICS: InFamily<Audio> = InFamily::new("mics", "^mic-[0-9]{2}$");
     const CHANNELS: Param<u16> = Param::new("channels");
+
+    #[test]
+    fn receivers_require_media_types_of_the_declared_kind() {
+        let mut d = Describe::default();
+        let input = d.input(SRC).nmos_receiver().formats(["audio/float32"]);
+        assert!(input.render("/i", &params()).is_err());
+        input.caps(Caps::video(["audio/float32"]));
+        assert!(input.render("/i", &params()).is_err());
+        input.caps_from_plan();
+        assert!(input.render("/i", &params()).is_err());
+    }
+
+    #[test]
+    fn groups_and_limits_are_checked_before_publication() {
+        let mut d = Describe::default();
+        let input = d.input(SRC).formats(["video/v210"]);
+        assert!(input.group("mix:A").render("/i", &params()).is_err());
+        assert!(
+            input
+                .group("mix")
+                .role(" ")
+                .render("/i", &params())
+                .is_err()
+        );
+        input.role("Main").caps(Caps::video(["video/raw"]));
+        assert!(input.render("/i", &params()).is_err());
+        input.caps(Caps::video(["video/v210"]).frame(0, 720));
+        assert!(input.render("/i", &params()).is_err());
+        input.caps_from_plan();
+        assert!(planned_caps(&d, &Plan::default().caps(SRC, Caps::video(["video/raw"]))).is_err());
+    }
 
     #[test]
     fn inputs_render_their_defaults() {

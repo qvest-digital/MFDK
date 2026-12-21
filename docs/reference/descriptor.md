@@ -191,6 +191,7 @@ two files.
 | domain paramsPool maxBytes | 16777216 |
 | domain ahead | none: the domain writes no earlier than the clock |
 | rt | `capabilities` with a `hard-rt` domain, else `none`; `require: none`, `strict: false` |
+| input and output `group`, `role` | omitted, see [port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities) |
 | input caps, offset, margin | the input's formats, 0, `auto` |
 | family cardinality | 1 to 1 |
 | L3 video output verify | `sampled` |

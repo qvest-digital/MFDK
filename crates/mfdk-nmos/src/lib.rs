@@ -7,6 +7,7 @@
 //! the descriptor and the replicated state alone, so every replica
 //! serves the same bytes.
 
+pub mod caps;
 pub mod node;
 pub mod register;
 
@@ -93,8 +94,10 @@ pub struct Sender {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receiver {
     pub name: String,
-    pub format: String,
-    pub media_types: Vec<String>,
+    pub caps: caps::Constraints,
+    pub group_hint: String,
+    pub read_lateness_ns: i64,
+    pub offset: u64,
 }
 
 /// A resource type of the Node and registration APIs.
@@ -233,6 +236,7 @@ impl Instance {
             flow["device_id"] = json!(device);
             out.push((Kind::Flow, flow));
             let mut sender = common(sender_id(k), k);
+            sender["tags"]["urn:x-nmos:tag:grouphint/v1.0"] = json!([s.flow.group_hint]);
             sender["flow_id"] = json!(flow_id);
             sender["transport"] = json!(TRANSPORT);
             sender["manifest_href"] = Value::Null;
@@ -242,8 +246,11 @@ impl Instance {
         }
         for r in &self.receivers {
             let mut receiver = common(receiver_id(&r.name), &r.name);
-            receiver["format"] = json!(r.format);
-            receiver["caps"] = json!({"media_types": r.media_types});
+            receiver["format"] = json!(r.caps.format());
+            receiver["caps"] = r.caps.document();
+            // The plan is fixed across timing changes.
+            receiver["caps"]["version"] = version(self.registrar_at).into();
+            receiver["tags"] = caps::receiver_tags(&r.group_hint, r.read_lateness_ns, r.offset);
             receiver["transport"] = json!(TRANSPORT);
             receiver["interface_bindings"] = json!([]);
             receiver["subscription"] = json!({"sender_id": null, "active": false});
@@ -332,8 +339,8 @@ mod tests {
             }],
             receivers: vec![Receiver {
                 name: "cam-a".into(),
-                format: "urn:x-nmos:format:video".into(),
-                media_types: vec!["video/v210".into()],
+                caps:caps::Constraints::resolve(&json!({"kind":"video","formats":["video/v210"],"caps":{"formats":["video/v210"]}}),None).unwrap(),
+                group_hint:"cam-a:Video".into(),read_lateness_ns:-50,offset:2,
             }],
             control: None,
             ports_at: 1_798_761_600_000_000_007,
@@ -364,6 +371,9 @@ mod tests {
         assert_eq!(flow["frame_width"], 1920);
         assert_eq!(doc(Sender)["flow_id"], flow["id"]);
         assert_eq!(doc(Sender)["transport"], TRANSPORT);
+        let hint = "urn:x-nmos:tag:grouphint/v1.0";
+        assert_eq!(doc(Sender)["tags"][hint], json!(["program:Video"]));
+        assert_eq!(doc(Sender)["tags"][hint], flow["tags"][hint]);
         assert_eq!(
             doc(Device)["receivers"],
             json!(["45971d3a-bd84-5754-8e3f-18b445360dce"])

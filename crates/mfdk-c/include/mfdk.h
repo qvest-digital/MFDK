@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 7
+#define MFDK_ABI_MINOR 8
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -216,6 +216,15 @@ typedef struct mfdk_input_desc {
     uint32_t nformats;
     mfdk_fill fill;
     bool nmos; /* an NMOS receiver */
+    /* From minor 8. NULL selects the member name and the kind's role. */
+    const char* group;
+    const char* role;
+    /* Zero leaves the limit unset. Set both dimensions for video. */
+    uint32_t max_width;
+    uint32_t max_height;
+    uint32_t channels; /* exact audio channel count */
+    const char* const* cap_formats; /* subset of formats, NULL for all */
+    uint32_t ncap_formats;
 } mfdk_input_desc;
 
 typedef uint32_t mfdk_identity;
@@ -259,6 +268,9 @@ typedef struct mfdk_output_desc {
     /* Events: at most capacity events of max_event_bytes each a tick. */
     uint32_t capacity;
     uint32_t max_event_bytes;
+    /* From minor 8. NULL selects the member name and the kind's role. */
+    const char* group;
+    const char* role;
 } mfdk_output_desc;
 
 /* Apply modes, roles, locks and late handling of a command. */

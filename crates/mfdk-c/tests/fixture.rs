@@ -12,6 +12,8 @@ use mfdk_c::function::CFn;
 #[link(name = "mfdk_c_fixture", kind = "static")]
 unsafe extern "C" {
     static fx_events: mfdk_function;
+    static fx_wrong_media: mfdk_function;
+    static fx_audio: mfdk_function;
     static fx_wait: mfdk_function;
     static fx_wait_hard: mfdk_function;
     static fx_wait_old: mfdk_function;
@@ -112,4 +114,68 @@ fn process_pull_on_a_hard_rt_domain_is_refused() {
             "process_pull runs a soft-rt pull domain only".into()
         )
     );
+}
+
+#[test]
+fn audio_receiver_refuses_a_video_format() {
+    let _one = one();
+    // SAFETY: the C fixture owns the table and callbacks.
+    let (status, why) = mfdk_c::hold(unsafe { fx_wrong_media }).unwrap_err();
+    assert_eq!(status, MFDK_ERR_DESCRIBE);
+    assert!(why.contains("receiver media type"), "{why}");
+}
+
+#[test]
+fn audio_ports_match_the_rust_declaration() {
+    use mfdk::{Audio, Caps, Component, Describe, Domain, Exec, Fill, Function, Geometry, Rate};
+    #[derive(Default)]
+    struct Mixer;
+    impl Function for Mixer {
+        const NAME: &'static str = "mixer";
+        const COMPUTE_VERSION: u32 = 1;
+    }
+    impl Component for Mixer {
+        type Config = <CFn as Component>::Config;
+        type State = <CFn as Component>::State;
+        type Command = mfdk::NoCommands;
+        type Params = ();
+        fn describe(d: &mut Describe) {
+            let a = Domain::new("a");
+            d.domain(a)
+                .rate(Rate::lit(48000, 1))
+                .block(480u32)
+                .execution(Exec::SoftRtPull)
+                .compute_us(100);
+            d.input(In::<Audio>::new("in"))
+                .formats(["audio/float32"])
+                .caps(Caps::audio(["audio/float32"]).channels(1))
+                .group("mix")
+                .role("Main")
+                .fill(Fill::Silence);
+            d.output(Out::<Audio>::new("out"))
+                .domain(a)
+                .format("audio/float32")
+                .geometry(Geometry::audio(1u32.into()))
+                .group("mix");
+        }
+        fn reduce(
+            _: &mut Self::State,
+            _: &Self::Command,
+            _: &mfdk::ApplyCtx<'_, Self::Config>,
+        ) -> Result<(), mfdk::Reject> {
+            Ok(())
+        }
+        fn derive(_: &Self::State, _: &Self::Config) {}
+        fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> Outcome {
+            Outcome::Write
+        }
+    }
+    let _one = one();
+    // SAFETY: the C fixture owns the static table and its callbacks.
+    let bytes = mfdk_c::hold(unsafe { fx_audio }).unwrap();
+    let c: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let rust = mfdk_describe::descriptor::descriptor::<Mixer>().unwrap();
+    for ports in ["inputs", "outputs"] {
+        assert_eq!(c["components"][0][ports], rust["components"][0][ports]);
+    }
 }

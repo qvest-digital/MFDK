@@ -145,7 +145,15 @@ impl Nmos {
             host: host.into(),
             port: self.port,
             senders: senders.collect(),
-            receivers: self.receivers.clone(),
+            receivers: self
+                .receivers
+                .iter()
+                .cloned()
+                .map(|mut r| {
+                    r.read_lateness_ns += earliest;
+                    r
+                })
+                .collect(),
             control: self.control.clone(),
             ports_at: registrar_at.max(at),
             registrar_at,
@@ -336,14 +344,17 @@ impl Nmos {
     }
 }
 
-/// The Receiver of an input `port` marked `nmos_receiver`, taking every
-/// format the port accepts.
-pub fn receiver(name: &str, port: &Value) -> Option<Receiver> {
-    let formats = port["formats"].as_array().into_iter().flatten();
-    (port["nmos"] == "receiver").then(|| Receiver {
+/// Resolve one marked input after planning, before applying timing.
+pub fn receiver(name: &str, port: &Value, planned: Option<&Value>) -> Option<Receiver> {
+    if port["nmos"] != "receiver" {
+        return None;
+    }
+    Some(Receiver {
         name: name.into(),
-        format: format!("urn:x-nmos:format:{}", port["kind"].as_str().unwrap_or("")),
-        media_types: formats.filter_map(Value::as_str).map(Into::into).collect(),
+        caps: mfdk_nmos::caps::Constraints::resolve(port, planned)?,
+        group_hint: mfdk_nmos::caps::hint(port, name)?,
+        read_lateness_ns: 0,
+        offset: 0,
     })
 }
 
@@ -772,12 +783,14 @@ mod tests {
     // A two-format input is a Receiver of both formats.
     #[test]
     fn a_receiver_takes_every_format_its_input_accepts() {
-        let port =
-            json!({"formats": ["video/v210", "video/v210a"], "kind": "video", "nmos": "receiver"});
-        let r = receiver("src", &port).unwrap();
-        assert_eq!(r.media_types, ["video/v210", "video/v210a"]);
-        assert_eq!(r.format, "urn:x-nmos:format:video");
-        assert!(receiver("src", &json!({"kind": "video"})).is_none());
+        let port = json!({"caps":{"formats":["video/v210","video/v210a"]},"formats": ["video/v210", "video/v210a"], "kind": "video", "nmos": "receiver"});
+        let r = receiver("src", &port, None).unwrap();
+        assert_eq!(
+            r.caps.document()["media_types"],
+            json!(["video/v210", "video/v210a"])
+        );
+        assert_eq!(r.caps.format(), "urn:x-nmos:format:video");
+        assert!(receiver("src", &json!({"kind": "video"}), None).is_none());
     }
 
     #[test]
