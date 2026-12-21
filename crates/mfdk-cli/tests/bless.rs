@@ -106,19 +106,184 @@ fn repository() -> tempfile::TempDir {
     tmp
 }
 
+fn native_artifact(dir: &Path) -> Row {
+    let out = bless(dir, &["--dry-run", "--arch", "host", "--base", "main"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = dir
+        .join("target/mfdk/golden")
+        .join(Platform::host().triple)
+        .join("f/s.rows.json");
+    let rows = Table::parse(&fs::read(path).unwrap()).unwrap();
+    let row = rows.rows().next().unwrap().clone();
+    assert!(row.source.as_deref().unwrap().starts_with("sha256:"));
+    row
+}
+
+#[test]
+fn a_native_fault_blocks_dry_run_and_reblessing() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let mut held = native_artifact(dir);
+    held.state = "changed".into();
+    let path = dir.join("tests/golden/s.rows.json");
+    let before = table(&[held, row(other().triple, 1, "merged")]);
+    fs::write(&path, &before).unwrap();
+    for args in [vec!["--arch", "host"], vec!["--arch", "host", "--dry-run"]] {
+        let out = bless(dir, &args);
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{message}");
+        assert!(message.contains("determinism_fault"), "{message}");
+        assert!(!message.contains("missed bless"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn ci_rejects_a_mixed_batch_before_writing_and_checks_working_bytes() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let ci = dir.join("target/ci/f");
+    fs::create_dir_all(&ci).unwrap();
+    let source = native_artifact(repository().path()).source;
+    let foreign = |version, hash| Row {
+        source: source.clone(),
+        ..row(other().triple, version, hash)
+    };
+    let path = dir.join("tests/golden/s.rows.json");
+    let before = table(&[row(other().triple, 1, "merged"), foreign(3, "held")]);
+    fs::write(&path, &before).unwrap();
+    let artifact = ci.join("s.rows.json");
+    fs::write(
+        &artifact,
+        table(&[foreign(2, "new"), foreign(3, "different")]),
+    )
+    .unwrap();
+    let run = || {
+        bless(
+            dir,
+            &[
+                "--from-ci",
+                &dir.join("target/ci").to_string_lossy(),
+                "--base",
+                "main",
+            ],
+        )
+    };
+    let out = run();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("determinism_fault"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    fs::write(&artifact, table(&[row(other().triple, 2, "legacy")])).unwrap();
+    assert!(String::from_utf8_lossy(&run().stderr).contains("missing CI source"));
+    fs::write(&artifact, table(&[foreign(2, "new")])).unwrap();
+    fs::write(dir.join("main.rs"), "fn main() {}").unwrap();
+    let out = run();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("different CI source"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+fn downloads_must_leave_the_native_source_unchanged() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let before = native_artifact(dir);
+    let mut foreign = row(other().triple, 2, "ci");
+    foreign.source = before.source.clone();
+    let download = dir.join("ci");
+    for package in ["f", "sibling"] {
+        let path = download.join("golden-rows-arm").join(package);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("s.rows.json"),
+            table(std::slice::from_ref(&foreign)),
+        )
+        .unwrap();
+    }
+    let import = |path: &Path| {
+        bless(
+            dir,
+            &["--from-ci", &path.to_string_lossy(), "--base", "main"],
+        )
+    };
+    let refused = import(&download);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("outside the workspace"));
+    let supported = dir.join("target/ci");
+    fs::rename(download, &supported).unwrap();
+    let out = import(&supported);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(native_artifact(dir), before);
+}
+
+#[test]
+fn an_ignored_local_input_is_named_and_the_same_import_can_be_retried() {
+    let tmp = repository();
+    let dir = tmp.path();
+    fs::write(dir.join(".gitignore"), "target/\nscratch.log\n").unwrap();
+    let mut foreign = row(other().triple, 2, "ci");
+    foreign.source = native_artifact(dir).source;
+    let download = tempfile::tempdir().unwrap();
+    let package = download.path().join("f");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("s.rows.json"), table(&[foreign])).unwrap();
+    let import = || {
+        bless(
+            dir,
+            &[
+                "--from-ci",
+                &download.path().to_string_lossy(),
+                "--base",
+                "main",
+            ],
+        )
+    };
+    let path = dir.join("tests/golden/s.rows.json");
+    let before = fs::read(&path).unwrap();
+    let scratch = dir.join("scratch.log");
+    fs::write(&scratch, "local").unwrap();
+    let out = import();
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        message.contains("scratch.log") && message.contains("commit"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::rename(scratch, dir.join("target/scratch.log")).unwrap();
+    assert!(import().status.success());
+    assert_ne!(fs::read(path).unwrap(), before);
+}
+
 // CI's rows fill in what the host cannot bless natively, a new version's
 // row here, and leave the merged row and the host's own alone.
 #[test]
 fn from_ci_adopts_the_other_arch_rows_this_branch_lacks() {
     let tmp = repository();
     let dir = tmp.path();
-    let ci = dir.join("ci/golden-rows/f");
+    let ci = dir.join("target/ci/golden-rows/f");
     fs::create_dir_all(&ci).unwrap();
-    let new = row(other().triple, 2, "ci");
+    let source = native_artifact(dir).source;
+    let new = Row {
+        source: source.clone(),
+        ..row(other().triple, 2, "ci")
+    };
     let ci_rows = [
-        row(other().triple, 1, "differs"),
+        Row {
+            source: source.clone(),
+            ..row(other().triple, 1, "differs")
+        },
         new.clone(),
-        row(Platform::host().triple, 2, "host"),
+        Row {
+            source,
+            ..row(Platform::host().triple, 2, "host")
+        },
     ];
     fs::write(ci.join("s.rows.json"), table(&ci_rows)).unwrap();
 
@@ -126,7 +291,7 @@ fn from_ci_adopts_the_other_arch_rows_this_branch_lacks() {
         dir,
         &[
             "--from-ci",
-            &dir.join("ci").to_string_lossy(),
+            &dir.join("target/ci").to_string_lossy(),
             "--base",
             "main",
         ],
@@ -150,7 +315,7 @@ fn from_ci_adopts_the_other_arch_rows_this_branch_lacks() {
 fn prune_removes_the_rows_of_a_removed_scenario() {
     let tmp = repository();
     let dir = tmp.path();
-    let empty = dir.join("empty");
+    let empty = dir.join("target/empty");
     fs::create_dir_all(&empty).unwrap();
     fs::remove_file(dir.join("tests/golden/s.json")).unwrap();
     let from_ci = ["--from-ci", &empty.to_string_lossy(), "--base", "main"].map(String::from);

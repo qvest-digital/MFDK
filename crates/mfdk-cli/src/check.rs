@@ -788,7 +788,7 @@ fn golden_step(function: &Function, base: Option<&str>, report: &mut Report) -> 
             });
         }
         let g = Golden::of(function, &base)?;
-        let rows = bless::compute(function, &g.scenarios, &g.triples, false)?;
+        let rows = bless::compute(function, &g, false)?;
         Ok((g, rows))
     });
     let (g, rows) = match computed {

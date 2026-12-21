@@ -89,6 +89,28 @@ An output's hash covers, per tick, the index, the outcome and, where
 under emulation carries `"emulated": true`. A version bump adds a row; a
 merged row is never edited.
 
+For native runs, `mfdk bless` and `mfdk check` add a `source` digest to
+the result. It covers working files across the workspace, including
+untracked and ignored inputs. A build script can read a new file
+before it is staged. Keep scratch files outside the workspace or in
+the Cargo build directory.
+
+The digest excludes the build directory and generated `*.rows.json`
+tables directly under `tests/golden`. It also excludes untracked
+Cargo settings (`.cargo/config` and `.cargo/config.toml`), Python
+bytecode caches and nested worktrees under `.claude/worktrees`.
+
+The digest is SHA-256 of a compact JSON object mapping sorted relative
+paths to SHA-256 digests. CRLF becomes LF only for UTF-8 without zero
+bytes marked `text` by Git or Rust source (`.rs`) with no text attribute.
+An explicit `-text` or `binary` in `.gitattributes` preserves the bytes
+even for Rust files. Other inputs keep their exact bytes.
+Older rows without `source` have unknown origin.
+
+If two native runs with the same key and source disagree on an output
+or state hash, `mfdk bless` exits 1 with `determinism_fault`, even for a
+merged row. Fix the code. A version bump cannot fix a replay fault.
+
 ## Golden mode
 
 The golden runner is the function's own binary, its release build, as
@@ -123,7 +145,7 @@ A debug build writes no row and exits 0 with `skip profile`.
 
 | id | fails when |
 |---|---|
-| MFDK-DET-002 | a perturbed or later-start run differs from the plain run, or the denormal mode does not hold |
+| MFDK-DET-002 | native runs disagree for the same key and source, a perturbed or later-start run differs from the plain run, or the denormal mode does not hold |
 | MFDK-GLD-001 | a committed row is missing or differs from the result; the line names the class |
 
 ## The bless flow
@@ -160,24 +182,36 @@ flowchart TD
   under `opt/mxl/lib`;
 - writes new rows and replaces this branch's own rows, and removes this
   branch's rows of a computed scenario and triple at versions the build
-  no longer computes. A native result that differs from a row held at
+  no longer computes. Outside a determinism fault, a native result
+  that differs from a row held at
   the merge base of `HEAD` and `--base` (default `origin/HEAD`, else
   the local `main`, which a line says; with neither, `no_baseline`) is
   refused with exit 3: fix the code, or raise the compute or state
   version. An emulated result replaces only an emulated row of this
   branch; one that differs from a native or merged row is printed as a
   note and not written;
-- `--dry-run` writes nothing into the tree. It names each difference's
-  class, leaves the native rows under
+- `--dry-run` writes nothing into the tree. It reports faults and classifies
+  other differences, leaves the native rows under
   `target/mfdk/golden/<triple>/<package>/` and exits 1 on any
   difference. It takes no `--prune` or `--from-ci`;
 - `--from-ci <dir>` adopts the native rows of a CI run's artifacts, as
   `gh run download <run> -p 'golden-rows-*' -D <dir>` lays them out, for
   this package's scenarios on the triples the host cannot run natively.
-  It replaces a missing, emulated or stale row of this branch, never a
-  merged one or one with equal hashes, which keeps its tag;
+  Download outside the workspace or under the Cargo target directory
+  (for example, `target/ci` with the default Cargo settings). This keeps
+  every package's artifacts out of both import and replay digests.
+  The import replaces a missing, emulated or stale row of this branch, never a
+  merged one or one with equal hashes, which keeps its tag. A fault or
+  a missing or different source in the current matrix rejects the whole
+  import;
 - `--prune` removes rows whose scenario or triple the build no longer
   produces, merged ones too.
+
+For a missing source digest, regenerate the artifacts with a CLI that
+records digests. For a mismatch, check the revision and local edits.
+The CLI lists untracked and ignored inputs as possible causes. Move
+scratch files outside the workspace or under the Cargo target directory
+and retry the same import. Commit intended inputs and run CI again.
 
 A missing merge base, such as in a shallow clone, is an error with exit
 2, `no_baseline`.
@@ -187,6 +221,8 @@ for every example, in the distribution libmxl was built on, with that
 arch's libmxl from the `domain-runtime` job at `/opt/mxl`.
 
 ## The three classes
+
+These classes apply only after ruling out a determinism fault.
 
 | class | the row | cleared by |
 |---|---|---|
