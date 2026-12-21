@@ -150,7 +150,7 @@ unique within the enum.
 | `quantise` | `tick` | `tick`: the apply point is the start of the first tick of the reference essence (the output named by `referenceEssence`) at or after the instant asked for |
 | `effect` | `set` | `set`: the command sets the values under its keys, and a later `set` on an overlapping key voids a late command instead of a restamp reverting it; `step`: it changes them by a step and voids nothing |
 | `timing.modes` | `immediate`, `absolute`, `relative` | the apply modes the command takes |
-| `timing.max_ahead_ms` | 300000 | how far ahead of now an apply point may lie, at most 86400000 (24 h) |
+| `timing.max_ahead_ms` | 300000 | how far ahead of now an apply point may lie, 1 to 86400000 (24 h) |
 | `timing.late` | `earliest` | what a request for an instant already past gets: the earliest safe instant, or with `reject` a refusal |
 | `lock` | `none` | with `scheduled`, a scheduled command locks what it sets until it applies |
 | `role` | `operator` | the role the command is declared for |

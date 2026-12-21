@@ -425,32 +425,6 @@ pub fn strings(meta: &ParseNestedMeta) -> Result<Vec<LitStr>> {
         .collect()
 }
 
-/// Whether `s` is a JSON Pointer (RFC 6901) with no `{..}` placeholder
-/// token.
-pub fn literal_pointer(s: &str) -> bool {
-    if s.is_empty() {
-        return true;
-    }
-    let Some(rest) = s.strip_prefix('/') else {
-        return false;
-    };
-    rest.split('/').all(|token| {
-        let escapes_ok = token
-            .match_indices('~')
-            .all(|(i, _)| matches!(token.as_bytes().get(i + 1), Some(b'0' | b'1')));
-        let placeholder = token.starts_with('{') && token.ends_with('}');
-        escapes_ok && !placeholder
-    })
-}
-
-/// Whether `s` names a command: lower-case letters, digits and
-/// underscores, starting with a letter.
-pub fn command_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_lowercase())
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
 /// Whether `s` is a DNS label (RFC 1123), as a chart and its Kubernetes
 /// objects are named: at most 63 lower-case letters, digits and hyphens,
 /// starting with a letter and ending with a letter or digit.
@@ -480,19 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn pointers_are_literal_rfc_6901() {
-        for ok in ["", "/gain", "/a~1b/c~0", "/strips/0"] {
-            assert!(literal_pointer(ok), "{ok}");
-        }
-        for bad in ["gain", "/a~2", "/a~", "/gain/{ch}"] {
-            assert!(!literal_pointer(bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn names_follow_their_rules() {
-        assert!(command_name("set_gain") && command_name("tbar2"));
-        assert!(!command_name("SetGain") && !command_name("_x") && !command_name("a-b"));
+    fn a_function_name_is_a_dns_label() {
         assert!(function_name("mxl-gain") && function_name("tcgen"));
         assert!(!function_name("Gain") && !function_name("gain-") && !function_name("1gain"));
         assert!(!function_name(&"a".repeat(64)));

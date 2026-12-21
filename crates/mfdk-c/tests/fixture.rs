@@ -2,11 +2,12 @@
 //! harness: event ports, the signal state, a suspect tick's reason and a
 //! pull process that waits.
 
+use std::ffi::CStr;
 use std::sync::{Mutex, MutexGuard};
 
 use mfdk::test::{Harness, Synth};
 use mfdk::{Data, Envelope, Event, In, Out, Outcome};
-use mfdk_c::bindings::{MFDK_ERR_DESCRIBE, mfdk_function};
+use mfdk_c::bindings::{MFDK_APPLY_RELATIVE, MFDK_ERR_DESCRIBE, mfdk_command_desc, mfdk_function};
 use mfdk_c::function::CFn;
 
 #[link(name = "mfdk_c_fixture", kind = "static")]
@@ -17,6 +18,7 @@ unsafe extern "C" {
     static fx_wait: mfdk_function;
     static fx_wait_hard: mfdk_function;
     static fx_wait_old: mfdk_function;
+    static fx_commands: mfdk_function;
 }
 
 /// One function is declared per process at a time: each test holds this
@@ -177,5 +179,121 @@ fn audio_ports_match_the_rust_declaration() {
     let rust = mfdk_describe::descriptor::descriptor::<Mixer>().unwrap();
     for ports in ["inputs", "outputs"] {
         assert_eq!(c["components"][0][ports], rust["components"][0][ports]);
+    }
+}
+
+/// `fx_command_list` of the fixture.
+#[repr(C)]
+struct CommandList {
+    commands: *const mfdk_command_desc,
+    n: u32,
+}
+
+/// The reason a function declaring `commands` is refused for, `None` when
+/// it is not.
+fn refusal(commands: &[mfdk_command_desc]) -> Option<String> {
+    let list = CommandList {
+        commands: commands.as_ptr(),
+        n: commands.len() as u32,
+    };
+    // SAFETY: the fixture's table is a static the C code initialises.
+    let mut table = unsafe { fx_commands };
+    table.user = (&raw const list).cast_mut().cast();
+    let held = mfdk_c::hold(table);
+    mfdk_c::release();
+    held.err().map(|(status, why)| {
+        assert_eq!(status, MFDK_ERR_DESCRIBE, "{why}");
+        why
+    })
+}
+
+// A C command keeps the rules the Rust derive holds its commands to, and
+// a refusal names the command.
+#[test]
+fn a_c_command_keeps_the_rules_of_a_rust_one() {
+    let _one = one();
+    let keys = |key: &'static CStr| [key.as_ptr()];
+    let (level, bare, placeholder) = (keys(c"/level"), keys(c"level"), keys(c"/{ch}"));
+    let set = mfdk_command_desc {
+        struct_size: size_of::<mfdk_command_desc>() as u32,
+        type_id: 1,
+        name: c"set_level".as_ptr(),
+        args: std::ptr::null(),
+        nargs: 0,
+        args_size: 0,
+        keys: level.as_ptr(),
+        nkeys: 1,
+        affects: std::ptr::null(),
+        naffects: 0,
+        modes: 0,
+        max_ahead_ms: 0,
+        late: 0,
+        lock: 0,
+        role: 0,
+        doc: std::ptr::null(),
+    };
+    let day = mfdk_command_desc {
+        type_id: 2,
+        name: c"cut".as_ptr(),
+        modes: MFDK_APPLY_RELATIVE,
+        max_ahead_ms: 86_400_000,
+        ..set
+    };
+    assert_eq!(refusal(&[set, day]), None);
+    let twice = mfdk_command_desc { type_id: 2, ..set };
+    let why = refusal(&[set, twice]).expect("a repeated name");
+    assert!(why.contains("declared twice"), "{why}");
+    assert!(why.contains("/commands/set_level"), "{why}");
+    for (command, at) in [
+        (
+            mfdk_command_desc {
+                name: c"Set Level".as_ptr(),
+                ..set
+            },
+            "/commands/Set Level",
+        ),
+        (
+            mfdk_command_desc {
+                keys: bare.as_ptr(),
+                ..set
+            },
+            "/commands/set_level/keys/0",
+        ),
+        (
+            mfdk_command_desc {
+                keys: placeholder.as_ptr(),
+                ..set
+            },
+            "/commands/set_level/keys/0",
+        ),
+        (
+            mfdk_command_desc {
+                max_ahead_ms: 86_400_001,
+                ..set
+            },
+            "/commands/set_level/timing/maxAheadMs",
+        ),
+        // No double holds this one, so canonical JSON cannot either.
+        (
+            mfdk_command_desc {
+                max_ahead_ms: (1 << 53) + 1,
+                ..set
+            },
+            "/commands/set_level/timing/maxAheadMs",
+        ),
+        (
+            mfdk_command_desc { modes: 8, ..set },
+            "command set_level: modes 0x8 has bits other than MFDK_APPLY_IMMEDIATE",
+        ),
+        (
+            mfdk_command_desc {
+                modes: 8 | MFDK_APPLY_RELATIVE,
+                ..set
+            },
+            "command set_level: modes 0xc has bits other than MFDK_APPLY_IMMEDIATE",
+        ),
+    ] {
+        let why = refusal(&[command]).unwrap_or_else(|| panic!("accepted: {at}"));
+        assert!(why.contains(at), "{at}: {why}");
     }
 }

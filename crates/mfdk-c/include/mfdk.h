@@ -297,7 +297,7 @@ typedef struct mfdk_command_desc {
     const char* const* affects; /* outputs it affects; NULL: every one */
     uint32_t naffects;
     uint32_t modes; /* MFDK_APPLY_* bits; 0: every mode */
-    uint64_t max_ahead_ms; /* 0: 300000 */
+    uint64_t max_ahead_ms; /* at most 86400000; 0: 300000 */
     uint32_t late;
     uint32_t lock;
     uint32_t role;

@@ -474,3 +474,27 @@ const mfdk_function fx_pin = {
     .derive = derive,
     .process = dv_process,
 };
+
+/* fx_commands: declares the commands of the fx_command_list its user
+ * pointer names. */
+typedef struct {
+    const mfdk_command_desc* commands;
+    uint32_t n;
+} fx_command_list;
+
+static mfdk_status cm_describe(void* user, mfdk_describer* d) {
+    const fx_command_list* list = user;
+    mfdk_d_function(d, "fx_commands", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .compute_us = 1000});
+    for (uint32_t i = 0; i < list->n; i++) mfdk_d_command(d, &list->commands[i]);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+const mfdk_function fx_commands = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = cm_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = dv_process,
+};

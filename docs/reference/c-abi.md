@@ -55,7 +55,9 @@ in the set, so they hold no pointers; an unbounded function has no
 soft-rt pull domain.
 
 `mfdk_describe_json` returns the descriptor's canonical bytes, or the
-reason a declaration is refused. `tests/c/tcgen.c` declares the
+reason a declaration is refused. A C declaration is held to the
+[rules](descriptor.md) of a Rust one, its commands' names, keys and
+`max_ahead_ms` included. `tests/c/tcgen.c` declares the
 timecode generator of `examples/timecode` in C, and its descriptor
 equals the committed one byte for byte. Run through C `reduce`, `derive`
 and `process` in the offline harness, it computes the Rust generator's

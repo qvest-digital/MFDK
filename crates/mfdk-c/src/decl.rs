@@ -1126,6 +1126,13 @@ pub unsafe extern "C" fn mfdk_d_command(
         if b.commands.iter().any(|c| c.type_id == x.type_id) {
             return Err(format!("command {name}: type_id {} is taken", x.type_id));
         }
+        if x.modes & !(MFDK_APPLY_IMMEDIATE | MFDK_APPLY_ABSOLUTE | MFDK_APPLY_RELATIVE) != 0 {
+            return Err(format!(
+                "command {name}: modes {:#x} has bits other than MFDK_APPLY_IMMEDIATE, \
+                 MFDK_APPLY_ABSOLUTE and MFDK_APPLY_RELATIVE",
+                x.modes
+            ));
+        }
         let mut timing = Timing::default();
         if x.modes != 0 {
             timing.modes = [

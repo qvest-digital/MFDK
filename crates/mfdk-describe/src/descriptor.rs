@@ -11,7 +11,7 @@
 //! ```
 
 use crate::codec::escape_pointer;
-use crate::declare::{AsValue, Commands, Rational, State, Vocabulary};
+use crate::declare::{self, AsValue, Commands, Rational, State, Vocabulary};
 use crate::describe::Kind;
 use crate::describe::{self, Component, Describe, DescribeError, Extension, Rate, StateClass};
 use crate::jcs;
@@ -1028,11 +1028,40 @@ fn command_schema<F: Component>() -> Result<Map<String, Value>, DescribeError> {
     let mut commands = Map::new();
     for command in F::Command::commands() {
         let at = format!("/components/0/commands/{}", escape_pointer(&command.name));
+        let refuse =
+            |part: &str, reason: &str| Err(DescribeError::new(format!("{at}{part}"), reason));
+        if !declare::command_name(&command.name) {
+            return refuse(
+                "",
+                "a command name is lower-case letters, digits and underscores, starting \
+                 with a letter",
+            );
+        }
+        if commands.contains_key(&command.name) {
+            return refuse("", "the command is declared twice");
+        }
         if command.keys.is_empty() {
-            return Err(DescribeError::new(
-                format!("{at}/keys"),
-                "a command names at least one key it writes",
-            ));
+            return refuse("/keys", "a command names at least one key it writes");
+        }
+        if let Some(i) = command
+            .keys
+            .iter()
+            .position(|k| !declare::literal_pointer(k))
+        {
+            return refuse(
+                &format!("/keys/{i}"),
+                "a key is a literal JSON Pointer (RFC 6901) into the state, without \
+                 placeholders",
+            );
+        }
+        if command.timing.modes.is_empty() {
+            return refuse("/timing/modes", "a command applies in at least one mode");
+        }
+        if !(1..=declare::MAX_AHEAD_MS).contains(&command.timing.max_ahead_ms) {
+            return refuse(
+                "/timing/maxAheadMs",
+                "a command's bound ahead is at least 1 ms and at most 24 h, 86400000 ms",
+            );
         }
         let mut entry = command
             .entry(Docs::Include)

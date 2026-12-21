@@ -258,8 +258,11 @@ section first.
   a secret, metric, log event, telemetry topic, extension, device
   resource, role, platform or CPU baseline platform declared twice;
 - an empty string where the descriptor writes a name, no role, no
-  platform, a secret without keys, a command without keys, or a device
-  count or memory of zero;
+  platform, a secret without keys, or a device count or memory of zero;
+- a command declared twice, without keys or an apply mode, with a name, a
+  key or a `max_ahead_ms` outside the
+  [command rules](declarations.md#commands); the Rust derive refuses
+  these when it compiles;
 - a metric or log event name other than lower-case letters, digits and
   underscores, not starting with a digit;
 - metrics that export more series than the series budget, 500 unless
