@@ -438,6 +438,24 @@ fn memory_fs(listed: Option<&str>) -> Result<Vec<u64>, Exit> {
 /// A build: where it applies and the followed definitions it is on.
 type Record = (u64, Vec<String>);
 
+/// A revised record can move an unstarted lane on the same definitions
+/// only while the build lead and every output's committed indices are safe.
+fn move_start(
+    on: Option<&Record>,
+    now: Option<&Record>,
+    start: &mfdk_rt::start::Start,
+    first: impl FnOnce(u64) -> Option<u64>,
+    past: u64,
+    tick: impl FnOnce(u64) -> u64,
+) -> Option<u64> {
+    let (at, defs) = now?;
+    if on?.1 != *defs {
+        return None;
+    }
+    let i = tick(*at);
+    (first(i)? == i && i >= past && start.moved(i)).then_some(i)
+}
+
 /// The build a replica's log recorded, which a snapshot carries.
 fn recorded(observed: &Observed) -> Option<Record> {
     let built = observed.built.as_ref()?;
@@ -1679,6 +1697,20 @@ where
     drop(live);
     // A kept lane can cross a timing change before the record settles.
     built_lane.0.set_margin(schedule.timing().margin);
+    // A flow taken over from a writer still ahead of the first tick is
+    // written from past that writer's head.
+    let past = built_lane.0.past_heads(first);
+    if past > first {
+        log(
+            events::OUTPUT_TAKEN_OVER,
+            &format!(
+                "an output's flow holds commits from another writer up to before tick {past}: \
+                 the lane starts there, not at tick {first}"
+            ),
+            json!({"tick": first, "first": past}),
+        );
+    }
+    let first = past;
     built_lane.0.start_at(first);
     let start = built_lane.0.start();
     reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
@@ -1984,23 +2016,23 @@ where
         // Once the lane was asked to stop, the arrival observer ends within
         // the same bound.
         while !lane_end.is_finished() || term.is_some() && control.runs(ARRIVALS) {
-            // A decision moved the record on the lane's definitions: the
-            // lane starts at its start tick unless it already started, the
-            // ticks it ran then not the set's, or the tick is less than the
-            // build lead ahead, too soon to start at; either way it
-            // diverged. On other definitions the lane built is not the
-            // record's either.
+            // A revised record can move only an unstarted lane on the same
+            // definitions. Even with enough build lead, a tick below the
+            // takeover limit would reopen committed data. The replica
+            // diverges if it cannot adopt the revision.
             if let (Some((r, _)), Some(on)) = (&replica, &handed)
                 && let now = recorded(r.commands.get().observed())
                 && now != *on
             {
-                let same = |(_, defs): &Record| on.as_ref().is_some_and(|on| on.1 == *defs);
                 let mut candidate = replay_schedule;
-                let to = (now.as_ref().filter(|r| same(r)))
-                    .map(|(at, _)| start_tick(&math, rate, block, *at))
-                    .filter(|&i| {
-                        r.first_tick(&mut candidate, math.now(), i) == Some(i) && start.moved(i)
-                    });
+                let to = move_start(
+                    on.as_ref(),
+                    now.as_ref(),
+                    &start,
+                    |i| r.first_tick(&mut candidate, math.now(), i),
+                    past,
+                    |at| start_tick(&math, rate, block, at),
+                );
                 if let Some(i) = to {
                     log(
                         events::OUTPUT_BUILT,
@@ -2797,6 +2829,34 @@ fn probed(probe: &mut Readiness, ready: bool, majority: bool, booked: bool, now:
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_revised_record_can_move_to_the_takeover_limit_but_no_earlier() {
+        let on = (120, vec!["flow".to_owned()]);
+        for ahead in [0, 20_000_000] {
+            let mut schedule = singleton(1_000_000);
+            schedule.write_ahead(ahead).unwrap();
+            let fresh = schedule.first_tick(1_770_000_000, LEAD_NS);
+            assert_eq!(fresh, Some(if ahead == 0 { 90 } else { 91 }));
+            for (at, expected) in [(99, None), (100, Some(100))] {
+                let start = mfdk_rt::start::Start::new(on.0);
+                let now = (at, on.1.clone());
+                assert_eq!(
+                    move_start(
+                        Some(&on),
+                        Some(&now),
+                        &start,
+                        |i| select_first(None, &mut schedule, 1_770_000_000, i).ok(),
+                        100,
+                        |i| i
+                    ),
+                    expected
+                );
+                assert_eq!(start.first(), expected.unwrap_or(on.0));
+                assert!(!start.started());
+            }
+        }
+    }
 
     // A Restart's start lies past the booking's write-ahead, which the
     // resolved timing gives in ms: 5 s of it is past what a u32 of ns

@@ -533,6 +533,10 @@ impl Set {
     /// engines committed is the same grain on both. A withheld tick is an
     /// INVALID grain, which reads as none.
     pub fn commit_alike(&self, committing: usize) {
+        self.commit_alike_from(committing, 0);
+    }
+
+    pub fn commit_alike_from(&self, committing: usize, first: u64) {
         // SAFETY: the path holds the domain runtime's libmxl.
         let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
         let domain = Domain::open(&libmxl, &self.dir.join("mxl")).unwrap();
@@ -552,7 +556,7 @@ impl Set {
                 committing - 1
             );
             let head = readers.iter().map(|r| r.head().unwrap()).min().unwrap();
-            for k in head.saturating_sub(16)..=head {
+            for k in first.max(head.saturating_sub(16))..=head {
                 let grains: Vec<Option<Vec<u8>>> = readers.iter().map(|r| copied(r, k)).collect();
                 let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
                 assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");

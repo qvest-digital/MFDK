@@ -1902,6 +1902,23 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         ))
     }
 
+    /// The earliest tick at or after `first` that avoids rewriting committed
+    /// data. Each grain index must exceed its flow's head. Each sample block
+    /// must start at or beyond its flow's head, the exclusive end of the
+    /// last write.
+    pub fn past_heads(&mut self, first: u64) -> u64 {
+        let block = self.schedule.block();
+        let outputs = Arc::get_mut(&mut self.outputs).expect("a lane that has not run");
+        outputs.iter_mut().fold(first, |first, output| {
+            let w = output.cell.get_mut();
+            match (&w.writer, w.own.head()) {
+                (Writer::Grains(_), Ok(head)) => first.max(head.saturating_add(1)),
+                (Writer::Samples(_), Ok(head)) => first.max(head.div_ceil(block)),
+                (_, Err(_)) => first,
+            }
+        })
+    }
+
     /// Moves the first tick of a lane that has not run to `first`, so a
     /// lane built for one start tick starts at another.
     pub fn start_at(&mut self, first: u64) {
