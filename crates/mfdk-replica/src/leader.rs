@@ -337,7 +337,7 @@ impl Leader {
         turn
     }
 
-    /// Decides, at `now`, every entry an engine voter in contact reports
+    /// Decides each committed entry an engine voter in contact reports
     /// unresolved that this leader has not decided yet: one
     /// [`Body::Decide`] entry each, for the caller to append. `log` holds
     /// this leader's log in order, at least from the lowest index decided,
@@ -379,13 +379,16 @@ impl Leader {
         now: u64,
     ) -> Vec<Entry> {
         self.enter(term);
-        let unresolved = contact.unresolved_anywhere(now);
-        if contact
+        let Some(commit) = contact
             .last_committed()
-            .is_none_or(|c| c.leader_id.term != term)
-        {
+            .filter(|c| c.leader_id.term == term)
+        else {
             return Vec::new();
-        }
+        };
+        // A peer may still report indices from the previous group.
+        // Deciding a future index would suppress its real decision.
+        let mut unresolved = contact.unresolved_anywhere(now);
+        unresolved.retain(|&index| index <= commit.index);
         // While no engine processes a tick, as before a lane that follows
         // inputs starts, the estimate is the clock, as in `inputs`.
         let building = !commands.followed().is_empty();
@@ -2036,6 +2039,46 @@ mod tests {
             [void(Void::ActivationLate), void(Void::Superseded), None]
         );
         assert_eq!(verdicts(false), [void(Void::ActivationLate), None, None]);
+    }
+
+    #[test]
+    fn a_restart_cannot_decide_a_future_index_from_an_old_report() {
+        use crate::report::{Config, Report};
+        use openraft::{CommittedLeaderId, LogId};
+
+        let mut c = contact();
+        let mut config = Config::default();
+        config
+            .sets
+            .push(heapless::Vec::from_slice(&[1, 2]).unwrap())
+            .unwrap();
+        c.set_config(config, &[]);
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        c.note_commit(id(4));
+        // A peer still reports the old group's indices while the new
+        // group starts its log again.
+        let mut report = Report {
+            from: 2,
+            seq: 1,
+            ..Report::default()
+        };
+        report.unresolved.push(8).unwrap();
+        c.fold(&report, NOW, NOW);
+        assert!(c.unresolved_anywhere(NOW).contains(&8));
+        let commands = Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
+        let mut l = leader();
+        let mut decide =
+            |c: &mut Contact| l.decide(&Harness, c, &commands, &[], |_| vec![], 1, NOW);
+        assert!(decide(&mut c).is_empty());
+        // When the new log reaches 8, a late commit needs its own decision.
+        c.committed(id(8), NOW, None, NOW);
+        assert!(matches!(
+            decide(&mut c).as_slice(),
+            [Entry {
+                body: Body::Decide { index: 8, .. },
+                ..
+            }]
+        ));
     }
 
     // An entry this voter holds unresolved and nobody applied is decided

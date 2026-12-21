@@ -354,7 +354,7 @@ every 100 ms, the leader within its quorum:
 leader thread, every 100 ms, the leader once the timing is in the log
   and an entry of its own term committed:
   a baseline when the rank order or the key changes,
-  a decision for each entry an engine holds unresolved
+  a decision for each committed entry an engine holds unresolved
 tick thread: fence --wait-free ring--> fence thread
              fence <--wait-free ring-- each output decided on the
                                        contact core, the tick's end
