@@ -232,7 +232,8 @@ it has not diverged, it enters shadow. It leaves shadow unverified
 after withholding a whole unit on every output. Each unit must be
 computed entirely in shadow after the join completes, with state built,
 the log applied through the known commit and the voter's key in force.
-A class-3 hand-off starts the join again. The voter commits from the
+A skipped tick invalidates the page it falls in. A class-3 hand-off
+starts the join again. The voter commits from the
 tick after it leaves shadow.
 
 Each time the supervisor looks at the lane, every 10 ms, it logs

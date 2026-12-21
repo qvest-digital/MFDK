@@ -2247,6 +2247,9 @@ pub struct Decider {
     /// Whether the divergence in force was logged, at the first tick
     /// withheld under it.
     told_diverged: bool,
+    /// No unverified page can include a tick skipped or withheld for
+    /// another reason, even when shadow was already in force.
+    clean_from: u64,
 }
 
 /// The fence of `replica`'s lane, its decider and its tick thread's
@@ -2313,6 +2316,7 @@ pub fn fence(
             .as_ref()
             .map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
         told_diverged: false,
+        clean_from: 0,
     };
     let catch = Catch::new(replica.record, view, (fault, skip), applied);
     (fence, decider, catch)
@@ -2556,8 +2560,8 @@ impl Decider {
             // resume on, and a naming may never put it first: it goes into
             // shadow, which it leaves unverified below.
             if !hashed.contains(&true)
-                && contact.withdrawn().is_some()
                 && contact.member(contact.me())
+                && contact.withdrawn().is_some()
                 && !contact.diverged()
                 && !contact.version_mismatch(t.start)
             {
@@ -2608,9 +2612,16 @@ impl Decider {
             // leaves shadow unverified once a tick withheld there completes
             // a unit on every output, each computed whole there once its
             // state was established.
-            if shadow && !hashed.contains(&true) && verdict(decided) == Some(false) {
-                let units = (0..decided.len())
-                    .map(|o| (o as u16, unit(discrete[o], &splices[o], block, &held, math)));
+            if !shadow {
+                self.clean_from = t.end;
+            } else if !hashed.contains(&true) && verdict(decided) == Some(false) {
+                let units = (0..decided.len()).map(|o| {
+                    (
+                        o as u16,
+                        unit(discrete[o], &splices[o], block, &held, math)
+                            .filter(|u| u.start >= self.clean_from),
+                    )
+                });
                 contact.leave_shadow_unverified(units);
             }
             divergence = contact.diverged().then(|| contact.diverged_by());
