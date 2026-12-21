@@ -54,7 +54,7 @@ original=$(git branch --show-current)
 old=$(sed -n 's/^mfdk = .*rev = "\([0-9a-f]*\)".*/\1/p' ../functions/demo/Cargo.toml)
 new=
 git fetch origin refs/heads/main:refs/remotes/origin/main &&
-  new=$(git rev-parse --verify 'origin/main^{commit}')
+  new=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
 ```
 
 Stop if the fetch or lookup fails. A failed fetch can leave a stale
@@ -411,14 +411,21 @@ leave it alone.
 ```sh
 remove_saved() {
   test -n "$1" || return 0
-  test "$(docker image inspect -f '{{.Id}}' "$1")" = "$2" &&
-    docker image rm "$1"
+  current_id=$(docker image inspect -f '{{.Id}}' "$1") || return 1
+  if test "$current_id" != "$2"; then
+    echo "Skipping reassigned tag $1"
+    return 0
+  fi
+  docker image rm "$1"
 }
-remove_saved "$saved_builder" "$builder_id" && saved_builder= &&
-remove_saved "$saved_runtime" "$runtime_id" && saved_runtime=
+cleanup_failed=0
+remove_saved "$saved_builder" "$builder_id" && saved_builder= || cleanup_failed=1
+remove_saved "$saved_runtime" "$runtime_id" && saved_runtime= || cleanup_failed=1
+test "$cleanup_failed" = 0
 ```
 
-Each removed tag prints an `Untagged:` line.
+Each removed tag prints an `Untagged:` line. If inspection or removal
+fails, fix the error and repeat the block to retry only failed tags.
 
 Return the MFDK checkout to its original branch. The function keeps
 its new pin.
