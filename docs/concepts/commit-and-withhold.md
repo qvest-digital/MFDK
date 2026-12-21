@@ -251,7 +251,11 @@ output one run in turn, so a slow output's status is not crowded out by
 a fast one's. A held tick keeps the digest it was held with.
 
 An entry an engine voter holds unresolved stays out of that voter's
-timeline. The leader decides each such entry once, in a `Decide` entry
+timeline. After a restart empty, a peer can still report indices from
+the previous group. The leader waits until its own log has committed
+the index before deciding it, so a report cannot settle a future entry.
+
+The leader decides each such entry once, in a `Decide` entry
 with a verdict per command, once each command is decidable: some voter
 applied it, its apply point is at or after the point a restamp gets, or
 every engine voter in contact processed past its apply point. The log
