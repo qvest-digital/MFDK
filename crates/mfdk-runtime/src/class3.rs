@@ -22,22 +22,22 @@ use mfdk_replica::join::{
     Attempts, Budget, Core, CoreRefused, CoreRequest, Failed, Pace, Replay, Retry,
 };
 use mfdk_replica::net::CoreCall;
-use mfdk_replica::observe::read_window;
 use mfdk_replica::store::Store;
 use mfdk_rt::clock::Clock;
 use mfdk_rt::donor::Donor;
 use mfdk_rt::fault::{self, Armed, Id, Recorded};
 use mfdk_rt::halt::Halts;
 use mfdk_rt::handoff::{Giver, Offer};
-use mfdk_rt::lane::{ReplayLane, Replayed};
+use mfdk_rt::lane::ReplayLane;
 use mfdk_rt::params::Change;
 use mfdk_rt::replay::{self, Attempt, End, Log};
 use mfdk_rt::schedule::Schedule;
-use mfdk_time::{IndexMath, Mxl};
+use mfdk_time::Mxl;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::exit::{self, Exit};
+use crate::inputs::{Fit, InputChanges};
 use crate::reducer::Reduction;
 use crate::replica::Replica;
 
@@ -245,10 +245,43 @@ where
 /// the replica's store.
 struct Copy<'a, 'r, F: Component> {
     replica: &'a Replica,
+    inputs: InputChanges,
+    fit: Fit,
     commands: Reducing<'a, 'r, F>,
     budget: Budget,
     /// Set once the budget judged the replay to keep it.
     kept: &'a Cell<bool>,
+}
+
+impl<F> Copy<'_, '_, F>
+where
+    F: EntryPoints,
+    F::State: Clone + PartialEq,
+{
+    fn prime(
+        &mut self,
+        tick: (u64, u64),
+        history: &mut mfdk_rt::lane::Replayed<'_, '_, '_, '_>,
+    ) -> Result<(), Failed> {
+        self.commands
+            .catch_up(&self.replica.store, self.replica.horizon().1)?;
+        let fit = self.update(tick);
+        let observed = self.commands.replay.observed();
+        self.budget.history =
+            history.reach_by(|i, _, local| self.inputs.reach(i, local, observed, tick.1, fit));
+        Ok(())
+    }
+
+    fn update(&mut self, tick: (u64, u64)) -> Fit {
+        update::<F>(
+            &mut self.inputs,
+            self.replica,
+            self.commands.reduction.config,
+            self.commands.replay.observed(),
+            tick,
+            self.fit,
+        )
+    }
 }
 
 impl<F> Log for Copy<'_, '_, F>
@@ -261,7 +294,7 @@ where
 
     fn advance(
         &mut self,
-        _: u64,
+        k: u64,
         start: u64,
         armed: Option<&mut Armed<'_>>,
     ) -> Result<bool, Failed> {
@@ -273,7 +306,13 @@ where
         let (live, applied) = r.horizon();
         self.commands.catch_up(&r.store, applied)?;
         let unresolved = |index| unresolved.contains(&index);
-        (self.commands).advance(start, live, unresolved, || applied, armed)
+        let advanced = self
+            .commands
+            .advance(start, live, unresolved, || applied, armed)?;
+        if advanced {
+            self.update((k, start));
+        }
+        Ok(advanced)
     }
 
     fn params(&self) -> &F::Params {
@@ -296,7 +335,7 @@ where
     }
 
     fn change(&mut self, _: u64) -> Option<Change> {
-        None
+        self.inputs.pop()
     }
 
     fn keeps_pace(&self, ticks: u64, input: u64, wall: u64) -> bool {
@@ -312,6 +351,8 @@ where
 pub struct Joiner<'a, 'd, 'l, F: Component> {
     pub replica: &'a Replica,
     pub schedule: &'a Schedule<Mxl<'l>>,
+    /// The lane input specs and followed output essences for each attempt.
+    pub inputs: InputChanges,
     pub lane: ReplayLane<'d, 'l>,
     /// A libmxl instance of the replay's own on the lane's domain.
     pub domain: &'a Domain<'l>,
@@ -349,8 +390,7 @@ where
     F: Entry + EntryPoints + Default,
     F::State: Clone + PartialEq,
 {
-    let m = j.replica.margin_now();
-    let mut attempts = Attempts::new(history(&mut j.lane.history(j.domain), j.schedule, m));
+    let mut attempts = Attempts::new(history(j, clock.now()));
     let record = j.replica.record.arm();
     let mut armed = record.map_err(|e| Exit::error(format!("fault record: {e}")))?;
     armed.replaying();
@@ -401,8 +441,7 @@ where
         }
         let snapshot = matches!(failed, Failed::SnapshotDue);
         // An input whose flow opened since the join began bounds it now.
-        let m = j.replica.margin_now();
-        attempts.set_history(history(&mut j.lane.history(j.domain), j.schedule, m));
+        attempts.set_history(history(j, clock.now()));
         let retry = attempts.failed(&failed, requested, clock.now());
         if attempts.too_slow() != too_slow {
             too_slow = attempts.too_slow();
@@ -460,21 +499,47 @@ fn pause(wait: Duration, stop: &AtomicBool) -> bool {
     }
 }
 
-/// The budget's history ([`Budget::history`]): the least time an input
-/// ring holds an index past the joiner's read window of the input,
-/// `(catchup + 2) tau + M + |d|` ([`read_window`]) at the set's M `m`, as
-/// `Observed::join_history` gives it from the histories engines report.
-fn history(replayed: &mut Replayed<'_, '_, '_, '_>, schedule: &Schedule<Mxl<'_>>, m: u64) -> u64 {
-    replayed.reach(|spec| {
-        let offset = schedule.math().time_of(spec.rate, spec.offset);
-        let window = read_window(
-            schedule.budget(),
-            schedule.tick_ns(),
-            m,
-            i64::try_from(offset).unwrap_or(i64::MAX),
-        );
-        window.unwrap_or(u64::MAX)
-    })
+fn update<F: EntryPoints>(
+    inputs: &mut InputChanges,
+    replica: &Replica,
+    config: &F::Config,
+    observed: &mfdk_replica::observe::Observed,
+    tick: (u64, u64),
+    mut fit: Fit,
+) -> Fit {
+    fit.m = observed.timing_at(tick.1).map_or(fit.m, |t| t.m);
+    let own: Vec<_> = replica
+        .seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|s| s.def.clone())
+        .collect();
+    inputs.at(
+        observed,
+        tick,
+        &own,
+        |spec, def| F::accept(&spec.name, def, config),
+        fit,
+    );
+    fit
+}
+
+fn history<F: EntryPoints>(j: &mut Joiner<'_, '_, '_, F>, now: u64) -> u64 {
+    let fit = Fit::new(j.schedule, j.schedule.timing().margin);
+    let observed = j.replica.commands.get().observed().clone();
+    let mut inputs = j.inputs.replay();
+    let fit = update::<F>(
+        &mut inputs,
+        j.replica,
+        j.reduction.config,
+        &observed,
+        (0, now),
+        fit,
+    );
+    j.lane
+        .history(j.domain)
+        .reach_by(|i, _, local| inputs.reach(i, local, &observed, now, fit))
 }
 
 /// The core `replay` asks a donor for. After a crash an earlier run's
@@ -523,22 +588,25 @@ where
     let state = install(&core.bytes, F::mfdk_signal)?;
     let started = clock.now();
     let inputs = j.lane.inputs().to_vec();
-    let m = j.replica.margin_now();
+    let fit = Fit::new(j.schedule, j.schedule.timing().margin);
     let mut replayed = j.lane.history(j.domain);
-    let budget = Budget {
-        prepared: started.saturating_sub(requested),
-        lag: started.saturating_sub(core.next),
-        history: history(&mut replayed, j.schedule, m),
+    let mut log = Copy {
+        replica: j.replica,
+        inputs: j.inputs.replay(),
+        fit,
+        commands,
+        budget: Budget {
+            prepared: started.saturating_sub(requested),
+            lag: started.saturating_sub(core.next),
+            history: u64::MAX,
+        },
+        kept,
     };
+    log.prime((core.k0 + 1, core.next), &mut replayed)?;
     let mut a = Attempt {
         schedule: j.schedule,
         inputs: &inputs,
-        log: Copy {
-            replica: j.replica,
-            commands,
-            budget,
-            kept,
-        },
+        log,
         history: replayed,
         started,
         armed: Some(armed),
@@ -810,3 +878,7 @@ mod tests {
         assert!(given_up(Failed::Refused).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "replay_test.rs"]
+mod replay_test;

@@ -488,6 +488,11 @@ impl Replay {
         }))
     }
 
+    /// The committed observations through the copy's last applied entry.
+    pub fn observed(&self) -> &crate::observe::Observed {
+        self.commands.observed()
+    }
+
     /// The core request this seed makes.
     pub fn request(&self) -> CoreRequest {
         CoreRequest {

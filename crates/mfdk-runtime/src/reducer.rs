@@ -98,7 +98,7 @@ pub struct Reduction<'a, F: Component> {
     /// empty product is a copy of it, so a reset never constructs one on a
     /// running lane. A large `Default` state takes its memory once more.
     default: F::State,
-    config: &'a F::Config,
+    pub(crate) config: &'a F::Config,
     /// The state's declared `maxBytes`: a result encoded above it is
     /// refused with `state_too_large`.
     max_bytes: usize,
@@ -137,12 +137,39 @@ pub struct Reducer<'a, F: Component> {
     /// The command the tick thread takes as applied last after what it
     /// was handed.
     told: Option<Id>,
+    fingerprint: u64,
     /// The input changes for the tick thread; none until set.
     pub inputs: InputChanges,
     /// The margin queued last, and its change while not pushed.
     margin: (Option<u64>, Option<Margin>),
     /// On a class-3 replica, its reset plans; none until set.
     pub plans: Option<Plans<F>>,
+}
+
+// A batch can apply in parts. Include the position as well as the
+// log index, in apply order, with the same byte order on every engine.
+fn fingerprint(slots: impl ExactSizeIterator<Item = SlotOf>) -> u64 {
+    if slots.len() == 0 {
+        return 0;
+    }
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    for (_, index, position) in slots {
+        hash.update(&index.to_le_bytes());
+        hash.update(&position.to_le_bytes());
+    }
+    hash.digest()
+}
+
+#[test]
+fn the_entry_fingerprint_distinguishes_parts_of_a_batch_and_their_order() {
+    let a = (1, 2, 0);
+    let b = (1, 2, 1);
+    let digest = |slots: &[SlotOf]| fingerprint(slots.iter().copied());
+    assert_eq!(digest(&[]), 0);
+    assert_ne!(digest(&[a]), 0);
+    assert_ne!(digest(&[a]), digest(&[b]));
+    assert_ne!(digest(&[a]), digest(&[(1, 3, 0)]));
+    assert_ne!(digest(&[a, b]), digest(&[b, a]));
 }
 
 fn lock(commands: &Mutex<Commands>) -> MutexGuard<'_, Commands> {
@@ -279,6 +306,7 @@ where
             halted: false,
             applied,
             told: None,
+            fingerprint: 0,
             inputs: InputChanges::new(Vec::new()),
             margin: (None, None),
             plans: None,
@@ -348,6 +376,19 @@ where
         self.prepared = self.reduction.derive().ok();
     }
 
+    pub(crate) fn step_live(
+        &mut self,
+        commands: &crate::replica::Live,
+        k: u64,
+        start: u64,
+        held: impl Fn(u64) -> bool,
+        armed: Option<&mut Armed<'_>>,
+    ) -> Result<(), Exit> {
+        self.step(commands.timeline(), k, start, held, armed)?;
+        commands.remember(k, self.fingerprint);
+        Ok(())
+    }
+
     /// Reduces through tick `k`, which starts at TAI `start`: takes the
     /// commands `commands` holds with an apply point at or before `start`
     /// out, but those of entries `held` names, applies them in apply order
@@ -396,6 +437,7 @@ where
                 );
             }
         };
+        self.fingerprint = fingerprint(applied.iter().map(|(slot, _)| *slot));
         self.tell(start, last, &applied);
         let i = restart.map(|(_, _, at)| self.tick_from(at));
         let reset = i == Some(k);
@@ -687,8 +729,7 @@ where
             }
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
-        let timeline = replica.commands.timeline();
-        reducer.step(timeline, k, start, held, Some(&mut armed))?;
+        reducer.step_live(&replica.commands, k, start, held, Some(&mut armed))?;
         let own: Vec<Option<String>> = (replica.seen.lock())
             .unwrap_or_else(|e| e.into_inner())
             .iter()

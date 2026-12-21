@@ -421,9 +421,8 @@ pub fn majority(values: &[u64], voters: usize) -> Option<u64> {
         .find(|v| 2 * values.iter().filter(|x| *x == v).count() > voters)
 }
 
-/// A voter's read window of an input, `(catchup + 2) tau + M + |d|`:
-/// how far behind the newest grain its reads of that input go. `None` on
-/// overflow.
+/// A read window with two ticks of padding, `(catchup + 2) tau + M + |d|`.
+/// Returns `None` on overflow.
 pub fn read_window(catchup: u64, tau: u64, m: u64, offset: i64) -> Option<u64> {
     catchup
         .checked_add(2)?
@@ -729,13 +728,11 @@ impl Observed {
         entries
     }
 
-    /// The join budget's history ([`crate::join::Budget::history`]) of a
-    /// voter joining at `t` whose read window of each input `windows` gives
-    /// ([`read_window`]): the least history in force at `t` less the
-    /// window, over the inputs with a committed history. An input whose
-    /// history does not cover its window plus the resync budget refuses
-    /// the join, naming the history it needs. An input no engine reported has no ring to replay
-    /// from and bounds nothing.
+    /// Checks the supplied windows against committed histories at `t`.
+    /// Returns the least spare history, or the first input short of its
+    /// window plus the resync budget. Unknown histories impose no bound.
+    /// The runtime checks each input separately so a short input can
+    /// take its declared fill while the others replay.
     pub fn join_history(
         &self,
         t: u64,

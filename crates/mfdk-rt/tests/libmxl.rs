@@ -1269,11 +1269,17 @@ fn a_replay_reaches_back_as_far_as_its_shortest_input_ring() {
         reader.depth().unwrap()
     };
     let grains = depth(INPUT, Format::Video, rate()) * 20 * MS;
-    let samples = depth(MIC, Format::Audio, hz) * 1_000_000_000 / 48000;
+    let samples = (depth(MIC, Format::Audio, hz) * 1_000_000_000).div_ceil(48000);
     assert_ne!(grains, samples, "the rings hold the same span");
     let mut replay = lane.replay();
     let mut history = replay.history(&own);
     assert_eq!(history.reach(|_| 0), grains.min(samples));
+    // A filled input consumes no history, even if its ring is shorter.
+    for (live, span) in [grains, samples].into_iter().enumerate() {
+        let reach =
+            history.reach_by(|i, _, local| if i == live { local.unwrap() } else { u64::MAX });
+        assert_eq!(reach, span);
+    }
     let window = |spec: &InputSpec| if spec.name == "mic" { 3 * MS } else { 5 * MS };
     assert_eq!(
         history.reach(window),

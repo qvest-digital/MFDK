@@ -101,6 +101,7 @@ pub fn history_short(
 
 /// Per input, the state and judged flow pushed last; the changes to push.
 pub struct InputChanges {
+    replaying: bool,
     specs: Vec<InputSpec>,
     last: Vec<(InputState, Option<Flow>)>,
     /// Per input, the committed digest and this replica's judgment of it,
@@ -119,6 +120,7 @@ impl InputChanges {
     pub fn new(specs: Vec<InputSpec>) -> Self {
         let last = vec![(InputState::Live, None); specs.len()];
         InputChanges {
+            replaying: false,
             last,
             judged: vec![None; specs.len()],
             followed: vec![Vec::new(); specs.len()],
@@ -126,6 +128,42 @@ impl InputChanges {
             specs,
             pending: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn replay(&self) -> Self {
+        let mut copy = Self::new(self.specs.clone());
+        copy.follow(self.followed.clone());
+        copy.replaying = true;
+        copy
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Change> {
+        self.pending.pop_front()
+    }
+
+    /// The shorter of this reader's ring and the history in force.
+    /// An input the set fills consumes no replay history.
+    pub(crate) fn reach(
+        &self,
+        i: usize,
+        local: Option<u64>,
+        observed: &Observed,
+        start: u64,
+        fit: Fit,
+    ) -> u64 {
+        if self.last[i].0 != InputState::Live {
+            return u64::MAX;
+        }
+        let input = i as u16;
+        let def = observed
+            .flow_at(input, start)
+            .and_then(|f| f.definition.as_deref());
+        let window = fit.need(&self.specs[i], def).saturating_sub(RESYNC_NS);
+        local
+            .into_iter()
+            .chain(observed.history_at(input, start))
+            .min()
+            .map_or(u64::MAX, |span| span.saturating_sub(window))
     }
 
     /// Sets the video essences of the outputs that follow each input, in
@@ -177,10 +215,12 @@ impl InputChanges {
             let need = fit.need(spec, def);
             let history = observed.history_at(input, start);
             let short = history.filter(|&h| h < need);
-            if let Some(o) = crate::obs::get() {
+            if !self.replaying
+                && let Some(o) = crate::obs::get()
+            {
                 o.input_history(i, history, def.and_then(lateness).map(|(_, e)| e));
             }
-            if short.is_some() && !self.short[i] {
+            if !self.replaying && short.is_some() && !self.short[i] {
                 log::log(
                     events::INPUT_REFUSED,
                     &format!("input {input} does not take its committed flow: history_short"),
@@ -201,7 +241,9 @@ impl InputChanges {
             if state == *last_state && flow == *last_flow {
                 continue;
             }
-            if let Some(o) = crate::obs::get() {
+            if !self.replaying
+                && let Some(o) = crate::obs::get()
+            {
                 o.input_change(i, state, k);
             }
             self.pending.push_back(Change {
@@ -659,6 +701,37 @@ mod tests {
             "history_short: input short: its flow holds 68000 us of readable history, \
              its reader needs 69000 us at the upstream's earliest commit 30000 us"
         );
+    }
+
+    #[test]
+    fn replay_fills_a_short_input_and_bounds_a_live_one_by_both_histories() {
+        let mut observed = Observed::default();
+        for (history_ns, apply_ns) in [(59 * MS, 100), (90 * MS, 200)] {
+            observed.apply(&Body::InputHistory {
+                input: 0,
+                history_ns,
+                apply_ns,
+            });
+        }
+        let mut inputs = InputChanges::new(vec![spec("in")]).replay();
+        let fit = Fit {
+            m: 10 * MS,
+            ..Fit::default()
+        };
+        inputs.at(&observed, (1, 100), &[None], takes, fit);
+        assert_eq!(inputs.pop().unwrap().state, InputState::Absent);
+        assert_eq!(
+            inputs.reach(0, Some(40 * MS), &observed, 100, fit),
+            u64::MAX
+        );
+        inputs.at(&observed, (2, 200), &[None], takes, fit);
+        assert_eq!(inputs.pop().unwrap().state, InputState::Live);
+        assert_eq!(
+            inputs.reach(0, Some(120 * MS), &observed, 200, fit),
+            80 * MS
+        );
+        assert_eq!(inputs.reach(0, Some(70 * MS), &observed, 200, fit), 60 * MS);
+        assert_eq!(inputs.reach(0, None, &observed, 200, fit), 80 * MS);
     }
 
     // An input whose committed history falls below what its reader needs

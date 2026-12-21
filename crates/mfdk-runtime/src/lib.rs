@@ -1814,6 +1814,7 @@ where
             replica: r,
             schedule: &replay_schedule,
             lane: lane.replay(),
+            inputs: reducer.inputs.replay(),
             domain,
             giver,
             reduction,
@@ -1873,8 +1874,12 @@ where
                     );
                 }
                 while !stop.load(Ordering::Acquire) {
-                    if let Ok(tick) = ticks.recv_timeout(POLL) {
-                        verifier.committed(tick, |u| r.exchange.with(|c, _| c.record_unit(u)));
+                    if let Ok(tick) = ticks.recv_timeout(POLL)
+                        && !r.commands.verify(tick, &mut verifier, |u| {
+                            r.exchange.with(|c, _| c.record_unit(u))
+                        })
+                    {
+                        obs.unhashed();
                     }
                 }
             });
@@ -4189,3 +4194,9 @@ mod tests {
         assert_eq!(exit(Ok(Stop::Fault { tick: 3 }), None, foreign).code, 1);
     }
 }
+
+#[cfg(test)]
+extern crate self as mfdk_runtime;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;

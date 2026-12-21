@@ -485,6 +485,17 @@ impl<'d, 'l> Input<'d, 'l> {
         }
     }
 
+    fn prepare_view(&mut self, range: Range<u64>) {
+        self.clear();
+        self.range = range;
+        let samples = (self.range.end - self.range.start) as usize;
+        self.silence.bytes.set(
+            samples
+                .saturating_mul(SAMPLE_BYTES)
+                .min(self.silence.zeros.len()),
+        );
+    }
+
     /// Clears the tick's views: before a new tick, and before the reader
     /// is swapped.
     pub(crate) fn clear(&mut self) {
@@ -1519,14 +1530,22 @@ impl Replayed<'_, '_, '_, '_> {
     /// reader as its first read would; an input whose flow does not open
     /// is left out, as each of its reads fails at once.
     pub fn reach(&mut self, window: impl Fn(&InputSpec) -> u64) -> u64 {
+        self.reach_by(|_, spec, ns| ns.map_or(u64::MAX, |ns| ns.saturating_sub(window(spec))))
+    }
+
+    /// The least usable span across the inputs, given each input's position,
+    /// spec and readable span in nanoseconds when its ring opens.
+    pub fn reach_by(&mut self, usable: impl Fn(usize, &InputSpec, Option<u64>) -> u64) -> u64 {
         let mut reach = u64::MAX;
         for input in 0..self.inputs.0.len() {
             self.open(input);
             let i = &self.inputs.0[input];
-            if let Some(depth) = i.reader.as_ref().and_then(Reader::depth) {
-                let ns = crate::schedule::tick_ns(i.spec.rate, depth).unwrap_or(u64::MAX);
-                reach = reach.min(ns.saturating_sub(window(&i.spec)));
-            }
+            let ns = i
+                .reader
+                .as_ref()
+                .and_then(Reader::depth)
+                .and_then(|depth| crate::schedule::tick_ns(i.spec.rate, depth));
+            reach = reach.min(usable(input, &i.spec, ns));
         }
         reach
     }
@@ -1544,12 +1563,15 @@ impl Replayed<'_, '_, '_, '_> {
 }
 
 impl crate::replay::History for Replayed<'_, '_, '_, '_> {
+    fn fill(&mut self, input: usize, range: Range<u64>) {
+        self.inputs.0[input].prepare_view(range);
+    }
+
     fn read(&mut self, input: usize, range: Range<u64>) -> Result<(), Failure> {
         self.open(input);
         let i = &mut self.inputs.0[input];
-        i.clear();
         self.outputs.tick = range.start;
-        i.range = range.clone();
+        i.prepare_view(range.clone());
         // Without a reader the read fails at once, as on the tick thread,
         // and the input's fill stands in.
         let read = match &i.reader {
@@ -1991,7 +2013,17 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         ReplayLane {
             rate: self.schedule.rate(),
             block: self.block(),
-            inputs: self.inputs.iter().map(|i| i.spec.clone()).collect(),
+            inputs: self
+                .inputs
+                .iter()
+                .map(|i| {
+                    let mut spec = i.spec.clone();
+                    if spec.fill == Fill::Constant {
+                        spec.constant = i.held().to_vec();
+                    }
+                    spec
+                })
+                .collect(),
             outputs: self.outputs.clone(),
             members: self.members.clone(),
             scratch: scratch.collect(),
@@ -2260,27 +2292,20 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             return;
         };
         for (i, input) in self.inputs.iter_mut().enumerate() {
-            input.clear();
             let spec = &input.spec;
-            input.range = input_range(
+            input.prepare_view(input_range(
                 math,
                 rate,
                 range.clone(),
                 spec.rate,
                 spec.format.discrete(),
                 spec.offset,
-            );
-            let need = if spec.format.discrete() {
+            ));
+            let need = if input.spec.format.discrete() {
                 input.range.start
             } else {
                 input.range.end
             };
-            let samples = (input.range.end - input.range.start) as usize;
-            input.silence.bytes.set(
-                samples
-                    .saturating_mul(SAMPLE_BYTES)
-                    .min(input.silence.zeros.len()),
-            );
             let head = input.reader.as_ref().map(|r| r.head());
             input.arrived = matches!(head, Some(Ok(h)) if h != u64::MAX && h >= need);
             let stalled = match head {
