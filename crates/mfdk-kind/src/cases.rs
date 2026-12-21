@@ -1,6 +1,8 @@
 //! The cases of the kind step.
 
 mod control;
+mod roll;
+pub use roll::{REFUSED_S, ROLLED_S, key_change, red_002, restarting};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -277,23 +279,9 @@ pub fn cfg_003(run: &Run) -> Outcome {
         // others then refuse: every engine commits and is available first.
         // A roll started while the engines were Ready for less than the
         // StatefulSet's minReadySeconds replaced every engine at once.
-        let start = Instant::now();
-        let engine = loop {
-            let set = engine_set(run.cluster, rel)?;
-            // Availability can lag a restart. Establish both conditions
-            // in the same attempt before changing the revision.
-            let why = if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
-                match advancing(run.cluster, ns, &engines)? {
-                    Ok(()) => break set,
-                    Err(why) => why,
-                }
-            } else {
-                "not every engine available".into()
-            };
-            if start.elapsed() >= READY_WITHIN {
-                return Ok(Err(format!("the set did not settle: {why}")));
-            }
-            thread::sleep(Duration::from_secs(2));
+        let engine = match settled(run.cluster, rel, &engines)? {
+            Ok(set) => set,
+            Err(why) => return Ok(Err(why)),
         };
         let old = engine["status"]["currentRevision"]
             .as_str()
@@ -1046,6 +1034,32 @@ fn delete(cluster: &Cluster, namespace: &str, pod: &str) -> Result<String, Infra
     Ok(uid)
 }
 
+/// Waits up to [`READY_WITHIN`] until every engine is available and
+/// commits, and returns the engine StatefulSet. Availability can lag a
+/// restart, so one attempt establishes both.
+fn settled(
+    cluster: &Cluster,
+    rel: &Release,
+    engines: &[String],
+) -> Result<Result<Value, String>, Infra> {
+    let start = Instant::now();
+    loop {
+        let set = engine_set(cluster, rel)?;
+        let why = if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
+            match advancing(cluster, &rel.namespace, engines)? {
+                Ok(()) => return Ok(Ok(set)),
+                Err(why) => why,
+            }
+        } else {
+            "not every engine available".into()
+        };
+        if start.elapsed() >= READY_WITHIN {
+            return Ok(Err(format!("the set did not settle: {why}")));
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
 /// Waits up to [`READY_WITHIN`] until `pod` is a Ready pod other than
 /// the one with `uid`: the StatefulSet's replacement.
 fn replaced(
@@ -1391,7 +1405,8 @@ mod tests {
                 .filter(|id| eligible(d, id))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(selected(&d), ids);
+        assert_eq!(selected(&d), ids[..9]);
+        assert_eq!(ids[9..], [RED_002]);
         d["parameters"] = json!({});
         d["components"][0]["profile"] = json!({"values":["lockstep"]});
         assert_eq!(

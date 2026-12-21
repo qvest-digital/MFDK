@@ -35,6 +35,7 @@ pub const NMS_002: &str = "MFDK-NMS-002";
 pub const KND_001: &str = "MFDK-KND-001";
 pub const RED_009: &str = "MFDK-RED-009";
 pub const RED_001: &str = "MFDK-RED-001";
+pub const RED_002: &str = "MFDK-RED-002";
 pub const RED_007: &str = "MFDK-RED-007";
 pub const CFG_003: &str = "MFDK-CFG-003";
 pub const CFG_004: &str = "MFDK-CFG-004";
@@ -42,6 +43,8 @@ pub const CFG_005: &str = "MFDK-CFG-005";
 
 /// Select only cases the function can exercise. Explicit kit cases
 /// still fail when their fixture lacks a required capability.
+/// MFDK-RED-002 checks the chart, the roll gate and the engines' Role,
+/// which no function changes, so it runs only when listed.
 pub fn eligible(descriptor: &Value, id: &str) -> bool {
     let modes = Mode::offered(descriptor);
     let replicated = modes.iter().any(|mode| *mode != Mode::Singleton);
@@ -96,6 +99,6 @@ pub fn breaking_change(descriptor: &Value) -> Option<(String, Value)> {
     })
 }
 
-pub const CASES: [&str; 9] = [
-    KND_001, RED_009, CFG_004, RED_001, RED_007, CFG_003, CFG_005, NMS_001, NMS_002,
+pub const CASES: [&str; 10] = [
+    KND_001, RED_009, CFG_004, RED_001, RED_007, CFG_003, CFG_005, NMS_001, NMS_002, RED_002,
 ];
