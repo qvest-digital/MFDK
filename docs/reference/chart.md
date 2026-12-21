@@ -11,11 +11,19 @@ run this from the MFDK checkout with Helm installed. The chart includes
 the [six files below](#generating-a-chart), with the rules and dashboard
 in `files/`. Helm packages the library into `target/demo-chart/charts/`.
 
+Demo has one hard-rt domain. With the default `rt.smt=true`, its pod
+requests four CPUs. A node with four CPUs cannot fit that request
+alongside system pods that request CPU. The values below set
+`rt.smt=false`, as the release install test does. The node needs three
+CPUs free after system requests.
+
 ```sh
 cargo run --locked -p mfdk-chart --bin mfdk-render -- \
   --descriptor ../functions/demo/mfdk.descriptor.json --image demo:local \
   --version 0.1.0 --out target/demo-chart --library chart/mfdk-chart
 cat > target/demo-values.yaml <<'EOF'
+rt:
+  smt: false
 mxl:
   volume:
     emptyDir:

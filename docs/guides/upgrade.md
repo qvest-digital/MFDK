@@ -330,12 +330,8 @@ an unintended change, which bless refuses there; a raised compute
 version takes the new result:
 [Raise the compute version](first-function.md#4-raise-the-compute-version).
 
-The default images match only when `$new` is the release commit for
-`$version`. A later commit can still carry that version. In that case,
-or before a release, set [`MFDK_BUILDER`](../reference/new.md#a-builder-for-ci)
-to a builder built at `$new` and use both build arguments in step 7.
-Set `MFDK_RUNTIME` to the matching runtime for function releases.
-On a release commit, remove stale overrides or update them to match.
+Step 7 uses the local images from step 2 through the `BUILDER` and
+`RUNTIME` build arguments. No repository variables are needed.
 
 ## 7. Commit and build the image
 
@@ -373,3 +369,12 @@ its new pin.
 ```sh
 git -C "$checkout" switch "$original"
 ```
+
+## Optional CI and publication
+
+The default image tags match only when `$new` is the release commit for
+`$version`. Other commits can carry the same version. For an unreleased
+pin, set [`MFDK_BUILDER` for CI](../reference/new.md#a-builder-for-ci)
+to a published builder built at `$new`. [Function releases](../reference/release.md)
+also use that builder and need `MFDK_RUNTIME` set to the matching runtime
+image. On a release commit, remove stale overrides or update them to match.

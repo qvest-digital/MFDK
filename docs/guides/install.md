@@ -188,10 +188,16 @@ Test without libmxl on the host. The first run fetches MFDK at the pin.
 echo "exit $?"
 ```
 
-Expect passing tests and `exit 0`. Cargo can also report a missing
-inline table key in `crates/mfdk-cli/templates/rust/Cargo.toml` and an
-invalid package name in `crates/mfdk-cli/templates/rust/compute/Cargo.toml`.
-These are unfilled templates. Investigate any other error or nonzero exit.
+Expect passing tests and `exit 0`. Cargo can also print these errors for
+the unfilled templates `crates/mfdk-cli/templates/rust/Cargo.toml` and
+`crates/mfdk-cli/templates/rust/compute/Cargo.toml`, respectively.
+
+```text
+error: missing key for inline table element, expected key
+error: invalid character `{` in package name: `{{name}}-compute`, the first character must be a Unicode XID start character (most letters or `_`)
+```
+
+Investigate any other error or nonzero exit.
 
 `mfdk new` leaves the build it blessed with in
 `demo/target`, about 2 GB, which git ignores and `rm -rf demo/target`
