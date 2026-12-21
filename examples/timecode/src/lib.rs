@@ -1,7 +1,7 @@
 //! An ST 12-2 timecode generator: one L3 data output of ATC packets in
 //! SMPTE 291 data grains, on a soft-rt pull domain at the grain rate. It
 //! runs as a singleton, lockstep N or two engines and a witness, chosen
-//! per booking, a singleton by default.
+//! per instance, a singleton by default.
 //!
 //! `mfdk.descriptor.json` beside this crate is what it declares. Each
 //! grain holds the label's count of frames since midnight and the user

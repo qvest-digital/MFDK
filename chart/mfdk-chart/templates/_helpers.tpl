@@ -12,7 +12,7 @@
 {{- define "mfdk.gateName" -}}{{ include "mfdk.name" . }}-mfdk-gate{{- end -}}
 
 {{/*
-The mode a booking runs in: 1 (singleton), n (lockstep N) or 2w (two
+The mode an instance runs in: 1 (singleton), n (lockstep N) or 2w (two
 engines and a witness). A mode key the profile does not render takes the
 one value its modes give it; enabled false is the singleton whatever
 witness says.
@@ -53,7 +53,7 @@ profile offering lockstep alone renders replicaCount itself, 1 or N.
 {{- end -}}
 {{- end -}}
 
-{{/* Ready pods the set needs for the handle: q of N, 1 engine at 2 + W. */}}
+{{/* Ready pods needed for readiness: q of N, 1 engine at 2 + W. */}}
 {{- define "mfdk.readyMin" -}}
 {{- $mode := include "mfdk.mode" . -}}
 {{- if eq $mode "n" -}}{{ add (div (int .Values.mfdk.component.replicas) 2) 1 }}{{- else -}}1{{- end -}}
@@ -126,12 +126,12 @@ profile does not take, and a change of mode in place.
 {{- end -}}
 {{- $n := int .Values.replicaCount -}}
 {{- if and (gt $n 1) (ne $n (int .Values.mfdk.component.replicas)) -}}
-{{- fail (printf "mfdk: replicaCount %d is neither 0, 1 nor the class's %d replicas" $n (int .Values.mfdk.component.replicas)) -}}
+{{- fail (printf "mfdk: replicaCount %d is neither 0, 1 nor the configured %d replicas" $n (int .Values.mfdk.component.replicas)) -}}
 {{- end -}}
 {{- with lookup "apps/v1" "StatefulSet" .Release.Namespace (include "mfdk.name" .) -}}
 {{- $live := dig "metadata" "labels" "mfdk.qvest-digital.com/mode" "" . -}}
 {{- if and $live (ne $live $mode) -}}
-{{- fail (printf "mfdk: the booking runs in mode %s and the values ask for %s; a mode change needs a fresh booking" $live $mode) -}}
+{{- fail (printf "mfdk: the instance runs in mode %s and the values ask for %s; a mode change needs a fresh install" $live $mode) -}}
 {{- end -}}
 {{- end -}}
 {{- if and (gt (int .Values.mfdk.hardRtDomains) 0) (eq .Values.rt.mode "capabilities") .Values.resources.cpu -}}
@@ -141,7 +141,7 @@ profile does not take, and a change of mode in place.
 
 {{/*
 The output rings with a tenth on top, in MiB: one ring per output, and one
-per booked port of an output family.
+per configured port of an output family.
 */}}
 {{- define "mfdk.ringsMiB" -}}
 {{- $bytes := 0 -}}

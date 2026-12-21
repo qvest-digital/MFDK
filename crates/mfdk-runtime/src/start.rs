@@ -387,7 +387,7 @@ fn booked(
         match ids[..] {
             [id] => Ok(id.clone()),
             _ => Err(Exit::refused(format!(
-                "io.json books {direction} {name} {} times, not once",
+                "io.json configures {direction} {name} {} times, not once",
                 ids.len()
             ))),
         }

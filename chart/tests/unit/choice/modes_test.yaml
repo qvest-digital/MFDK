@@ -1,4 +1,4 @@
-suite: choice, a per-booking class of singleton or lockstep
+suite: choice, singleton or lockstep
 templates: [templates/function.yaml]
 release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml]

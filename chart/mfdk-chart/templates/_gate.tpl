@@ -4,7 +4,7 @@ image of the live set, the witness's at 2 + W and the engines' at N, as
 the ControllerRevision of its current revision holds it, so a broken new
 image cannot fail it. A set rolls when its live
 mfdk.qvest-digital.com/template differs from the rendered one. No Job
-renders for a singleton, for values that park the booking, when no set
+renders for a singleton, for values that park the instance, when no set
 runs or none rolls, or when mfdk.rollGate.skipOnce is the chart version
 being rendered.
 */}}

@@ -3,7 +3,7 @@ templates: [templates/function.yaml]
 release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml, modes/timecode/2w.yaml]
 tests:
-  - it: renders two engines, one of which is enough for the handle
+  - it: renders two engines, one of which is enough for readiness
     documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
       - equal: {path: spec.replicas, value: 2}
@@ -63,7 +63,7 @@ tests:
     documentSelector: *witness
     asserts:
       - equal: *witnessTemplate
-  # Every value of a booking but witness.* and affinity leaves it too: the
+  # Every value of an instance but witness.* and affinity leaves it too: the
   # witness has its own identity, probes and placement, and no runtime
   # class.
   - it: keeps the witness pod template under every other value

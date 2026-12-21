@@ -50,13 +50,13 @@ descriptor's parameters.
 |---|---|---|
 | `mfdk.chartContract` | the MFDK version | the library version the chart was generated for |
 | `mfdk.descriptorDigest` | the descriptor's sha256 | passed to the engine |
-| `mfdk.component.replicas` | the class's replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
-| `mfdk.io` | `[]` | the booking's ports and flows |
+| `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
+| `mfdk.io` | `[]` | the instance's ports and flows |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
 | `config` | the parameters' defaults | the function's parameters |
-| `replicaCount` | `1` | 0 parks the booking, 1 runs it; a lockstep-only profile also takes N |
+| `replicaCount` | `1` | 0 parks the instance, 1 runs it; a lockstep-only profile also takes N |
 | `image` | `options.image` | the engine image |
 | `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity` | empty | engine placement |
 | `runtimeClassName` | `""` | the engines' RuntimeClass; never the witness's |
@@ -155,14 +155,14 @@ flowchart TB
 `replicaCount: 0` renders 0 replicas in every set and keeps each set's
 `ready-min`. The engine selector carries the mode label
 `mfdk.qvest-digital.com/mode`, so a render that would change the mode of
-a running booking fails. Voters, engines and the witness alike, carry
+a running instance fails. Voters, engines and the witness alike, carry
 `mfdk.qvest-digital.com/voter: "true"`; the peer Service and the PDB
 select them, and the PDB sets `unhealthyPodEvictionPolicy:
 IfHealthyBudget`.
 
 ## Readiness
 
-`chart/readiness.json` holds the class readiness expression over a
+`chart/readiness.json` holds the readiness expression over a
 StatefulSet:
 
 ```
@@ -220,7 +220,7 @@ that much `ephemeral-storage`, so the scheduler counts the store against
 the node's disk.
 
 An output ring holds 200 ms of history plus one grain at the fastest
-rate a booking can run the domain at: its literal rate, or the fastest
+rate an instance can run the domain at: its literal rate, or the fastest
 of the rate parameter's allowed rates. A rate parameter without allowed
 rates takes any rate, so the generator refuses the descriptor, as
 `describe` does. A v210 grain is ceil(width / 48) x 128 x height bytes,
@@ -369,7 +369,7 @@ uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <k>
 An L3 output other than audio takes `FirstArrival`, every other output
 `Ordered`. An output that is not L3 sets `skewBudget` to
 2 (D + w + 2g + J) ms rounded up to 0.1 ms: D is 10, or for video at
-most the grain period less 8, at the slowest rate a booking can run the
+most the grain period less 8, at the slowest rate an instance can run the
 domain at, where D is largest; w is 8; g is the descriptor's clock guard,
 6 by default; J is 0.2. An output on a domain other than
 `mxl.domainName` is refused.
@@ -419,7 +419,25 @@ kubeconform, go, curl and openssl, and `KUBERNETES_VERSION`,
 `KUBERNETES_SCHEMA_REF`, `CRDS_CATALOG_REF` and `MXL_K8S_REF`, which pin
 the schemas. The `chart` job's env in `.github/workflows/ci.yml` holds
 the four, and `HELM_UNITTEST_VERSION` and `KUBECONFORM_VERSION` there
-name the plugin and kubeconform it installs. From the checkout's root:
+pin the test tools. On Linux amd64, install both for the current shell
+from the checkout's root with yq and tar:
+
+```sh
+u=$(yq -r '.jobs.chart.env.HELM_UNITTEST_VERSION' .github/workflows/ci.yml)
+k=$(yq -r '.jobs.chart.env.KUBECONFORM_VERSION' .github/workflows/ci.yml)
+tools=$(mktemp -d)
+export HELM_PLUGINS="$tools/plugins" PATH="$tools:$PATH"
+mkdir -p "$HELM_PLUGINS/unittest"
+curl -fsSL "https://github.com/helm-unittest/helm-unittest/releases/download/v$u/helm-unittest-linux-amd64-$u.tgz" -o "$tools/plugin.tgz"
+curl -fsSL "https://github.com/yannh/kubeconform/releases/download/$k/kubeconform-linux-amd64.tar.gz" -o "$tools/schema.tgz"
+tar -xzf "$tools/plugin.tgz" -C "$HELM_PLUGINS/unittest"
+tar -xzf "$tools/schema.tgz" -C "$tools" kubeconform
+helm plugin list
+kubeconform -v
+```
+
+Check that `unittest` and kubeconform report the pinned versions.
+Run the suites in the same shell:
 
 ```sh
 eval "$(yq -r '.jobs.chart.env | to_entries | .[] | select(.key | test("^(KUBERNETES_|CRDS_|MXL_K8S_)")) | "export " + .key + "=" + .value' .github/workflows/ci.yml)"

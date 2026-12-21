@@ -1,5 +1,5 @@
-//! The generator's binary as a pod runs it: the start checks refuse a
-//! booking with exit 78 before any libmxl call, and with a domain runtime
+//! The generator's binary as a pod runs it: the start checks refuse an
+//! instance with exit 78 before any libmxl call, and with a domain runtime
 //! the process writes its flow until a SIGTERM, then removes it and exits
 //! 0, or exits 75 on a domain it cannot open.
 
@@ -92,7 +92,7 @@ fn another_lock_is_refused() {
 }
 
 // A mode this runtime does not run, a config that does not decode, and an
-// io.json that books an output twice or a port the function does not
+// io.json that configures an output twice or a port the function does not
 // declare are refused before anything is opened.
 #[test]
 fn a_booking_it_cannot_run_is_refused() {
@@ -109,7 +109,7 @@ fn a_booking_it_cannot_run_is_refused() {
     let entry =
         format!(r#"{{"direction":"Output","port":"timecode","type":"MxlFlow","id":"{FLOW}"}}"#);
     b.write("io.json", &format!("[{entry},{entry}]"));
-    refused(&b.run(), "books output timecode 2 times");
+    refused(&b.run(), "configures output timecode 2 times");
     let mut b = Booking::new("unknown");
     b.write(
         "io.json",
@@ -665,8 +665,8 @@ fn slot_0_restarts_to_join_the_group_it_heard() {
     wait_for(said, "mfdk: ready");
 }
 
-// An engine whose store belongs to a booking of another config hash, the
-// booking edited in place, is refused with exit 78 and the store kept.
+// An engine whose store belongs to an instance of another config hash, the
+// instance edited in place, is refused with exit 78 and the store kept.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_restarted_under_another_config_is_refused() {
@@ -684,7 +684,7 @@ fn an_engine_restarted_under_another_config_is_refused() {
 }
 
 // An engine is a slot of a set the profile allows: a pod name past the
-// engine count has no member flows the booking gives, and lockstep runs
+// engine count has no member flows the instance gives, and lockstep runs
 // an odd count within the replicas, 2 + W two engines.
 #[test]
 fn an_engine_outside_the_set_the_profile_allows_is_refused() {

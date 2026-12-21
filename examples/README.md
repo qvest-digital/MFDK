@@ -30,10 +30,8 @@ compiles the whole workspace. Each example's crate is
 cargo test --locked -p mfdk-example-gain
 ```
 
-Each test binary prints a line starting `test result: ok.` The tests that
-run the function's binary as a process need libmxl, so they count as
-ignored: for gain, `tests/run.rs` prints `2 passed; 0 failed; 3 ignored`,
-and every example ignores its own number.
+Each test binary prints a line starting `test result: ok.` Tests that need
+libmxl count as ignored.
 Everything in this section runs on the host without libmxl, as CI's
 `rust` job runs `cargo test --workspace --locked` on a runner that has
 none.

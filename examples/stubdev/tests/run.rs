@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const DIR: &str = env!("CARGO_MANIFEST_DIR");
 const FLOW: &str = "5b0f9a52-7c1e-4f0a-9d3b-2e6c8a4d1f70";
 
-/// A booking as the chart hands it over, in a directory of its own.
+/// An instance as the chart hands it over, in a directory of its own.
 struct Booking(PathBuf);
 
 impl Booking {

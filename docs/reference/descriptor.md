@@ -294,6 +294,13 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 
 ### Admission
 
+Admission refuses a configuration if the declared compute time,
+output timing or state copy cannot fit the domain's schedule.
+A [donor](../concepts/joins.md#the-donors-copy) copies state for a
+joining replica. A tick settles when its output is committed or
+withheld. The [fence](../concepts/contact.md#the-fence) guards that
+decision.
+
 `Admission::check` takes one domain at one rate and one block, in
 integers. The descriptor runs it at the literal rate or at each value
 of the rate parameter's allowed-rate set, each at the smallest and the
@@ -301,10 +308,14 @@ largest accepted block. Each bound is linear in the block or the
 minimum of linear terms, so those two blocks hold the extremes; the
 donor's copy below is checked at two more. `computeUs` is the p99.99
 compute per tick at the largest accepted block; a smaller block takes
-it scaled linearly. In the checks, tau is the tick, C that compute at
-the block, w the contact window, 8 ms, and J, K and D the durations of
-[A tick's instants](../concepts/scheduler.md#a-ticks-instants); f and b
-are the table's below.
+it scaled linearly. The checks use these durations:
+
+- [Tick timing](../concepts/scheduler.md#a-ticks-instants): tau is the
+  tick period, C the scaled compute time, J the wake jitter, K the
+  delay to earliest commit and D the hold after that.
+- [Contact](../concepts/contact.md#the-fence): w is the 8 ms contact
+  window.
+- The domain table below gives the latency bound b and fence time f.
 
 | Check | Holds when | Refused at |
 |---|---|---|

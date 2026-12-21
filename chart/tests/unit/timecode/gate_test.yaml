@@ -109,7 +109,7 @@ tests:
   - it: renders no gate without a live set
     asserts:
       - hasDocuments: {count: 14}
-  - it: renders no gate for values that park the booking
+  - it: renders no gate for values that park the instance
     kubernetesProvider: *live
     set: {replicaCount: 0}
     asserts:

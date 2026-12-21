@@ -175,7 +175,7 @@ fn a_joiner_on_a_command_digest_it_lacks_is_refused() {
 
 // A running joiner takes its log from whoever leads it: here a peer in
 // slot 0's place, over the set's TLS, whose commands are another
-// booking's, under another config hash. Its log purged, the peer can hand
+// instance's, under another config hash. Its log purged, the peer can hand
 // the joiner only a snapshot, which the joiner's store refuses on receipt
 // before writing any of it, so the joiner exits 78.
 #[test]

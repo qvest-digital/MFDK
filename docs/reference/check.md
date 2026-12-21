@@ -68,6 +68,7 @@ status, a one-line reason, and what was expected and observed.
 | `provisional` | a provisional mark remains |
 | `not_declared` | the host's platform is not declared |
 | `golden` | keys: the golden step computed no rows |
+| `no_previous`, `emulation`, `mfdk_ci` | accepted by `--require` but never emitted by these steps |
 | `not_built` | a step this `mfdk` has no code for |
 
 `error` with reason `no_baseline` is a history to compare with that is
@@ -106,5 +107,5 @@ with the highest exit code of the reports otherwise.
 
 ## What it does not check
 
-Besides the steps reported `not_built`: the project skills, and the
-host's RT grants and `/dev/shm`.
+The command also leaves the repository's [documentation skills](../../.agents/skills/),
+the host's RT grants and `/dev/shm` unchecked.

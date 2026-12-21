@@ -118,7 +118,7 @@ amd64 and arm64. The `mfdk` command line has three verbs, `bless`,
 
 1. [Install](docs/guides/install.md): the source, the `mfdk` command
    line and the domain runtime, which the examples and `mfdk new` use.
-2. [Examples](examples/README.md): five small functions, from a tick
+2. [Examples](examples/README.md): small functions, from a tick
    counter to a function on a device, with the commands that test them.
 3. [Documentation](docs/README.md): every page, in learning order.
 4. [`mfdk new`](docs/reference/new.md): the scaffold of a new function.

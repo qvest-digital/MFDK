@@ -27,7 +27,7 @@ A wake computes the next tick not yet computed, in index order: none is
 skipped and none computed twice. When more ticks are due than the
 catch-up budget, one for video and data and two for audio, and never
 fewer than cover 10 ms, `max(ticks, ceil(10 ms / tau))`, the domain is
-beyond it: a replica resyncs and a singleton resumes per its state
+beyond it: a replica stops and a singleton resumes per its state
 class. The ticks a singleton skips are not computed; each output's fill
 covers them, the newest the pending queue takes on the hard-rt host and
 every one the clock thread withholds on the pull host.

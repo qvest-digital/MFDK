@@ -501,7 +501,7 @@ fn inputs_and_family_members_are_booked_once() {
     let mut pod = Pod::of::<WithInput>();
     refused(
         pod.check::<WithInput>(),
-        "io.json books input in 0 times, not once",
+        "io.json configures input in 0 times, not once",
     );
     pod.write(
         "io.json",
@@ -517,7 +517,7 @@ fn inputs_and_family_members_are_booked_once() {
     pod.write("io.json", twice);
     refused(
         pod.check::<WithInput>(),
-        "io.json books input in 2 times, not once",
+        "io.json configures input in 2 times, not once",
     );
     let mut pod = Pod::of::<WithFamily>();
     let members = json!([

@@ -1,4 +1,4 @@
-{{/* The parameter set and the booking's io, as the runtime reads them at start. */}}
+{{/* The parameter set and the instance's io, as the runtime reads them at start. */}}
 {{- define "mfdk.configData" -}}
 {{- $parameters := deepCopy .Values.config -}}
 {{- with .Values.redundancy }}{{ $_ := set $parameters "redundancy" . }}{{ end -}}
@@ -8,7 +8,7 @@ parameters.json: {{ toJson $parameters | quote }}
 io.json: {{ toJson .Values.mfdk.io | quote }}
 {{- end -}}
 
-{{/* .Values.mfdk.outputs entry a claim output port belongs to: its name, else the first matching family. */}}
+{{/* .Values.mfdk.outputs entry a configured output port belongs to: its name, else the first matching family. */}}
 {{- define "mfdk.outputOf" -}}
 {{- $port := .port -}}
 {{- $found := "" -}}

@@ -34,7 +34,7 @@ tests:
     release: {name: a-release-name-long-enough-to-overflow-the-cap}
     asserts:
       - notFailedTemplate: {}
-  - it: refuses to change the mode of a running booking
+  - it: refuses to change the mode of a running instance
     kubernetesProvider:
       scheme:
         "apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}
@@ -44,8 +44,8 @@ tests:
           metadata: {name: r-tcgen, namespace: ns1, labels: {mfdk.qvest-digital.com/mode: "1"}}
     asserts:
       - failedTemplate:
-          errorMessage: "mfdk: the booking runs in mode 1 and the values ask for n; a mode change needs a fresh booking"
-  - it: renders over a running booking in the same mode
+          errorMessage: "mfdk: the instance runs in mode 1 and the values ask for n; a mode change needs a fresh install"
+  - it: renders over a running instance in the same mode
     kubernetesProvider:
       scheme:
         "apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}

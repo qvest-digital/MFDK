@@ -50,6 +50,11 @@ with no fill. The failure reason is telemetry, not the step's.
 
 ## Input state and source
 
+A [lane](runtime.md#the-lane) runs one domain's ticks. In a
+[replica set](runtime.md#replicas), the leader coordinates changes
+through the log. A committed flow is the flow recorded there for an
+input. A [joiner](joins.md#a-join) is a replica catching up with the set.
+
 Each input also carries the set's state for the tick, the decision in
 force at the tick's index and alike on every replica, which `process`
 reads with `input_state`:

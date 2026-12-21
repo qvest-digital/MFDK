@@ -1,8 +1,8 @@
 //! A function's binary run as pods run it, for the process tests of an
-//! example: a booking in a directory of its own, a set of engines on one
+//! example: an instance in a directory of its own, a set of engines on one
 //! host over loopback TLS, and the witness. The test file that includes
 //! it names the binary, its crate directory, its output port and flow,
-//! and the name its bookings, set and cluster take.
+//! and the name its instances, set and cluster take.
 #![allow(dead_code)]
 
 #[path = "../../../../crates/mfdk-replica/tests/common/port.rs"]
@@ -44,7 +44,7 @@ fn domain(dir: &Path) {
     fs::write(dir.join("options.json"), options).unwrap();
 }
 
-/// A booking as the chart hands it over, in a directory of its own.
+/// An instance as the chart hands it over, in a directory of its own.
 pub struct Booking {
     pub dir: PathBuf,
     pub env: Vec<(&'static str, String)>,
@@ -279,7 +279,7 @@ pub fn wait(child: &mut Child, within: Duration) -> Option<i32> {
 }
 
 /// A set of the function on one host: every engine a process of the
-/// binary, each a booking of its own in one MXL domain, and the witness
+/// binary, each an instance of its own in one MXL domain, and the witness
 /// in the test, over loopback TLS.
 pub struct Set {
     pub dir: PathBuf,

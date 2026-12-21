@@ -44,7 +44,16 @@ for the timecode example.
 
 ## 1. Test on the host
 
-In `../functions/demo`:
+Cargo scans the unfilled `Cargo.toml` templates under
+`crates/mfdk-cli/templates/rust` in its copy of MFDK. These diagnostics
+can recur on each command without failing the build:
+
+```text
+error: missing key for inline table element, expected key
+error: invalid character `{` in package name: `{{name}}-compute`, the first character must be a Unicode XID start character (most letters or `_`)
+```
+
+In `../functions/demo`, check the test results and exit status (0):
 
 ```sh
 cargo test --locked --workspace
@@ -61,12 +70,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-None of them needs libmxl. Before them cargo prints two `error:` blocks,
-for `crates/mfdk-cli/templates/rust/Cargo.toml` and its
-`compute/Cargo.toml` in its copy of the MFDK: the templates `mfdk new`
-fills in, which cargo reads while it looks for the `mfdk` package. The
-build goes on past them, and they come back on each `cargo` command in
-the scaffold.
+None of them needs libmxl.
 
 ## 2. Change the computation
 

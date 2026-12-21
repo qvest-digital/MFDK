@@ -71,9 +71,9 @@ gain: f32   line: Vec<f32>                                   taps: Box<[f32]>
   each boxed slice the donor's length, off RT, and holds the donor's
   state and the headroom of each of its lists.
 - The lists and boxed slices of one state hold at most 256 MiB of items
-  in all, a zero-sized item counted as one byte; a core naming more is
+  in all, a zero-sized item counted as one byte; a core (the encoded signal state) naming more is
   refused.
-- Admission takes the copy at 2 GB/s, the rate of a `memcpy`. A list of
+- [Admission](descriptor.md#admission) takes the copy at 2 GB/s, the rate of a `memcpy`. A list of
   a type deriving `Snapshot` copies field by field for each item, slower
   than that, and admission does not see it.
 
@@ -146,7 +146,7 @@ unique within the enum.
 |---|---|---|
 | `keys` | `["/<name>"]` | JSON Pointers into the state the command writes, without placeholders |
 | `affects` | left out, meaning every output | the outputs the command changes, as values implementing `OutputName` |
-| `quantise` | `tick` | `tick`: the apply point is the start of the first tick of the reference essence at or after the instant asked for |
+| `quantise` | `tick` | `tick`: the apply point is the start of the first tick of the reference essence (the output named by `referenceEssence`) at or after the instant asked for |
 | `effect` | `set` | `set`: the command sets the values under its keys, and a later `set` on an overlapping key voids a late command instead of a restamp reverting it; `step`: it changes them by a step and voids nothing |
 | `timing.modes` | `immediate`, `absolute`, `relative` | the apply modes the command takes |
 | `timing.max_ahead_ms` | 300000 | how far ahead of now an apply point may lie, at most 86400000 (24 h) |
@@ -177,3 +177,8 @@ emits the test that checks the committed descriptor and lock, see
 [Document](descriptor.md#document), and the entry points `mfdk_reduce`
 and `mfdk_derive`: not generic and never inlined, so every binary that
 runs the function calls the same compiled code.
+
+An input declared with `InputDecl::caps_from_plan()` gets its
+capabilities from `Component::plan` instead of a fixed list.
+[Change classes](../concepts/change-classes.md#the-sweep) explains
+how the build checks the plan.

@@ -24,7 +24,7 @@ fn config(channels: u16) -> Config {
     }
 }
 
-// Member n is the n-th booked name in byte-wise order and feeds channel
+// Member n is the n-th configured name in byte-wise order and feeds channel
 // n; a channel past the last member is silent.
 #[test]
 fn each_member_feeds_the_channel_of_its_place() {
@@ -85,8 +85,8 @@ fn a_set_gain_beyond_the_channels_the_gains_or_the_longest_ramp_is_refused() {
     assert_eq!(refused(0, 6_145, 0), Some("gain_out_of_range"));
 }
 
-// A ramp's samples depend on the sample index alone, not on the block a
-// booking gives: the same ramp at 48 and at 960 samples a tick writes
+// A ramp's samples depend on the sample index alone, not on the block an
+// instance gives: the same ramp at 48 and at 960 samples a tick writes
 // the same channel.
 #[test]
 fn a_ramps_samples_do_not_depend_on_the_block() {

@@ -30,7 +30,7 @@ tests:
           path: spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey
           value: kubernetes.io/arch
       - equal: {path: 'spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable', value: ScheduleAnyway}
-  - it: renders seven engines and a quorum of four for a class of seven
+  - it: renders seven engines and a quorum of four for a set of seven
     set: {mfdk: {component: {replicas: 7}}}
     asserts:
       - equal: {path: spec.replicas, value: 7}

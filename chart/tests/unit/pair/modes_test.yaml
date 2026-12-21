@@ -1,4 +1,4 @@
-suite: pair, a class of lockstep or 2 + W that defaults to 2 + W
+suite: pair, lockstep or 2 + W, defaulting to 2 + W
 templates: [templates/function.yaml]
 release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml]
@@ -32,7 +32,7 @@ tests:
     documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-pair')].kind"}
     asserts:
       - equal: {path: 'spec.template.spec.containers[0].resources.limits.memory', value: 319Mi}
-  - it: adds a ring and a merged output per booked port of an output family
+  - it: adds a ring and a merged output per configured port of an output family
     values: [modes/pair/2w.yaml]
     set:
       mfdk:
