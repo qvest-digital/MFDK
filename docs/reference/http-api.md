@@ -89,6 +89,70 @@ A cursor is an opaque string with three properties:
 A replica whose view has not reached `min_cursor` within 2 s answers
 `not_applied`. A `min_cursor` that is no cursor is `malformed`.
 
+## Rust client
+
+Use the [mfdk-client crate](../../crates/mfdk-client/src/lib.rs) from a
+checkout. Add it as a path dependency alongside Tokio (features
+`macros` and `rt`) and `serde_json` version 1. Set `CONTROL_API` to the
+function URL ending in `/api/v1`. This reader uses a fixed bearer from
+`ACCESS_TOKEN` and prints the stream as JSON.
+
+```rust
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), mfdk_client::Error> {
+    let token = std::env::var("ACCESS_TOKEN")?;
+    let mut client = mfdk_client::Client::new(
+        &std::env::var("CONTROL_API")?, move || Some(token.clone())
+    )?;
+    println!("{}", client.get("describe").await?);
+    loop {
+        println!("{}", client.next_event().await?);
+    }
+}
+```
+
+Keep one client per function and user. For expiring credentials, supply
+a closure that reads the latest token for that user. Each HTTP read and
+stream upgrade asks again. A 401 retries the read once. A 4003 close
+reconnects. Another refusal before sync returns an error. Call `renew()`
+to reconnect after rotating the token. Use HTTPS for bearer tokens.
+
+Keep polling. A lost connection or 750 ms without a pong after sync
+starts a reconnect with jitter. Only a snapshot or resume resets the
+backoff and authentication retry. Closes 4004, 1008 and 1009 return
+errors with the close code. Bound the wait with a Tokio timeout.
+
+For a second engine, start `standby()` after welcome and keep polling
+the primary while the search runs. It tries up to 16 upgrades. Poll
+both clients, maintain a view for each and check `replica()` after
+reconnects. Issue commands on the primary alone. Call
+`primary.promote_if_needed(&mut standby)` after status changes and
+on a timer. It switches after 250 ms of lost contact, unavailable
+commands, halt or departure while the distinct standby stays healthy.
+On true, swap the two views. The cursors have switched with the
+connections. Unsent work follows the primary.
+
+Replace the view on snapshot, keep it on resume and apply each delta
+in order. The client delivers the messages below unchanged and tracks
+the cursor. A command record's cursor never advances the view.
+
+Queue a timecode command once after the first snapshot. Each call
+generates a fresh 128-bit random id and returns it for correlation.
+
+```rust
+let id = client.issue(serde_json::json!({
+    "type": "command", "name": "jam", "args": {"tc_frames": 1}
+}))?;
+```
+
+Up to 64 unanswered messages fit. Poll for an `ack` or `problem` with
+that id. Broadcast records omit the caller, so even a matching `idem`
+cannot settle a call. A lost reply, promotion after send, `not_applied`
+or three seconds without an answer yields an `unknown` event with the
+id. The command may still apply. The client never resends an attempted
+write because the server can evict its key at any time. Check the
+effect before deciding whether to issue a new action.
+
 ## The view stream
 
 `GET /api/v1/ws` upgrades to a WebSocket of JSON text messages, each an
@@ -241,7 +305,7 @@ The headers a command request reads:
 
 | Header | Meaning |
 | --- | --- |
-| `Idempotency-Key` | a resend under the same key, with the same payload, answers with the first command's record; at most 256 bytes |
+| `Idempotency-Key` | at most 256 bytes, scoped to issuer and subject. The same payload returns the original record only while retained. The shared 384 KiB limit can evict the oldest keys before the 15 minute stamping-floor limit |
 | `Prefer: respond-async` | answer once the command is admitted, without waiting for the reducer |
 
 Without `Prefer: respond-async`, an immediate command is answered once

@@ -96,7 +96,7 @@ pub fn config(name: &str, workers: usize) -> String {
 /// its life.
 pub struct Cluster {
     pub name: String,
-    kubeconfig: PathBuf,
+    pub(crate) kubeconfig: PathBuf,
     created: bool,
     down: bool,
     _lock: File,

@@ -1,5 +1,6 @@
 //! The cases of the kind step.
 
+mod control;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -149,30 +150,38 @@ pub fn red_001(run: &Run) -> Outcome {
         return Outcome::fail(RED_001, expected, "the profile offers no replicated mode");
     }
     for mode in modes {
-        let o = installed(run, RED_001, &expected, mode, run.chart, |rel| {
-            let ns = &rel.namespace;
-            if let Err(why) = ready(run, rel)? {
-                return Ok(Err(why));
-            }
-            let (engines, _) = pods(run.cluster, rel)?;
-            let [victim, survivors @ ..] = &engines[..] else {
-                return Ok(Err("the release runs no engine".into()));
-            };
-            if let Err(why) = advancing(run.cluster, ns, &engines)? {
-                return Ok(Err(why));
-            }
-            let uid = delete(run.cluster, ns, victim)?;
-            if let Err(why) = advancing(run.cluster, ns, survivors)? {
-                return Ok(Err(format!("with {victim} deleted: {why}")));
-            }
-            if let Err(why) = replaced(run.cluster, ns, victim, &uid)? {
-                return Ok(Err(why));
-            }
-            if let Err(why) = advancing(run.cluster, ns, &engines)? {
-                return Ok(Err(format!("after {victim} came back: {why}")));
-            }
-            ready(run, rel)
-        });
+        let o = installed_with(
+            run,
+            RED_001,
+            &expected,
+            (mode, run.chart),
+            |v| v["auth"] = json!({"mode":"off"}),
+            |rel| {
+                let ns = &rel.namespace;
+                if let Err(why) = ready(run, rel)? {
+                    return Ok(Err(why));
+                }
+                let (engines, _) = pods(run.cluster, rel)?;
+                if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                    return Ok(Err(why));
+                }
+                let (victim, uid) = match control::failover(run.cluster, rel, &engines) {
+                    Ok(result) => result,
+                    Err(e) => return Ok(Err(format!("control stream failover: {e}"))),
+                };
+                let survivors: Vec<_> = engines.iter().filter(|p| **p != victim).cloned().collect();
+                if let Err(why) = advancing(run.cluster, ns, &survivors)? {
+                    return Ok(Err(format!("with {victim} deleted: {why}")));
+                }
+                if let Err(why) = replaced(run.cluster, ns, &victim, &uid)? {
+                    return Ok(Err(why));
+                }
+                if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                    return Ok(Err(format!("after {victim} came back: {why}")));
+                }
+                ready(run, rel)
+            },
+        );
         if o.status != Status::Pass {
             return o;
         }
