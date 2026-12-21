@@ -1,0 +1,589 @@
+name: release
+
+# A tag vX.Y.Z, which release-please creates, publishes mfdk-runtime,
+# mfdk-witness and mfdk-builder at X.Y.Z, each one OCI
+# index over linux/amd64 and linux/arm64 with an SBOM and provenance per
+# arch and a keyless signature, the library chart mfdk-chart at X.Y.Z,
+# and the release BOM as an asset of the GitHub release. The ci workflow
+# calls it with push false where what it builds changed: the same jobs
+# then push to a registry inside each job, which ends with it, sign with
+# a key pair made in the job and keep the BOM as a workflow artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_call:
+    inputs:
+      push:
+        description: Publish; false runs the dry run
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Where the images and the chart are published, and the repository the
+  # library chart's witness pods pull from.
+  IMAGES: ghcr.io/qvest-digital
+  CHARTS: oci://ghcr.io/qvest-digital/charts
+  SBOM_GENERATOR: docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+  COSIGN_VERSION: v3.1.7
+  # A tag run's signature is this workflow's at the tag, from GitHub's
+  # OIDC issuer.
+  SIGNER: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+  ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  # The version, the tree's workspace version, and whether this run
+  # publishes: only at a tag, and only the tag of that version.
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      push: ${{ steps.v.outputs.push }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The tagged commit is checked against main's history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: v
+        env:
+          # Empty at a tag, which passes no inputs.
+          PUSH_INPUT: ${{ inputs.push }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          push=false
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$PUSH_INPUT" != false ]; then
+            # A tag of another version would publish this tree under it.
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME, but the workspace version is $version"
+              exit 1
+            fi
+            # Only a commit main holds is released.
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::$GITHUB_REF_NAME is not on main"
+              exit 1
+            fi
+            # A version is published once: a re-run never moves a tag that
+            # exists.
+            REGISTRY_USER=$GITHUB_ACTOR REGISTRY_TOKEN=$TOKEN images/unpublished.sh \
+              ghcr.io/qvest-digital "$version" mfdk-runtime mfdk-witness mfdk-builder charts/mfdk-chart
+            push=true
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+          echo "push=$push" | tee -a "$GITHUB_OUTPUT"
+
+  # libmxl for each arch, natively, from the cache the ci workflow fills.
+  # Called by ci, the jobs below take that run's own domain runtime.
+  domain-runtime:
+    if: github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      # Gives buildx in build.sh the cache service.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+
+      - name: Build
+        run: |
+          domain-runtime/build.sh runtime target/domain-runtime \
+            --cache-from type=gha,scope=domain-runtime-${{ runner.arch }}
+          tar -C target/domain-runtime/opt -cf "$RUNNER_TEMP/domain-runtime.tar" mxl
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: domain-runtime-tar-${{ runner.arch }}
+          path: ${{ runner.temp }}/domain-runtime.tar
+          if-no-files-found: error
+
+  # Each set of images on each arch, built natively with an SBOM and
+  # provenance and pushed by digest. The cell then starts the pushed
+  # digests, gates their SBOMs on fixable HIGH and CRITICAL
+  # vulnerabilities and signs them.
+  #   images   mfdk-runtime and mfdk-witness
+  #   builder  mfdk-builder with both arches' domain runtimes
+  cells:
+    needs: [version, domain-runtime]
+    if: ${{ !cancelled() && !failure() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        set: [images, builder]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    # The dry run's registry. A tag run leaves it idle.
+    services:
+      registry:
+        image: registry:3@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+        ports: ["5000:5000"]
+    env:
+      PUSH: ${{ needs.version.outputs.push }}
+      SET: ${{ matrix.set }}
+      VERSION: ${{ needs.version.outputs.version }}
+      # The dry run's key pair has an empty password.
+      COSIGN_PASSWORD: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The builder takes most of the runner's disk; the runner's
+      # preinstalled SDKs are not needed.
+      - name: Free disk
+        if: matrix.set == 'builder'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      # The host network lets buildkit reach the dry run's registry.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          version: v0.39.1
+          driver-opts: |
+            image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+            network=host
+
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: domain-runtime-tar-*
+          path: target/dr
+
+      - name: Tools
+        id: tools
+        run: |
+          set -eu
+          case "$RUNNER_ARCH" in
+            X64)
+              arch=amd64
+              cosign_sha=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+              trivy=Linux-64bit trivy_sha=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+              ;;
+            ARM64)
+              arch=arm64
+              cosign_sha=c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977
+              trivy=Linux-ARM64 trivy_sha=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+              ;;
+          esac
+          bin=$RUNNER_TEMP/bin
+          mkdir -p "$bin"
+          curl -fsSL -o "$bin/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-$arch"
+          echo "$cosign_sha  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_$trivy.tar.gz"
+          echo "$trivy_sha  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$bin" trivy
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "TRIVY_CACHE_DIR=$RUNNER_TEMP/trivy-cache" >> "$GITHUB_ENV"
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      # The vulnerability database, shared with the ci workflow's images
+      # job per arch and day.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: matrix.set != 'builder'
+        with:
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-db-${{ runner.arch }}-${{ steps.tools.outputs.day }}
+
+      - name: Registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$PUSH" = true ]; then
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            {
+              echo "REGISTRY=$IMAGES"
+              echo "SIGN="
+              echo "VERIFY=--certificate-identity $SIGNER --certificate-oidc-issuer $ISSUER"
+            } >> "$GITHUB_ENV"
+          else
+            # A key pair of this job, and nothing in the public log.
+            cosign generate-key-pair --output-key-prefix "$RUNNER_TEMP/cosign"
+            {
+              echo "REGISTRY=localhost:5000"
+              echo "SIGN=--key $RUNNER_TEMP/cosign.key --use-signing-config=false --tlog-upload=false --allow-http-registry"
+              echo "VERIFY=--key $RUNNER_TEMP/cosign.pub --insecure-ignore-tlog --allow-http-registry"
+            } >> "$GITHUB_ENV"
+          fi
+
+      # One file per image under digests/, named <label>-<arch>, holding
+      # its digest.
+      - name: Push by digest
+        run: |
+          set -eu
+          for arch in X64 ARM64; do
+            mkdir -p "target/dr/$arch"
+            tar -C "target/dr/$arch" -xf "target/dr/domain-runtime-tar-$arch/domain-runtime.tar"
+          done
+          dr=target/dr/$RUNNER_ARCH/mxl
+          mkdir -p "$RUNNER_TEMP/digests"
+          push() {
+            label=$1 repository=$2 target=$3
+            shift 3
+            images/build.sh "$target" "$dr" \
+              --attest "type=sbom,generator=$SBOM_GENERATOR" --attest type=provenance,mode=max \
+              --output "type=image,name=$REGISTRY/$repository,push-by-digest=true,name-canonical=true,push=true" \
+              --metadata-file "$RUNNER_TEMP/$label.json" "$@"
+            digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/$label.json")
+            echo "$digest" > "$RUNNER_TEMP/digests/$label-$RUNNER_ARCH"
+            # The attestations sit in the pushed index beside the image.
+            for kind in SBOM.SPDX Provenance.SLSA; do
+              docker buildx imagetools inspect "$REGISTRY/$repository@$digest" \
+                --format "{{json .${kind%%.*}}}" | jq -e ".${kind#*.}" > /dev/null
+            done
+            echo "$label $REGISTRY/$repository@$digest"
+          }
+          cache=type=gha,scope=images-$RUNNER_ARCH
+          case $SET in
+            images)
+              push mfdk-runtime mfdk-runtime runtime --cache-from "$cache"
+              push mfdk-witness mfdk-witness witness --cache-from "$cache"
+              ;;
+            builder)
+              push mfdk-builder mfdk-builder builder \
+                --build-context domain-runtime-x86_64=target/dr/X64/mxl \
+                --build-context domain-runtime-aarch64=target/dr/ARM64/mxl \
+                --cache-from "type=gha,scope=builder-$RUNNER_ARCH"
+              ;;
+          esac
+
+      # The timecode example and the C timecode generator on the pushed
+      # runtime, started with --mfdk-selfcheck, the runtime's file list and
+      # the witness through images/smoke.sh. The pushed builder's mfdk names this commit
+      # and it holds the other arch's sysroot.
+      - name: Smoke
+        run: |
+          set -eu
+          ref() { echo "$REGISTRY/$1@$(cat "$RUNNER_TEMP/digests/$2-$RUNNER_ARCH")"; }
+          smoke() {
+            for target in smoke-timecode smoke-c; do
+              images/build.sh "$target" "target/dr/$RUNNER_ARCH/mxl" --load -t "mfdk-$target:release" \
+                --build-arg SMOKE_BASE="$1" --cache-from "type=gha,scope=images-$RUNNER_ARCH"
+            done
+          }
+          case $SET in
+            images)
+              smoke "$(ref mfdk-runtime mfdk-runtime)"
+              images/smoke.sh "$(ref mfdk-runtime mfdk-runtime)" "$(ref mfdk-witness mfdk-witness)" \
+                mfdk-smoke-timecode:release mfdk-smoke-c:release
+              ;;
+            builder)
+              docker run --rm "$(ref mfdk-builder mfdk-builder)" sh -euc '
+                grep -qa "$1" "$(command -v mfdk)"
+                test -e /opt/mfdk/sysroot/emulated/opt/mxl/lib/libmxl.so.1' \
+                builder "$(git rev-parse HEAD)"
+              if [ "$PUSH" != true ]; then
+                images/builder_index.sh "$REGISTRY/mfdk-builder" "$VERSION" "$GITHUB_SHA" "$(ref mfdk-builder mfdk-builder)"
+              fi
+              ;;
+          esac
+
+      # The CVE gate of the ci workflow's images job on each pushed
+      # image's own SBOM; the in-image BOM of the runtime goes into the
+      # release BOM. The builder carries no SBOM of its own.
+      - name: CVE gate
+        if: matrix.set != 'builder'
+        run: |
+          set -eu
+          sboms=
+          for f in "$RUNNER_TEMP"/digests/*-"$RUNNER_ARCH"; do
+            label=$(basename "$f" "-$RUNNER_ARCH")
+            id=$(docker create "$REGISTRY/$label@$(cat "$f")" /none)
+            docker cp "$id:/opt/mfdk/share/mfdk/sbom.cdx.json" "$RUNNER_TEMP/$label.cdx.json"
+            if [ "$label" = mfdk-runtime ]; then
+              docker cp "$id:/opt/mfdk/share/mfdk/bom.json" "$RUNNER_TEMP/digests/bom-$RUNNER_ARCH.json"
+            fi
+            docker rm "$id" > /dev/null
+            sboms="$sboms $RUNNER_TEMP/$label.cdx.json"
+          done
+          # shellcheck disable=SC2086
+          images/cve_gate.sh $sboms
+
+      - name: Sign
+        run: |
+          set -eu
+          for f in "$RUNNER_TEMP"/digests/mfdk-*-"$RUNNER_ARCH"; do
+            ref=$REGISTRY/$(basename "$f" "-$RUNNER_ARCH")@$(cat "$f")
+            # shellcheck disable=SC2086
+            cosign sign --yes $SIGN "$ref"
+            # shellcheck disable=SC2086
+            cosign verify $VERIFY "$ref" > /dev/null
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-digests-${{ matrix.set }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
+  # One index per image over both arches' digests, created and signed
+  # only when every cell passed; a dry run names the digests each index
+  # would hold.
+  publish:
+    needs: [version, cells]
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      indexes: ${{ steps.index.outputs.indexes }}
+    env:
+      PUSH: ${{ needs.version.outputs.push }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Cosign
+        if: needs.version.outputs.push == 'true'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Index
+        id: index
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$PUSH" = true ]; then
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fi
+          indexes={}
+          for repository in mfdk-runtime mfdk-witness mfdk-builder; do
+            label=$repository tag=$VERSION
+            refs=()
+            for arch in X64 ARM64; do
+              refs+=("$IMAGES/$repository@$(cat "$RUNNER_TEMP/digests/$label-$arch")")
+            done
+            if [ "$PUSH" != true ]; then
+              echo "dry run: $IMAGES/$repository:$tag over ${refs[*]}"
+              continue
+            fi
+            if [ "$repository" = mfdk-builder ]; then
+              images/builder_index.sh "$IMAGES/$repository" "$tag" "$GITHUB_SHA" "${refs[@]}"
+            else
+              docker buildx imagetools create -t "$IMAGES/$repository:$tag" "${refs[@]}"
+            fi
+            platforms=$(docker buildx imagetools inspect --raw "$IMAGES/$repository:$tag" |
+              jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(" ")')
+            if [ "$platforms" != "amd64 arm64" ]; then
+              echo "::error::$IMAGES/$repository:$tag holds $platforms"
+              exit 1
+            fi
+            digest=$(docker buildx imagetools inspect "$IMAGES/$repository:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+            cosign sign --yes "$IMAGES/$repository@$digest"
+            cosign verify --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER" \
+              "$IMAGES/$repository@$digest" > /dev/null
+            indexes=$(jq -c --arg l "$label" --arg d "$digest" '. + {($l): $d}' <<< "$indexes")
+            echo "\`$IMAGES/$repository:$tag\` \`$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "indexes=$indexes" >> "$GITHUB_OUTPUT"
+
+  # The library chart at the version, whose witness pods run the witness
+  # image just published, pushed, pulled back and signed, then the
+  # release BOM: bom/bom.yaml with the version, each arch's domain
+  # runtime and every image and chart digest, signed and attached to the
+  # GitHub release. A dry run pushes the chart to a registry of its own
+  # and keeps the BOM as a workflow artifact.
+  chart:
+    needs: [version, publish]
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    services:
+      registry:
+        image: registry:3@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+        ports: ["5000:5000"]
+    env:
+      HELM_VERSION: v4.2.2
+      HELM_SHA256: 9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6
+      PUSH: ${{ needs.version.outputs.push }}
+      VERSION: ${{ needs.version.outputs.version }}
+      COSIGN_PASSWORD: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Tools
+        run: |
+          set -eu
+          bin=$RUNNER_TEMP/bin
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          echo "$HELM_SHA256  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$bin" --strip-components 1 linux-amd64/helm
+          curl -fsSL -o "$bin/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $bin/cosign" | sha256sum -c -
+          chmod +x "$bin/cosign"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Package
+        run: helm package chart/mfdk-chart --version "$VERSION" -d "$RUNNER_TEMP/chart"
+
+      # A function chart generated by this release carries the version as
+      # its chart contract, which the fixtures pin as "0.0.0"; at 2 + W its
+      # witness pods run the witness image of that version.
+      - name: Witness reference
+        run: |
+          set -eu
+          work=$RUNNER_TEMP/timecode
+          cp -r chart/fixtures/timecode "$work"
+          sed -i "s/\"0\.0\.0\"/\"$VERSION\"/" "$work/Chart.yaml" "$work/values.yaml" "$work/values.schema.json"
+          mkdir -p "$work/charts"
+          cp "$RUNNER_TEMP/chart/mfdk-chart-$VERSION.tgz" "$work/charts/"
+          got=$(helm template r "$work" -n ns1 \
+              -f chart/tests/modes/cluster.yaml -f chart/tests/modes/timecode/2w.yaml |
+            sed -n 's/^ *image: *//p' | tr -d '"' | grep mfdk-witness | sort -u)
+          if [ "$got" != "$IMAGES/mfdk-witness:$VERSION" ]; then
+            echo "::error::the chart's witness image is \"$got\", the release pushes $IMAGES/mfdk-witness:$VERSION"
+            exit 1
+          fi
+          echo "witness: $got"
+
+      - name: Push, pull back and sign
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$PUSH" = true ]; then
+            echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            charts=$CHARTS helm_flags='' sign='' verify="--certificate-identity $SIGNER --certificate-oidc-issuer $ISSUER"
+          else
+            charts=oci://localhost:5000/charts helm_flags=--plain-http
+            cosign generate-key-pair --output-key-prefix "$RUNNER_TEMP/cosign"
+            sign="--key $RUNNER_TEMP/cosign.key --use-signing-config=false --tlog-upload=false"
+            verify="--key $RUNNER_TEMP/cosign.pub --insecure-ignore-tlog"
+            echo "BLOB_SIGN=$sign" >> "$GITHUB_ENV"
+          fi
+          echo "BLOB_VERIFY=$verify" >> "$GITHUB_ENV"
+          [ "$PUSH" = true ] || { sign="$sign --allow-http-registry" verify="$verify --allow-http-registry"; }
+          pkg=$RUNNER_TEMP/chart/mfdk-chart-$VERSION.tgz
+          # shellcheck disable=SC2086
+          helm push "$pkg" "$charts" $helm_flags 2>&1 | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -n 's/^Digest: //p' "$RUNNER_TEMP/push.log")
+          if [ "$PUSH" != true ]; then
+            # The version job's check of a tag run: a tag the registry holds
+            # is refused, and one it lacks passes.
+            if images/unpublished.sh http://localhost:5000 "$VERSION" charts/mfdk-chart; then
+              echo "::error::unpublished.sh passes charts/mfdk-chart:$VERSION, which the registry holds"
+              exit 1
+            fi
+            images/unpublished.sh http://localhost:5000 "$VERSION-unpushed" charts/mfdk-chart
+          fi
+          mkdir "$RUNNER_TEMP/pulled"
+          # shellcheck disable=SC2086
+          helm pull "$charts/mfdk-chart" --version "$VERSION" -d "$RUNNER_TEMP/pulled" $helm_flags
+          cmp "$pkg" "$RUNNER_TEMP/pulled/mfdk-chart-$VERSION.tgz"
+          ref=${charts#oci://}/mfdk-chart@$digest
+          # shellcheck disable=SC2086
+          cosign sign --yes $sign "$ref"
+          # shellcheck disable=SC2086
+          cosign verify $verify "$ref" > /dev/null
+          echo "CHART_DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "\`$charts/mfdk-chart:$VERSION\` \`$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Release BOM
+        env:
+          INDEXES: ${{ needs.publish.outputs.indexes || '{}' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          d=$RUNNER_TEMP/digests
+          bom=$RUNNER_TEMP/mfdk-bom-$VERSION.json
+          images='{}'
+          for label in mfdk-runtime mfdk-witness mfdk-builder; do
+            images=$(jq -c --arg l "$label" --arg ref "$IMAGES/$label:$VERSION" \
+              --arg amd64 "$(cat "$d/$label-X64")" --arg arm64 "$(cat "$d/$label-ARM64")" \
+              --argjson indexes "$INDEXES" \
+              '. + {($l): {reference: $ref, digest: $indexes[$l], platforms: {amd64: $amd64, arm64: $arm64}}}' \
+              <<< "$images")
+          done
+          yq -o json bom/bom.yaml | jq --arg v "$VERSION" --argjson images "$images" \
+            --arg chart "$CHARTS/mfdk-chart:$VERSION" --arg chartDigest "$CHART_DIGEST" \
+            --slurpfile amd64 "$d/bom-X64.json" --slurpfile arm64 "$d/bom-ARM64.json" \
+            '. + {mfdkVersion: $v,
+                  domainRuntime: {
+                    amd64: {key: $amd64[0].domainRuntime, libmxlSha256: $amd64[0].libmxlSha256},
+                    arm64: {key: $arm64[0].domainRuntime, libmxlSha256: $arm64[0].libmxlSha256}},
+                  images: $images,
+                  chart: {reference: $chart, digest: $chartDigest}}' > "$bom"
+          jq -e '[.domainRuntime[][]] | all(type == "string" and length > 0)' "$bom" > /dev/null
+          if [ "$PUSH" = true ]; then
+            jq -e '[.images[].digest, .chart.digest] | all(type == "string")' "$bom" > /dev/null
+          fi
+          cat "$bom"
+          # shellcheck disable=SC2086
+          cosign sign-blob --yes ${BLOB_SIGN:-} --bundle "$bom.sigstore.json" "$bom"
+          # shellcheck disable=SC2086
+          cosign verify-blob $BLOB_VERIFY --bundle "$bom.sigstore.json" "$bom"
+          if [ "$PUSH" = true ]; then
+            gh release upload "v$VERSION" "$bom" "$bom.sigstore.json" --repo "$GITHUB_REPOSITORY"
+          fi
+          echo "BOM=$bom" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bom
+          path: ${{ env.BOM }}*
+          if-no-files-found: error

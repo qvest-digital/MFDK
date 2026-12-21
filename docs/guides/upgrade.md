@@ -6,8 +6,8 @@ the commit, the descriptor and the lock, the golden rows,
 [`mfdk check`](../reference/check.md) and the function's image. It
 needs the scaffold `demo` of
 [Start a function](install.md#5-start-a-function) in `../functions`,
-beside the MFDK checkout, and the machine that guide sets up. Step 6
-also takes the shell function `mfdk_bless` that
+beside the MFDK checkout, `jq`, and the machine that guide sets up.
+Step 6 also takes the shell function `mfdk_bless` that
 [Check the golden rows](first-function.md#3-check-the-golden-rows)
 defines.
 
@@ -20,8 +20,8 @@ the scaffold from the MFDK at that commit:
 |---|---|
 | `Cargo.toml` | a template; the `mfdk` dependency is by git at the commit |
 | `Cargo.lock` | the MFDK's own, settled by cargo; each package from the MFDK's repository names the commit as its source |
-| `Dockerfile` | a template; the defaults of `BUILDER` and `RUNTIME` are images tagged with the commit, which the MFDK does not publish, so step 7 names local ones |
-| `.github/workflows/ci.yml` | a template; the builder image its jobs run in is tagged with the commit, where the repository variable `MFDK_BUILDER` names none; the MFDK publishes no such image: [A builder for CI](../reference/new.md#a-builder-for-ci) |
+| `Dockerfile` | the builder and runtime tags default to the MFDK version. Step 7 overrides both with local images. |
+| `.github/workflows/ci.yml` | both jobs use the builder at that version unless `MFDK_BUILDER` overrides it |
 | `rust-toolchain.toml` | the MFDK's own |
 | `compute/clippy.toml` | `crates/mfdk-lint/compute/clippy.toml`, the compute crate's deny list |
 | the other files but the blessed ones | templates |
@@ -138,8 +138,8 @@ git diff --stat "$old" "$new" -- crates/mfdk-cli/templates \
   crates/mfdk-lint/compute/clippy.toml rust-toolchain.toml
 ```
 
-If it prints nothing, no file changed and there is nothing to carry:
-go to step 4, which moves the commit in `ci.yml` with the other files.
+Even an empty diff can span a version change. Refresh the image tags
+below on every upgrade.
 
 The run of this guide moved `demo` from `5f465a85` to `fc3415b4`,
 across the change that added `mfdk check`, and this printed:
@@ -158,8 +158,8 @@ below `crates/mfdk-cli/templates/rust/` is the path of the function's
 file. `rust-toolchain.toml` is the function's `rust-toolchain.toml`,
 and `crates/mfdk-lint/compute/clippy.toml` its `compute/clippy.toml`.
 In a template `{{name}}` stands for the function's name, `{{crate}}`
-for its crate's name, the name with `_` for `-`, `{{rev}}` for the
-commit, and `{{mfdk}}` for the `mfdk` dependency's keys, `git =
+for its crate's name, the name with `_` for `-`, `{{version}}` for the
+workspace version, and `{{mfdk}}` for the `mfdk` dependency's keys, `git =
 "https://github.com/qvest-digital/MFDK", rev = "<commit>"`.
 
 A file the function has not changed since `mfdk new` wrote it takes the
@@ -172,13 +172,20 @@ changed since `mfdk new` committed it:
 git -C ../functions/demo diff --stat "$(git -C ../functions/demo rev-list --max-parents=0 HEAD)"
 ```
 
-`demo` has not changed its `ci.yml`, so it takes the new template
-whole, with its one placeholder filled in:
+Read the target version from the new checkout. For an unmodified
+`ci.yml` and `Dockerfile`, render both from the target templates:
 
 ```sh
-sed "s/{{rev}}/$new/g" crates/mfdk-cli/templates/rust/.github/workflows/ci.yml \
-  > ../functions/demo/.github/workflows/ci.yml
+version=$(cargo metadata --no-deps --format-version 1 |
+  jq -er '.packages[] | select(.name == "mfdk") | .version')
+for file in .github/workflows/ci.yml Dockerfile; do
+  sed "s/{{version}}/$version/g; s/{{name}}/demo/g" \
+    "crates/mfdk-cli/templates/rust/$file" > "../functions/demo/$file"
+done
 ```
+
+For a customized file, keep the edits and set the default image tags
+by hand to `$version` in both CI jobs and both Dockerfile arguments.
 
 The MFDK's own two files hold no placeholder, so a copy takes them
 whole:
@@ -190,27 +197,12 @@ cp crates/mfdk-lint/compute/clippy.toml ../functions/demo/compute/clippy.toml
 
 ## 4. Move the pin
 
-In `../functions/demo`, list the files that name the old commit:
+Move the git dependency to the new commit even when the version
+stayed the same. Let cargo update the lock file.
 
 ```sh
 cd ../functions/demo
-git grep -l "$old"
-```
-
-```text
-Cargo.lock
-Cargo.toml
-Dockerfile
-```
-
-`ci.yml` names the new commit already where step 3 rewrote it; where
-step 3 did not rewrite it, it is listed too.
-
-Replace the commit in the files cargo does not write, then have cargo
-move `Cargo.lock`:
-
-```sh
-sed -i "s/$old/$new/g" Cargo.toml Dockerfile .github/workflows/ci.yml
+sed -i "/^mfdk = /s/$old/$new/g" Cargo.toml
 cargo update -p mfdk
 ```
 
@@ -328,10 +320,11 @@ an unintended change, which bless refuses there; a raised compute
 version takes the new result:
 [Raise the compute version](first-function.md#4-raise-the-compute-version).
 
-Where a repository's CI runs in the builder its variable `MFDK_BUILDER`
-names, that variable takes a builder of the new commit, one the runners
-can pull ([The pin](../reference/new.md#the-pin)); a builder of the old
-one fails `environment` in both cells.
+The default images match only when `$new` is the release commit for
+`$version`. A later commit can still carry that version. In that case,
+or before a release, set [`MFDK_BUILDER`](../reference/new.md#a-builder-for-ci)
+to a builder built at `$new` and use both build arguments in step 7.
+On a release commit, remove any stale override or update it to match.
 
 ## 7. Commit and build the image
 

@@ -21,6 +21,10 @@ use crate::bless::{self, Fail, run_ok};
 /// depends on unless `--mfdk-path` names a checkout.
 pub(crate) const SOURCE_REV: Option<&str> = option_env!("MFDK_SOURCE_REV");
 
+/// This binary's MFDK version, whose builder and runtime images a
+/// scaffold builds in and on.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Where a scaffold fetches the MFDK from.
 const REPOSITORY: &str = "https://github.com/qvest-digital/MFDK";
 
@@ -144,11 +148,12 @@ fn valid(name: &str) -> Result<(), String> {
 }
 
 /// The MFDK a scaffold depends on: the inline table of its `Cargo.toml`,
-/// and the commit, which names the MFDK's images.
+/// the commit, and the version, which names the MFDK's images.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
     pub dependency: String,
     pub rev: String,
+    pub version: String,
 }
 
 /// The pin of `options`: its `--mfdk-path` checkout, else `source_rev`,
@@ -169,12 +174,14 @@ fn pin(options: &Options, source_rev: Option<&str>) -> Result<Pin, Fail> {
         return Ok(Pin {
             dependency: format!("path = {:?}", krate.to_string_lossy()),
             rev: String::from_utf8_lossy(&head.stdout).trim().to_owned(),
+            version: VERSION.into(),
         });
     }
     match source_rev {
         Some(rev) => Ok(Pin {
             dependency: format!("git = {REPOSITORY:?}, rev = {rev:?}"),
             rev: rev.into(),
+            version: VERSION.into(),
         }),
         None => Err(Fail(
             2,
@@ -195,7 +202,7 @@ pub fn render(name: &str, pin: &Pin) -> Vec<(&'static str, String)> {
                 .replace("{{name}}", name)
                 .replace("{{crate}}", &krate)
                 .replace("{{mfdk}}", &pin.dependency)
-                .replace("{{rev}}", &pin.rev);
+                .replace("{{version}}", &pin.version);
             (*path, text)
         })
         .collect()
@@ -322,12 +329,13 @@ fn scaffold(options: &Options, dir: &Path, pin: &Pin) -> Result<(), Fail> {
 mod tests {
     use super::*;
 
-    const PLACEHOLDERS: [&str; 4] = ["{{name}}", "{{crate}}", "{{mfdk}}", "{{rev}}"];
+    const PLACEHOLDERS: [&str; 4] = ["{{name}}", "{{crate}}", "{{mfdk}}", "{{version}}"];
 
     fn pin() -> Pin {
         Pin {
             dependency: r#"git = "https://github.com/qvest-digital/MFDK", rev = "0123456789abcdef0123456789abcdef01234567""#.into(),
             rev: "0123456789abcdef0123456789abcdef01234567".into(),
+            version: "0.0.0".into(),
         }
     }
 
@@ -373,6 +381,7 @@ mod tests {
         let pin = Pin {
             dependency: format!("path = {:?}", krate.to_string_lossy()),
             rev: "0".repeat(40),
+            version: "0.0.0".into(),
         };
         let dir = tmp.path().join("demo");
         for (path, text) in render("demo", &pin) {
@@ -414,8 +423,8 @@ mod tests {
     }
 
     // A binary built with MFDK_SOURCE_REV pins the MFDK by git at that
-    // commit, which the scaffold's Cargo.toml and its CI's builder image
-    // take; one built without it needs a checkout.
+    // commit, which the scaffold's Cargo.toml takes; one built without it
+    // needs a checkout.
     #[test]
     fn the_commit_built_in_pins_the_mfdk_by_git_and_none_needs_a_checkout() {
         let options = Options::parse(&["demo".to_owned()]).unwrap();
@@ -432,12 +441,46 @@ mod tests {
             "{}",
             text("Cargo.toml")
         );
-        assert!(text(".github/workflows/ci.yml").contains(&format!("mfdk-builder:{rev}")));
         let Err(Fail(code, message)) = super::pin(&options, None) else {
             panic!("a pin without a commit or a checkout");
         };
         assert_eq!(code, 2);
         assert!(message.contains("--mfdk-path"), "{message}");
+    }
+
+    // The MFDK publishes images at its release tags only, so the scaffold's
+    // CI and Dockerfile name the builder and runtime of this binary's
+    // version, never its commit.
+    #[test]
+    fn the_images_are_the_version_of_the_mfdk_that_scaffolds() {
+        let options = Options::parse(&["demo".to_owned()]).unwrap();
+        let rev = "89abcdef0123456789abcdef0123456789abcdef";
+        let Ok(pin) = super::pin(&options, Some(rev)) else {
+            panic!("a pin by the commit built in");
+        };
+        assert_eq!(pin.version, env!("CARGO_PKG_VERSION"));
+        let files = render("demo", &pin);
+        let text = |path: &str| &files.iter().find(|(p, _)| *p == path).unwrap().1;
+        let v = env!("CARGO_PKG_VERSION");
+        assert!(
+            text(".github/workflows/ci.yml")
+                .contains(&format!("'ghcr.io/qvest-digital/mfdk-builder:{v}'")),
+            "{}",
+            text(".github/workflows/ci.yml")
+        );
+        for image in ["mfdk-builder", "mfdk-runtime"] {
+            assert!(
+                text("Dockerfile").contains(&format!("=ghcr.io/qvest-digital/{image}:{v}\n")),
+                "{}",
+                text("Dockerfile")
+            );
+        }
+        for (path, text) in &files {
+            assert!(
+                !text.contains(rev) || *path == "Cargo.toml",
+                "{path} names the commit"
+            );
+        }
     }
 
     #[test]

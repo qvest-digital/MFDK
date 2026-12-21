@@ -34,15 +34,16 @@ triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
 The scaffold depends on the MFDK by git at the commit the `mfdk` binary
 was built from, which the build reads from `MFDK_SOURCE_REV`; a binary
 built without it refuses unless `--mfdk-path` names a checkout, which
-the scaffold then depends on by path. The commit also names the images
-the scaffold builds with: `ghcr.io/qvest-digital/mfdk-builder:<commit>`,
-which its CI runs in and its `Dockerfile` builds in, and
-`ghcr.io/qvest-digital/mfdk-runtime:<commit>`, which the `Dockerfile`
-builds on. The MFDK publishes neither. The `Dockerfile`'s build
-arguments `BUILDER` and `RUNTIME` name others, such as the ones
-[Start a function](../guides/install.md#5-start-a-function) builds for
-the machine's arch, and the repository variable `MFDK_BUILDER` names the
-builder the CI runs in: [A builder for CI](#a-builder-for-ci).
+the scaffold then depends on by path. The binary's MFDK version sets
+the default builder and runtime image tags. Those images match only
+when the pin is the [release](images.md#release) commit. A later
+commit can carry the same version. The pull then succeeds but
+`mfdk check` rejects the builder's commit.
+
+For any other pin, build both images at the pinned commit. Set
+[`MFDK_BUILDER`](#a-builder-for-ci) to that builder for CI and pass
+`BUILDER` and `RUNTIME` as [build arguments](images.md#builder) for
+the function image.
 
 The builder image carries `mfdk`, built from the commit the image is
 built from, so `mfdk new` run there pins that commit. Cargo fetches the
@@ -58,8 +59,8 @@ same. A step that fails after the first file is written removes what
 ### A builder for CI
 
 The scaffold's `.github/workflows/ci.yml` runs its `check` cells, one
-on an amd64 runner and one on an arm64 runner, and its `ci` job in the
-one image `MFDK_BUILDER` names, and passes no registry credentials. So
+on an amd64 runner and one on an arm64 runner, and its `ci` job in
+the same builder image, and passes no registry credentials. So
 that one reference holds amd64 and arm64, and its registry serves it
 without credentials. The builder of
 [Start a function](../guides/install.md#5-start-a-function) step 5
@@ -99,7 +100,7 @@ the variable, which both cells and the `ci` job then run in.
 | `compute/` | the deterministic code the function crate calls, its dependencies the allowlist, `libm` pinned with software floats, and the MFDK's MFDK-LNT-001 list as its `clippy.toml` |
 | `mfdk.descriptor.json`, `mfdk.lock.json` | blessed |
 | `tests/golden/count.json` and its rows | one scenario with a command |
-| `Dockerfile`, `.dockerignore` | the function's image: built in the builder image at the pin for the target platform, its binary given `cap_ipc_lock` and `cap_sys_nice`, on the runtime image at the pin; the build arguments `BUILDER` and `RUNTIME` name other images |
+| `Dockerfile`, `.dockerignore` | the function's image: built in the builder image of the MFDK version for the target platform, its binary given `cap_ipc_lock` and `cap_sys_nice`, on the runtime image of that version; the build arguments `BUILDER` and `RUNTIME` name other images |
 | `.github/workflows/ci.yml` | a native cell per arch in the builder image running fmt and [`mfdk check`](check.md), uploading its report and native golden rows, and a job merging the cells' reports |
 | `.github/release-please-*.json`, `renovate.json` | release-please, tags `v<version>`, and Renovate |
 | `rust-toolchain.toml` | the MFDK's toolchain |

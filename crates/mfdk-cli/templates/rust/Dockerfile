@@ -1,8 +1,8 @@
-# The function's image: built in the MFDK builder at the pinned commit
-# for the target platform, on the MFDK runtime image of that commit.
-# BUILDER and RUNTIME name other images of the same commit.
-ARG BUILDER=ghcr.io/qvest-digital/mfdk-builder:{{rev}}
-ARG RUNTIME=ghcr.io/qvest-digital/mfdk-runtime:{{rev}}
+# The function's image: built in the MFDK builder of the pinned MFDK
+# version for the target platform, on the MFDK runtime image of that
+# version. BUILDER and RUNTIME name other images.
+ARG BUILDER=ghcr.io/qvest-digital/mfdk-builder:{{version}}
+ARG RUNTIME=ghcr.io/qvest-digital/mfdk-runtime:{{version}}
 
 FROM --platform=$BUILDPLATFORM ${BUILDER} AS build
 ARG TARGETARCH

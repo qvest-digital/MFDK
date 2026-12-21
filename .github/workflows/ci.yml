@@ -24,6 +24,8 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # rust-toolchain.toml pins the version and its components.
       - name: Toolchain
@@ -113,6 +115,8 @@ jobs:
       MFDK_DOMAIN_RUNTIME: /opt/mxl
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -140,6 +144,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Crates take the workspace version
         run: |
@@ -212,6 +218,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Key test
         run: domain-runtime/key_test.sh
@@ -310,6 +318,8 @@ jobs:
       MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
@@ -383,6 +393,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           # The dry run compares with the rows at the merge base.
           fetch-depth: 0
 
@@ -461,6 +472,8 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Toolchain
         run: |
@@ -516,6 +529,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Closure test
         run: images/closure_test.sh
@@ -726,16 +741,19 @@ jobs:
             !target/mfdk/kind/cluster/kubeconfig
           if-no-files-found: ignore
 
-  # Whether the builder's image or what its test builds changed: the
-  # builder job runs only then.
+  # Whether the builder's image or what its test builds changed, and
+  # whether what the release workflow builds changed: the builder and
+  # release jobs run only then.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       builder: ${{ steps.diff.outputs.builder }}
+      release: ${{ steps.diff.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - id: diff
@@ -744,13 +762,15 @@ jobs:
         run: |
           set -eu
           paths='^(images/|domain-runtime/|crates/|examples/timecode/|schemas/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
-          builder=true
+          release_paths='^(\.github/workflows/release\.yml|\.github/release-please-manifest\.json|images/|domain-runtime/|chart/mfdk-chart/)'
+          builder=true release=true
           if git cat-file -e "$BASE^{commit}" 2> /dev/null; then
-            if ! git diff --name-only "$BASE...HEAD" | grep -qE "$paths"; then
-              builder=false
-            fi
+            changed=$(git diff --name-only "$BASE...HEAD")
+            grep -qE "$paths" <<< "$changed" || builder=false
+            grep -qE "$release_paths" <<< "$changed" || release=false
           fi
           echo "builder=$builder" | tee -a "$GITHUB_OUTPUT"
+          echo "release=$release" | tee -a "$GITHUB_OUTPUT"
 
   # The builder on each arch: it checks the timecode example's golden rows
   # for both triples, the other arch's under qemu-user, and cross-builds
@@ -768,6 +788,7 @@ jobs:
       # bless compares with origin/main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -858,6 +879,21 @@ jobs:
             --build-arg BUILDER=mfdk-builder:host --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
           images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
 
+  # The release workflow as a dry run on this run's domain runtime: it
+  # builds, pushes, smokes, gates and signs everything a tag publishes,
+  # against registries inside its jobs. Its jobs hold the permissions a
+  # tag run needs, which this job grants; it publishes nothing.
+  release:
+    needs: [changes, domain-runtime]
+    if: needs.changes.outputs.release == 'true'
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/release.yml
+    with:
+      push: false
+
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
@@ -870,6 +906,8 @@ jobs:
       PROMETHEUS_SHA256: 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: promtool
         run: |
@@ -899,6 +937,8 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -959,7 +999,7 @@ jobs:
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -970,10 +1010,11 @@ jobs:
         run: |
           set -eu
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          # The builder job is skipped where nothing it covers changed.
+          # The builder and release jobs are skipped where nothing they
+          # cover changed.
           bad=$(echo "$NEEDS" | jq '[to_entries[]
             | select(.value.result != "success")
-            | select(.key != "builder" or .value.result != "skipped")] | length')
+            | select((.key != "builder" and .key != "release") or .value.result != "skipped")] | length')
           if [ "$bad" -ne 0 ]; then
             echo "::error::$bad required job(s) did not succeed"
             exit 1
