@@ -373,9 +373,10 @@ jobs:
           TOKEN: ${{ github.token }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      # Before anything is pushed. The previous release is the highest v*
-      # tag below the one released; a changed or dropped command needs a
-      # major version.
+      # Before anything is pushed. The previous release is the highest
+      # v* tag below the one released, a candidate such as v1.0.0-rc.1
+      # below v1.0.0; a changed or dropped command needs a major
+      # version.
       - id: change
         name: Compare with the previous release
         working-directory: ${{ inputs.directory }}
@@ -383,7 +384,7 @@ jobs:
           BUILDER: ${{ needs.setup.outputs.builder }}
         run: |
           set -eu
-          previous=$( (git tag --merged HEAD --no-contains HEAD --list 'v[0-9]*' --sort=-v:refname 2> /dev/null || true) | head -n 1)
+          previous=$( (git -c versionsort.suffix=- tag --merged HEAD --no-contains HEAD --list 'v[0-9]*' --sort=-v:refname 2> /dev/null || true) | head -n 1)
           if [ -z "$previous" ] || ! git show "$previous:./mfdk.descriptor.json" > "$RUNNER_TEMP/previous.json" 2> /dev/null; then
             echo "No previous release to compare with." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0

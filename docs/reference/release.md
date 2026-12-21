@@ -84,7 +84,8 @@ or different state hash stops publication.
 ## Change from the previous release
 
 The previous release is the highest `v*` tag reachable from the commit
-released that does not point at it. `publish` reads that tag's
+released that does not point at it, a candidate such as `v1.0.0-rc.1`
+counting below `v1.0.0`. `publish` reads that tag's
 `mfdk.descriptor.json` in the function's directory and runs
 `mfdk-compare` in the builder:
 
