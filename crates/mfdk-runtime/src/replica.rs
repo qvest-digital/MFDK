@@ -2557,6 +2557,7 @@ impl Decider {
             // shadow, which it leaves unverified below.
             if !hashed.contains(&true)
                 && contact.withdrawn().is_some()
+                && contact.member(contact.me())
                 && !contact.diverged()
                 && !contact.version_mismatch(t.start)
             {

@@ -3088,6 +3088,35 @@ fn a_withdrawn_voter_with_an_output_hashed_stays_out_of_shadow() {
     }
 }
 
+#[test]
+fn unverified_recovery_excludes_divergence_and_a_different_key() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
+    let mut tick = all_commit(&mut lanes, 0);
+    let deadline = Instant::now() + STUCK;
+    leading(&replicas, || {
+        while lanes[2].2.with(|c, now| c.baseline(now).is_none()) {
+            assert!(Instant::now() < deadline, "no baseline in force");
+            tick = all_commit(&mut lanes, tick);
+        }
+    });
+    lanes[1].2.with(|c, _| c.diverge());
+    lanes[2].2.with(|c, now| {
+        c.set_identity([99; 32], Default::default(), [7; 32]);
+        assert!(c.version_mismatch(now));
+        c.withdraw(0);
+    });
+    decide_computed(&mut lanes, tick, &[0; DATA_BYTES], [0; 3]);
+    for lane in &lanes[1..] {
+        lane.2.with(|c, _| {
+            assert!(c.withdrawn().is_some());
+            assert!(!c.shadow());
+        });
+    }
+}
+
 // A class-3 voter whose outputs are all L2 audio takes the set's state by
 // hand-off while in shadow, each page of its output two ticks long. The
 // page begun before the hand-off holds samples computed without that
