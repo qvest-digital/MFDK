@@ -30,8 +30,12 @@ fewer than cover 10 ms, `max(ticks, ceil(10 ms / tau))`, the domain is
 beyond it: a replica resyncs and a singleton resumes per its state
 class. The ticks a singleton skips are not computed; each output's fill
 covers them, the newest the pending queue takes on the hard-rt host and
-every one the clock thread withholds on the pull host. A fresh start
-runs first the first tick due at least the build lead after now.
+every one the clock thread withholds on the pull host.
+
+A lane starts at the first tick due at least the build lead from now
+and starting no earlier than the build point, if any. A replica checks
+each candidate at the margin its contact core applies at the tick's
+start. A raise learned too late cannot move the first tick back.
 
 Each output publishes its write lateness in its member flow's
 definition: W, `M + K + D + w` for a replica and `M + K + C + J - X` for
@@ -120,6 +124,27 @@ change from a tick already covered answers `Covered`, since a replica
 may have computed that tick without it, and a full ring `Busy`. Once
 tick k's params are taken, the lane takes every change from k or
 earlier, so `process` sees the state in force at the tick's index.
+
+The set's margin M travels the same way, on a log of the last 16
+changes: a `Margin` names M and the first tick it applies to, the M of
+the timing entry in force at that tick's start, and the reducer
+pushes it before it covers that tick. Before it waits for tick k, the
+lane takes the last margin change from k or earlier once the params
+cover k, so k and every later tick are due at that M. The pull host's
+clock thread reads the log for the tick it judges, covered or not, so
+it withholds no tick by the M before when the function thread asks for
+the tick late. A replicated lane so runs at the log's M from its first
+tick, below its own floor too. A tick its params do not cover yet when
+it is due under the M before is not computed at once: the hard-rt host
+polls for them and takes the margin then, and the pull host withholds
+it (`Preparation`) and runs it into scratch, so no replica commits a
+tick at an M the others did not run it at.
+
+A lowering of M by n ticks brings up to n ticks due at once. The leader
+lowers M by at most the catch-up budget less one tick an entry, in
+whole ticks, so a replica already one tick behind stays within its
+budget; where the budget is one tick, video and data at 100 ticks a
+second and below, M is not lowered at all. A raise moves no tick earlier and enters whole.
 
 The writer token of an output names a tick and its holder, the thread
 that runs `process` or the clock thread. Each claims the tick by

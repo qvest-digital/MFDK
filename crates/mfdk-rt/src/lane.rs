@@ -2011,7 +2011,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let need = need.min(self.schedule.margin_ceiling());
         if singleton
             && need > self.schedule.timing().margin
-            && self.schedule.raise_margin(need).is_ok()
+            && self.schedule.set_margin(need).is_ok()
         {
             self.margin.store(need, Ordering::Release);
             self.report(Report::Margin {
@@ -2029,10 +2029,30 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         self.records = Some(records);
     }
 
-    /// The margin in force, which every raise moves, read off RT without
-    /// the [`Report::Margin`] a full ring drops.
+    /// The margin in force, which every raise and every change the params
+    /// carry moves, read off RT without the [`Report::Margin`] a full ring
+    /// drops.
     pub fn margin_in_force(&self) -> Arc<AtomicU64> {
         self.margin.clone()
+    }
+
+    /// Takes the margin the params carry for the next tick, once they
+    /// cover it, so that tick and every later one is due at it: a
+    /// replicated set's M, from the tick its timing entry applies to. An M
+    /// the timeline cannot hold (`Overflow`) leaves the lane at the M
+    /// before.
+    pub(crate) fn follow_margin(&mut self) {
+        if let Some(m) = self.params.margin(self.next) {
+            self.set_margin(m);
+        }
+    }
+
+    /// Sets the margin for a lane whose first tick moved or whose
+    /// params carry a new margin. Overflow leaves the old margin in force.
+    pub fn set_margin(&mut self, m: u64) {
+        if m != self.schedule.timing().margin && self.schedule.set_margin(m).is_ok() {
+            self.margin.store(m, Ordering::Release);
+        }
     }
 
     /// Watches the clock for steps at each wake of the lane's scheduler and

@@ -79,7 +79,7 @@ use mfdk_rt::lane::{
 use mfdk_rt::params::{PENDING, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::ring::ring;
-use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
+use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing, catch_up_budget};
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{donor, handoff, hard, opener};
 use mfdk_time::{ClockStatus, IndexMath, Mxl, Rate};
@@ -469,6 +469,19 @@ fn handed_on(live: Option<&Observed>, taken: &Option<Record>) -> Option<Option<R
 /// that builds it `unresolved`, built past its deadline.
 fn unsettled(on: &Record, record: Option<&Record>, unresolved: bool) -> bool {
     record != Some(on) || unresolved
+}
+
+fn select_first<M: IndexMath>(
+    engine: Option<&replica::Replica>,
+    schedule: &mut Schedule<M>,
+    now: u64,
+    minimum: u64,
+) -> Result<u64, Exit> {
+    match engine {
+        Some(r) => r.first_tick(schedule, now, minimum),
+        None => schedule.first_tick(now, LEAD_NS).map(|k| k.max(minimum)),
+    }
+    .ok_or_else(|| Exit::error("no tick on the timeline"))
 }
 
 /// The start tick of a kept lane built for `defs` on the settled `record`,
@@ -1038,9 +1051,13 @@ where
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
-                timings: Box::new(move |floor| {
-                    mfdk_replica::observe::Timings::new(floor, tau, video, raise)
-                }),
+                timings: {
+                    // Schedule::new refuses the overflow.
+                    let budget = catch_up_budget(rate, block, continuous).unwrap_or(1);
+                    Box::new(move |floor| {
+                        mfdk_replica::observe::Timings::new(floor, tau, video, budget, raise)
+                    })
+                },
                 floor: {
                     let (specs, g) = (inputs.clone(), timing.g);
                     Box::new(move |input, def| {
@@ -1143,28 +1160,16 @@ where
         Some(_) => Profile::Replicated,
         None => Profile::Singleton,
     };
-    // The leader's copy of the schedule has the margin its hold cap counts.
-    let (mut schedule, held) = schedules(
-        math,
-        (rate, block, depth),
-        (continuous, profile),
-        timing,
-        &inputs,
-    )
-    .map_err(|e| {
-        Exit::refused(match e {
-            ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
-            ScheduleError::Overflow => {
-                format!("domain {name}: a tick of block {block} does not fit the timeline")
-            }
-        })
-    })?;
+    let mut schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)
+        .map_err(|e| {
+            Exit::refused(match e {
+                ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
+                ScheduleError::Overflow => {
+                    format!("domain {name}: a tick of block {block} does not fit the timeline")
+                }
+            })
+        })?;
     schedule.allow_raise(raise);
-    // A replica starts at the margin in force, which the log raised.
-    if let Some((r, _)) = &replica {
-        let in_force = r.commands.get().observed().timing_at(math.now());
-        let _ = schedule.raise_margin(in_force.map_or(m, |t| t.m));
-    }
     // A singleton writes ahead of the clock by the configured aheadMs, within
     // the declared maximum and fixed for its life; the start check refused
     // one for a replica.
@@ -1183,6 +1188,9 @@ where
         .zip(&discrete)
         .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
         .collect();
+    // The leader's copy, which gives each tick's instants: set up as the
+    // lane's is, its margin moved to each entry's.
+    let led = schedule;
     let single_seen = std::sync::Mutex::default();
     let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
     // A singleton's log of one: its journal, replayed here, and the command
@@ -1325,10 +1333,10 @@ where
                     )
                 });
                 if let Some((r, t)) = r {
-                    let (held, splices, followed) = (&held, &splices, &followed);
+                    let (led, splices, followed) = (&led, &splices, &followed);
                     let leading: (_, _, &[u16], Passes<'_>) =
                         (tick_rate, t.lead_min(), followed, &passes);
-                    s.spawn(move || r.lead(held, splices, leading, wait));
+                    s.spawn(move || r.lead(led, splices, leading, wait));
                 }
                 let owned = |(at, defs): (u64, Vec<&str>)| {
                     (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
@@ -1453,16 +1461,14 @@ where
             }
         };
         let start = |at| start_tick(&math, rate, block, at);
+        let engine = replica.as_ref().map(|(r, _)| r);
         if let Some((defs, bundle)) = kept.take()
             && let Some(i) = built
                 .as_ref()
                 .and_then(|record| kept_start(&defs, record, start))
         {
             let (lane, _, _, reducer, verified, decider, catch, halted, steps) = bundle;
-            let fresh = schedule
-                .first_tick(math.now(), LEAD_NS)
-                .ok_or_else(|| Exit::error("no tick on the timeline"))?;
-            let first = i.max(fresh);
+            let first = select_first(engine, &mut schedule, math.now(), i)?;
             log(
                 events::OUTPUT_BUILT,
                 &format!("the lane built is kept for tick {i}, from tick {first}"),
@@ -1531,38 +1537,28 @@ where
         // its state derived, before the start tick is chosen, a state that
         // takes long to construct or derive delays the start rather than
         // making the ticks then due late.
-        let (reducer, fresh) = {
+        let reducer = {
             let commands = match (&replica, &single) {
                 (Some((r, _)), _) => r.commands.get(),
                 (None, Some(s)) => s.commands.get(),
                 (None, None) => return Err(Exit::error("no log of one")),
             };
             let ring = (feeder, told);
-            let ticks = (&schedule, LEAD_NS);
-            let now = || math.now();
-            let (mut reducer, fresh) =
-                Reducer::<F>::start(&commands, &booking.config, at, &math, ring, ticks, now)?;
+            let mut reducer = Reducer::<F>::prepared(&commands, &booking.config, at, &math, ring)?;
             reducer.inputs = inputs::InputChanges::new(watched.clone());
             reducer.inputs.follow(essences);
-            (reducer, fresh)
+            reducer
         };
-        // A built lane starts at the tick its build point starts; one that
-        // learns of it too late, at its next tick.
-        let first = match &built {
-            Some((at, _)) => {
-                let i = start_tick(&math, rate, block, *at);
-                let first = i.max(fresh);
-                log(
-                    events::OUTPUT_BUILT,
-                    &format!(
-                        "the lane builds on its followed inputs at tick {i}, from tick {first}"
-                    ),
-                    json!({"tick": i, "first": first}),
-                );
-                first
-            }
-            None => fresh,
-        };
+        let now = math.now();
+        let minimum = built.as_ref().map(|(at, _)| start(*at));
+        let first = select_first(engine, &mut schedule, now, minimum.unwrap_or(0))?;
+        if let Some(i) = minimum {
+            log(
+                events::OUTPUT_BUILT,
+                &format!("the lane builds on its followed inputs at tick {i}, from tick {first}"),
+                json!({"tick": i, "first": first}),
+            );
+        }
         // What the verifier reads back of each member flow, the lane's order.
         let verified: Vec<verifier::Output> = outputs
             .iter()
@@ -1674,7 +1670,8 @@ where
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
     let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
     drop(live);
-    // A kept lane starts at the record's start tick.
+    // A kept lane can cross a timing change before the record settles.
+    built_lane.0.set_margin(schedule.timing().margin);
     built_lane.0.start_at(first);
     let start = built_lane.0.start();
     reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
@@ -1875,12 +1872,7 @@ where
             let lead_min = t.lead_min();
             let (stop, splices, followed, passes) = (&stop, &splices, &followed, &passes);
             let spawned = control.spawn(s, "leader", move || {
-                r.lead(
-                    &held,
-                    splices,
-                    (tick_rate, lead_min, followed, passes),
-                    stop,
-                )
+                r.lead(&led, splices, (tick_rate, lead_min, followed, passes), stop)
             });
             if let Err(e) = spawned {
                 return e;
@@ -1996,10 +1988,12 @@ where
                 && now != *on
             {
                 let same = |(_, defs): &Record| on.as_ref().is_some_and(|on| on.1 == *defs);
-                let fresh = replay_schedule.first_tick(math.now(), LEAD_NS);
+                let mut candidate = replay_schedule;
                 let to = (now.as_ref().filter(|r| same(r)))
                     .map(|(at, _)| start_tick(&math, rate, block, *at))
-                    .filter(|&i| fresh.is_some_and(|fresh| i >= fresh) && start.moved(i));
+                    .filter(|&i| {
+                        r.first_tick(&mut candidate, math.now(), i) == Some(i) && start.moved(i)
+                    });
                 if let Some(i) = to {
                     log(
                         events::OUTPUT_BUILT,
@@ -2130,8 +2124,6 @@ where
                     verified[output].foreign.store(true, Ordering::Release);
                 }
                 if let Report::Margin { input, margin } = report {
-                    // The lane raised it, past no overflow.
-                    let _ = schedule.raise_margin(margin);
                     let name = &booking.inputs[input].name;
                     log(
                         events::INPUT_MARGIN,
@@ -2179,8 +2171,9 @@ where
                     json!({"input": name}),
                 );
             }
-            // The lane raised it, and the report saying so may be dropped.
-            let _ = schedule.raise_margin(margin_in_force.load(Ordering::Acquire));
+            // The lane moved it, past no overflow, and a report saying so
+            // may be dropped.
+            let _ = schedule.set_margin(margin_in_force.load(Ordering::Acquire));
             let timing = (
                 schedule.timing(),
                 replica
@@ -2785,19 +2778,6 @@ fn margin(inputs: &[InputSpec], flow_rate: impl Fn(&str) -> Option<Rate>) -> u64
         .unwrap_or(0)
 }
 
-/// The lane's schedule at `timing`, and a replicated leader's copy of it at
-/// the margin its hold cap counts ([`replica::Capped`]).
-fn schedules<M: IndexMath + Copy>(
-    math: M,
-    (rate, block, depth): (Rate, u64, u8),
-    (continuous, profile): (bool, Profile),
-    timing: Timing,
-    inputs: &[InputSpec],
-) -> Result<(Schedule<M>, replica::Capped<M>), ScheduleError> {
-    let schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)?;
-    Ok((schedule, replica::Capped::new(schedule, inputs, block)?))
-}
-
 /// A process's `/readyz`: ready once it was ready and, a replica, in
 /// contact with a majority of the booked voters, and from then on until it
 /// was unhealthy, not ready or, a replica, out of majority contact, for
@@ -2874,6 +2854,24 @@ mod tests {
         };
         let rate = Rate::new(50, 1).unwrap();
         Schedule::new(Harness, rate, 1, 1, false, Profile::Singleton, timing).unwrap()
+    }
+
+    #[test]
+    fn a_singleton_waits_for_both_the_definition_and_the_build_lead() {
+        const MS: u64 = 1_000_000;
+        let rate = Rate::new(5, 1).unwrap();
+        let timing = singleton(0).timing();
+        let mut schedule =
+            Schedule::new(Harness, rate, 1, 1, false, Profile::Singleton, timing).unwrap();
+        let k = 10;
+        let start = Harness.time_of(rate, k);
+        let minimum = start_tick(&Harness, rate, 1, start + 10 * MS);
+        assert_eq!(minimum, k + 1);
+        // Tick k clears the lead but starts before the definition applies.
+        let mut first = |now| select_first(None, &mut schedule, now, minimum).unwrap();
+        assert_eq!(first(start + 20 * MS), k + 1);
+        // With only 20 ms left in the next tick, the lead wins.
+        assert_eq!(first(start + 380 * MS), k + 2);
     }
 
     // The release after a departure's Leave has MARGIN, cut short so it
@@ -3874,10 +3872,26 @@ mod tests {
     #[test]
     fn the_commit_edge_follows_the_write_ahead() {
         const MS: u64 = 1_000_000;
-        let mut s = singleton(0);
         for x in [0, 30 * MS] {
+            let mut s = singleton(0);
             s.write_ahead(x).unwrap();
+            let published = s.lateness();
+            let before = s.times(50).unwrap();
+            s.set_margin(20 * MS).unwrap();
             let t = s.times(50).unwrap();
+            assert_eq!(t.due, t.end + 20 * MS - x);
+            assert_eq!(t.earliest, before.earliest + 20 * MS);
+            assert_eq!(t.bound, before.bound + 20 * MS);
+            assert_eq!(t.withhold, before.withhold + 20 * MS);
+            assert_eq!(s.lateness(), published);
+            assert_eq!(
+                select_first(None, &mut s, t.start, 0).unwrap(),
+                if x == 0 { 51 } else { 52 }
+            );
+            assert!(matches!(
+                s.next(50, t.due + 20 * MS),
+                Some(mfdk_rt::schedule::Next::Run { behind: 1, .. })
+            ));
             let edge = commit_edge(&s, s.timing().margin, t.start);
             let earliest = t.earliest as i64 - t.end as i64;
             assert_eq!(earliest - edge, s.tick_ns() as i64, "X {x}");
@@ -3935,80 +3949,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(margin(&mic, |_| None), 0);
-    }
-
-    // A replicated leader's hold cap counts each audio input at the largest
-    // margin any flow rate gives it, two 20 ms ticks here: a replica whose
-    // flow is absent at start, and which starts with a smaller M, caps
-    // where one with the flow caps, and neither before its own due.
-    #[test]
-    fn the_hold_cap_does_not_move_when_a_flow_is_absent_at_start() {
-        let fifty = Rate::new(50, 1).unwrap();
-        let mic = inputs(
-            &ported(),
-            &resolved(&ported()),
-            &[booked("mic-0", 2)],
-            fifty,
-            planned,
-            content,
-        )
-        .unwrap();
-        let dues = |m: u64| {
-            let timing = Timing {
-                margin: m,
-                hold: 0,
-                window: 0,
-                compute: 0,
-                jitter: 0,
-            };
-            let shape = (false, Profile::Replicated);
-            let (lane, leader) = schedules(Harness, (fifty, 1, 1), shape, timing, &mic).unwrap();
-            (
-                lane.times(10).unwrap().due,
-                leader.schedule().times(10).unwrap().due,
-            )
-        };
-        let (absent, present) = (margin(&mic, |_| None), margin(&mic, khz48));
-        assert_eq!((absent, present), (0, 12_000_000));
-        assert_eq!(dues(absent).1, dues(present).1);
-        assert_eq!(dues(present).1, dues(present).0 + 28_000_000);
-    }
-
-    // The cap counts two ticks in one division, as the lane counts two
-    // periods: at 30000/1001 a tick is 33 366 666.67 ns, and twice the
-    // tick rounded down would cap a leader without the flow 1 ns before
-    // the due of a voter whose flow runs at the domain's rate.
-    #[test]
-    fn the_hold_cap_counts_two_ticks_as_the_lane_does() {
-        let rate = Rate::new(30000, 1001).unwrap();
-        let mic = inputs(
-            &ported(),
-            &resolved(&ported()),
-            &[booked("mic-0", 2)],
-            rate,
-            planned,
-            content,
-        )
-        .unwrap();
-        let schedules = |m: u64| {
-            let timing = Timing {
-                margin: m,
-                hold: 0,
-                window: 0,
-                compute: 0,
-                jitter: 0,
-            };
-            let shape = (false, Profile::Replicated);
-            schedules(Harness, (rate, 1, 1), shape, timing, &mic).unwrap()
-        };
-        let with_flow = mic[0].margin(rate);
-        assert_eq!(with_flow, 66_733_333);
-        let (_, leader) = schedules(0);
-        let (voter, _) = schedules(with_flow);
-        assert_eq!(
-            leader.schedule().times(10).unwrap().due,
-            voter.times(10).unwrap().due
-        );
     }
 
     // A replica's withheld tick is written INVALID, so it does not count as

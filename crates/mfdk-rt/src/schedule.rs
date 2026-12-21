@@ -124,10 +124,8 @@ pub enum Error {
 impl<M: IndexMath> Schedule<M> {
     /// The schedule of a domain at `rate` with `block` indices per tick
     /// and `depth` ticks in flight, at the declared `floor`: M at its
-    /// floor, the declared C, and the declared J or 0. A continuous
-    /// domain, audio, may run two ticks behind before it is beyond its
-    /// catch-up budget, a discrete one, video and data, one, and either
-    /// as many as cover 10 ms where that is more.
+    /// floor, the declared C, and the declared J or 0, with the
+    /// [`catch_up_budget`].
     pub fn new(
         math: M,
         rate: Rate,
@@ -155,9 +153,7 @@ impl<M: IndexMath> Schedule<M> {
             timing: floor,
             ceiling: u64::MAX,
             ahead: 0,
-            budget: CATCH_UP_FLOOR_NS
-                .div_ceil(tick_ns)
-                .max(if continuous { 2 } else { 1 }),
+            budget: catch_up_budget(rate, block, continuous).ok_or(Error::Overflow)?,
         };
         // Every tick's instants are the end plus these durations.
         schedule.span(&floor).ok_or(Error::Overflow)?;
@@ -215,12 +211,12 @@ impl<M: IndexMath> Schedule<M> {
         self.timing
     }
 
-    /// Raises the margin in force to `margin`, or keeps it where it is
-    /// higher. The instants move with it; the write lateness stays at the
-    /// floor.
-    pub fn raise_margin(&mut self, margin: u64) -> Result<(), Error> {
+    /// Sets the margin in force to `margin`, a singleton's raised one or
+    /// a replicated set's. The instants move with it; the write lateness
+    /// stays at the floor.
+    pub fn set_margin(&mut self, margin: u64) -> Result<(), Error> {
         let timing = Timing {
-            margin: margin.max(self.timing.margin),
+            margin,
             ..self.timing
         };
         self.span(&timing).ok_or(Error::Overflow)?;
@@ -399,6 +395,15 @@ pub struct Lateness {
     pub write: i64,
     /// E: `M + K - X`, the earliest an on-time member commits.
     pub earliest: i64,
+}
+
+/// How many ticks a domain at `rate` with `block` indices per tick may run
+/// behind before it is beyond its catch-up budget: two for a continuous
+/// domain, audio, one for a discrete one, video and data, and either as
+/// many as cover 10 ms where that is more. `None` on overflow.
+pub fn catch_up_budget(rate: Rate, block: u64, continuous: bool) -> Option<u64> {
+    let ticks = CATCH_UP_FLOOR_NS.div_ceil(tick_ns(rate, block)?);
+    Some(ticks.max(if continuous { 2 } else { 1 }))
 }
 
 /// The period of a tick of `block` indices at `rate`, rounded up to a whole
@@ -596,15 +601,15 @@ mod tests {
         assert_eq!(s.adapt(u64::MAX, 0).unwrap_err(), Error::Overflow);
     }
 
-    // A raised margin moves every instant from the due time on and keeps
-    // the write lateness; a lower one keeps the margin in force, and one
-    // past the timeline leaves the schedule as it was.
+    // A margin set higher or lower moves every instant from the due time on
+    // by the difference and keeps the write lateness; one past the
+    // timeline leaves the schedule as it was.
     #[test]
-    fn a_raised_margin_moves_the_instants_and_never_lowers_them() {
+    fn a_set_margin_moves_the_instants_either_way() {
         let mut s = schedule(rate(50, 1), 1, 1, Profile::Singleton);
         let k = s.first_tick(NOW, 0).unwrap();
         let t = s.times(k).unwrap();
-        s.raise_margin(25 * MS).unwrap();
+        s.set_margin(25 * MS).unwrap();
         let raised = s.times(k).unwrap();
         assert_eq!(
             s.lateness(),
@@ -614,10 +619,14 @@ mod tests {
             (raised.due, raised.withhold),
             (t.due + 15 * MS, t.withhold + 15 * MS)
         );
-        s.raise_margin(MS).unwrap();
-        assert_eq!(s.times(k), Some(raised));
-        assert_eq!(s.raise_margin(u64::MAX), Err(Error::Overflow));
-        assert_eq!(s.times(k), Some(raised));
+        s.set_margin(4 * MS).unwrap();
+        let lowered = s.times(k).unwrap();
+        assert_eq!(
+            (lowered.due, lowered.withhold),
+            (t.due - 6 * MS, t.withhold - 6 * MS)
+        );
+        assert_eq!(s.set_margin(u64::MAX), Err(Error::Overflow));
+        assert_eq!(s.times(k), Some(lowered));
     }
 
     // libmxl's times are i64 nanoseconds: a tick with an instant past

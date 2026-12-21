@@ -83,7 +83,7 @@ use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec, continuous_rate};
 use mfdk_rt::ring::{Consumer, Producer, ring};
-use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
+use mfdk_rt::schedule::Schedule;
 use mfdk_time::{IndexMath, Rate};
 use openraft::{EntryPayload, LogId, RaftLogReader, RaftMetrics, ServerState};
 use serde_json::{Value, json};
@@ -825,22 +825,21 @@ impl Replica {
     /// log and an entry of its term committed, it names a baseline when
     /// the rank order or the key changes, so a withdrawn engine resumes,
     /// and decides each entry an engine holds unresolved and each command
-    /// an engine's fault falls on. `schedule` is the lane's at the margin
-    /// the hold cap counts, which gives each tick's instants; `splices` place each output's switch points;
+    /// an engine's fault falls on. `schedule` is the lane's, which gives
+    /// each tick's instants; `splices` place each output's switch points;
     /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead;
     /// `followed` are the inputs an output takes its geometry from, whose
     /// flows build the lane once `passes` takes them. It checks `stop`
     /// before each write, and a write waits at most `TURN`. A command
     /// arriving starts a turn that only queues and stamps; the rest runs
     /// once a `TURN`, so an arrival reads no log.
-    pub fn lead<M: IndexMath>(
+    pub fn lead<M: IndexMath + Copy>(
         &self,
-        schedule: &Capped<M>,
+        schedule: &Schedule<M>,
         splices: &[Splice],
         (tick_rate, lead_min, followed, passes): (Rate, u64, &[u16], Passes<'_>),
         stop: &AtomicBool,
     ) {
-        let schedule = schedule.schedule();
         let math = schedule.math();
         let mut unattributed = None;
         let mut full_at: Option<std::time::Instant> = None;
@@ -1169,6 +1168,40 @@ impl Replica {
         (c.product().0, c.applied())
     }
 
+    /// Seeds the schedule at the first tick at or after `minimum` due
+    /// at least the build lead after `now`.
+    pub fn first_tick<M: IndexMath>(
+        &self,
+        schedule: &mut Schedule<M>,
+        now: u64,
+        minimum: u64,
+    ) -> Option<u64> {
+        self.exchange.with(|c, _| {
+            let mut tick = minimum;
+            loop {
+                let start = schedule.times(tick)?.start;
+                schedule.set_margin(c.timing(start).m).ok()?;
+                let first = tick.max(schedule.first_tick(now, crate::LEAD_NS)?);
+                // Skip only within one margin. A raise can make the
+                // apply tick eligible before the old margin would.
+                if let Some(at) = c.next_timing(start)
+                    && at <= schedule.times(first)?.start
+                {
+                    tick = schedule.tick_from(at);
+                    continue;
+                }
+                return Some(first);
+            }
+        })
+    }
+
+    /// The set's margin M in force now, from the timing entries this
+    /// replica holds in time: the one a lane follows from the tick it
+    /// applies to, and a joiner's read window takes.
+    pub fn margin_now(&self) -> u64 {
+        self.exchange.with(|c, now| c.timing(now).m)
+    }
+
     /// Hands the core requests peers make of this replica to `cores`, for
     /// cores of at most `max` bytes.
     pub fn donate(&self, cores: mpsc::Sender<CoreCall>, max: usize) {
@@ -1222,51 +1255,6 @@ impl Replica {
     }
 }
 
-/// A lane's schedule at the margin a replicated leader's hold cap counts,
-/// the only schedule [`Replica::lead`] takes: each discrete input at its
-/// margin, and each continuous one at the largest margin any flow rate
-/// gives it, its floor if set, else 12 ms or two ticks, whichever is
-/// longer. A flow rate holds a sample in every tick, so its period is at
-/// most one tick. It needs no flow, so every replica counts the same M, at
-/// least the one it starts with: the cap is never early, and up to that
-/// bound late.
-#[derive(Debug, Clone, Copy)]
-pub struct Capped<M>(Schedule<M>);
-
-impl<M: IndexMath + Copy> Capped<M> {
-    /// `schedule`, of ticks of `block` indices, at the margin the hold cap
-    /// counts for `inputs`.
-    pub fn new(
-        schedule: Schedule<M>,
-        inputs: &[InputSpec],
-        block: u64,
-    ) -> Result<Capped<M>, ScheduleError> {
-        // Two ticks in one division, as the lane counts two periods.
-        let two_ticks = crate::tick_ns(schedule.rate(), block.saturating_mul(2));
-        let margin = inputs
-            .iter()
-            .map(|spec| {
-                if spec.format.discrete() {
-                    spec.margin(spec.rate)
-                } else {
-                    spec.floor.unwrap_or(two_ticks.max(12_000_000))
-                }
-            })
-            .max()
-            .unwrap_or(0);
-        let mut capped = schedule;
-        capped.raise_margin(margin)?;
-        Ok(Capped(capped))
-    }
-}
-
-impl<M> Capped<M> {
-    /// Every tick's instants at that margin.
-    pub fn schedule(&self) -> &Schedule<M> {
-        &self.0
-    }
-}
-
 /// The most times a restamp doubles the lead it stamps with: 64 lead caps.
 const RESTAMP_DOUBLINGS: u32 = 6;
 
@@ -1313,21 +1301,24 @@ fn missed(
 }
 
 /// The hold cap of the tick a command with apply point `a` applies in, the
-/// first tick of `schedule` that starts at or after `a`: its due and K from
-/// the lane's schedule, and D, w and g from `timing` in force at its start
-/// ([`withhold::hold_cap`]). The leader's schedule counts each input's
-/// margin from its spec alone, so every replica's leader caps a tick alike
+/// first tick of `schedule` that starts at or after `a`: its due time at
+/// the margin M in force at its start, which every replica's lane follows
+/// from there, K from the lane's schedule, and D, w and g in force there
+/// ([`withhold::hold_cap`]). So every replica's leader caps a tick alike,
 /// and never before any voter's due. `None` past the timeline.
-fn hold_cap<M: IndexMath>(
+fn hold_cap<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
     timing: impl Fn(u64) -> Timing,
     a: u64,
 ) -> Option<u64> {
-    let t = schedule.times(schedule.tick_from(a))?;
+    let k = schedule.tick_from(a);
+    let timing = timing(schedule.times(k)?.start);
+    let mut at = *schedule;
+    at.set_margin(timing.m).ok()?;
     Some(withhold::hold_cap(
-        &timing(t.start),
-        t.due,
-        schedule.allowance(),
+        &timing,
+        at.times(k)?.due,
+        at.allowance(),
     ))
 }
 
@@ -2803,6 +2794,59 @@ mod tests {
         assert_ne!(cap, a + before.cap);
         let cap = hold_cap(&s, timing, raised).unwrap();
         assert_eq!(cap, s.times(8).unwrap().end + (4 + 20 + 10 + 16 + 12) * MS);
+    }
+
+    // A tick's hold cap is its due at the margin in force at its start,
+    // whatever margin the leader's lane started at: a raise applied from
+    // tick 8's start moves tick 8's cap by the raise and tick 7's not, and
+    // a lowering from tick 10's start moves tick 10's cap back down, at 5
+    // and 120 ticks a second.
+    #[test]
+    fn the_hold_cap_follows_the_margin_in_force() {
+        for (num, raise, lower) in [(5, 300 * MS, 100 * MS), (120, 30 * MS, 8 * MS)] {
+            let rate = Rate::new(num, 1).unwrap();
+            let lane = |margin| {
+                let floor = mfdk_rt::schedule::Timing {
+                    margin,
+                    hold: 2 * MS,
+                    window: 2 * MS,
+                    compute: 0,
+                    jitter: 0,
+                };
+                Schedule::new(Harness, rate, 1, 2, false, Profile::Replicated, floor).unwrap()
+            };
+            let before = Timing {
+                w: 2 * MS,
+                g: MS,
+                d: 2 * MS,
+                m: 4 * MS,
+                cap: 60 * MS,
+            };
+            let raised = Timing {
+                m: before.m + raise,
+                ..before
+            };
+            let lowered = Timing {
+                m: raised.m - lower,
+                ..before
+            };
+            let s = lane(4 * MS);
+            let [from8, from10] = [8, 10].map(|k| s.times(k).unwrap().start);
+            let timing = |start: u64| match start {
+                _ if start < from8 => before,
+                _ if start < from10 => raised,
+                _ => lowered,
+            };
+            let rest = s.allowance() + before.d + before.w + 2 * before.g;
+            let want = |k: u64, m: u64| s.times(k).unwrap().end + m + rest;
+            for started in [4 * MS, 20 * MS] {
+                let s = lane(started);
+                let cap = |k: u64| hold_cap(&s, timing, s.times(k).unwrap().start).unwrap();
+                assert_eq!(cap(7), want(7, before.m), "{num}/1 from {started}");
+                assert_eq!(cap(8), want(8, raised.m), "{num}/1 from {started}");
+                assert_eq!(cap(10), want(10, lowered.m), "{num}/1 from {started}");
+            }
+        }
     }
 
     // The leader reads the keys of each command from the descriptor, so

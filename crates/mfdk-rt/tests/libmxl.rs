@@ -33,7 +33,7 @@ use mfdk_rt::lane::{
     Content, Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report,
     Reports, Stop,
 };
-use mfdk_rt::params::{Change, Feeder, Slot, feed};
+use mfdk_rt::params::{Change, Feeder, Margin, Slot, feed};
 use mfdk_rt::replay::History;
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::setup;
@@ -162,6 +162,73 @@ fn params<M: IndexMath>(
     assert!(feeder.push(slot, start, now).is_ok());
     feeder.cover(upto);
     (feeder, taker)
+}
+
+/// Params from tick `first` carrying the margin `changes`, covering
+/// every tick.
+fn margined<M: IndexMath>(
+    schedule: &Schedule<M>,
+    first: u64,
+    now: u64,
+    changes: &[Margin],
+) -> (Feeder<u8>, mfdk_rt::params::Taker<u8>) {
+    let (mut feeder, taker) = params(schedule, first, 0, now);
+    for &change in changes {
+        assert!(feeder.margin(change).is_ok());
+    }
+    feeder.cover(u64::MAX);
+    (feeder, taker)
+}
+
+/// The due instant of tick `k` under the margin `changes` put in force,
+/// from `margin` before the first of them.
+fn due_under<M: IndexMath + Copy>(
+    schedule: Schedule<M>,
+    margin: u64,
+    changes: &[Margin],
+    k: u64,
+) -> u64 {
+    let mut s = schedule;
+    let m = changes
+        .iter()
+        .rfind(|c| c.from <= k)
+        .map_or(margin, |c| c.margin);
+    s.set_margin(m).unwrap();
+    s.times(k).unwrap().due
+}
+
+/// When each of `n` ticks from `first` runs, back to back from its due
+/// under the margin `changes` put in force: a tick due before the one
+/// ahead of it runs straight after it.
+fn runs_under<M: IndexMath + Copy>(
+    schedule: Schedule<M>,
+    changes: &[Margin],
+    first: u64,
+    n: u64,
+) -> Vec<(u64, u64)> {
+    let mut at = 0;
+    (first..first + n)
+        .map(|k| {
+            at = due_under(schedule, timing().margin, changes, k).max(at);
+            (k, at)
+        })
+        .collect()
+}
+
+/// A raise of the margin by three ticks from `first + 3`, and a lowering
+/// by one tick from `first + 6`.
+fn raise_then_lower(first: u64, tau: u64) -> [Margin; 2] {
+    let raised = timing().margin + 3 * tau;
+    [
+        Margin {
+            from: first + 3,
+            margin: raised,
+        },
+        Margin {
+            from: first + 6,
+            margin: raised - tau,
+        },
+    ]
 }
 
 fn input(fill: Fill) -> InputSpec {
@@ -1282,6 +1349,65 @@ fn every_tick_is_computed_and_one_without_params_is_filled() {
     assert_eq!(r.head(), Ok(fates.last().unwrap().0));
 }
 
+// A lane takes the margin its params carry from the tick they name: each
+// tick is computed at its due under the margin in force, through a raise
+// and a lowering by one tick. The lowering's first tick is due no later
+// than the tick before it, a rounded-up period early at 120/1, and is
+// computed back to back with it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_lane_computes_each_tick_at_its_due_under_the_margin_in_force() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    for (fps, name) in [(5, "margin-5"), (120, "margin-120")] {
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let rate = Rate::new(fps, 1).unwrap();
+        let schedule =
+            Schedule::new(math, rate, 1, 1, false, Profile::Singleton, timing()).unwrap();
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let changes = raise_then_lower(first, schedule.tick_ns());
+        let (_feeder, taker) = margined(&schedule, first, start, &changes);
+        let out = OutputSpec {
+            def: FlowDef {
+                rate,
+                ..video(member_flow_id(OUTPUT, 0), 64, 4)
+            },
+            ..output(Fill::None)
+        };
+        let (mut lane, mut reports, _opener) =
+            Lane::new(&domain, schedule, 1, first, taker, vec![], vec![out], None).unwrap();
+        let due = |k| due_under(schedule, timing().margin, &changes, k);
+        let end = due(first + 9);
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let mut computed = Vec::with_capacity(16);
+        let stopped = hard::run(
+            &mut lane,
+            |_, t, p| {
+                computed.push((t.index(), clock.now()));
+                copy(t, p)
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(stopped, Stop::Stopped);
+        assert_eq!(
+            computed,
+            runs_under(schedule, &changes, first, 9),
+            "at {fps}/1"
+        );
+        assert!(due(first + 6) <= due(first + 5), "at {fps}/1");
+        assert!(
+            fates(&mut reports)
+                .iter()
+                .all(|&(_, fate)| fate == Fate::Committed),
+            "at {fps}/1"
+        );
+    }
+}
+
 // A singleton held up past its catch-up budget resumes at the newest due
 // tick. The ticks it skipped that the pending queue takes are written with
 // the output's fill, in order, so no tick between the last one written and
@@ -1943,11 +2069,14 @@ fn a_pull_audio_tick_the_fence_withholds_is_shown_to_it_as_computed() {
 }
 
 /// An audio singleton's pull lane of `block` samples a tick at 48 kHz on
-/// a virtual clock, its function rendering 0x3f; `body` runs on its
-/// function thread with the schedule, and the reports it gives back.
+/// a virtual clock, its function rendering 0x3f, its params carrying the
+/// margin changes `margins` gives for its first tick and tick period;
+/// `body` runs on its function thread with the schedule, and the reports
+/// it gives back.
 fn pull_audio<R>(
     name: &str,
     block: u64,
+    margins: impl FnOnce(u64, u64) -> Vec<Margin>,
     body: impl FnOnce(&mut Pull<'_, '_, '_>, &Lockstep, Schedule<Mxl<'_>>, &mut Reports) -> R,
 ) -> R {
     let libmxl = libmxl();
@@ -1958,7 +2087,8 @@ fn pull_audio<R>(
     let schedule = Schedule::new(math, rate, block, 1, true, Profile::Singleton, timing()).unwrap();
     let start = math.now();
     let first = schedule.first_tick(start, 20 * MS).unwrap();
-    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let changes = margins(first, schedule.tick_ns());
+    let (_feeder, taker) = margined(&schedule, first, start, &changes);
     let (mut lane, mut reports, _opener) = Lane::new(
         &domain,
         schedule,
@@ -2001,20 +2131,25 @@ fn render(t: &mut Tick<'_>, _: &u8) -> Outcome {
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_pull_audio_tick_the_step_withholds_is_reported_by_the_clock_thread() {
-    let (first, fates) = pull_audio("pull-late", 480, |puller, clock, schedule, reports| {
-        let mut tick = puller.next_tick().unwrap();
-        let first = tick.index();
-        tick.run(render).unwrap();
-        assert_eq!(tick.commit(), None);
-        // Away to the next tick's last instant: it is handed out late.
-        clock.sleep_until(schedule.times(first + 1).unwrap().withhold, u64::MAX);
-        let mut tick = puller.next_tick().unwrap();
-        assert!(tick.is_late());
-        tick.run(render).unwrap();
-        assert_eq!(tick.commit(), None);
-        clock.sleep(30 * MS);
-        (first, fates(reports))
-    });
+    let (first, fates) = pull_audio(
+        "pull-late",
+        480,
+        |_, _| vec![],
+        |puller, clock, schedule, reports| {
+            let mut tick = puller.next_tick().unwrap();
+            let first = tick.index();
+            tick.run(render).unwrap();
+            assert_eq!(tick.commit(), None);
+            // Away to the next tick's last instant: it is handed out late.
+            clock.sleep_until(schedule.times(first + 1).unwrap().withhold, u64::MAX);
+            let mut tick = puller.next_tick().unwrap();
+            assert!(tick.is_late());
+            tick.run(render).unwrap();
+            assert_eq!(tick.commit(), None);
+            clock.sleep(30 * MS);
+            (first, fates(reports))
+        },
+    );
     assert_eq!(
         fates,
         [
@@ -2030,21 +2165,98 @@ fn a_pull_audio_tick_the_step_withholds_is_reported_by_the_clock_thread() {
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_pull_audio_tick_handed_over_after_its_last_instant_is_withheld() {
-    let (first, fates) = pull_audio("pull-overrun", 480, |puller, clock, schedule, reports| {
-        let mut tick = puller.next_tick().unwrap();
-        let first = tick.index();
-        let withhold = schedule.times(first).unwrap().withhold;
-        tick.run(|t, p| {
-            clock.sleep_until(withhold + MS, u64::MAX);
-            render(t, p)
-        })
-        .unwrap();
-        assert!(!tick.is_late());
-        assert_eq!(tick.commit(), None);
-        clock.sleep(30 * MS);
-        (first, fates(reports))
-    });
+    let (first, fates) = pull_audio(
+        "pull-overrun",
+        480,
+        |_, _| vec![],
+        |puller, clock, schedule, reports| {
+            let mut tick = puller.next_tick().unwrap();
+            let first = tick.index();
+            let withhold = schedule.times(first).unwrap().withhold;
+            tick.run(|t, p| {
+                clock.sleep_until(withhold + MS, u64::MAX);
+                render(t, p)
+            })
+            .unwrap();
+            assert!(!tick.is_late());
+            assert_eq!(tick.commit(), None);
+            clock.sleep(30 * MS);
+            (first, fates(reports))
+        },
+    );
     assert_eq!(fates, [(first, Fate::Filled(Reason::Late))]);
+}
+
+// A pull lane hands out each tick at its due under the margin its params
+// carry, through a raise and a lowering by one tick as on the hard host,
+// and its clock thread commits each at that margin: none is late.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_lane_hands_out_each_tick_at_its_due_under_the_margin_in_force() {
+    let margins = |first, tau| raise_then_lower(first, tau).to_vec();
+    let (handed, want, fates) = pull_audio(
+        "pull-margin",
+        480,
+        margins,
+        |puller, clock, schedule, reports| {
+            let mut handed = Vec::new();
+            for _ in 0..9 {
+                let mut tick = puller.next_tick().unwrap();
+                handed.push((tick.index(), clock.now()));
+                tick.run(render).unwrap();
+                assert_eq!(tick.commit(), None);
+            }
+            clock.sleep(30 * MS);
+            let first = handed[0].0;
+            let changes = margins(first, schedule.tick_ns());
+            let want = runs_under(schedule, &changes, first, 9);
+            (handed, want, fates(reports))
+        },
+    );
+    assert_eq!(handed, want);
+    let committed: Vec<_> = want.iter().map(|&(k, _)| (k, Fate::Committed)).collect();
+    assert_eq!(fates, committed);
+}
+
+// A pull lane's clock thread times each tick at the margin the params
+// carry for that tick, not at the lane's, which moves only once the
+// function thread asks for the tick: asked for past its withhold under the
+// margin before, the first tick of a raise still runs at its due under the
+// raise and commits.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_clock_thread_times_each_tick_at_the_margin_its_params_carry() {
+    let raise = |first, tau| {
+        vec![Margin {
+            from: first + 1,
+            margin: timing().margin + 3 * tau,
+        }]
+    };
+    let (k, fates) = pull_audio(
+        "pull-margin-clock",
+        480,
+        raise,
+        |puller, clock, schedule, reports| {
+            let mut tick = puller.next_tick().unwrap();
+            let k = tick.index();
+            tick.run(render).unwrap();
+            assert_eq!(tick.commit(), None);
+            let before = schedule.times(k + 1).unwrap().withhold;
+            clock.sleep(before + MS - clock.now());
+            let mut tick = puller.next_tick().unwrap();
+            let raised = (tick.index(), clock.now());
+            tick.run(render).unwrap();
+            assert_eq!(tick.commit(), None);
+            clock.sleep(30 * MS);
+            let changes = raise(k, schedule.tick_ns());
+            assert_eq!(
+                raised,
+                (k + 1, due_under(schedule, timing().margin, &changes, k + 1))
+            );
+            (k, fates(reports))
+        },
+    );
+    assert_eq!(fates, [(k, Fate::Committed), (k + 1, Fate::Committed)]);
 }
 
 // A block longer than half its flow's ring is longer than libmxl writes at
@@ -2073,24 +2285,29 @@ fn a_pull_audio_tick_is_reported_behind_its_failed_writes() {
     };
     assert_eq!(overlong(480), None);
     assert!(overlong(block).is_some_and(|(o, longest)| o == 0 && longest < block));
-    let (first, reports) = pull_audio("pull-overlong", block, |puller, clock, _, reports| {
-        let mut first = None;
-        for i in 0..3 {
-            let mut tick = puller.next_tick()?;
-            first = first.or(Some(tick.index()));
-            // The second is handed out and never run.
-            if i != 1 {
-                tick.run(render)?;
+    let (first, reports) = pull_audio(
+        "pull-overlong",
+        block,
+        |_, _| vec![],
+        |puller, clock, _, reports| {
+            let mut first = None;
+            for i in 0..3 {
+                let mut tick = puller.next_tick()?;
+                first = first.or(Some(tick.index()));
+                // The second is handed out and never run.
+                if i != 1 {
+                    tick.run(render)?;
+                }
+                tick.commit();
             }
-            tick.commit();
-        }
-        clock.sleep(3000 * MS);
-        let mut all = Vec::new();
-        while let Some(r) = reports.pop() {
-            all.push(r);
-        }
-        Ok::<_, Stop>((first.unwrap(), all))
-    })
+            clock.sleep(3000 * MS);
+            let mut all = Vec::new();
+            while let Some(r) = reports.pop() {
+                all.push(r);
+            }
+            Ok::<_, Stop>((first.unwrap(), all))
+        },
+    )
     .unwrap();
     let ticks: Vec<_> = reports
         .iter()

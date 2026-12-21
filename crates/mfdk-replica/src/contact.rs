@@ -1512,6 +1512,12 @@ impl Contact {
         self.timing_at((start, u64::MAX))
     }
 
+    /// The next apply point after `start` in the timing this engine follows.
+    pub fn next_timing(&self, start: u64) -> Option<u64> {
+        let i = self.timings.partition_point(|((at, _), _)| *at <= start);
+        self.timings.get(i).map(|((at, _), _)| *at)
+    }
+
     /// The largest values in force at any apply point from `e` on, each
     /// on its own: the timing in force at `e`, every later one, and every
     /// change this voter stores and holds not yet in force, committed or
@@ -4691,7 +4697,7 @@ mod tests {
             g: 2 * MS,
             m: 4 * MS,
         };
-        crate::observe::Timings::new(floor, 20 * MS, true, 50 * MS)
+        crate::observe::Timings::new(floor, 20 * MS, true, 1, 50 * MS)
     }
 
     // An input readable 29.5 ms after its tick, as one read from a
@@ -4909,6 +4915,8 @@ mod tests {
         let mut c = Contact::new(1, Role::Engine, T);
         c.follow(Change::Stored(&entry), MS);
         c.follow(Change::Committed(&entry), 2 * MS);
+        assert_eq!(c.next_timing(A - 1), Some(A));
+        assert_eq!(c.next_timing(A), None);
         assert_eq!((c.timing(A - 1), c.timing(A)), (T, raised));
     }
 

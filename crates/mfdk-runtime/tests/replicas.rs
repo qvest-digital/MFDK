@@ -67,10 +67,6 @@ fn schedule() -> Schedule<mfdk_time::Harness> {
     .unwrap()
 }
 
-fn capped() -> mfdk_runtime::replica::Capped<mfdk_time::Harness> {
-    mfdk_runtime::replica::Capped::new(schedule(), &[], 1).unwrap()
-}
-
 /// Whether `e` is the timing entry of [`TIMING`].
 fn timing(e: &LogEntry) -> bool {
     let EntryPayload::Normal(bytes) = &e.payload else {
@@ -1594,7 +1590,7 @@ fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
             let (splices, stop) = (&splices, &stop);
             s.spawn(move || {
                 r.lead(
-                    &capped(),
+                    &schedule(),
                     splices,
                     (rate, lead_min, &[], &|_, _, _| true),
                     stop,

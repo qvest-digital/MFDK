@@ -316,7 +316,8 @@ where
     F: Entry + EntryPoints + Default,
     F::State: Clone + PartialEq,
 {
-    let mut attempts = Attempts::new(history(&mut j.lane.history(j.domain), j.schedule));
+    let m = j.replica.margin_now();
+    let mut attempts = Attempts::new(history(&mut j.lane.history(j.domain), j.schedule, m));
     let mut wait = Duration::ZERO;
     let mut too_slow = false;
     loop {
@@ -346,7 +347,8 @@ where
         }
         let snapshot = matches!(failed, Failed::SnapshotDue);
         // An input whose flow opened since the join began bounds it now.
-        attempts.set_history(history(&mut j.lane.history(j.domain), j.schedule));
+        let m = j.replica.margin_now();
+        attempts.set_history(history(&mut j.lane.history(j.domain), j.schedule, m));
         let retry = attempts.failed(&failed, requested, clock.now());
         if attempts.too_slow() != too_slow {
             too_slow = attempts.too_slow();
@@ -405,15 +407,15 @@ fn pause(wait: Duration, stop: &AtomicBool) -> bool {
 
 /// The budget's history ([`Budget::history`]): the least time an input
 /// ring holds an index past the joiner's read window of the input,
-/// `(catchup + 2) tau + M + |d|` ([`read_window`]), as
+/// `(catchup + 2) tau + M + |d|` ([`read_window`]) at the set's M `m`, as
 /// `Observed::join_history` gives it from the histories engines report.
-fn history(replayed: &mut Replayed<'_, '_, '_, '_>, schedule: &Schedule<Mxl<'_>>) -> u64 {
+fn history(replayed: &mut Replayed<'_, '_, '_, '_>, schedule: &Schedule<Mxl<'_>>, m: u64) -> u64 {
     replayed.reach(|spec| {
         let offset = schedule.math().time_of(spec.rate, spec.offset);
         let window = read_window(
             schedule.budget(),
             schedule.tick_ns(),
-            schedule.timing().margin,
+            m,
             i64::try_from(offset).unwrap_or(i64::MAX),
         );
         window.unwrap_or(u64::MAX)
@@ -445,11 +447,12 @@ where
     let state = install(&core.bytes, F::mfdk_signal)?;
     let started = clock.now();
     let inputs = j.lane.inputs().to_vec();
+    let m = j.replica.margin_now();
     let mut replayed = j.lane.history(j.domain);
     let budget = Budget {
         prepared: started.saturating_sub(requested),
         lag: started.saturating_sub(core.next),
-        history: history(&mut replayed, j.schedule),
+        history: history(&mut replayed, j.schedule, m),
     };
     let mut a = Attempt {
         schedule: j.schedule,

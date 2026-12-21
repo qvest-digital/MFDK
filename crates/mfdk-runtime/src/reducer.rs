@@ -76,7 +76,7 @@ use mfdk_replica::exchange::tai_now;
 use mfdk_replica::timeline::{Commands, Reduced, Slot as SlotOf};
 use mfdk_rt::fault::{self, APPLIED, Armed, Id, Recorded};
 use mfdk_rt::handoff::Giver;
-use mfdk_rt::params::{Feeder, Refused, Slot, W_ARM_NS};
+use mfdk_rt::params::{Feeder, Margin, Refused, Slot, W_ARM_NS};
 use mfdk_rt::ring::Producer;
 use mfdk_rt::schedule::Schedule;
 use mfdk_time::{IndexMath, Rate};
@@ -139,6 +139,8 @@ pub struct Reducer<'a, F: Component> {
     told: Option<Id>,
     /// The input changes for the tick thread; none until set.
     pub inputs: InputChanges,
+    /// The margin queued last, and its change while not pushed.
+    margin: (Option<u64>, Option<Margin>),
     /// On a class-3 replica, its reset plans; none until set.
     pub plans: Option<Plans<F>>,
 }
@@ -278,9 +280,23 @@ where
             applied,
             told: None,
             inputs: InputChanges::new(Vec::new()),
+            margin: (None, None),
             plans: None,
         };
         reducer.load(commands)?;
+        Ok(reducer)
+    }
+
+    /// Loads and derives before the clock read that selects the first tick.
+    pub(crate) fn prepared(
+        commands: &Commands,
+        config: &'a F::Config,
+        at: (usize, Domain, Rate, u64),
+        math: &'a (dyn IndexMath + Sync),
+        ring: (Feeder<F::Params>, Producer<Applied>),
+    ) -> Result<Self, Exit> {
+        let mut reducer = Reducer::new(commands, config, at, math, ring)?;
+        reducer.prepare();
         Ok(reducer)
     }
 
@@ -299,8 +315,7 @@ where
         (schedule, lead): (&Schedule<M>, u64),
         now: impl Fn() -> u64,
     ) -> Result<(Self, u64), Exit> {
-        let mut reducer = Reducer::new(commands, config, at, math, ring)?;
-        reducer.prepare();
+        let reducer = Self::prepared(commands, config, at, math, ring)?;
         let first = schedule
             .first_tick(now(), lead)
             .ok_or_else(|| Exit::error("no tick on the timeline"))?;
@@ -411,9 +426,17 @@ where
         Ok(())
     }
 
-    /// Pushes the slot of the last step, if any, and the input changes
-    /// queued, and covers tick `k`: every params change for ticks up to
-    /// `k` is then on the ring. False
+    /// Queues the set's margin `m` in force at tick `k`, when it is not
+    /// the one queued last.
+    pub fn margin(&mut self, k: u64, m: u64) {
+        if self.margin.0 != Some(m) {
+            self.margin = (Some(m), Some(Margin { from: k, margin: m }));
+        }
+    }
+
+    /// Pushes the slot of the last step, if any, and the input and margin
+    /// changes queued, and covers tick `k`: every params change for ticks
+    /// up to `k` is then on the ring. False
     /// while the ring is full or `start`, tick `k`'s start, lies beyond the
     /// arming window at `now`; the call is then repeated.
     pub fn push(&mut self, k: u64, start: u64, now: u64) -> bool {
@@ -435,6 +458,12 @@ where
                 return false;
             }
             self.inputs.pushed();
+        }
+        if let Some(change) = self.margin.1 {
+            if self.feeder.margin(change).is_err() {
+                return false;
+            }
+            self.margin.1 = None;
         }
         self.feeder.cover(k + 1);
         true
@@ -570,7 +599,9 @@ where
 /// and then halts on the record ([`Reducer::restart`]).
 ///
 /// Timing entries change the contact core's timing, and so each later
-/// deadline; the lane's schedule does not follow them here.
+/// deadline. The margin M in force at each tick's start goes to the
+/// lane before the tick is covered, so its due time follows M from the
+/// tick a timing entry applies to.
 pub fn run<F, M>(
     mut reducer: Reducer<'_, F>,
     replica: &Replica,
@@ -614,16 +645,18 @@ where
         let Some(start) = schedule.times(k).map(|t| t.start) else {
             return Ok(());
         };
-        let (committed, unresolved) = loop {
+        let (committed, unresolved, margin) = loop {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
             let ready = replica.exchange.with(|c, now| {
-                let at = start.saturating_sub(c.timing(start).guard().min(W_ARM_NS));
+                let timing = c.timing(start);
+                let at = start.saturating_sub(timing.guard().min(W_ARM_NS));
                 match now.checked_sub(at) {
                     Some(_) => Ok((
                         c.last_committed().map_or(0, |l| l.index),
                         c.unresolved_here().collect::<Vec<_>>(),
+                        timing.m,
                     )),
                     None => Err(at - now),
                 }
@@ -654,6 +687,7 @@ where
             crate::inputs::Fit::new(schedule, m),
         );
         crate::inputs::log_refusals(refusals);
+        reducer.margin(k, margin);
         while !reducer.push(k, start, tai_now()) {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
