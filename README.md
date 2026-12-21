@@ -91,8 +91,9 @@ any commit identity set there. Check the identity again before scaffolding.
   [Commit and withhold](docs/concepts/commit-and-withhold.md).
 - **Commands over HTTP**, with an OpenAPI document built from the
   descriptor: [Command HTTP API](docs/reference/http-api.md). The
-  [Rust client](docs/reference/http-api.md#rust-client) reads the API
-  and resumes the control stream across replicas. The API takes
+  [Rust client](docs/reference/http-api.md#rust-client) and
+  [browser module](docs/reference/http-api.md#browser-module) resume
+  the control stream across replicas. The API takes
   the identities `MFDK_AUTH_MODE` sets up, `oidc`, `token` or `off`;
   unset, otherwise valid REST requests get 401. See [Identity and
   roles](docs/reference/http-api.md#identity-and-roles) for exceptions.

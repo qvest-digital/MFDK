@@ -896,40 +896,10 @@ async fn a_stream_checks_its_sender_for_each_command_and_while_open() {
 // upgrade that names no origin, as REST treats a state change.
 #[tokio::test]
 async fn a_cookie_stream_serves_only_the_own_origin() {
-    use hyper::{Method, header};
-    use mfdk_api::Authenticator;
-    use mfdk_api::issuer::Issuer;
-    use mfdk_api::signin::{Keyring, LOGIN_COOKIE, SESSION_COOKIE, Session, SignIn};
+    use hyper::header;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     const ORIGIN: &str = "https://fn.test";
-    let ti = common::TestIssuer::start().await;
-    let session = Session {
-        origin: ORIGIN.into(),
-        secret: common::SECRET.into(),
-        scopes: "openid".into(),
-        context: "ns/fn".into(),
-    };
-    let keys = Keyring::new([("k1".to_owned(), vec![7; 32])]).unwrap();
-    let issuer = Issuer::new(ti.settings(), &ti.trust).unwrap();
-    let signin = Arc::new(SignIn::new(issuer, session, keys));
-    let get = async |path: &str, cookie: Option<String>| {
-        let mut h = hyper::HeaderMap::new();
-        if let Some(c) = cookie {
-            h.insert(header::COOKIE, c.parse().unwrap());
-        }
-        let uri = path.parse().unwrap();
-        signin.sign_in(&Method::GET, &uri, &h).unwrap().await
-    };
-    let cookie = |r: &hyper::Response<_>, name: &str| -> String {
-        let set = r.headers().get_all(header::SET_COOKIE).iter();
-        let mut pairs = set.map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned());
-        pairs.find(|c| c.starts_with(&format!("{name}="))).unwrap()
-    };
-    let login = get("/auth/login?return=/ui", None).await;
-    let callback = ti.authorize(login.headers()[header::LOCATION].to_str().unwrap());
-    let path = callback.strip_prefix(ORIGIN).unwrap();
-    let done = get(path, Some(cookie(&login, LOGIN_COOKIE))).await;
-    let session = cookie(&done, SESSION_COOKIE);
+    let (signin, session) = signed_in(ORIGIN).await;
     let (addr, fake) = start_as(Fake::default(), signin.clone()).await;
     let open = async |extra: &[(&'static str, &str)]| {
         let tcp = TcpStream::connect(&addr).await.unwrap();
@@ -1121,4 +1091,90 @@ async fn a_stream_closes_on_a_client_that_does_not_take_part() {
         assert_eq!(received(&mut ws).await["type"], "ack");
     };
     tokio::join!(idle, deaf, answering, largest, oversize, command);
+}
+
+async fn signed_in(origin: &str) -> (mfdk_api::Authenticate, String) {
+    use hyper::{Method, header};
+    use mfdk_api::Authenticator;
+    use mfdk_api::issuer::Issuer;
+    use mfdk_api::signin::{Keyring, LOGIN_COOKIE, SESSION_COOKIE, Session, SignIn};
+    let ti = common::TestIssuer::start().await;
+    let session = Session {
+        origin: origin.into(),
+        secret: common::SECRET.into(),
+        scopes: "openid".into(),
+        context: "ns/fn".into(),
+    };
+    let keys = Keyring::new([("k1".to_owned(), vec![7; 32])]).unwrap();
+    let issuer = Issuer::new(ti.settings(), &ti.trust).unwrap();
+    let signin = Arc::new(SignIn::new(issuer, session, keys));
+    let get = async |path: &str, cookie: Option<String>| {
+        let mut h = hyper::HeaderMap::new();
+        if let Some(c) = cookie {
+            h.insert(header::COOKIE, c.parse().unwrap());
+        }
+        let uri = path.parse().unwrap();
+        signin.sign_in(&Method::GET, &uri, &h).unwrap().await
+    };
+    let cookie = |r: &hyper::Response<_>, name: &str| -> String {
+        let set = r.headers().get_all(header::SET_COOKIE).iter();
+        let mut pairs = set.map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned());
+        pairs.find(|c| c.starts_with(&format!("{name}="))).unwrap()
+    };
+    let login = get("/auth/login?return=/ui", None).await;
+    let callback = ti.authorize(login.headers()[header::LOCATION].to_str().unwrap());
+    let path = callback.strip_prefix(origin).unwrap();
+    let done = get(path, Some(cookie(&login, LOGIN_COOKIE))).await;
+    let session = cookie(&done, SESSION_COOKIE);
+    (signin, session)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs Node and headless Chromium"]
+async fn browser_control_stream() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let mut node = Command::new("node")
+        .arg("../../clients/browser/browser.cjs")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut origin = String::new();
+    BufReader::new(node.stdout.take().unwrap())
+        .read_line(&mut origin)
+        .unwrap();
+    let (auth, cookie) = signed_in(origin.trim()).await;
+    let mut addresses = vec![];
+    let mut replicas = vec![];
+    for version in 1..=2 {
+        let mut descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+        descriptor["components"][0]["commands"]["jam"]["ui"] = json!({"maxRateHz":version});
+        let api = Api::new(
+            &descriptor,
+            "tcgen",
+            &format!("sha256:0{version}"),
+            auth.clone(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addresses.push(listener.local_addr().unwrap().port());
+        let fake = Arc::new(Fake::default());
+        fake.admission
+            .lock()
+            .unwrap()
+            .enabled
+            .insert("jam".into(), true);
+        tokio::spawn(serve(listener, Arc::new(api), fake.clone()));
+        replicas.push(fake);
+    }
+    writeln!(
+        node.stdin.take().unwrap(),
+        "{}",
+        json!({"ports":addresses,"cookie":cookie})
+    )
+    .unwrap();
+    assert!(node.wait().unwrap().success());
+    assert_eq!(replicas[0].arrived.load(Ordering::Acquire), 1);
+    assert_eq!(replicas[1].arrived.load(Ordering::Acquire), 1);
 }
