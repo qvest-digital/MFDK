@@ -389,14 +389,18 @@ waits until the engines are available. Its arguments are
 
 ## Share a flow between two functions
 
-These values fragments connect two singletons on one node with the
-MXL CSI driver installed. Mount the same domain in both pods. For
-[v210](../../examples/v210/), use an existing `video/v210` source at
+The MXL domain uses shared memory on one node. Both singletons need
+the source's node and domain. These fragments assume the CSI driver
+is installed. In both releases replace `media` with the source's domain
+and `worker-1` with its node's `kubernetes.io/hostname` label value.
+
+For [v210](../../examples/v210/), use an existing `video/v210` source at
 50 grains/s up to 1920x1080. Replace the `src` ID with its flow ID.
 
 ```yaml
 redundancy:
   enabled: false
+nodeSelector: {kubernetes.io/hostname: worker-1}
 mxl: {domainName: media, csi: {enabled: true}}
 mfdk:
   io:
@@ -407,15 +411,22 @@ mfdk:
 For [probe](../../examples/probe/), give `watched-00` the ID of `clean`.
 
 ```yaml
+metrics: {inputLatenessHistogram: true}
+nodeSelector: {kubernetes.io/hostname: worker-1}
 mxl: {domainName: media, csi: {enabled: true}}
 mfdk:
   io:
     - {direction: Input, port: watched-00, type: MxlFlow, id: 6fe114bb-07db-471b-a3bf-f39c06c11ed8}
 ```
 
-In the probe's [`/status`](observability.md), look in `inputs` for
-`name` equal to `watched-00` and `state` equal to `live`. This checks
-the input connection. For replicated outputs see [Merged outputs](#merged-outputs).
+Check `watched-00` in `inputs` on the probe's [`/status`](observability.md).
+Its `state` starts as `live` even before the first arrival. To confirm
+grains are arriving, read `/metrics` on port 9090 of the same probe pod
+twice, a few seconds apart. The second value of
+`mfdk_input_commit_lateness_seconds_count{input="watched-00"}`
+must be higher than the first.
+
+For replicated outputs see [Merged outputs](#merged-outputs).
 
 ## Merged outputs
 
