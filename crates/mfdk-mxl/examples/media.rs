@@ -7,7 +7,7 @@ use mfdk_mxl::{
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::Libmxl;
 use std::{
-    env,
+    env, io,
     path::Path,
     process::Command,
     thread,
@@ -42,19 +42,37 @@ fn main() {
     }
     let (id, format) = if video {
         (
-            member_flow_id(OUTPUT, args[4].parse().unwrap()),
+            member_flow_id(OUTPUT, args[3].parse().unwrap()),
             Format::Video,
         )
     } else {
         (OUTPUT.into(), Format::Audio)
     };
     let reader = domain.reader(&id, format, rate).unwrap();
-    let start = clock
-        .first_index_from(rate, args[3].parse().unwrap())
-        .div_ceil(step)
-        * step;
+    if video {
+        // Wait for all three exec sessions before sampling a moving flow.
+        println!("ready");
+        for request in io::stdin().lines() {
+            assert_eq!(request.unwrap(), "read");
+            let start = reader.head().unwrap().checked_add(1).unwrap();
+            check(&reader, &id, start, step, 12);
+            println!("{start} {}", start + 12);
+        }
+    } else {
+        // The command can be applied before output catches up to its apply point.
+        let (seconds, nanos) = args[3].split_once(':').unwrap();
+        let at = seconds.parse::<u64>().unwrap() * 1_000_000_000 + nanos.parse::<u64>().unwrap();
+        let first = clock.first_index_from(rate, at);
+        let start = reader.head().unwrap().max(first).div_ceil(step) * step;
+        check(&reader, &id, start, step, 6);
+        println!("{id} samples {start}..{} OK", start + 6 * step);
+    }
+}
+
+fn check(reader: &mfdk_mxl::read::Reader<'_, '_>, id: &str, start: u64, step: u64, count: usize) {
+    let video = step == 1;
     let deadline = Instant::now() + Duration::from_secs(15);
-    for i in (start..).step_by(step as usize).take(6) {
+    for i in (start..).step_by(step as usize).take(count) {
         let end = i + step;
         while reader.head().unwrap() < if video { i } else { end } {
             assert!(Instant::now() < deadline, "{id} stalled before {i}");
@@ -83,7 +101,6 @@ fn main() {
             }
             assert_eq!(j, end);
         }
-        println!("{id} {i}..{end} OK");
     }
 }
 

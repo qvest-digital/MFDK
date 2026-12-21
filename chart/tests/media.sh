@@ -61,16 +61,44 @@ install_example gain audio-in-00 audio-out false config.channels=1,config.block=
 kubectl rollout status statefulset/gain-gain --timeout=180s
 kubectl wait statefulset/v210-v210-pass --for=jsonpath='{.status.availableReplicas}'=3 --timeout=180s
 echo '{"args":{"ch":0,"db_q8":5120,"ramp_ms":0}}' >"$work/gain.json"
-kubectl create --raw /api/v1/namespaces/default/pods/gain-gain-0:8080/proxy/api/v1/commands/set_gain \
-  -f "$work/gain.json" | jq -e '.status == "applied"'
-start=$(python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_TAI)+5000000000)')
-pids=()
-for slot in 0 1 2; do
-  kubectl exec "v210-v210-pass-$slot" -- /media v210 "$video" "$start" "$slot" &
-  pids+=("$!")
-done
-kubectl exec gain-gain-0 -- /media gain "$audio" "$start" &
-pids+=("$!")
-result=0
-for pid in "${pids[@]}"; do wait "$pid" || result=1; done
-exit "$result"
+activation=$(kubectl create --raw /api/v1/namespaces/default/pods/gain-gain-0:8080/proxy/api/v1/commands/set_gain \
+  -f "$work/gain.json" | jq -er 'select(.status == "applied") | .activation.activation_time')
+timeout 30 kubectl exec gain-gain-0 -- /media gain "$audio" "$activation"
+timeout 60 python3 - "$video" <<'PYTHON'
+import subprocess
+import sys
+import time
+from contextlib import ExitStack
+
+with ExitStack() as stack:
+    readers = []
+    for slot in range(3):
+        if slot == 2:
+            # Exercise a launch later than five seconds plus a full video ring.
+            time.sleep(7)
+        reader = stack.enter_context(subprocess.Popen(
+            ["kubectl", "exec", "-i", f"v210-v210-pass-{slot}", "--",
+             "/media", "v210", sys.argv[1], str(slot)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ))
+        readers.append(reader)
+        if reader.stdout.readline().strip() != "ready":
+            sys.exit(f"reader {slot} failed to open")
+
+    # Only disjoint or insufficiently overlapping captures may retry.
+    # A bad picture terminates its reader before it reports a range.
+    while True:
+        for reader in readers:
+            reader.stdin.write("read\n")
+            reader.stdin.flush()
+        ranges = [tuple(map(int, r.stdout.readline().split())) for r in readers]
+        start = max(first for first, last in ranges)
+        end = min(last for first, last in ranges)
+        if end - start >= 6:
+            print(f"all three members verified pictures {start}..{end}")
+            break
+    for reader in readers:
+        reader.stdin.close()
+        if reader.wait():
+            sys.exit("video reader failed")
+PYTHON

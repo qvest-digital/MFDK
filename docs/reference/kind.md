@@ -224,12 +224,17 @@ engine's in-memory MXL domain in each pod.
 
 - Three v210 engines run on separate nodes at 30000/1001 frames per
   second. Each source repeats the grain index throughout a 48 by 4
-  picture. The reader checks the index and every byte of six consecutive
-  pictures at the same indices on all three member flows.
+  picture. The last reader starts seven seconds late, long enough for
+  the rings to wrap. Once all readers have opened their flows, each
+  checks the index and every byte of the next 12 pictures after its
+  current head. At least six consecutive indices must match across
+  all three verified ranges. Only insufficient overlap starts another
+  capture within the 60 second limit. A wrong picture fails the test.
 - One gain engine reads a mono flow at 48000 samples per second. After
   the command API applies +20 dB, the reader checks six blocks of 960
-  samples. Each sample must equal ten times the input for its index.
+  samples from the first block boundary at or after both the command's
+  apply point and the flow's exclusive head. Each sample must equal
+  ten times the input for its index.
 
-All readers start at the first grain or block boundary at or after a
-shared TAI time. The source schedules each write from the absolute
-index and rate, so fractional periods do not accumulate rounding errors.
+The source schedules each write from the absolute index and rate,
+so fractional periods do not accumulate rounding errors.
