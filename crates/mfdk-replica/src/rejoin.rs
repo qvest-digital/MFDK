@@ -305,12 +305,10 @@ impl Rejoin {
         if self.swapping.load(Ordering::Acquire) {
             return;
         }
-        let Some((node, member, to)) = self.swap_of(newest, heard) else {
+        let swappable = |node| exchange.with(|c, _| c.swappable(node));
+        let Some((node, member, to)) = self.swap_of(newest, heard, swappable) else {
             return;
         };
-        if !exchange.with(|c, _| c.swappable(node)) {
-            return;
-        }
         let (raft, swapping) = (raft.clone(), self.swapping.clone());
         swapping.store(true, Ordering::Release);
         tokio::spawn(async move {
@@ -321,14 +319,16 @@ impl Rejoin {
         });
     }
 
-    /// The swap [`Rejoin::swap`] makes: the later incarnation's node, its
-    /// member and the voters after it. Only an engine swaps: a witness
+    /// The swap [`Rejoin::swap`] makes, of the first slot whose later
+    /// incarnation is `swappable`: that incarnation's node, its member and
+    /// the voters after it. Only an engine swaps: a witness
     /// knows no engine's log address, so an incarnation it added would be
     /// a voter nobody dials.
     fn swap_of(
         &self,
         newest: &Newest,
         heard: &BTreeMap<String, Heard>,
+        swappable: impl Fn(NodeId) -> bool,
     ) -> Option<(NodeId, Member, BTreeSet<NodeId>)> {
         let [voters] = newest.halves.as_slice() else {
             return None;
@@ -338,7 +338,8 @@ impl Rejoin {
         }
         let (old, new) = voters.iter().find_map(|n| {
             let h = heard.get(&n.slot)?;
-            (h.node != n.node && h.incarnation_seq > n.incarnation_seq).then_some((n, h))
+            let later = h.node != n.node && h.incarnation_seq > n.incarnation_seq;
+            (later && swappable(h.node)).then_some((n, h))
         })?;
         let member = Member {
             addr: self.logs.get(&old.slot).cloned().unwrap_or_default(),
@@ -487,9 +488,25 @@ mod tests {
                 false,
             )
         };
-        let (node, member, to) = rejoin("0", 10, true).swap_of(&newest, &heard).unwrap();
+        let (node, member, to) = rejoin("0", 10, true)
+            .swap_of(&newest, &heard, |_| true)
+            .unwrap();
         assert_eq!((node, member.addr.as_str()), (21, "log-1:9443"));
         assert_eq!(to, BTreeSet::from([10, 12, 21]));
-        assert_eq!(rejoin("w", 12, false).swap_of(&newest, &heard), None);
+        assert_eq!(
+            rejoin("w", 12, false).swap_of(&newest, &heard, |_| true),
+            None
+        );
+        // A later incarnation that may not vote holds back no other slot's.
+        let mut heard = heard;
+        let earlier = Heard {
+            node: 31,
+            incarnation_seq: 2,
+            ..Heard::default()
+        };
+        heard.insert("0".to_owned(), earlier);
+        let leader = rejoin("w", 12, true);
+        let (node, ..) = leader.swap_of(&newest, &heard, |node| node != 31).unwrap();
+        assert_eq!(node, 21);
     }
 }
