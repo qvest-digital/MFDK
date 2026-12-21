@@ -276,9 +276,9 @@ fn ok(command: &mut Command) {
 }
 
 // A fresh scaffold is one commit as the caller with nothing left over,
-// passes fmt, clippy, its tests and the golden dry run unedited, and its
-// hard-rt binary, booked as a singleton, turns ready and exits 0 on
-// SIGTERM.
+// its skills current in a clone, passes fmt, clippy, its tests and the
+// golden dry run unedited, and its hard-rt binary, started as a
+// singleton, turns ready and exits 0 on SIGTERM.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl, the RT capabilities and ACTIONLINT"]
 fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
@@ -307,6 +307,32 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         "test <test@example.com>"
     );
     assert_eq!(git(&["status", "--porcelain"]), "");
+
+    // That commit holds the project skills, their link and the manifest,
+    // so a clone holds them as this mfdk ships them.
+    let tracked = git(&["ls-files"]);
+    for path in [
+        ".agents/skills/mfdk-check/SKILL.md",
+        ".claude/skills",
+        ".mfdk-skills.json",
+    ] {
+        assert!(tracked.lines().any(|l| l == path), "{path}: {tracked}");
+    }
+    let clone = tmp.path().join("clone");
+    ok(Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&dir)
+        .arg(&clone));
+    let out = mfdk(&clone, &config)
+        .args(["skills", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "the skills are current\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Moved after mfdk new built it, as when it is mounted at another
     // path, the scaffold's descriptor test reads the directory it runs
@@ -354,6 +380,11 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         ".github/workflows/release.yml",
     ]));
     ok(&mut cargo(&["fmt", "--check"]));
+    // A plain cargo test runs the compute crate's tests too.
+    let out = cargo(&["test", "--locked"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("/demo_compute-"), "{stderr}");
     let out = mfdk(&dir, &config)
         .args(["check", "--format", "json"])
         .output()

@@ -24,6 +24,7 @@ the scaffold from the MFDK at that commit:
 | `.github/workflows/ci.yml` | both jobs use the builder at that version unless `MFDK_BUILDER` overrides it |
 | `rust-toolchain.toml` | the MFDK's own |
 | `compute/clippy.toml` | `crates/mfdk-lint/compute/clippy.toml`, the compute crate's deny list |
+| `.agents/skills/`, `.mfdk-skills.json` | the project [skills](../reference/skills.md) the `mfdk` of the commit ships |
 | the other files but the blessed ones | templates |
 | `mfdk.descriptor.json`, `mfdk.lock.json` | the declarations, as the MFDK renders them |
 | `tests/golden/*.rows.json` | the scenarios, as the MFDK computes and hashes them |
@@ -55,15 +56,17 @@ git fetch origin
 new=$(git rev-parse origin/main)
 ```
 
-For a fixed target, replace the last line with the full commit ID,
-for example `new=114cb61378eca5a5dcd5b60b3da16dbf923761e3`.
+For a fixed target, replace the last line with `new=` and the full
+commit ID. The target ships the skills step 3 writes:
 
 ```sh
 git rev-parse --verify "$new^{commit}"
+git cat-file -e "${new}:skills/mfdk-check/SKILL.md"
 echo "$old -> $new"
 ```
 
-Stop if verification fails or either ID is missing. If the IDs match,
+Stop if verification fails, the target ships no skills, or either ID is
+missing. If the IDs match,
 the function already pins the target. Stop here, still on the branch.
 Otherwise check out the verified commit.
 
@@ -112,8 +115,9 @@ images/build.sh runtime target/domain-runtime/opt/mxl \
 ```
 
 The `host` tags now name the images of the new commit. The builder's
-`mfdk` pins that commit, and `mfdk check` there fails MFDK-PIN-001 on a
-function that pins another one: `the function pins the MFDK at <old>,
+`mfdk` pins that commit, and `mfdk check` there refuses with exit 3 a
+function whose skills differ from that commit's, and fails MFDK-PIN-001
+on one that pins another commit: `the function pins the MFDK at <old>,
 this mfdk is built from <new>: run the builder image of <old>`, here
 `mfdk-builder:<old>`. Step 7 removes the tags of the old commit.
 
@@ -126,9 +130,9 @@ cargo install --locked --path crates/mfdk-cli
 ```
 
 cargo builds what changed since the old commit and replaces the one in
-`~/.cargo/bin`, with a `Replacing` and a `Replaced package` line. None
-of the later steps runs it; it is the `mfdk` a shell finds outside the
-builder.
+`~/.cargo/bin`, with a `Replacing` and a `Replaced package` line. It is
+the `mfdk` a shell finds outside the builder; step 3 runs it to write
+the skills.
 
 ## 3. Carry the template changes
 
@@ -199,6 +203,20 @@ whole:
 cp rust-toolchain.toml ../functions/demo/rust-toolchain.toml
 cp crates/mfdk-lint/compute/clippy.toml ../functions/demo/compute/clippy.toml
 ```
+
+The project skills take the new commit's. The `mfdk` step 2 installed
+writes them; it loads no libmxl for that:
+
+```sh
+(cd ../functions/demo && mfdk skills sync)
+```
+
+It prints a `wrote` or `removed` line per file it changes, or
+`the skills are current` when both commits ship the same skills. A
+function written before the MFDK shipped skills also gets the
+`.claude/skills` link and `.mfdk-skills.json`. A skill file that is not
+the copy an earlier sync wrote refuses the sync with exit 3, and nothing
+is written: [Skills](../reference/skills.md).
 
 ## 4. Move the pin
 
@@ -292,9 +310,12 @@ docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" \
   exit $s'
 ```
 
-It builds and tests the function, prints a line per result and exits 0:
+It builds and tests the function, prints a line per result and exits 0.
+The output is the earlier upgrade's, with the `skills` line first that
+its target, older than the skills, did not print:
 
 ```text
+pass  skills MFDK-SKL-001
 pass  environment MFDK-PIN-001
 pass  build x86_64-unknown-linux-gnu
 ...

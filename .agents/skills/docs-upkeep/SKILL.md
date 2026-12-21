@@ -19,6 +19,7 @@ true to the code on `main`, say each fact once, and stay short.
 | `docs/reference/` | lists: keys, routes, flags, codes, the ABI |
 | `examples/` | runnable functions, built and tested by CI, listed in `examples/README.md` |
 | `.agents/skills/` | skills for agents changing this repository; the `mfdk-` prefix is reserved and not used here |
+| `skills/` | the `mfdk-` skills the MFDK ships for agents working on a function, embedded in `mfdk`: [Skills](../../../docs/reference/skills.md) |
 
 A new page goes in the folder of its kind and into `docs/README.md`. A new
 example goes into `examples/README.md`. Pages are not moved or renamed

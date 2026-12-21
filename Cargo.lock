@@ -1229,6 +1229,7 @@ dependencies = [
  "mfdk-lint",
  "mxl-sys",
  "serde_json",
+ "serde_yaml_ng",
  "tempfile",
 ]
 

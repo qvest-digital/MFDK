@@ -7,13 +7,15 @@ use std::process::ExitCode;
 mod bless;
 mod check;
 mod new;
+mod skills;
 
 const USAGE: &str = "usage: mfdk bless [--arch host|all] [--dry-run] [--prune] \
 [--from-ci <dir>] [--base <ref>] [--manifest-path <Cargo.toml>]
        mfdk check [--require <step>]... [--format json] [--base <ref>] [--breaking] \
 [--manifest-path <Cargo.toml>]
        mfdk check --merge <report.json> <report.json>...
-       mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]";
+       mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]
+       mfdk skills sync [--user]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,6 +36,13 @@ fn main() -> ExitCode {
         },
         Some((verb, rest)) if verb == "new" => match new::Options::parse(rest) {
             Ok(options) => new::run(&options),
+            Err(e) => {
+                eprintln!("{e}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
+        Some((verb, rest)) if verb == "skills" => match skills::Options::parse(rest) {
+            Ok(options) => skills::run(&options),
             Err(e) => {
                 eprintln!("{e}\n{USAGE}");
                 ExitCode::from(2)

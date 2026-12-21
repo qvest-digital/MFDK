@@ -63,6 +63,16 @@ fn lockfile(dir: &Path) {
     assert!(status.success());
 }
 
+/// The binary's source: golden mode's interface, `--mfdk-golden
+/// <scenario> <out>`, writing the host's row with `hash` as the output's.
+fn main_rs(hash: &str) -> String {
+    let rows = table(&[row(Platform::host().triple, 1, hash)]);
+    format!(
+        "fn main() {{\n    let out = std::env::args().nth(3).unwrap();\n    \
+         std::fs::write(out, {rows:?}).unwrap();\n}}\n"
+    )
+}
+
 /// A function crate whose default branch `main` holds one merged row of
 /// the other arch, checked out on a branch of its own.
 fn repository() -> tempfile::TempDir {
@@ -76,16 +86,7 @@ fn repository() -> tempfile::TempDir {
          [[bin]]\nname = \"f\"\npath = \"main.rs\"\n\n[workspace]\n",
     )
     .unwrap();
-    // Golden mode's interface: `--mfdk-golden <scenario> <out>`.
-    let computed = table(&[row(Platform::host().triple, 1, "computed")]);
-    fs::write(
-        dir.join("main.rs"),
-        format!(
-            "fn main() {{\n    let out = std::env::args().nth(3).unwrap();\n    \
-             std::fs::write(out, {computed:?}).unwrap();\n}}\n"
-        ),
-    )
-    .unwrap();
+    fs::write(dir.join("main.rs"), main_rs("computed")).unwrap();
     fs::write(dir.join(".gitignore"), "target/\n").unwrap();
     fs::write(
         dir.join("mfdk.descriptor.json"),
@@ -386,6 +387,69 @@ fn a_dry_run_with_a_finding_exits_1_and_writes_nothing() {
     );
     let out = bless(dir, &["--dry-run", "--arch", "host", "--base", "main"]);
     assert_eq!(out.status.code(), Some(0));
+}
+
+// The merged rows are those at the merge base with --base, else
+// origin/HEAD, else origin/main, else the local main, a line naming a
+// fallback. The branch's binary no longer computes the host row its
+// parent holds, so each base shows in the dry run's exit code.
+#[test]
+fn the_base_is_the_given_ref_else_origin_head_else_origin_main_else_main() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let rows = |hash: &str| {
+        table(&[
+            row(other().triple, 1, "merged"),
+            row(Platform::host().triple, 1, hash),
+        ])
+    };
+    fs::write(dir.join("tests/golden/s.rows.json"), rows("computed")).unwrap();
+    git(dir, &["commit", "-q", "-am", "host row"]);
+    fs::write(dir.join("main.rs"), main_rs("changed")).unwrap();
+    fs::write(dir.join("tests/golden/s.rows.json"), rows("changed")).unwrap();
+    git(dir, &["commit", "-q", "-am", "changed"]);
+    let dry = |args: &[&str]| {
+        let out = bless(dir, &[&["--dry-run", "--arch", "host"], args].concat());
+        let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), said(&out.stdout), said(&out.stderr))
+    };
+
+    git(dir, &["update-ref", "refs/remotes/origin/work", "work"]);
+    git(
+        dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/work",
+        ],
+    );
+    git(dir, &["update-ref", "refs/remotes/origin/main", "work~1"]);
+    git(dir, &["branch", "-f", "main", "work~1"]);
+    let (code, stdout, stderr) = dry(&[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains("no origin/HEAD"), "{stdout}");
+    let (code, _, stderr) = dry(&["--base", "main"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("unintended change"), "{stderr}");
+
+    git(
+        dir,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    git(dir, &["branch", "-f", "main", "work"]);
+    let (code, stdout, stderr) = dry(&[]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("origin/main's"), "{stdout}");
+
+    git(dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let (code, stdout, stderr) = dry(&[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("the local main's"), "{stdout}");
+
+    git(dir, &["branch", "-D", "main"]);
+    let (code, _, stderr) = dry(&[]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("no_baseline"), "{stderr}");
 }
 
 // The offline index math is for tests only: a release build that turns
