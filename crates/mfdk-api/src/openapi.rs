@@ -23,6 +23,9 @@ pub const STATUSES: &[&str] = &[
     "voided",
 ];
 
+/// The problems every read can answer with.
+const READ: [&str; 2] = ["unauthenticated", "forbidden"];
+
 /// The request body schema of a command whose descriptor entry is
 /// `entry`, with the descriptor's named `types`.
 pub fn request_schema(entry: &Value, types: &Map<String, Value>) -> Result<Value, String> {
@@ -111,6 +114,8 @@ fn command(name: &str, entry: &Value, schema: Value) -> Value {
     responses.insert("202".into(), record_response("Scheduled"));
     responses.extend(problems(&[
         "malformed",
+        "unauthenticated",
+        "forbidden",
         "not_found",
         "command_unavailable",
         "too_large",
@@ -173,28 +178,46 @@ pub fn document(
     let read = |description: &str, codes: &[&str]| {
         let mut responses = Map::new();
         responses.insert("200".into(), json_response(description));
-        responses.extend(problems(codes));
+        responses.extend(problems(&[&READ, codes].concat()));
         json!({"get": {"responses": responses}})
     };
     let mut record = Map::new();
     record.insert("200".into(), record_response("The record"));
-    record.extend(problems(&["malformed", "not_found"]));
+    record.extend(problems(&[&READ[..], &["malformed", "not_found"]].concat()));
     paths.insert(
         "/api/v1/commands/{id}".into(),
         json!({"get": {"parameters": [id()], "responses": record}}),
     );
     let mut cancel = Map::new();
-    cancel.insert("200".into(), record_response("The record of the cancel"));
+    cancel.insert(
+        "200".into(),
+        record_response("The cancelled command's record"),
+    );
     cancel.extend(problems(&[
         "malformed",
+        "unauthenticated",
+        "forbidden",
         "not_found",
         "too_late",
+        "idempotency_mismatch",
+        "idempotency_expired",
         "too_many_in_flight",
         "not_applied",
     ]));
     paths.insert(
         "/api/v1/commands/{id}:cancel".into(),
         json!({"post": {"parameters": [id()], "responses": cancel}}),
+    );
+    let mut records = problems(&READ);
+    records.insert(
+        "200".into(),
+        json!({
+            "description": "The records",
+            "content": {"application/json": {"schema": {
+                "type": "array",
+                "items": {"$ref": "#/components/schemas/Record"},
+            }}},
+        }),
     );
     paths.insert(
         "/api/v1/commands".into(),
@@ -203,16 +226,13 @@ pub fn document(
                 {"name": "status", "in": "query", "schema": {"enum": STATUSES}},
                 {"name": "key", "in": "query", "schema": {"type": "string"}},
             ],
-            "responses": {"200": {
-                "description": "The records",
-                "content": {"application/json": {"schema": {
-                    "type": "array",
-                    "items": {"$ref": "#/components/schemas/Record"},
-                }}},
-            }},
+            "responses": records,
         }}),
     );
-    let mut state = read("The view, and the cursor it reflects", &["malformed"]);
+    let mut state = read(
+        "The view, and the cursor it reflects",
+        &["malformed", "not_applied"],
+    );
     state["get"]["parameters"] = json!([
         {"name": "min_cursor", "in": "query", "schema": {"type": "string", "pattern": "^[0-9a-f]{48}$"}},
     ]);
