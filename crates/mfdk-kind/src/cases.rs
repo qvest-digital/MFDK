@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::cluster::{self, Cluster, Infra};
-use crate::release::{self, Mode, Release};
+use crate::release::{self, Release};
 use crate::report::{self, Outcome, Status};
+pub use crate::selection::eligible;
+use crate::selection::*;
 
 /// What every case reaches: the cluster, the function's descriptor and
 /// chart, and the directory results and evidence go to.
@@ -21,30 +23,7 @@ pub struct Run<'a> {
     pub other: &'a Path,
     pub out: &'a Path,
     pub workers: usize,
-}
-
-const KND_001: &str = "MFDK-KND-001";
-const RED_009: &str = "MFDK-RED-009";
-const RED_001: &str = "MFDK-RED-001";
-const RED_007: &str = "MFDK-RED-007";
-const CFG_003: &str = "MFDK-CFG-003";
-const CFG_004: &str = "MFDK-CFG-004";
-const CFG_005: &str = "MFDK-CFG-005";
-const NMS_001: &str = "MFDK-NMS-001";
-
-/// Select only cases the function can exercise. Explicit kit cases
-/// still fail when their fixture lacks a required capability.
-pub fn eligible(descriptor: &Value, id: &str) -> bool {
-    let modes = Mode::offered(descriptor);
-    let replicated = modes.iter().any(|mode| *mode != Mode::Singleton);
-    match id {
-        KND_001 | RED_009 | CFG_004 => true,
-        RED_001 => replicated,
-        RED_007 => modes.contains(&Mode::TwoPlusWitness),
-        CFG_003 => replicated && breaking_change(descriptor).is_some(),
-        CFG_005 => writes_ahead(descriptor),
-        _ => false,
-    }
+    pub function: bool,
 }
 
 /// How long the nodes have to turn Ready, and a cold install its handle.
@@ -143,15 +122,32 @@ pub fn red_009(run: &Run) -> Outcome {
         modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
         READY_WITHIN.as_secs()
     );
+    let mut outcome = Outcome::pass(RED_009, &expected);
     for mode in modes {
         let o = installed(run, RED_009, &expected, mode, run.chart, |rel| {
             cold(run, mode, rel)
         });
         if o.status != Status::Pass {
-            return o;
+            outcome = o;
+            break;
         }
     }
-    Outcome::pass(RED_009, expected)
+    if run.function && outcome.status == Status::Pass {
+        outcome.observed.push_str(&format!(
+            "; engine pods mount {} at /run/mxl",
+            release::DOMAIN
+        ));
+    }
+    if run.function
+        && run.descriptor["components"][0]["domains"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, d)| d["execution"] == "hard-rt")
+    {
+        outcome.observed.push_str("\nSoft RT only (rt.mode=none), without real-time capabilities or the derived CPU request");
+    }
+    outcome
 }
 
 /// MFDK-RED-001: in each replicated mode the profile offers, an engine
@@ -303,7 +299,7 @@ pub fn cfg_003(run: &Run) -> Outcome {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let mut values = release::values(run.descriptor, mode, ns);
+        let mut values = release::values(run.descriptor, mode, ns, run.function);
         values["config"] = json!({ param.as_str(): value });
         if let Err(why) = rel.upgrade(run.cluster, run.chart, &values, &run.out.join("work"))? {
             return Ok(Err(why));
@@ -418,7 +414,7 @@ fn installed_with(
     check: impl FnOnce(&Release) -> Result<Result<(), String>, Infra>,
 ) -> Outcome {
     let namespace = format!("{}-{}", id.to_lowercase(), mode.name());
-    let mut values_of = release::values(run.descriptor, mode, &namespace);
+    let mut values_of = release::values(run.descriptor, mode, &namespace, run.function);
     values(&mut values_of);
     let values = values_of;
     let work = run.out.join("work");
@@ -484,14 +480,39 @@ pub fn cfg_005(run: &Run) -> Outcome {
     })
 }
 
-/// Whether MFDK-CFG-005 installs the function of `descriptor`: it offers
-/// a singleton, and a domain of its component declares a write-ahead of
-/// at least 20 ms.
-fn writes_ahead(descriptor: &Value) -> bool {
-    let component = &descriptor["components"][0];
-    let mut domains = component["domains"].as_object().into_iter().flatten();
-    domains.any(|(_, d)| d["ahead"]["maxMs"].as_u64() >= Some(20))
-        && Mode::offered(descriptor).contains(&Mode::Singleton)
+fn check_mounts(pods: &Value, engines: u64) -> Result<(), String> {
+    let items = pods["items"].as_array().ok_or("missing engine pods")?;
+    if items.len() as u64 != engines {
+        return Err(format!("found {} of {engines} engine pods", items.len()));
+    }
+    for pod in items {
+        let spec = &pod["spec"];
+        let volume = spec["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|v| v["name"] == "mxl");
+        let mount = spec["containers"][0]["volumeMounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|v| v["name"] == "mxl");
+        if !volume.is_some_and(|v| v["hostPath"]["path"] == release::DOMAIN)
+            || !mount.is_some_and(|v| {
+                v["mountPath"] == "/run/mxl"
+                    && v["readOnly"] != true
+                    && v.get("subPath").is_none()
+                    && v.get("subPathExpr").is_none()
+            })
+        {
+            return Err(format!(
+                "{}: expected {} at /run/mxl, got {volume:?}, {mount:?}",
+                name(pod),
+                release::DOMAIN
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A cold install's checks once the release is ready: the sets the mode
@@ -499,6 +520,19 @@ fn writes_ahead(descriptor: &Value) -> bool {
 fn cold(run: &Run, mode: Mode, rel: &Release) -> Result<Result<(), String>, Infra> {
     if let Err(why) = ready(run, rel)? {
         return Ok(Err(why));
+    }
+    if run.function {
+        let pods = run.cluster.get(&[
+            "get",
+            "pods",
+            "-n",
+            &rel.namespace,
+            "-l",
+            "mfdk.qvest-digital.com/role=engine",
+        ])?;
+        if let Err(why) = check_mounts(&pods, mode.engines(run.descriptor)) {
+            return Ok(Err(why));
+        }
     }
     if mode == Mode::Singleton {
         return Ok(Ok(()));
@@ -929,25 +963,6 @@ fn revision(pod: &Value) -> String {
         .to_owned()
 }
 
-/// A `breaking` parameter of the first component and a value other than
-/// its default: a rational one's first other allowed rate, else a
-/// boolean one's other value.
-fn breaking_change(descriptor: &Value) -> Option<(String, Value)> {
-    let params = descriptor["parameters"].as_object()?;
-    let breaking = || params.iter().filter(|(_, p)| p["change"] == "breaking");
-    let rational = breaking().find_map(|(name, p)| {
-        let rates = p["rational"]["rates"].as_array()?;
-        let other = rates.iter().find(|r| **r != p["default"])?;
-        Some((name.clone(), other.clone()))
-    });
-    rational.or_else(|| {
-        breaking().find_map(|(name, p)| {
-            let flag = p.get("bool").and(p["default"].as_bool())?;
-            Some((name.clone(), json!(!flag)))
-        })
-    })
-}
-
 /// The descriptor of another build: `bytes` with the first description
 /// changed, so its digest differs and every key stays as it was.
 pub fn other_build(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1199,11 +1214,23 @@ mod tests {
     }
 
     #[test]
+    fn every_engine_must_mount_the_shared_node_directory() {
+        let pod = json!({"spec":{"volumes":[{"name":"mxl","hostPath":{"path":"/run/mxl/domain"}}],"containers":[{"volumeMounts":[{"name":"mxl","mountPath":"/run/mxl"}]}]}});
+        let mut list = json!({"items":[pod,pod]});
+        assert!(check_mounts(&list, 2).is_ok());
+        assert!(check_mounts(&list, 3).is_err());
+        list["items"][1]["spec"]["volumes"][0] = json!({"name":"mxl","emptyDir":{}});
+        assert!(check_mounts(&list, 2).is_err());
+        list["items"] = json!([pod]);
+        list["items"][0]["spec"]["containers"][0]["volumeMounts"][0]["mountPath"] =
+            json!("/elsewhere");
+        assert!(check_mounts(&list, 1).is_err());
+    }
+
+    #[test]
     fn function_cases_follow_the_offered_modes_and_parameters() {
         let mut d = descriptor();
-        let ids = [
-            KND_001, RED_009, CFG_004, RED_001, RED_007, CFG_003, CFG_005,
-        ];
+        let ids = CASES;
         let selected = |d: &Value| {
             ids.into_iter()
                 .filter(|id| eligible(d, id))
@@ -1212,7 +1239,10 @@ mod tests {
         assert_eq!(selected(&d), ids);
         d["parameters"] = json!({});
         d["components"][0]["profile"] = json!({"values":["lockstep"]});
+        assert_eq!(selected(&d), [KND_001, RED_009, CFG_004, RED_001, NMS_001]);
+        d["nmos"]["is04"] = json!(false);
         assert_eq!(selected(&d), [KND_001, RED_009, CFG_004, RED_001]);
+        d["nmos"]["is04"] = json!(true);
         d["components"][0]["profile"] = json!({"values":["singleton"]});
         assert_eq!(selected(&d), [KND_001, RED_009, CFG_004, CFG_005]);
     }

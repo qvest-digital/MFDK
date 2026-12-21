@@ -1,19 +1,14 @@
 //! Run the native function through the same scratch cluster as the kit.
 use super::*;
 
+// Share descriptor rules without linking the cluster client into the CLI.
+#[path = "../../../mfdk-kind/src/selection.rs"]
+mod selection;
+use selection::CASES as IDS;
+
+// renovate: datasource=docker depName=kindest/node
 const NODE: &str =
     "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5";
-const CRD: &str = "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/f44406ad32e6a2a940f46661405c0e60d4a14a04/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml";
-const IDS: [&str; 7] = [
-    "MFDK-KND-001",
-    "MFDK-RED-009",
-    "MFDK-CFG-004",
-    "MFDK-RED-001",
-    "MFDK-RED-007",
-    "MFDK-CFG-003",
-    "MFDK-CFG-005",
-];
-
 pub(super) fn check(
     function: &Function,
     options: &Options,
@@ -138,30 +133,43 @@ fn run(f: &Function, options: &Options) -> Result<Vec<Outcome>, String> {
         .arg(descriptor)
         .arg("--library")
         .arg(library)
-        .args([
-            "--node-image",
-            NODE,
-            "--crd",
-            CRD,
-            "--image",
-            &tag,
-            "--load",
-            &tag,
-        ]);
+        .args(["--node-image", NODE, "--image", &tag, "--load", &tag]);
     if local_witness {
         runner.args(["--load", &witness]);
     }
     let run = output(runner.arg("--out").arg(&out));
-    let cleanup = output(docker().args(["image", "rm", &tag]));
-    if !matches!(cleanup, Ok(ref out) if out.status.success()) {
-        eprintln!("could not remove local image {tag}");
+    let mut rows = read_report(run, &file, &profile, &pins)
+        .unwrap_or_else(|message| vec![Outcome::new(Step::Kind, None, Status::Error, &message)]);
+    let cleanup = output(docker().args(["image", "rm", &tag])).and_then(|out| {
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!("{}: {}", out.status, tail(&out.stderr)))
+        }
+    });
+    if let Err(why) = cleanup {
+        let message = format!("docker image rm {tag}: {why}");
+        rows.push(
+            Outcome::new(Step::Kind, None, Status::Error, &message)
+                .saw("local image removed", &message),
+        );
     }
+    Ok(rows)
+}
+
+fn read_report(
+    run: Result<Output, String>,
+    file: &Path,
+    profile: &Value,
+    pins: &str,
+) -> Result<Vec<Outcome>, String> {
     let run = run?;
     let data =
         fs::read(file).map_err(|e| format!("mfdk-kind report: {e}: {}", tail(&run.stderr)))?;
     let mut rows = decode(
         &serde_json::from_slice(&data).map_err(|e| e.to_string())?,
         run.status.code(),
+        profile,
     )?;
     rows[0].observed.push_str(&format!("\n{pins}"));
     Ok(rows)
@@ -173,7 +181,7 @@ fn lock(out: &Path) -> Result<fs::File, String> {
     Ok(lock)
 }
 
-fn decode(report: &Value, exit: Option<i32>) -> Result<Vec<Outcome>, String> {
+fn decode(report: &Value, exit: Option<i32>, descriptor: &Value) -> Result<Vec<Outcome>, String> {
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
     let mut code = 0;
@@ -195,7 +203,6 @@ fn decode(report: &Value, exit: Option<i32>) -> Result<Vec<Outcome>, String> {
                 code = 2;
                 Status::Error
             }
-            Some("skip") => Status::Skip,
             _ => return Err(format!("invalid kind status for {id}")),
         };
         let field = |key: &str| {
@@ -209,10 +216,14 @@ fn decode(report: &Value, exit: Option<i32>) -> Result<Vec<Outcome>, String> {
             serde_json::from_value(item["evidence"].clone()).map_err(|e| format!("{id}: {e}"))?;
         rows.push(row);
     }
-    if exit != Some(code)
-        || rows.first().and_then(|row| row.id) != Some(IDS[0])
-        || !IDS[..3].iter().all(|id| seen.contains(id))
-    {
+    for id in IDS {
+        if seen.contains(id) != selection::eligible(descriptor, id) {
+            return Err(format!(
+                "mfdk-kind report does not match the descriptor for {id}"
+            ));
+        }
+    }
+    if exit != Some(code) || rows.first().and_then(|row| row.id) != Some(IDS[0]) {
         return Err(format!(
             "incomplete or inconsistent mfdk-kind report (exit {exit:?})"
         ));
@@ -250,14 +261,29 @@ mod tests {
 
     #[test]
     fn a_successful_process_needs_complete_consistent_results() {
+        let singleton = json!({"components":[{"profile":{"values":["singleton"]}}]});
+        let replicated =
+            json!({"components":[{"profile":{"values":["singleton","lockstep"],"witness":true}}]});
         let mut data = json!({"results":[]});
         for id in &IDS[..3] {
-            assert!(decode(&data, Some(0)).is_err());
+            assert!(decode(&data, Some(0), &singleton).is_err());
             data["results"].as_array_mut().unwrap().push(json!({"id":id,"status":"pass","reason":"","observed":"","expected":"","evidence":[]}));
         }
-        assert!(decode(&data, Some(0)).is_ok());
-        assert!(decode(&data, Some(1)).is_err());
+        assert!(decode(&data, Some(0), &singleton).is_ok());
+        assert!(decode(&data, Some(1), &singleton).is_err());
+        assert!(
+            decode(&data, Some(0), &replicated)
+                .unwrap_err()
+                .contains("RED-001")
+        );
+        for id in &IDS[3..5] {
+            let mut item = data["results"][0].clone();
+            item["id"] = json!(id);
+            data["results"].as_array_mut().unwrap().push(item);
+        }
+        assert!(decode(&data, Some(0), &replicated).is_ok());
+        assert!(decode(&data, Some(0), &singleton).is_err());
         data["results"][0]["evidence"] = json!(false);
-        assert!(decode(&data, Some(0)).is_err());
+        assert!(decode(&data, Some(0), &replicated).is_err());
     }
 }

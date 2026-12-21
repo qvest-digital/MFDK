@@ -611,6 +611,14 @@ fn kind_builds_the_native_image_and_keeps_case_evidence_and_exit_status() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = repository();
     let dir = tmp.path();
+    let descriptor = |witness: bool| {
+        let file = dir.join("mfdk.descriptor.json");
+        let mut d: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        d["components"] =
+            serde_json::json!([{"profile":{"values":["singleton"],"witness":witness}}]);
+        fs::write(file, d.to_string()).unwrap();
+    };
+    descriptor(false);
     write(
         dir,
         "Dockerfile",
@@ -622,6 +630,7 @@ fn kind_builds_the_native_image_and_keeps_case_evidence_and_exit_status() {
         r#"#!/bin/sh
 echo "$*" >> "$CALLS"
 case "$*" in
+  "image rm "*) if [ "$REMOVE" = fail ]; then echo "image in use" >&2; exit 1; fi ;;
   "image inspect build:1"|"pull build:1") exit 1 ;;
 esac
 "#,
@@ -650,7 +659,7 @@ exit "$CODE"
         .unwrap();
     }
     let calls = dir.join("target/calls");
-    let run = |args: &[&str], status: &str, code: i32| {
+    let run = |args: &[&str], status: &str, code: i32, remove: &str, expected: i32| {
         let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
             .env("CARGO_TARGET_DIR", dir.join("target"))
             .env_remove("RUSTFLAGS")
@@ -664,6 +673,7 @@ exit "$CODE"
             )
             .env("MFDK_LIBRARY", "library")
             .env("STATUS", status)
+            .env("REMOVE", remove)
             .env("CODE", code.to_string())
             .env("CALLS", &calls)
             .current_dir(dir)
@@ -671,10 +681,10 @@ exit "$CODE"
             .args(args)
             .output()
             .unwrap();
-        exit(&out, code);
+        exit(&out, expected);
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let report = run(&["--require", "kind"], "skip", 1);
+    let report = run(&["--require", "kind"], "skip", 1, "ok", 1);
     assert_eq!(result(&report, "kind", None), ("skip", "no_image"));
     for (flag, status, code) in [
         (vec!["--kind"], "fail", 1),
@@ -683,6 +693,8 @@ exit "$CODE"
         let report = run(
             &[flag.as_slice(), &["--builder", "override:3"]].concat(),
             status,
+            code,
+            "ok",
             code,
         );
         let rows = report["results"].as_array().unwrap();
@@ -698,6 +710,24 @@ exit "$CODE"
                     .contains("runtime run:2 (dockerfile)")
         }));
     }
+    let required = ["--require", "kind", "--builder", "override:3"];
+    for (status, code) in [("pass", 0), ("fail", 1)] {
+        let report = run(&required, status, code, "fail", 2);
+        let (error, why) = result(&report, "kind", None);
+        assert_eq!(error, "error");
+        assert!(why.contains("docker image rm mfdk-check-f:") && why.contains("image in use"));
+        let case = report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "MFDK-RED-009")
+            .unwrap();
+        assert_eq!(case["status"], status);
+        assert_eq!(case["evidence"][0], "engine.log");
+    }
+    descriptor(true);
+    let report = run(&required, "pass", 0, "ok", 2);
+    assert!(result(&report, "kind", None).1.contains("RED-001"));
     let calls = fs::read_to_string(calls).unwrap();
     assert!(calls.contains("pull build:1"));
     assert!(calls.contains(
@@ -708,6 +738,7 @@ exit "$CODE"
         .find(|l| l.starts_with("--function "))
         .unwrap();
     assert!(args.contains(&format!("--checkout {} --descriptor {}/mfdk.descriptor.json --library library --node-image kindest/node:", dir.display(),dir.display())));
+    assert!(!args.contains("--crd"));
     let image = args
         .split("--image ")
         .nth(1)

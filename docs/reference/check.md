@@ -88,7 +88,11 @@ The runner checks node readiness, each offered mode, a descriptor
 mismatch and [applicable replacement and configuration cases](kind.md#cases).
 It saves evidence under `target/mfdk/check/kind` before teardown.
 Each case contributes its status, observations and evidence paths to
-the check report. The other triple gets a `ci` skip for MFDK-KND-001.
+the check report. The [function run](kind.md#releases-and-readiness)
+uses a shared node directory and soft RT. A missing or unexpected
+case or a failed local image removal gives exit 2. A removal error
+names the image and keeps the case results.
+The other triple gets a `ci` skip for MFDK-KND-001.
 
 ## Results
 

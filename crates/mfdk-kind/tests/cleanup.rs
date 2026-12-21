@@ -11,15 +11,17 @@ const FAKE: &str = r#"#!/bin/sh
 tool=$(basename "$0")
 echo "$tool $*" >> "$FAKE_LOG"
 case "$tool $*" in
+*" get nodes "*) exit 1 ;;
+*" install mxl "*) exit 0 ;;
 *" install "*) echo "$FAKE_INSTALL" >&2; exit 1 ;;
 "kubectl "*" get "*) echo '{"items": []}' ;;
 esac
 exit 0
 "#;
 
-/// The calls of a run of MFDK-CFG-004 whose `helm install` fails with
+/// The calls of a run whose function install fails with
 /// `message`, and the run's exit code.
-fn failed_install(case: &str, message: &str) -> (Vec<String>, Option<i32>) {
+fn failed_install(case: &str, message: &str, function: bool) -> (Vec<String>, Option<i32>) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("cleanup")
         .join(case);
@@ -34,7 +36,7 @@ fn failed_install(case: &str, message: &str) -> (Vec<String>, Option<i32>) {
         std::os::unix::fs::symlink(&fake, dir.join("bin").join(tool)).unwrap();
     }
     let descriptor =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/timecode/mfdk.descriptor.json");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/count/mfdk.descriptor.json");
     let path = format!(
         "{}:{}",
         dir.join("bin").display(),
@@ -46,7 +48,11 @@ fn failed_install(case: &str, message: &str) -> (Vec<String>, Option<i32>) {
         .args(["--library", &at("library")])
         .args(["--node-image", "kindest/node:test"])
         .args(["--image", "fn:test"])
-        .args(["--case", "MFDK-CFG-004"])
+        .args(if function {
+            &["--function"][..]
+        } else {
+            &["--case", "MFDK-CFG-004"][..]
+        })
         .args(["--checkout", &at("checkout")])
         .args(["--out", &at("out")])
         .env("PATH", path)
@@ -98,7 +104,7 @@ fn cleaned(calls: &[String]) -> Result<(), String> {
 // objects, and those pods would hold node CPU the next case needs.
 #[test]
 fn a_failed_install_is_cleaned_up() {
-    let (calls, code) = failed_install("failed", "Error: context deadline exceeded");
+    let (calls, code) = failed_install("failed", "Error: context deadline exceeded", false);
     assert_eq!(code, Some(2), "{calls:?}");
     cleaned(&calls).unwrap();
 }
@@ -108,7 +114,31 @@ fn a_refused_install_is_cleaned_up() {
     let (calls, code) = failed_install(
         "refused",
         "Error: StatefulSet.apps \"fn-tcgen\" is invalid: spec: Forbidden",
+        false,
     );
     assert_eq!(code, Some(1), "{calls:?}");
     cleaned(&calls).unwrap();
+}
+
+#[test]
+fn function_waits_for_the_plain_domain_before_installing_engines() {
+    let (calls, code) = failed_install("domain", "Error: context deadline exceeded", true);
+    assert_eq!(code, Some(2));
+    let installs: Vec<_> = calls.iter().filter(|c| c.contains(" install ")).collect();
+    assert!(
+        installs[0].contains(" install mxl oci://")
+            && installs[0].contains("/charts/mxl-k8s --version ")
+    );
+    assert!(installs[0].ends_with("--set agent.csi.enabled=false --wait"));
+    assert!(installs[1].contains(" install fn "));
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cleanup/domain/out/report.json");
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let cold = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "MFDK-RED-009")
+        .unwrap();
+    assert_eq!(cold["status"], "error");
+    assert!(cold["observed"].as_str().unwrap().contains("Soft RT only"));
 }

@@ -8,3 +8,4 @@ pub mod cluster;
 pub mod handle;
 pub mod release;
 pub mod report;
+pub mod selection;

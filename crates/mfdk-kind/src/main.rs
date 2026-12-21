@@ -21,16 +21,10 @@ use mfdk_kind::release;
 use mfdk_kind::report::{self, Outcome};
 use serde_json::Value;
 
-const CASES: [&str; 8] = [
-    "MFDK-KND-001",
-    "MFDK-RED-009",
-    "MFDK-RED-001",
-    "MFDK-RED-007",
-    "MFDK-CFG-003",
-    "MFDK-CFG-004",
-    "MFDK-CFG-005",
-    "MFDK-NMS-001",
-];
+use mfdk_kind::selection::CASES;
+
+// renovate: datasource=docker depName=ghcr.io/qvest-digital/mxl-k8s/charts/mxl-k8s versioning=semver
+const DOMAIN_VERSION: &str = "1.1.0-rc.68";
 
 /// A case that installs the function.
 type Case = fn(&Run) -> Outcome;
@@ -184,6 +178,7 @@ fn run(
         other,
         out,
         workers,
+        function: a.function,
     };
     if wanted("MFDK-KND-001") {
         let none = std::path::Path::new("");
@@ -231,6 +226,21 @@ fn setup(
         .ok_or_else(|| Infra("--library is required".into()))?;
     for image in &a.load {
         cluster.load(image)?;
+    }
+    if a.function {
+        cluster.helm(&[
+            "install",
+            "mxl",
+            "oci://ghcr.io/qvest-digital/mxl-k8s/charts/mxl-k8s",
+            "--version",
+            DOMAIN_VERSION,
+            "--namespace",
+            "mxl",
+            "--create-namespace",
+            "--set",
+            "agent.csi.enabled=false",
+            "--wait",
+        ])?;
     }
     for crd in &a.crd {
         cluster.kubectl(&["apply", "--server-side", "-f", crd])?;

@@ -1,5 +1,5 @@
 //! A function release on the cluster: the chart rendered from the
-//! descriptor, the claim values a booking of one mode writes, the Helm
+//! descriptor, the values for one mode, the Helm
 //! install, and the handle read over the release's StatefulSets.
 
 use std::path::{Path, PathBuf};
@@ -10,37 +10,10 @@ use sha2::{Digest, Sha256};
 use crate::cluster::{Cluster, Infra};
 use crate::handle;
 
-/// A mode a booking selects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Singleton,
-    Lockstep,
-    TwoPlusWitness,
-}
+pub use crate::selection::Mode;
 
 impl Mode {
-    /// The modes a descriptor's first component offers.
-    pub fn offered(descriptor: &Value) -> Vec<Mode> {
-        let p = &descriptor["components"][0]["profile"];
-        let has = |m: &str| {
-            p["values"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|x| x == m))
-        };
-        let mut modes = Vec::new();
-        if has("singleton") {
-            modes.push(Mode::Singleton);
-        }
-        if has("lockstep") {
-            modes.push(Mode::Lockstep);
-        }
-        if p["witness"] == true {
-            modes.push(Mode::TwoPlusWitness);
-        }
-        modes
-    }
-
-    /// The engines a booking in this mode runs: the first component's
+    /// The engines in this mode: the first component's
     /// default replica count at N, two at 2 + W.
     pub fn engines(self, descriptor: &Value) -> u64 {
         match self {
@@ -78,10 +51,11 @@ pub fn flow_id(namespace: &str, port: &str) -> String {
     )
 }
 
-/// The claim values of a booking in `mode` in `namespace`: only the keys
-/// the class schema renders, the mode's own and the booked output ids,
-/// with an in-memory MXL domain per pod in place of the platform's.
-pub fn values(descriptor: &Value, mode: Mode, namespace: &str) -> Value {
+pub const DOMAIN: &str = "/run/mxl/domain";
+
+/// Select only keys exposed by the profile. Function runs share the
+/// agent's node directory and run without real-time capabilities.
+pub fn values(descriptor: &Value, mode: Mode, namespace: &str, function: bool) -> Value {
     let io: Vec<Value> = descriptor["components"][0]["outputs"]
         .as_array()
         .into_iter()
@@ -91,14 +65,23 @@ pub fn values(descriptor: &Value, mode: Mode, namespace: &str) -> Value {
             json!({"direction": "Output", "port": port, "type": "MxlFlow", "id": flow_id(namespace, port)})
         })
         .collect();
-    let mut values = json!({
-        "redundancy": {
-            "enabled": mode != Mode::Singleton,
-            "witness": mode == Mode::TwoPlusWitness,
-        },
-        "mxl": {"volume": {"emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}},
-        "mfdk": {"io": io},
-    });
+    let mut values = json!({"mfdk": {"io": io}});
+    let modes = Mode::offered(descriptor);
+    if modes == [Mode::Lockstep] {
+        values["replicaCount"] = json!(mode.engines(descriptor));
+    }
+    if modes.len() > 1 && modes.contains(&Mode::Singleton) {
+        values["redundancy"]["enabled"] = json!(mode != Mode::Singleton);
+    }
+    if modes.contains(&Mode::Lockstep) && modes.contains(&Mode::TwoPlusWitness) {
+        values["redundancy"]["witness"] = json!(mode == Mode::TwoPlusWitness);
+    }
+    if function {
+        values["rt"] = json!({"mode": "none"});
+        values["mxl"] = json!({"volume":{"hostPath":{"path":DOMAIN,"type":"Directory"}}});
+    } else {
+        values["mxl"] = json!({"volume":{"emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}}});
+    }
     // With IS-04 on, an engine needs the seed its NMOS ids derive from.
     if descriptor["nmos"]["is04"] == true {
         values["nmos"] = json!({"registry": "", "clusterSeed": "kind"});
@@ -277,19 +260,20 @@ mod tests {
             modes,
             [Mode::Singleton, Mode::Lockstep, Mode::TwoPlusWitness]
         );
-        let v = values(&d, Mode::TwoPlusWitness, "red-009-2w");
+        let v = values(&d, Mode::TwoPlusWitness, "red-009-2w", false);
         assert_eq!(v["redundancy"], json!({"enabled": true, "witness": true}));
         let io = v["mfdk"]["io"].as_array().unwrap();
         assert_eq!(io.len(), 1);
         assert_eq!(io[0]["port"], "timecode");
         assert_eq!(io[0]["id"], flow_id("red-009-2w", "timecode"));
-        let single = values(&d, Mode::Singleton, "red-009-1");
+        let single = values(&d, Mode::Singleton, "red-009-1", false);
         assert_eq!(
             single["redundancy"],
             json!({"enabled": false, "witness": false})
         );
         // An engine with IS-04 on refuses to start without a seed.
-        let seeded = |d: &Value| values(d, Mode::Singleton, "ns")["nmos"]["clusterSeed"].clone();
+        let seeded =
+            |d: &Value| values(d, Mode::Singleton, "ns", true)["nmos"]["clusterSeed"].clone();
         let mut on = d.clone();
         on["nmos"]["is04"] = json!(true);
         assert_eq!(seeded(&on), "kind");
