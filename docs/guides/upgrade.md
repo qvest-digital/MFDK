@@ -61,7 +61,7 @@ commit ID. The target ships the skills step 3 writes:
 
 ```sh
 git rev-parse --verify "$new^{commit}"
-git cat-file -e "$new:skills/mfdk-check/SKILL.md"
+git cat-file -e "${new}:skills/mfdk-check/SKILL.md"
 echo "$old -> $new"
 ```
 
