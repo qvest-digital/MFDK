@@ -48,6 +48,7 @@ install_example() {
   helm install "$1" "$work/$1" --set "$5" -f - <<YAML
 auth: {mode: "off"}
 rt: {mode: none}
+nmos: {clusterSeed: media-smoke}
 redundancy: {enabled: $4}
 mxl: {volume: {emptyDir: {medium: Memory, sizeLimit: 128Mi}}}
 mfdk:
@@ -55,6 +56,7 @@ mfdk:
     - {direction: Input, port: $2, type: MxlFlow, id: 8f7e9be3-e818-4a43-92ff-e945410ed730}
     - {direction: Output, port: $3, type: MxlFlow, id: 6fe114bb-07db-471b-a3bf-f39c06c11ed8}
 YAML
+  helm get manifest "$1" | grep -A1 'name: MFDK_NMOS_SEED$' | grep -F 'value: "media-smoke"'
 }
 install_example v210 src clean true "config.rate.numerator=${video%/*},config.rate.denominator=${video#*/}"
 install_example gain audio-in-00 audio-out false config.channels=1,config.block=960

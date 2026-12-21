@@ -768,6 +768,7 @@ jobs:
     outputs:
       builder: ${{ steps.diff.outputs.builder }}
       release: ${{ steps.diff.outputs.release }}
+      nmos-registry: ${{ steps.pins.outputs.nmos-registry }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -792,6 +793,10 @@ jobs:
           fi
           echo "builder=$builder" | tee -a "$GITHUB_OUTPUT"
           echo "release=$release" | tee -a "$GITHUB_OUTPUT"
+
+      # The NMOS registry image, from the file MFDK-NMS-001 reads too.
+      - id: pins
+        run: echo "nmos-registry=$(cat crates/mfdk-kind/nmos-registry)" | tee -a "$GITHUB_OUTPUT"
 
   # The builder on each arch: it checks the timecode example's golden rows
   # for both triples, the other arch's under qemu-user, and cross-builds
@@ -1296,8 +1301,49 @@ jobs:
           MFDK_DOMAIN_RUNTIME: /opt/mxl
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
+  # The timecode example registered in NMOS IS-04, on both arches against
+  # a registry in the test and against an open-source NMOS registry image.
+  nmos:
+    needs: [domain-runtime, changes]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
+    timeout-minutes: 40
+    services:
+      registry:
+        image: ${{ needs.changes.outputs.nmos-registry }}
+    env:
+      CARGO_TERM_COLOR: always
+      MFDK_DOMAIN_RUNTIME: /opt/mxl
+      MFDK_TEST_NMOS_REGISTRY: registry:8010
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: domain-runtime-${{ runner.arch }}
+          path: /opt/mxl
+
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nmos
+
+      # One case at a time: each runs a set of debug-built engines.
+      - name: Process tests
+        run: >-
+          cargo test --locked -p mfdk-example-timecode --test nmos --
+          --include-ignored --test-threads 1
+
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-input, release-test, release-kind, release-refusals]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-input, release-test, release-kind, release-refusals, nmos]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2

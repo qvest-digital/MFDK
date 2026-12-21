@@ -91,14 +91,19 @@ pub fn values(descriptor: &Value, mode: Mode, namespace: &str) -> Value {
             json!({"direction": "Output", "port": port, "type": "MxlFlow", "id": flow_id(namespace, port)})
         })
         .collect();
-    json!({
+    let mut values = json!({
         "redundancy": {
             "enabled": mode != Mode::Singleton,
             "witness": mode == Mode::TwoPlusWitness,
         },
         "mxl": {"volume": {"emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}},
         "mfdk": {"io": io},
-    })
+    });
+    // With IS-04 on, an engine needs the seed its NMOS ids derive from.
+    if descriptor["nmos"]["is04"] == true {
+        values["nmos"] = json!({"registry": "", "clusterSeed": "kind"});
+    }
+    values
 }
 
 /// Writes the function chart of `descriptor` to `dir`, with the library
@@ -283,6 +288,13 @@ mod tests {
             single["redundancy"],
             json!({"enabled": false, "witness": false})
         );
+        // An engine with IS-04 on refuses to start without a seed.
+        let seeded = |d: &Value| values(d, Mode::Singleton, "ns")["nmos"]["clusterSeed"].clone();
+        let mut on = d.clone();
+        on["nmos"]["is04"] = json!(true);
+        assert_eq!(seeded(&on), "kind");
+        on["nmos"]["is04"] = json!(false);
+        assert_eq!(seeded(&on), Value::Null);
     }
 
     #[test]
