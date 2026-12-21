@@ -31,7 +31,7 @@ manual smoke test and substitute an unused name throughout.
 mfdk-kind --descriptor FILE --node-image REF --case MFDK-KND-001
 mfdk-kind --descriptor FILE --library DIR --node-image REF \
     --image REF [--load REF]... [--crd FILE]... [--case ID]... \
-    [--checkout DIR] [--out DIR]
+    [--function] [--checkout DIR] [--out DIR]
 ```
 
 | flag | what it gives |
@@ -42,7 +42,8 @@ mfdk-kind --descriptor FILE --library DIR --node-image REF \
 | `--image` | the function's image, which the chart's pods run |
 | `--load` | an image copied onto every node, repeated |
 | `--crd` | a CustomResourceDefinition applied before the installs, repeated |
-| `--case` | a case to run, repeated; without it every case runs |
+| `--case` | a case to run, repeated. The default runs all seven |
+| `--function` | select cases for a function instead of listing cases with `--case` |
 | `--checkout` | the checkout the cluster is named after, `.` by default |
 | `--out` | where the report and evidence go, `target/mfdk/kind` under the checkout by default |
 
@@ -141,6 +142,12 @@ integer and string literals without escapes, field selection, map and
 list indexing, `has()`, `int()`, `string()`, `!`, `&&`, `||`,
 comparisons and `?:`. Any other construct is an error, which reads as
 not ready.
+
+With `--function`, the runner always checks nodes, cold installs and a
+descriptor mismatch. It tests engine replacement for replicated modes,
+witness replacement for 2 + W, a breaking upgrade for a replicated
+mode with a changeable breaking rate or flag, and write-ahead for a
+singleton with at least 20 ms available. Other cases are omitted.
 
 The cases that install the function run in the order MFDK-RED-009,
 MFDK-CFG-004, MFDK-RED-001, MFDK-RED-007, MFDK-CFG-003, MFDK-CFG-005,

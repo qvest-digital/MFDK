@@ -177,7 +177,15 @@ fn a_function_that_meets_every_check_exits_0() {
         result(&report, "keys", Some("MFDK-KEY-003")),
         ("skip", "first_release")
     );
-    for step in ["rt", "budget", "kind"] {
+    assert_eq!(result(&report, "kind", None), ("skip", "not_requested"));
+    assert!(
+        report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["step"] == "kind" && r["observed"] == "run mfdk check --kind")
+    );
+    for step in ["rt", "budget"] {
         assert_eq!(result(&report, step, None), ("skip", "not_built"), "{step}");
     }
     let written = fs::read(dir.join("target/mfdk/check/report.json")).unwrap();
@@ -185,10 +193,8 @@ fn a_function_that_meets_every_check_exits_0() {
 
     // A required step that skips for any but an exempt reason exits 1,
     // and so does one this mfdk does not run.
-    for step in ["keys", "kind"] {
-        let (out, _) = check(dir, &["--require", step]);
-        exit(&out, 1);
-    }
+    let (out, _) = check(dir, &["--require", "keys"]);
+    exit(&out, 1);
 }
 
 // The decisions step skips while a mark remains, which only a required
@@ -597,4 +603,120 @@ fn merge_preserves_a_skills_refusal_and_rejects_unknown_exit_codes() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("report.json: exit 3"));
     report["exit"] = 4.into();
     exit(&merge(&report), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn kind_builds_the_native_image_and_keeps_case_evidence_and_exit_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = repository();
+    let dir = tmp.path();
+    write(
+        dir,
+        "Dockerfile",
+        "ARG BUILDER=build:1\nARG RUNTIME=run:2\n",
+    );
+    write(
+        dir,
+        "target/bin/docker",
+        r#"#!/bin/sh
+echo "$*" >> "$CALLS"
+case "$*" in
+  "image inspect build:1"|"pull build:1") exit 1 ;;
+esac
+"#,
+    );
+    write(
+        dir,
+        "target/bin/mfdk-kind",
+        r#"#!/bin/sh
+set -eu
+echo "$*" >> "$CALLS"
+while [ "$1" != --out ]; do shift; done
+cat > "$2/report.json" <<EOF
+{"results":[
+{"id":"MFDK-KND-001","status":"pass","expected":"ready","observed":"ready","reason":"","evidence":["pods.json","events.json"]},
+{"id":"MFDK-RED-009","status":"$STATUS","expected":"ready","observed":"timeout","reason":"timeout","evidence":["engine.log"]},
+{"id":"MFDK-CFG-004","status":"pass","expected":"78","observed":"78","reason":"","evidence":[]}]}
+EOF
+exit "$CODE"
+"#,
+    );
+    for name in ["docker", "mfdk-kind"] {
+        fs::set_permissions(
+            dir.join("target/bin").join(name),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let calls = dir.join("target/calls");
+    let run = |args: &[&str], status: &str, code: i32| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .env_remove("RUSTFLAGS")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.join("target/bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("MFDK_LIBRARY", "library")
+            .env("STATUS", status)
+            .env("CODE", code.to_string())
+            .env("CALLS", &calls)
+            .current_dir(dir)
+            .args(["check", "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        exit(&out, code);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let report = run(&["--require", "kind"], "skip", 1);
+    assert_eq!(result(&report, "kind", None), ("skip", "no_image"));
+    for (flag, status, code) in [
+        (vec!["--kind"], "fail", 1),
+        (vec!["--require", "kind"], "error", 2),
+    ] {
+        let report = run(
+            &[flag.as_slice(), &["--builder", "override:3"]].concat(),
+            status,
+            code,
+        );
+        let rows = report["results"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["id"] == "MFDK-RED-009").unwrap();
+        assert_eq!(row["status"], status);
+        assert_eq!(row["evidence"][0], "engine.log");
+        assert_eq!(row["triple"], Platform::host().triple);
+        assert!(rows.iter().any(|r| {
+            r["id"] == "MFDK-KND-001"
+                && r["observed"]
+                    .as_str()
+                    .unwrap()
+                    .contains("runtime run:2 (dockerfile)")
+        }));
+    }
+    let calls = fs::read_to_string(calls).unwrap();
+    assert!(calls.contains("pull build:1"));
+    assert!(calls.contains(
+        "build --build-arg BUILDER=override:3 --build-arg RUNTIME=run:2 --tag mfdk-check-f:"
+    ));
+    let args = calls
+        .lines()
+        .find(|l| l.starts_with("--function "))
+        .unwrap();
+    assert!(args.contains(&format!("--checkout {} --descriptor {}/mfdk.descriptor.json --library library --node-image kindest/node:", dir.display(),dir.display())));
+    let image = args
+        .split("--image ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(args.contains(&format!(
+        "--load {image} --out {}/target/mfdk/check/kind",
+        dir.display()
+    )));
 }

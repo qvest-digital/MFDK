@@ -11,7 +11,7 @@ mod skills;
 
 const USAGE: &str = "usage: mfdk bless [--arch host|all] [--dry-run] [--prune] \
 [--from-ci <dir>] [--base <ref>] [--manifest-path <Cargo.toml>]
-       mfdk check [--require <step>]... [--format json] [--base <ref>] [--breaking] \
+       mfdk check [--kind] [--builder <image>] [--runtime <image>] [--require <step>]... [--format json] [--base <ref>] [--breaking] \
 [--manifest-path <Cargo.toml>]
        mfdk check --merge <report.json> <report.json>...
        mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]

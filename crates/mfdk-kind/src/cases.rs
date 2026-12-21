@@ -32,6 +32,21 @@ const CFG_004: &str = "MFDK-CFG-004";
 const CFG_005: &str = "MFDK-CFG-005";
 const NMS_001: &str = "MFDK-NMS-001";
 
+/// Select only cases the function can exercise. Explicit kit cases
+/// still fail when their fixture lacks a required capability.
+pub fn eligible(descriptor: &Value, id: &str) -> bool {
+    let modes = Mode::offered(descriptor);
+    let replicated = modes.iter().any(|mode| *mode != Mode::Singleton);
+    match id {
+        KND_001 | RED_009 | CFG_004 => true,
+        RED_001 => replicated,
+        RED_007 => modes.contains(&Mode::TwoPlusWitness),
+        CFG_003 => replicated && breaking_change(descriptor).is_some(),
+        CFG_005 => writes_ahead(descriptor),
+        _ => false,
+    }
+}
+
 /// How long the nodes have to turn Ready, and a cold install its handle.
 const READY_WITHIN: Duration = Duration::from_secs(300);
 
@@ -93,22 +108,26 @@ pub fn knd_001(run: &Run) -> Outcome {
 /// Completes MFDK-KND-001 once the cluster called `name` was deleted:
 /// kind no longer lists it.
 pub fn torn_down(o: &mut Outcome, name: &str) {
-    if o.id != KND_001 || o.status != Status::Pass {
+    if o.id != KND_001 {
         return;
     }
     match cluster::exists(name) {
         Ok(false) => {}
         Ok(true) => {
-            let expected = o.expected.clone();
+            let message = format!("{name} is listed after teardown");
+            if o.status == Status::Pass {
+                o.status = Status::Fail;
+                o.observed = message.clone();
+            } else {
+                o.observed.push_str(&format!("\n{message}"));
+            }
+            o.reason = message;
+        }
+        Err(e) => {
             let evidence = std::mem::take(&mut o.evidence);
-            *o = Outcome::fail(
-                KND_001,
-                expected,
-                format!("{name} is listed after teardown"),
-            );
+            *o = Outcome::error(KND_001, &e);
             o.evidence = evidence;
         }
-        Err(e) => *o = Outcome::error(KND_001, &e),
     }
 }
 
@@ -1177,6 +1196,25 @@ mod tests {
             "../../../examples/timecode/mfdk.descriptor.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn function_cases_follow_the_offered_modes_and_parameters() {
+        let mut d = descriptor();
+        let ids = [
+            KND_001, RED_009, CFG_004, RED_001, RED_007, CFG_003, CFG_005,
+        ];
+        let selected = |d: &Value| {
+            ids.into_iter()
+                .filter(|id| eligible(d, id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&d), ids);
+        d["parameters"] = json!({});
+        d["components"][0]["profile"] = json!({"values":["lockstep"]});
+        assert_eq!(selected(&d), [KND_001, RED_009, CFG_004, RED_001]);
+        d["components"][0]["profile"] = json!({"values":["singleton"]});
+        assert_eq!(selected(&d), [KND_001, RED_009, CFG_004, CFG_005]);
     }
 
     // The timecode example declares a write-ahead of up to 40 ms and

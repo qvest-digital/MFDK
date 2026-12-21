@@ -193,6 +193,12 @@ The self-check prints nothing and exits 0. The image is for this
 machine's arch; [Builder](../reference/images.md#builder) says what the
 other arch's needs.
 
+To test the generated function in every offered mode, follow
+[Kind](../reference/check.md#kind) on a host with libmxl. With the
+local images from the install guide and the matching witness image,
+run `mfdk check --require kind --builder mfdk-builder:host --runtime mfdk-runtime:host`
+in the function directory. Each case appears in the check report.
+
 To render and install the [demo chart](../reference/chart.md#rendering-a-chart),
 return to the MFDK checkout (`cd ../../MFDK` for the default clone name).
 
