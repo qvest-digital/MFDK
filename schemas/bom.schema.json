@@ -4,30 +4,15 @@
   "title": "MFDK bill of materials",
   "type": "object",
   "additionalProperties": false,
-  "required": ["libmxl", "baselines", "contentPins"],
+  "required": ["libmxl", "libmxlMonitoring", "baselines", "contentPins"],
   "properties": {
     "libmxl": {
       "description": "The libmxl revision the domain runtime is built from and mxl-sys binds.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["repository", "tag", "commit"],
-      "properties": {
-        "repository": {
-          "description": "The git repository to fetch libmxl from.",
-          "type": "string",
-          "pattern": "^https://"
-        },
-        "tag": {
-          "description": "A release tag; libmxl must report this version.",
-          "type": "string",
-          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
-        },
-        "commit": {
-          "description": "The commit the tag resolves to, the source digest.",
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$"
-        }
-      }
+      "$ref": "#/$defs/release"
+    },
+    "libmxlMonitoring": {
+      "description": "The libmxl-monitoring release the domain runtime carries and mxl-sys binds.",
+      "$ref": "#/$defs/release"
     },
     "baselines": {
       "description": "The CPU baseline per arch, libmxl's MXL_TARGET_ARCH.",
@@ -70,6 +55,30 @@
             "description": "The crate's SPDX licence expression.",
             "type": "string"
           }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag", "commit"],
+      "properties": {
+        "repository": {
+          "description": "The git repository to fetch the source from.",
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "tag": {
+          "description": "A release tag; the built library must report this version where it reports one.",
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "commit": {
+          "description": "The commit the tag resolves to, the source digest.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
         }
       }
     }

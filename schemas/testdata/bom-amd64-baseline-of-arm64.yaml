@@ -3,6 +3,10 @@ libmxl:
   repository: https://example.com/mxl.git
   tag: v1.1.0
   commit: 8f3f1096e804bfb822eb959cdf2fc23199a7d15d
+libmxlMonitoring:
+  repository: https://example.com/monitoring.git
+  tag: v0.6.0
+  commit: 449f446ca2ce341e3a885bce6c204fe071870253
 baselines:
   amd64: armv8.5-a
   arm64: armv8.5-a

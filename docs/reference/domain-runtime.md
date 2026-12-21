@@ -49,7 +49,11 @@ against `DEST/opt/mxl` in a container.
   the key in `share/mfdk/domain-runtime-key`, and libmxl with its vcpkg
   ports as a CycloneDX fragment in `share/mfdk/sbom.cdx.json`, which the
   key does not cover.
-- `bindings` exports `bindings.rs` for `crates/mxl-sys/src/`.
+  `lib/` also holds
+  [libmxl-monitoring](#libmxl-monitoring), whose licence and SBOM entry
+  are beside libmxl's.
+- `bindings` exports `bindings.rs` and `monitoring_bindings.rs` for
+  `crates/mxl-sys/src/`.
 
 ## Key
 
@@ -74,10 +78,33 @@ version macros. The crate neither builds nor links libmxl and builds on a
 host without it. `Libmxl::new` opens a libmxl shared library with `dlopen`
 and fails if the library lacks any function the headers declare.
 
+## libmxl-monitoring
+
+[libmxl-monitoring](https://github.com/marquies/libmxl-monitoring) counts
+what a process reads from and writes to its MXL flows, and judges the
+counts for the NMOS BCP-008 status monitors. The BOM pins its release
+under `libmxlMonitoring`. The runtime, flavour and builder images carry it;
+no MFDK crate calls it.
+
+- The build compiles its core against the pinned libmxl, for the same CPU
+  baseline, and runs its own tests on the arch it builds for. A cached
+  build skips them while the pins and the build files are unchanged.
+- The core is one shared library, `lib/libmxl-monitoring.so.<version>`,
+  without the project's Prometheus, HTTP and OTLP exporters. It loads the
+  libmxl beside it.
+- The domain runtime key does not cover it.
+- `mxl_sys::monitoring` binds the functions that record, snapshot and
+  judge. `LibmxlMonitoring::open` loads the library and fails if it is
+  missing, lacks one of those functions, or writes a snapshot of another
+  version or size. The library has no version call, so a release that
+  changes only an enum value or a struct the caller fills is not noticed;
+  the version in the file name is what tells releases apart.
+
 ## CI
 
 The `repository` job checks that the BOM matches its schema and that
-`libmxl.tag` still resolves to `libmxl.commit`. The runtime build checks
+`libmxl.tag` still resolves to `libmxl.commit`, and the same for
+`libmxlMonitoring`. The runtime build checks
 the tag as well, but a cached build skips that check.
 
 The `domain-runtime` job runs on amd64 and arm64:
@@ -86,7 +113,8 @@ The `domain-runtime` job runs on amd64 and arm64:
 2. builds the `runtime` target, uploads it as the artifact
    `domain-runtime-<arch>`, from which the golden job loads libmxl
    ([Golden rows](../concepts/goldens.md)), and prints the key;
-3. builds the `bindings` target and fails if `bindings.rs` differs;
+3. builds the `bindings` target and fails if either
+   bindings file differs;
 4. sets the runner kernel's TAI offset to 37 ([Time](time.md));
 5. runs the tests of `mxl-sys` and `mfdk-time` in a Debian trixie
    container, the distribution libmxl was built on, with
@@ -104,3 +132,9 @@ The `domain-runtime` job runs on amd64 and arm64:
    [Time](time.md#the-harness-copy) describes.
 4. Push; CI builds the runtime on both arches and runs the load test
    against it.
+
+For `libmxlMonitoring`, set its tag and commit and copy
+`<dir>/monitoring_bindings.rs` likewise. Renovate opens the pull request
+for a new release with both set; its bindings check fails until the file
+is copied. If the release changes the snapshot, `SNAPSHOT_VERSION` in
+`crates/mxl-sys/src/monitoring.rs` changes with it.

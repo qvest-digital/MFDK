@@ -108,11 +108,11 @@ COPY --from=meta bom.json /out/runtime/opt/mfdk/share/mfdk/bom.json
 # sources in the image rather than leaving it to glibc's default.
 RUN root=/out/runtime \
  && mkdir -p "$root/opt/mxl/lib" \
- && cp -P /opt/mxl/lib/libmxl.so.1* "$root/opt/mxl/lib/" \
+ && cp -P /opt/mxl/lib/libmxl.so.1* /opt/mxl/lib/libmxl-monitoring.so.* "$root/opt/mxl/lib/" \
  && mkdir -p "$root/etc" \
  && printf '%s\n' 'passwd: files' 'group: files' 'hosts: files dns' > "$root/etc/nsswitch.conf" \
  && closure -x /opt/mxl "$root" "$root"/usr/lib/*/libmfdk.so.* \
-      /opt/mxl/lib/libmxl.so.1 "$root/usr/bin/mfdk-preflight" \
+      /opt/mxl/lib/libmxl.so.1 /opt/mxl/lib/libmxl-monitoring.so.* "$root/usr/bin/mfdk-preflight" \
       > /out/closure.cdx.json
 
 
@@ -171,7 +171,7 @@ RUN case $FLAVOUR_BASE in \
     esac \
  && printf '#include <stdlib.h>\nint main(void) { return getenv("LD_BIND_NOW") == NULL; }\n' \
     | cc -x c - -x none -o /flavour-check -Wl,--no-as-needed -Wl,-rpath,/opt/mxl/lib \
-      /opt/mxl/lib/libmxl.so.1 /out/runtime/usr/lib/*/libmfdk.so.*
+      /opt/mxl/lib/libmxl.so.1 /opt/mxl/lib/libmxl-monitoring.so.* /out/runtime/usr/lib/*/libmfdk.so.*
 
 
 # The accelerator flavour: libmxl, libmfdk.so, mfdk-preflight and the

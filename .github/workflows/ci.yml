@@ -215,22 +215,24 @@ jobs:
 
       # The domain-runtime build checks this as well, but a cached build
       # skips the check while the BOM is unchanged.
-      - name: The BOM's tag resolves to its commit
+      - name: The BOM's tags resolve to their commits
         run: |
           set -eu
-          repository=$(yq -e .libmxl.repository bom/bom.yaml)
-          tag=$(yq -e .libmxl.tag bom/bom.yaml)
-          commit=$(yq -e .libmxl.commit bom/bom.yaml)
-          if ! refs=$(git ls-remote --exit-code "$repository" "refs/tags/$tag" "refs/tags/$tag^{}"); then
-            echo "::error file=bom/bom.yaml::$repository has no tag $tag"
-            exit 1
-          fi
-          # An annotated tag's commit is on the last line, refs/tags/<tag>^{}.
-          got=$(printf '%s\n' "$refs" | tail -n 1 | cut -f 1)
-          if [ "$got" != "$commit" ]; then
-            echo "::error file=bom/bom.yaml::$tag is $got, the BOM pins $commit"
-            exit 1
-          fi
+          for key in libmxl libmxlMonitoring; do
+            repository=$(yq -e ".$key.repository" bom/bom.yaml)
+            tag=$(yq -e ".$key.tag" bom/bom.yaml)
+            commit=$(yq -e ".$key.commit" bom/bom.yaml)
+            if ! refs=$(git ls-remote --exit-code "$repository" "refs/tags/$tag" "refs/tags/$tag^{}"); then
+              echo "::error file=bom/bom.yaml::$repository has no tag $tag"
+              exit 1
+            fi
+            # An annotated tag's commit is on the last line, refs/tags/<tag>^{}.
+            got=$(printf '%s\n' "$refs" | tail -n 1 | cut -f 1)
+            if [ "$got" != "$commit" ]; then
+              echo "::error file=bom/bom.yaml::$tag of $repository is $got, the BOM pins $commit"
+              exit 1
+            fi
+          done
 
   # libmxl built natively on each arch, never under emulation.
   domain-runtime:
@@ -297,6 +299,7 @@ jobs:
             --cache-from type=gha,scope=bindings-${{ runner.arch }} \
             --cache-to type=gha,mode=max,ignore-error=true,scope=bindings-${{ runner.arch }}
           diff -u crates/mxl-sys/src/bindings.rs target/bindings/bindings.rs
+          diff -u crates/mxl-sys/src/monitoring_bindings.rs target/bindings/monitoring_bindings.rs
 
       # A kernel holds TAI - UTC only where a time daemon sets it; at 0
       # CLOCK_TAI equals CLOCK_REALTIME and the clock tests cannot tell
