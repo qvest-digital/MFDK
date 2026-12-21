@@ -752,6 +752,14 @@ impl Commands {
                 .expect("admission refuses a malformed cancel");
             let target = match due[i..].iter().position(|(_, e)| e.id == target) {
                 Some(j) => Some(due.remove(i + j)),
+                // Taken apart, the cancel removes a target that expires at
+                // its own, later apply point.
+                None if let Some(j) = expired
+                    .iter()
+                    .position(|(s, e)| *s > cancel.0 && e.id == target) =>
+                {
+                    Some(expired.remove(j))
+                }
                 None => {
                     let mut later = self.pending.iter().filter(|(s, _)| **s > cancel.0);
                     let slot = later.find(|(_, e)| e.id == target).map(|(s, _)| *s);
@@ -949,6 +957,12 @@ impl Commands {
             return false;
         };
         self.pending.extend(f.due.into_iter().chain(f.expired));
+        let cancels = f.cancels.into_iter();
+        (self.pending).extend(
+            cancels
+                .flat_map(|(cancel, target)| [Some(cancel), target])
+                .flatten(),
+        );
         true
     }
 
@@ -1472,11 +1486,6 @@ impl Commands {
         std::mem::take(&mut self.changes)
     }
 
-    /// What became of each command since the last call, in the order it
-    /// was recorded, not in log order: admission's answer when its entry
-    /// applies; an expiry or a refusal by `reduce` when its tick is
-    /// recorded; a fault Void when the verdicts that void it apply. Each
-    /// names the command's log index.
     /// Keeps outcomes and settled commands for [`Commands::take_outcomes`]
     /// and [`Commands::take_settled`], or drops them as they come.
     pub fn keep_outcomes(&mut self, keep: bool) {
@@ -1589,6 +1598,11 @@ impl Commands {
         }
     }
 
+    /// What became of each command since the last call, in the order it
+    /// was recorded, not in log order: admission's answer when its entry
+    /// applies; an expiry or a refusal by `reduce` when its tick is
+    /// recorded; a fault Void when the verdicts that void it apply. Each
+    /// names the command's log index.
     pub fn take_outcomes(&mut self) -> Vec<(u64, CommandId, Admitted)> {
         std::mem::take(&mut self.outcomes)
     }
@@ -2095,6 +2109,37 @@ pub(crate) mod tests {
         let refused = (2, CommandId([3; 16]), Admitted::Refused("malformed"));
         assert_eq!(c.take_outcomes(), [refused]);
         assert_eq!(c.advance(u64::MAX, |_| false, |_| vec![]).len(), 0);
+    }
+
+    // A cancel at 3 s and its target at 5 s, which expires at 4 s: the
+    // cancel removes the target whether one take reaches both or two do,
+    // and also after a take that reached them was not recorded.
+    #[test]
+    fn a_cancel_has_one_outcome_however_the_takes_fall() {
+        let (mut target, stamp) = command(1, None, 5 * S);
+        target.expires = Some(4 * S);
+        let (mut cancel, at_3) = command(2, None, 3 * S);
+        (cancel.name, cancel.digest, cancel.args) = (CANCEL.into(), [0; 32], vec![1; 16]);
+        let entry = body(Body::Commands(vec![(target, stamp), (cancel, at_3)]));
+        for (dropped, takes) in [
+            (None, &[3 * S, 6 * S][..]),
+            (None, &[6 * S]),
+            (Some(3 * S), &[6 * S]),
+            (Some(6 * S), &[6 * S]),
+        ] {
+            let mut c = enabled();
+            c.apply(at(2), Some(&entry)).unwrap();
+            c.take_outcomes();
+            if let Some(through) = dropped {
+                c.take(through, |_| false);
+            }
+            for &through in takes {
+                assert!(c.advance(through, |_| false, |_| vec![]).is_empty());
+            }
+            let cancelled = (2, CommandId([1; 16]), Admitted::Refused("cancelled"));
+            assert_eq!(c.take_outcomes(), [cancelled], "{dropped:?} {takes:?}");
+            assert_eq!(c.take_settled(), [(CommandId([2; 16]), Settled::Applied)]);
+        }
     }
 
     // A decision restamping a scheduled command that locks moves the
