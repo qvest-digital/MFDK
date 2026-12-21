@@ -242,8 +242,10 @@ section first.
 
 - an input without formats, caps of another kind or without formats, a
   frame on caps not a video input's or channels on caps not an audio
-  input's, a cardinality on a single port, a repeated fill option, or a
-  fill default outside its options;
+  input's, a cardinality on a single port, a repeated fill option, a
+  fill default outside its options, or a fill the
+  [port's kind](../concepts/mxl-io.md#input-state-and-source) does not
+  take, on an input or an output;
 - an output without a domain or format, naming an undeclared domain, an
   audio or video output without a geometry, a geometry, `verify`,
   `maxBytes`, `anc` or capacity on a kind that has none, `verify` on an

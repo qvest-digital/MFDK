@@ -208,9 +208,9 @@ size, for `repeat`, an empty grain before the first; zeros for
 the input's flow for `black`, an empty grain before its flow first
 opened; nothing for `none`. A singleton writes the same fills for a
 tick it withholds, `black` as the black grain of its output's flow.
-The lane refuses `black` outside video. For `constant`, the function
-supplies bytes at set-up. See [fill rules](mxl-io.md#input-state-and-source)
-for supported ports and content checks.
+For `constant`, the function supplies bytes at set-up. See
+[fill rules](mxl-io.md#input-state-and-source) for the fills each kind of
+port takes and the content checks.
 
 A tick whose params do not cover it at its due time is queued
 withheld, and computed into scratch slots once they do, before any

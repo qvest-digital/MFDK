@@ -87,11 +87,20 @@ never which member or node served the bytes.
 | silence | zeros on every channel | the same |
 | none | `Missing` | `Missing` |
 
+A port declares the fills of its kind. Any other pair is refused in the
+[descriptor](../reference/descriptor.md):
+
+| kind | input | output |
+|---|---|---|
+| video | repeat, black, empty, constant, none | repeat, black, constant, none |
+| data | repeat, empty, constant, none | the same |
+| audio | silence, none | the same |
+| event | repeat, empty, none | the same |
+
 A constant fill's content is the bytes the function gives at set-up. On
 an output it must be one grain of the output's flow; on an input it is
 handed over as given, since no input flow is known when the lane is
-built. Constant on an audio or event port, or an input constant without
-content, refuses the lane.
+built. An input constant without content refuses the lane.
 
 ### Committed flows
 
