@@ -312,6 +312,15 @@ itself, so the scrape renames none.
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 
+A function's chart carries the dashboard and the rules in `files/`.
+`monitoring.dashboard.enabled` renders the dashboard in a ConfigMap and
+`monitoring.prometheusRule.enabled` the rules in a PrometheusRule
+([Chart](chart.md)). Enable each on one release only: the dashboard
+selects a release by its variables and the rules cover the series of
+every release, so a second copy duplicates the rules and the dashboard's
+uid. Where Prometheus enforces a namespace label on rules, they cover
+only the namespace of their PrometheusRule.
+
 | alert | severity | fires when |
 |---|---|---|
 | `MfdkDown` | critical | a scrape target of the release is down for 2 min |

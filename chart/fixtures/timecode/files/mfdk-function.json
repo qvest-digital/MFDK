@@ -1,0 +1,326 @@
+{
+  "title": "MFDK function",
+  "uid": "mfdk-function",
+  "schemaVersion": 39,
+  "editable": false,
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus"
+      },
+      {
+        "name": "namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(mfdk_build_info, namespace)",
+          "refId": "namespace"
+        },
+        "refresh": 2
+      },
+      {
+        "name": "release",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(mfdk_build_info{namespace=\"$namespace\"}, release)",
+          "refId": "release"
+        },
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Lifecycle state",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod, state) (mfdk_lifecycle_state{namespace=\"$namespace\", release=\"$release\"}) == 1",
+          "legendFormat": "{{pod}} {{state}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Ticks by outcome",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(mfdk_output_ticks_total{namespace=\"$namespace\", release=\"$release\"}[1m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Deadline misses per tick",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (rate(mfdk_tick_deadline_misses_total{namespace=\"$namespace\", release=\"$release\"}[5m])) / sum by (pod) (rate(mfdk_tick_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{pod}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Member state",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod, output, state) (mfdk_output_member_state{namespace=\"$namespace\", release=\"$release\"}) == 1",
+          "legendFormat": "{{pod}} {{output}} {{state}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Withheld ticks by reason",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(mfdk_replica_withheld_ticks_total{namespace=\"$namespace\", release=\"$release\"}[1m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Replica role",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod, role) (mfdk_replica_role{namespace=\"$namespace\", release=\"$release\"}) == 1",
+          "legendFormat": "{{pod}} {{role}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Commit and applied index",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_replica_applied_index{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} applied"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod) (mfdk_replica_commit_index{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} commit"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Input lateness, p99, ticks",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (input, le) (rate(mfdk_input_lateness_ratio_bucket{namespace=\"$namespace\", release=\"$release\"}[5m])))",
+          "legendFormat": "{{input}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Clock verified and guard",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "min by (pod) (mfdk_clock_verified{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} verified"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod) (mfdk_clock_guard_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} guard s"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "CPU throttled and pressure",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (rate(mfdk_process_cpu_throttled_seconds_total{namespace=\"$namespace\", release=\"$release\"}[1m]))",
+          "legendFormat": "{{pod}} throttled s/s"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod) (mfdk_process_cpu_pressure_ratio{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} pressure"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Dropped log records and reports",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (rate({__name__=~\"mfdk_log_records_dropped_total|mfdk_telemetry_dropped_total\", namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{pod}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Witness log against its cap",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_witness_log_bytes{namespace=\"$namespace\", release=\"$release\"} / mfdk_witness_log_cap_bytes{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
+    }
+  ]
+}

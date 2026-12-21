@@ -23,7 +23,7 @@ tests:
       - notExists: {path: spec.template.spec.affinity}
   - it: renders no lockstep object
     asserts:
-      - hasDocuments: {count: 9}
+      - hasDocuments: {count: 11}
       - notContains:
           path: spec.template.spec.containers[0].ports
           content: {name: peer, containerPort: 9443}
@@ -42,7 +42,7 @@ tests:
   - it: renders the singleton whatever the witness key holds
     set: {redundancy: {enabled: false, witness: true}}
     asserts:
-      - hasDocuments: {count: 9}
+      - hasDocuments: {count: 11}
       - equal: {path: spec.replicas, value: 1}
         documentSelector: *engine
       - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/mode"]', value: "1"}

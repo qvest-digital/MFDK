@@ -71,7 +71,7 @@ tests:
       - equal: {path: spec.preference, value: Ordered}
       - notExists: {path: spec.skewBudget}
   - it: leaves the input lateness histogram off unless the values turn it on
-    documentSelector: &config {path: kind, value: ConfigMap}
+    documentSelector: &config {path: metadata.name, value: r-config}
     asserts:
       - matchRegex: {path: 'data["parameters.json"]', pattern: '"metrics":\{"inputLatenessHistogram":false\}'}
   - it: hands a configured input lateness histogram to the runtime

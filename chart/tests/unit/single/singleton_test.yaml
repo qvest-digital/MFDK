@@ -5,7 +5,7 @@ values: [modes/cluster.yaml, modes/single/1.yaml]
 tests:
   - it: renders one engine and no lockstep object
     asserts:
-      - hasDocuments: {count: 9}
+      - hasDocuments: {count: 11}
       - equal: {path: spec.replicas, value: 1}
         documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-single')].kind"}
   - it: refuses a mode key

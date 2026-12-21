@@ -4,8 +4,8 @@ release: {name: r, namespace: ns1, upgrade: true}
 values: [modes/cluster.yaml, modes/timecode/n.yaml]
 # The mocked objects carry their numbers as strings, which the template
 # reads with int, since the mock client cannot copy an int. A lockstep
-# render is 12 documents without the gate Job, as an upgrade renders no
-# CA Secret, a singleton's 9.
+# render is 14 documents without the gate Job, as an upgrade renders no
+# CA Secret, a singleton's 11.
 tests:
   # A live set whose pod template is another than the render's, and the
   # ControllerRevision its current revision names, which holds the live
@@ -106,26 +106,26 @@ tests:
             annotations: {mfdk.qvest-digital.com/template: 02965ceb5eb6fa0ae5c3d18acff99d1ce1fc9bfb65b825b8317b340ca555f0ca}
           spec: {replicas: "3"}
     asserts:
-      - hasDocuments: {count: 12}
+      - hasDocuments: {count: 14}
   - it: renders no gate without a live set
     asserts:
-      - hasDocuments: {count: 12}
+      - hasDocuments: {count: 14}
   - it: renders no gate for values that park the instance
     kubernetesProvider: *live
     set: {replicaCount: 0}
     asserts:
-      - hasDocuments: {count: 12}
+      - hasDocuments: {count: 14}
   - it: renders no gate under skipOnce at the chart version rendered
     kubernetesProvider: *live
     set: {mfdk: {rollGate: {skipOnce: "1.0.0"}}}
     asserts:
-      - hasDocuments: {count: 12}
+      - hasDocuments: {count: 14}
   - it: gates an upgrade to a chart version skipOnce does not name
     kubernetesProvider: *live
     set: {mfdk: {rollGate: {skipOnce: "0.9.0"}}}
     asserts:
       - containsDocument: {kind: Job, apiVersion: batch/v1, any: true}
-      - hasDocuments: {count: 13}
+      - hasDocuments: {count: 15}
   - it: renders no gate for a singleton
     kubernetesProvider:
       scheme:
@@ -141,7 +141,7 @@ tests:
           spec: {replicas: "1"}
     values: [modes/cluster.yaml, modes/timecode/1.yaml]
     asserts:
-      - hasDocuments: {count: 9}
+      - hasDocuments: {count: 11}
   - it: runs the gate from the live witness at 2 + W
     values: [modes/cluster.yaml, modes/timecode/2w.yaml]
     kubernetesProvider:
