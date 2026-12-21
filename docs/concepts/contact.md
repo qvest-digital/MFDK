@@ -30,7 +30,10 @@ sent or folded. The thread does not allocate while the core stays within
 its capacities: a configuration that fits a report, 16 timings, 256 tick
 statuses and 4160 known entries. Only `forget_through` drops entries
 held in time, once every counted voter reports a commit index at or
-above them. A voter restarted on its store lists the entries above its
+above them. While a voter is gone, the entries it lacks that this voter
+applied are kept apart: they are still listed to it, and no period walks
+them, but their number grows until it reports or leaves the
+configuration. A voter restarted on its store lists the entries above its
 snapshot again, though some may be uncommitted. One applying before the
 restart stays awaited until its commit is known, degrading every tick
 meanwhile; it then counts as held in time if the voter processed no tick

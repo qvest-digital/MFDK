@@ -3324,3 +3324,82 @@ fn an_engine_that_processed_no_tick_is_past_no_point() {
     let witness = Contact::new(3, Role::Witness, T);
     assert!(!witness.processed_past(0, 0));
 }
+
+/// 1 and 2 of three voters, 3 never heard, having committed, applied and
+/// decided `n` entries, one per ms, reporting to each other as they go.
+fn without_the_third(n: u64) -> Vec<Contact> {
+    let mut cs = mesh(3);
+    cs.pop();
+    for i in 1..=n {
+        let (at, now) = (i * MS, i * MS);
+        for c in &mut cs {
+            c.stored(id(1, i), at + 40 * MS, None, now);
+            c.committed(id(1, i), at + 40 * MS, None, now);
+        }
+        if i % 2 == 0 {
+            round(&mut cs, now, &[(1, 3), (2, 3)]);
+        }
+        for c in &mut cs {
+            c.forget_through(at, now);
+        }
+    }
+    cs
+}
+
+// A voter that is gone keeps every entry since its last report listed for
+// it, or the first it lacks with the apply point of the next. The entries
+// every other voter is done with are not among those each period walks.
+#[test]
+fn entries_kept_for_a_voter_that_is_gone_leave_the_walked_ones() {
+    let n = 2_000;
+    let mut cs = without_the_third(n);
+    let walked = cs[0].known().len();
+    assert!(walked < 50, "{walked}");
+    let mut to = std::collections::BTreeMap::new();
+    cs[0].period((n + 2) * MS, |v, r| {
+        let listed: std::vec::Vec<_> = r.listed.iter().map(|l| l.log_id.index).collect();
+        to.insert(v, (listed, r.unlisted_min));
+    });
+    assert!(to[&2].0.is_empty(), "2 reported each committed");
+    let first: std::vec::Vec<u64> = (1..=64).collect();
+    assert_eq!(to[&3], (first, Some(105 * MS)));
+    // 3 returns with all but the last ten committed: those alone are
+    // listed, and once it has those too none is kept.
+    for (seq, commit, left) in [(1, n - 10, 10), (2, n, 0)] {
+        let now = (n + 100) * MS;
+        cs[0].fold(&report(3, seq, &[], Some(id(1, commit))), now, now);
+        cs[0].forget_through(now, now);
+        let mut listed = 0;
+        cs[0].period(now, |v, r| {
+            if v == 3 {
+                listed = r.listed.len();
+            }
+        });
+        assert_eq!((listed, cs[0].settled.len()), (left, left));
+    }
+}
+
+// An entry unresolved here applies before the ones kept for 3: it is
+// listed first, and left out it is the lowest apply point left out.
+#[test]
+fn entries_kept_and_walked_are_listed_together_in_apply_order() {
+    let mut cs = without_the_third(200);
+    cs[0].stored(id(1, 201), 10 * MS, None, 300 * MS);
+    let mut listed = std::vec::Vec::new();
+    cs[0].period(300 * MS, |v, r| {
+        if v == 3 {
+            listed = r.listed.iter().map(|l| l.apply_ns).collect();
+        }
+    });
+    assert_eq!(listed[0], 10 * MS);
+    assert!(listed.is_sorted());
+}
+
+// A decision settles its entry on every voter, one kept for 3 included.
+#[test]
+fn a_decided_entry_is_no_longer_kept_for_a_voter_that_is_gone() {
+    let mut cs = without_the_third(100);
+    assert!(cs[0].settled.iter().any(|k| k.log_id.index == 5));
+    cs[0].follow(Change::Committed(&decided(101, 5)), 200 * MS);
+    assert!(cs[0].settled.iter().all(|k| k.log_id.index != 5));
+}

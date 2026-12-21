@@ -278,6 +278,16 @@ pub struct Contact {
     booked: usize,
     /// In (apply point, log index) order.
     known: Vec<Known>,
+    /// The entries this voter is done with, kept only to be listed to a
+    /// voter that has not reported them committed, in the order of
+    /// `known`. Nothing walks them each period, however long a voter is
+    /// gone.
+    settled: Vec<Known>,
+    /// No index in `settled` is above it.
+    settled_last: u64,
+    /// The index every counted voter had committed when `settled` was
+    /// last pruned.
+    pruned: Option<u64>,
     committed: Option<LogId<NodeId>>,
     floor: Option<u64>,
     /// The start of a `Restart` that holds commands: from when this voter
@@ -409,6 +419,9 @@ impl Contact {
             peers: Vec::with_capacity(crate::report::HEARD),
             booked: 1,
             known: Vec::with_capacity(KNOWN),
+            settled: Vec::new(),
+            settled_last: 0,
+            pruned: None,
             committed: None,
             floor: None,
             restart: None,
@@ -1720,6 +1733,8 @@ impl Contact {
             return;
         };
         self.insert_timing(key, t);
+        self.known.append(&mut self.settled);
+        self.known.sort_unstable_by_key(place);
         for i in 0..self.known.len() {
             let k = self.known[i];
             let late = k.committed_ns.is_some_and(|at| at >= self.deadline(&k));
@@ -1819,6 +1834,7 @@ impl Contact {
                     Some(crate::entry::Body::Decide { index, .. }) => {
                         self.take_decided(*index);
                         self.known.retain(|k| k.log_id.index != *index);
+                        self.settled.retain(|k| k.log_id.index != *index);
                     }
                     Some(crate::entry::Body::UnitVerdict {
                         unit,
@@ -2009,6 +2025,7 @@ impl Contact {
     ///   [`Contact::restore`], which sets none.
     pub fn installed(&mut self, last: LogId<NodeId>) {
         self.known.retain(|k| k.log_id.index > last.index);
+        self.settled.retain(|k| k.log_id.index > last.index);
         self.departures
             .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.note_commit(last);
@@ -3049,7 +3066,8 @@ impl Contact {
             .min()
     }
 
-    /// The entries this voter knows, in (apply point, log index) order.
+    /// The entries this voter knows, in (apply point, log index) order,
+    /// without those [`Contact::forget_through`] keeps only to list.
     pub fn known(&self) -> &[Known] {
         &self.known
     }
@@ -3100,7 +3118,9 @@ impl Contact {
     /// `now`, this one included, reported a commit index at or above them.
     /// Until then a voter that lags is listed each one: the fence's quorum
     /// intersection needs the echoing voter's report to list what it
-    /// stores, whatever this voter has decided.
+    /// stores, whatever this voter has decided. That holds for a silent
+    /// voter too: it can come back, hear this voter and pass the fence
+    /// before the log reaches it.
     pub fn forget_through(&mut self, t: u64, now: u64) {
         let mut all = self.committed.map(|c| c.index);
         for &v in self
@@ -3113,8 +3133,21 @@ impl Contact {
                 all = all.min(theirs.map(|c| c.index));
             }
         }
+        let committed = |k: &Known, by: Option<u64>| by.is_some_and(|c| k.log_id.index <= c);
+        if self.pruned != all {
+            self.pruned = all;
+            self.settled.retain(|k| !committed(k, all));
+        }
+        let own = self.committed.map(|c| c.index);
+        let (settled, last) = (&mut self.settled, &mut self.settled_last);
         self.known.retain(|k| {
-            !(k.held == Held::InTime && k.apply_ns <= t && all.is_some_and(|c| k.log_id.index <= c))
+            let done = k.held == Held::InTime && k.apply_ns <= t && committed(k, own);
+            if done && !committed(k, all) {
+                let i = settled.partition_point(|s| place(s) < place(k));
+                settled.insert(i, *k);
+                *last = (*last).max(k.log_id.index);
+            }
+            !done
         });
     }
 
@@ -3218,8 +3251,20 @@ impl Contact {
             let above = p.last.as_ref().and_then(|r| r.committed).map(|c| c.index);
             out.listed.clear();
             out.unlisted_min = None;
-            let candidates = self.known.iter().filter(|k| {
+            let lacks = |k: &&Known| {
                 k.stored && k.apply_ns < window && above.is_none_or(|c| k.log_id.index > c)
+            };
+            // A voter that reported the newest of them needs none.
+            let settled = match above.is_some_and(|c| c >= self.settled_last) {
+                true => &[][..],
+                false => &self.settled[..],
+            };
+            let mut known = self.known.iter().filter(lacks).peekable();
+            let mut settled = settled.iter().filter(lacks).peekable();
+            let candidates = std::iter::from_fn(|| match (known.peek(), settled.peek()) {
+                (Some(k), Some(s)) if place(s) < place(k) => settled.next(),
+                (Some(_), _) => known.next(),
+                _ => settled.next(),
             });
             for k in candidates {
                 let entry = Listed {
@@ -3235,6 +3280,11 @@ impl Contact {
         }
         self.slack.clear();
     }
+}
+
+/// Where an entry sorts: by apply point, then log index.
+fn place(k: &Known) -> (u64, u64) {
+    (k.apply_ns, k.log_id.index)
 }
 
 /// Sorts the tick statuses by output and index and joins consecutive equal
