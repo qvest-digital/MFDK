@@ -568,8 +568,9 @@ keys, so every replica holding the keys serves every step.
 | `GET /auth/session` | `{sub, name, role, ends, renewBy}`; 401 signed out |
 | `POST /auth/logout` | own origin only, else 403; the session revoked on this replica; 302 to the issuer's end of session |
 
-The return path is taken only when it starts with one `/` and holds
-nothing but letters, digits and `._~!$&'()*+,;=:@/%?#-`, decoded.
+The return path is taken only when it starts with one `/`, has at most
+2048 bytes and holds nothing but letters, digits and
+`._~!$&'()*+,;=:@/%?#-`, decoded.
 
 The role comes from the access token. A session serves requests until
 its ID token expires. `renewBy` lies 60 s before that, when the session

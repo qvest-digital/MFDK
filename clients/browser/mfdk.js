@@ -39,7 +39,12 @@ export function connect({ base = "/api/v1", standby = false } = {}) {
             else call.resolve(result);
         } else if (type === "login") {
             client.close();
-            location.assign("/auth/login?return=" + encodeURIComponent(location.pathname));
+            // Sign-in takes a return path of these characters only.
+            const escaped = path => path.replace(/[^\w.~!$&'()*+,;=:@/%?#-]/g, encodeURIComponent);
+            let back = escaped(location.pathname + location.search + location.hash);
+            // It refuses a longer one, which would lose the path too.
+            if (back.length > 2048) back = escaped(location.pathname);
+            location.assign("/auth/login?return=" + encodeURIComponent(back));
         } else {
             if (type === "error") client.close();
             client.dispatchEvent(new CustomEvent(type, { detail }));

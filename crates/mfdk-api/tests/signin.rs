@@ -11,7 +11,9 @@ use hyper::body::Bytes;
 use hyper::{HeaderMap, Method, Response, Uri, header};
 use mfdk_api::Authenticator;
 use mfdk_api::issuer::Issuer;
-use mfdk_api::signin::{Keyring, LOGIN_COOKIE, RENEW_LEEWAY, SESSION_COOKIE, Session, SignIn};
+use mfdk_api::signin::{
+    Keyring, LOGIN_COOKIE, MAX_RETURN, RENEW_LEEWAY, SESSION_COOKIE, Session, SignIn,
+};
 use mfdk_api::token::{Beside, StaticToken};
 use mfdk_replica::entry::Principal;
 use serde_json::Value;
@@ -198,6 +200,16 @@ async fn the_return_path_stays_on_this_origin() {
     let (login, callback) = start(&ti, &a, "/ok/a-b_c.d~e").await;
     let done = get(&a, &callback, &[&login]).await;
     assert_eq!(location(&done), "/ok/a-b_c.d~e");
+    // A browser drops a cookie over 4096 bytes, so the login cookie of the
+    // longest path taken stays below it, and a longer path is not taken.
+    let longest = format!("/{}", "a".repeat(MAX_RETURN - 1));
+    let (login, callback) = start(&ti, &a, &longest).await;
+    assert!(login.len() < 4000, "{}", login.len());
+    let done = get(&a, &callback, &[&login]).await;
+    assert_eq!(location(&done), longest);
+    let (login, callback) = start(&ti, &a, &format!("{longest}a")).await;
+    let done = get(&a, &callback, &[&login]).await;
+    assert_eq!(location(&done), "/");
 }
 
 // A state change by cookie comes from the function's own origin; any

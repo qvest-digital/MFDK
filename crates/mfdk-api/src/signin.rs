@@ -64,6 +64,10 @@ pub const RENEW_LEEWAY: u64 = 60;
 /// cannot be renewed.
 pub const MAX_COOKIE: usize = 3800;
 
+/// The longest return path sign-in takes: its login cookie, which
+/// carries it sealed, stays below the 4096 bytes a browser keeps.
+pub const MAX_RETURN: usize = 2048;
+
 /// The sessions signed out on a replica that it remembers.
 pub const MAX_REVOKED: usize = 65_536;
 
@@ -158,10 +162,14 @@ fn ordinal(kid: &str) -> Vec<(bool, usize, &str)> {
 /// Whether `path`, decoded, is a path on this origin: one leading `/`
 /// and only characters a browser keeps as they stand. A browser drops a
 /// tab or a line break while it parses a URL, so `/\t/host` would reach
-/// `//host`.
+/// `//host`. A path longer than [`MAX_RETURN`] is none, since a browser
+/// would drop the login cookie that carries it.
 fn own_path(path: &str) -> bool {
     let kept = |b: u8| b.is_ascii_alphanumeric() || b"._~!$&'()*+,;=:@/%?#-".contains(&b);
-    path.starts_with('/') && !path.starts_with("//") && path.bytes().all(kept)
+    path.len() <= MAX_RETURN
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && path.bytes().all(kept)
 }
 
 fn random() -> Option<String> {
