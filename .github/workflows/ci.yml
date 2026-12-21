@@ -23,7 +23,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -31,7 +31,7 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format
         run: cargo fmt --all --check
@@ -59,7 +59,7 @@ jobs:
           sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
           cargo test --workspace --locked
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -129,11 +129,11 @@ jobs:
       NIGHTLY: nightly-2026-12-16
       MFDK_DOMAIN_RUNTIME: /opt/mxl
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: domain-runtime-${{ runner.arch }}
           path: /opt/mxl
@@ -141,7 +141,7 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install "$NIGHTLY" --profile minimal
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rtsan
 
@@ -168,7 +168,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -242,7 +242,7 @@ jobs:
     # A cold build compiles libmxl and every vcpkg port of its manifest.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -254,10 +254,10 @@ jobs:
       - name: Runner CPU
         run: grep -m1 -E '^(flags|Features)' /proc/cpuinfo
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # Gives buildx in build.sh the cache service.
-      - uses: crazy-max/ghaction-github-runtime@v4
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
 
       - name: SBOM fragment test
         run: python3 -I domain-runtime/sbom_test.py
@@ -270,7 +270,7 @@ jobs:
 
       # The golden job loads this arch's libmxl from it.
       - name: Runtime artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: domain-runtime-${{ runner.arch }}
           path: target/domain-runtime/opt/mxl/
@@ -279,7 +279,7 @@ jobs:
       # links, which the artifact above drops.
       - name: Runtime tarball
         run: tar -C target/domain-runtime/opt -cf "$RUNNER_TEMP/domain-runtime.tar" mxl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: domain-runtime-tar-${{ runner.arch }}
           path: ${{ runner.temp }}/domain-runtime.tar
@@ -342,11 +342,11 @@ jobs:
       # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
       MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: chart/tests/go.mod
           cache-dependency-path: chart/tests/go.sum
@@ -416,13 +416,13 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # The dry run compares with the rows at the merge base.
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: domain-runtime-${{ runner.arch }}
           path: /opt/mxl
@@ -430,7 +430,7 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: golden
 
@@ -479,7 +479,7 @@ jobs:
 
       - name: Native rows
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: golden-rows-${{ matrix.triple }}
           path: target/mfdk/golden/${{ matrix.triple }}/
@@ -497,7 +497,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -510,7 +510,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: witness-musl
 
@@ -537,7 +537,7 @@ jobs:
           test "$code" -eq 78
           grep -F 'MFDK_CLUSTER_ID is not set' refused.log
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mfdk-witness-${{ runner.arch }}
           path: target/${{ env.TARGET }}/release/mfdk-witness
@@ -554,7 +554,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -588,13 +588,13 @@ jobs:
       - name: CVE gate test
         run: images/cve_gate_test.sh
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.39.1
           driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       # Gives buildx in the build scripts the cache service.
-      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -645,7 +645,7 @@ jobs:
       - name: Save kind images
         run: docker save mfdk-smoke-timecode:ci mfdk-witness:ci | gzip > "$RUNNER_TEMP/kind-images.tar.gz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kind-images-${{ runner.arch }}
           path: ${{ runner.temp }}/kind-images.tar.gz
@@ -686,12 +686,12 @@ jobs:
       # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
       MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
@@ -743,7 +743,7 @@ jobs:
           --load ghcr.io/qvest-digital/mfdk-witness:0.0.0
           --crd "$RUNNER_TEMP/crd.yaml"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.builder.result == 'success'
         with:
           name: demo-kind-${{ runner.arch }}
@@ -786,7 +786,7 @@ jobs:
           fi
 
       - if: always() && steps.credentials.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kind-${{ runner.arch }}
           path: |
@@ -805,7 +805,7 @@ jobs:
       release: ${{ steps.diff.outputs.release }}
       nmos-registry: ${{ steps.pins.outputs.nmos-registry }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -847,12 +847,12 @@ jobs:
     timeout-minutes: 90
     steps:
       # bless compares with origin/main.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.39.1
           driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -863,7 +863,7 @@ jobs:
           path: target/dr
 
       # Gives buildx in build.sh the cache service.
-      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
 
       # The builder's mfdk names the commit, so a tree with a change is
       # refused.
@@ -949,7 +949,7 @@ jobs:
           cp "$w/demo/mfdk.descriptor.json" "$RUNNER_TEMP/demo-kind/"
           docker save mfdk-demo:ci -o "$RUNNER_TEMP/demo-kind/image.tar"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: demo-kind-${{ runner.arch }}
           path: ${{ runner.temp }}/demo-kind
@@ -965,7 +965,7 @@ jobs:
           docker save mfdk-builder:host -o "$RUNNER_TEMP/release-images/builder.tar"
           docker save mfdk-runtime:ci -o "$RUNNER_TEMP/release-images/runtime.tar"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-images-${{ env.RELEASE_ARCH }}
           path: ${{ runner.temp }}/release-images
@@ -993,13 +993,13 @@ jobs:
           grep -F 'image output or state differs' "$RUNNER_TEMP/replay.log"
 
       - if: runner.arch == 'ARM64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: arm-rows
           path: ${{ runner.temp }}/scaffold/demo/tests/golden/count.rows.json
           retention-days: 1
       - if: runner.arch == 'X64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: amd-scaffold
           path: |
@@ -1068,7 +1068,7 @@ jobs:
     env:
       CRANE_VERSION: v0.22.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: crane
         run: |
           set -eu
@@ -1253,7 +1253,7 @@ jobs:
       PROMETHEUS_VERSION: 3.17.0
       PROMETHEUS_SHA256: 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1284,11 +1284,11 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: domain-runtime-${{ runner.arch }}
           path: /opt/mxl
@@ -1303,7 +1303,7 @@ jobs:
           crates/mfdk-c/bindings.sh > "$RUNNER_TEMP/bindings.rs"
           diff -u crates/mfdk-c/src/bindings.rs "$RUNNER_TEMP/bindings.rs"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: c-abi
 
@@ -1365,11 +1365,11 @@ jobs:
       MFDK_DOMAIN_RUNTIME: /opt/mxl
       MFDK_TEST_NMOS_REGISTRY: registry:8010
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: domain-runtime-${{ runner.arch }}
           path: /opt/mxl
@@ -1377,7 +1377,7 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: nmos
 
