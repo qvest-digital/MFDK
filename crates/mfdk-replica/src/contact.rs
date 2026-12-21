@@ -1696,10 +1696,35 @@ impl Contact {
             return;
         };
         if let (Held::InTime, true, Some(t)) = (k.held, k.stored, k.raise) {
-            let key = (k.apply_ns, id.index);
-            let i = self.timings.partition_point(|(k, _)| *k < key);
-            if self.timings.get(i).is_none_or(|(k, _)| *k != key) {
-                self.timings.insert(i, (key, t));
+            self.insert_timing((k.apply_ns, id.index), t);
+        }
+    }
+
+    fn insert_timing(&mut self, key: (u64, u64), t: Timing) {
+        let i = self.timings.partition_point(|(k, _)| *k < key);
+        if self.timings.get(i).is_none_or(|(k, _)| *k != key) {
+            self.timings.insert(i, (key, t));
+        }
+    }
+
+    /// The leader decided the entry at `index`. A change of timing always
+    /// stands, so a voter that held it unresolved takes it now: with
+    /// another w or g than its peers it could commit a tick without an
+    /// entry they hold in time, or with one they fenced it without. The
+    /// entries after it that this voter judged under the old values are
+    /// judged again: one whose commit it knew too late under the new ones
+    /// is unresolved.
+    fn take_decided(&mut self, index: u64) {
+        let decided = self.known.iter().find(|k| k.log_id.index == index);
+        let Some((key, t)) = decided.and_then(|k| Some(((k.apply_ns, index), k.raise?))) else {
+            return;
+        };
+        self.insert_timing(key, t);
+        for i in 0..self.known.len() {
+            let k = self.known[i];
+            let late = k.committed_ns.is_some_and(|at| at >= self.deadline(&k));
+            if k.held == Held::InTime && !k.restored && late {
+                self.known[i].held = Held::Unresolved;
             }
         }
     }
@@ -1792,6 +1817,7 @@ impl Contact {
                 self.departure_in(entry.log_id, decoded.as_ref(), true);
                 match decoded.as_ref().map(|e| &e.body) {
                     Some(crate::entry::Body::Decide { index, .. }) => {
+                        self.take_decided(*index);
                         self.known.retain(|k| k.log_id.index != *index);
                     }
                     Some(crate::entry::Body::UnitVerdict {

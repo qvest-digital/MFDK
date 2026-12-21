@@ -145,6 +145,12 @@ reducing a tick at its apply point without it. A commit learned from a
 listing before the voter stores the change is judged again once it
 does.
 
+A change held unresolved stands once the leader decides it. The voter
+then takes it from its apply point on, so no voter keeps the old values
+while its peers run the new ones. It judges again the entries it held in
+time under the old values: one whose commit it knew too late under the
+new ones becomes unresolved.
+
 ## Measured w
 
 The w a voter's measurements require is

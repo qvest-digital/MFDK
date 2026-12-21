@@ -1084,6 +1084,166 @@ fn a_change_listed_before_it_is_stored_is_judged_again_by_the_earlier_deadline()
     assert_eq!(c.timing(A).w, T.w);
 }
 
+/// The committed entry at `index` that decides the entry at `of`, with no
+/// verdict: one that carries no command stands.
+fn decided(index: u64, of: u64) -> openraft::Entry<crate::TypeConfig> {
+    use crate::entry::{Body, Entry};
+    let entry = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::Decide {
+            index: of,
+            verdicts: vec![],
+        },
+    };
+    openraft::Entry {
+        log_id: id(1, index),
+        payload: EntryPayload::Normal(entry.encode().unwrap()),
+    }
+}
+
+// The change at 100 ms reaches this voter's log at 300 ms, after its
+// deadline. It stands, so the voter runs at it from its apply point on
+// once the decision commits, as the voters that held it in time do.
+#[test]
+fn a_change_learned_late_takes_effect_once_its_decision_commits() {
+    let wide = Timing { w: 12 * MS, ..T };
+    for (from, to) in [(T, wide), (wide, T)] {
+        let mut c = Contact::new(1, Role::Engine, from);
+        c.committed(id(1, 7), A, Some(to), 3 * A);
+        assert_eq!(c.timing(3 * A), from, "undecided");
+        assert!(c.unresolved_through(A, 3 * A));
+        c.follow(Change::Committed(&decided(8, 7)), 3 * A);
+        assert_eq!((c.timing(A - 1), c.timing(A)), (from, to));
+        assert!(!c.unresolved_through(u64::MAX, 3 * A));
+        // An entry that changes no timing, and one held in time, whose
+        // change is in force already, leave the values as they are.
+        c.committed(id(1, 9), 5 * A, Some(from), 3 * A);
+        c.committed(id(1, 10), 5 * A, None, 3 * A);
+        c.follow(Change::Committed(&decided(11, 10)), 3 * A);
+        c.follow(Change::Committed(&decided(12, 9)), 3 * A);
+        assert_eq!((c.timing(5 * A - 1), c.timing(5 * A)), (to, from));
+    }
+}
+
+// Between the raise and its decision an entry after it is judged under
+// the old guard. One whose commit was known only after its deadline under
+// the new guard, 176 ms of 200, is unresolved once the raise stands; one
+// known before it stays in time, also when its tick was decided meanwhile.
+#[test]
+fn an_entry_after_a_change_learned_late_is_judged_again_under_it() {
+    let raised = Timing { w: 12 * MS, ..T };
+    for (known, held_as) in [(176 * MS - 1, Held::InTime), (176 * MS, Held::Unresolved)] {
+        for applied in [false, true] {
+            let mut c = mesh(2).remove(0);
+            c.committed(id(1, 7), A, Some(raised), 90 * MS);
+            c.committed(id(1, 8), 2 * A, None, known);
+            assert_eq!(held(&c, id(1, 8)), Some(Held::InTime));
+            if applied {
+                c.forget_through(2 * A, 2 * A);
+            }
+            c.follow(Change::Committed(&decided(9, 7)), 2 * A);
+            assert_eq!(held(&c, id(1, 8)), Some(held_as), "{known} {applied}");
+        }
+    }
+}
+
+/// Steps three voters whose clocks read true time plus `offsets`, voter 3
+/// 0.2 ms before voter 2 and 0.4 ms before voter 1 in each period, over
+/// true time `from..to`. A report takes 0.1 ms, and one `cut` names is lost.
+fn staggered(cs: &mut [Contact], offsets: [i64; 3], from: u64, to: u64, cut: &[(NodeId, NodeId)]) {
+    let local = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+    for t in (from..to).step_by(PERIOD as usize) {
+        for (i, after) in [(2, 0), (1, 200_000), (0, 400_000)] {
+            let mut sent = std::vec::Vec::new();
+            cs[i].period(local(i, t + after), |to, r| sent.push((to, r.clone())));
+            for (to, r) in sent {
+                if !cut.contains(&(i as NodeId + 1, to)) {
+                    let at = local(to as usize - 1, t + after + 100_000);
+                    cs[to as usize - 1].fold(&r, at, at);
+                }
+            }
+        }
+    }
+}
+
+// 1 ms ticks, w changing between 8 and 12 ms at 1100 ms, and entry 9 at
+// 1200 ms, which 1 stores only 14.9 ms ahead, its log stalled. 2 stores it
+// 0.1 ms later and, 5.5 ms slow, knows its commit 20.1 ms ahead: in time
+// under the narrow guard, 20 ms, and late under the wide one, 24 ms. 3 is
+// 5.5 ms fast and hears nothing from 15 ms ahead until it decides the
+// tick. By then 2 had echoed its report sent 10.9 ms before the tick, and
+// that echo passes the tick, which ends at 1201 ms, under the wide w and
+// not under the narrow one.
+//
+// So were 2 on the narrow guard and 3 on the wide w, 2 would commit the
+// tick with 9 and 3 without. Either one learned the change late here.
+#[test]
+fn a_voter_that_learned_a_change_late_never_commits_other_content() {
+    use crate::withhold::{Computed, Decision, step};
+    let wide = Timing { w: 12 * MS, ..T };
+    let offsets = [0, -5_500_000, 5_500_000];
+    let local = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+    let (change, at) = (START + A, START + 2 * A);
+    let nine = id(1, 9);
+    for (from, to, late) in [(T, wide, 1), (wide, T, 2)] {
+        let mut cs: Vec<Contact> = (1..=3)
+            .map(|me| {
+                let mut c = Contact::new(me, Role::Engine, from);
+                c.set_config(config(&[&[1, 2, 3]]), &[]);
+                c
+            })
+            .collect();
+        for (i, c) in cs.iter_mut().enumerate() {
+            let known = if i == late { change } else { START };
+            c.committed(id(1, 7), change, Some(to), known);
+            c.follow(Change::Committed(&decided(8, 7)), change);
+        }
+        staggered(&mut cs, offsets, at - 86_400_000, at - 14_400_000, &[]);
+        cs[0].stored(nine, at, None, at - 14_900_000);
+        cs[1].stored(nine, at, None, local(1, at - 14_800_000));
+        cs[0].committed(nine, at, None, at - 14_700_000);
+        cs[1].committed(nine, at, None, local(1, at - 14_600_000));
+        let tick = Tick {
+            output: 0,
+            index: 0,
+            start: at,
+            end: at + MS,
+            due: at + 11 * MS,
+        };
+        let decide = |c: &mut Contact, now: u64| {
+            let computed = Computed {
+                tick,
+                k: 0,
+                digest: 0,
+                may_commit_through: true,
+                rank: 0,
+                halted: false,
+                diverged: false,
+                clock_verified: c.clock_verified(now),
+                unit: None,
+                boundary: at,
+            };
+            step(c, &computed, now)
+        };
+        // 3 decides the tick at its due time on its clock, 5.5 ms ahead of
+        // 1's, and 2 on its own.
+        let deaf = [(1, 3), (2, 3)];
+        staggered(&mut cs, offsets, at - 14_400_000, at + 5_600_000, &deaf);
+        let without = decide(&mut cs[2], local(2, at + 5_600_000));
+        assert_eq!(held(&cs[2], nine), None, "3 never heard of 9");
+        staggered(&mut cs, offsets, at + 5_600_000, at + 16_600_000, &[]);
+        let with = decide(&mut cs[1], local(1, at + 16_600_000));
+        let split = without == Some(Decision::Committed) && with == Some(Decision::Committed);
+        assert!(!split, "w {} -> {}: two contents", from.w, to.w);
+        // The voter on time decides as it would beside no late one.
+        match late {
+            1 => assert_eq!(without, Some(Decision::Committed)),
+            _ => assert_eq!(with, Some(Decision::Committed)),
+        }
+    }
+}
+
 // The leader stamps with the largest values in force at any apply
 // point from E on: a change stored and not committed counts from E up
 // to its apply point, one in force before E does not.
