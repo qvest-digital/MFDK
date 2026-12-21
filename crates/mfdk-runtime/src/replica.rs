@@ -189,11 +189,46 @@ pub fn guard(descriptor: &Value) -> u64 {
 /// committed entries to them, and the reducer thread, which takes them
 /// out as their apply points pass.
 #[derive(Clone)]
-pub struct Live(Arc<Mutex<Commands>>);
+pub struct Live(Arc<Mutex<Commands>>, Arc<Mutex<Fingerprints>>);
+
+// Only ticks that applied commands take space. An older unit outside
+// the retained range has no reliable fingerprint and is skipped.
+#[derive(Default)]
+struct Fingerprints {
+    first: u64,
+    entries: VecDeque<(u64, u64)>,
+}
+
+impl Fingerprints {
+    fn remember(&mut self, tick: u64, digest: u64) {
+        if self.entries.len() == mfdk_rt::params::PENDING {
+            self.first = self.entries.pop_front().unwrap().0 + 1;
+        }
+        self.entries.push_back((tick, digest));
+    }
+
+    fn at(&self, tick: u64) -> Option<u64> {
+        (tick >= self.first).then(|| {
+            self.entries
+                .binary_search_by_key(&tick, |e| e.0)
+                .map_or(0, |i| self.entries[i].1)
+        })
+    }
+}
 
 impl Live {
     pub(crate) fn new(commands: Commands) -> Live {
-        Live(Arc::new(Mutex::new(commands)))
+        Live(Arc::new(Mutex::new(commands)), Arc::default())
+    }
+
+    pub(crate) fn remember(&self, tick: u64, digest: u64) {
+        if digest != 0 {
+            self.1.lock().unwrap().remember(tick, digest);
+        }
+    }
+
+    pub(crate) fn fingerprint(&self, tick: u64) -> Option<u64> {
+        self.1.lock().unwrap().at(tick)
     }
 
     pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {
@@ -2112,7 +2147,7 @@ pub struct ContactFence {
     asked: Option<u64>,
     /// The tick last answered [`Answer::Shadow`], and whether its grains
     /// are the first of their TAI second.
-    shadowed: Option<(u64, bool)>,
+    shadowed: Option<(u64, bool, u64)>,
     /// Hashes what `process` computed of a tick withheld in shadow.
     shadow: Shadow,
     /// The units [`ContactFence::shadow`] hashed, for the decider to
@@ -2141,6 +2176,7 @@ enum Answer {
     /// tick's grains are the first of their TAI second.
     Shadow {
         whole_second: bool,
+        fingerprint: u64,
     },
 }
 
@@ -2274,7 +2310,10 @@ impl Fence for ContactFence {
         while let Some((tick, answer)) = self.ahead.take().or_else(|| self.answers.pop()) {
             if tick == held.tick {
                 self.shadowed = match answer {
-                    Answer::Shadow { whole_second } => Some((tick, whole_second)),
+                    Answer::Shadow {
+                        whole_second,
+                        fingerprint,
+                    } => Some((tick, whole_second, fingerprint)),
                     _ => None,
                 };
                 return Some(answer == Answer::Commit);
@@ -2317,17 +2356,18 @@ impl Fence for ContactFence {
     /// tick `tick` in shadow alone, for the decider to record as this
     /// replica's own: a unit equal to the committed one resumes it.
     fn withheld(&mut self, tick: u64, output: usize, content: Content<'_>) {
-        let Some((shadowed, whole_second)) = self.shadowed else {
+        let Some((shadowed, whole_second, fingerprint)) = self.shadowed else {
             return;
         };
         if shadowed == tick {
             let units = &mut self.units;
             let unrecorded = &self.unrecorded;
-            self.shadow.unit(tick, whole_second, output, content, |u| {
-                if units.push(u).is_err() {
-                    unrecorded.fetch_add(1, Ordering::Relaxed);
-                }
-            });
+            self.shadow
+                .unit_with(tick, fingerprint, whole_second, output, content, |u| {
+                    if units.push(u).is_err() {
+                        unrecorded.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
         }
     }
 }
@@ -2578,9 +2618,15 @@ impl Decider {
         }
         let answer = verdict(&self.decided).map(|commit| match commit {
             true => Answer::Commit,
-            false if shadow && self.hashed.contains(&true) => Answer::Shadow {
-                whole_second: verify::whole_second(math, self.rate, held.tick),
-            },
+            false if shadow && self.hashed.contains(&true) => {
+                match self.commands.fingerprint(held.tick) {
+                    Some(fingerprint) => Answer::Shadow {
+                        fingerprint,
+                        whole_second: verify::whole_second(math, self.rate, held.tick),
+                    },
+                    None => Answer::Withhold,
+                }
+            }
             false => Answer::Withhold,
         });
         let answered = answer.is_some_and(|a| self.answers.push((held.tick, a)).is_ok());
@@ -3493,6 +3539,7 @@ mod tests {
         };
         let grain = [7u8; 8];
         let shadow = Answer::Shadow {
+            fingerprint: 37,
             whole_second: false,
         };
         for a in [(1, Answer::Withhold), (2, shadow), (3, Answer::Commit)] {
@@ -3510,11 +3557,22 @@ mod tests {
             output: 0,
             unit: 2,
             hash,
-            fingerprint: 0,
+            fingerprint: 37,
             whole,
         };
         assert_eq!(units.pop(), Some(expected));
         assert_eq!(units.pop(), None);
+    }
+
+    #[test]
+    fn a_tick_before_the_retained_fingerprints_is_not_an_empty_tick() {
+        let mut f = Fingerprints::default();
+        for k in 1..=mfdk_rt::params::PENDING as u64 + 1 {
+            f.remember(2 * k, k);
+        }
+        assert_eq!(f.at(2), None);
+        assert_eq!(f.at(3), Some(0));
+        assert_eq!(f.at(4), Some(2));
     }
 
     // A departing engine withholds past A for the largest skew budget a

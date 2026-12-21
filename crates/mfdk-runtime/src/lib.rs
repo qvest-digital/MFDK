@@ -1814,6 +1814,7 @@ where
             replica: r,
             schedule: &replay_schedule,
             lane: lane.replay(),
+            inputs: reducer.inputs.replay(),
             domain,
             giver,
             reduction,
@@ -1874,7 +1875,13 @@ where
                 }
                 while !stop.load(Ordering::Acquire) {
                     if let Ok(tick) = ticks.recv_timeout(POLL) {
-                        verifier.committed(tick, |u| r.exchange.with(|c, _| c.record_unit(u)));
+                        if let Some(fingerprint) = r.commands.fingerprint(tick) {
+                            verifier.committed_with(tick, fingerprint, |u| {
+                                r.exchange.with(|c, _| c.record_unit(u))
+                            });
+                        } else {
+                            obs.unhashed();
+                        }
                     }
                 }
             });

@@ -97,10 +97,7 @@ leaves E; it is cleared once back within g of the median.
 ## Unit hashes
 
 The merge switches members at a grain or a page, so each replica hashes
-that unit with XXH3-64. The runtime sets the entry fingerprint in
-each unit record to zero. This field is separate from the tick's
-parameters, which the [reducer](reducer.md) derives from state after
-applying commands.
+that unit with XXH3-64 and reports its hash and entry fingerprint.
 
 | essence | hashed per unit |
 |---|---|
@@ -133,6 +130,14 @@ ring on, while it was hashed. The header fields hashed are the grain's
 index and length, and the instance seed is the first eight bytes of the
 instance's config hash, alike on every replica of the set.
 `verify: full` on a video output hashes every grain whole.
+
+Both committed and shadow units carry the entry fingerprint of the
+tick that completes the unit. It is zero for an empty tick. Otherwise
+it is XXH3-64 over the commands the [reducer](reducer.md) applied,
+in order, each encoded as the little-endian log index (eight bytes)
+and position in the batch (four bytes). A batch can apply in parts.
+The runtime retains the last 256 ticks that applied commands. It skips
+a unit whose fingerprint has expired.
 
 An L2 output is not hashed: its replicas compute alike, not bit for
 bit, so it records no unit and no verdict judges it. Once the lane
@@ -396,9 +401,13 @@ apply point, so a tick reads the flow in force at its start. What a
 replica makes of the committed flow, `accept` and a followed geometry
 among it, is in [MXL I/O](mxl-io.md#committed-flows).
 
-The live lane uses committed history to [check each input](runtime.md#exit-codes).
-A short input is refused. The [replay budget](joins.md#in-the-runtime)
-uses the joiner's local rings.
+Live reduction and [join replay](joins.md#in-the-runtime) both check
+the committed readable history against `M + d + C + catchup * tau +
+50 ms - E_up`. The check uses the margin in force, the input offset,
+the compute and catch-up budgets, a 50 ms reserve and the upstream's
+signed earliest commit (zero if unknown). Only the first start exits
+with `history_short`. A later shortfall makes that input absent until
+it fits again. The other inputs keep running.
 
 The committed observations and clock verdicts are part of the state
 snapshot.

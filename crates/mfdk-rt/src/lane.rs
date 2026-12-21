@@ -1519,14 +1519,22 @@ impl Replayed<'_, '_, '_, '_> {
     /// reader as its first read would; an input whose flow does not open
     /// is left out, as each of its reads fails at once.
     pub fn reach(&mut self, window: impl Fn(&InputSpec) -> u64) -> u64 {
+        self.reach_by(|_, spec, ns| ns.map_or(u64::MAX, |ns| ns.saturating_sub(window(spec))))
+    }
+
+    /// The least usable span across the inputs, given each input's position,
+    /// spec and readable span in nanoseconds when its ring opens.
+    pub fn reach_by(&mut self, usable: impl Fn(usize, &InputSpec, Option<u64>) -> u64) -> u64 {
         let mut reach = u64::MAX;
         for input in 0..self.inputs.0.len() {
             self.open(input);
             let i = &self.inputs.0[input];
-            if let Some(depth) = i.reader.as_ref().and_then(Reader::depth) {
-                let ns = crate::schedule::tick_ns(i.spec.rate, depth).unwrap_or(u64::MAX);
-                reach = reach.min(ns.saturating_sub(window(&i.spec)));
-            }
+            let ns = i
+                .reader
+                .as_ref()
+                .and_then(Reader::depth)
+                .and_then(|depth| crate::schedule::tick_ns(i.spec.rate, depth));
+            reach = reach.min(usable(input, &i.spec, ns));
         }
         reach
     }

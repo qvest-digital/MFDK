@@ -106,8 +106,15 @@ sequenceDiagram
   held back fails the attempt. Its product state is its own and is
   dropped at the hand-off: only the signal state moves. Until then the
   joiner reports its state not built.
-- **History.** Replay uses the time left in the joiner's local
-  input rings after its read window. See [the runtime](#in-the-runtime).
+- **History.** Before the first read and at each replay tick, the
+  joiner applies the [committed input state](verification.md#inputs)
+  in force at that tick. A short input takes its declared fill and
+  consumes no history. For each live input the joiner takes the
+  shorter of the committed history and the local ring span when both
+  are known, or whichever is known. It subtracts the read window
+  (the fit requirement without the 50 ms reserve, floored at zero).
+  The least time left bounds replay. With no known live span the
+  budget has no history bound.
 - **Speed.** `Budget::judge` judges the replay from its eighth tick and
   50 ms of input on. At its measured speed it must catch up while the
   first inputs it read stay in the history less the read window:
@@ -352,15 +359,6 @@ flowchart LR
   digest it does not carry, exits the process with that error's code,
   78, as a start on the same store does. A core refused for good leaves
   the replica running unbuilt.
-- **History.** Engines report history for [live inputs](verification.md#inputs).
-  A short committed history makes that input absent. The runtime does
-  not call `Observed::join_history` to refuse a join. It bounds replay
-  by the least span an open local input ring
-  holds, `grainCount - 1` grains or half the samples, at the rate the
-  input reads at, less its read window `(catchup + 2) tau + M + |d|` at
-  the set's M in force.
-  An input whose flow does not open bounds nothing, and with no inputs
-  the history has no bound.
 
 ## What a snapshot carries
 

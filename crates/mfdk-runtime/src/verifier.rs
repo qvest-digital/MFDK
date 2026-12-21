@@ -178,9 +178,17 @@ impl<'d, 'l, M: IndexMath> Verifier<'d, 'l, M> {
     }
 
     /// Hands `record` the hash of each unit tick `tick`, committed,
-    /// completes on each output. The runtime applies no log entry to a
-    /// tick's params, so every record's entry fingerprint is 0.
-    pub fn committed(&mut self, tick: u64, mut record: impl FnMut(UnitRecord)) {
+    /// completes on each output, for a tick that applied no commands.
+    pub fn committed(&mut self, tick: u64, record: impl FnMut(UnitRecord)) {
+        self.committed_with(tick, 0, record);
+    }
+
+    pub(crate) fn committed_with(
+        &mut self,
+        tick: u64,
+        fingerprint: u64,
+        mut record: impl FnMut(UnitRecord),
+    ) {
         self.committed.insert(tick);
         for (output, reader, hashed, foreign) in &self.outputs {
             if foreign.load(Ordering::Acquire) {
@@ -191,7 +199,7 @@ impl<'d, 'l, M: IndexMath> Verifier<'d, 'l, M> {
                     output: *output,
                     unit,
                     hash,
-                    fingerprint: 0,
+                    fingerprint,
                     whole,
                 })
             };
@@ -280,6 +288,18 @@ impl Shadow {
         whole_second: bool,
         output: usize,
         content: Content<'_>,
+        record: impl FnMut(UnitRecord),
+    ) {
+        self.unit_with(tick, 0, whole_second, output, content, record);
+    }
+
+    pub(crate) fn unit_with(
+        &mut self,
+        tick: u64,
+        fingerprint: u64,
+        whole_second: bool,
+        output: usize,
+        content: Content<'_>,
         mut record: impl FnMut(UnitRecord),
     ) {
         let Some(hashed) = self.hashed.get(output).copied().flatten() else {
@@ -289,7 +309,7 @@ impl Shadow {
             output: output as u16,
             unit,
             hash,
-            fingerprint: 0,
+            fingerprint,
             whole,
         };
         match content {
@@ -503,7 +523,7 @@ mod tests {
 
     fn records(v: &mut Verifier<'_, '_, Mxl<'_>>, tick: u64) -> Vec<UnitRecord> {
         let mut records = Vec::new();
-        v.committed(tick, |r| records.push(r));
+        v.committed_with(tick, 37, |r| records.push(r));
         records
     }
 
@@ -602,14 +622,14 @@ mod tests {
                 unit: tick,
                 hash: verify::video(SEED, tick, whole, &head(tick, grain.len()), &grain, 256, 4)
                     .unwrap(),
-                fingerprint: 0,
+                fingerprint: 37,
                 whole,
             },
             UnitRecord {
                 output: 1,
                 unit: tick,
                 hash: verify::data(&head(tick, slot.len()), &slot, 16),
-                fingerprint: 0,
+                fingerprint: 37,
                 whole: true,
             },
         ];
@@ -620,7 +640,7 @@ mod tests {
         let mut shadowed = Vec::new();
         for (output, payload) in [(0, &grain), (1, &slot)] {
             let content = Content::Grain(payload);
-            shadow.unit(tick, whole, output, content, |r| shadowed.push(r));
+            shadow.unit_with(tick, 37, whole, output, content, |r| shadowed.push(r));
         }
         assert_eq!(shadowed, want);
         assert_eq!(records(&mut v, first + 2), []);
@@ -640,7 +660,9 @@ mod tests {
         );
         let mut shadow = Shadow::new(full.iter().map(|o| o.hashed).collect(), SEED, rate);
         let mut shadowed = Vec::new();
-        shadow.unit(tick, false, 0, Content::Grain(&grain), |r| shadowed.push(r));
+        shadow.unit_with(tick, 37, false, 0, Content::Grain(&grain), |r| {
+            shadowed.push(r)
+        });
         assert_eq!(shadowed, recorded);
     }
 
@@ -668,7 +690,7 @@ mod tests {
             output: 0,
             unit: tick,
             hash: hash.unwrap(),
-            fingerprint: 0,
+            fingerprint: 37,
             whole,
         };
         assert_eq!(records(&mut v, tick), [want]);
@@ -777,7 +799,7 @@ mod tests {
             output: 0,
             unit: page,
             hash: verify::audio(&channels).unwrap(),
-            fingerprint: 0,
+            fingerprint: 37,
             whole: true,
         };
         assert_eq!(records(&mut v, first + 2), [want]);
@@ -794,7 +816,7 @@ mod tests {
                 bytes: &bytes,
                 channels: 2,
             };
-            shadow.unit(tick, false, 0, content, |r| shadowed.push(r));
+            shadow.unit_with(tick, 37, false, 0, content, |r| shadowed.push(r));
         }
         assert_eq!(shadowed, [want]);
         // Page 1 starts in tick 2 and ends in tick 4; tick 3 was withheld.
