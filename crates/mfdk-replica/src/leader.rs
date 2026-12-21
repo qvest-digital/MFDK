@@ -27,7 +27,7 @@ use crate::baseline::{Current, Naming, Splice};
 use crate::contact::Contact;
 use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
 use crate::entry::{
-    Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, Late, Stamp,
+    Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS12, Late, Stamp,
     Verdict, Void, When,
 };
 use crate::observe::{Liveness, Observed};
@@ -315,8 +315,11 @@ impl Leader {
             } else {
                 (stamp.apply_at, index, position)
             };
-            // A cancel takes no room: it frees its target's.
-            if envelope.name != CANCEL && !admission.has_room(e, &slot, &envelope) {
+            // A cancel takes no room, as it frees its target's, and an
+            // IS-12 write none, as it is never pending.
+            if ![CANCEL, IS12].contains(&&*envelope.name)
+                && !admission.has_room(e, &slot, &envelope)
+            {
                 turn.refused.push((envelope.id, Refused::ScheduleFull));
                 continue;
             }
@@ -1620,6 +1623,31 @@ mod tests {
         assert!(commands[0].1.apply_at >= floor && floor > NOW);
     }
 
+    // A build without IS-12 announces no IS-12 digest, so while it is a
+    // voter an IS-12 write is refused and never reaches the log it could
+    // not apply.
+    #[test]
+    fn an_is12_write_waits_for_every_voter_to_announce_it() {
+        use crate::entry::is12_digest;
+        let mut l = leader();
+        let mut c = contact();
+        let a = Admission::default();
+        let write = |id| {
+            let mut e = envelope(id, None, NOW, 0);
+            (e.name, e.digest) = (IS12.into(), is12_digest());
+            e
+        };
+        let new = [(IS12.to_owned(), is12_digest())];
+        l.receive(write(1)).unwrap();
+        let turn = l.turn(&Harness, &mut c, &a, &[&new, &[]], 1, 5, NOW);
+        assert!(turn.entries.is_empty());
+        assert_eq!(turn.refused, [(CommandId([1; 16]), Refused::NotEnabled)]);
+        l.receive(write(2)).unwrap();
+        let turn = l.turn(&Harness, &mut c, &a, &[&new, &new], 1, 5, NOW);
+        assert_eq!(turn.entries[0].body, Body::EnableCommands(new.to_vec()));
+        assert!(matches!(&turn.entries[1].body, Body::Commands(w) if w[0].0.name == IS12));
+    }
+
     /// A contact that stored a `Restart` starting at `start`, and an
     /// admission that enables `cut`.
     fn restarted(start: u64) -> (Contact, Admission) {
@@ -1867,7 +1895,8 @@ mod tests {
 
     // A cancel whose arguments are not a command id never reaches the log.
     // A full set still takes a cancel, which frees room, while it refuses
-    // a command `schedule_full`.
+    // a command `schedule_full`. It also takes an IS-12 write, which is
+    // never pending.
     #[test]
     fn a_full_set_takes_a_cancel_and_a_malformed_one_is_refused() {
         let mut l = leader();
@@ -1911,14 +1940,22 @@ mod tests {
         assert_eq!(l.receive(cancel(vec![2; 3])), Err(Refused::Malformed));
         l.receive(envelope(101, None, NOW, 0)).unwrap();
         l.receive(cancel(vec![2; 16])).unwrap();
-        let turn = l.turn(&Harness, &mut c, &a, &[&cut()], 1, index, NOW);
+        let mut write = envelope(102, None, NOW, 0);
+        (write.name, write.digest) = (IS12.into(), crate::entry::is12_digest());
+        l.receive(write).unwrap();
+        let mut all = cut();
+        all.push((IS12.to_owned(), crate::entry::is12_digest()));
+        let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, index, NOW);
         let refused = (CommandId([101; 16]), Refused::ScheduleFull);
         assert_eq!(turn.refused, [refused]);
         let stamped = turn.entries.iter().flat_map(|e| match &e.body {
             Body::Commands(commands) => commands.iter().map(|(e, _)| e.id).collect(),
             _ => Vec::new(),
         });
-        assert_eq!(stamped.collect::<Vec<_>>(), [CommandId([100; 16])]);
+        assert_eq!(
+            stamped.collect::<Vec<_>>(),
+            [CommandId([100; 16]), CommandId([102; 16])]
+        );
     }
 
     // The leader decides a late command by its declaration. One that

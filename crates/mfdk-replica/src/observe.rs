@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
 use crate::contact::Timing;
-use crate::entry::{Body, Verdict};
+use crate::entry::{Body, Is12, Verdict, size};
 use crate::report::InputRecord;
 
 const MS: u64 = 1_000_000;
@@ -38,6 +38,13 @@ pub const COMMIT_NS: u64 = 4 * MS;
 /// The resync budget R a joining voter's input history must cover on top
 /// of its read window.
 pub const RESYNC_NS: u64 = 50 * MS;
+
+/// The most bytes of JSON one IS-12 property value takes.
+pub const VALUE_BYTES: usize = 1 << 10;
+
+/// The most bytes the IS-12 values and counter resets encode to, their
+/// role paths included.
+pub const PROPERTY_BYTES: usize = 32 << 10;
 
 /// The longest hold D.
 pub const MAX_D_NS: u64 = 10 * MS;
@@ -528,6 +535,13 @@ pub struct Observed {
     /// records it or a second registrar is named, which may succeed one
     /// that registered without recording it, so it heartbeats first.
     pub registered: Option<Vec<(String, String, String)>>,
+    /// The IS-12 property values written, by the object's role path, the
+    /// property's level and its index, as JSON. With `resets` they encode
+    /// to at most [`PROPERTY_BYTES`].
+    pub properties: BTreeMap<(Vec<String>, u16, u16), String>,
+    /// The stamp E of the entry that last reset each IS-12 monitor's
+    /// counters, by its role path.
+    pub resets: BTreeMap<Vec<String>, u64>,
 }
 
 /// A lane's build on its followed inputs: the apply point of the entry
@@ -557,6 +571,50 @@ fn at<T>(schedule: &[(u64, T)], t: u64) -> Option<&T> {
 }
 
 impl Observed {
+    /// Applies the IS-12 write in `args` of an entry stamped `e_ns`, and
+    /// says whether it changed what is held. A write past [`VALUE_BYTES`]
+    /// or [`PROPERTY_BYTES`] is refused with its code and changes nothing.
+    /// Whether the object exists is not asked: engines of two releases
+    /// hold two models.
+    pub fn is12(&mut self, args: &[u8], e_ns: u64) -> Result<bool, &'static str> {
+        match postcard::from_bytes(args).map_err(|_| "malformed")? {
+            Is12::Set {
+                path,
+                property: (level, index),
+                value,
+            } => {
+                if value.len() > VALUE_BYTES {
+                    return Err("too_large");
+                }
+                let key = (path, level, index);
+                let old = self.properties.insert(key.clone(), value);
+                if self.is12_full() {
+                    match old {
+                        Some(old) => self.properties.insert(key, old),
+                        None => self.properties.remove(&key),
+                    };
+                    return Err("too_large");
+                }
+                Ok(old.as_ref() != self.properties.get(&key))
+            }
+            Is12::Reset { path } => {
+                let old = self.resets.insert(path.clone(), e_ns);
+                if self.is12_full() {
+                    match old {
+                        Some(old) => self.resets.insert(path, old),
+                        None => self.resets.remove(&path),
+                    };
+                    return Err("too_large");
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn is12_full(&self) -> bool {
+        size(&(&self.properties, &self.resets)) > PROPERTY_BYTES
+    }
+
     /// Records the registrar a `Registrar` entry stamped `e_ns` names.
     /// Its stamp is raised past the previous registrar's, so the
     /// documents' versions never go back across a takeover.
@@ -924,6 +982,42 @@ mod tests {
     };
     /// The raise allowance.
     const Y: u64 = 10 * MS;
+
+    // The values, resets and their paths together stay within the bound,
+    // whatever is written: a write past it is refused and leaves what was
+    // held, a new object's and a longer value's alike, while one that
+    // shrinks a value is taken and makes room.
+    #[test]
+    fn is12_writes_stay_within_their_bound() {
+        let mut o = Observed::default();
+        let path = |i: usize| vec!["root".to_owned(), format!("worker-{i:04}")];
+        let set = |i, n: usize| {
+            postcard::to_stdvec(&Is12::Set {
+                path: path(i),
+                property: (1, 6),
+                value: "1".repeat(n),
+            })
+            .unwrap()
+        };
+        let reset = |i| postcard::to_stdvec(&Is12::Reset { path: path(i) }).unwrap();
+        let held = (0..1000)
+            .take_while(|i| o.is12(&set(*i, 500), 1).is_ok())
+            .count();
+        let resets = (0..1000)
+            .take_while(|i| o.is12(&reset(*i), 1).is_ok())
+            .count();
+        assert!(held > 50 && resets > 0, "{held} {resets}");
+        assert!(size(&(&o.properties, &o.resets)) <= PROPERTY_BYTES);
+        let full = o.clone();
+        assert_eq!(o.is12(&set(held, 500), 2), Err("too_large"));
+        assert_eq!(o.is12(&set(0, VALUE_BYTES), 2), Err("too_large"));
+        assert_eq!(o.is12(&reset(resets), 2), Err("too_large"));
+        assert_eq!(o.is12(&reset(resets)[..3], 2), Err("malformed"));
+        assert_eq!(o, full);
+        assert_eq!(o.is12(&set(0, 1), 2), Ok(true));
+        assert_eq!(o.is12(&set(0, 1), 2), Ok(false));
+        assert_eq!(o.is12(&reset(resets), 2), Ok(true));
+    }
 
     // At the floor M + D + w is 4 + 10 + 8 = 22 ms, so the allowance lets
     // it reach 32 ms. A raise past that enters up to it, w first: the set
