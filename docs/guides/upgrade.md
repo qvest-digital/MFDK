@@ -11,6 +11,21 @@ Step 6 also takes the shell function `mfdk_bless` that
 [Check the golden rows](first-function.md#3-check-the-golden-rows)
 defines.
 
+## Release updates
+
+For an older scaffold, append `"github>qvest-digital/MFDK:mfdk"` to
+`extends` in `renovate.json`. Append the current version as a comment
+like ` # v1.2.3` to the `mfdk` git dependency line in `Cargo.toml` and
+the `function-release.yml` call in `.github/workflows/release.yml`.
+Keep the full commit on each line. Without the comments a bare commit
+has no release to follow.
+
+On a `deps(mfdk)` branch, verify both commits against the new tag and
+check the [image defaults](../reference/images.md#release). Keep those
+edits, run `cargo update -p mfdk` in the function with the new builder
+and review `Cargo.lock`. Carry over template changes, sync the skills
+and run the checks below. For a manual move, start at step 1.
+
 ## What names the commit
 
 `mfdk new` pins the commit its own binary was built from, and writes
@@ -225,7 +240,7 @@ stayed the same. Let cargo update the lock file.
 
 ```sh
 cd ../functions/demo
-sed -i "/^mfdk = /s/$old/$new/g" Cargo.toml
+sed -i "/^mfdk = /{ s/$old/$new/g; s/ # v.*$/ # v$version/; }" Cargo.toml
 cargo update -p mfdk
 ```
 

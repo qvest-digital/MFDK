@@ -175,7 +175,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@0123456789abcdef0123456789abcdef01234567
+    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@0123456789abcdef0123456789abcdef01234567 # v0.0.0
     with:
       builder: ${{ vars.MFDK_BUILDER }}
       runtime: ${{ vars.MFDK_RUNTIME }}
@@ -225,7 +225,7 @@ publish.workspace = true
 
 [dependencies]
 compute = { package = "demo-fn-compute", path = "compute" }
-mfdk = { git = "https://github.com/qvest-digital/MFDK", rev = "0123456789abcdef0123456789abcdef01234567" }
+mfdk = { git = "https://github.com/qvest-digital/MFDK", rev = "0123456789abcdef0123456789abcdef01234567" } # v0.0.0
 
 [profile.release]
 strip = "symbols"
@@ -485,7 +485,7 @@ mod tests {
 ==> renovate.json <==
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", ":semanticCommits"]
+  "extends": ["config:recommended", ":semanticCommits", "github>qvest-digital/MFDK:mfdk"]
 }
 ==> rust-toolchain.toml <==
 [toolchain]

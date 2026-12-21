@@ -1,0 +1,48 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "customManagers": [
+    {
+      "description": "Follow release tags for the pinned Cargo commit.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": [
+        "\nmfdk = \\{ git = \"https://github\\.com/qvest-digital/MFDK\", rev = \"(?<currentDigest>[0-9a-f]{40})\" \\} # (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "depNameTemplate": "qvest-digital/MFDK",
+      "datasourceTemplate": "github-tags",
+      "autoReplaceStringTemplate": "\nmfdk = { git = \"https://github.com/qvest-digital/MFDK\", rev = \"{{newDigest}}\" } # {{newValue}}"
+    },
+    {
+      "description": "Read both builder defaults inside CI expressions.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["'(?<depName>ghcr\\.io/qvest-digital/mfdk-builder):(?<currentValue>[^']+)'"],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Never advance a Cargo commit to the tip of a branch.",
+      "matchManagers": ["cargo"],
+      "matchDatasources": ["git-refs"],
+      "matchPackageNames": ["https://github.com/qvest-digital/MFDK"],
+      "enabled": false
+    },
+    {
+      "matchDatasources": ["github-tags", "docker"],
+      "matchPackageNames": ["qvest-digital/MFDK", "ghcr.io/qvest-digital/mfdk-builder", "ghcr.io/qvest-digital/mfdk-runtime"],
+      "allowedVersions": "/^v?[0-9]+\\.[0-9]+\\.[0-9]+$/",
+      "groupName": "mfdk",
+      "semanticCommits": "enabled",
+      "semanticCommitType": "deps",
+      "semanticCommitScope": "mfdk",
+      "separateMajorMinor": false
+    },
+    {
+      "description": "A development commit can share a version with a release.",
+      "matchPackageNames": ["qvest-digital/MFDK"],
+      "matchUpdateTypes": ["digest"],
+      "enabled": false
+    }
+  ]
+}

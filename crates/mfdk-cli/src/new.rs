@@ -471,6 +471,24 @@ mod tests {
         assert!(main.contains("demo_fn::Counter"), "{main}");
     }
 
+    #[test]
+    fn release_updates_keep_both_commit_pins_and_their_version_hints() {
+        let mut pin = pin();
+        pin.version = "1.2.3".into();
+        let files = render("demo", &pin);
+        let text = |path: &str| &files.iter().find(|(p, _)| *p == path).unwrap().1;
+        let config: serde_json::Value = serde_json::from_str(text("renovate.json")).unwrap();
+        assert_eq!(
+            config["extends"].as_array().unwrap().last().unwrap(),
+            "github>qvest-digital/MFDK:mfdk"
+        );
+        assert!(text("Cargo.toml").contains(&format!("rev = {:?} }} # v1.2.3", pin.rev)));
+        assert!(
+            text(".github/workflows/release.yml")
+                .contains(&format!("function-release.yml@{} # v1.2.3", pin.rev))
+        );
+    }
+
     // A binary built with MFDK_SOURCE_REV pins the MFDK by git at that
     // commit, which the scaffold's Cargo.toml takes; one built without it
     // needs a checkout.
