@@ -17,7 +17,7 @@ tests:
       - failedTemplate: {errorPattern: "holdMs"}
   - it: takes a write-ahead up to the domain's declared maximum
     set: {timing: {aheadMs: 5}}
-    documentSelector: {path: kind, value: ConfigMap}
+    documentSelector: {path: metadata.name, value: r-config}
     asserts:
       - matchRegex: {path: 'data["parameters.json"]', pattern: '"aheadMs":5'}
   - it: refuses a write-ahead past the domain's declared maximum
