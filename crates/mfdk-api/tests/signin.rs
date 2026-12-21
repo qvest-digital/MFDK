@@ -345,6 +345,22 @@ async fn a_session_past_renew_by_is_renewed_with_the_role_held_now() {
     assert!(set(&again)[SESSION_COOKIE].1.contains("Max-Age=0"));
 }
 
+// Two tabs renew one session with the same refresh token. The issuer
+// refuses the second, which must not clear the cookie the first renewed.
+#[tokio::test]
+async fn a_refused_renewal_keeps_a_session_that_has_not_expired() {
+    let ti = TestIssuer::start().await;
+    let a = replica(&ti);
+    ti.set_lifetime(30);
+    let session = sign_in(&ti, &a).await;
+    let first = get(&a, "/auth/session", &[&session]).await;
+    assert!(set(&first).contains_key(SESSION_COOKIE), "renewed");
+    let second = get(&a, "/auth/session", &[&session]).await;
+    assert_eq!(second.status(), 200);
+    assert!(!set(&second).contains_key(SESSION_COOKIE));
+    assert_eq!(body(second).await["sub"], "u1");
+}
+
 // A session reports renewBy a minute before its ID token expires and
 // renews from then on, so a browser whose clock runs behind still
 // renews before its requests are refused.

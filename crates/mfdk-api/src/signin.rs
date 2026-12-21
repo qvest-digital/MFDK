@@ -537,6 +537,9 @@ impl SignIn {
                     };
                     cookies.push(c);
                 }
+                // Another tab may have spent the refresh token and hold the
+                // renewed cookie, which clearing would end too.
+                Err(Exchange::Refused(_)) if now < inner_exp => {}
                 Err(Exchange::Refused(e) | Exchange::Unreachable(e)) => {
                     return refused(&format!("the session was not renewed: {e}"), &clear);
                 }

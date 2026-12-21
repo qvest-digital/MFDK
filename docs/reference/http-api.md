@@ -573,13 +573,16 @@ nothing but letters, digits and `._~!$&'()*+,;=:@/%?#-`, decoded.
 The role comes from the access token. A session serves requests until
 its ID token expires. `renewBy` lies 60 s before that, when the session
 holds a refresh token; from then `GET /auth/session` renews it with the
-refresh token and the role the issuer holds now. While the issuer
-cannot be reached, it answers 200 and the session serves requests for
-15 minutes past the expiry. A session ends by the issuer's refresh
-lifetime, else 12 h, and at most 7 days after sign-in; a cookie above
-3800 bytes drops its refresh token and lasts 8 h. A replica remembers
-65536 sessions signed out on it; another replica stops a signed-out
-session at its next renewal.
+refresh token and the role the issuer holds now. While the issuer cannot
+be reached, it answers 200 and the session serves requests for 15
+minutes past the expiry. A renewal the issuer refuses, as when another
+tab already used the refresh token, answers 200 with the session as it
+stands before the expiry, and ends the session after it. A session ends
+by the issuer's refresh lifetime, else 12 h, and at most 7 days after
+sign-in; a cookie above 3800 bytes drops its refresh token and lasts 8
+h. A replica remembers 65536 sessions signed out on it; another replica
+stops a signed-out session once its renewal fails and its ID token
+expired.
 
 A request by cookie that changes state needs an `Origin` equal to the
 public origin, or `Sec-Fetch-Site: same-origin`.
