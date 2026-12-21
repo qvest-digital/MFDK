@@ -521,7 +521,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         receive_reports(shared, &mut contact, inboxes, &mut frame[..], now);
         let epoch = shared.epochs.header();
-        contact.period(now, |to, report| {
+        contact.exchange_period(now, epoch == crate::wire::NO_EPOCH, |to, report| {
             if let Some(slot) = outboxes.iter().find(|s| s.peer() == to) {
                 slot.encode(report, epoch);
             }
@@ -728,6 +728,43 @@ fn peer_ids(inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot>]) -> Ids {
     heard
 }
 
+fn take_report(
+    contact: &mut Contact,
+    frame: &[u8],
+    group: Option<u64>,
+    node: NodeId,
+    slot: &str,
+    at: u64,
+    now: u64,
+) -> Option<Latest> {
+    let report = decode(frame).ok()?;
+    if report.from != node {
+        return None;
+    }
+    contact.name(node, slot);
+    // Admission can precede a change of epoch while the frame waits
+    // in the inbox. Only the current log supplies fence evidence.
+    // A vote can set the header before the first log entry. The
+    // sender reports its group only once it has a log or snapshot.
+    if group.is_some()
+        && crate::report::epoch(frame) == group
+        && report.standing.group_epoch == group
+        && !report.config.sets.is_empty()
+    {
+        contact.fold(&report, at, now);
+    } else {
+        contact.hear_restart(&report, at);
+    }
+    Some(Latest {
+        node,
+        standing: report.standing,
+        echoes: report.echo.map(|e| e.seq),
+        names: report.names,
+        config: report.config.id,
+        at,
+    })
+}
+
 fn receive_reports(
     shared: &Shared,
     contact: &mut Contact,
@@ -741,28 +778,317 @@ fn receive_reports(
         // names, so an older incarnation accepted after the live one
         // leaves the live one's reports counted.
         if let Some((len, at, node)) = slot.take(frame)
-            && let Ok(report) = decode(&frame[..len])
-            && report.from == node
-        {
-            contact.name(report.from, &slot.name);
-            contact.fold(&report, at, now);
-            *latest = Some(Latest {
-                node: report.from,
-                standing: report.standing,
-                echoes: report.echo.map(|e| e.seq),
-                names: report.names,
-                config: report.config.id,
+            && let Some(l) = take_report(
+                contact,
+                &frame[..len],
+                shared.epochs.group(),
+                node,
+                &slot.name,
                 at,
-            });
+                now,
+            )
+        {
+            *latest = Some(l);
         }
         // A peer held silent broke contact as one whose stream ended;
         // a report from before its contact last broke no longer counts.
-        if latest.is_some_and(|l| contact.silent(l.node, now)) {
+        if latest.is_some_and(|l| l.at + contact.timing(now).silence() <= now) {
             slot.broke_at.fetch_max(now, Ordering::AcqRel);
         }
         let broke_at = slot.broke_at.load(Ordering::Acquire);
         if latest.is_some_and(|l| l.at <= broke_at) {
             *latest = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contact::Timing;
+    use crate::report::Listed;
+    use openraft::CommittedLeaderId;
+
+    const MS: u64 = 1_000_000;
+    const TIMING: Timing = Timing {
+        w: 20 * MS,
+        g: MS,
+        d: 10 * MS,
+        m: 0,
+        cap: 80 * MS,
+    };
+
+    fn id(index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(1, 1), index)
+    }
+
+    fn config(ids: &[NodeId]) -> Config {
+        let mut config = Config::default();
+        config
+            .sets
+            .push(heapless::Vec::from_slice(ids).unwrap())
+            .unwrap();
+        config
+    }
+
+    fn receive(c: &mut Contact, report: &Report, group: Option<u64>, at: u64) -> Latest {
+        let mut frame = [0; MAX_REPORT];
+        let len = encode(report, 7, &mut frame).unwrap();
+        take_report(c, &frame[..len], group, report.from, "peer", at, at).unwrap()
+    }
+
+    fn standing(group_epoch: Option<u64>) -> Standing {
+        Standing {
+            group_epoch,
+            ..Standing::default()
+        }
+    }
+
+    fn pair() -> (Contact, Contact) {
+        let mut a = Contact::new(1, Role::Engine, TIMING);
+        a.set_config(config(&[1, 2, 3]), &[]);
+        a.set_standing(standing(Some(7)));
+        let mut b = Contact::new(2, Role::Engine, TIMING);
+        b.set_booking(&[1]);
+        a.period(92 * MS, |to, r| {
+            if to == 2 {
+                receive(&mut b, r, Some(7), 93 * MS);
+            }
+        });
+        (a, b)
+    }
+
+    fn quorum(c: &Contact) -> (bool, bool) {
+        (
+            c.majority_contact(96 * MS),
+            c.passed(100 * MS, 105 * MS, 110 * MS, 110 * MS),
+        )
+    }
+
+    #[test]
+    fn holding_an_epoch_before_the_first_entry_only_answers_restart() {
+        let (mut a, mut b) = pair();
+        b.exchange_period(94 * MS, false, |_, r| {
+            let heard = receive(&mut a, r, Some(7), 95 * MS);
+            assert_eq!(heard.echoes, Some(a.seq()));
+        });
+        assert_eq!(quorum(&a), (false, false));
+        b.set_config(config(&[1, 2, 3]), &[]);
+        b.set_standing(standing(Some(7)));
+        b.took_state();
+        assert!(b.shadow());
+        b.period(95 * MS, |to, r| {
+            if to == 1 {
+                receive(&mut a, r, Some(7), 96 * MS);
+            }
+        });
+        assert_eq!(quorum(&a), (true, true));
+    }
+
+    #[test]
+    fn an_echo_needs_the_senders_group_and_voting_configuration() {
+        for (group, ids) in [
+            (None, &[1, 2, 3][..]),
+            (Some(8), &[1, 2, 3]),
+            (Some(7), &[]),
+            (Some(7), &[1, 3]),
+        ] {
+            let (mut a, mut b) = pair();
+            b.set_standing(standing(group));
+            if !ids.is_empty() {
+                b.set_config(config(ids), &[2]);
+            }
+            b.period(94 * MS, |to, r| {
+                if to == 1 {
+                    receive(&mut a, r, Some(7), 95 * MS);
+                }
+            });
+            assert_eq!(quorum(&a), (false, false), "{group:?} {ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_restart_answer_cannot_reuse_the_previous_process_echo() {
+        let (mut a, mut b) = pair();
+        b.set_config(config(&[1, 2, 3]), &[]);
+        b.set_standing(standing(Some(7)));
+        b.period(94 * MS, |to, r| {
+            if to == 1 {
+                receive(&mut a, r, Some(7), 95 * MS);
+            }
+        });
+        assert_eq!(quorum(&a), (true, true));
+        b.set_standing(standing(None));
+        b.period(96 * MS, |to, r| {
+            if to == 1 {
+                receive(&mut a, r, Some(7), 96 * MS);
+            }
+        });
+        assert_eq!(quorum(&a), (false, false));
+    }
+
+    #[test]
+    fn a_majority_of_the_old_set_alone_cannot_reopen_the_gate() {
+        let (mut a, mut b) = pair();
+        let mut joint = config(&[1, 2, 3]);
+        joint
+            .sets
+            .push(heapless::Vec::from_slice(&[1, 2, 3, 4, 5]).unwrap())
+            .unwrap();
+        b.set_config(joint, &[]);
+        b.set_standing(standing(Some(7)));
+        b.period(94 * MS, |to, r| {
+            if to == 1 {
+                receive(&mut a, r, Some(7), 95 * MS);
+            }
+        });
+        assert_eq!(quorum(&a), (false, false));
+    }
+
+    #[test]
+    fn one_way_reports_cannot_restore_majority_contact() {
+        let (mut a, mut b) = pair();
+        b.set_config(config(&[1, 2, 3]), &[]);
+        b.set_standing(standing(Some(7)));
+        b.period(94 * MS, |to, r| {
+            if to == 1 {
+                let mut r = r.clone();
+                r.echo = None;
+                receive(&mut a, &r, Some(7), 95 * MS);
+            }
+        });
+        assert_eq!(quorum(&a), (false, false));
+        b.period(120 * MS, |to, r| {
+            if to == 1 {
+                receive(&mut a, r, Some(7), 121 * MS);
+            }
+        });
+        assert!(!a.majority_contact(121 * MS));
+    }
+
+    #[test]
+    fn only_an_echo_with_its_listings_can_pass_the_fence() {
+        let mut learner = Contact::new(2, Role::Engine, TIMING);
+        learner.set_booking(&[1, 3]);
+        let mut voters = [1, 3].map(|v| {
+            let mut c = Contact::new(v, Role::Engine, TIMING);
+            c.set_config(config(&[1, 3, 4]), &[2]);
+            c.set_standing(standing(Some(7)));
+            c.committed(id(24), 100 * MS, None, 70 * MS);
+            c
+        });
+        learner.period(92 * MS, |to, r| {
+            voters[usize::from(to == 3)].fold(r, 93 * MS, 93 * MS)
+        });
+        for voter in &mut voters {
+            voter.period(94 * MS, |to, r| {
+                if to == 2 {
+                    assert_eq!(r.listed[0].log_id, id(24));
+                    let latest = receive(&mut learner, r, None, 95 * MS);
+                    assert_eq!(latest.echoes, Some(learner.seq()));
+                }
+            });
+        }
+        learner.set_config(config(&[1, 3, 4]), &[2]);
+        learner.note_commit(id(23));
+        let passes = |c: &Contact| c.passed(100 * MS, 105 * MS, 110 * MS, 110 * MS);
+        assert!(!passes(&learner));
+        assert!(!learner.majority_contact(110 * MS));
+        learner.period(96 * MS, |to, r| {
+            if to != 4 {
+                voters[usize::from(to == 3)].fold(r, 97 * MS, 97 * MS)
+            }
+        });
+        for voter in &mut voters {
+            voter.period(98 * MS, |to, r| {
+                if to == 2 {
+                    receive(&mut learner, r, Some(7), 99 * MS);
+                }
+            });
+        }
+        assert!(passes(&learner));
+        assert_ne!(learner.unresolved_digest(100 * MS, 110 * MS), 0);
+    }
+
+    #[test]
+    fn a_fresh_peers_report_serves_restart_and_config_checks_only() {
+        let mut c = Contact::new(2, Role::Engine, TIMING);
+        c.set_booking(&[1]);
+        c.set_config_hash([1; 32]);
+        let mut r = Report {
+            from: 1,
+            seq: 9,
+            ..Report::default()
+        };
+        r.own.config_hash = Some([2; 32]);
+        let mut frame = [0; MAX_REPORT];
+        let len = encode(&r, crate::wire::NO_EPOCH, &mut frame).unwrap();
+        take_report(&mut c, &frame[..len], None, 1, "peer", MS, MS).unwrap();
+        assert!(c.other_config(1));
+        assert!(!c.swappable(1));
+        let mut echo = None;
+        c.exchange_period(2 * MS, true, |_, r| echo = r.echo);
+        assert_eq!(echo.unwrap().seq, 9);
+        c.set_config(config(&[1, 2]), &[]);
+        take_report(&mut c, &frame[..len], Some(7), 1, "peer", 3 * MS, 3 * MS).unwrap();
+        assert!(!c.majority_contact(3 * MS));
+        c.period(4 * MS, |_, r| assert!(r.echo.is_none()));
+    }
+
+    #[test]
+    fn a_silent_peers_commit_counts_only_in_its_group() {
+        let old = Report {
+            from: 1,
+            seq: 1,
+            committed: Some(id(24)),
+            standing: standing(Some(7)),
+            config: config(&[1, 2, 3]),
+            ..Report::default()
+        };
+        for group in [None, Some(8), Some(7)] {
+            let mut c = Contact::new(2, Role::Engine, TIMING);
+            c.set_booking(&[1, 3]);
+            receive(&mut c, &old, group, MS);
+            c.set_config(config(&[1, 2, 3]), &[]);
+            c.note_commit(id(23));
+            let peer = Report {
+                from: 3,
+                seq: 1,
+                committed: Some(id(23)),
+                ..Report::default()
+            };
+            c.fold(&peer, 50 * MS, 50 * MS);
+            assert!(c.silent(1, 50 * MS));
+            assert_eq!(
+                c.known_commit(),
+                Some(id(if group == Some(7) { 24 } else { 23 }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_fresh_voter_hears_the_old_group_without_inheriting_its_log() {
+        let mut old = Report {
+            from: 1,
+            seq: 1,
+            ..Report::default()
+        };
+        old.standing.group_epoch = Some(7);
+        old.config = config(&[1, 2, 3]);
+        old.unlisted_min = Some(120);
+        old.listed
+            .push(Listed {
+                log_id: id(24),
+                apply_ns: 100,
+            })
+            .unwrap();
+        for group in [None, Some(8)] {
+            let mut c = Contact::new(2, Role::Engine, TIMING);
+            c.set_booking(&[1]);
+            assert_eq!(receive(&mut c, &old, group, 101).standing, old.standing);
+            c.note_commit(id(23));
+            c.took_state();
+            assert_eq!(c.unresolved_digest(200, 200), 0);
         }
     }
 }

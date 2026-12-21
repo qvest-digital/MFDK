@@ -1285,8 +1285,13 @@ fn exchange<S>(
     peers: Vec<(String, String)>,
     listener: std::net::TcpListener,
 ) -> Exchange {
+    voter.endpoint.epochs().try_start(1).unwrap();
     let (acceptor, connector) = voter.tls.clone();
-    let contact = Contact::new(voter.id, Role::Engine, TIMING);
+    let mut contact = Contact::new(voter.id, Role::Engine, TIMING);
+    contact.set_standing(mfdk_replica::report::Standing {
+        group_epoch: voter.endpoint.epochs().group(),
+        ..Default::default()
+    });
     let (raft, endpoint) = (voter.raft.clone(), voter.endpoint.clone());
     Exchange::start(
         contact, raft, peers, listener, acceptor, connector, endpoint,
@@ -1506,6 +1511,12 @@ async fn a_report_of_another_epoch_is_refused_and_answered_with_a_refusal() {
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
     let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
     for (voter, epoch) in v.iter().zip([5, 5, 9]) {
+        contacts
+            .of(voter.id)
+            .set_standing(mfdk_replica::report::Standing {
+                group_epoch: Some(epoch),
+                ..Default::default()
+            });
         voter.endpoint.epochs().set(Some(epoch), 0, 0);
     }
     let mut refused: [BTreeMap<NodeId, u64>; 3] = Default::default();
@@ -2918,7 +2929,8 @@ mod two_plus_w {
             timing(),
         );
         let e2 = e2.await;
-        let (w, waddr) = witness(ca, &dirs[2], &contact).await;
+        let (mut w, waddr) = witness(ca, &dirs[2], &contact).await;
+        e1.endpoint.epochs().try_start(1).unwrap();
         e1.raft
             .initialize(BTreeMap::from([(e1.id, e1.node())]))
             .await
@@ -2933,11 +2945,25 @@ mod two_plus_w {
             addr: waddr,
             ..Default::default()
         };
+        // Exercise a first turn before the witness has a log.
+        assert!(!w.turn(tai_now()).await.unwrap());
         e1.raft.add_learner(w.id, node, true).await.unwrap();
         e1.raft
             .change_membership(BTreeSet::from([e1.id, e2.id, w.id]), false)
             .await
             .unwrap();
+        // The engines can commit membership before the witness sees it.
+        // Its next turn must publish the group before contact can count.
+        w.raft
+            .wait(WAIT)
+            .metrics(
+                |m| m.membership_config.log_id().is_some(),
+                "the witness received a configuration",
+            )
+            .await
+            .unwrap();
+        w.turn(tai_now()).await.unwrap();
+
         let peers = |me: usize| {
             (0..3)
                 .filter(|&i| i != me)

@@ -364,6 +364,19 @@ fn a_group_of_one_is_not_ready_on_the_learners_it_hears() {
     assert!(cs[0].booked_majority(20 * MS));
 }
 
+fn echo(c: &mut Contact, from: NodeId, seq: u64, now: u64) {
+    c.period(now, |_, _| {});
+    let mut r = report(from, seq, &[], None);
+    r.config = c.config.clone();
+    r.sent_at = now;
+    r.echo = Some(Echo {
+        seq: c.seq(),
+        received_at: now,
+        silent_at: None,
+    });
+    c.fold(&r, now, now);
+}
+
 // Two incarnations of one slot, both heard within w during a swap,
 // count as that slot once: of five configured voters, slot 0 hearing slot 1
 // before and after its restart is two, short of a majority, and a
@@ -373,13 +386,13 @@ fn a_slot_heard_in_two_incarnations_counts_once() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.set_booked(5);
     c.set_config(config(&[&[1, 2, 3, 4, 5], &[1, 12, 3, 4, 5]]), &[]);
-    c.fold(&report(2, 1, &[], None), MS, MS);
-    c.fold(&report(12, 1, &[], None), 2 * MS, 2 * MS);
+    echo(&mut c, 2, 1, MS);
+    echo(&mut c, 12, 1, 2 * MS);
     c.name(12, "1");
     c.name(2, "1");
     assert!(c.in_contact(2, 2 * MS) && c.in_contact(12, 2 * MS));
     assert!(!c.booked_majority(2 * MS), "slot 1 twice");
-    c.fold(&report(3, 1, &[], None), 3 * MS, 3 * MS);
+    echo(&mut c, 3, 1, 3 * MS);
     c.name(3, "2");
     assert!(c.booked_majority(3 * MS));
 }
@@ -392,13 +405,13 @@ fn a_new_incarnation_counts_after_the_old_one_is_accepted_again() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.set_booked(5);
     c.set_config(config(&[&[1, 2, 3, 4, 5], &[1, 12, 3, 4, 5]]), &[]);
-    c.fold(&report(12, 1, &[], None), MS, MS);
+    echo(&mut c, 12, 1, MS);
     c.name(12, "1");
-    c.fold(&report(2, 1, &[], None), MS, MS);
+    echo(&mut c, 2, 1, MS);
     c.name(2, "1");
     let later = 2 * MS + T.w;
-    c.fold(&report(12, 2, &[], None), later, later);
-    c.fold(&report(3, 1, &[], None), later, later);
+    echo(&mut c, 12, 2, later);
+    echo(&mut c, 3, 1, later);
     c.name(3, "2");
     assert!(!c.in_contact(2, later) && c.in_contact(12, later));
     assert!(c.booked_majority(later), "slots 0, 1 and 2 of five");
@@ -613,6 +626,8 @@ fn a_quorum_heard_after_an_instant_outlived_it() {
     c.fold(&report(2, 1, &[], None), 10 * MS, 10 * MS);
     assert!(!c.heard_after(20 * MS), "a majority lost before 20");
     c.fold(&report(3, 1, &[], None), 30 * MS, 30 * MS);
+    assert!(!c.heard_after(20 * MS), "one-way arrival");
+    echo(&mut c, 3, 2, 30 * MS);
     assert!(c.heard_after(20 * MS), "a majority heard since 20");
     assert!(!c.heard_after(30 * MS), "only the leader heard since 30");
 }

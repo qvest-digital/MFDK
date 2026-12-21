@@ -593,6 +593,22 @@ fn a_two_plus_witness_set_runs() {
     set.run();
 }
 
+// The witness starts without a log. After replication it must report
+// the group so the leader can promote it alongside the second engine.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_two_plus_witness_learner_becomes_a_voter() {
+    let set = Set::new("promote2w", 2, true);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let witness = set.witness(&runtime);
+    let _engines = set.spawn();
+    let voters = set.voters.iter().map(|v| v.0);
+    let wait = witness.raft.wait(Some(Duration::from_secs(10)));
+    runtime
+        .block_on(wait.voter_ids(voters, "the witness becomes a voter"))
+        .unwrap();
+}
+
 // Without reports from the other slots, slot 0 cannot rule out a live set.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]

@@ -1470,6 +1470,34 @@ impl Drop for Stop<'_> {
     }
 }
 
+fn with_witness(
+    set: &Set,
+    runtime: &tokio::runtime::Runtime,
+) -> (Vec<Replica>, mfdk_replica::witness::Witness) {
+    let mut witness = set.witness(runtime);
+    let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    // The witness reports its group on the first turn after the log
+    // arrives. The leader needs that report before promoting it.
+    let deadline = Instant::now() + STUCK;
+    while witness
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .log_id()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the witness received no configuration"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.block_on(witness.turn(tai_now())).unwrap();
+    formed(&replicas, &set.ids());
+    (replicas, witness)
+}
+
 // Two engines and the witness form a set of three voters. Slot 0, which
 // created the bootstrap marker, started it under a group epoch of its own,
 // which the other engine took from the first call it admitted; each
@@ -1478,9 +1506,7 @@ impl Drop for Stop<'_> {
 fn two_engines_and_a_witness_form_a_set() {
     let set = Set::new(2, true);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let witness = set.witness(&runtime);
-    let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let (replicas, witness) = with_witness(&set, &runtime);
     let epoch = replicas[0].store.group_epoch();
     assert!(epoch.is_some_and(|e| e > 0));
     assert_eq!(replicas[1].store.group_epoch(), epoch);
@@ -2559,9 +2585,7 @@ fn a_restart_nothing_commits() -> Result<(), String> {
 fn a_rolled_witness_departs_once_its_departure_committed() {
     let set = Set::new(2, true);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut witness = set.witness(&runtime);
-    let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let (replicas, mut witness) = with_witness(&set, &runtime);
     let mut fences = fences(&replicas);
     let mut tick = 0;
     let roll = Api {
@@ -2610,9 +2634,7 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
 fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
     let set = Set::new(2, true);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let witness = set.witness(&runtime);
-    let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let (replicas, witness) = with_witness(&set, &runtime);
     let l = leader(&replicas);
     replicas[1 - l].raft.runtime_config().elect(false);
     witness.raft.runtime_config().elect(false);

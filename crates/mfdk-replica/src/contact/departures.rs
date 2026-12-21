@@ -33,12 +33,16 @@ fn mesh(witness: Option<NodeId>) -> std::vec::Vec<Contact> {
 }
 
 pub(crate) fn exchange(cs: &mut [Contact], now: u64, cut: &[NodeId]) {
+    deliver(cs, now, |from, _| !cut.contains(&from));
+}
+
+fn deliver(cs: &mut [Contact], now: u64, connected: impl Fn(NodeId, NodeId) -> bool) {
     let mut sent = std::vec::Vec::new();
     for c in cs.iter_mut() {
         c.period(now, |to, r| sent.push((to, r.clone())));
     }
     for (to, r) in sent {
-        if !cut.contains(&r.from) {
+        if connected(r.from, to) {
             cs[to as usize - 1].fold(&r, now, now);
         }
     }
@@ -70,11 +74,7 @@ pub(super) fn built(cs: &mut [Contact]) {
     }
 }
 
-// At 2 + W a diverged engine beside an engine that commits resyncs: the
-// witness commits nothing but votes, so with it the set keeps its
-// quorum while the engine is gone.
-#[test]
-fn a_diverged_engine_resyncs_at_2_plus_w() {
+fn awaiting_resync() -> std::vec::Vec<Contact> {
     let mut cs = mesh(Some(3));
     built(&mut cs);
     rounds(&mut cs, 0, 20 * MS, &[]);
@@ -82,6 +82,90 @@ fn a_diverged_engine_resyncs_at_2_plus_w() {
     rounds(&mut cs, 22 * MS, 40 * MS, &[]);
     assert!(cs[1].ask_resync(40 * MS));
     rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    cs
+}
+
+#[test]
+fn resync_waits_for_a_restarted_witness_to_echo_again() {
+    let mut cs = awaiting_resync();
+    cs[0].hear_restart(
+        &Report {
+            from: 3,
+            ..Report::default()
+        },
+        61 * MS,
+    );
+    assert!(cs[0].majority_contact(61 * MS));
+    assert!(cs[0].grant(61 * MS, &[]).is_empty());
+    rounds(&mut cs, 62 * MS, 66 * MS, &[]);
+    assert_eq!(cs[0].grant(66 * MS, &[]), [(2, Class::Resync)]);
+}
+
+#[test]
+fn resync_waits_for_a_round_trip_to_the_witness() {
+    let mut cs = awaiting_resync();
+    for now in (62 * MS..=80 * MS).step_by(PERIOD as usize) {
+        deliver(&mut cs, now, |from, to| (from, to) != (1, 3));
+    }
+    assert!(cs[0].majority_contact(80 * MS));
+    assert!(cs[0].grant(80 * MS, &[]).is_empty());
+    rounds(&mut cs, 82 * MS, 86 * MS, &[]);
+    assert_eq!(cs[0].grant(86 * MS, &[]), [(2, Class::Resync)]);
+}
+
+#[test]
+fn a_roll_waits_for_the_witness_to_echo_again() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs);
+    cs[1].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 60 * MS, &[]);
+    cs[0].hear_restart(
+        &Report {
+            from: 3,
+            ..Report::default()
+        },
+        61 * MS,
+    );
+    assert!(cs[0].grant(61 * MS, &[]).is_empty());
+    rounds(&mut cs, 62 * MS, 66 * MS, &[]);
+    assert_eq!(cs[0].grant(66 * MS, &[]), [(2, Class::Roll)]);
+}
+
+#[test]
+fn readiness_waits_for_a_fresh_witness_echo() {
+    let mut cs = mesh(Some(3));
+    cs[0].set_booked(3);
+    cs[0].name(3, "2");
+    rounds(&mut cs, 0, 60 * MS, &[2]);
+    assert!(cs[0].booked_majority(60 * MS));
+    cs[0].hear_restart(
+        &Report {
+            from: 3,
+            ..Report::default()
+        },
+        61 * MS,
+    );
+    assert!(!cs[0].booked_majority(61 * MS));
+    let now = 62 * MS;
+    let (a, others) = cs.split_at_mut(1);
+    others[1].period(now, |to, r| {
+        if to == 1 {
+            let mut r = r.clone();
+            r.echo = None;
+            a[0].fold(&r, now, now);
+        }
+    });
+    assert!(!cs[0].booked_majority(now));
+    rounds(&mut cs, 64 * MS, 68 * MS, &[2]);
+    assert!(cs[0].booked_majority(68 * MS));
+}
+
+// At 2 + W a diverged engine beside an engine that commits resyncs: the
+// witness commits nothing but votes, so with it the set keeps its
+// quorum while the engine is gone.
+#[test]
+fn a_diverged_engine_resyncs_at_2_plus_w() {
+    let cs = awaiting_resync();
     assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
 }
 
@@ -364,7 +448,7 @@ fn the_other_set_is_a_voter_of_the_other_role_in_contact() {
     assert!(cs[0].other_set(20 * MS) && cs[2].other_set(20 * MS));
     rounds(&mut cs, 22 * MS, 40 * MS, &[3]);
     assert!(!cs[0].other_set(40 * MS), "the witness out of contact");
-    assert!(cs[2].other_set(40 * MS), "the engines still heard");
+    assert!(!cs[2].other_set(40 * MS), "one-way reports from engines");
     let mut n = mesh(None);
     rounds(&mut n, 0, 20 * MS, &[]);
     assert!(!n[0].other_set(20 * MS));

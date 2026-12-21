@@ -80,7 +80,13 @@ Every field has a fixed capacity. A report is at most 12 KiB: the
 frame header of the log's channels, length and group epoch
 ([Replication](replication.md)), then postcard. A voter in a group
 takes reports of its epoch and of replicas in no group; a replica in no
-group takes every report.
+group takes every report. The restart rules use these reports to
+identify peers, check their configuration and hear their votes.
+A vote can set the frame epoch before the first log entry arrives.
+The contact core takes a report only when its header and standing
+both name the receiver's group and it carries a configuration.
+A commit from that group still counts for catch-up after the peer
+falls silent. A new group may never reach the old log's commit index.
 
 ## The fence
 
@@ -171,8 +177,15 @@ stateDiagram-v2
 
 The timeout is the minimum election timeout. A leader no quorum has
 acknowledged in its term yet is timed from when the gate first saw it
-lead. Majority contact means a majority of every set of the voter's
-configuration heard directly within w. `Exchange::may_lead` is true only
+lead. Majority contact requires a majority of every counted set to
+echo a report sent within w. The local voter counts where named.
+A peer supplies an echo only while named as a voter in its own
+configuration, including while in shadow. A restart-only answer
+invalidates its previous echo. Initial readiness counts distinct
+configured voter slots in contact. Resync requires a majority in contact in
+each set of the local configuration without the departing voter.
+
+`Exchange::may_lead` is true only
 while the gate is open. While a hand-over by silence runs, the gate
 leaves the heartbeats alone.
 
