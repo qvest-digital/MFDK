@@ -216,16 +216,7 @@ impl Client {
         let endpoint = self.endpoint.clone();
         async move {
             let primary = primary.ok_or("no primary engine")?;
-            let mut other = Self {
-                endpoint,
-                connection: None,
-                cursor: None,
-                outbox: Default::default(),
-                attempts: 0,
-                refused: false,
-                generation: 0,
-                departure: None,
-            };
+            let mut other = Self::at(endpoint);
             for _ in 0..16 {
                 other.renew();
                 if let Ok(Ok(Some(_))) = timeout(OPEN, async {

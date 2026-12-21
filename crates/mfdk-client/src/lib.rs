@@ -113,12 +113,16 @@ impl Client {
         {
             return Err("expected an HTTP API base URL".into());
         }
-        Ok(Self {
-            endpoint: Endpoint {
-                base,
-                uri,
-                bearer: Arc::new(bearer),
-            },
+        Ok(Self::at(Endpoint {
+            base,
+            uri,
+            bearer: Arc::new(bearer),
+        }))
+    }
+
+    fn at(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
             connection: None,
             cursor: None,
             outbox: Default::default(),
@@ -126,7 +130,7 @@ impl Client {
             refused: false,
             generation: 0,
             departure: None,
-        })
+        }
     }
 
     /// Read a relative API route. A 401 requests a fresh credential once.
