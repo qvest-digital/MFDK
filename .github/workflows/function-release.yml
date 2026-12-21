@@ -2,8 +2,8 @@ name: function-release
 
 # The release of a function: an image per platform its descriptor
 # declares, each built natively by the function's Dockerfile and
-# self-checked, pushed by digest and merged into one index, and the chart
-# mfdk-render writes for that index, pushed as an OCI chart.
+# checked against golden rows before publication. The chart points to
+# the index over the checked images.
 #
 #   setup -> build (one job per platform) -> publish
 #
@@ -142,6 +142,9 @@ jobs:
 
   build:
     needs: setup
+    outputs:
+      amd64: ${{ steps.export.outputs.amd64 }}
+      arm64: ${{ steps.export.outputs.arm64 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
@@ -178,12 +181,123 @@ jobs:
           docker buildx build --builder default --load --platform "$PLATFORM" \
             -t function:release "${args[@]}" .
 
-      # The image starts natively on its own arch before anything is pushed.
-      - name: Self-check
-        run: docker run --rm function:release --mfdk-selfcheck
+      - id: replay
+        name: Check and archive the native image
+        working-directory: ${{ inputs.directory }}
+        env:
+          BUILDER: ${{ needs.setup.outputs.builder }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          image=$(docker image inspect -f '{{.Id}}' function:release)
+          docker run --rm "$image" --mfdk-selfcheck
+          shopt -s nullglob dotglob
+          checked=0
+          for file in tests/golden/*.json; do
+            [[ $file != *.rows.json ]] || continue
+            name=${file##*/}
+            out=$(mktemp -d)
+            docker run --rm -v "$PWD/$file:/input/$name:ro" -v "$out:/out" "$image" \
+              --mfdk-golden "/input/$name" /out/result.json
+            docker run --rm -v "$PWD/tests/golden:/history:ro" -v "$out:/out:ro" "$BUILDER" \
+              mfdk-image-golden "${name%.json}" /out/result.json "/history/${name%.json}.rows.json"
+            checked=1
+          done
+          if [ "$checked" = 0 ]; then
+            echo "::error::no golden scenarios in tests/golden"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP"
+          docker save "$image" -o "image-$ARCH.tar"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
 
-      - name: Archive
-        run: docker save function:release -o "$RUNNER_TEMP/image-${{ matrix.arch }}.tar"
+      - &crane
+        name: crane
+        env:
+          CRANE_VERSION: v0.22.1
+        run: |
+          set -eu
+          case $(uname -m) in
+            x86_64) arch=x86_64; sha=0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0 ;;
+            aarch64) arch=arm64; sha=898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/crane.tgz" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_$arch.tar.gz"
+          echo "$sha  $RUNNER_TEMP/crane.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/crane.tgz" -C "$RUNNER_TEMP/bin" crane
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - id: export
+        name: Bind the exported manifest to the replayed build
+        env:
+          REPLAYED: ${{ steps.replay.outputs.image }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python3 - <<'PYTHON'
+          import fcntl, gzip, hashlib, json, os, shutil, subprocess, tarfile
+
+          arch = os.environ["ARCH"]
+          os.chdir(os.environ["RUNNER_TEMP"])
+          # Seal one copy for both the layer checks and crane's manifest digest.
+          fd = os.memfd_create("image", os.MFD_ALLOW_SEALING)
+          with open(f"image-{arch}.tar", "rb") as src, open(fd, "wb", closefd=False) as dst:
+              shutil.copyfileobj(src, dst)
+          fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                      fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
+          snapshot = f"/proc/self/fd/{fd}"
+
+          def sha(stream):
+              return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+
+          with tarfile.open(snapshot, "r:") as archive:
+              members = {}
+              for entry in archive:
+                  if entry.isfile():
+                      if entry.name in members:
+                          raise SystemExit("duplicate archive member")
+                      members[entry.name] = entry
+
+              def read(name):
+                  return archive.extractfile(members[name])
+
+              def descriptor(digest):
+                  name = "blobs/sha256/" + digest.removeprefix("sha256:")
+                  if sha(read(name)) != digest:
+                      raise SystemExit("descriptor digest differs")
+                  return json.load(read(name))
+
+              image, = json.load(read("manifest.json"))
+              config = image["Config"]
+              expected = os.environ["REPLAYED"]
+              # Docker identifies the image by config, manifest or index.
+              actual = sha(read(config))
+              if actual != expected:
+                  manifest = descriptor(expected)
+                  if "manifests" in manifest:
+                      native, = [m for m in manifest["manifests"]
+                                 if m.get("platform", {}).get("os") == "linux"
+                                 and m["platform"]["architecture"] == arch]
+                      manifest = descriptor(native["digest"])
+                  if actual != manifest["config"]["digest"]:
+                      raise SystemExit("exported config differs from the replayed build")
+
+              layers = image["Layers"]
+              hashes = json.load(read(config))["rootfs"]["diff_ids"]
+              if len(layers) != len(hashes):
+                  raise SystemExit("layer count differs from replay")
+              for name, expected in zip(layers, hashes):
+                  stream = read(name)
+                  if stream.peek(2).startswith(b"\x1f\x8b"):
+                      stream = gzip.GzipFile(fileobj=stream)
+                  if sha(stream) != expected:
+                      raise SystemExit(f"{name}: layer digest differs from replay")
+
+          digest = subprocess.check_output(["crane", "digest", "--tarball", snapshot],
+                                           pass_fds=(fd,), text=True).strip()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"{arch}={digest}@{actual}", file=out)
+          PYTHON
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -214,7 +328,6 @@ jobs:
       # which the run cannot tell, and a fork's pull request gets no OIDC
       # token.
       ATTEST: ${{ inputs.attest && github.event.repository.visibility == 'public' && !github.event.pull_request.head.repo.fork }}
-      CRANE_VERSION: v0.22.1
       IMAGE: ${{ inputs.local-registry && format('localhost:5000/{0}', needs.setup.outputs.image) || needs.setup.outputs.image }}
       VERSION: ${{ needs.setup.outputs.version }}
     steps:
@@ -235,23 +348,17 @@ jobs:
       - if: inputs.images-artifact != ''
         name: Load the images
         run: for f in "$RUNNER_TEMP"/mfdk-images/*.tar; do docker load -i "$f"; done
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - if: contains(fromJSON(needs.setup.outputs.platforms), 'linux/amd64')
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: function-image-*
-          path: ${{ runner.temp }}/images
-          merge-multiple: true
-
-      # crane pushes an image by its digest alone, so the repository holds
-      # no tag but the index's.
-      - name: crane
-        run: |
-          set -eu
-          curl -fsSL -o "$RUNNER_TEMP/crane.tgz" \
-            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_x86_64.tar.gz"
-          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  $RUNNER_TEMP/crane.tgz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/bin"
-          tar -xzf "$RUNNER_TEMP/crane.tgz" -C "$RUNNER_TEMP/bin" crane
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          name: function-image-amd64
+          path: ${{ runner.temp }}/images/amd64
+      - if: contains(fromJSON(needs.setup.outputs.platforms), 'linux/arm64')
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: function-image-arm64
+          path: ${{ runner.temp }}/images/arm64
+      - *crane
 
       - if: inputs.local-registry
         name: Local registry
@@ -293,35 +400,48 @@ jobs:
         name: Push and merge
         env:
           PLATFORMS: ${{ needs.setup.outputs.platforms }}
+          DIGESTS: ${{ toJSON(needs.build.outputs) }}
         run: |
-          set -eu
+          set -euo pipefail
           refs=()
+          expected=()
           for platform in $(jq -r '.[]' <<< "$PLATFORMS"); do
             arch=${platform#linux/}
-            archive=$RUNNER_TEMP/images/image-$arch.tar
+            archive=$RUNNER_TEMP/images/$arch/image-$arch.tar
             if [ ! -f "$archive" ]; then
               echo "::error::no image for $platform"
               exit 1
             fi
-            digest=$(crane digest --tarball "$archive")
+            pair=$(jq -er --arg arch "$arch" '.[$arch] | select(test("^sha256:[0-9a-f]{64}@sha256:[0-9a-f]{64}$"))' <<< "$DIGESTS")
+            digest=${pair%@*}
+            if [ "$(crane digest --tarball "$archive")" != "$digest" ]; then
+              echo "::error::archive changed after replay for $platform"
+              exit 1
+            fi
             crane push "$archive" "$IMAGE@$digest"
-            # Before the tag names an index over it.
+            if [ "$(crane manifest "$IMAGE@$digest" | jq -er '.config.digest')" != "${pair#*@}" ]; then
+              echo "::error::published config differs from replay for $platform"
+              exit 1
+            fi
             got=$(crane config "$IMAGE@$digest" | jq -r '"\(.os)/\(.architecture)"')
             if [ "$got" != "$platform" ]; then
               echo "::error::the image for $platform is $got"
               exit 1
             fi
             refs+=("$IMAGE@$digest")
+            expected+=("$platform@$digest")
           done
-          # The index is built and checked before anything tags it.
-          docker buildx imagetools create --dry-run "${refs[@]}" > "$RUNNER_TEMP/index.json"
-          listed=$(jq -c '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort' "$RUNNER_TEMP/index.json")
-          if [ "$listed" != "$(jq -c 'sort' <<< "$PLATFORMS")" ]; then
-            echo "::error::the index lists $listed, the descriptor declares $PLATFORMS"
-            exit 1
-          fi
-          docker buildx imagetools create -t "$IMAGE:$VERSION" "${refs[@]}"
-          digest=$(crane digest "$IMAGE:$VERSION")
+          check_index() {
+            jq -e --args '[.manifests[] | "\(.platform.os)/\(.platform.architecture)@\(.digest)"] | sort == ($ARGS.positional | sort)' \
+              "${expected[@]}" > /dev/null || { echo "::error::index differs from replayed images"; exit 1; }
+          }
+          index=$(docker buildx imagetools create --dry-run "${refs[@]}")
+          check_index <<< "$index"
+          hash=$(printf '%s' "$index" | sha256sum)
+          digest=sha256:${hash%% *}
+          docker buildx imagetools create -t "$IMAGE@$digest" "${refs[@]}"
+          crane manifest "$IMAGE@$digest" | check_index
+          crane tag "$IMAGE@$digest" "$VERSION"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "index=$IMAGE@$digest" | tee -a "$GITHUB_OUTPUT"
       - if: env.ATTEST == 'true'

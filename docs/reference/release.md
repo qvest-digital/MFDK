@@ -9,7 +9,7 @@ calls it on each `v*` tag ([`mfdk new`](new.md)).
 
 ```mermaid
 flowchart LR
-  setup["setup<br/>platforms, image, version"] --> build["build, one job per platform<br/>Dockerfile, --mfdk-selfcheck, archive"]
+  setup["setup<br/>platforms, image, version"] --> build["build, one job per platform<br/>Dockerfile, self-check, golden replay, archive"]
   build --> publish["publish<br/>compare, push by digest, index, chart,<br/>attestations"]
 ```
 
@@ -32,6 +32,29 @@ need. The outputs are `index`, the index as `<image>@<digest>`, `chart`,
 chart's manifest, `version`, `change`, the change class from the
 previous release, and `attested`.
 
+## Golden replay
+
+Before tagging, commit at least one scenario under `tests/golden/`.
+Each scenario needs a [golden row](../concepts/goldens.md) for the
+current versions on every declared platform. Each row must come from
+a native run and carry its original `source` digest. That digest records
+the tree that produced the row. Later commits can keep the same row.
+
+For a new function, start with `mfdk new demo --arch host`. Run the
+scaffold's CI on the same source and [import the other native
+rows](../concepts/goldens.md) with `mfdk bless --from-ci` before
+merging. When changing the computation, bless new versions with
+`mfdk bless --arch host` and import the other rows again. The default
+`--arch all` can leave an emulated row. An import keeps equal hashes
+and merged history. For a merged emulated or unsourced row, record
+native rows under a new compute version.
+
+The workflow runs the image's own entry point with
+`--mfdk-golden <scenario> <out>`. The builder's `mfdk-image-golden`
+checks the single result against the committed row for that scenario,
+native triple and version key. A missing row, different output hash
+or different state hash stops publication.
+
 ## Jobs
 
 - `setup` reads the platforms from `mfdk.descriptor.json`: `linux/amd64`
@@ -39,18 +62,20 @@ previous release, and `attested`.
   other platform fails the job.
 - `build` runs once per platform on that platform's runner: it builds
   the function's `Dockerfile` natively with `BUILDER` and `RUNTIME` set
-  from the inputs that are not empty, starts the image with
-  `--mfdk-selfcheck`, which must exit 0, and uploads it as the artifact
-  `function-image-<arch>`.
+  from the inputs that are not empty. It uses one image ID for
+  `--mfdk-selfcheck`, golden replay and export. On one sealed copy it
+  checks the config against that ID, verifies the count and ordered
+  hashes of the uncompressed layers, and computes the manifest digest.
+  It reports both digests separately from the `function-image-<arch>` archive.
 - `publish` runs only when every `build` job passed. Before it pushes
   anything, it compares the descriptor with the previous release's
   ([Change from the previous release](#change-from-the-previous-release)).
-  It pushes each image
-  by its digest, with no tag, through crane, pinned by version and
-  checksum, builds the index over those digests and checks it, and only
-  then tags it `<image>:<version>`. It fails, before any tag, when an
-  image is missing, an image's platform is not the one it was built for,
-  or the index does not list exactly the declared platforms. It then
+  It checks each archive against the reported manifest digest, pushes
+  by that digest and verifies the config digest and platform. It checks
+  the exact platform and child digest pairs before and after pushing
+  the index by digest. Only then does it tag the index
+  `<image>:<version>`. The chart and attestations use the verified
+  index digest even if another run moves the tag. The workflow
   runs `mfdk-render` in the builder with the index as the image and the
   builder's library chart, packages the chart with `helm package` and
   pushes it with `helm push` to `oci://<image>/charts`. In a public
@@ -151,10 +176,11 @@ needs the witness image at the chart contract version.
 
 ## The MFDK's test
 
-CI's `release-test` job calls the workflow on the scaffold the `builder`
-job writes and builds, with that job's builder and runtime images as
-artifacts and `local-registry`: `publish` pushes the images, the index
-and the chart to a registry on `localhost:5000` and uploads its storage.
+Each native builder checks that a changed executable passes self-check
+but fails replay. `release-input` combines both builders' native rows.
+`release-test` calls the workflow on that scaffold with `local-registry`.
+It pushes the images, index and chart to `localhost:5000` and uploads
+the registry storage.
 `release-kind` serves that storage on kind's network, points each node's
 containerd at it for `localhost:5000`, and runs `helm install` of the
 pushed chart with its default mode, an MXL volume and a flow per output.
@@ -172,10 +198,10 @@ are ready.
 `release-refusals` runs `images/release_test.sh`, which runs the
 workflow's own `setup` and `publish` scripts against a registry on
 `localhost:5000`: a platform without a runner, an image outside
-ghcr.io, a missing image and an image of another platform, none of
+ghcr.io, a missing or replaced archive and an image of another platform, none of
 which tags anything, and the index of both platforms, tagged with the
 version only. The builder's `mfdk-compare` skips comparison on a first
 release and refuses a dropped command without a major version.
 
-All three run where the `builder` job runs, and on every release-please
+These jobs run where the `builder` job runs, and on every release-please
 PR.
