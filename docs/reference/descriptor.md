@@ -564,3 +564,45 @@ the lock:` and one line per differing entry: `+` only in the new
 descriptor, `-` only in the old, `~` in both. A stale lock beside a
 current descriptor fails with the same message for the lock, and no
 entry lines. `MFDK_BLESS=1 cargo test` writes both files.
+
+A run that passes also prints the domain's derived press-to-commit: how
+long after the leader accepts an immediate command the first tick
+carrying it commits. It is a finding and fails nothing. cargo shows it
+with `--show-output`:
+
+```sh
+cargo test -p mfdk-example-gain --locked mfdk_descriptor_is_current -- --show-output
+```
+
+```text
+press-to-commit of domain audio at 48000/1, block 48, singleton: 41.1 ms after a first-arrival upstream (margin 35.2 ms), 61.1 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 48, replicated: 61.1 ms after a first-arrival upstream (margin 35.2 ms), 81.1 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 960, singleton: 62.0 ms after a first-arrival upstream (margin 35.2 ms), 82.0 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 960, replicated: 82.0 ms after a first-arrival upstream (margin 35.2 ms), 102.0 ms after an ordered one (margin 55.2 ms)
+```
+
+There is a line for every rate, for the smallest and the largest block,
+and for each kind of mode the profile offers, `replicated` covering
+lockstep and 2 + W. A domain without outputs has none. The figure is
+`L + tau + K + C`, with the terms of the
+[admission checks](#admission). L is the least lead a command is
+stamped with, `c + w + 2g + M` rounded up to whole ticks: c is 4 ms, g
+the declared clock guard, 6 ms by default, and M the input margin. A
+singleton has no w and no g. Aligning to the tick grid adds up to one
+tick, and a command with a build lead adds that lead.
+
+The descriptor does not say what an input will read, so M is the
+[margin floor](../concepts/verification.md#margin-floor) for one assumed
+upstream: a replicated generator on another node, with the domain's own
+rate, block and depth, a margin of 2 ms and the default raise allowance.
+M is that floor less the input's content offset at the domain's rate,
+and 0 without inputs. A deeper chain or a raised margin makes M, and so
+the figure, larger.
+
+With inputs a line has two figures, which differ by the 20 ms tolerance
+of an ordered merge in the floor. The ordered one applies wherever the
+runtime counts that tolerance, which
+[Margin floor](../concepts/verification.md#margin-floor) describes; the
+first-arrival one applies where it does not. A replicated audio output,
+and any output below L3, is merged in order, an L3 video, data or event
+output by first arrival.
