@@ -144,6 +144,9 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         }
         outputs.push(entry);
     }
+    if let Err(why) = check_workers(d.nmos, &d.nmos_workers) {
+        return Err(DescribeError::new("/nmos/workers", why));
+    }
     let roles = d.inputs.iter().any(|i| i.nmos) || d.outputs.iter().any(|o| o.nmos);
     if roles && !d.nmos.is04 {
         return Err(DescribeError::new(
@@ -998,6 +1001,30 @@ fn command_schema<F: Component>() -> Result<Map<String, Value>, DescribeError> {
     Ok(commands)
 }
 
+/// Why IS-12 workers of `roles` cannot be declared under `nmos`: each
+/// role once, lower case letters, digits and `-`, and neither block's.
+fn check_workers(nmos: crate::describe::Nmos, roles: &[String]) -> Result<(), &'static str> {
+    let mut seen = std::collections::BTreeSet::new();
+    for role in roles {
+        if !nmos.is04 || !nmos.is12 {
+            return Err("a worker is declared while IS-04 or IS-12 is off");
+        }
+        if !seen.insert(role.as_str()) {
+            return Err("a worker's role is declared twice");
+        }
+        let lower = |c: char| c.is_ascii_lowercase();
+        if ["receiver-monitors", "sender-monitors"].contains(&role.as_str())
+            || !role.starts_with(lower)
+            || !role
+                .chars()
+                .all(|c| lower(c) || c.is_ascii_digit() || c == '-')
+        {
+            return Err("a worker's role is lower case letters, digits and '-', and no block's");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,6 +1033,37 @@ mod tests {
         ExtensionPin {
             version: version.into(),
             digest: digest.map(str::to_owned),
+        }
+    }
+
+    // A worker needs IS-12, and its role names one object of the root
+    // block.
+    #[test]
+    fn a_worker_role_is_unique_and_needs_is12() {
+        use crate::describe::Nmos;
+        let roles = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            check_workers(Nmos::on(), &roles(&["keyer", "fader-2"])),
+            Ok(())
+        );
+        let off = Nmos {
+            is12: false,
+            ..Nmos::on()
+        };
+        assert!(
+            check_workers(off, &roles(&["keyer"]))
+                .unwrap_err()
+                .contains("is off")
+        );
+        assert_eq!(check_workers(off, &[]), Ok(()));
+        for bad in [
+            &["keyer", "keyer"][..],
+            &["sender-monitors"],
+            &["Keyer"],
+            &["2nd"],
+            &[""],
+        ] {
+            assert!(check_workers(Nmos::on(), &roles(bad)).is_err(), "{bad:?}");
         }
     }
 

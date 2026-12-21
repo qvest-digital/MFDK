@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 8
+#define MFDK_ABI_MINOR 9
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -312,6 +312,9 @@ mfdk_status mfdk_d_function(mfdk_describer* d, const char* name, uint32_t comput
 #define MFDK_NMOS_IS05 2u
 #define MFDK_NMOS_IS12 4u
 mfdk_status mfdk_d_nmos(mfdk_describer* d, uint32_t interfaces);
+/* An IS-12 worker of the role named in the device model, after those
+ * declared before it; needs IS-04 and IS-12. From minor 9. */
+mfdk_status mfdk_d_nmos_worker(mfdk_describer* d, const char* role);
 mfdk_status mfdk_d_profile(mfdk_describer* d, const mfdk_profile_desc* profile);
 mfdk_status mfdk_d_domain(mfdk_describer* d, const mfdk_domain_desc* domain);
 /* The domain named, declared by mfdk_d_domain first, may write ahead of
