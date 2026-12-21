@@ -2424,6 +2424,31 @@ fn a_restored_snapshot_gives_the_rank_order_and_the_timing() {
     assert_eq!([c.timing(40 * MS), c.timing(50 * MS)], [T, raised]);
 }
 
+// The verdicts below a snapshot are in its state alone: one judging 2
+// out keeps 2 out of E and out of the naming, and one clearing it, which
+// the snapshot also covers, counts 2 again.
+#[test]
+fn a_restored_snapshot_gives_the_clock_verdicts() {
+    let mut cs = mesh(2);
+    cs[1].set_processed(Some(104 * MS), None);
+    skewed(&mut cs, &[0, 0], START, START + 5 * PERIOD, 100_000);
+    let now = START + 5 * PERIOD;
+    let excluded = |c: &Contact| {
+        let all = c.candidates(now);
+        all.iter().find(|c| c.id == 2).unwrap().excluded
+    };
+    assert!(cs[0].estimate(now).is_some());
+    cs[0].restore(&crate::observe::Observed {
+        clock_out: [2].into(),
+        ..Default::default()
+    });
+    assert_eq!(cs[0].estimate(now), None);
+    assert!(excluded(&cs[0]));
+    cs[0].restore(&crate::observe::Observed::default());
+    assert!(cs[0].estimate(now).is_some());
+    assert!(!excluded(&cs[0]));
+}
+
 // A voter that joined by a snapshot cut after a `Restart` never
 // decodes the entry: the restored state raises its stamping floor to
 // the start, so as leader it stamps no command before the start tick.

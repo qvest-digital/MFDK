@@ -27,8 +27,9 @@ sequenceDiagram
 
 The diagram leaves out two calls this crate does not make itself:
 `Store::bind_config` at start, and `Contact::restore` after the install
-or the load. `restore` merges, so its result does not depend on whether
-entries above `n` reached the core before it.
+or the load. `restore` takes the state as it stands then. It merges the
+timings and rank orders and replaces the clock verdicts, so its result does
+not depend on whether entries above `n` reached the core before it.
 
 ## Join classes
 
@@ -440,8 +441,9 @@ function that keeps one reports its state not built until that state
 is handed over. And a unit that began before the install holds samples
 computed under the old state, so the caller records no such unit: its
 hash would diverge the replica again. The core then takes the
-snapshot's timings and rank orders with `Contact::restore`; the entries
-that committed them lie below the snapshot. A rank order taken so
+snapshot's timings, clock verdicts and rank orders with
+`Contact::restore`; the entries that committed them lie below the
+snapshot. A rank order taken so
 counts as learned in time. An order the core already took from a commit
 above the snapshot keeps the flag that commit gave it, in time or late.
 
