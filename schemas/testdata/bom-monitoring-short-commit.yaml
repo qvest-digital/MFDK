@@ -1,0 +1,17 @@
+# Refused: libmxl-monitoring's commit is abbreviated.
+libmxl:
+  repository: https://example.com/mxl.git
+  tag: v1.1.0
+  commit: 8f3f1096e804bfb822eb959cdf2fc23199a7d15d
+libmxlMonitoring:
+  repository: https://example.com/monitoring.git
+  tag: v0.6.0
+  commit: 449f446c
+baselines:
+  amd64: x86-64-v3
+  arm64: armv8.5-a
+contentPins:
+  libm:
+    version: 0.2.16
+    checksum: b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981
+    license: MIT

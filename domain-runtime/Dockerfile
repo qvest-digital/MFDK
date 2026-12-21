@@ -3,8 +3,10 @@
 # The domain runtime: libmxl built unchanged from the revision bom/bom.yaml
 # pins, for the arch of the build host, at that arch's baseline. build.sh
 # reads the BOM and passes the build arguments. Targets:
-#   runtime   libmxl under /opt/mxl, with headers, licences and its key
-#   bindings  mxl-sys's bindings.rs, from libmxl's public headers
+#   runtime   libmxl under /opt/mxl, with headers, licences and its key,
+#             and libmxl-monitoring beside it
+#   bindings  mxl-sys's bindings.rs and monitoring_bindings.rs, from the
+#             public headers of the two
 
 FROM debian:trixie-20261123@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS source
 
@@ -18,16 +20,16 @@ ARG LIBMXL_REPOSITORY
 ARG LIBMXL_TAG
 ARG LIBMXL_COMMIT
 
-# Fetching the tag and comparing its commit checks both pins at once. The
-# checkout keeps .git, so libmxl reports the commit in its full version.
-RUN : "${LIBMXL_REPOSITORY:?}" "${LIBMXL_TAG:?}" "${LIBMXL_COMMIT:?}" \
- && git init -q /src \
- && git -C /src fetch -q --depth 1 "$LIBMXL_REPOSITORY" "refs/tags/$LIBMXL_TAG" \
- && got=$(git -C /src rev-parse 'FETCH_HEAD^{commit}') \
- && if [ "$got" != "$LIBMXL_COMMIT" ]; then \
-      echo "$LIBMXL_TAG is $got, the BOM pins $LIBMXL_COMMIT" >&2; exit 1; \
-    fi \
- && git -C /src checkout -q FETCH_HEAD
+COPY fetch.sh /usr/local/bin/fetch-release
+RUN fetch-release "$LIBMXL_REPOSITORY" "$LIBMXL_TAG" "$LIBMXL_COMMIT" /src
+
+
+FROM source AS monitoring-source
+ARG LIBMXL_MONITORING_REPOSITORY
+ARG LIBMXL_MONITORING_TAG
+ARG LIBMXL_MONITORING_COMMIT
+RUN fetch-release "$LIBMXL_MONITORING_REPOSITORY" "$LIBMXL_MONITORING_TAG" \
+      "$LIBMXL_MONITORING_COMMIT" /monitoring
 
 
 FROM source AS bindings-gen
@@ -41,9 +43,16 @@ ARG LIBMXL_COMMIT
 COPY bindings.sh /usr/local/bin/mxl-sys-bindings
 RUN mxl-sys-bindings /src "$LIBMXL_TAG" "$LIBMXL_COMMIT" > /bindings.rs
 
+ARG LIBMXL_MONITORING_TAG
+ARG LIBMXL_MONITORING_COMMIT
+COPY --from=monitoring-source /monitoring /monitoring
+COPY monitoring_bindings.sh /usr/local/bin/monitoring-bindings
+RUN monitoring-bindings /src /monitoring "$LIBMXL_MONITORING_TAG" "$LIBMXL_MONITORING_COMMIT" \
+      > /monitoring_bindings.rs
+
 
 FROM scratch AS bindings
-COPY --from=bindings-gen /bindings.rs /
+COPY --from=bindings-gen /bindings.rs /monitoring_bindings.rs /
 
 
 FROM source AS build
@@ -88,16 +97,44 @@ RUN licences=/out/opt/mxl/share/licenses \
       install -Dm0644 "$f" "$licences/$port/copyright"; \
     done
 
+# libmxl-monitoring's core against that libmxl, with the JSON parser and
+# the test framework of its vcpkg ports. Its build makes static
+# libraries, and its own tests run on them here, so once per pin and
+# arch. The core then goes into a shared library that exports the C API
+# alone, binds every symbol when loaded and finds libmxl beside itself.
+# The library has no version call, so its name carries the tag.
+ARG LIBMXL_MONITORING_TAG
+COPY --from=monitoring-source /monitoring /monitoring
+RUN --mount=type=tmpfs,target=/dev/shm \
+    ports=$(echo /src/build/Linux-Clang-Release/vcpkg_installed/*-linux) \
+ && name="libmxl-monitoring.so.${LIBMXL_MONITORING_TAG#v}" \
+ && cmake -S /monitoring -B /monitoring/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_C_FLAGS="-march=$MXL_TARGET_ARCH" -DCMAKE_CXX_FLAGS="-march=$MXL_TARGET_ARCH" \
+      -DCMAKE_PREFIX_PATH="/out/opt/mxl;$ports" -DMXL_MONITORING_BUILD_EXAMPLES=OFF \
+ && cmake --build /monitoring/build \
+ && LD_LIBRARY_PATH=/out/opt/mxl/lib /monitoring/build/tests/mxl-monitoring-tests \
+ && echo '{ global: mxlMonitoring*; local: *; };' > /monitoring/exports \
+ && clang++ -shared -fuse-ld=lld -s -o "/out/opt/mxl/lib/$name" -Wl,-soname,"$name" \
+      -Wl,-z,defs -Wl,-z,now -Wl,-rpath,'$ORIGIN' -Wl,--version-script,/monitoring/exports \
+      -Wl,--whole-archive /monitoring/build/libmxl-monitoring.a -Wl,--no-whole-archive \
+      /out/opt/mxl/lib/libmxl.so.1 \
+ && install -Dm0644 /monitoring/LICENSE /out/opt/mxl/share/licenses/libmxl-monitoring/LICENSE
+
 ARG LIBMXL_REPOSITORY
 ARG LIBMXL_TAG
 ARG LIBMXL_COMMIT
+ARG LIBMXL_MONITORING_REPOSITORY
+ARG LIBMXL_MONITORING_COMMIT
 COPY key.sh /usr/local/bin/domain-runtime-key
 COPY sbom.py /usr/local/bin/domain-runtime-sbom
-# libmxl and its vcpkg ports as a CycloneDX fragment for the images'
-# SBOM; the key does not cover it.
+# libmxl, libmxl-monitoring and the vcpkg ports as a CycloneDX fragment
+# for the images' SBOM; the key does not cover it.
 RUN mkdir -p /out/opt/mxl/share/mfdk \
  && python3 /usr/local/bin/domain-runtime-sbom build/Linux-Clang-Release/vcpkg_installed \
-      "$LIBMXL_REPOSITORY" "$LIBMXL_TAG" "$LIBMXL_COMMIT" > /out/opt/mxl/share/mfdk/sbom.cdx.json
+      "$LIBMXL_REPOSITORY" "$LIBMXL_TAG" "$LIBMXL_COMMIT" Apache-2.0 \
+      "$LIBMXL_MONITORING_REPOSITORY" "$LIBMXL_MONITORING_TAG" "$LIBMXL_MONITORING_COMMIT" \
+      Apache-2.0 > /out/opt/mxl/share/mfdk/sbom.cdx.json
 # Stripped of its symbol table first, so the key names the shipped bytes.
 RUN find /out/opt/mxl/lib -maxdepth 1 -type f -name 'libmxl.so*' -exec strip --strip-unneeded {} + \
  && mkdir -p /out/opt/mxl/share/mfdk \

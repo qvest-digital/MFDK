@@ -8,6 +8,13 @@ libmxl:
   tag: v1.1.0
   commit: 8f3f1096e804bfb822eb959cdf2fc23199a7d15d
 
+# The libmxl-monitoring release the domain runtime carries, built against
+# that libmxl. Renovate reads the three lines in this order.
+libmxlMonitoring:
+  repository: https://github.com/marquies/libmxl-monitoring
+  tag: v0.6.0
+  commit: 449f446ca2ce341e3a885bce6c204fe071870253
+
 # The CPU baseline per arch, passed to libmxl's build as MXL_TARGET_ARCH.
 baselines:
   amd64: x86-64-v3

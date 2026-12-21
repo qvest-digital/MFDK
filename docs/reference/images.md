@@ -7,7 +7,7 @@ manager or CA bundle. The builder is a Debian image.
 
 | image | content |
 |---|---|
-| `mfdk-runtime` | the dynamic loader at its arch's path and the shared libraries `libmfdk.so`, libmxl and `mfdk-preflight` load, from Debian trixie; libmxl, stripped, and its licences from the domain runtime under `/opt/mxl`; `libmfdk.so.<major>` and `mfdk-preflight`; `/etc/ld.so.cache`; `/etc/nsswitch.conf`; the in-image BOM; licences, the crates' notices and the SBOM |
+| `mfdk-runtime` | the dynamic loader at its arch's path and the shared libraries `libmfdk.so`, libmxl and `mfdk-preflight` load, from Debian trixie; libmxl and [libmxl-monitoring](domain-runtime.md#libmxl-monitoring), stripped, and their licences from the domain runtime under `/opt/mxl`; `libmfdk.so.<major>` and `mfdk-preflight`; `/etc/ld.so.cache`; `/etc/nsswitch.conf`; the in-image BOM; licences, the crates' notices and the SBOM |
 | `mfdk-witness` | `/mfdk-witness`, static against musl at the arch's generic baseline, its licence, musl's, the crates' notices and the SBOM |
 | `mfdk-builder` | Debian trixie with the tools that build a function for both arches: [Builder](#builder) |
 
@@ -73,7 +73,7 @@ at the workspace's version. It lists:
 | source | components | in |
 |---|---|---|
 | `images/closure.sh` | the Debian release as the operating system, and each Debian package the image copies, with its source package and version in the `aquasecurity:trivy:Src*` properties, as Debian names packages in its advisories by their source | runtime |
-| the domain runtime | libmxl at the BOM's tag and commit, and each vcpkg port libmxl is built with, at its version and licence | runtime, flavour |
+| the domain runtime | libmxl and libmxl-monitoring at the BOM's tags and commits, and each vcpkg port libmxl is built with, at its version and licence | runtime, flavour |
 | `images/crates.sh` | the crates both in the list cargo-auditable embeds in each Rust binary's `.dep-v0` section and in `cargo tree` for the build that made it, without build-time crates and the workspace's own | all |
 | the toolchain | `rust-std` at the Rust version, linked statically into every Rust binary | all |
 | the toolchain | `musl` at the version the Rust toolchain's musl targets are built from, linked statically into the witness | witness |

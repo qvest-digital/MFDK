@@ -17,7 +17,8 @@ sbom = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sbom.py")
 
 def run(installed):
     return subprocess.run(
-        [sys.executable, "-I", sbom, installed, "https://github.com/owner/mxl.git", "v1.1.0", "c0ffee"],
+        [sys.executable, "-I", sbom, installed, "https://github.com/owner/mxl.git", "v1.1.0", "c0ffee", "MIT",
+         "https://github.com/other/monitoring", "v0.6.0", "decade", "Apache-2.0"],
         capture_output=True, text=True)
 
 
@@ -35,7 +36,12 @@ with tempfile.TemporaryDirectory() as tmp:
     got = json.loads(result.stdout)["components"]
     want = [
         {"type": "library", "name": "mxl", "version": "1.1.0", "purl": "pkg:github/owner/mxl@v1.1.0",
+         "licenses": [{"expression": "MIT"}],
          "properties": [{"name": "commit", "value": "c0ffee"}]},
+        {"type": "library", "name": "monitoring", "version": "0.6.0",
+         "purl": "pkg:github/other/monitoring@v0.6.0",
+         "licenses": [{"expression": "Apache-2.0"}],
+         "properties": [{"name": "commit", "value": "decade"}]},
         {"type": "library", "name": "fmt", "version": "11.0.2", "purl": "pkg:generic/fmt@11.0.2",
          "licenses": [{"expression": "MIT"}]},
         {"type": "library", "name": "zlib", "version": "1.3.1", "purl": "pkg:generic/zlib@1.3.1"},

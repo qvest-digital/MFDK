@@ -24,6 +24,9 @@ esac
 repository=$(yq -e .libmxl.repository "$bom")
 tag=$(yq -e .libmxl.tag "$bom")
 commit=$(yq -e .libmxl.commit "$bom")
+monitoring_repository=$(yq -e .libmxlMonitoring.repository "$bom")
+monitoring_tag=$(yq -e .libmxlMonitoring.tag "$bom")
+monitoring_commit=$(yq -e .libmxlMonitoring.commit "$bom")
 baseline=$(yq -e ".baselines.$arch" "$bom")
 
 docker buildx build "$here" \
@@ -33,5 +36,8 @@ docker buildx build "$here" \
     --build-arg LIBMXL_REPOSITORY="$repository" \
     --build-arg LIBMXL_TAG="$tag" \
     --build-arg LIBMXL_COMMIT="$commit" \
+    --build-arg LIBMXL_MONITORING_REPOSITORY="$monitoring_repository" \
+    --build-arg LIBMXL_MONITORING_TAG="$monitoring_tag" \
+    --build-arg LIBMXL_MONITORING_COMMIT="$monitoring_commit" \
     --build-arg MXL_TARGET_ARCH="$baseline" \
     "$@"

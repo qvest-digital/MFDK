@@ -6,6 +6,7 @@
 //! host without it. [`Libmxl::new`] opens a libmxl shared library, such as
 //! the domain runtime's, and fails unless it exports every function the
 //! headers declare. `domain-runtime/bindings.sh` generates `bindings.rs`.
+//! [`monitoring`] binds libmxl-monitoring the same way.
 //!
 //! ```no_run
 //! use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlVersionType};
@@ -26,6 +27,8 @@
 #![allow(rustdoc::broken_intra_doc_links)]
 
 include!("bindings.rs");
+
+pub mod monitoring;
 
 /// Where a function's image holds the domain runtime's libmxl, the path
 /// a function's binary loads it from.
