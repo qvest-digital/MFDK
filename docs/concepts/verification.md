@@ -97,8 +97,10 @@ leaves E; it is cleared once back within g of the median.
 ## Unit hashes
 
 The merge switches members at a grain or a page, so each replica hashes
-that unit with XXH3-64 and reports it with its entry fingerprint, a
-digest of the entries it applied.
+that unit with XXH3-64. The runtime sets the entry fingerprint in
+each unit record to zero. This field is separate from the tick's
+parameters, which the [reducer](reducer.md) derives from state after
+applying commands.
 
 | essence | hashed per unit |
 |---|---|
@@ -129,10 +131,8 @@ read again after it is hashed, and the hash is dropped when the read
 fails: the writer reopened the grain slot, or reached the samples a
 ring on, while it was hashed. The header fields hashed are the grain's
 index and length, and the instance seed is the first eight bytes of the
-instance's config hash, alike on every replica of the set. The runtime
-applies no log entry to a tick's params, so each record's entry
-fingerprint is 0. `verify: full` on a video output hashes every grain
-whole.
+instance's config hash, alike on every replica of the set.
+`verify: full` on a video output hashes every grain whole.
 
 An L2 output is not hashed: its replicas compute alike, not bit for
 bit, so it records no unit and no verdict judges it. Once the lane
@@ -322,8 +322,14 @@ The rest is refused, and counted in
 `mfdk_replica_raise_refused_total{field="margin_ceiling"}` and
 `mfdk_replica_raise_capped` only for a floor from the tag. A lowering
 of M after 300 s below the requirement stops at these floors, and a
-floor at the M in force cancels it. The lane reads its inputs at the
-margin it started with: the replicated M sets the stamping lead.
+floor at the M in force cancels it.
+
+For example, raising M from 4 to 6 ms moves the read from 4 to 6 ms
+after tick end on both [hosts](scheduler.md#threads-and-rings) from
+the change's apply tick. With other terms fixed, the minimum stamping
+lead rises by 2 ms. The leader already allows for pending raises
+when [stamping](runtime.md#replicas). The flow's
+`urn:x-mfdk:earliest-commit-ns` tag keeps its starting value.
 
 ## Inputs
 
@@ -390,13 +396,9 @@ apply point, so a tick reads the flow in force at its start. What a
 replica makes of the committed flow, `accept` and a followed geometry
 among it, is in [MXL I/O](mxl-io.md#committed-flows).
 
-A joining voter's read window of an input is `(catchup + 2) tau + M +
-|d|`, at the set's M in force when the join starts. Each input's history
-then must cover the window plus a resync budget of 50 ms;
-`Observed::join_history` answers the shortfall, naming the history
-needed, or the join budget's history, the least history less the window
-over the inputs. An input no engine reported bounds nothing. The caller
-that starts a join runs this check and refuses the join on a shortfall.
+The live lane uses committed history to [check each input](runtime.md#exit-codes).
+A short input is refused. The [replay budget](joins.md#in-the-runtime)
+uses the joiner's local rings.
 
 The committed observations and clock verdicts are part of the state
 snapshot.

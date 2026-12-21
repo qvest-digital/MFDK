@@ -86,11 +86,20 @@ defaults are where the chart and the image put them:
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
+| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
 | 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+
+On a pull domain, `PullTick::run` catches a panic and returns
+`Err(Stop::Fault { tick })`. The [timecode loop](../../examples/timecode/src/main.rs)
+propagates the error with `?`. If the loop returns `Ok(())` instead,
+the runtime treats it as `Stop::Stopped` (exit 0).
+
+On a hard-rt singleton, the tick thread catches a panic in `process`,
+halts processing and sends the fault to the
+[reducer](faults.md#on-a-singletons-reducer-thread). The process stays up.
 
 A lane that builds on its followed inputs does not exit 78 when its
 build is refused for the definitions those inputs give: a flow held with
@@ -406,9 +415,8 @@ is unread.
 An engine that could not read the marker at its start reads it again
 2 s after each read; a read the API does not answer ends at the 10 s
 request timeout, so reads are up to 12 s apart. A tick's hold is D and
-its window w. The lane keeps the margin it started at;
-a raise entered later moves the contact core's instants, not the
-lane's due time.
+its window w. A [margin change](verification.md#margin-floor) moves
+the lane's read time from the tick where the change takes effect.
 
 The fence on the tick thread hands each tick to the fence thread and
 takes its answer, over two wait-free rings, so it neither allocates nor
@@ -434,8 +442,10 @@ tick is counted when it commits, in `replica.committed_late` and
 `mfdk_replica_committed_late_total`, since
 the contact core then holds that tick committed while its member flows
 hold INVALID. An audio output switches keys only at a tick that starts
-on a 1024-sample page boundary, and its ticks complete no unit, since
-pages are not numbered yet. A tick withheld for a cause withdraws the
+on a 1024-sample page boundary. The fence tracks the newest page a
+tick completes. At 1920 samples per tick, tick 3 completes pages 5
+and 6. The fence uses 6, while the [verifier](verification.md#unit-hashes)
+can hash both. A tick withheld for a cause withdraws the
 replica: from then it commits a tick only through, on evidence from
 every other engine, until a baseline names it.
 
@@ -484,12 +494,13 @@ epoch. A restart record that cannot be decoded ends the start with
 exit 78. A store left with records but no restart record, by an exit in the
 middle of an emptying, is emptied as the start draws its incarnation.
 
-In a set of an `unbounded` component only the engine that started the
-set computes from the set's state. Every other engine, one that joins
-or one restarted on its store, computes from a `Default` state the set
-never had; no join hands it the set's state in this version, so it
-withholds every tick and never commits, and reports its state not
-built.
+An `unbounded` joiner withholds ticks while its state is unbuilt.
+It takes a donor's signal state, replays ticks and hands the state to
+the tick thread. It then runs in [shadow](joins.md#shadow) until it
+can resume. A permanent core refusal leaves it running unbuilt.
+For slow [join attempts](joins.md#a-class-3-join), check the
+[`replica.replay_too_slow` log](../reference/observability.md#logs)
+and [start hold metric](../reference/observability.md#metrics).
 
 Each engine reports its config hash, and the leader promotes a learner,
 or swaps a slot's later incarnation in for its earlier one, only while
@@ -596,7 +607,12 @@ dropped and compares in constant time. `/status` gives, per secret,
 
 ## Readiness
 
-A process is ready while the tick after its newest written one has not
+While waiting for inputs, a [held start](#the-lane) can become ready
+after 120 s on first start or immediately on restart. A replica still
+needs majority contact. Check `startHold` in `/status` and each output
+in `/delivering`. A ready process can still show `pending`.
+
+Once the lane runs, the process is ready while the tick after its newest written one has not
 passed its last instant, past which the lane writes its fill, and under
 `rt.require: fifo` only while every thread that asked for SCHED_FIFO
 runs it. A tick counts as written once it was computed or filled and

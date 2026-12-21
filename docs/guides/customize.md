@@ -213,6 +213,14 @@ Slot 0 treats a marker from the previous install as absent.
 ```sh
 version=$(yq -r '.mfdk.chartContract' chart/fixtures/timecode/values.yaml)
 witness=ghcr.io/qvest-digital/mfdk-witness:$version
+docker image inspect "$witness" --format '{{.Id}}'
+```
+
+If this prints an image ID, stop here and [remove the cluster](#remove-the-cluster).
+The chart fixes the tag. Building with `--load` could replace another
+image. Continue only if Docker reports that the image does not exist.
+
+```sh
 images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
 kind load docker-image "$witness" --name mfdk-lockstep
 helm uninstall timecode --kube-context kind-mfdk-lockstep
@@ -258,6 +266,10 @@ After inspection, even if a check failed, run this separately.
 ```sh
 kind delete cluster --name mfdk-lockstep
 ```
+
+Check the exit status and run `kind get clusters`. If deletion failed
+and `mfdk-lockstep` is still listed, inspect the error and retry the
+same deletion. Confirm the name is gone before creating another cluster.
 
 ## Extensions and devices
 

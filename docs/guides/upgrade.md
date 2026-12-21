@@ -175,8 +175,13 @@ changed since `mfdk new` committed it:
 git -C ../functions/demo diff --stat "$(git -C ../functions/demo rev-list --max-parents=0 HEAD)"
 ```
 
-Read the target version from the new checkout. For unmodified
-files, render the workflows and Dockerfile from the target templates:
+The loop overwrites every file in its list. Remove any customized
+file from the list before running it. Skip the loop if all three
+changed, but still read the target version.
+
+For a customized file, keep the edits and set the default image tags
+by hand to `$version` in both CI jobs and both Dockerfile arguments. Pin
+`function-release.yml` in the release workflow to `$new`.
 
 ```sh
 version=$(cargo metadata --no-deps --format-version 1 |
@@ -186,10 +191,6 @@ for file in .github/workflows/ci.yml .github/workflows/release.yml Dockerfile; d
     "crates/mfdk-cli/templates/rust/$file" > "../functions/demo/$file"
 done
 ```
-
-For a customized file, keep the edits and set the default image tags
-by hand to `$version` in both CI jobs and both Dockerfile arguments. Pin
-`function-release.yml` in the release workflow to `$new`.
 
 The MFDK's own two files hold no placeholder, so a copy takes them
 whole:

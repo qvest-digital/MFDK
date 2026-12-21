@@ -18,14 +18,25 @@ C ABI and file formats can change. CI tests amd64 and arm64.
 
 ## Where to start
 
-1. [Install](docs/guides/install.md): the source, the `mfdk` command
-   line and the domain runtime, which the examples and `mfdk new` use.
-2. [Examples](examples/README.md): small functions, from a tick
-   counter to a function on a device, with the commands that test them.
-3. [Your first function](docs/guides/first-function.md): change the counter and test it.
+1. [Install](docs/guides/install.md): get the source and create `demo`.
+2. Optionally run the [examples](examples/README.md) in `MFDK/`.
+3. [Your first function](docs/guides/first-function.md): change the
+   counter in `functions/demo/` and test it.
 4. [Terms](#terms) and [documentation](docs/README.md).
 5. For contributors only: [AGENTS.md](AGENTS.md), the rules for changing
    this repository.
+
+After installation the directories look like this.
+
+```text
+parent/
+  MFDK/             source and examples
+  functions/demo/   new function
+```
+
+If the [HTTPS clone](docs/guides/install.md#1-get-the-source) invokes SSH,
+check Git's `insteadOf` rules. Ignoring global configuration also hides
+any commit identity set there. Check the identity again before scaffolding.
 
 ## Terms
 

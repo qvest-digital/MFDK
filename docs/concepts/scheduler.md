@@ -206,8 +206,9 @@ size, for `repeat`, an empty grain before the first; zeros for
 the input's flow for `black`, an empty grain before its flow first
 opened; nothing for `none`. A singleton writes the same fills for a
 tick it withholds, `black` as the black grain of its output's flow.
-`black` on a port that is not video is refused when the lane is built,
-and so is `constant`, whose content no declaration gives.
+The lane refuses `black` outside video. For `constant`, the function
+supplies bytes at set-up. See [fill rules](mxl-io.md#input-state-and-source)
+for supported ports and content checks.
 
 A tick whose params do not cover it at its due time is queued
 withheld, and computed into scratch slots once they do, before any
@@ -283,8 +284,8 @@ it, so the heads keep moving while the function's thread is elsewhere.
 `next_tick` still hands that tick out, late, and `process` computes it
 into scratch. When the clock thread claimed one output first, the step
 withholds the tick on the outputs it claimed before it releases them.
-A panic in `process` withholds the tick, is written to the fault record
-and ends the run with a fault.
+A panic in `process` withholds the tick. The step returns
+[`Stop::Fault` to the pull loop](runtime.md#exit-codes).
 A video or data commit sleeps until the tick is committed or withheld.
 
 In a lane whose outputs are all audio the clock thread is the commit

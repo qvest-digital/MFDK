@@ -5,6 +5,12 @@ Each one's `src/lib.rs` starts with what it does, and its
 `mfdk.descriptor.json` is what it declares. CI builds and tests all of
 them.
 
+A [family](../docs/reference/descriptor.md#digests-and-keys) groups
+ports whose names match a pattern. A command takes effect at its
+[apply point](../docs/concepts/commands.md). A device fault can mark
+a tick [`Suspect`](../docs/concepts/scheduler.md#the-tick-loop), so
+the runtime withholds its result.
+
 | example | what it shows |
 |---|---|
 | [count](count/) | the smallest function: one data output on a hard-rt domain, one command, the four calls `describe`, `reduce`, `derive` and `process`, and `mfdk::run` |
@@ -23,12 +29,15 @@ Rust one. [C ABI](../docs/reference/c-abi.md) explains it.
 These run on Linux, amd64 or arm64, from the repository's root. Rust
 comes from [rustup](https://rustup.rs), which installs the toolchain
 `rust-toolchain.toml` pins on the first `cargo` command; the first build
-compiles the whole workspace. Each example's crate is
+compiles the selected package and its dependencies. Each example package is
 `mfdk-example-<name>`: replace `gain` with any name from the table.
 
 ```sh
 cargo test --locked -p mfdk-example-gain
 ```
+
+In one build of all six examples, `target/debug` took about 11 GB,
+in addition to the images and demo. Build sizes vary.
 
 Each test binary prints a line starting `test result: ok.` Tests that need
 libmxl count as ignored.

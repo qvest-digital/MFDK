@@ -108,8 +108,16 @@ gh attestation verify oci://<image>@<digest> --repo <owner>/<repository> \
   --signer-workflow qvest-digital/MFDK/.github/workflows/function-release.yml
 ```
 
+## Install a published chart
+
+Without a published chart, [render one locally](chart.md#rendering-a-chart).
+For a published chart, set `mxl.volume` or enable `mxl.csi.enabled`
+in `instance.yaml`. Configure the function's ports under `mfdk.io`.
+See [Configure it](../guides/deploy.md#4-configure-it) for an example.
+Leave out the local image override to use the published image.
+
 ```sh
-helm install <release> oci://<image>/charts/<function> --version <version>
+helm install <release> oci://<image>/charts/<function> --version <version> -f instance.yaml
 ```
 
 The chart names the image by the index's digest and carries the library

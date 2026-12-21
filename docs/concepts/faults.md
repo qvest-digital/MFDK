@@ -42,6 +42,10 @@ so the next attempt takes a core past it
 
 ## The fault record
 
+A valid `<store>/fault` record with a different format or an unknown
+flag bit stops startup with exit 78. After a rollback, deleting that
+file loses any halt it records and can replay the faulting tick.
+
 A fault that kills the process on a thread that holds a slot of the
 record is recorded before the process exits, in a file a container
 restart keeps (`mfdk_rt::fault::Record`). Every thread that runs the
@@ -61,9 +65,9 @@ so the reducer can halt on the record before deriving again.
 | pull thread | a soft-rt pull domain | each `PullTick::run` call, the function's work on a tick |
 | replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process`, each flagged `replay` |
 
-A panic `PullTick::run` catches is written to the record before the
-host exits, as a fatal signal is, so a restart halts there; a failed
-write is said once on stderr. Code on the pull thread outside `run`, its
+When `PullTick::run` catches a panic, it writes the record before
+[returning the error](runtime.md#exit-codes) so a restart halts there.
+It reports a failed write once on stderr. Code on the pull thread outside `run`, its
 set-up and the code between ticks among it, and threads a function or a
 library starts are not recorded.
 
@@ -185,12 +189,6 @@ A record that is empty, cut short or fails its checksum reads as none.
 halts at: the faulted call's tick, when the command its state applied
 last before that tick is the one the call names (see below). A fault of
 no call, or of a call a replay thread entered, halts nothing. `Record::clear` empties the record.
-The record carries its format, `fault::FORMAT`. A start that finds a
-sound record of another format, or with a flag bit the build does not
-know, exits 78: a build reads only its own. The message names the file,
-`<store>/fault`. After a rollback to a build that refuses it, deleting the
-file clears the refusal, at the cost of the halt it may record: the
-restart runs the faulted tick again.
 
 ## Halting on a fault
 

@@ -64,6 +64,9 @@ sequenceDiagram
     D->>D: wait for a tick k0 whose successor starts at or after it
     D-->>J: CoreHead(k0, next, compute version, length)
     D-->>J: the bytes, in chunks
+    break permanent core refusal
+        J->>J: release purges, stop retrying and stay unbuilt
+    end
     loop k0 + 1, k0 + 2, ... until caught up
         J->>J: replay: commands from the seed and the log, inputs from history
     end
@@ -76,8 +79,6 @@ sequenceDiagram
     else failed otherwise and retried
         J->>J: drop the replay, releasing the purges
         J->>J: wait 1 s, doubling up to 30 s, then seed again
-    else refused for good
-        J->>J: drop the replay, releasing the purges; rebuild
     end
 ```
 
@@ -94,7 +95,8 @@ sequenceDiagram
   chunks of 1 MiB. A core of more than the declared
   `state.signalMaxBytes`, which is at most `CORE_MAX` (256 MiB), or of
   another `COMPUTE_VERSION`, or one that does not decode, is refused
-  for good and the joiner rebuilds.
+  for good. The joiner logs `replica.core_refused`, stops retrying
+  and stays running with its state unbuilt.
 - **Replay.** The replay's copy of the command log takes the seed's
   state and every committed entry above it, tick by tick in apply order
   with the log's restamps and voids, as the live reducer does. It never
@@ -104,12 +106,8 @@ sequenceDiagram
   held back fails the attempt. Its product state is its own and is
   dropped at the hand-off: only the signal state moves. Until then the
   joiner reports its state not built.
-- **History.** Before the first attempt, every input with a committed
-  history must hold the joiner's read window plus 50 ms.
-  `Observed::join_history` answers the history a short input needs, a
-  configuration fix, or else the budget's `history`, the least history
-  less the read window ([Inputs](verification.md#inputs)). The caller
-  that starts the join runs it and refuses the join on a shortfall.
+- **History.** Replay uses the time left in the joiner's local
+  input rings after its read window. See [the runtime](#in-the-runtime).
 - **Speed.** `Budget::judge` judges the replay from its eighth tick and
   50 ms of input on. At its measured speed it must catch up while the
   first inputs it read stay in the history less the read window:
@@ -204,6 +202,7 @@ mode. It starts with the core as its signal state, the state after
 ```mermaid
 sequenceDiagram
     participant R as replay thread
+    participant D as donor
     participant H as input history
     participant T as tick thread
     R->>H: read tick k0 + 1's inputs: index k0 + 1 - d
@@ -224,8 +223,9 @@ sequenceDiagram
         R->>R: advance the copy to k: reduce, derive
         R->>H: read tick k's inputs
         R->>R: process, unless the commands halt k
-        alt process panicked
-            R->>R: halt the copy's commands at k
+        break process panicked
+            R-->>R: fail attempt at k, discard the copy
+            R->>D: request a fresh core past k on retry
         end
         R->>R: judge the pace
     end
@@ -352,9 +352,10 @@ flowchart LR
   digest it does not carry, exits the process with that error's code,
   78, as a start on the same store does. A core refused for good leaves
   the replica running unbuilt.
-- **History.** No engine reports an input's readable history into the
-  log, so `Observed::join_history` has no input to bound the budget by.
-  The joiner takes it from its own rings: the least span an input ring
+- **History.** Engines report history for [live inputs](verification.md#inputs).
+  A short committed history makes that input absent. The runtime does
+  not call `Observed::join_history` to refuse a join. It bounds replay
+  by the least span an open local input ring
   holds, `grainCount - 1` grains or half the samples, at the rate the
   input reads at, less its read window `(catchup + 2) tau + M + |d|` at
   the set's M in force.

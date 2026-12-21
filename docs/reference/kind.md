@@ -14,9 +14,18 @@ flowchart LR
     down --> report["report.json, exit code"]
 ```
 
-Before running either command, check the [cluster name](#cluster).
-The runner deletes an existing cluster named `mfdk-` followed by the
-first eight hex digits of the checkout path's SHA-256 hash.
+The runner deletes an existing cluster with the [same name](#cluster).
+Preview the name from the checkout root before either run:
+
+```sh
+hash=$(printf '%s' "$(pwd -P)" | sha256sum | cut -c1-8)
+echo "mfdk-$hash"
+kind get clusters
+```
+
+Stop if that name is in use. The runner has no name override. If a
+specific prefix is required, use [Deploy](../guides/deploy.md) for a
+manual smoke test and substitute an unused name throughout.
 
 ```sh
 mfdk-kind --descriptor FILE --node-image REF --case MFDK-KND-001
@@ -70,6 +79,13 @@ node=$(yq -r '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
 ref=$(yq -r '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 witness=ghcr.io/qvest-digital/mfdk-witness:$version
+docker image inspect "$witness" --format '{{.Id}}'
+```
+
+If Docker prints an image ID, stop. The build would replace that tag.
+Continue in the same shell only if Docker reports no such image.
+
+```sh
 images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
 curl -fsSL -o target/mxlflowredundancysets.yaml \
   "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"

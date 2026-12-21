@@ -117,8 +117,14 @@ such as `output`, takes the instance's port names.
 Each input adds 10 series on a singleton and 23 on a replica. The
 replica's `mfdk_input_lateness_ratio` adds 11 buckets, a sum and a
 count. With the optional commit lateness histogram the totals are 29
-and 42. The overall series budget allows 242 per process, 66 per
-output and 20 per input, or 39 per input with that option enabled.
+and 42. Two inputs therefore add 46 series to a replica, or 84 with
+the histogram, on top of its base and output series.
+
+The runtime test checks the total for 64 inputs with 4 outputs and
+24 inputs with 9 outputs against `242 + 66 * outputs + 20 * inputs`
+(39 per input with the histogram). The extra three series per replica
+input use spare room in the combined base and output allowance. The
+test imposes no separate limit on each input.
 
 | group | series |
 |---|---|

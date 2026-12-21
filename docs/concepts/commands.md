@@ -175,35 +175,27 @@ after the cancel, and refuses the cancel `too_late` otherwise. The
 claimed target keeps its place in the pending set and its lock until
 an entry's E passes the cancel's slot; a decision on the cancel moves
 the claim, and a void drops it. E passing the cancel releases the
-target and its lock, so a command replacing the target before the
-target's time is admitted at once. A late cancel is decided only after
-E passed it, so admission keeps the target it released, with its bytes,
-until E passes the target too. A decision that restamps the cancel
-before the target claims it again; one that restamps it to or past the
-target, or voids it, voids the target `activation_late`, whether or not
-a command was admitted on its keys since: it does not apply, under that
-outcome rather than `cancelled`. No replica applies a target while its
-cancel is held unresolved, so every replica agrees that it never
-applied, or it resyncs: a replica that took the target before the
-cancel committed diverges.
+target and its lock.
 
-The cancel then waits in the timeline at its own apply point, like any
-command. When the timeline reaches it, it removes its target if the
-target applies after it, and the target's outcome is `cancelled`;
-otherwise the target applied first and the cancel is `too_late`. A
-cancel committed past its apply point is held unresolved and decided
-like any late command:
+While the cancel is unresolved, the timeline holds its target even
+past the target's apply point. The following cases start with a
+cancel at C before a target at A. Once E passes C, admission keeps
+the released target until E passes A.
 
 ```text
-cancel at C, target at A, C < A
-  held in time           --> at C: the target is removed, cancelled
-  late, some voter
-  applied it in time     --> stands: a replica that held it past C
-                             diverges, as for any command
-  late, none applied it  --> restamped to C' > C
-                             C' < A: the target is removed, cancelled
-                             C' >= A: the target applied, too_late
+cancel in time or stands       -> cancel applied, target cancelled
+restamped before A             -> at the new slot, cancel applied,
+                                  target cancelled
+restamped at or past A while the released target is still held
+  at the decision              -> target refused: activation_late
+  at the new cancel slot       -> no target left: cancel refused too_late
+cancel voided while released   -> cancel refused with the Void reason,
+                                  target refused: activation_late
 ```
+
+If every replica applied the target before the cancel committed,
+a restamp past A leaves the target applied and the cancel `too_late`.
+A replica that already applied a target the decision voids diverges.
 
 A command declared `lock: scheduled` and requested for an instant locks
 the keys it sets from its admission. Admission refuses every other
@@ -216,16 +208,16 @@ stateDiagram-v2
     [*] --> Held: scheduled command admitted
     Held --> Held: a restamp moves it, before the decision's own floor passes it
     Held --> [*]: an entry whose floor P passes the apply point
-    Held --> Released: an entry whose E passes its cancel
-    Released --> Held: the cancel restamped to or past it, or voided
-    Released --> [*]: an entry whose E passes it
+    Held --> [*]: an entry whose E passes its cancel
     Held --> [*]: the command voided
 ```
 
-From the release on, every new command applies after the locked one.
-A locked command that turns out late after its release is voided
-`activation_late` and never restamped: a command admitted since may set
-what it sets.
+Once E passes the cancel, a replacement can apply before A. If the
+cancel is restamped before A, the target returns to the pending set
+without its lock. No decision restores a released lock.
+
+If the floor has passed a late scheduled command with a lock and
+no voter applied it, the leader voids it with `activation_late`.
 
 ## Enabling commands
 

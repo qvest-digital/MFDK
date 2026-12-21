@@ -132,8 +132,7 @@ gain: f32   line: Vec<f32>                                   taps: Box<[f32]>
 - A doc comment on a field or variant is its description.
 - Each parameter field gets a const naming it, `GRAIN_RATE` for
   `grain_rate`.
-- A parameter named `redundancy` or `timing` is refused: those keys are
-  the MFDK's ([timing keys](descriptor.md#timing-keys)).
+- Top-level parameters cannot use the [reserved names](descriptor.md#type-vocabulary).
 
 ## Commands
 
