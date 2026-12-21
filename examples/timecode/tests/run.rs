@@ -1045,3 +1045,32 @@ fn a_ring_too_short_for_the_write_ahead_holds_the_start() {
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
 }
+
+// An engine killed with SIGKILL is started again with its store, as a pod
+// restarted in place is, or with its store emptied, as a pod without a
+// volume is. It takes the set's state, resumes and turns ready whichever
+// slot it holds, and the set commits alike after it. The API holds the
+// bootstrap marker, so slot 0 on its emptied store starts no set alone.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_killed_lockstep_engine_rejoins_in_any_slot() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for empty in [false, true] {
+        let mut set = Set::new(if empty { "kill-empty" } else { "kill" }, 3, false);
+        set.api(&runtime, &format!("{NAME}-1"));
+        process::kill_each(&set, empty, false);
+    }
+}
+
+// An engine of two and a witness rejoins the same way.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_killed_engine_of_two_plus_witness_rejoins() {
+    for empty in [false, true] {
+        let mut set = Set::new(if empty { "empty2w" } else { "kill2w" }, 2, true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        set.api(&runtime, &format!("{NAME}-1"));
+        let _witness = set.witness(&runtime);
+        process::kill_each(&set, empty, false);
+    }
+}

@@ -398,6 +398,7 @@ where
     let mut too_slow = false;
     // The boundary of the tick the last attempt's copy faulted in.
     let mut faulted = None;
+    let mut waits = None;
     loop {
         if !pause(wait, stop) || j.giver.closed() {
             return Ok(());
@@ -405,7 +406,9 @@ where
         wait = POLL;
         let requested = clock.now();
         let kept = Cell::new(false);
-        let failed = match attempt(j, requested, faulted, &kept, &mut armed, clock, stop) {
+        let failed = match logged_attempt(&mut waits, log::logger(), || {
+            attempt(j, requested, faulted, &kept, &mut armed, clock, stop)
+        }) {
             Ok(Attempted::Handed(at)) => {
                 j.replica.exchange.with(|c, _| c.took_state());
                 log::log(
@@ -465,6 +468,44 @@ where
             }
         }
     }
+}
+
+/// What a join attempt waits on before it tries again.
+#[derive(PartialEq)]
+enum Waits {
+    /// A seed: [`Attempted::Unseeded`].
+    Seed,
+    /// The end of a failure of this kind.
+    Failed(std::mem::Discriminant<Failed>),
+}
+
+/// Report the first wait and each change of cause, never a terminal end.
+fn logged_attempt(
+    last: &mut Option<Waits>,
+    logger: &log::Logger,
+    run: impl FnOnce() -> Result<Attempted, Failed>,
+) -> Result<Attempted, Failed> {
+    let result = run();
+    let cause = match &result {
+        Ok(Attempted::Unseeded) => Waits::Seed,
+        Err(f) if f.retries() => Waits::Failed(std::mem::discriminant(f)),
+        _ => return result,
+    };
+    if last.as_ref() != Some(&cause) {
+        let why = match &result {
+            Err(f) => format!("{f:?}"),
+            Ok(_) => {
+                "the store holds no snapshot to replay from and not the log from its start".into()
+            }
+        };
+        logger.log(
+            events::REPLICA_JOIN_WAIT,
+            &format!("join waits: {why}"),
+            json!({"cause": why}),
+        );
+        *last = Some(cause);
+    }
+    result
 }
 
 /// How a join that retries no more ends: the process exits with the code
@@ -876,6 +917,47 @@ mod tests {
         let exit = given_up(Failed::Exit(admission)).unwrap_err();
         assert_eq!(exit.code, 70);
         assert!(given_up(Failed::Refused).is_ok());
+    }
+
+    // A join that keeps failing alike logs its cause once, and again each
+    // time the cause changes.
+    #[test]
+    fn a_join_logs_what_it_waits_on_once_per_change() {
+        let mut last = None;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let logger = log::Logger::new(Box::new(file.reopen().unwrap()));
+        for result in [
+            Ok(Attempted::Unseeded),
+            Ok(Attempted::Unseeded),
+            Err(Failed::NoCore),
+            Err(Failed::NoCore),
+            Err(Failed::Fpenv { tick: 3 }),
+            Err(Failed::Fpenv { tick: 4 }),
+            Ok(Attempted::Unseeded),
+            Err(Failed::Refused),
+        ] {
+            let _ = logged_attempt(&mut last, &logger, || result);
+        }
+        let lines = std::fs::read_to_string(file.path()).unwrap();
+        let records: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 4, "{lines}");
+        assert!(
+            records
+                .iter()
+                .all(|r| r["event"] == "replica.join_wait" && r["level"] == "warn")
+        );
+        assert!(
+            records[0]["cause"]
+                .as_str()
+                .unwrap()
+                .contains("no snapshot")
+        );
+        assert_eq!(records[1]["cause"], "NoCore");
+        assert_eq!(records[2]["cause"], "Fpenv { tick: 3 }");
+        assert_eq!(records[3]["cause"], records[0]["cause"]);
     }
 }
 

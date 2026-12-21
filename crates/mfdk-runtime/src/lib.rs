@@ -2332,14 +2332,18 @@ where
             // draining, answers as the last readiness line says.
             obs.health.set_ready(probed);
             report_ready(obs.health.ready(), is_ready);
-            if !matches!(obs.lifecycle(), Some("draining" | "restart_wait")) {
-                obs.set_lifecycle(match () {
-                    _ if is_ready => "producing",
-                    _ if was_withdrawn => "fence_held",
-                    _ if !verified => "clock_unverified",
-                    _ => "starting",
-                });
-            }
+            let current = obs.lifecycle();
+            let member = current == Some("restart_wait")
+                && replica
+                    .as_ref()
+                    .is_some_and(|(r, _)| r.exchange.with(|c, _| c.member(r.id)));
+            obs.set_lifecycle(lane_lifecycle(
+                current,
+                member,
+                is_ready,
+                was_withdrawn,
+                verified,
+            ));
             if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
                 published = Some(Instant::now());
                 let rt = (threads.strict, threads.require_fifo);
@@ -2859,6 +2863,23 @@ fn probed(probe: &mut Readiness, ready: bool, majority: bool, booked: bool, now:
     probe.observe(ready && booked, ready && majority, now)
 }
 
+fn lane_lifecycle(
+    current: Option<&str>,
+    member: bool,
+    ready: bool,
+    withdrawn: bool,
+    verified: bool,
+) -> &'static str {
+    match current {
+        Some("draining") => "draining",
+        Some("restart_wait") if !member => "restart_wait",
+        _ if ready => "producing",
+        _ if withdrawn => "fence_held",
+        _ if !verified => "clock_unverified",
+        _ => "starting",
+    }
+}
+
 fn audio_output(out: &Value) -> bool {
     out["geometry"].get("channels").is_some()
 }
@@ -2941,6 +2962,27 @@ impl ClockDomain {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn restart_wait_ends_on_membership_even_before_readiness() {
+        let waiting = Some("restart_wait");
+        assert_eq!(
+            lane_lifecycle(waiting, false, true, false, true),
+            "restart_wait"
+        );
+        assert_eq!(
+            lane_lifecycle(waiting, true, false, false, true),
+            "starting"
+        );
+        assert_eq!(
+            lane_lifecycle(waiting, true, true, false, true),
+            "producing"
+        );
+        assert_eq!(
+            lane_lifecycle(Some("draining"), true, true, false, true),
+            "draining"
+        );
+    }
 
     #[test]
     fn a_revised_record_can_move_to_the_takeover_limit_but_no_earlier() {

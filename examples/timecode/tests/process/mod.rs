@@ -26,7 +26,7 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::wire::Seat;
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{node_id, pki};
-use mfdk_time::Rate;
+use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use openraft::{EntryPayload, RaftLogReader};
 use port::free;
@@ -179,7 +179,11 @@ pub fn ops_read(addr: &str, path: &str) -> std::io::Result<String> {
 /// The status and body of a GET, preserving probe errors.
 pub fn ops_response(addr: &str, path: &str) -> std::io::Result<(u16, String)> {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(addr)?;
+    let timeout = Duration::from_secs(3);
+    let addr = addr.parse().map_err(std::io::Error::other)?;
+    let mut s = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
     s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())?;
     let mut out = String::new();
     s.read_to_string(&mut out)?;
@@ -705,6 +709,125 @@ fn a_grain_copied_while_its_slot_opens_again_reads_as_none() {
     );
 }
 
+/// Keep the full diagnostics, but only use lines after the last exit.
+fn current(said: &str) -> &str {
+    match said.rsplit_once("mfdk: exit ") {
+        Some((_, exit)) => exit.split_once('\n').map_or("", |(_, rest)| rest),
+        None => said,
+    }
+}
+
+fn output_rate(def: &str) -> Rate {
+    if let Some(rate) = mfdk_mxl::flow::sample_rate(def) {
+        return rate;
+    }
+    let flow: serde_json::Value = serde_json::from_str(def).unwrap();
+    let rate = &flow["grain_rate"];
+    Rate::new(
+        rate["numerator"].as_i64().unwrap(),
+        rate["denominator"].as_i64().unwrap_or(1),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_commit_window_uses_the_member_flows_rate() {
+    for (field, n, d) in [
+        ("grain_rate", 25, 1),
+        ("grain_rate", 60000, 1001),
+        ("sample_rate", 48000, 1),
+    ] {
+        let def = serde_json::json!({(field): {"numerator": n, "denominator": d}});
+        assert_eq!(output_rate(&def.to_string()), Rate::new(n, d).unwrap());
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    from: Option<u64>,
+    alike: BTreeSet<u64>,
+}
+
+impl Window {
+    fn restarted(&mut self, before: usize, after: usize) {
+        if before != after {
+            self.from = None;
+            self.alike.clear();
+        }
+    }
+}
+
+#[test]
+fn a_budget_exit_discards_the_join_and_partial_commit_window() {
+    let mut said = String::from("mfdk: joined\nmfdk: ops listener on old\nmfdk: resumed\n");
+    let mut window = Window {
+        from: Some(5),
+        alike: (5..14).collect(),
+    };
+    assert!(current(&said).contains("mfdk: joined"));
+    said.push_str("mfdk: exit 1: tick 14 beyond the catch-up budget\n");
+    assert!(past_budget(Some(1), &said, false, false));
+    window.restarted(0, 1);
+    said.push_str("mfdk: starting\n");
+    assert_eq!(current(&said), "mfdk: starting\n");
+    assert!(window.alike.is_empty() && window.from.is_none());
+}
+
+#[test]
+fn readiness_waits_for_a_voter_and_production_across_probe_errors() {
+    let said = "mfdk: ops listener on listener";
+    let probe = |body: &str, state: &str| {
+        recovered(said, |_, path| {
+            let reply = match path {
+                "/readyz" => "",
+                "/replicas" => body,
+                "/status" => state,
+                _ => unreachable!(),
+            };
+            Ok((200, reply.to_owned()))
+        })
+    };
+    let producing = r#"{"lifecycle":"producing"}"#;
+    let member = r#"{"voters":[{"self":true}]}"#;
+    assert!(!probe(r#"{"voters":[]}"#, producing).unwrap());
+    assert!(probe("malformed", producing).is_err());
+    assert!(!probe(member, r#"{"lifecycle":"restart_wait"}"#).unwrap());
+    assert!(probe(member, producing).unwrap());
+}
+
+fn recovered(
+    said: &str,
+    get: impl Fn(&str, &str) -> std::io::Result<(u16, String)>,
+) -> std::io::Result<bool> {
+    let Some(addr) = said
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+    else {
+        return Ok(false);
+    };
+    let withdrawn = said
+        .lines()
+        .rev()
+        .find(|l| matches!(*l, "mfdk: withdrawn" | "mfdk: resumed"))
+        == Some("mfdk: withdrawn");
+    if withdrawn || get(addr, "/readyz")?.0 != 200 {
+        return Ok(false);
+    }
+    let page = |path| -> std::io::Result<serde_json::Value> {
+        let (code, body) = get(addr, path)?;
+        if code != 200 {
+            return Err(std::io::Error::other(format!("{path}: {code}")));
+        }
+        Ok(serde_json::from_str(&body)?)
+    };
+    let voters = page("/replicas")?;
+    let member = voters["voters"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|r| r["self"] == true));
+    Ok(member && page("/status")?["lifecycle"] == "producing")
+}
+
 /// The most times [`Restarting`] starts an engine again, over all of them.
 const RESTARTS: usize = 20;
 
@@ -758,6 +881,10 @@ impl<'s> Restarting<'s> {
 
     /// Takes what each engine said, and starts again each that exited.
     pub fn tend(&mut self) {
+        self.tend_after_kill(false);
+    }
+
+    fn tend_after_kill(&mut self, empty_zero: bool) {
         for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
             let status = child.try_wait().unwrap();
             // An exited engine's stdout is at its end, so this returns.
@@ -772,7 +899,15 @@ impl<'s> Restarting<'s> {
             };
             self.exits.push((k, status.code()));
             assert!(
-                past_budget(status.code(), &self.said[k], self.rejoins, self.resyncs),
+                past_budget(status.code(), &self.said[k], self.rejoins, self.resyncs)
+                    || (empty_zero
+                        && k == 0
+                        && status.code() == Some(75)
+                        && self.said[k]
+                            .lines()
+                            .last()
+                            .is_some_and(|l| l
+                                .starts_with("mfdk: exit 75: rejoin: slot 0 heard a group epoch"))),
                 "engine {k} exited {status}; it said:\n{}",
                 self.said[k]
             );
@@ -826,14 +961,20 @@ impl<'s> Restarting<'s> {
     /// engines committed differently, or after 180 s, a stuck test's
     /// deadline, or on an exit [`Restarting::tend`] does not restart.
     pub fn join_and_commit_alike(&mut self, joiners: &[usize], from: u64) {
+        self.commits(joiners, from, None);
+    }
+
+    fn commits(&mut self, joiners: &[usize], from: u64, recovery: Option<(usize, bool)>) {
         // SAFETY: the path holds the domain runtime's libmxl.
         let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
         let domain = Domain::open(&libmxl, &self.set.dir.join("mxl")).unwrap();
-        let rate = Rate::new(50, 1).unwrap();
+        let mxl = Mxl::new(&libmxl);
         let n = self.set.engines.len() as u32;
-        let mut alike = BTreeSet::new();
+        let mut window = Window::default();
+        let mut rate = None;
+        let mut probe_error = None;
         let deadline = Instant::now() + Duration::from_secs(180);
-        while alike.len() < 10 {
+        loop {
             if Instant::now() >= deadline {
                 // Each engine's state as the set stalled, read off its
                 // newest ops listener.
@@ -854,14 +995,55 @@ impl<'s> Restarting<'s> {
                     })
                     .collect();
                 panic!(
-                    "ticks all committed: {alike:?}, exits {:?}, said: {:#?}, pages: {pages:#?}",
-                    self.exits, self.said
+                    "ticks all committed: {:?}, exits {:?}, said: {:#?}, last probe error: {probe_error:?}, pages: {pages:#?}",
+                    window.alike, self.exits, self.said
                 );
             }
-            self.tend();
-            let joined = joiners
+            thread::sleep(Duration::from_millis(20));
+            let before = self.exits.len();
+            self.tend_after_kill(recovery == Some((0, true)));
+            window.restarted(before, self.exits.len());
+
+            if !joiners
                 .iter()
-                .all(|&k| self.said[k].contains("mfdk: joined"));
+                .all(|&k| current(&self.said[k]).contains("mfdk: joined"))
+            {
+                continue;
+            }
+            if rate.is_none() {
+                rate = domain
+                    .flow_def(&member_flow_id(FLOW, 0))
+                    .ok()
+                    .map(|def| output_rate(&def));
+            }
+            let Some(rate) = rate else {
+                continue;
+            };
+            if window.from.is_none() || window.alike.len() >= 10 {
+                if let Some((k, empty)) = recovery {
+                    match recovered(current(&self.said[k]), ops_response) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            probe_error = Some(e);
+                            continue;
+                        }
+                    }
+                    if empty && k == 0 {
+                        assert!(
+                            self.said[k]
+                                .contains("slot 0 started on an empty store after the set started"),
+                            "{}",
+                            self.said[k]
+                        );
+                    }
+                }
+                if window.alike.len() >= 10 {
+                    return;
+                }
+                window.from = Some(from.max(mxl.first_index_from(rate, mxl.now())));
+            }
+            let first = window.from.unwrap();
             // An engine started again writes its member flow anew, so the
             // readers are opened on each round.
             let readers: Vec<_> = (0..n)
@@ -878,19 +1060,49 @@ impl<'s> Restarting<'s> {
                 .collect::<Option<Vec<u64>>>()
                 .and_then(|h| h.into_iter().min())
             {
-                for k in head.saturating_sub(16)..=head {
+                for k in first.max(head.saturating_sub(16))..=head {
                     let grains: Vec<Option<Vec<u8>>> =
                         readers.iter().map(|r| copied(r.as_ref()?, k)).collect();
                     let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
                     assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
-                    if joined && k >= from && grains.iter().all(Option::is_some) {
-                        alike.insert(k);
+                    if grains.iter().all(Option::is_some) {
+                        window.alike.insert(k);
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Restart each slot in turn. Only commits made after recovery count.
+pub fn kill_each(set: &Set, empty: bool, replay: bool) {
+    let mut run = Restarting::new(set);
+    run.join_and_commit_alike(if replay { &[1, 2] } else { &[] }, 0);
+    for k in 0..set.engines.len() {
+        let (child, out) = &mut run.engines.0[k];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if empty {
+            fs::remove_dir_all(set.dir.join(k.to_string())).unwrap();
+        }
+        *child = set.engines[k]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        *out = lines(child);
+        run.said[k].clear();
+        run.commits(
+            if replay {
+                std::slice::from_ref(&k)
+            } else {
+                &[]
+            },
+            0,
+            Some((k, empty)),
+        );
+    }
+    run.end();
 }
 
 impl Drop for Engines {
@@ -921,7 +1133,7 @@ const WITNESS_START: Timing = Timing {
 /// `runtime`: it answers a GET of the set's StatefulSet in namespace `ns`
 /// with `answer`, a GET of the release's config ConfigMap `config` with
 /// the UID [`INSTANCE`], a GET of the bootstrap marker ConfigMap `marker`
-/// with `bootstrap` where given, the first POST of a ConfigMap there, the
+/// with `bootstrap` or the posted marker, the first POST of a ConfigMap there, the
 /// bootstrap marker, with 201 and every later one with 409, and every
 /// other request with 404. Returns its port.
 pub fn api(
@@ -956,7 +1168,7 @@ pub fn api(
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let claimed = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     runtime.spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (acceptor, answer) = (acceptor.clone(), answer.clone());
@@ -988,14 +1200,36 @@ pub fn api(
                     ok(&answer)
                 } else if request.starts_with(config) {
                     ok(&format!(r#"{{"metadata":{{"uid":"{INSTANCE}"}}}}"#))
-                } else if let Some(b) = bootstrap.filter(|_| request.starts_with(read)) {
+                } else if let Some(b) = bootstrap
+                    .or_else(|| claimed.get().cloned())
+                    .filter(|_| request.starts_with(read))
+                {
                     ok(&b)
                 } else if !request.starts_with(marker) {
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
-                } else if claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}".into()
                 } else {
-                    "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".into()
+                    let start = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let len: usize = std::str::from_utf8(&request[..start])
+                        .unwrap()
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")?
+                                .parse()
+                                .ok()
+                        })
+                        .unwrap();
+                    let have = request.len();
+                    request.resize(start + len, 0);
+                    tls.read_exact(&mut request[have..]).await.unwrap();
+                    if claimed
+                        .set(String::from_utf8(request[start..].to_vec()).unwrap())
+                        .is_err()
+                    {
+                        "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}".into()
+                    } else {
+                        "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".into()
+                    }
                 };
                 let _ = tls.write_all(reply.as_bytes()).await;
                 let _ = tls.shutdown().await;
