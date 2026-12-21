@@ -213,3 +213,23 @@ before and after a restart. The new container must log a nonempty replay.
 
 The second case changes the storage setting in a temporary copy of the
 chart fixture. Both cases run the same image.
+
+### Media by index
+
+[The media smoke test](../../chart/tests/media.sh) runs separately from
+the seven cases on both architectures. It builds gain and v210 and adds
+each binary and its lock file to an image with the domain runtime. A
+[source and reader](../../crates/mfdk-mxl/examples/media.rs) share the
+engine's in-memory MXL domain in each pod.
+
+- Three v210 engines run on separate nodes at 30000/1001 frames per
+  second. Each source repeats the grain index throughout a 48 by 4
+  picture. The reader checks the index and every byte of six consecutive
+  pictures at the same indices on all three member flows.
+- One gain engine reads a mono flow at 48000 samples per second. After
+  the command API applies +20 dB, the reader checks six blocks of 960
+  samples. Each sample must equal ten times the input for its index.
+
+All readers start at the first grain or block boundary at or after a
+shared TAI time. The source schedules each write from the absolute
+index and rate, so fractional periods do not accumulate rounding errors.
