@@ -441,23 +441,61 @@ fn skills_edited_by_hand_refuse_the_check() {
     );
 }
 
-// A skills manifest naming a path outside the skills directory is an
-// error of the skills step, and no other step runs.
+// Skills an older mfdk synced refuse the check until mfdk skills sync
+// writes this mfdk's, after which the check passes: an upgrade's path.
 #[test]
-fn a_skills_manifest_naming_a_path_outside_is_an_error() {
+fn skills_an_older_mfdk_synced_refuse_the_check_until_a_sync() {
     let tmp = repository();
     let dir = tmp.path();
-    let m = serde_json::json!({"format": "mfdk-skills/v1", "files": {"../x.md": "sha256:00"}});
-    fs::write(dir.join(".mfdk-skills.json"), m.to_string()).unwrap();
+    let older = "older\n";
+    fs::write(dir.join(".agents/skills/mfdk-check/SKILL.md"), older).unwrap();
+    let path = dir.join(".mfdk-skills.json");
+    let mut m: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    m["files"]["mfdk-check/SKILL.md"] = mfdk_describe::descriptor::sha256(older.as_bytes()).into();
+    fs::write(&path, m.to_string()).unwrap();
     let (out, report) = check(dir, &[]);
-    exit(&out, 2);
-    assert_eq!(report["results"].as_array().unwrap().len(), 1, "{report:#}");
-    let (status, reason) = result(&report, "skills", Some("MFDK-SKL-001"));
-    assert_eq!(status, "error");
-    assert!(
-        reason.contains("not a path below the skills directory"),
-        "{reason}"
-    );
+    exit(&out, 3);
+    assert_eq!(result(&report, "skills", Some("MFDK-SKL-001")).0, "fail");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
+        .current_dir(dir)
+        .args(["skills", "sync"])
+        .output()
+        .unwrap();
+    exit(&out, 0);
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(printed.contains("mfdk-check/SKILL.md\n"), "{printed}");
+    assert!(printed.contains(".mfdk-skills.json\n"), "{printed}");
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    assert_eq!(result(&report, "skills", Some("MFDK-SKL-001")).0, "pass");
+}
+
+// A skills manifest that is no mfdk-skills/v1 manifest, or that names a
+// path outside the skills directory, is an error of the skills step, and
+// no other step runs.
+#[test]
+fn an_invalid_skills_manifest_is_an_error() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let outside =
+        serde_json::json!({"format": "mfdk-skills/v1", "files": {"../x.md": "sha256:00"}});
+    for (manifest, said) in [
+        (outside.to_string(), "not a path below the skills directory"),
+        (
+            r#"{"format": "other"}"#.to_owned(),
+            "no mfdk-skills/v1 manifest",
+        ),
+        ("not json".to_owned(), ".mfdk-skills.json: expected"),
+    ] {
+        fs::write(dir.join(".mfdk-skills.json"), manifest).unwrap();
+        let (out, report) = check(dir, &[]);
+        exit(&out, 2);
+        assert_eq!(report["results"].as_array().unwrap().len(), 1, "{report:#}");
+        let (status, reason) = result(&report, "skills", Some("MFDK-SKL-001"));
+        assert_eq!(status, "error");
+        assert!(reason.contains(said), "{reason}");
+    }
 }
 
 // A skills directory that resolves outside the function is an error of

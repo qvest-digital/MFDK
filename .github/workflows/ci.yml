@@ -89,6 +89,7 @@ jobs:
           test "$status" = 2
           grep -q '^usage: mfdk bless ' usage.txt
           grep -q '^       mfdk new <name> ' usage.txt
+          grep -q '^       mfdk skills sync ' usage.txt
 
       # A build that aborts on a panic cannot catch one in reduce or
       # derive as a fault, so mfdk-describe refuses it.
