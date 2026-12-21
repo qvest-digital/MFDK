@@ -39,6 +39,7 @@ verify=$(yq -r '.jobs.release-kind.steps[] | select(.id == "verify") | .run' \
     expected+=" --signer-digest signer --source-ref refs/tags/v1 --source-digest source"
     [[ $* == "$expected --format json" ]] || return 1
     case ${swap:-} in
+      index) subject=demo/charts/demo@${subject##*@} ;;
       name) subject=demo@${subject##*@} ;;
       digest) subject=${subject%@*}@sha256:abc ;;
     esac
@@ -50,6 +51,7 @@ verify=$(yq -r '.jobs.release-kind.steps[] | select(.id == "verify") | .run' \
   if GITHUB_WORKFLOW_SHA=other bash -c "$verify"; then fail "wrong signer commit"; fi
   if GITHUB_REF=refs/tags/v2 bash -c "$verify"; then fail "wrong source tag"; fi
   if GITHUB_SHA=other bash -c "$verify"; then fail "wrong source commit"; fi
+  if swap=index bash -c "$verify"; then fail "chart name for index"; fi
   if swap=name bash -c "$verify"; then fail "index name for chart"; fi
   if swap=digest bash -c "$verify"; then fail "index digest for chart"; fi
 )

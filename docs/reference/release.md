@@ -98,20 +98,31 @@ stored with the repository's attestations. A private repository, a
 pull request from a fork and a run with `attest` false skip them: a
 private repository has attestations only on some GitHub plans, which
 the run cannot tell, and a fork's pull request gets no OIDC token. The
-output `attested` says whether they were made. Check each subject against the
-commit pinned in the caller's `uses` line. The function tag and its
-commit identify the source separately. Take all three values from
-trusted release records.
+output `attested` says whether they were made.
 
-```sh
-gh attestation verify "oci://$image@$index_digest" --repo "$function_repo" \
-  --signer-workflow qvest-digital/MFDK/.github/workflows/function-release.yml \
-  --signer-digest "$workflow_sha" --source-ref "refs/tags/$tag" \
-  --source-digest "$function_sha"
+Set `workflow_sha` to the commit pinned in the caller's `uses` line.
+From trusted release records, set `function_repo` to `owner/repo`,
+`tag` to the full tag including `v` and `function_sha` to the tagged
+commit. Use the release outputs `index`
+(image path with digest), `chart` (OCI URL) and `chart-digest` (set
+`chart_digest` to this value).
+
+Run in Bash with `gh` and `jq`. Each check prints `true` only when
+one verified subject contains both the expected name and digest.
+The script stops on verification failure or a missing match.
+
+```bash
+set -euo pipefail
+for ref in "oci://$index" "$chart@$chart_digest"; do
+  path=${ref#oci://}
+  gh attestation verify "$ref" --repo "$function_repo" \
+    --signer-workflow qvest-digital/MFDK/.github/workflows/function-release.yml \
+    --signer-digest "${workflow_sha:?}" --source-ref "refs/tags/${tag:?}" \
+    --source-digest "${function_sha:?}" --format json |
+    jq -e --arg name "${path%@*}" --arg sha "${path##*@sha256:}" \
+      'any(.[].verificationResult.statement.subject[]; .name == $name and .digest.sha256 == $sha)'
+done
 ```
-
-Repeat with the chart's OCI URL and manifest digest. Check that the
-signed subject name matches the expected repository path for each digest.
 
 ## Install a published chart
 
