@@ -179,7 +179,11 @@ pub fn ops_read(addr: &str, path: &str) -> std::io::Result<String> {
 /// The status and body of a GET, preserving probe errors.
 pub fn ops_response(addr: &str, path: &str) -> std::io::Result<(u16, String)> {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(addr)?;
+    let timeout = Duration::from_secs(3);
+    let addr = addr.parse().map_err(std::io::Error::other)?;
+    let mut s = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
     s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())?;
     let mut out = String::new();
     s.read_to_string(&mut out)?;
@@ -705,6 +709,125 @@ fn a_grain_copied_while_its_slot_opens_again_reads_as_none() {
     );
 }
 
+/// Keep the full diagnostics, but only use lines after the last exit.
+fn current(said: &str) -> &str {
+    match said.rsplit_once("mfdk: exit ") {
+        Some((_, exit)) => exit.split_once('\n').map_or("", |(_, rest)| rest),
+        None => said,
+    }
+}
+
+fn output_rate(def: &str) -> Rate {
+    if let Some(rate) = mfdk_mxl::flow::sample_rate(def) {
+        return rate;
+    }
+    let flow: serde_json::Value = serde_json::from_str(def).unwrap();
+    let rate = &flow["grain_rate"];
+    Rate::new(
+        rate["numerator"].as_i64().unwrap(),
+        rate["denominator"].as_i64().unwrap_or(1),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_commit_window_uses_the_member_flows_rate() {
+    for (field, n, d) in [
+        ("grain_rate", 25, 1),
+        ("grain_rate", 60000, 1001),
+        ("sample_rate", 48000, 1),
+    ] {
+        let def = serde_json::json!({(field): {"numerator": n, "denominator": d}});
+        assert_eq!(output_rate(&def.to_string()), Rate::new(n, d).unwrap());
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    from: Option<u64>,
+    alike: BTreeSet<u64>,
+}
+
+impl Window {
+    fn restarted(&mut self, before: usize, after: usize) {
+        if before != after {
+            self.from = None;
+            self.alike.clear();
+        }
+    }
+}
+
+#[test]
+fn a_budget_exit_discards_the_join_and_partial_commit_window() {
+    let mut said = String::from("mfdk: joined\nmfdk: ops listener on old\nmfdk: resumed\n");
+    let mut window = Window {
+        from: Some(5),
+        alike: (5..14).collect(),
+    };
+    assert!(current(&said).contains("mfdk: joined"));
+    said.push_str("mfdk: exit 1: tick 14 beyond the catch-up budget\n");
+    assert!(past_budget(Some(1), &said, false, false));
+    window.restarted(0, 1);
+    said.push_str("mfdk: starting\n");
+    assert_eq!(current(&said), "mfdk: starting\n");
+    assert!(window.alike.is_empty() && window.from.is_none());
+}
+
+#[test]
+fn readiness_waits_for_a_voter_and_production_across_probe_errors() {
+    let said = "mfdk: ops listener on listener";
+    let probe = |body: &str, state: &str| {
+        recovered(said, |_, path| {
+            let reply = match path {
+                "/readyz" => "",
+                "/replicas" => body,
+                "/status" => state,
+                _ => unreachable!(),
+            };
+            Ok((200, reply.to_owned()))
+        })
+    };
+    let producing = r#"{"lifecycle":"producing"}"#;
+    let member = r#"{"voters":[{"self":true}]}"#;
+    assert!(!probe(r#"{"voters":[]}"#, producing).unwrap());
+    assert!(probe("malformed", producing).is_err());
+    assert!(!probe(member, r#"{"lifecycle":"restart_wait"}"#).unwrap());
+    assert!(probe(member, producing).unwrap());
+}
+
+fn recovered(
+    said: &str,
+    get: impl Fn(&str, &str) -> std::io::Result<(u16, String)>,
+) -> std::io::Result<bool> {
+    let Some(addr) = said
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+    else {
+        return Ok(false);
+    };
+    let withdrawn = said
+        .lines()
+        .rev()
+        .find(|l| matches!(*l, "mfdk: withdrawn" | "mfdk: resumed"))
+        == Some("mfdk: withdrawn");
+    if withdrawn || get(addr, "/readyz")?.0 != 200 {
+        return Ok(false);
+    }
+    let page = |path| -> std::io::Result<serde_json::Value> {
+        let (code, body) = get(addr, path)?;
+        if code != 200 {
+            return Err(std::io::Error::other(format!("{path}: {code}")));
+        }
+        Ok(serde_json::from_str(&body)?)
+    };
+    let voters = page("/replicas")?;
+    let member = voters["voters"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|r| r["self"] == true));
+    Ok(member && page("/status")?["lifecycle"] == "producing")
+}
+
 /// The most times [`Restarting`] starts an engine again, over all of them.
 const RESTARTS: usize = 20;
 
@@ -838,14 +961,20 @@ impl<'s> Restarting<'s> {
     /// engines committed differently, or after 180 s, a stuck test's
     /// deadline, or on an exit [`Restarting::tend`] does not restart.
     pub fn join_and_commit_alike(&mut self, joiners: &[usize], from: u64) {
+        self.commits(joiners, from, None);
+    }
+
+    fn commits(&mut self, joiners: &[usize], from: u64, recovery: Option<(usize, bool)>) {
         // SAFETY: the path holds the domain runtime's libmxl.
         let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
         let domain = Domain::open(&libmxl, &self.set.dir.join("mxl")).unwrap();
-        let rate = Rate::new(50, 1).unwrap();
+        let mxl = Mxl::new(&libmxl);
         let n = self.set.engines.len() as u32;
-        let mut alike = BTreeSet::new();
+        let mut window = Window::default();
+        let mut rate = None;
+        let mut probe_error = None;
         let deadline = Instant::now() + Duration::from_secs(180);
-        while alike.len() < 10 {
+        loop {
             if Instant::now() >= deadline {
                 // Each engine's state as the set stalled, read off its
                 // newest ops listener.
@@ -866,14 +995,55 @@ impl<'s> Restarting<'s> {
                     })
                     .collect();
                 panic!(
-                    "ticks all committed: {alike:?}, exits {:?}, said: {:#?}, pages: {pages:#?}",
-                    self.exits, self.said
+                    "ticks all committed: {:?}, exits {:?}, said: {:#?}, last probe error: {probe_error:?}, pages: {pages:#?}",
+                    window.alike, self.exits, self.said
                 );
             }
-            self.tend();
-            let joined = joiners
+            thread::sleep(Duration::from_millis(20));
+            let before = self.exits.len();
+            self.tend_after_kill(recovery == Some((0, true)));
+            window.restarted(before, self.exits.len());
+
+            if !joiners
                 .iter()
-                .all(|&k| self.said[k].contains("mfdk: joined"));
+                .all(|&k| current(&self.said[k]).contains("mfdk: joined"))
+            {
+                continue;
+            }
+            if rate.is_none() {
+                rate = domain
+                    .flow_def(&member_flow_id(FLOW, 0))
+                    .ok()
+                    .map(|def| output_rate(&def));
+            }
+            let Some(rate) = rate else {
+                continue;
+            };
+            if window.from.is_none() || window.alike.len() >= 10 {
+                if let Some((k, empty)) = recovery {
+                    match recovered(current(&self.said[k]), ops_response) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            probe_error = Some(e);
+                            continue;
+                        }
+                    }
+                    if empty && k == 0 {
+                        assert!(
+                            self.said[k]
+                                .contains("slot 0 started on an empty store after the set started"),
+                            "{}",
+                            self.said[k]
+                        );
+                    }
+                }
+                if window.alike.len() >= 10 {
+                    return;
+                }
+                window.from = Some(from.max(mxl.first_index_from(rate, mxl.now())));
+            }
+            let first = window.from.unwrap();
             // An engine started again writes its member flow anew, so the
             // readers are opened on each round.
             let readers: Vec<_> = (0..n)
@@ -890,26 +1060,22 @@ impl<'s> Restarting<'s> {
                 .collect::<Option<Vec<u64>>>()
                 .and_then(|h| h.into_iter().min())
             {
-                for k in head.saturating_sub(16)..=head {
+                for k in first.max(head.saturating_sub(16))..=head {
                     let grains: Vec<Option<Vec<u8>>> =
                         readers.iter().map(|r| copied(r.as_ref()?, k)).collect();
                     let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
                     assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
-                    if joined && k >= from && grains.iter().all(Option::is_some) {
-                        alike.insert(k);
+                    if grains.iter().all(Option::is_some) {
+                        window.alike.insert(k);
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(20));
         }
     }
 }
 
 /// Restart each slot in turn. Only commits made after recovery count.
 pub fn kill_each(set: &Set, empty: bool, replay: bool) {
-    // SAFETY: the path holds the domain runtime's libmxl.
-    let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
-    let mxl = Mxl::new(&lib);
     let mut run = Restarting::new(set);
     run.join_and_commit_alike(if replay { &[1, 2] } else { &[] }, 0);
     for k in 0..set.engines.len() {
@@ -926,65 +1092,14 @@ pub fn kill_each(set: &Set, empty: bool, replay: bool) {
             .unwrap();
         *out = lines(child);
         run.said[k].clear();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let mut first_ready = None;
-        loop {
-            let empty_zero = empty && k == 0;
-            run.tend_after_kill(empty_zero);
-            let said = &run.said[k];
-            let addr = said
-                .lines()
-                .rev()
-                .find_map(|l| l.strip_prefix("mfdk: ops listener on "));
-            if let Some(addr) = addr
-                && ops_code(addr, "/readyz") == Some(200)
-            {
-                let page = |path| {
-                    ops_read(addr, path)
-                        .ok()
-                        .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
-                        .unwrap_or_default()
-                };
-                // The voter list is published every 100 ms.
-                let at = first_ready.get_or_insert_with(Instant::now);
-                let voters = page("/replicas");
-                let member = voters["voters"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|r| r["self"] == true));
-                assert!(
-                    member || at.elapsed() < Duration::from_secs(1),
-                    "ready outside the voters: {voters}"
-                );
-                let withdrawn = said
-                    .lines()
-                    .rev()
-                    .find(|l| matches!(*l, "mfdk: withdrawn" | "mfdk: resumed"))
-                    == Some("mfdk: withdrawn");
-                if member && !withdrawn && page("/status")["lifecycle"] == "producing" {
-                    if empty_zero {
-                        assert!(
-                            said.contains("slot 0 started on an empty store after the set started"),
-                            "{said}"
-                        );
-                    }
-                    break;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "slot {k}, empty {empty}, exits {:?}: {said}",
-                run.exits
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-        let from = mxl.first_index_from(Rate::new(50, 1).unwrap(), mxl.now());
-        run.join_and_commit_alike(
+        run.commits(
             if replay {
                 std::slice::from_ref(&k)
             } else {
                 &[]
             },
-            from,
+            0,
+            Some((k, empty)),
         );
     }
     run.end();
