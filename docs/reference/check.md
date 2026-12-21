@@ -50,7 +50,7 @@ descriptor, lock and golden rows from the checkout.
 
 In the scaffold, run `MFDK_BLESS=1 cargo test --locked` to update the
 descriptor and lock. Then use the guide's `mfdk_bless --base HEAD`
-helper to refresh the golden rows in the builder. See [Raise the
+helper to run `mfdk bless` in the builder and refresh the golden rows. See [Raise the
 compute version](../guides/first-function.md#4-raise-the-compute-version).
 
 The other declared triple's `unit` and `golden` results are `skip` with

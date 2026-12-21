@@ -64,6 +64,7 @@ mfdk check --require decisions
 - Stop after three runs that end with the same failures, and report
   them to the user.
 - Never edit `mfdk.descriptor.json`, `mfdk.lock.json`, a golden row or
-  a skill by hand: `mfdk bless` and `mfdk skills sync` write them.
+  a skill by hand: `MFDK_BLESS=1 cargo test` writes the descriptor and
+  the lock, `mfdk bless` the rows and `mfdk skills sync` the skills.
 - A change outside the checkout, to the machine or a cluster, needs the
   user's OK.

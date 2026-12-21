@@ -56,15 +56,17 @@ git fetch origin
 new=$(git rev-parse origin/main)
 ```
 
-For a fixed target, replace the last line with the full commit ID,
-for example `new=114cb61378eca5a5dcd5b60b3da16dbf923761e3`.
+For a fixed target, replace the last line with `new=` and the full
+commit ID. The target ships the skills step 3 writes:
 
 ```sh
 git rev-parse --verify "$new^{commit}"
+git cat-file -e "$new:skills/mfdk-check/SKILL.md"
 echo "$old -> $new"
 ```
 
-Stop if verification fails or either ID is missing. If the IDs match,
+Stop if verification fails, the target ships no skills, or either ID is
+missing. If the IDs match,
 the function already pins the target. Stop here, still on the branch.
 Otherwise check out the verified commit.
 
@@ -308,7 +310,9 @@ docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" \
   exit $s'
 ```
 
-It builds and tests the function, prints a line per result and exits 0:
+It builds and tests the function, prints a line per result and exits 0.
+The output is the earlier upgrade's, with the `skills` line first that
+its target, older than the skills, did not print:
 
 ```text
 pass  skills MFDK-SKL-001

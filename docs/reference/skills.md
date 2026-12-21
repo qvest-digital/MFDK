@@ -68,5 +68,5 @@ step ([`mfdk check`](check.md)).
 
 Every `mfdk` command a skill names is parsed in the crate's tests: a
 command in a code block by the parser of its verb, a command in the text
-against the usage. A skill naming a verb or a flag the CLI lacks fails
+against its verb's usage. A skill naming a verb or a flag the CLI lacks fails
 the build.

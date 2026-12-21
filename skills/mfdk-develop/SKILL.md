@@ -46,12 +46,20 @@ its CI cell runs them natively. A `ci` skip is no pass.
 
 ## Golden rows
 
+A changed declaration fails `mfdk_descriptor_is_current`. This writes
+the descriptor and the lock; read their diff before going on:
+
+```
+MFDK_BLESS=1 cargo test --locked
+```
+
+Then
+
 ```
 mfdk bless
 ```
 
-writes the descriptor, the lock, and every golden row the merge base
-does not hold, for both arches, the other one under emulation. A row the
+writes every golden row the merge base does not hold, for both arches, the other one under emulation. A row the
 merge base holds that now differs is never re-blessed: fix the code or
 bump the version. Never edit or delete a row by hand.
 

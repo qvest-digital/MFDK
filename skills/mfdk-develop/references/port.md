@@ -20,9 +20,11 @@
    silently.
 
 5. Move the computation into `compute/` and the declaration into
-   `describe`, as `SKILL.md` says, then bless and check:
+   `describe`, as `SKILL.md` says, then write the descriptor and the
+   lock, bless the rows and check:
 
    ```
+   MFDK_BLESS=1 cargo test --locked
    mfdk bless
    mfdk check
    ```
