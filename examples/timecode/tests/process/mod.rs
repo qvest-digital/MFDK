@@ -758,6 +758,10 @@ impl<'s> Restarting<'s> {
 
     /// Takes what each engine said, and starts again each that exited.
     pub fn tend(&mut self) {
+        self.tend_after_kill(false);
+    }
+
+    fn tend_after_kill(&mut self, empty_zero: bool) {
         for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
             let status = child.try_wait().unwrap();
             // An exited engine's stdout is at its end, so this returns.
@@ -772,7 +776,15 @@ impl<'s> Restarting<'s> {
             };
             self.exits.push((k, status.code()));
             assert!(
-                past_budget(status.code(), &self.said[k], self.rejoins, self.resyncs),
+                past_budget(status.code(), &self.said[k], self.rejoins, self.resyncs)
+                    || (empty_zero
+                        && k == 0
+                        && status.code() == Some(75)
+                        && self.said[k]
+                            .lines()
+                            .last()
+                            .is_some_and(|l| l
+                                .starts_with("mfdk: exit 75: rejoin: slot 0 heard a group epoch"))),
                 "engine {k} exited {status}; it said:\n{}",
                 self.said[k]
             );
@@ -915,8 +927,10 @@ pub fn kill_each(set: &Set, empty: bool, replay: bool) {
         *out = lines(child);
         run.said[k].clear();
         let deadline = Instant::now() + Duration::from_secs(90);
+        let mut first_ready = None;
         loop {
-            run.tend();
+            let empty_zero = empty && k == 0;
+            run.tend_after_kill(empty_zero);
             let said = &run.said[k];
             let addr = said
                 .lines()
@@ -931,18 +945,28 @@ pub fn kill_each(set: &Set, empty: bool, replay: bool) {
                         .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
                         .unwrap_or_default()
                 };
+                // The voter list is published every 100 ms.
+                let at = first_ready.get_or_insert_with(Instant::now);
                 let voters = page("/replicas");
+                let member = voters["voters"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|r| r["self"] == true));
+                assert!(
+                    member || at.elapsed() < Duration::from_secs(1),
+                    "ready outside the voters: {voters}"
+                );
                 let withdrawn = said
                     .lines()
                     .rev()
                     .find(|l| matches!(*l, "mfdk: withdrawn" | "mfdk: resumed"))
                     == Some("mfdk: withdrawn");
-                if voters["voters"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|r| r["self"] == true))
-                    && !withdrawn
-                    && page("/status")["lifecycle"] == "producing"
-                {
+                if member && !withdrawn && page("/status")["lifecycle"] == "producing" {
+                    if empty_zero {
+                        assert!(
+                            said.contains("slot 0 started on an empty store after the set started"),
+                            "{said}"
+                        );
+                    }
                     break;
                 }
             }
@@ -1068,7 +1092,7 @@ pub fn api(
                     ok(&b)
                 } else if !request.starts_with(marker) {
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
-                } else if {
+                } else {
                     let start = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                     let len: usize = std::str::from_utf8(&request[..start])
                         .unwrap()
@@ -1083,13 +1107,14 @@ pub fn api(
                     let have = request.len();
                     request.resize(start + len, 0);
                     tls.read_exact(&mut request[have..]).await.unwrap();
-                    claimed
+                    if claimed
                         .set(String::from_utf8(request[start..].to_vec()).unwrap())
                         .is_err()
-                } {
-                    "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}".into()
-                } else {
-                    "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".into()
+                    {
+                        "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}".into()
+                    } else {
+                        "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".into()
+                    }
                 };
                 let _ = tls.write_all(reply.as_bytes()).await;
                 let _ = tls.shutdown().await;
