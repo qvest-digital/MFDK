@@ -1402,12 +1402,6 @@ impl Contact {
         self.inputs = inputs.iter().take(INPUTS).copied().collect();
     }
 
-    /// Sets the voters the log judged with a clock off the others', as a
-    /// state restored from a snapshot holds them.
-    pub fn set_clock_out(&mut self, out: impl IntoIterator<Item = NodeId>) {
-        self.clock_out = out.into_iter().take(self.clock_out.capacity()).collect();
-    }
-
     /// The timing requirement of each engine counted at `now`, by voter;
     /// a witness requires none.
     pub fn requirements(&self, now: u64) -> std::vec::Vec<(NodeId, Requirement)> {
@@ -1869,10 +1863,10 @@ impl Contact {
         self.departures.retain(|(id, ..)| id.index < from);
     }
 
-    /// Takes the timings and rank orders of `observed`, the state of a
-    /// snapshot this voter installed at a join or loaded at a restart.
-    /// The entries that committed them lie below the snapshot, so its log
-    /// never shows them again. A rank order taken so counts as learned in
+    /// Takes the timings, clock verdicts and rank orders of `observed`, the
+    /// state of a snapshot this voter installed at a join or loaded at a
+    /// restart. The entries that committed them lie below the snapshot, so
+    /// its log never shows them again. A rank order taken so counts as learned in
     /// time: the voter computed nothing under it before. A `Restart` in it
     /// raises the stamping floor to its start, as decoding the entry does,
     /// so a voter that joined after the entry stamps no command before it.
@@ -1882,11 +1876,19 @@ impl Contact {
     /// apply point from an entry it saw commit, keeps the flag that commit
     /// gave it. Like the commit path, it keeps the newest four orders,
     /// which can drop the one in force at the snapshot's boundary.
+    ///
+    /// The clock verdicts replace those it held, since the snapshot may
+    /// cover the entry that cleared one. The state applies a verdict before
+    /// this voter follows its commit, so `observed`, read once the snapshot
+    /// is in place, lacks none this voter saw. A witness's state holds no
+    /// verdict, and no witness reads one.
     pub fn restore(&mut self, observed: &crate::observe::Observed) {
         if let Some((_, _, start)) = observed.restarted {
             self.raise_floor(start);
             self.restart = self.restart.max(Some(start));
         }
+        let out = observed.clock_out.iter().copied();
+        self.clock_out = out.take(self.clock_out.capacity()).collect();
         for &(at, timing) in &observed.timing {
             let key = (at, 0);
             match self.timings.binary_search_by_key(&key, |(k, _)| *k) {
