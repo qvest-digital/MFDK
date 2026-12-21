@@ -711,12 +711,13 @@ fn restarted(r: &Replica) -> Option<Option<mfdk_replica::contact::Timing>> {
 }
 
 /// As [`again`], reading `marker` as its bootstrap marker.
-fn again_with(set: &Set, k: u32, marker: Memory) -> Replica {
+fn again_with(set: &Set, k: u32, marker: impl Marker + Clone + Send + Sync + 'static) -> Replica {
     let deadline = Instant::now() + STUCK;
     loop {
         match set.engine_with(k, [7; 32], tai_now, marker.clone(), |_| None) {
             Ok(r) => return r,
-            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+            Err(e) if e.message.contains("in use") && Instant::now() < deadline => {}
+            Err(e) => panic!("{}", e.message),
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -957,9 +958,7 @@ fn slot_0_restarted_before_its_first_timing_waits_for_the_marker() {
     set.starting = read;
     untimed(&mut set);
     let unread = Unread(set.marker.clone(), Default::default());
-    let zero = set
-        .engine_with(0, [7; 32], tai_now, unread, |_| None)
-        .unwrap();
+    let zero = again_with(&set, 0, unread);
     std::thread::sleep(Duration::from_secs(1));
     assert!(timings(&log(&zero)).is_empty(), "entered while unread");
     assert_eq!(first_timings(&zero), [read]);
