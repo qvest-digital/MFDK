@@ -310,6 +310,58 @@ type Marked = Arc<Mutex<Result<Starting, Unmarked>>>;
 /// read once the supervisor gave one ([`Replica::read_inputs`]).
 type Asked = Arc<Mutex<Option<Option<Starting>>>>;
 
+/// The bootstrap marker's create, carrying the set's starting values:
+/// whether it created it.
+type Claim = std::pin::Pin<Box<dyn Future<Output = std::io::Result<bool>> + Send>>;
+
+/// Slot 0 at a first start, its first read done: the marker's create and
+/// the voter the set is initialised with, once [`Form::boot`] lets it.
+struct Boot {
+    claim: Claim,
+    alone: BTreeMap<NodeId, Member>,
+}
+
+#[derive(Debug, PartialEq)]
+enum FirstStart {
+    Wait,
+    Initialise,
+    Rejoin(&'static str, &'static str),
+}
+
+// Only poll the marker create once every slot has ruled out a live set.
+async fn first_start(
+    record: &mfdk_replica::store::RestartRecord,
+    epochs: &Epochs,
+    grouped: bool,
+    all_heard: bool,
+    claim: &mut Claim,
+) -> Result<FirstStart, Exit> {
+    use FirstStart::*;
+    let group = Rejoin("group", "slot 0 heard a group epoch at its first start");
+    Ok(if record.heard_group > 0 || epochs.group().is_some() {
+        group
+    } else if record.vote.is_some() {
+        Rejoin("vote", "slot 0 holds a vote and waits for a proposal")
+    } else if grouped || !all_heard {
+        // A report may arrive after the restart rules ran. Give the
+        // next period a turn to persist the group epoch before exit.
+        Wait
+    } else if !claim
+        .await
+        .map_err(|e| Exit::error(format!("bootstrap marker: {e}")))?
+    {
+        Rejoin("marker", "slot 0 found the bootstrap marker present")
+    } else {
+        // A peer call may have established the group during the create.
+        let epoch = mfdk_replica::epoch_above(record.heard, mfdk_replica::draw());
+        if epochs.try_start(epoch).map_err(exit)? {
+            Initialise
+        } else {
+            group
+        }
+    })
+}
+
 /// Why a read of the bootstrap marker gave no starting values.
 #[derive(Clone, Debug, PartialEq)]
 enum Unmarked {
@@ -445,27 +497,19 @@ pub struct Replica {
     /// it over on the tick thread, which sets it.
     pub built: Arc<AtomicBool>,
     /// Whether this start may be the set's first: a store empty at the
-    /// start, and for slot 0 the bootstrap marker created by it. Only a
-    /// first start waits for its followed inputs before it is ready.
+    /// start, and for slot 0 the bootstrap marker absent. Only a first
+    /// start waits for its followed inputs before it is ready.
     pub(crate) first_start: bool,
-    /// Whether this start is the set's first: slot 0 on an empty store
-    /// that created the bootstrap marker. Every other start joins a set
-    /// that may run already, a replaced pod's included, as nothing it
-    /// holds tells it otherwise.
+    /// Slot 0 awaiting the first start on a fresh store.
     pub starts: bool,
-    /// The set's starting timing where this start initialised the set,
-    /// from its first read of the inputs. Every other start takes it from
-    /// the log ([`mfdk_replica::observe::Observed::starting`]).
-    pub starting: Option<Timing>,
     /// The set's starting values: from its first read, else the
     /// bootstrap marker.
     marked: Marked,
     asked: Asked,
     /// Slot 0 on an empty store that found the bootstrap marker or holds
-    /// a restart ballot: the set started before, so it does not start it
-    /// again and waits, in no
-    /// configuration and so withholding every tick unless it is added,
-    /// for restart empty.
+    /// a restart ballot or a group epoch heard: the set started before, so
+    /// it does not start it again and waits, in no configuration and so
+    /// withholding every tick unless it is added, for restart empty.
     pub emptied: bool,
     /// Its place in the set for a departure: an engine, at 2 + W or not,
     /// the grace of its pod and the set's skew budget.
@@ -516,15 +560,18 @@ impl Replica {
     /// hash and one holding a command digest this build lacks, exit 78,
     /// takes or draws its incarnation, and starts the log, the peer
     /// channels, the contact exchange and the leader's turn. Slot 0 on an
-    /// empty store holding no restart ballot claims the set's bootstrap
-    /// marker through the API ([`Kube`]): finding none, it runs the first
-    /// read of the inputs and creates the marker carrying the starting
-    /// timing; creating it, it initialises the set alone under a fresh
-    /// group epoch. Every other voter, slot 0 finding the marker present
-    /// or holding a ballot included, waits to be added, and takes the
-    /// marker's timing for a `Restart` it leads. Outside a cluster no
-    /// marker survives the process, so slot 0 on an empty store always
-    /// initialises, and a `Restart` reads the inputs as a first start.
+    /// empty store holding no restart ballot and no group epoch heard
+    /// reads the set's bootstrap marker through the API ([`Kube`]):
+    /// finding none, it runs the first read of the inputs, and once its
+    /// turn has heard every other slot and no group epoch it creates the
+    /// marker carrying the starting timing and initialises the set alone
+    /// under a fresh group epoch, or exits 75 hearing one. Every other
+    /// voter, slot 0 finding the marker present or holding a ballot
+    /// included, waits to be added, and takes the marker's timing for a
+    /// `Restart` it leads. Outside a cluster no marker survives the process, so slot 0
+    /// on an empty store holding no epoch always initialises once it has
+    /// heard every other slot.
+    /// A restart without a marker reads the inputs again.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
         match marker_from_env(&var)? {
             Some(kube) => Replica::start_on(tai_now, s, var, kube),
@@ -595,10 +642,13 @@ impl Replica {
             .build()
             .map_err(|e| Exit::error(format!("replica runtime: {e}")))?;
         // A slot 0 whose restart record holds a ballot voted in restart
-        // empty, so the set started before: it neither claims the marker
-        // nor starts the set again.
-        let claims =
-            fresh && s.replica.slot == 0 && store.record().is_none_or(|r| r.vote.is_none());
+        // empty or a group epoch heard, so the set started before: it
+        // neither claims the marker nor starts the set again.
+        let claims = fresh
+            && s.replica.slot == 0
+            && store
+                .record()
+                .is_none_or(|r| r.vote.is_none() && r.heard_group == 0);
         let marked = |e: std::io::Error| Exit::error(format!("bootstrap marker: {e}"));
         let read = runtime.block_on(marker.read());
         let found = match read {
@@ -615,16 +665,13 @@ impl Replica {
                 Found::Present(None)
             }
         };
-        let starting = match claims && found == Found::Absent {
+        // A first start: the set's starting values, which the marker's
+        // create carries once the boot guard passes ([`Form::boot`]).
+        let first = match claims && found == Found::Absent {
             true => Some((s.first_read)()?),
             false => None,
         };
-        let starts = match &starting {
-            Some(t) => runtime.block_on(marker.claim(t)).map_err(marked)?,
-            None => false,
-        };
-        let starting = starting.filter(|_| starts);
-        let values = match &starting {
+        let values = match &first {
             Some(s) => Ok(s.clone()),
             None => given(read),
         };
@@ -635,16 +682,18 @@ impl Replica {
         let marked: Marked = Arc::new(Mutex::new(values));
         let asked = Asked::default();
         let marker = Arc::new(marker);
-        if unknown {
-            runtime.spawn(read_again(marker.clone(), marked.clone()));
-        }
-        let starting = starting.map(|s| s.timing);
-        let emptied = fresh && s.replica.slot == 0 && !starts;
-        if starts {
-            let record = store.record().unwrap_or_default();
-            let epoch = mfdk_replica::epoch_above(record.heard, mfdk_replica::draw());
-            store.take_epoch(epoch).map_err(exit)?;
-        }
+        let creator = marker.clone();
+        let starts = first.is_some();
+        let claim = match first {
+            Some(first) => Some(Box::pin(async move { creator.claim(&first).await }) as Claim),
+            None => {
+                if unknown {
+                    runtime.spawn(read_again(marker.clone(), marked.clone()));
+                }
+                None
+            }
+        };
+        let emptied = fresh && s.replica.slot == 0 && claim.is_none();
         let hello = Hello {
             slot: slot.clone(),
             incarnation_seq: identity.seq,
@@ -652,7 +701,7 @@ impl Replica {
             wire: WIRE,
             digests: known.clone().into_iter().collect(),
         };
-        let joining = fresh && !starts;
+        let joining = fresh;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
         let endpoint = endpoint.with_epochs(Epochs::of(&store));
         let decls = api::decls(component);
@@ -686,7 +735,9 @@ impl Replica {
             endpoint.clone(),
         ));
         let unbounded = component["state"]["class"] == "unbounded";
-        let built = Arc::new(AtomicBool::new(!(unbounded && !starts)));
+        // Slot 0 starting the set takes the Default state as the set's
+        // once it initialises it.
+        let built = Arc::new(AtomicBool::new(!unbounded));
         let target = s.replica.engines as usize + usize::from(s.replica.witness);
         let mut contact = Contact::new(id, Role::Engine, timing);
         contact.set_booked(target);
@@ -757,17 +808,17 @@ impl Replica {
         exchange.follow_restoring(&store, move || installed.get().observed().clone());
         let (snapshots, due) = (store.clone(), raft.clone());
         runtime.spawn(async move { snapshots.snapshot_when_due(due).await });
-        if starts {
+        let boot = claim.map(|claim| {
             let member = Member {
                 addr: own_log.clone(),
                 slot: slot.clone(),
                 incarnation_seq: identity.seq,
             };
-            let alone = BTreeMap::from([(id, member)]);
-            runtime
-                .block_on(raft.initialize(alone))
-                .map_err(|e| Exit::error(format!("initialise the set: {e}")))?;
-        }
+            Boot {
+                claim,
+                alone: BTreeMap::from([(id, member)]),
+            }
+        });
         let engines = (0..s.replica.engines).map(|k| k.to_string());
         let witness = s
             .replica
@@ -824,6 +875,8 @@ impl Replica {
             told: String::new(),
             resume: 0,
             writing: None,
+            epochs: endpoint.epochs().clone(),
+            boot,
         };
         runtime.spawn(async move {
             loop {
@@ -842,7 +895,6 @@ impl Replica {
             built,
             first_start: fresh && !emptied,
             starts,
-            starting,
             marked,
             asked,
             departure: Set {
@@ -1488,9 +1540,80 @@ struct Form<M> {
     /// The `Timing` or `Restart` write in flight, until openraft answers
     /// it.
     writing: Option<tokio::task::JoinHandle<()>>,
+    /// The epochs the voter's channels admit by.
+    epochs: Epochs,
+    /// Slot 0's first start, until it initialised the set or exited.
+    boot: Option<Boot>,
 }
 
 impl<M: Marker + Send + Sync> Form<M> {
+    /// The boot guard: slot 0 at a first start initialises the set alone
+    /// only once it has heard every other slot since that slot's contact
+    /// last broke and none of them in a group. The restart rules' period
+    /// before it folds every group epoch heard, in a report or a refusal,
+    /// into the restart record, and a call admitted would have given the
+    /// store one. Holding an epoch or a vote, or finding the marker
+    /// another start created, it initialises nothing and exits 75: it
+    /// starts again on its store and joins as for a present marker, so a
+    /// set whose marker is gone never gets a second group beside the one
+    /// that lives. Returns the boot while some slot is unheard, or heard
+    /// in a group the record does not hold yet.
+    async fn boot(&mut self, mut boot: Boot) -> Option<Boot> {
+        let record = self.store.record().unwrap_or_default();
+        let latest = self.exchange.latest();
+        let grouped = latest.values().any(|l| l.standing.group_epoch.is_some());
+        let decision = first_start(
+            &record,
+            &self.epochs,
+            grouped,
+            latest.len() + 1 >= self.target,
+            &mut boot.claim,
+        )
+        .await;
+        match decision {
+            Ok(FirstStart::Wait) => return Some(boot),
+            Ok(FirstStart::Initialise) => {
+                if let Err(e) = self.initialise(boot.alone).await {
+                    self.stop(e);
+                }
+            }
+            Ok(FirstStart::Rejoin(cause, why)) => {
+                if let Err(e) = self
+                    .store
+                    .update(|r| *r.rejoins.entry(cause.into()).or_default() += 1)
+                {
+                    self.stop(exit(e));
+                    return None;
+                }
+                log::log(
+                    events::REPLICA_REJOIN,
+                    &format!("rejoin: {why}"),
+                    json!({"cause": cause}),
+                );
+                self.stop(exit(Error::Restarted(why)));
+            }
+            Err(e) => self.stop(e),
+        }
+        None
+    }
+
+    /// Initialises the set alone under the epoch taken at first start.
+    async fn initialise(&mut self, alone: BTreeMap<NodeId, Member>) -> Result<(), Exit> {
+        if !self.built.load(Ordering::Acquire) {
+            self.exchange.with(|c, _| c.set_built(true, false));
+            self.built.store(true, Ordering::Release);
+        }
+        self.raft
+            .initialize(alone)
+            .await
+            .map_err(|e| Exit::error(format!("initialise the set: {e}")))
+    }
+
+    /// Stops the replica with `exit`, as the restart rules do.
+    fn stop(&self, exit: Exit) {
+        *self.rejoined.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+    }
+
     /// A joiner has joined once its log holds the known commit and it
     /// knows the timing in force: a peer of no common wire version is
     /// then declined, no longer a refusal it exits on. Every replica's
@@ -1518,6 +1641,10 @@ impl<M: Marker + Send + Sync> Form<M> {
         }
         if let Err(e) = self.rejoin.period(&self.raft, &self.exchange).await {
             *self.rejoined.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit(e));
+            return;
+        }
+        if let Some(boot) = self.boot.take() {
+            self.boot = self.boot(boot).await;
             return;
         }
         let m = self.raft.metrics().borrow().clone();
@@ -2563,6 +2690,67 @@ mod tests {
     use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn first_start_waits_for_reports_before_creating_the_marker() {
+        use FirstStart::*;
+        let record = Default::default();
+        let mut claim: Claim = Box::pin(async { Ok(true) });
+        assert_eq!(
+            first_start(&record, &Epochs::default(), false, false, &mut claim)
+                .await
+                .unwrap(),
+            Wait
+        );
+        assert_eq!(
+            first_start(&record, &Epochs::default(), true, true, &mut claim)
+                .await
+                .unwrap(),
+            Wait
+        );
+        assert_eq!(
+            first_start(&record, &Epochs::default(), false, true, &mut claim)
+                .await
+                .unwrap(),
+            Initialise
+        );
+    }
+
+    #[tokio::test]
+    async fn first_start_rejoins_on_a_vote_without_reporting_a_group() {
+        let record = mfdk_replica::store::RestartRecord {
+            vote: Some(mfdk_replica::report::Ballot {
+                epoch: 1,
+                proposer: 2,
+            }),
+            ..Default::default()
+        };
+        let mut claim: Claim = Box::pin(async { panic!("created a marker") });
+        assert!(
+            matches!(first_start(&record, &Epochs::default(), false, true, &mut claim).await.unwrap(),
+            FirstStart::Rejoin("vote", why) if why.contains("vote"))
+        );
+    }
+
+    #[tokio::test]
+    async fn first_start_rejoins_on_an_admitted_epoch_or_a_lost_marker_race() {
+        let record = Default::default();
+        let mut claim: Claim = Box::pin(async { Ok(false) });
+        let admitted = Epochs::default();
+        admitted.set(Some(1), 0, 0);
+        assert!(matches!(
+            first_start(&record, &admitted, false, true, &mut claim)
+                .await
+                .unwrap(),
+            FirstStart::Rejoin("group", _)
+        ));
+        assert!(matches!(
+            first_start(&record, &Epochs::default(), false, true, &mut claim)
+                .await
+                .unwrap(),
+            FirstStart::Rejoin("marker", _)
+        ));
+    }
 
     // An upstream's published W of 30 ms requires W + 2g + J_w + 2 ms
     // plus an ordered merge's 20 ms at g 6 ms, 64.2 ms, less the content offset at the input's rate: one

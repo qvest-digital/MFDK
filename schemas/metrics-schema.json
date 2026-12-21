@@ -395,7 +395,7 @@
       "type": "counter",
       "unit": "",
       "help": "Rejoins by exit 75 this slot's store counted, by cause",
-      "labels": {"cause": ["fresh", "leave", "form", "diverged"]},
+      "labels": {"cause": ["fresh", "leave", "form", "diverged", "group", "vote", "marker"]},
       "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"

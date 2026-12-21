@@ -292,9 +292,10 @@ own beside the lane ([Threads](#threads)):
 ```text
 store: MFDK_STORE, bound to the config hash     another: exit 78
 log, peer channels, contact exchange over TLS
-slot 0, empty store, bootstrap marker created: initialises the set alone
+slot 0, empty store, bootstrap marker absent: once it heard every
+  other slot, none in a group, creates it and initialises the set alone
 slot 0, empty store, bootstrap marker present
-  or a restart ballot in its record: waits for restart empty
+  or a ballot or a group epoch in its record: waits for restart empty
 every 100 ms, the leader within its quorum:
   the first timing entry, then every peer a learner,
   then the learners that report the set's config hash
@@ -318,7 +319,7 @@ first, waiting up to 120 s for one not there yet, its start held
 absent then taking none and any other absent input its configured or
 default floor. Slot 0 creates the bootstrap marker carrying that
 timing, enters it as the first timing entry and adds no learner before
-it is in the log. Every other start takes the starting timing from the
+it is in the log. Every start takes the starting timing from the
 log, and waits for it, before its schedule and member flows exist: its
 member flows publish W and E from it, its lane starts at the margin in
 force, and the leader's raises and lowerings are bounded by it. Its
@@ -381,20 +382,22 @@ write, and each write waits at most 100 ms, so it holds a SIGTERM up by
 one write at most. A draining engine reports itself not ready to its
 peers.
 
-Slot 0 on an empty store creates the bootstrap marker, the ConfigMap
-`MFDK_MARKER` names, and starts the set only if it created it. Finding
-it present, as on a store emptied in place when full before the exit 70,
-on a store a rejoin emptied before the exit 75, or on a new volume, it
-does not start a second set of its own. Nor does slot 0 whose restart
-record holds a ballot, which it cast in restart empty after the set
-started: it does not request the marker. Either way it logs
-`replica.restart_wait`, withholds every tick, and waits in no
-configuration until the set adds it, as it adds any fresh slot, or
-restart empty forms a new group
-([replication](replication.md#restart-empty)). Outside a cluster no
-marker outlives the process, so slot 0 on an empty store holding no
-ballot always starts the set. A failed request for the marker ends the
-start with exit 1.
+Slot 0 on an empty store checks the bootstrap marker named by
+`MFDK_MARKER`. If the marker is absent, slot 0 waits for a report from
+every other slot since contact with that slot last broke. Only when
+none reports a group epoch can slot 0 create the marker and start the
+set. Without all the reports it stays unready and writes no member flow.
+
+If slot 0 hears a group epoch, casts a vote or loses the race to create
+the marker during that wait, it exits 75 with its store intact. On the
+next start a vote keeps it waiting for a proposal and a group epoch lets
+it join the live set even if the marker is gone. A marker already present
+at startup also prevents a second start of the set. In each case slot 0
+logs `replica.restart_wait` and withholds every tick until the set adds
+it or restart empty forms a new group
+([replication](replication.md#restart-empty)). Outside a cluster no marker
+outlives the process. A failed request for the marker at first start
+ends the start with exit 1.
 
 The marker belongs to one instance of the function. It records the UID
 of the release's config ConfigMap, `MFDK_CONFIG_MAP`, which every
@@ -549,7 +552,7 @@ message naming the step.
 | 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
-| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, the termination message `rejoin: <cause>` naming the rule or `diverged` ([replication](replication.md#restart-empty)) |
+| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
 | 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
 
 A lane that builds on its followed inputs does not exit 78 when its
