@@ -37,6 +37,7 @@ flowchart LR
 or dropped command at the same version; a scaffold's CI passes it when
 the pull request's title or a commit subject since the last `v*` tag
 carries the `!` release-please bumps the major version for.
+Editing the pull request title reruns the check.
 
 `--base` is the ref whose merge base with HEAD holds the merged rows,
 as for `mfdk bless`: by default `origin/HEAD`, else, in a repository

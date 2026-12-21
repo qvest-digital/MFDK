@@ -488,6 +488,12 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     assert_eq!(code, Some(0), "a SIGTERM ends it clean");
 }
 
+#[test]
+fn the_scaffold_rechecks_breaking_changes_on_title_edits() {
+    let ci = include_str!("../templates/rust/.github/workflows/ci.yml");
+    assert!(ci.contains("  pull_request:\n    types: [opened, synchronize, reopened, edited]\n"));
+}
+
 /// The scaffold CI's `breaking` step, the lines of its `run` block.
 fn breaking_step() -> String {
     let ci = fs::read_to_string(
