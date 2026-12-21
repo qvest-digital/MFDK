@@ -590,8 +590,7 @@ impl Api {
             return Err(Problem::new("too_large"));
         }
         let request = self.request(name, body, key, principal)?;
-        let mut audit = Audit::begin(name, &request.principal);
-        audit.write = self.audit;
+        let audit = Audit::begin(name, &request.principal, self.audit);
         Ok((request, audit))
     }
 
@@ -603,8 +602,7 @@ impl Api {
         principal: Option<Principal>,
     ) -> Result<(Principal, Audit), Problem> {
         let principal = authorised(principal, CANCEL_ROLE)?;
-        let mut audit = Audit::begin(target, &principal);
-        audit.write = self.audit;
+        let audit = Audit::begin(target, &principal, self.audit);
         Ok((principal, audit))
     }
 
@@ -750,8 +748,9 @@ pub struct Audit {
 }
 
 impl Audit {
-    /// Starts the record of a submission to `target` by `principal`.
-    pub fn begin(target: &str, principal: &Principal) -> Audit {
+    /// Starts the record of a submission to `target` by `principal`,
+    /// which `write` writes.
+    pub fn begin(target: &str, principal: &Principal, write: fn(Value)) -> Audit {
         Audit {
             record: Some(json!({
                 "target": target,
@@ -760,7 +759,7 @@ impl Audit {
                 "client": principal.client_id,
                 "roles": principal.roles,
             })),
-            write: |r| mfdk_obs::log::audit("command", r),
+            write,
         }
     }
 

@@ -319,9 +319,7 @@ fn audit(target: &str) -> Audit {
         roles: vec!["operator".into()],
         ..Principal::default()
     };
-    let mut audit = Audit::begin(target, &p);
-    audit.write = |r| AUDITED.lock().unwrap().push(r);
-    audit
+    Audit::begin(target, &p, |r| AUDITED.lock().unwrap().push(r))
 }
 
 // An audit record names who sent a write and what it was answered; a
