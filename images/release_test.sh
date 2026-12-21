@@ -57,6 +57,35 @@ verify=$(yq -r '.jobs.release-kind.steps[] | select(.id == "verify") | .run' \
 )
 echo "ok: signer revision, source ref and commit, and distinct subjects"
 
+# A self-check alone cannot qualify an image, even with row files present.
+replay=$(step build replay)
+(
+  docker() {
+    case $1 in
+      image) echo fixed-id ;;
+      run) echo "$*" >> "$RUNNER_TEMP/runs" ;;
+      save) printf '%s' "$2" > "$4" ;;
+    esac
+  }
+  export -f docker
+  mkdir -p "$t/empty/tests/golden"
+  cd "$t/empty"
+  echo '[]' > tests/golden/count.rows.json
+  export RUNNER_TEMP="$t" ARCH=amd64 BUILDER=b
+  export GITHUB_OUTPUT="$t/replayed"
+  refuses "no scenarios" "no golden scenarios" "$replay"
+  : > "$t/runs"
+  touch tests/golden/{first,last}.json
+  bash -c "$replay"
+  grep -q 'fixed-id --mfdk-selfcheck' "$t/runs" || fail "self-check image"
+  for name in first last; do
+    grep -q "fixed-id --mfdk-golden /input/$name.json " "$t/runs" || fail "replay $name"
+    grep -q "mfdk-image-golden $name /out/result.json /history/$name.rows.json" "$t/runs" || fail "compare $name"
+  done
+  grep -Fx "image=fixed-id" "$t/replayed" || fail "lost replay identity"
+  [ "$(cat "$t/image-amd64.tar")" = fixed-id ] || fail "saved a different image"
+)
+
 # A platform without a runner.
 mkdir -p "$t/fn"
 echo '{"function":{"name":"x"},"platforms":{"values":["linux/riscv64"]}}' > "$t/fn/mfdk.descriptor.json"
@@ -71,36 +100,122 @@ echo '{"function":{"name":"x"},"platforms":{"values":["linux/amd64"]}}' > "$t/fn
 
 # One image per arch, built by crane.
 tar -cf "$t/empty.tar" -T /dev/null
+echo original > "$t/payload"
+tar -C "$t" -cf "$t/data.tar" payload
 for arch in amd64 arm64; do
   crane append -f "$t/empty.tar" -t "$REGISTRY/base:$arch" > /dev/null
+  crane append -b "$REGISTRY/base:$arch" -f "$t/data.tar" -t "$REGISTRY/base:$arch" > /dev/null
   crane mutate --set-platform "linux/$arch" -t "$REGISTRY/base:$arch" "$REGISTRY/base:$arch" > /dev/null
   crane pull "$REGISTRY/base:$arch" "$t/image-$arch.tar"
 done
 both='["linux/amd64","linux/arm64"]'
-case_dir() { rm -rf "$t/images"; mkdir -p "$t/images"; }
+bind=$(step build export)
+for arch in amd64 arm64; do
+  archive=$t/image-$arch.tar
+  config=$(tar -xOf "$archive" manifest.json | jq -r '.[0].Config')
+  hash=$(tar -xOf "$archive" "$config" | sha256sum)
+  REPLAYED=sha256:${hash%% *} ARCH=$arch RUNNER_TEMP="$t" GITHUB_OUTPUT="$t/digests" bash -c "$bind"
+done
+if REPLAYED=sha256:${hash%% *} ARCH=amd64 RUNNER_TEMP="$t" GITHUB_OUTPUT="$t/out" bash -c "$bind" > "$t/log" 2>&1; then
+  fail "accepted an export from a different image"
+fi
+# Keep the config and replay ID intact while changing only layer bytes.
+mkdir "$t/changed"
+tar -xf "$archive" -C "$t/changed"
+mkdir "$t/tampered"
+for edit in reverse '.[1:]'; do
+  jq ".[0].Layers |= $edit" "$t/changed/manifest.json" > "$t/manifest.json"
+  (cd "$t/changed" && tar -cf "$t/tampered/image-$arch.tar" --exclude=manifest.json * &&
+    tar -rf "$t/tampered/image-$arch.tar" -C "$t" manifest.json)
+  reason="layer digest differs"
+  if [ "$edit" != reverse ]; then reason="layer count differs"; fi
+  refuses "layer list $edit" "$reason" "$bind" \
+    REPLAYED=sha256:${hash%% *} ARCH="$arch" RUNNER_TEMP="$t/tampered"
+done
+layer=$(jq -r '.[0].Layers[0]' "$t/changed/manifest.json")
+echo changed > "$t/payload"
+tar -C "$t" -czf "$t/changed/$layer" payload
+(cd "$t/changed" && tar -cf "$t/tampered/image-$arch.tar" *)
+refuses "changed layer with original config" "layer digest differs" "$bind" \
+  REPLAYED=sha256:${hash%% *} ARCH="$arch" RUNNER_TEMP="$t/tampered"
+
+DIGESTS=$(jq -Rn '[inputs | split("=") | {(.[0]): .[1]}] | add' < "$t/digests")
+export DIGESTS
+case_dir() { rm -rf "$t/images"; mkdir -p "$t/images/"{amd64,arm64}; }
 untagged() { ! crane ls "$REGISTRY/$1" 2> /dev/null | grep -q . || fail "$1 was tagged"; }
 
 case_dir
-cp "$t/image-amd64.tar" "$t/images/"
+amd=$t/images/amd64/image-amd64.tar
+arm=$t/images/arm64/image-arm64.tar
+cp "$t/image-amd64.tar" "$amd"
 refuses "a missing image" "no image for linux/arm64" "$merge" \
   RUNNER_TEMP="$t" IMAGE="$REGISTRY/missing" VERSION=1 PLATFORMS="$both"
 untagged missing
 
-case_dir
-cp "$t/image-amd64.tar" "$t/images/image-amd64.tar"
-cp "$t/image-amd64.tar" "$t/images/image-arm64.tar"
+cp "$amd" "$arm"
 refuses "an image of another platform" "the image for linux/arm64 is linux/amd64" "$merge" \
+  DIGESTS="$(jq -c '.arm64=.amd64' <<< "$DIGESTS")" \
   RUNNER_TEMP="$t" IMAGE="$REGISTRY/mismatch" VERSION=1 PLATFORMS="$both"
 untagged mismatch
 
-case_dir
-cp "$t/image-amd64.tar" "$t/image-arm64.tar" "$t/images/"
+cp "$t/image-arm64.tar" "$arm"
+crane mutate --label changed=yes -t "$REGISTRY/base:other" "$REGISTRY/base:amd64" > /dev/null
+crane pull "$REGISTRY/base:other" "$amd"
+sha256sum < "$amd" > "$amd.sha256"
+refuses "same-platform archive and checksum replaced" "archive changed after replay for linux/amd64" "$merge" \
+  RUNNER_TEMP="$t" IMAGE="$REGISTRY/replaced" VERSION=1 PLATFORMS="$both"
+untagged replaced
+other=$(crane digest --tarball "$amd")
+refuses "export changed after config check" "published config differs from replay" "$merge" \
+  DIGESTS="$(jq -c --arg d "$other" '.amd64 |= sub("^[^@]+"; $d)' <<< "$DIGESTS")" \
+  RUNNER_TEMP="$t" IMAGE="$REGISTRY/config" VERSION=1 PLATFORMS="$both"
+mv "$amd" "$t/other.tar"
+cp "$t/image-amd64.tar" "$amd"
+
+(
+  crane() {
+    case "${race:-}:$1" in
+      late:push)
+        cp "$RUNNER_TEMP/other.tar" "$2"
+        echo "$3" > "$RUNNER_TEMP/destination"
+        ;;
+      child:manifest)
+        command crane "$@" | jq 'if .manifests then .manifests[0].digest = .manifests[1].digest else . end'
+        return ;;
+      tag:tag)
+        command crane "$@" || return 1
+        echo "$2" > "$RUNNER_TEMP/created"
+        command crane tag "$IMAGE@$(jq -r '.amd64 | split("@")[0]' <<< "$DIGESTS")" "$VERSION"
+        return ;;
+    esac
+    command crane "$@"
+  }
+  export -f crane
+  export RUNNER_TEMP="$t" VERSION=1 PLATFORMS="$both"
+  if race=late IMAGE="$REGISTRY/late" GITHUB_OUTPUT="$t/out" bash -c "$merge" > "$t/log" 2>&1; then
+    fail "archive replaced after verification"
+  fi
+  grep -Fx "$REGISTRY/late@$(jq -r '.amd64 | split("@")[0]' <<< "$DIGESTS")" "$t/destination" || fail "lost expected digest"
+  cmp "$amd" "$t/other.tar" || fail "late replacement never ran"
+  untagged late
+  cp "$t/image-amd64.tar" "$amd"
+  refuses "substituted index child" "index differs from replayed images" "$merge" race=child IMAGE="$REGISTRY/child"
+  untagged child
+  race=tag IMAGE="$REGISTRY/moved" GITHUB_OUTPUT="$t/moved" bash -c "$merge" > "$t/log" 2>&1 || fail "$(cat "$t/log")"
+  grep -Fx "index=$(cat "$t/created")" "$t/moved" || fail "followed a moved tag"
+  grep -Fx "digest=$(cut -d@ -f2 "$t/created")" "$t/moved" || fail "attested a moved tag"
+)
 : > "$t/out"
 RUNNER_TEMP="$t" IMAGE="$REGISTRY/ok" VERSION=1 PLATFORMS="$both" GITHUB_OUTPUT="$t/out" bash -c "$merge" > "$t/log" 2>&1 \
   || fail "the good case: $(cat "$t/log")"
 grep -q "^index=$REGISTRY/ok@sha256:" "$t/out" || fail "the good case wrote $(cat "$t/out")"
 [ "$(crane ls "$REGISTRY/ok")" = 1 ] || fail "the good case tags $(crane ls "$REGISTRY/ok")"
-echo "ok: the index of both platforms, tagged 1 only"
+for arch in amd64 arm64; do
+  expected=$(crane digest --tarball "$t/image-$arch.tar")
+  got=$(crane digest --platform "linux/$arch" "$REGISTRY/ok:1")
+  [ "$got" = "$expected" ] || fail "index substitutes $got for $expected"
+done
+echo "ok: the index of both checked digests, tagged 1 only"
 
 # release DIR TAG COMMANDS: commits a descriptor declaring COMMANDS, a
 # JSON object's members, and tags it.

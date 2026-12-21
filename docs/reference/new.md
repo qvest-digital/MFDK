@@ -29,6 +29,9 @@ letter and does not end in `-`; the crate takes it with `_` for `-`.
 `--arch` is `bless`'s: `all`, the default, writes rows for both
 triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
 
+For [release](release.md#golden-replay), start with `--arch host` and
+import native rows from CI before merging.
+
 ## The pin
 
 The scaffold depends on the MFDK by git at the commit the `mfdk` binary

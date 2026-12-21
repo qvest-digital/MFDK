@@ -920,10 +920,37 @@ jobs:
           path: ${{ runner.temp }}/release-images
           retention-days: 1
 
+      - name: Reject a different executable with the same descriptor
+        run: |
+          set -eu
+          replay=$(yq -r '.jobs.build.steps[] | select(.id == "replay") | .run' .github/workflows/function-release.yml)
+          changed=$(mktemp -d)
+          tar -C "$RUNNER_TEMP/scaffold/demo" --exclude=.git --exclude=target -cf - . | tar -C "$changed" -xf -
+          cd "$changed"
+          sed -i 's/ticks + u64::from(offset)/ticks + 1 + u64::from(offset)/' compute/src/lib.rs
+          # Replace only the executable in the image that passed smoke.
+          printf '\nFROM mfdk-demo:ci\nCOPY --from=build /out/usr/bin/demo /usr/bin/demo\n' >> Dockerfile
+          docker buildx build --builder default --load -t function:release \
+            --build-arg BUILDER=mfdk-builder:host .
+          cd "$RUNNER_TEMP/scaffold/demo"
+          docker run --rm function:release --mfdk-selfcheck
+          if BUILDER=mfdk-builder:host ARCH="$RELEASE_ARCH" bash -c "$replay" > "$RUNNER_TEMP/replay.log" 2>&1; then
+            echo "::error::accepted a changed computation"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/replay.log"
+          grep -F 'image output or state differs' "$RUNNER_TEMP/replay.log"
+
+      - if: runner.arch == 'ARM64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-rows
+          path: ${{ runner.temp }}/scaffold/demo/tests/golden/count.rows.json
+          retention-days: 1
       - if: runner.arch == 'X64'
         uses: actions/upload-artifact@v4
         with:
-          name: release-scaffold
+          name: amd-scaffold
           path: |
             ${{ runner.temp }}/scaffold/demo
             !${{ runner.temp }}/scaffold/demo/.git
@@ -931,10 +958,34 @@ jobs:
           include-hidden-files: true
           retention-days: 1
 
+  # Each host builder blesses only its own triple.
+  release-input:
+    needs: [changes, builder]
+    if: needs.changes.outputs.builder == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: amd-scaffold
+          path: demo
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arm-rows
+      - run: |
+          rows=demo/tests/golden/count.rows.json
+          jq -s 'add' "$rows" count.rows.json > merged.json
+          mv merged.json "$rows"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-scaffold
+          path: demo
+          include-hidden-files: true
+          retention-days: 1
+
   # The function-release workflow on the scaffold, built with the builder
   # job's images and pushed to a registry of its own.
   release-test:
-    needs: [changes, builder]
+    needs: [changes, release-input]
     if: needs.changes.outputs.builder == 'true'
     permissions:
       contents: read
@@ -1245,7 +1296,7 @@ jobs:
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-test, release-kind, release-refusals]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-input, release-test, release-kind, release-refusals]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -1260,7 +1311,7 @@ jobs:
           # they cover changed.
           bad=$(echo "$NEEDS" | jq '[to_entries[]
             | select(.value.result != "success")
-            | select((.key | IN("builder", "release", "release-test", "release-kind", "release-refusals")) and .value.result == "skipped" | not)] | length')
+            | select((.key | IN("builder", "release", "release-input", "release-test", "release-kind", "release-refusals")) and .value.result == "skipped" | not)] | length')
           if [ "$bad" -ne 0 ]; then
             echo "::error::$bad required job(s) did not succeed"
             exit 1
