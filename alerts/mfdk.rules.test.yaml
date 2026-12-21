@@ -643,3 +643,31 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r, secret: license}
       - {eval_time: 13m, alertname: MfdkSecretReloadFailing, exp_alerts: []}
+  # A peer's clock 4 ms behind fires at a guard of 6 ms and ends once it
+  # is back; one within half the guard, one out of contact and one under
+  # no guard yet do not fire.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_clock_offset_seconds{namespace="a", release="r", pod="r-w", peer="0"}'
+        values: '0.001x40'
+      - series: 'mfdk_clock_offset_seconds{namespace="a", release="r", pod="r-w", peer="1"}'
+        values: '-0.004x20 0.001x20'
+      - series: 'mfdk_clock_guard_seconds{namespace="a", release="r", pod="r-w"}'
+        values: '0.006x40'
+      - series: 'mfdk_clock_offset_seconds{namespace="a", release="q", pod="q-w", peer="0"}'
+        values: '-0.0029x40'
+      - series: 'mfdk_clock_offset_seconds{namespace="a", release="q", pod="q-w", peer="1"}'
+        values: 'NaN+0x40'
+      - series: 'mfdk_clock_guard_seconds{namespace="a", release="q", pod="q-w"}'
+        values: '0.006x40'
+      - series: 'mfdk_clock_offset_seconds{namespace="a", release="s", pod="s-w", peer="0"}'
+        values: '0.004x40'
+      - series: 'mfdk_clock_guard_seconds{namespace="a", release="s", pod="s-w"}'
+        values: '0x40'
+    alert_rule_test:
+      - {eval_time: 1m45s, alertname: MfdkClockOffsetHigh, exp_alerts: []}
+      - eval_time: 3m
+        alertname: MfdkClockOffsetHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 6m, alertname: MfdkClockOffsetHigh, exp_alerts: []}

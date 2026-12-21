@@ -2,8 +2,20 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
+use mfdk_replica::contact::{Contact, Timing};
+use mfdk_replica::exchange::Exchange;
+use mfdk_replica::net::{Endpoint, Network};
+use mfdk_replica::pki::{self, Renew, Watch};
+use mfdk_replica::report::Role;
+use mfdk_replica::state::StateMachine;
+use mfdk_replica::store::Store;
+use mfdk_replica::wire::{Hello, Seat, WIRE};
+use mfdk_replica::witness::{BOUND, Timings};
+use mfdk_replica::{Raft, node_id};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use serde_json::Value;
 
@@ -24,29 +36,75 @@ fn unused() -> String {
     l.local_addr().unwrap().to_string()
 }
 
+/// An engine in slot 1 of instance `w` that reports to the witness at
+/// `witness`, its peer TLS from the CA in `ca`.
+async fn engine(ca: &Path, contact: TcpListener, witness: String) -> Exchange {
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; the witness uses ring too"
+    )]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let (renew, watch) = (Renew::default(), Watch::default());
+    let (acceptor, connector) =
+        pki::tls(provider, ca, ("w", "1"), "127.0.0.1", renew, watch).unwrap();
+    let id = node_id("w", "1", 1);
+    let hello = Hello {
+        slot: "1".into(),
+        incarnation_seq: 0,
+        node: id,
+        wire: WIRE,
+        digests: vec![],
+        seat: Some(Seat {
+            cluster: "w".into(),
+            slot: "1".into(),
+            incarnation: 1,
+        }),
+    };
+    let (endpoint, _) = Endpoint::new(hello, true);
+    let store = Store::open(&ca.join("engine"), BOUND).unwrap();
+    let state = StateMachine::new(store.clone(), Timings::default()).unwrap();
+    let network = Network::new(connector.clone(), endpoint.clone());
+    let config = Arc::new(mfdk_replica::config());
+    let raft = Raft::new(id, config, network, store, state).await.unwrap();
+    let timing = Timing {
+        w: 8_000_000,
+        g: 6_000_000,
+        d: 10_000_000,
+        m: 0,
+        cap: 80_000_000,
+    };
+    let peers = vec![("w".to_owned(), witness)];
+    let me = Contact::new(id, Role::Engine, timing);
+    Exchange::start(me, raft, peers, contact, acceptor, connector, endpoint).unwrap()
+}
+
 // A witness whose engines are not up starts, stays alive and unready,
-// exports the series of its profile, and serves a /status of the schema
+// exports the series of its profile, the age of a report once an engine
+// sends one included, and serves a /status of the schema
 // and a /replicas that says it is still measuring w.
 #[test]
 fn a_witness_without_its_engines_answers_alive_and_unready() {
     let dir = std::env::temp_dir().join(format!("mfdk-witness-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("store")).unwrap();
+    std::fs::create_dir_all(dir.join("engine")).unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
     std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
     std::fs::write(dir.join("ca.key"), ca.key().serialize_pem()).unwrap();
     let file = |name: &str| dir.join(name).display().to_string();
+    let contact = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (one, witness) = (contact.local_addr().unwrap(), unused());
     let mut child = Command::new(env!("CARGO_BIN_EXE_mfdk-witness"))
         .env_clear()
         .env("MFDK_CLUSTER_ID", "w")
         .env("MFDK_STORE", file("store"))
         .env("MFDK_PEER_LISTEN", "127.0.0.1:0")
-        .env("MFDK_CONTACT_LISTEN", "127.0.0.1:0")
+        .env("MFDK_CONTACT_LISTEN", &witness)
         .env(
             "MFDK_PEERS",
-            format!("1={}/{},2={}/{}", unused(), unused(), unused(), unused()),
+            format!("1={}/{one},2={}/{}", unused(), unused(), unused()),
         )
         .env("MFDK_PEER_CA", file(""))
         .env("MFDK_PEER_HOST", "127.0.0.1")
@@ -99,6 +157,27 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     let replicas: Value = serde_json::from_str(&get(&addr, "/replicas").1).unwrap();
     assert_eq!(replicas["measuring"], true, "{replicas}");
     assert_eq!(replicas["ready"], false, "{replicas}");
+    // Each turn samples the peers: slot 1 has an age once it reports, slot
+    // 2, which nobody runs, has none.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let engine = runtime.block_on(engine(&dir, contact, witness));
+    let age = |slot: &str| -> f64 {
+        let metrics = get(&addr, "/metrics").1;
+        let series = format!("mfdk_peer_contact_age_seconds{{peer=\"{slot}\"}} ");
+        let line = metrics.lines().find_map(|l| l.strip_prefix(&series));
+        line.expect(&series).parse().unwrap()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while age("1").is_nan() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no age of slot 1's reports"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!((0.0..1.0).contains(&age("1")), "{}", age("1"));
+    assert!(age("2").is_nan());
+    drop(engine);
     child.kill().unwrap();
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

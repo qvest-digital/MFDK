@@ -246,6 +246,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_output_head_offset_ratio",
+      "type": "gauge",
+      "unit": "ratio",
+      "help": "The clock less the end of the output's newest committed tick, in tick periods, growing while the output withholds, NaN before the first commit",
+      "labels": {"output": "output"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_output_commit_lateness_seconds",
       "type": "histogram",
       "unit": "seconds",
@@ -263,6 +273,26 @@
       "help": "The least commit lateness, the commit instant less the tick's end, over the last completed 60 s window of tick time, the measured earliest commit; NaN until one completes under the timing in force",
       "labels": {"output": "output"},
       "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_contact_send_jitter_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "p99.99 of how late the contact thread started a report over the last 300 s, NaN until measured",
+      "labels": {},
+      "profiles": ["witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_contact_age_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "Time since the peer's last report arrived directly, NaN before the first",
+      "labels": {"peer": "slot"},
+      "profiles": ["witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -452,6 +482,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_clock_offset_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The peer's clock less this voter's, NaN while the peer is out of contact",
+      "labels": {"peer": "slot"},
+      "profiles": ["witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_clock_guard_seconds",
       "type": "gauge",
       "unit": "seconds",
@@ -498,6 +538,16 @@
       "help": "Units the leader found without a strict majority hash",
       "labels": {"output": "output"},
       "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_status_snapshot_age_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "Age of the /status page at the scrape, NaN before the first page",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },

@@ -999,6 +999,12 @@ impl Contact {
         self.jitter.record(ns, now);
     }
 
+    /// The p99.99 of how late this voter's periods started, `None` until
+    /// measured.
+    pub fn send_jitter(&self) -> Option<u64> {
+        self.jitter.p9999()
+    }
+
     /// Records this voter's hash of a unit for its reports, dropping the
     /// oldest once [`UNITS`] are held, and compares the units it awaits
     /// ([`Contact::await_unit`]) again.

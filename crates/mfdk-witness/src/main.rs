@@ -50,6 +50,7 @@ use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Kube;
 use mfdk_replica::pki;
+use mfdk_replica::series::Peers;
 use mfdk_replica::witness::{self, LOG_CAP, Params, Peer, TURN, Witness};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -188,10 +189,12 @@ struct Series {
     pressure: Gauge,
     rejoins: Vec<(&'static str, Counter)>,
     peer_tls: pki::Watch,
+    peers: Peers,
 }
 
 impl Series {
-    fn new(r: &Registry) -> Series {
+    /// Registers the witness's series, with the engines in `slots`.
+    fn new(r: &Registry, slots: impl IntoIterator<Item = String>) -> Series {
         let none = "";
         r.gauge(
             "mfdk_build_info",
@@ -244,6 +247,7 @@ impl Series {
             rejoins: (mfdk_replica::rejoin::CAUSES.iter())
                 .map(|&c| (c, r.counter("mfdk_replica_rejoins_total", &[("cause", c)])))
                 .collect(),
+            peers: Peers::register(r, slots),
             peer_tls: pki::Watch {
                 ca_expiry: r.gauge(
                     "mfdk_tls_cert_expiry_timestamp_seconds",
@@ -269,9 +273,10 @@ impl Series {
 
     /// The witness's state after a turn, as its series and as the
     /// `/status` and `/replicas` pages of `health`.
-    fn sample(&self, w: &Witness, health: &Health, lifecycle: &'static str) {
+    fn sample(&mut self, w: &Witness, health: &Health, lifecycle: &'static str) {
         use openraft::ServerState;
         self.beat.inc();
+        self.peers.sample(&w.exchange);
         self.lifecycle.set(lifecycle);
         let m = w.raft.metrics().borrow().clone();
         let role = match m.state {
@@ -396,12 +401,16 @@ fn main() -> ExitCode {
     ]);
     let signals = mfdk_replica::depart::block_signals();
     let registry = Arc::new(Registry::new());
-    let series = Series::new(&registry);
+    // `params` refuses a list that does not parse.
+    let engines = var("MFDK_PEERS")
+        .and_then(|l| peers(&l))
+        .unwrap_or_default();
+    let mut series = Series::new(&registry, engines.into_iter().map(|p| p.slot));
     let params = match params(&series) {
         Ok(p) => p,
         Err(e) => return refuse(78, &e),
     };
-    let health = Arc::new(Health::default());
+    let health = Arc::new(Health::exported(&registry));
     let listen = std::env::var("MFDK_OPS_LISTEN").ok();
     let served = mfdk_obs::ops::bind(listen.as_deref())
         .and_then(|l| mfdk_obs::ops::serve(l, health.clone().routes(registry.clone())));
@@ -497,7 +506,8 @@ mod tests {
     #[test]
     fn the_witness_exports_the_series_the_schema_gives_it() {
         let r = Registry::new();
-        let _series = Series::new(&r);
+        let _series = Series::new(&r, ["0".to_owned()]);
+        let _health = Health::exported(&r);
         let text = r.render();
         for spec in &mfdk_obs::metrics::schema().series {
             let exported = text.contains(&format!("# TYPE {} ", spec.name));

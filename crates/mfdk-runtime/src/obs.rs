@@ -20,6 +20,7 @@ use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
 use mfdk_obs::{build_info, cgroup};
+use mfdk_replica::exchange::tai_now;
 use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
 use mfdk_rt::lane::{Fate, Reason, Report};
@@ -73,6 +74,11 @@ struct Output {
     write_failures: Counter,
     withheld: Option<OneCounter>,
     commit: CommitWindow,
+    /// The end of its newest committed tick, TAI ns; 0 before one.
+    head: AtomicU64,
+    /// A write of the tick whose [`Report::Tick`] comes next failed.
+    failed: AtomicBool,
+    head_offset: Gauge,
 }
 
 /// A commit lateness histogram, and the least commit lateness of the last
@@ -257,6 +263,7 @@ pub struct Obs {
     /// What an output's commit margin is taken above, in ns: the earliest
     /// commit in force less one tick period.
     edge: AtomicI64,
+    tick_ns: u64,
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
@@ -416,6 +423,7 @@ impl Obs {
             changes: Mutex::default(),
             committed,
             edge: AtomicI64::new(0),
+            tick_ns: b.tick_ns,
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
@@ -463,7 +471,7 @@ impl Obs {
             function_dropped,
             told_function: AtomicBool::new(false),
             secrets: Secrets::new(b.descriptor, &r),
-            health: Arc::default(),
+            health: Arc::new(Health::exported(&r)),
             registry: r,
         }
     }
@@ -703,6 +711,7 @@ impl Obs {
                     if overrun {
                         o.overrun.inc();
                     }
+                    o.failed.store(false, Ordering::Relaxed);
                     if o.member.get() != Some("stopped") {
                         o.member.set(member);
                     }
@@ -714,6 +723,7 @@ impl Obs {
             Report::WriteFailed { output, .. } => {
                 if let Some(o) = self.outputs.get(output) {
                     o.write_failures.inc();
+                    o.failed.store(true, Ordering::Relaxed);
                 }
             }
             Report::Foreign { output, .. } => {
@@ -776,6 +786,7 @@ impl Obs {
     pub fn sample(&self, s: Sample) {
         self.supervisor_beat.inc();
         self.health.beat(Beat::Supervisor);
+        self.head_offset(tai_now());
         self.steps.raise(s.steps);
         self.telemetry_dropped.raise(s.dropped);
         self.unlocked.raise(s.unlocked);
@@ -879,11 +890,29 @@ impl Obs {
     /// A tick ending at `end`, T(i+1), committed `lateness` ns after it on
     /// every output: the histogram takes its margin above the edge of the
     /// timing in force ([`Obs::timing_changed`]), and the gauge the least
-    /// lateness of the last completed window, all in ns.
+    /// lateness of the last completed window, all in ns. It comes before
+    /// the tick's own report ([`Obs::report`]) and after those of its
+    /// failed writes, whose outputs keep their head.
     pub fn committed(&self, end: u64, lateness: i64) {
         let edge = self.edge.load(Ordering::Relaxed);
         for o in &self.outputs {
+            if !o.failed.load(Ordering::Relaxed) {
+                o.head.fetch_max(end, Ordering::Relaxed);
+            }
             o.commit.take(end, lateness, lateness.saturating_sub(edge));
+        }
+    }
+
+    /// How far each output's newest committed tick ends behind `now`, in
+    /// ticks: it grows while an output commits nothing, and is below 0
+    /// for one written ahead. NaN before the first commit, and once
+    /// another writer took the output's flow.
+    fn head_offset(&self, now: u64) {
+        for o in &self.outputs {
+            let head = o.head.load(Ordering::Relaxed);
+            let ticks = (now as i64 - head as i64) as f64 / self.tick_ns as f64;
+            let none = head == 0 || o.member.get() == Some("stopped");
+            o.head_offset.set(if none { f64::NAN } else { ticks });
         }
     }
 
@@ -1137,6 +1166,9 @@ impl Output {
             overrun: r.counter("mfdk_tick_overrun_withheld_total", &l),
             outcomes: OneCounter::new(r, "mfdk_output_ticks_total", &l, "outcome"),
             member,
+            head: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            head_offset: r.gauge("mfdk_output_head_offset_ratio", &l),
             write_failures: r.counter("mfdk_output_write_failures_total", &l),
             withheld: replicated
                 .then(|| OneCounter::new(r, "mfdk_replica_withheld_ticks_total", &l, "reason")),
@@ -1319,6 +1351,88 @@ mod tests {
             o.committed(start + 3 * WINDOW_NS, 9 * MS);
             assert_eq!(least(), 0.009, "{period}");
         }
+    }
+
+    // The offset counts ticks of the lane's own period from the end of the
+    // newest commit, so an output that withholds falls behind by one each
+    // tick at every rate, and one written ahead lies below 0.
+    #[test]
+    fn an_output_that_commits_nothing_falls_behind_the_clock() {
+        let o = obs("lockstep");
+        let tau = o.tick_ns;
+        let offset = || {
+            let text = o.registry.render();
+            value(&text, "mfdk_output_head_offset_ratio{output=\"out\"}")
+        };
+        o.head_offset(WINDOW_NS);
+        assert!(offset().is_nan(), "no commit yet");
+        o.committed(WINDOW_NS, 0);
+        o.head_offset(WINDOW_NS + tau / 2);
+        assert_eq!(offset(), 0.5);
+        o.head_offset(WINDOW_NS + 3 * tau);
+        assert_eq!(offset(), 3.0);
+        o.committed(WINDOW_NS + 5 * tau, 0);
+        o.head_offset(WINDOW_NS + 3 * tau);
+        assert_eq!(offset(), -2.0);
+        o.report(&Report::Foreign { output: 0, tick: 9 });
+        o.head_offset(WINDOW_NS + 3 * tau);
+        assert!(offset().is_nan(), "another writer's head");
+        // The supervisor's sample takes the offset at the clock.
+        let o = obs("lockstep");
+        o.committed(tai_now() - 10 * tau, 0);
+        o.sample(Sample::default());
+        let text = o.registry.render();
+        assert!(value(&text, "mfdk_output_head_offset_ratio{output=\"out\"}") >= 10.0);
+    }
+
+    // A tick commits for the whole lane, also where an output's write of it
+    // failed: that output's head stays, so it falls behind beside one that
+    // is written, until a write of its own succeeds.
+    #[test]
+    fn an_output_whose_writes_fail_falls_behind_the_one_beside_it() {
+        let d = descriptor();
+        let b = Booking {
+            descriptor: &d,
+            profile: "lockstep",
+            slot: 1,
+            key: "ab".into(),
+            config_hash: None,
+            inputs: vec![],
+            outputs: vec!["a", "b"],
+            input_histogram: false,
+            tick_ns: 20_000_000,
+        };
+        let o = Obs::new(&b, ("5e".into(), "dr-1".into()));
+        let end = |tick: u64| WINDOW_NS + tick * b.tick_ns;
+        // As the supervisor takes a tick: its failed write, its commit,
+        // its report.
+        let tick = |tick, fails: bool| {
+            if fails {
+                o.report(&Report::WriteFailed { output: 1, tick });
+            }
+            o.committed(end(tick), 0);
+            o.report(&Report::Tick {
+                tick,
+                fate: Fate::Committed,
+                digest: 0,
+                written: end(tick),
+            });
+            o.head_offset(end(tick));
+            let text = o.registry.render();
+            ["a", "b"].map(|o| {
+                value(
+                    &text,
+                    &format!("mfdk_output_head_offset_ratio{{output=\"{o}\"}}"),
+                )
+            })
+        };
+        let first = tick(1, true);
+        assert!(first[0] == 0.0 && first[1].is_nan(), "{first:?}");
+        assert_eq!(tick(2, false), [0.0, 0.0]);
+        for n in 3..6 {
+            assert_eq!(tick(n, true), [0.0, (n - 2) as f64]);
+        }
+        assert_eq!(tick(6, false), [0.0, 0.0]);
     }
 
     // The histogram takes the margin of a commit above the record's

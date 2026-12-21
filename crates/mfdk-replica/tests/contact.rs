@@ -227,6 +227,25 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
         assert_eq!(after.stats.rtt.len(), 2);
         assert!(after.stats.jitter.count() > before.stats.jitter.count());
     }
+    // A slot nobody runs stays unmeasured beside the two in contact.
+    let registry = mfdk_obs::metrics::Registry::new();
+    let slots = ["2", "3", "9"].map(str::to_owned);
+    mfdk_replica::series::Peers::register(&registry, slots).sample(&voters[0].exchange);
+    let text = registry.render();
+    let value = |name: &str, slot: &str| -> f64 {
+        let series = format!("mfdk_{name}{{peer=\"{slot}\"}} ");
+        let line = text.lines().find_map(|l| l.strip_prefix(&series));
+        line.expect(&series).parse().unwrap()
+    };
+    for slot in ["2", "3"] {
+        let age = value("peer_contact_age_seconds", slot);
+        assert!((0.0..1.0).contains(&age), "{slot}: {age}");
+        // One host, one clock: the offset is the exchange's own error.
+        let offset = value("clock_offset_seconds", slot);
+        assert!(offset.abs() < 0.1, "{slot}: {offset}");
+    }
+    assert!(value("peer_contact_age_seconds", "9").is_nan());
+    assert!(value("clock_offset_seconds", "9").is_nan());
     for v in voters {
         drop(v.exchange);
         v.raft.shutdown().await.unwrap();

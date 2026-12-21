@@ -108,6 +108,18 @@ groups:
         expr: min by (namespace, release) (mfdk_clock_verified) == 0
         for: 1m
         labels: {severity: warning}
+      # Half the guard leaves a voter that much drift before its clock
+      # turns unverified. Neither a peer out of contact, NaN, nor a guard
+      # of 0 before one is in force fires it.
+      - alert: MfdkClockOffsetHigh
+        expr: |
+          max by (namespace, release) (
+            abs(mfdk_clock_offset_seconds)
+            > on (namespace, pod) group_left ()
+            (0.5 * mfdk_clock_guard_seconds > 0)
+          ) > 0
+        for: 2m
+        labels: {severity: warning}
       - alert: MfdkCpuThrottled
         expr: sum by (namespace, release) (rate(mfdk_process_cpu_throttled_seconds_total[5m])) > 0
         for: 5m

@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::metrics::Registry;
+use crate::metrics::{Gauge, Registry};
 use crate::ops::{Response, Routes};
 
 /// How long the supervisor's heartbeat may stand still, in ns.
@@ -43,6 +43,10 @@ pub struct Health {
     /// process has no ticks.
     tick_window: AtomicU64,
     pages: Mutex<BTreeMap<&'static str, Value>>,
+    /// When `/status` was published last, in ns since `epoch`; 0 before.
+    status_at: AtomicU64,
+    /// The age of `/status` at the last scrape, in s.
+    status_age: Gauge,
 }
 
 impl Default for Health {
@@ -55,11 +59,21 @@ impl Default for Health {
             beats: [AtomicU64::new(0), AtomicU64::new(0)],
             tick_window: AtomicU64::new(0),
             pages: Mutex::default(),
+            status_at: AtomicU64::new(0),
+            status_age: Gauge::default(),
         }
     }
 }
 
 impl Health {
+    /// A health that exports the age of its `/status` page to `r`.
+    pub fn exported(r: &Registry) -> Health {
+        Health {
+            status_age: r.gauge("mfdk_status_snapshot_age_seconds", &[]),
+            ..Health::default()
+        }
+    }
+
     fn now(&self) -> u64 {
         u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
@@ -119,6 +133,18 @@ impl Health {
     pub fn publish(&self, path: &'static str, page: Value) {
         let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
         pages.insert(path, page);
+        if path == "/status" {
+            self.status_at.store(self.now().max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Sets the age of `/status` at `now`: NaN before the first page.
+    fn age_at(&self, now: u64) {
+        self.status_age
+            .set(match self.status_at.load(Ordering::Relaxed) {
+                0 => f64::NAN,
+                at => now.saturating_sub(at) as f64 / 1e9,
+            });
     }
 
     /// The ops listener's routes: the health endpoints, the published
@@ -133,11 +159,14 @@ impl Health {
                 "/livez" | "/healthz" => Some(flag(self.alive(), "a heartbeat stands still")),
                 "/startupz" => Some(flag(self.started.load(Ordering::Acquire), "starting")),
                 "/readyz" => Some(flag(self.ready(), "not ready")),
-                "/metrics" => Some(Response {
-                    status: 200,
-                    content_type: "text/plain; version=0.0.4; charset=utf-8",
-                    body: registry.render().into_bytes(),
-                }),
+                "/metrics" => {
+                    self.age_at(self.now());
+                    Some(Response {
+                        status: 200,
+                        content_type: "text/plain; version=0.0.4; charset=utf-8",
+                        body: registry.render().into_bytes(),
+                    })
+                }
                 _ => {
                     let pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
                     pages.get(path).map(|p| Response::json(200, p))
@@ -177,6 +206,32 @@ mod tests {
         let at = h.beats[1].load(Ordering::Relaxed);
         assert!(h.alive_at(at + SUPERVISOR_WINDOW_NS));
         assert!(!h.alive_at(at + SUPERVISOR_WINDOW_NS + 1));
+    }
+
+    // A supervisor that no longer publishes shows as a page that ages at
+    // each scrape; another page does not make `/status` young again.
+    #[test]
+    fn the_status_page_ages_until_it_is_published_again() {
+        let r = Arc::new(Registry::new());
+        let h = Arc::new(Health::exported(&r));
+        let routes = h.clone().routes(r);
+        let scraped = || {
+            let text = String::from_utf8(routes("/metrics").unwrap().body).unwrap();
+            let line = text
+                .lines()
+                .find_map(|l| l.strip_prefix("mfdk_status_snapshot_age_seconds "));
+            line.unwrap().parse::<f64>().unwrap()
+        };
+        assert!(scraped().is_nan(), "no page yet");
+        h.publish("/status", Value::Null);
+        assert!(scraped() < 5.0);
+        let at = h.status_at.load(Ordering::Relaxed);
+        h.age_at(at + 7 * S);
+        assert_eq!(h.status_age.get(), 7.0);
+        h.publish("/replicas", Value::Null);
+        assert_eq!(h.status_at.load(Ordering::Relaxed), at);
+        h.publish("/status", Value::Null);
+        assert!(h.status_at.load(Ordering::Relaxed) > at);
     }
 
     #[test]
