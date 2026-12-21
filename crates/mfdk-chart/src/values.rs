@@ -229,8 +229,8 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "The library chart's values as a subchart; the chart reads none.",
     ),
     (
-        "mfdk",
-        "What the library reads from the descriptor. The schema pins every key to\nits generated value but component.replicas, io and rollGate.",
+        "mfdk.secrets",
+        "The Secrets that supply the function's declared secrets.",
     ),
     ("mfdk.component", "The component the chart runs."),
     (
@@ -553,6 +553,25 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     io_item["properties"]["mediaType"] = json!({"type": "string"});
     mfdk.insert("io".into(), json!([]));
     mfdk_schema.insert("io".into(), json!({"type": "array", "items": io_item}));
+    // The Secret each declared secret is read from; the render refuses
+    // one left empty.
+    let secrets: Map<String, Value> = (d["secrets"].as_array().into_iter().flatten())
+        .filter_map(|s| s["name"].as_str())
+        .map(|name| (name.to_owned(), json!("")))
+        .collect();
+    if !secrets.is_empty() {
+        let names = secrets.keys().map(|name| {
+            (
+                name.clone(),
+                json!({
+                    "type": "string",
+                    "description": format!("The name of the Secret that supplies {name}. Required.")
+                }),
+            )
+        });
+        mfdk_schema.insert("secrets".into(), closed(names.collect()));
+        mfdk.insert("secrets".into(), secrets.into());
+    }
     // The chart version whose upgrade renders no roll gate Job.
     mfdk.insert("rollGate".into(), json!({"skipOnce": ""}));
     mfdk_schema.insert(
@@ -787,6 +806,18 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     ] {
         schema.entry(key).or_insert(Value::Bool(false));
     }
+    let exceptions = if schema["mfdk"]["properties"].get("secrets").is_some() {
+        "component.replicas, io, rollGate and secrets"
+    } else {
+        "component.replicas, io and rollGate"
+    };
+    describe(
+        &mut schema,
+        "mfdk",
+        &format!(
+            "What the library reads from the descriptor. The schema pins every key to\nits generated value but {exceptions}."
+        ),
+    );
     for (path, text) in DESCRIPTIONS {
         describe(&mut schema, path, text);
     }

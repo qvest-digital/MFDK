@@ -37,7 +37,7 @@ use crate::rejoin::Rejoin;
 use crate::report::Role;
 use crate::state::{State, StateMachine};
 use crate::store::{Identity, Store};
-use crate::wire::{Hello, WIRE};
+use crate::wire::{Hello, Seat, WIRE};
 use crate::{Error, NodeId, Raft, node_id};
 
 const MS: u64 = 1_000_000;
@@ -297,7 +297,8 @@ impl Witness {
         let store = Store::open(&p.store, BOUND)?;
         store.snapshot_every(SNAPSHOT_BYTES);
         let identity = store.identity(p.draw)?;
-        let id = node_id(&p.cluster, SLOT, identity.incarnation);
+        let incarnation = identity.incarnation;
+        let id = node_id(&p.cluster, SLOT, incarnation);
         let joining = store.is_empty();
         let hello = Hello {
             slot: SLOT.into(),
@@ -305,6 +306,11 @@ impl Witness {
             node: id,
             wire: WIRE,
             digests: Vec::new(),
+            seat: Some(Seat {
+                cluster: p.cluster.clone(),
+                slot: SLOT.to_owned(),
+                incarnation,
+            }),
         };
         let (endpoint, refusals) = Endpoint::new(hello, joining);
         let endpoint = endpoint.with_epochs(Epochs::of(&store));

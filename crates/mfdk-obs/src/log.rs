@@ -116,6 +116,9 @@ pub mod events {
     pub const REMEDY_DELETED: Event = event("remedy.deleted", Info);
     pub const REMEDY_API: Event = event("remedy.api", Warn);
     pub const CONTACT_THREAD_ENDED: Event = event("contact.thread_ended", Error);
+    pub const REPLICA_PEER_CA_UNREAD: Event = event("replica.peer_ca_unread", Warn);
+    pub const REPLICA_PEER_LEAF_UNISSUED: Event = event("replica.peer_leaf_unissued", Warn);
+    pub const FUNCTION_SECRET_UNREAD: Event = event("function.secret_unread", Warn);
     pub const C_ABI_REFUSED: Event = event("c_abi.refused", Error);
     pub const EXTENSION_HOOK_DRAIN_FAILED: Event = event("extension_hook.drain_failed", Error);
     pub const EXTENSION_HOOK_STOP_FAILED: Event = event("extension_hook.stop_failed", Error);
@@ -183,6 +186,9 @@ pub mod events {
         REMEDY_DELETED,
         REMEDY_API,
         CONTACT_THREAD_ENDED,
+        REPLICA_PEER_CA_UNREAD,
+        REPLICA_PEER_LEAF_UNISSUED,
+        FUNCTION_SECRET_UNREAD,
         C_ABI_REFUSED,
         EXTENSION_HOOK_DRAIN_FAILED,
         EXTENSION_HOOK_STOP_FAILED,

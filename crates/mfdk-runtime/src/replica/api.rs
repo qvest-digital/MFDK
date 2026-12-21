@@ -1035,6 +1035,7 @@ mod tests {
             node: 1,
             wire: WIRE,
             digests: vec![],
+            seat: None,
         };
         Intake::new(Endpoint::new(hello, false).0, Vec::new(), Decls::new())
     }

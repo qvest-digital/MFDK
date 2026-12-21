@@ -143,7 +143,7 @@
     "metrics": false,
     "mfdk": {
       "additionalProperties": false,
-      "description": "What the library reads from the descriptor. The schema pins every key to\nits generated value but component.replicas, io and rollGate.",
+      "description": "What the library reads from the descriptor. The schema pins every key to\nits generated value but component.replicas, io, rollGate and secrets.",
       "properties": {
         "arch": {
           "const": "amd64"
@@ -165,7 +165,7 @@
           "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:c466ad02f656018abc4fdcd0b25abc300d5657f77b0915deabe5a3a2df1db3e5"
+          "const": "sha256:14582117e86caf562a9572c64619f9b226af01cbcfb6daa80bd016822cafe331"
         },
         "devices": {
           "const": [
@@ -260,6 +260,20 @@
             "skipOnce"
           ],
           "type": "object"
+        },
+        "secrets": {
+          "additionalProperties": false,
+          "description": "The Secrets that supply the function's declared secrets.",
+          "properties": {
+            "license": {
+              "description": "The name of the Secret that supplies license. Required.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "license"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -275,7 +289,8 @@
         "nmos",
         "outputs",
         "profile",
-        "rollGate"
+        "rollGate",
+        "secrets"
       ],
       "type": "object"
     },

@@ -38,12 +38,14 @@ pub mod inputs;
 pub mod obs;
 pub mod reducer;
 pub mod replica;
+pub mod secrets;
 pub mod selfcheck;
 pub mod single;
 pub mod start;
 pub mod verifier;
 
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
@@ -939,6 +941,17 @@ where
         env::var("MFDK_OPS_LISTEN").ok().as_deref(),
     )
     .map_err(Exit::refused)?;
+    // Read before the function's code runs, and every RELOAD after.
+    let secrets_dir = match obs.secrets.is_empty() {
+        true => None,
+        false => {
+            let dir = env::var("MFDK_SECRETS").map_err(|_| {
+                Exit::refused("MFDK_SECRETS is not set; the function declares secrets")
+            })?;
+            obs.secrets.reload(Path::new(&dir));
+            Some(dir)
+        }
+    };
     // Built before RT set-up, so that the memory lock holds what it
     // allocates.
     let mut signal = Signal::<F>::default();
@@ -1980,6 +1993,22 @@ where
                     seen_store,
                     stop,
                 )
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
+        if let Some(dir) = &secrets_dir {
+            let (stop, dir) = (&stop, Path::new(dir));
+            let spawned = control.spawn(s, "secrets", move || {
+                let mut next = Instant::now() + secrets::RELOAD;
+                while !stop.load(Ordering::Acquire) {
+                    if Instant::now() >= next {
+                        obs.secrets.reload(dir);
+                        next += secrets::RELOAD;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
             });
             if let Err(e) = spawned {
                 return e;

@@ -182,6 +182,10 @@ spec:
         - name: MFDK_NMOS_NODE_LABEL
           value: {{ printf "%s %s" .Release.Name .Release.Namespace | quote }}
         {{- end }}
+        {{- with .Values.mfdk.secrets }}
+        - name: MFDK_SECRETS
+          value: /etc/mfdk/secrets
+        {{- end }}
       resources:
         {{- if $caps }}
         {{- $cpu := ternary (add 2 (mul 2 .Values.mfdk.hardRtDomains)) (add 2 .Values.mfdk.hardRtDomains) .Values.rt.smt }}
@@ -203,9 +207,11 @@ spec:
         - {name: tmp, mountPath: /tmp}
         {{- if $replicated }}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
-        - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
         {{- end }}
         {{- with include "mfdk.authMounts" . | trim }}{{ . | nindent 8 }}{{- end }}
+        {{- range $i, $name := keys (.Values.mfdk.secrets | default dict) | sortAlpha }}
+        - {name: secret-{{ $i }}, mountPath: {{ printf "/etc/mfdk/secrets/%s" $name | quote }}, readOnly: true}
+        {{- end }}
         - {name: mxl, mountPath: /run/mxl}
   volumes:
     {{- if and (not $replicated) .Values.mfdk.profile.persistent }}
@@ -226,10 +232,17 @@ spec:
     {{- if $replicated }}
     - name: peer-ca
       secret: {secretName: {{ include "mfdk.caName" . }}}
-    - name: peer-tls
-      secret: {secretName: {{ include "mfdk.tlsName" . }}}
     {{- end }}
     {{- with include "mfdk.authVolumes" . | trim }}{{ . | nindent 4 }}{{- end }}
+    {{- $secrets := .Values.mfdk.secrets | default dict }}
+    {{- range $i, $name := keys $secrets | sortAlpha }}
+    {{- $secret := index $secrets $name }}
+    {{- if not $secret }}
+    {{- fail (printf "mfdk.secrets.%s: the function declares secret %s; name the Secret it is read from" $name $name) }}
+    {{- end }}
+    - name: secret-{{ $i }}
+      secret: {secretName: {{ $secret | quote }}}
+    {{- end }}
     - name: mxl
       {{- if .Values.mxl.csi.enabled }}
       csi:
@@ -295,7 +308,6 @@ spec:
         - {name: store, mountPath: /var/lib/mfdk/store}
         - {name: tmp, mountPath: /tmp}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
-        - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
   volumes:
     - name: store
       emptyDir: {medium: Memory, sizeLimit: 32Mi}
@@ -303,6 +315,4 @@ spec:
       emptyDir: {sizeLimit: 64Mi}
     - name: peer-ca
       secret: {secretName: {{ include "mfdk.caName" . }}}
-    - name: peer-tls
-      secret: {secretName: {{ include "mfdk.tlsName" . }}}
 {{- end -}}

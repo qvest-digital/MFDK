@@ -39,13 +39,12 @@
 //! MFDK_PEERS           <slot>=<log address>/<contact address> of every
 //!                      other voter, comma separated: an engine by its
 //!                      ordinal, the witness as `w`
-//! MFDK_TLS_CERT        PEM certificate chain of this voter
-//! MFDK_TLS_KEY         PEM private key
-//! MFDK_TLS_CA          PEM certificate of the instance CA
+//! MFDK_PEER_CA         directory of the instance CA: ca.crt and ca.key
+//! MFDK_PEER_HOST       this voter's host name, which its leaf names
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -67,6 +66,7 @@ use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
 use mfdk_replica::observe::{
     Floor, Requirement, Timings, Upstream, derive as timing_for, margin_floor,
 };
+use mfdk_replica::pki;
 use mfdk_replica::rejoin::Rejoin;
 use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::restart::Cause;
@@ -75,7 +75,7 @@ use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::verify;
-use mfdk_replica::wire::{Hello, WIRE};
+use mfdk_replica::wire::{Hello, Seat, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
 use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
@@ -589,7 +589,13 @@ impl Replica {
         var: impl Fn(&str) -> Option<String>,
         marker: impl Marker + Send + Sync + 'static,
     ) -> Result<Replica, Exit> {
-        let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
+        // An empty value counts as unset, so a voter never starts without
+        // the cluster id of its seat, which its peers check its leaf by.
+        let need = |n: &str| {
+            var(n)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| Exit::refused(format!("{n} is not set")))
+        };
         let component = &s.descriptor["components"][0];
         let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
         let keys = command_keys(component);
@@ -608,6 +614,11 @@ impl Replica {
         let cluster = need("MFDK_CLUSTER_ID")?;
         let identity = store.identity(mfdk_replica::fresh).map_err(exit)?;
         let id = node_id(&cluster, &slot, identity.incarnation);
+        let seat = Seat {
+            cluster: cluster.clone(),
+            slot: slot.clone(),
+            incarnation: identity.incarnation,
+        };
         // Read after the incarnation, which empties a store that holds
         // records but no incarnation.
         let fresh = store.is_empty();
@@ -617,13 +628,15 @@ impl Replica {
             reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
         )]
         let provider = Arc::new(ring::default_provider());
-        let (acceptor, connector) = mfdk_replica::net::tls(
-            provider,
-            &need("MFDK_TLS_CERT")?,
-            &need("MFDK_TLS_KEY")?,
-            &need("MFDK_TLS_CA")?,
-        )
-        .map_err(|e| Exit::refused(format!("TLS: {e}")))?;
+        let ca = need("MFDK_PEER_CA")?;
+        let watch = crate::obs::get()
+            .and_then(|o| o.peer_tls())
+            .unwrap_or_default();
+        let host = need("MFDK_PEER_HOST")?;
+        let at = (seat.cluster.as_str(), seat.slot.as_str());
+        let every = pki::Renew::default();
+        let (acceptor, connector) = pki::tls(provider, Path::new(&ca), at, &host, every, watch)
+            .map_err(|e| Exit::refused(format!("MFDK_PEER_CA {ca}: {e}")))?;
         let bind = |n: &str| {
             let addr = need(n)?;
             std::net::TcpListener::bind(&addr)
@@ -700,6 +713,7 @@ impl Replica {
             node: id,
             wire: WIRE,
             digests: known.clone().into_iter().collect(),
+            seat: Some(seat),
         };
         let joining = fresh;
         let (endpoint, refusals) = Endpoint::new(hello, joining);

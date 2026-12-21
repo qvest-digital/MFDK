@@ -551,6 +551,21 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     again.stop();
 }
 
+// An engine never runs unseated: an empty cluster id refuses its start
+// with exit 78, as an unset one does.
+#[test]
+fn an_engine_without_a_cluster_id_is_refused() {
+    let mut set = Set::new(3, false);
+    set.cluster = "";
+    let e = set.engine(0, [7; 32]).err().expect("an empty cluster id");
+    assert_eq!(e.code, REFUSED, "{}", e.message);
+    assert!(
+        e.message.contains("MFDK_CLUSTER_ID is not set"),
+        "{}",
+        e.message
+    );
+}
+
 // A restart record that slot 0 cannot read refuses its start with exit
 // 78 and is kept: taken for none, it would forget the epochs heard.
 #[test]
@@ -1146,7 +1161,7 @@ fn slot_0_starts_no_set_while_a_slot_is_unheard() {
 fn slot_0_rejoins_when_a_call_takes_the_epoch_during_marker_creation() {
     use mfdk_replica::join::{CoreRefused, CoreRequest};
     use mfdk_replica::net::{Endpoint, Network};
-    use mfdk_replica::wire::{Hello, WIRE};
+    use mfdk_replica::wire::{Hello, Seat, WIRE};
     use std::sync::Arc;
     use tokio::sync::Notify;
 
@@ -1178,6 +1193,11 @@ fn slot_0_rejoins_when_a_call_takes_the_epoch_during_marker_creation() {
             node: one.id,
             slot: "1".into(),
             incarnation_seq: 2,
+            seat: Some(Seat {
+                cluster: set.cluster.into(),
+                slot: "1".into(),
+                incarnation: 2,
+            }),
             wire: WIRE,
             digests: Vec::new(),
         },
@@ -1185,7 +1205,7 @@ fn slot_0_rejoins_when_a_call_takes_the_epoch_during_marker_creation() {
     );
     let epoch = 1 << 40;
     peer.epochs().set(Some(epoch), 0, 0);
-    let (_, connector) = set.tls();
+    let (_, connector) = set.tls("1");
     let network = Network::new(connector, peer);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
