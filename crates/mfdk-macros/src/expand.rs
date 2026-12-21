@@ -619,26 +619,10 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
     }
     let (k, name) = (krate(), &input.ident);
     let mut declarations = Vec::new();
-    let mut names: Vec<(String, Span)> = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
     let (mut name_arms, mut args_arms, mut from_arms) = (Vec::new(), Vec::new(), Vec::new());
     for variant in &data.variants {
-        let a = command_attrs(variant)?;
-        let wire = a
-            .name
-            .as_ref()
-            .map_or_else(|| attrs::snake_case(&variant.ident), LitStr::value);
-        let span = a.name.as_ref().map_or(variant.ident.span(), LitStr::span);
-        if !attrs::command_name(&wire) {
-            return Err(Error::new(
-                span,
-                "the variant's command name needs `#[mfdk(name = \"..\")]`",
-            ));
-        }
-        if names.iter().any(|(n, _)| *n == wire) {
-            return Err(Error::new(span, format!("command `{wire}` declared twice")));
-        }
-        names.push((wire.clone(), span));
-
+        let (a, wire) = command_name(variant, &mut names)?;
         let fields = named_fields(
             &variant.fields,
             &["default", "range", "max_len"],
@@ -994,4 +978,27 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             #k::descriptor::assert_current::<#ident>(&dir);
         }
     })
+}
+
+fn command_name(
+    variant: &syn::Variant,
+    names: &mut std::collections::BTreeSet<String>,
+) -> Result<(CommandAttrs, String)> {
+    let a = command_attrs(variant)?;
+    let wire = a
+        .name
+        .as_ref()
+        .map_or_else(|| attrs::snake_case(&variant.ident), LitStr::value);
+    let span = a.name.as_ref().map_or(variant.ident.span(), LitStr::span);
+    if !attrs::command_name(&wire) {
+        return Err(Error::new(
+            span,
+            "the variant's command name needs `#[mfdk(name = \"..\")]`",
+        ));
+    }
+    if !names.insert(wire.clone()) {
+        return Err(Error::new(span, format!("command `{wire}` declared twice")));
+    }
+
+    Ok((a, wire))
 }
