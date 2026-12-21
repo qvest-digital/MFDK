@@ -3,13 +3,29 @@
 The Media Function Development Kit (MFDK) is a Rust library, with a C
 ABI, for writing media functions: programs that produce, read, analyse or
 process media streams. A function reads and writes its streams as
-[MXL](https://github.com/dmf-mxl/mxl) flows, media in shared memory in
+[Media eXchange Layer (MXL)](https://github.com/dmf-mxl/mxl) flows, media in shared memory in
 which every grain or sample has an index. The function declares its
 inputs, outputs, parameters and commands, and writes the code for one
 tick, one block of indices. MFDK runs that code at the flow's rate, reads
 and writes the flows, applies each command at a set tick, and runs the
 function as one process or as a set of replicas that write the same
 output.
+
+## Status
+
+MFDK has no release or published crates, images or charts. Its API,
+C ABI and file formats can change. CI tests amd64 and arm64.
+
+## Where to start
+
+1. [Install](docs/guides/install.md): the source, the `mfdk` command
+   line and the domain runtime, which the examples and `mfdk new` use.
+2. [Examples](examples/README.md): small functions, from a tick
+   counter to a function on a device, with the commands that test them.
+3. [Your first function](docs/guides/first-function.md): change the counter and test it.
+4. [Terms](#terms) and [documentation](docs/README.md).
+5. For contributors only: [AGENTS.md](AGENTS.md), the rules for changing
+   this repository.
 
 ## Terms
 
@@ -36,9 +52,9 @@ output.
   alike but not bit for bit and are not hashed:
   [Unit hashes](docs/concepts/verification.md#unit-hashes).
 - **class-1, class-3:** a `stateless` component, which a joining
-  replica starts on from a snapshot, and an `unbounded` one, which
+  replica starts on from a snapshot (a copy of the replicated state), and an `unbounded` one, which
   carries content from tick to tick in its signal state that a joiner
-  takes from a donor:
+  takes from a donor (another engine):
   [Join classes](docs/concepts/joins.md#join-classes).
 
 ## What it gives a function
@@ -105,25 +121,6 @@ flowchart TB
   runtime --> rt & replica & api & obs
   rt --> io --> libmxl
 ```
-
-## Status
-
-MFDK has no release. Its API, C ABI and file formats still change, often
-in breaking ways, and no crate, image or chart is published. What works
-on `main` is what the pages above describe; CI builds and tests it on
-amd64 and arm64. The `mfdk` command line has three verbs, `bless`,
-`check` and `new`.
-
-## Where to start
-
-1. [Install](docs/guides/install.md): the source, the `mfdk` command
-   line and the domain runtime, which the examples and `mfdk new` use.
-2. [Examples](examples/README.md): small functions, from a tick
-   counter to a function on a device, with the commands that test them.
-3. [Documentation](docs/README.md): every page, in learning order.
-4. [`mfdk new`](docs/reference/new.md): the scaffold of a new function.
-5. For contributors only: [AGENTS.md](AGENTS.md), the rules for changing
-   this repository.
 
 ## Licence
 

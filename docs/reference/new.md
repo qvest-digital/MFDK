@@ -58,6 +58,11 @@ same. A step that fails after the first file is written removes what
 
 ### A builder for CI
 
+Local builds and tests end before publication. This optional CI setup
+requires native builds on both architectures, registry credentials to
+push tags and create the index, and permission to set Actions variables
+in the function's repository.
+
 The scaffold's `.github/workflows/ci.yml` runs its `check` cells, one
 on an amd64 runner and one on an arm64 runner, and its `ci` job in
 the same builder image, and passes no registry credentials. So
@@ -87,7 +92,15 @@ docker buildx imagetools create -t "$registry/mfdk-builder:$rev" \
   "$registry/mfdk-builder:$rev-amd64" "$registry/mfdk-builder:$rev-arm64"
 ```
 
-In the function's repository,
+Before switching CI, check both pulls on a machine without registry
+credentials or credential helpers. Both must succeed anonymously.
+
+```sh
+docker pull --platform linux/amd64 "$registry/mfdk-builder:$rev"
+docker pull --platform linux/arm64 "$registry/mfdk-builder:$rev"
+```
+
+Then, signed in with the GitHub CLI in the function's repository,
 `gh variable set MFDK_BUILDER --body "$registry/mfdk-builder:$rev"` sets
 the variable, which both cells and the `ci` job then run in.
 

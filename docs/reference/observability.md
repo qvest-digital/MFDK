@@ -301,6 +301,8 @@ has no room for is counted in
 
 ## Dashboards and alerts
 
+For an unready pod, [check logs, exits and the roll gate](../concepts/runtime.md#an-unready-pod).
+
 The chart's ServiceMonitor gives every series the target labels
 `function`, `release` and `component`, `engine` or `witness`. No series
 of the schema has a label of these names or of one Prometheus sets

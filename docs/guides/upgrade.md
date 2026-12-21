@@ -44,23 +44,32 @@ flowchart LR
 
 ## 1. Check out the new commit
 
-In the MFDK checkout, read the commit `demo` pins and check out the
-newer one, here the tip of `origin/main`. Any commit GitHub holds
-works, since cargo fetches the MFDK from there:
+Start on a branch in the MFDK checkout. Keep this shell open.
+Cargo needs the target commit on GitHub.
 
 ```sh
+checkout=$PWD
+original=$(git branch --show-current)
 old=$(sed -n 's/^mfdk = .*rev = "\([0-9a-f]*\)".*/\1/p' ../functions/demo/Cargo.toml)
 git fetch origin
-git checkout --detach origin/main
-new=$(git rev-parse HEAD)
+new=$(git rev-parse origin/main)
+```
+
+For a fixed target, replace the last line with the full commit ID,
+for example `new=114cb61378eca5a5dcd5b60b3da16dbf923761e3`.
+
+```sh
+git rev-parse --verify "$new^{commit}"
 echo "$old -> $new"
 ```
 
-It prints the two commits. The later steps use `old` and `new`, so they
-run in the same shell. If both are the same commit, `demo` pins the
-newest MFDK already and there is nothing to move. The checkout stays
-detached at the new commit, and its files, these pages among them, are
-the new commit's from here on.
+Stop if verification fails or either ID is missing. If the IDs match,
+the function already pins the target. Stop here, still on the branch.
+Otherwise check out the verified commit.
+
+```sh
+git checkout --detach "$new"
+```
 
 List the commits between the two, then the breaking ones, whose
 subjects carry `!`:
@@ -70,13 +79,8 @@ git log --oneline "$old..$new"
 git log --oneline "$old..$new" | grep '!:'
 ```
 
-In the run of this guide the first listed 31 commits and the second
-10, among them:
-
-```text
-342f8e0 feat(replica)!: raise the margin to each committed input flow's floor (#162)
-99e26f4 feat(c)!: add process_pull, a tick callback that may wait (#150)
-```
+The examples below use an earlier upgrade from `5f465a85` to
+`fc3415b4`. Commit counts and output depend on the pins.
 
 `git show -s <commit>` prints a commit's message, which says what it
 changed. Step 5 shows whether the function still builds.
@@ -141,8 +145,7 @@ git diff --stat "$old" "$new" -- crates/mfdk-cli/templates \
 Even an empty diff can span a version change. Refresh the image tags
 below on every upgrade.
 
-The run of this guide moved `demo` from `5f465a85` to `fc3415b4`,
-across the change that added `mfdk check`, and this printed:
+In the earlier upgrade, the diff showed the switch to `mfdk check`:
 
 ```text
  .../templates/rust/.github/workflows/ci.yml        | 47 +++++++++++++++++++---
@@ -304,7 +307,13 @@ exit 0; report /w/target/mfdk/check/report.json
 ```
 
 `environment` passes when `Cargo.lock` pins the MFDK at the builder's
-commit and holds the BOM's content pins. `golden` computes the rows
+commit and holds the BOM's content pins. A separate
+`finding environment (host)` can still report that `CLOCK_TAI` equals
+`CLOCK_REALTIME`. Exit 0 leaves that clock issue open and does not
+establish real-time suitability. See [Time](../reference/time.md)
+before changing the clock.
+
+`golden` computes the rows
 with the new commit and compares them with those of the merge base,
 here the last commit of the local `main`, whose rows the MFDK at the old
 commit blessed.
@@ -357,3 +366,10 @@ docker image rm "mfdk-builder:$old" "mfdk-runtime:$old"
 It prints an `Untagged:` line for each tag, and `Deleted:` lines for an
 image no other tag names. A runtime image that step 2's build reused
 stays, under `mfdk-runtime:host`.
+
+Return the MFDK checkout to its original branch. The function keeps
+its new pin.
+
+```sh
+git -C "$checkout" switch "$original"
+```

@@ -22,6 +22,9 @@ flowchart LR
 
 ## 1. Build it
 
+Check [Docker configuration and build limits](install.md#what-the-machine-needs).
+Choose an unused tag and use it throughout Deploy and Customize.
+
 ```sh
 images/build.sh smoke-timecode target/domain-runtime/opt/mxl --load -t mfdk-example-timecode:local
 ```

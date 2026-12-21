@@ -2,9 +2,13 @@
 
 This guide changes what the [deploy guide](deploy.md) installed: a
 parameter, the mode and replicas, and the image base. Each change is a
-value of the function's chart, or of its image build. It needs the
-cluster and the values file from the deploy guide; run steps 1 to 5
-there first.
+value of the function's chart or image build. Keep the cluster and
+values file from Deploy, or run its steps 1 to 5.
+
+Before changing or uninstalling a
+release or applying a CRD, run `kubectl config current-context`.
+Stop unless it prints `kind-mfdk` here or `kind-mfdk-lockstep` after
+creating the lockstep cluster.
 
 ## Parameters
 
@@ -62,7 +66,7 @@ a mode change needs removes the release and installs it again with the
 mode's keys:
 
 ```sh
-helm uninstall timecode
+helm uninstall timecode --kube-context kind-mfdk
 helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
   --set redundancy.enabled=true
 ```
@@ -92,6 +96,10 @@ It prints `  replicas: 5`; with `4` Helm refuses the values.
 
 ## Run lockstep and send a command
 
+Readiness needs no API token. The optional jam exercise needs permission
+to read Secret `timecode-tcgen-api` and forward a pod port, plus local
+port 18080 free. Skip it to keep the token unread.
+
 Remove the deploy guide's cluster with `kind delete cluster --name mfdk`.
 Keep the image and values file.
 
@@ -110,7 +118,7 @@ printf '%s\n' 'kind: Cluster' 'apiVersion: kind.x-k8s.io/v1alpha4' 'nodes:' \
 kind create cluster --name mfdk-lockstep --config target/kind-lockstep.yaml --wait 120s
 kind load docker-image mfdk-example-timecode:local --name mfdk-lockstep
 ref=$(yq -r '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
-kubectl apply -f "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
+kubectl --context kind-mfdk-lockstep apply -f "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
 helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
   --set redundancy.enabled=true --set auth.mode=token
 kubectl wait --for=create --for=condition=Ready --timeout=300s \
@@ -121,6 +129,8 @@ A partitioned rollout can finish before every engine is Ready. Wait
 for both conditions (created and Ready) on all three pods before
 sending the command.
 
+### Optional authenticated jam
+
 The command API is on the `api` port, 8080, which kubectl forwards to
 local port 18080. `jam` needs the `operator`
 role, which the token carries. Until the set has a leader that stamps
@@ -128,7 +138,7 @@ commands, the API can return 503 `not_applied`. If the connection is
 refused, curl prints `000` and the forward may close. The loop opens a
 new forward for each attempt and limits each request to 10 seconds.
 
-A 202 response includes the scheduled record. The loop prints it and
+A 202 response confirms scheduling only. The loop prints it and
 resends the same payload with the same `Idempotency-Key` to read the
 original command's updated record. The parentheses keep a failed
 attempt sequence from closing the shell.
@@ -136,14 +146,20 @@ attempt sequence from closing the shell.
 ```sh
 (
   token=$(kubectl get secret timecode-tcgen-api -o jsonpath='{.data.token}' | base64 -d)
+  [ -n "$token" ] || exit 1
   for i in $(seq 60); do
-    kubectl port-forward service/timecode 18080:8080 > target/port-forward.log 2>&1 &
+    kubectl port-forward --address 127.0.0.1 service/timecode 18080:8080 > target/port-forward.log 2>&1 &
     forward=$!
     sleep 3
-    code=$(curl -sS --max-time 10 -o target/jam.json -w '%{http_code}' \
+    if ! kill -0 "$forward" 2>/dev/null || ! grep -q 'Forwarding from 127.0.0.1:18080' target/port-forward.log; then
+      cat target/port-forward.log >&2
+      code=000
+    else
+      code=$(curl -sS --max-time 10 -o target/jam.json -w '%{http_code}' \
       -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
       -H 'Idempotency-Key: jam-90000' -d '{"args": {"tc_frames": 90000}}' \
-      localhost:18080/api/v1/commands/jam) || code=000
+      127.0.0.1:18080/api/v1/commands/jam) || code=000
+    fi
     kill "$forward" 2>/dev/null || true
     wait "$forward" 2>/dev/null || true
     echo "$code"
@@ -180,6 +196,9 @@ A lockstep engine that falls [beyond its catch-up budget](../concepts/scheduler.
 logs `beyond the catch-up budget` and exits 1. Kubernetes restarts the
 container. Check whether the node can schedule the engine in time.
 
+If jam fails, inspect the logs above. To stop here after any result,
+[remove the cluster](#remove-the-cluster). Otherwise continue below.
+
 ### Run 2 + W
 
 2 + W runs two engines and a witness pod. The chart names the witness
@@ -196,22 +215,49 @@ version=$(yq -r '.mfdk.chartContract' chart/fixtures/timecode/values.yaml)
 witness=ghcr.io/qvest-digital/mfdk-witness:$version
 images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
 kind load docker-image "$witness" --name mfdk-lockstep
-helm uninstall timecode
-helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
-  --set redundancy.enabled=true --set redundancy.witness=true
-kubectl wait --for=create --for=condition=Ready --timeout=300s \
-  pod/timecode-tcgen-0 pod/timecode-tcgen-1 pod/timecode-tcgen-w-0
-kubectl get pods -l app.kubernetes.io/instance=timecode
-kind delete cluster --name mfdk-lockstep
+helm uninstall timecode --kube-context kind-mfdk-lockstep
+kubectl wait --for=delete --timeout=300s pod -l app.kubernetes.io/instance=timecode
 ```
 
-`helm uninstall` names the two Secrets it keeps,
-`timecode-tcgen-peer-ca` and `timecode-tcgen-api`, and prints
-`release "timecode" uninstalled`. Wait for both engines and the witness to
-report Ready. `kubectl get pods` lists `timecode-tcgen-0`,
-`timecode-tcgen-1` and `timecode-tcgen-w-0`, each `1/1` and `Running`.
-The previous set's third engine, `timecode-tcgen-2`, may still appear
-as `Terminating`.
+Helm keeps `timecode-tcgen-peer-ca` and `timecode-tcgen-api`. Stop if
+the wait fails. Once the old pods are gone, install the new set.
+
+```sh
+helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+  --set redundancy.enabled=true --set redundancy.witness=true
+```
+
+Individual waits can finish at different times. Check all three pods
+in one listing. Allow 60 attempts with a five-second pause.
+
+```sh
+(
+  for i in $(seq 60); do
+    pods=$(kubectl get pods --request-timeout=5s --no-headers -l app.kubernetes.io/instance=timecode) || exit 1
+    printf '%s\n' "$pods"
+    if printf '%s\n' "$pods" | awk '
+      $2 == "1/1" && $3 == "Running" { ready[$1] = 1 }
+      END { exit !(ready["timecode-tcgen-0"] && ready["timecode-tcgen-1"] && ready["timecode-tcgen-w-0"]) }
+    '; then
+      exit 0
+    fi
+    sleep 5
+  done
+  echo "Engines and witness did not become ready together" >&2
+  exit 1
+)
+```
+
+Expect both engines and the witness to show `1/1 Running` together.
+On failure inspect the [unready pods](../concepts/runtime.md#an-unready-pod).
+
+### Remove the cluster
+
+After inspection, even if a check failed, run this separately.
+
+```sh
+kind delete cluster --name mfdk-lockstep
+```
 
 ## Extensions and devices
 

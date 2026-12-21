@@ -6,19 +6,40 @@ chart `mfdk-chart` in `chart/mfdk-chart`, which renders every object.
 
 ## Rendering a chart
 
-`mfdk-render` writes a function's chart from the function's descriptor:
+After [building demo](../guides/first-function.md#5-build-its-image),
+run this from the MFDK checkout with Helm installed. The chart includes
+the [six files below](#generating-a-chart), with the rules and dashboard
+in `files/`. Helm packages the library into `target/demo-chart/charts/`.
 
 ```sh
 cargo run --locked -p mfdk-chart --bin mfdk-render -- \
-  --descriptor mfdk.descriptor.json --image <repository>:<tag> \
-  --version <chart version> --out <dir> [--library chart/mfdk-chart]
+  --descriptor ../functions/demo/mfdk.descriptor.json --image demo:local \
+  --version 0.1.0 --out target/demo-chart --library chart/mfdk-chart
+cat > target/demo-values.yaml <<'EOF'
+mxl:
+  volume:
+    emptyDir:
+      medium: Memory
+mfdk:
+  io:
+    - {direction: Output, port: count, type: MxlFlow, id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}
+EOF
+helm template demo target/demo-chart -f target/demo-values.yaml
 ```
 
+Look for StatefulSet `demo-demo` with image `demo:local`. To run it,
+use kind and kubectl with an unused cluster name, here `mfdk-demo`.
+
+```sh
+kind create cluster --name mfdk-demo --wait 120s
+kind load docker-image demo:local --name mfdk-demo
+helm install demo target/demo-chart -f target/demo-values.yaml --kube-context kind-mfdk-demo
+kubectl --context kind-mfdk-demo wait --for=create --for=condition=Ready --timeout=180s pod/demo-demo-0
 ```
-<dir>/
-  Chart.yaml, values.yaml, values.schema.json, templates/, files/
-                  the six files below
-  charts/         with --library: the library chart, packaged by helm
+Expect `condition met`. After inspection, remove the cluster.
+
+```sh
+kind delete cluster --name mfdk-demo
 ```
 
 Without `--library` the chart depends on `mfdk-chart` in its OCI

@@ -23,6 +23,10 @@ objects.
 
 ## 1. Create a cluster
 
+Use an unused cluster name and local port. This guide uses `mfdk`
+and 19090. [Customize](customize.md) also uses `mfdk-lockstep` and
+18080. Run `kind get clusters` first. Stop if a name is taken.
+
 ```sh
 kind create cluster --name mfdk --wait 120s
 ```
@@ -101,11 +105,18 @@ metric and log event. Forward the port to local port 19090 and read two
 of them:
 
 ```sh
-kubectl port-forward service/timecode 19090:9090 > target/port-forward.log 2>&1 &
-sleep 3
-curl -s -w '%{http_code}\n' localhost:19090/readyz
-curl -s localhost:19090/metrics | grep '^mfdk_tick_total'
-kill $!
+(
+  kubectl port-forward --address 127.0.0.1 service/timecode 19090:9090 > target/port-forward.log 2>&1 &
+  forward=$!
+  trap 'kill "$forward" 2>/dev/null || true' EXIT
+  sleep 3
+  if ! kill -0 "$forward" 2>/dev/null || ! grep -q 'Forwarding from 127.0.0.1:19090' target/port-forward.log; then
+    cat target/port-forward.log >&2
+    exit 1
+  fi
+  curl -fsS --max-time 10 -w '%{http_code}\n' 127.0.0.1:19090/readyz || exit 1
+  curl -fsS --max-time 10 127.0.0.1:19090/metrics | grep '^mfdk_tick_total'
+)
 ```
 
 `/readyz` prints `ok` and `200` while the function is ready.
@@ -118,6 +129,9 @@ values leave, it refuses every request 401: [Identity and
 roles](../reference/http-api.md#identity-and-roles).
 
 ## 7. Remove it
+
+Continuing to [Customize](customize.md)? Keep the cluster and values
+file and skip deletion. Otherwise remove the cluster.
 
 ```sh
 kind delete cluster --name mfdk
