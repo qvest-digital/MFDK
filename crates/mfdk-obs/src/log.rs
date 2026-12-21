@@ -117,6 +117,7 @@ pub mod events {
     pub const REMEDY_DELETED: Event = event("remedy.deleted", Info);
     pub const REMEDY_API: Event = event("remedy.api", Warn);
     pub const CONTACT_THREAD_ENDED: Event = event("contact.thread_ended", Error);
+    pub const REPLICA_ACCEPT_FAILED: Event = event("replica.accept_failed", Warn);
     pub const REPLICA_PEER_CA_UNREAD: Event = event("replica.peer_ca_unread", Warn);
     pub const REPLICA_PEER_LEAF_UNISSUED: Event = event("replica.peer_leaf_unissued", Warn);
     pub const FUNCTION_SECRET_UNREAD: Event = event("function.secret_unread", Warn);
@@ -191,6 +192,7 @@ pub mod events {
         REMEDY_DELETED,
         REMEDY_API,
         CONTACT_THREAD_ENDED,
+        REPLICA_ACCEPT_FAILED,
         REPLICA_PEER_CA_UNREAD,
         REPLICA_PEER_LEAF_UNISSUED,
         FUNCTION_SECRET_UNREAD,

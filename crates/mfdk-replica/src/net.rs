@@ -54,6 +54,9 @@ pub(crate) const HELLO_WITHIN: Duration = Duration::from_secs(5);
 const REFUSED_FIRST: Duration = Duration::from_secs(1);
 const REFUSED_MAX: Duration = Duration::from_secs(30);
 
+/// How long the log listener waits after a failed accept.
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
 /// The most entry bytes one append carries, and the least it is cut to.
 const APPEND_MAX: usize = 1 << 20;
 const APPEND_MIN: usize = 64 << 10;
@@ -405,8 +408,9 @@ impl Endpoint {
     }
 }
 
-/// Answers the calls peers make on connections accepted from `listener`,
-/// until accepting fails. Dropping the future closes every connection it
+/// Answers the calls peers make on connections accepted from `listener`. A
+/// failed accept, such as one out of file descriptors, is logged and
+/// retried after [`ACCEPT_BACKOFF`], so it never returns. Dropping the future closes every connection it
 /// accepted.
 pub async fn serve(
     listener: TcpListener,
@@ -416,7 +420,18 @@ pub async fn serve(
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     loop {
-        let (tcp, _) = listener.accept().await?;
+        let tcp = match listener.accept().await {
+            Ok((tcp, _)) => tcp,
+            Err(e) => {
+                mfdk_obs::log::log(
+                    mfdk_obs::log::events::REPLICA_ACCEPT_FAILED,
+                    &format!("log listener: accept: {e}"),
+                    serde_json::Value::Null,
+                );
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
         while connections.try_join_next().is_some() {}
         let (tls, raft, endpoint) = (tls.clone(), raft.clone(), endpoint.clone());
         connections.spawn(answer(tcp, tls, raft, endpoint));
