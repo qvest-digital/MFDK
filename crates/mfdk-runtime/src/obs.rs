@@ -326,50 +326,14 @@ impl Obs {
         let outputs = b
             .outputs
             .iter()
-            .map(|o| {
-                let l = [("output", *o)];
-                let member = r.one_of("mfdk_output_member_state", &l, "state");
-                member.set("committing");
-                Output {
-                    name: (*o).to_owned(),
-                    ticks: r.counter("mfdk_tick_total", &l),
-                    misses: r.counter("mfdk_tick_deadline_misses_total", &l),
-                    overrun: r.counter("mfdk_tick_overrun_withheld_total", &l),
-                    outcomes: OneCounter::new(&r, "mfdk_output_ticks_total", &l, "outcome"),
-                    member,
-                    write_failures: r.counter("mfdk_output_write_failures_total", &l),
-                    withheld: replicated.then(|| {
-                        OneCounter::new(&r, "mfdk_replica_withheld_ticks_total", &l, "reason")
-                    }),
-                    commit: CommitWindow::new(
-                        &r,
-                        "mfdk_output_commit_lateness",
-                        &l,
-                        true,
-                        b.tick_ns as f64 / 1e9,
-                    ),
-                }
-            })
+            .map(|o| Output::register(&r, o, replicated, b.tick_ns))
             .collect();
         let reopens = b
             .inputs
             .iter()
             .map(|i| r.counter("mfdk_input_reopens_total", &[("input", i)]))
             .collect();
-        let inputs = b
-            .inputs
-            .iter()
-            .map(|i| {
-                let state = r.one_of("mfdk_input_state", &[("input", i)], "state");
-                state.set("live");
-                Input {
-                    name: (*i).to_owned(),
-                    source: r.one_of("mfdk_input_floor_source", &[("input", i)], "source"),
-                    state,
-                    history: Mutex::default(),
-                }
-            })
-            .collect();
+        let inputs = b.inputs.iter().map(|i| Input::register(&r, i)).collect();
         let committed = (b.inputs.iter())
             .map(|i| {
                 CommitWindow::new(
@@ -381,55 +345,7 @@ impl Obs {
                 )
             })
             .collect();
-        let replica = replicated.then(|| Replica {
-            role: r.one_of("mfdk_replica_role", &[], "role"),
-            auth_mode: {
-                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
-                mode.set("none");
-                mode
-            },
-            term: r.gauge("mfdk_replica_term", &[]),
-            commit: r.gauge("mfdk_replica_commit_index", &[]),
-            applied: r.gauge("mfdk_replica_applied_index", &[]),
-            reversals: r.counter("mfdk_replica_void_reversal_total", &[]),
-            unattributed: r.gauge("mfdk_replica_process_fault_unattributed", &[]),
-            gate_timeouts: r.counter("mfdk_replica_departure_gate_timeouts_total", &[]),
-            committed_late: r.counter("mfdk_replica_committed_late_total", &[]),
-            diverged: (b.outputs.iter())
-                .map(|o| r.gauge("mfdk_replica_diverged", &[("output", o)]))
-                .collect(),
-            restarted: [Cause::MajorityLost, Cause::AllRestarted]
-                .map(|c| {
-                    let gauge = r.gauge(RESTARTED, &[("cause", c.as_str())]);
-                    (c.as_str(), gauge)
-                })
-                .into(),
-            rejoins: (mfdk_replica::rejoin::CAUSES.iter())
-                .map(|&c| (c, r.counter(REJOINS, &[("cause", c)])))
-                .collect(),
-            unhashed: r.counter("mfdk_replica_unhashed_ticks_total", &[]),
-            no_majority: (b.outputs.iter())
-                .map(|o| r.counter("mfdk_replica_no_majority_hash_total", &[("output", o)]))
-                .collect(),
-            verified: r.gauge("mfdk_clock_verified", &[]),
-            guard: r.gauge("mfdk_clock_guard_seconds", &[]),
-            lateness: b
-                .inputs
-                .iter()
-                .map(|i| r.histogram("mfdk_input_lateness_ratio", &[("input", i)]))
-                .collect(),
-            peer_tls: pki::Watch {
-                ca_expiry: r.gauge(
-                    "mfdk_tls_cert_expiry_timestamp_seconds",
-                    &[("cert", "peer_ca")],
-                ),
-                leaf_expiry: r.gauge(
-                    "mfdk_tls_cert_expiry_timestamp_seconds",
-                    &[("cert", "peer_leaf")],
-                ),
-                reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
-            },
-        });
+        let replica = replicated.then(|| Replica::register(&r, b));
         let setup_series = metrics::closed(metrics::spec("mfdk_rt_setup"), "step")
             .into_iter()
             .map(|step| {
@@ -1207,6 +1123,97 @@ pub fn start(b: &Booking<'_>, listen: Option<&str>) -> Result<&'static Obs, Stri
         json!({"address": addr.to_string()}),
     );
     Ok(obs)
+}
+
+impl Output {
+    fn register(r: &Registry, name: &str, replicated: bool, tick_ns: u64) -> Self {
+        let l = [("output", name)];
+        let member = r.one_of("mfdk_output_member_state", &l, "state");
+        member.set("committing");
+        Output {
+            name: name.to_owned(),
+            ticks: r.counter("mfdk_tick_total", &l),
+            misses: r.counter("mfdk_tick_deadline_misses_total", &l),
+            overrun: r.counter("mfdk_tick_overrun_withheld_total", &l),
+            outcomes: OneCounter::new(r, "mfdk_output_ticks_total", &l, "outcome"),
+            member,
+            write_failures: r.counter("mfdk_output_write_failures_total", &l),
+            withheld: replicated
+                .then(|| OneCounter::new(r, "mfdk_replica_withheld_ticks_total", &l, "reason")),
+            commit: CommitWindow::new(
+                r,
+                "mfdk_output_commit_lateness",
+                &l,
+                true,
+                tick_ns as f64 / 1e9,
+            ),
+        }
+    }
+}
+impl Input {
+    fn register(r: &Registry, name: &str) -> Self {
+        let state = r.one_of("mfdk_input_state", &[("input", name)], "state");
+        state.set("live");
+        Input {
+            name: name.to_owned(),
+            source: r.one_of("mfdk_input_floor_source", &[("input", name)], "source"),
+            state,
+            history: Mutex::default(),
+        }
+    }
+}
+impl Replica {
+    fn register(r: &Registry, b: &Booking<'_>) -> Self {
+        Replica {
+            role: r.one_of("mfdk_replica_role", &[], "role"),
+            auth_mode: {
+                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
+                mode.set("none");
+                mode
+            },
+            term: r.gauge("mfdk_replica_term", &[]),
+            commit: r.gauge("mfdk_replica_commit_index", &[]),
+            applied: r.gauge("mfdk_replica_applied_index", &[]),
+            reversals: r.counter("mfdk_replica_void_reversal_total", &[]),
+            unattributed: r.gauge("mfdk_replica_process_fault_unattributed", &[]),
+            gate_timeouts: r.counter("mfdk_replica_departure_gate_timeouts_total", &[]),
+            committed_late: r.counter("mfdk_replica_committed_late_total", &[]),
+            diverged: (b.outputs.iter())
+                .map(|o| r.gauge("mfdk_replica_diverged", &[("output", o)]))
+                .collect(),
+            restarted: [Cause::MajorityLost, Cause::AllRestarted]
+                .map(|c| {
+                    let gauge = r.gauge(RESTARTED, &[("cause", c.as_str())]);
+                    (c.as_str(), gauge)
+                })
+                .into(),
+            rejoins: (mfdk_replica::rejoin::CAUSES.iter())
+                .map(|&c| (c, r.counter(REJOINS, &[("cause", c)])))
+                .collect(),
+            unhashed: r.counter("mfdk_replica_unhashed_ticks_total", &[]),
+            no_majority: (b.outputs.iter())
+                .map(|o| r.counter("mfdk_replica_no_majority_hash_total", &[("output", o)]))
+                .collect(),
+            verified: r.gauge("mfdk_clock_verified", &[]),
+            guard: r.gauge("mfdk_clock_guard_seconds", &[]),
+            lateness: b
+                .inputs
+                .iter()
+                .map(|i| r.histogram("mfdk_input_lateness_ratio", &[("input", i)]))
+                .collect(),
+            peer_tls: pki::Watch {
+                ca_expiry: r.gauge(
+                    "mfdk_tls_cert_expiry_timestamp_seconds",
+                    &[("cert", "peer_ca")],
+                ),
+                leaf_expiry: r.gauge(
+                    "mfdk_tls_cert_expiry_timestamp_seconds",
+                    &[("cert", "peer_leaf")],
+                ),
+                reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
