@@ -623,14 +623,14 @@ pub fn to_enable<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const NONE: Decls = Decls::new();
     use crate::entry::{Envelope, Idem, Late, Principal, Receipt, Stamp, When};
 
     const S: u64 = 1_000_000_000;
 
-    fn envelope(id: u8, key: Option<&str>, payload: u8) -> Envelope {
+    pub(crate) fn envelope(id: u8, key: Option<&str>, payload: u8) -> Envelope {
         Envelope {
             id: CommandId([id; 16]),
             idem: key.map(|k| Idem {

@@ -630,10 +630,7 @@ mod tests {
         (r.applied, r.horizon)
     }
 
-    fn ids(due: &[(Slot, Envelope)]) -> Vec<u8> {
-        due.iter().map(|(_, e)| e.id.0[0]).collect()
-    }
-
+    use crate::timeline::tests::ids;
     fn decide(index: u64, verdicts: Vec<Verdict>) -> Vec<u8> {
         body(Body::Decide { index, verdicts })
     }

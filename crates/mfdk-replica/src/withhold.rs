@@ -991,29 +991,7 @@ mod tests {
         assert_ne!(step(&mut cs[0], &next, TICK.due), Some(Decision::Committed));
     }
 
-    fn naming(
-        order: &[NodeId],
-        key: u8,
-        at: u64,
-        index: u64,
-    ) -> openraft::Entry<crate::TypeConfig> {
-        use crate::entry::{Body, Entry};
-        let order = Entry {
-            e_ns: 0,
-            floor_ns: 0,
-            body: Body::Baseline {
-                order: order.to_vec(),
-                key: [key; 32],
-                versions: Default::default(),
-                apply_ns: at,
-            },
-        };
-        openraft::Entry {
-            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
-            payload: openraft::EntryPayload::Normal(order.encode().unwrap()),
-        }
-    }
-
+    use crate::contact::tests::naming;
     fn at_tick(index: u64) -> Computed {
         Computed {
             tick: Tick {
@@ -1504,9 +1482,7 @@ mod tests {
 
         use openraft::{CommittedLeaderId, LogId};
 
-        use crate::entry::{
-            Body, CommandId, Entry, Envelope, Late, Principal, Receipt, Stamp, Verdict, When,
-        };
+        use crate::entry::{Body, Entry, Stamp, Verdict};
         use crate::state::State;
         use crate::timeline::Commands;
 
@@ -1519,19 +1495,7 @@ mod tests {
             .encode()
             .unwrap()
         };
-        let envelope = Envelope {
-            id: CommandId([1; 16]),
-            idem: None,
-            principal: Principal::default(),
-            name: "cut".into(),
-            digest: [1; 32],
-            args: vec![],
-            requested: When::Immediate,
-            late: Late::Earliest,
-            expires: None,
-            preempt: false,
-            received: Receipt { replica: 1, tai: 0 },
-        };
+        let envelope = crate::admission::tests::envelope(1, None, 0);
         let stamp = Stamp {
             apply_at: TICK.start,
             floor: 0,
