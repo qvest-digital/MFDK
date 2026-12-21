@@ -1140,7 +1140,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mfdk"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "mfdk",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-api"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "futures-util",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-c"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "cc",
  "libc",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-c-harness"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mfdk",
  "mfdk-c",
@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-chart"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "mfdk",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "futures-util",
@@ -1255,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-describe"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "mfdk-time",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-example-count"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-example-gain"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-example-probe"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-example-stubdev"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "mfdk",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-example-timecode"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-example-v210"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-golden"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mfdk-describe",
  "serde_json",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-kind"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "futures-util",
  "mfdk-chart",
@@ -1393,14 +1393,14 @@ dependencies = [
 
 [[package]]
 name = "mfdk-libm"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "mfdk-lint"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-macros"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "mfdk",
  "mfdk-describe",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-mxl"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "mfdk-describe",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-obs"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "mfdk-describe",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-replica"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "heapless",
  "libc",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-rt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "loom",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "futures-util",
  "jsonschema",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-sim"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "heapless",
  "mfdk-replica",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-time"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "mfdk-time",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "mfdk-witness"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "mxl-sys"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libloading",
 ]
