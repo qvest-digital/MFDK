@@ -351,7 +351,8 @@ pub fn logger() -> &'static Logger {
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 /// Sets the fields every later record carries, such as the function and
-/// the replica slot. Only before the first record; false after it.
+/// the replica slot. Returns false if the logger is already initialized,
+/// even when no record has been written.
 pub fn context(fields: &[(&str, &str)]) -> bool {
     let mut l = Logger::new(Box::new(std::io::stdout()));
     l.context = fields
