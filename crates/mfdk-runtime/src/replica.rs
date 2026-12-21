@@ -334,6 +334,8 @@ pub struct Setup<'a> {
     pub ahead_ns: u64,
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,
+    /// The IS-05 commands of the NMOS ports.
+    pub is05: Vec<String>,
     /// Who sends a request to the command API; with `MFDK_API_LISTEN`
     /// set, the API takes requests only from whom it establishes.
     pub authenticate: mfdk_api::Authenticate,
@@ -611,6 +613,8 @@ pub struct Replica {
     intake: api::Intake,
     /// Where the command API listens, with `MFDK_API_LISTEN` set.
     pub api: Option<std::net::SocketAddr>,
+    /// The command API's backend, with `MFDK_API_LISTEN` set.
+    pub path: Option<api::Path>,
 }
 
 impl Replica {
@@ -692,8 +696,12 @@ impl Replica {
         };
         let component = &s.descriptor["components"][0];
         let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
-        let keys = command_keys(component);
-        let known = crate::replica::command_digests(s.descriptor);
+        let mut keys = command_keys(component);
+        let mut known = crate::replica::command_digests(s.descriptor);
+        for name in &s.is05 {
+            keys.insert(name.clone(), vec![name.clone()]);
+            known.insert(name.clone(), mfdk_replica::entry::is05_digest(name));
+        }
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
@@ -798,7 +806,12 @@ impl Replica {
         let joining = fresh;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
         let endpoint = endpoint.with_epochs(Epochs::of(&store));
-        let decls = api::decls(component);
+        let mut decls = api::decls(component);
+        decls.extend(
+            s.is05
+                .iter()
+                .map(|n| (n.clone(), crate::nmos::is05_decl(n))),
+        );
         let mut commands = Commands::new(known.clone(), s.replica.config_hash, decls.clone());
         commands.follow(s.followed.clone());
         let commands = Live::new(commands);
@@ -859,6 +872,7 @@ impl Replica {
         );
         let intake = api::Intake::new(endpoint.clone(), known.clone().into_iter().collect(), decls);
         let mut api_addr = None;
+        let mut path = None;
         let mut is12 = None;
         if let Some(addr) = var("MFDK_API_LISTEN") {
             let listener = std::net::TcpListener::bind(&addr)
@@ -893,6 +907,7 @@ impl Replica {
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;
+            path = Some(served.path(runtime.handle().clone()));
             is12 = Some(served.is12_submit(runtime.handle().clone()));
             served.spawn(&runtime, listener, api);
         } else {
@@ -981,6 +996,7 @@ impl Replica {
         });
         drop(entered);
         Ok(Replica {
+            path,
             is12,
             slot: s.replica.slot,
             id,
@@ -2256,6 +2272,11 @@ pub struct Decider {
     /// Whether each output is hashed: not at L2. A unit of an output not
     /// hashed is never compared.
     hashed: Vec<bool>,
+    /// Each output's IS-05 command, by which a connection switches it off,
+    /// and whether it is hashed at the tick being decided: one switched off
+    /// is not, as no replica writes it.
+    senders: Vec<String>,
+    hashed_now: Vec<bool>,
     /// The samples of an audio tick.
     block: u64,
     asks: Consumer<(Held, bool)>,
@@ -2342,9 +2363,11 @@ pub fn fence(
         commands: replica.commands.clone(),
         decided: vec![None; splices.len()],
         branches: vec![None; splices.len()],
+        hashed_now: vec![false; splices.len()],
         splices,
         discrete,
         hashed,
+        senders: Vec::new(),
         block,
         asks,
         answers: answer,
@@ -2455,6 +2478,11 @@ impl ContactFence {
 }
 
 impl Decider {
+    /// Takes the IS-05 command of each output, in the lane's order.
+    pub fn senders(&mut self, commands: Vec<String>) {
+        self.senders = commands;
+    }
+
     /// The branch of the withhold step last logged for `output`.
     pub fn branch(&self, output: usize) -> Option<withhold::Branch> {
         self.branches[output]
@@ -2554,6 +2582,14 @@ impl Decider {
             if let (Some((held, _)), Some(false)) = (open, halted) {
                 c.processed(held.times.start);
             }
+            if let Some((held, _)) = open {
+                for (o, now) in self.hashed_now.iter_mut().enumerate() {
+                    let on = |command: &String| {
+                        crate::routes::written_at(c.observed(), command, held.times.start)
+                    };
+                    *now = self.hashed[o] && self.senders.get(o).is_none_or(on);
+                }
+            }
             (c.fault(), halted, c.diverged())
         };
         // A tick at or after the recorded fault ran `process`: the state
@@ -2578,7 +2614,7 @@ impl Decider {
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
         let branches = &mut self.branches;
         let mut changed = Vec::new();
-        let (hashed, block, clock) = (&self.hashed, self.block, &self.clock);
+        let (hashed, block, clock) = (&self.hashed_now, self.block, &self.clock);
         let mut shadow = false;
         let (mut divergence, mut withheld) = (None, false);
         let now = self.exchange.with(|contact, now| {

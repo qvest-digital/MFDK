@@ -162,9 +162,8 @@ impl Health {
                 "/metrics" => {
                     self.age_at(self.now());
                     Some(Response {
-                        status: 200,
                         content_type: "text/plain; version=0.0.4; charset=utf-8",
-                        body: registry.render().into_bytes(),
+                        ..Response::text(200, registry.render())
                     })
                 }
                 _ => {

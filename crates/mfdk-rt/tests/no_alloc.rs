@@ -25,7 +25,7 @@ use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
 use mfdk_rt::host::{Class3, Class3Step};
-use mfdk_rt::params::{Change, Flow, Slot, Take, feed};
+use mfdk_rt::params::{Change, Flow, Route, Slot, Take, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
 use mfdk_rt::{hard, pull};
@@ -88,6 +88,7 @@ fn taking_params_frees_nothing() {
             digest: 1,
             black: vec![0; 8],
         }),
+        route: None,
     };
     assert!(feeder.change(absent.clone()).is_ok());
     feeder.cover(3);
@@ -324,7 +325,8 @@ fn video() -> Essence {
 // on the last tick, and one whose flow is absent, so its repeat fill, and
 // writes and commits an output grain. It runs a class-3 replica's step,
 // which takes the handed-over state at the second tick and copies the
-// state after the fourth for a donor. The loop neither allocates nor,
+// state after the fourth for a donor. One input is routed to another flow
+// and the output is disabled on the way. The loop neither allocates nor,
 // under RealtimeSanitizer, blocks but in the libmxl calls allowed by call
 // site.
 #[test]
@@ -334,6 +336,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     const IN: In<Video> = In::new("in");
     const OUT: Out<Video> = Out::new("out");
     const LIVE_FLOW: &str = "5c3d2e1f-0a9b-4c8d-9e7f-6a5b4c3d2e1f";
+    const NEXT_FLOW: &str = "5c3d2e1f-0a9b-4c8d-9e7f-6a5b4c3d2e20";
     let libmxl = libmxl();
     let dir = TempDir::new("hard");
     let domain = Domain::open(&libmxl, &dir.0).unwrap();
@@ -349,18 +352,18 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         params: Some(Box::new(1)),
     };
     assert!(feeder.push(slot, start, now).is_ok());
-    feeder.cover(u64::MAX);
     // Nine ticks' grains, as many as libmxl keeps readable at the default
     // history of 200 ms: those ticks' reads find their grain at once, and
     // the tenth tick's finds none yet.
-    let mut source = domain
-        .grain_writer(&def(LIVE_FLOW.into(), video(), rate))
-        .unwrap();
-    for k in first..first + 9 {
-        let mut grain = source.open(k).unwrap();
-        grain.payload().fill(0x3f);
-        grain.commit().unwrap();
-    }
+    let _sources = [LIVE_FLOW, NEXT_FLOW].map(|id| {
+        let mut source = domain.grain_writer(&def(id.into(), video(), rate)).unwrap();
+        for k in first..first + 9 {
+            let mut grain = source.open(k).unwrap();
+            grain.payload().fill(0x3f);
+            grain.commit().unwrap();
+        }
+        source
+    });
     let input = |name: &str, flow: &str| InputSpec {
         name: name.into(),
         flow: flow.into(),
@@ -389,7 +392,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         input("live", LIVE_FLOW),
         input("in", "0b9e8d7c-6f5a-4b3c-9d2e-1f0a9b8c7d6e"),
     ];
-    let (mut lane, mut reports, _opener) = Lane::new(
+    let (mut lane, mut reports, opener) = Lane::new(
         &domain,
         schedule,
         1,
@@ -400,6 +403,23 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         None,
     )
     .unwrap();
+    // The live input is routed to another flow from the sixth tick on, and
+    // the output is disabled from the ninth.
+    let route = Route {
+        at: 1,
+        flow: Some(NEXT_FLOW.into()),
+    };
+    assert!(feeder.announce(0, route.clone()));
+    let change = Change {
+        from: first + 5,
+        input: 0,
+        state: InputState::Live,
+        flow: None,
+        route: Some(route),
+    };
+    assert!(feeder.change(change).is_ok());
+    assert!(feeder.enable(0, first + 8, false));
+    feeder.cover(u64::MAX);
     // A singleton's scheduler watches its clock, as the runtime's does.
     lane.watch(Arc::new(ClockSteps::new(6 * MS)));
     // `process` writes a metric and a log record each tick, which reach
@@ -456,7 +476,12 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
             Outcome::Write
         },
     };
-    let (stopped, n) = rt(|| hard::run_step(&mut lane, &mut step, &clock, &stop));
+    let (stopped, n) = std::thread::scope(|s| {
+        s.spawn(|| mfdk_rt::opener::run(opener, &stop));
+        // The clock is virtual: the opener opens the next flow meanwhile.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        rt(|| hard::run_step(&mut lane, &mut step, &clock, &stop))
+    });
     drop(step);
     assert_eq!(n, 0);
     assert_eq!(stopped, Stop::Stopped);

@@ -29,7 +29,7 @@ use mfdk_replica::admission::Admitted;
 use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::covers;
 use mfdk_replica::entry::{
-    Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS12, Is12, Late,
+    Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS05, IS12, Is12, Late,
     Principal, Receipt, Request, Requested, Stamp, When,
 };
 use mfdk_replica::exchange::Exchange;
@@ -80,6 +80,31 @@ pub fn decls(component: &Value) -> Decls {
             (name.clone(), decl)
         })
         .collect()
+}
+
+/// Takes a request to the log through the command API's backend from a
+/// thread outside its runtime, and cancels a command: what the IS-05
+/// Connection API submits through.
+#[derive(Clone)]
+pub struct Path {
+    pub submit: Arc<dyn Fn(Request, bool) -> Result<Record, Problem> + Send + Sync>,
+    pub cancel: Arc<dyn Fn(CommandId, Principal) -> Result<Record, Problem> + Send + Sync>,
+    pub commands: Live,
+}
+
+impl<R: Route> Served<R> {
+    /// The [`Path`] to this backend on `runtime`.
+    pub fn path(self: &Arc<Self>, runtime: tokio::runtime::Handle) -> Path {
+        let (served, rt) = (self.clone(), runtime.clone());
+        let submit = move |r: Request, a: bool| rt.block_on(served.submit(r, a));
+        let served = self.clone();
+        let cancel = move |id, p| runtime.block_on(served.cancel(id, p, None));
+        Path {
+            submit: Arc::new(submit),
+            cancel: Arc::new(cancel),
+            commands: self.commands.clone(),
+        }
+    }
 }
 
 /// What takes an IS-12 write to the log and waits for its apply, from a
@@ -1035,7 +1060,7 @@ impl<R: Route> Backend for Served<R> {
         let c = self.commands.get();
         c.records()
             .into_iter()
-            .filter(|(_, r)| ![CANCEL, IS12].contains(&&*r.name))
+            .filter(|(_, r)| ![CANCEL, IS12].contains(&&*r.name) && !r.name.starts_with(IS05))
             .map(|(id, r)| to_record(id, &r))
             .filter(|r| status.is_none_or(|s| r.status.name() == s))
             .filter(|r| key.is_none_or(|k| sets(&r.name, k)))
@@ -1093,14 +1118,17 @@ impl<R: Route> Backend for Served<R> {
 
     fn admission(&self, pending: bool) -> mfdk_api::Admission {
         let read = |c: &Commands| {
-            let commands = self.known.iter().filter(|(name, _)| name != IS12);
-            let enabled = commands.map(|(name, digest)| {
+            // The Connection API's commands are taken there alone, and
+            // the device model's over IS-12.
+            let own = |name: &str| name != IS12 && !name.starts_with(IS05);
+            let known = self.known.iter().filter(|(name, _)| own(name));
+            let enabled = known.map(|(name, digest)| {
                 let on = c.admission().is_enabled(name, digest);
                 (name.clone(), on)
             });
             let pending = c.pending().filter(|_| pending);
             let pending = pending
-                .filter(|(_, e)| e.name != CANCEL)
+                .filter(|(_, e)| e.name != CANCEL && own(&e.name))
                 .filter_map(|(slot, e)| {
                     let record = to_record(e.id, &c.record_of(e.id)?);
                     Some(mfdk_api::Pending {
@@ -1292,6 +1320,53 @@ mod tests {
             late_by: 0,
             term: 1,
         }
+    }
+
+    // The Connection API's commands are no command of the function: a
+    // client finds none listed, enabled or pending.
+    #[test]
+    fn the_command_api_keeps_connections_to_itself() {
+        use mfdk_replica::state::State;
+        use openraft::{CommittedLeaderId, LogId};
+        let port = format!("{IS05}receiver.in");
+        let known = [("cut".to_owned(), [1; 32]), (port.clone(), [1; 32])];
+        let mut c = Commands::new(known.clone().into(), [0; 32], Decls::new());
+        let mut connect = envelope(2, 1);
+        connect.name = port;
+        let bodies = [
+            Body::EnableCommands(known.to_vec()),
+            Body::Commands(vec![(envelope(1, 1), stamp()), (connect, stamp())]),
+        ];
+        for (index, body) in (1..).zip(bodies) {
+            let entry = Entry {
+                e_ns: 1,
+                floor_ns: 1,
+                body,
+            };
+            let at = LogId::new(CommittedLeaderId::new(1, 1), index);
+            c.apply(at, Some(&entry.encode().unwrap())).unwrap();
+        }
+        let route = Alone {
+            me: 1,
+            own: mpsc::channel(1).0,
+            applied: Arc::new(AtomicU64::new(0)),
+        };
+        let served = Served::new(
+            route,
+            Live::new(c),
+            (&json!({"u32": {}}), &serde_json::Map::new()),
+            (Decls::new(), known.to_vec()),
+            || 1,
+            Fixed::default(),
+        )
+        .unwrap();
+        let records = served.records(None, None);
+        let names: Vec<_> = records.iter().map(|r| &*r.name).collect();
+        assert_eq!(names, ["cut"]);
+        let admission = served.admission(true);
+        assert_eq!(admission.enabled, [("cut".to_owned(), true)].into());
+        let pending: Vec<_> = admission.pending.iter().map(|p| &*p.name).collect();
+        assert_eq!(pending, ["cut"]);
     }
 
     // A turn that does not lead answers what arrived and what is parked

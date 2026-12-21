@@ -49,7 +49,7 @@
 //!   it falls on no command, a later tick processed --> resumed
 //! ```
 
-use crate::observe::Observed;
+use crate::observe::{Activations, Observed};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use openraft::LogId;
@@ -58,7 +58,8 @@ use serde::{Deserialize, Serialize};
 use crate::admission::{Admission, Admitted, KEY_BYTES, RETENTION, entry_lacking};
 use crate::decide::Stage;
 use crate::entry::{
-    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, IS12, Stamp, Verdict, When,
+    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, IS05, IS12, Stamp, Verdict,
+    When,
 };
 use crate::report::Fault;
 use crate::state::State;
@@ -182,13 +183,23 @@ struct Flight {
 /// A cancel at its slot, and its target, when it removes one.
 type Cancel = ((Slot, Envelope), Option<(Slot, Envelope)>);
 
+/// What a tick's commands change, from before them.
+struct Prior {
+    through: u64,
+    product: Vec<u8>,
+    last: Option<CommandId>,
+    changed: u64,
+    activations: Activations,
+}
+
 /// The state from before the commands of the tick at `through`.
 struct Kept {
     through: u64,
-    /// The boundary, state and last command before them; `None` for a
-    /// tick after one a fault awaiting its verdict falls on, whose Void
-    /// restores the earlier state.
-    before: Option<(u64, Vec<u8>, Option<CommandId>, u64)>,
+    /// What was before them; `None` for a tick after one a fault awaiting
+    /// its verdict falls on, whose Void restores the earlier state.
+    before: Option<Prior>,
+    /// The inputs an activation of the tick raised, at its apply point.
+    raised: Vec<(u16, u64)>,
     taken: Vec<(Slot, Envelope)>,
 }
 
@@ -785,9 +796,15 @@ impl Commands {
                 (0..end).filter(ok).map(|i| due[i].1.id).collect(),
             ))
         });
-        for (i, (_, envelope)) in due[..end].iter().enumerate() {
+        let activations = self.observed.activations();
+        let mut raised = Vec::new();
+        for (i, (slot, envelope)) in due[..end].iter().enumerate() {
             if failed.iter().any(|(f, _)| *f == i) {
                 continue;
+            }
+            if envelope.name.starts_with(IS05) {
+                let input = (self.observed).activate(&envelope.name, &envelope.args, slot.0);
+                raised.extend(input.map(|i| (i, slot.0)));
             }
             let settled = match unchanged.contains(&i) {
                 true => Settled::Unchanged,
@@ -832,7 +849,14 @@ impl Commands {
                 .is_some_and(|f| f.stage != Stage::Reduce && !f.awaited.is_empty());
             self.kept.push(Kept {
                 through,
-                before: (!restores).then_some((self.through, before, last, changed)),
+                before: (!restores).then_some(Prior {
+                    through: self.through,
+                    product: before,
+                    last,
+                    changed,
+                    activations,
+                }),
+                raised,
                 taken: due.clone(),
             });
             if let Some((from, retry)) = &mut self.halt
@@ -1326,14 +1350,18 @@ impl Commands {
         // its commands are pending again too.
         if stage != Stage::Reduce
             && let Some(i) = self.kept.iter().position(|k| k.through >= f.at)
-            && let Some((through, product, last, changed)) = self.kept[i].before.take()
+            && let Some(before) = self.kept[i].before.take()
         {
+            let mut raised = Vec::new();
             for k in self.kept.drain(i..) {
                 self.pending.extend(k.taken);
+                raised.extend(k.raised);
             }
+            self.observed.undo(before.activations, &raised);
             self.cancel();
-            (self.through, self.product, self.last) = (through, product, last);
-            self.changed = changed;
+            self.through = before.through;
+            (self.product, self.last) = (before.product, before.last);
+            self.changed = before.changed;
             self.changes.clear();
             self.resets += 1;
         }
@@ -1566,6 +1594,9 @@ impl State for Commands {
                 {
                     // A cancel waits at its own apply point, in timeline
                     // order, and is decided like any command when late.
+                    if admitted == Admitted::Yes && envelope.name.starts_with(IS05) {
+                        self.observed.stage(&envelope.name, &envelope.args);
+                    }
                     // An IS-12 write applies here, as IS-12 schedules
                     // nothing, so no decision finds it pending.
                     let mut is12 = None;
@@ -1738,6 +1769,121 @@ pub(crate) mod tests {
         let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
         c.apply(at(1), Some(&enable)).unwrap();
         c
+    }
+
+    // An IS-05 command stages its parameters at its commit, on every
+    // replica alike, and makes them active only at its apply point and
+    // only when it asks for an activation; a snapshot carries both.
+    #[test]
+    fn an_is05_command_stages_at_commit_and_activates_at_its_apply_point() {
+        let name = format!("{IS05}receiver.cam-a");
+        let digest = crate::entry::is05_digest(&name);
+        let lock = crate::entry::Decl {
+            keys: vec![name.clone()],
+            set: true,
+            lock: true,
+            max_ahead: 10 * S,
+        };
+        let mut c = Commands::new(
+            BTreeMap::from([(name.clone(), digest)]),
+            [0; 32],
+            Decls::from([(name.clone(), lock)]),
+        );
+        let enable = body(Body::EnableCommands(vec![(name.clone(), digest)]));
+        c.apply(at(1), Some(&enable)).unwrap();
+        let is05 = |id, params: &str, activation: &str, apply_at| {
+            let (mut e, stamp) = command(id, None, apply_at);
+            (e.name, e.digest) = (name.clone(), digest);
+            e.args = format!(r#"{{"params":{params},"activation":{activation}}}"#).into_bytes();
+            (e, stamp)
+        };
+        let scheduled = r#"{"mode":"activate_scheduled_absolute","requested_time":"3:0"}"#;
+        let staged = body(Body::Commands(vec![
+            is05(1, r#"{"master_enable":false}"#, "null", 2 * S),
+            is05(2, r#"{"master_enable":true}"#, scheduled, 3 * S),
+        ]));
+        c.apply(at(2), Some(&staged)).unwrap();
+        let port = &c.observed().connections[&name];
+        assert_eq!(port.staged.as_deref(), Some(r#"{"master_enable":true}"#));
+        assert!(port.active.is_empty());
+        // One refused while the activation holds the port stages nothing.
+        let refused = is05(3, r#"{"master_enable":null}"#, scheduled, 4 * S);
+        let third = body(Body::Commands(vec![refused]));
+        c.apply(at(3), Some(&third)).unwrap();
+        let outcomes = c.take_outcomes();
+        assert!(matches!(
+            outcomes.last(),
+            Some((3, _, Admitted::Locked { .. }))
+        ));
+        let port = &c.observed().connections[&name];
+        assert_eq!(port.staged.as_deref(), Some(r#"{"master_enable":true}"#));
+        assert_eq!(c.advance(3 * S, |_| false, |_| vec![]).len(), 2);
+        let port = &c.observed().connections[&name];
+        let (at3, (params, activation)) = port.active_at(3 * S).unwrap();
+        assert_eq!((at3, params.as_str()), (3 * S, r#"{"master_enable":true}"#));
+        assert_eq!(activation, scheduled);
+        assert!(port.active_at(3 * S - 1).is_none());
+        let mut restored = Commands::new(c.known.clone(), [0; 32], Decls::new());
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(restored.observed().connections, c.observed().connections);
+    }
+
+    // An activation applied in a tick that faulted is voided with it: a
+    // replica that had applied it is back on the connection and the
+    // liveness from before, as one that never reached the tick stays, and
+    // what was observed since stands. That holds though the verdict takes
+    // longer than either is kept for.
+    #[test]
+    fn a_voided_activation_is_undone_on_a_replica_that_applied_it() {
+        let name = format!("{IS05}receiver.cam-a");
+        let digest = crate::entry::is05_digest(&name);
+        let known = BTreeMap::from([(name.clone(), digest)]);
+        let is05 = |id, flow: &str, apply_at| {
+            let (mut e, stamp) = command(id, None, apply_at);
+            (e.name, e.digest) = (name.clone(), digest);
+            let args = r#"{"params":{"f":"FLOW"},"activation":{"mode":"m"},"input":0}"#;
+            e.args = args.replace("FLOW", flow).into_bytes();
+            (e, stamp)
+        };
+        let replica = |reduced: bool| {
+            let mut c = Commands::new(known.clone(), [0; 32], Decls::new());
+            let live = |live, apply_ns| {
+                body(Body::InputLiveness {
+                    input: 0,
+                    live,
+                    apply_ns,
+                })
+            };
+            let enable = body(Body::EnableCommands(vec![(name.clone(), digest)]));
+            let two = vec![is05(1, "a", S), is05(2, "b", 3 * S)];
+            let entries = [enable, live(false, 2 * S), body(Body::Commands(two))];
+            for (i, e) in (1..).zip(&entries) {
+                c.apply(at(i), Some(e)).unwrap();
+            }
+            c.advance(2 * S, |_| false, |_| vec![]);
+            c.processed(2 * S);
+            if reduced {
+                c.advance(3 * S, |_| false, |_| vec![]);
+                assert!(c.observed().live_at(0, 3 * S));
+                c.halt(Stage::Process, 3 * S, None);
+                c.advance(8 * S, |_| false, |_| vec![]);
+            }
+            c.apply(at(4), Some(&live(false, 12 * S))).unwrap();
+            let void = Some((Stage::Process, 10 * S));
+            fault_verdict(&mut c, 5, (3 * S, 3, 1), void);
+            c.advance(10 * S, |_| false, |_| vec![]);
+            assert!(!c.diverged());
+            let o = c.observed();
+            let (at, (params, _)) = o.connections[&name].active_at(10 * S).unwrap();
+            assert_eq!((at_flow(params), at), ("a", S), "reduced: {reduced}");
+            (o.connections.clone(), o.live_at(0, 10 * S), o.live.clone())
+        };
+        fn at_flow(params: &str) -> &str {
+            params.split('"').nth(3).unwrap()
+        }
+        let (reduced, ahead) = (replica(true), replica(false));
+        assert_eq!(reduced, ahead);
+        assert!(!reduced.1, "the liveness the activation raised is undone");
     }
 
     #[test]

@@ -36,7 +36,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/startupz` | 200 once the supervisor runs, else 503 |
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
-| `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
+| `/delivering` | JSON: per output, the newest tick written, null while disabled, whether the process is at the clock and whether an NMOS connection `disabled` it, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
 | `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, whether a [clock verdict](../concepts/verification.md#clock-verdicts) judges it out, `clockOut`, and what it last heard from it; a replica only; its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
@@ -298,15 +298,16 @@ runtime leaves it as the environment gives it.
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
 | `command_api.accept_failed` | warn | the command API could not accept a connection; it retries after 100 ms |
 | `command_api.full` | warn | the command API refused a connection or a view stream because it serves its most; at most once per 10 s for each; `limit`, `connections` or `streams`, and `max` |
-| `audit` | info | a request to the command API or a write applied over IS-12, its principal and outcome; `kind` is `audit` and no rate limit applies |
+| `audit` | info | a request to the command API, a connection PATCH that wrote or a write applied over IS-12, its principal and outcome; `kind` is `audit` and no rate limit applies |
 | `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
 | `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
 | `auth.refused` | info | a command request without a valid identity; `method` and `target` |
+| `nmos.domain_unread` | warn | the MXL domain's `domain_def.json` gives no id, which the Connection API names: the process is not ready until it does |
 | `nmos.unregistered` | warn | Discovery found no compatible registry and retries while the Node API runs, or `MFDK_NMOS_INSTANCE` is missing and the Node API is off |
 | `nmos.registered` | info | the registrar registered resources anew; `registry` |
 | `nmos.registry_failed` | warn | a registry did not answer or refused a resource; `registry` |
-| `nmos.write_refused` | info | a change asked for over IS-12 was refused; `object`, `property`, `status`, `code`, and `count`, the refusals since the last such record |
+| `nmos.write_refused` | info | a connection PATCH or a change asked for over IS-12 was refused; `object`, the port or the role path, `status`, and `count`, the refusals since the last such record; over IS-12 also `property` and `code` |
 
 ### A function's log records
 

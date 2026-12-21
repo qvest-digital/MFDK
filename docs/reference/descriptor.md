@@ -482,6 +482,7 @@ flowchart LR
   kv["instance: key values"] --> key
   core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline, version and digest<br/>of content-affecting extensions"] --> key
   bv["instance: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
+  ports["descriptor: ports in order"] --> hash
   depth["descriptor: depth of a domain<br/>with an output, if not 1"] --> hash
 ```
 
@@ -517,10 +518,14 @@ that `Core::extensions` does not pin is refused with
 `key::UnpinnedExtension`, naming it.
 
 `key::config_hash` covers the instance's `breaking` values, the mode its
-mode keys select, and the member names of each input and output family.
+mode keys select, the names of the input and output ports in the order
+the descriptor declares them, and the member names of each input and
+output family. Replicated entries name a port by its index, so adding,
+removing, renaming or reordering a port is a breaking change; a refusal
+over the hash lists the instance's ports in order.
 The mode is resolved against the profile, an omitted key taking the
 default mode's value, so `{"enabled": false}` and
-`{"enabled": false, "witness": true}` hash alike. All three are
+`{"enabled": false, "witness": true}` hash alike. All three digests are
 SHA-256 over RFC 8785 bytes.
 
 `family::resolve` maps an instance's port names to the descriptor's ports:

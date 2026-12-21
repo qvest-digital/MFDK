@@ -521,12 +521,13 @@ git -C "$checkout" switch "$original"
 
 ## A running set
 
-Snapshot format 10 requires a fresh set, even with NMOS off. Stop every
-old engine and witness before starting the new set with empty stores.
-A rolling upgrade or rollback across this boundary is unsafe. A
-snapshot now carries the values written through
-[IS-12](../concepts/nmos.md#is-12-device-model), and each build refuses
-snapshots of another format with exit 78.
+The configuration hash now covers the port names in order, so it changed
+for every function, and that requires a fresh set, even with NMOS off: an
+engine refuses a log or a snapshot bound to another hash with exit 78.
+Stop every old engine and witness before starting the new set with empty
+stores. A rolling upgrade or rollback across this boundary is unsafe. A
+snapshot also carries the connections made through IS-05 and the values
+written through [IS-12](../concepts/nmos.md#is-12-device-model).
 
 **Replacement loses state.** The chart stores logs and snapshots in
 memory volumes that disappear with the pods. The new set starts from
@@ -534,6 +535,17 @@ the chart values without the previous command history or saved state.
 
 The function name `nmos` is reserved. Set `nmos.clusterSeed` whenever
 the Node API runs, even without a registry. See [Deploy](deploy.md).
+
+IS-05 is on by default wherever NMOS and the command API are, and its
+Connection API takes no credentials: whoever reaches the NMOS port can
+switch outputs off and route inputs elsewhere. Limit that with
+`networkPolicy.nmosFrom` before the upgrade, or declare IS-05 off. See
+[NMOS](../concepts/nmos.md#connection-api).
+
+With NMOS on, an engine is not ready until the MXL domain's
+`domain_def.json` gives an `id`. The chart writes that file into a domain
+that is the pod's own `emptyDir`. In a domain from `mxl.volume` on the
+node, check that it is there before the upgrade.
 
 ## Optional CI and publication
 

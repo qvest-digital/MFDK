@@ -15,12 +15,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{Config, Counter};
-use common::{STUCK, TIMING, descriptor};
+use common::{RECEIVER, SENDER, STUCK, TIMING, connect, descriptor};
 use mfdk_describe::describe::Domain;
 use mfdk_describe::tick::Outcome;
+use mfdk_nmos::connection::{Backend, Port, Role, patch, routes};
 use mfdk_replica::exchange::tai_now;
+use mfdk_replica::observe::Floor;
 use mfdk_rt::fault::{Cause, Record, Stage};
-use mfdk_rt::params::{Take, Taker, feed};
+use mfdk_rt::params::{Enabled, Margins, Take, Taker, feed};
 use mfdk_rt::ring::Producer;
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_runtime::arrivals::Seen;
@@ -49,15 +51,21 @@ fn rate() -> Rate {
 }
 
 fn http(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, Value) {
-    keyed(addr, path, body, "")
+    request(addr, "POST", path, body, "")
 }
 
-/// [`http`] with the header lines `key`.
-fn keyed(addr: std::net::SocketAddr, path: &str, body: &str, key: &str) -> (u16, Value) {
+/// [`http`] of `method`, with the header lines `key`.
+fn request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    key: &str,
+) -> (u16, Value) {
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(STUCK)).unwrap();
     let request = format!(
-        "POST {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\n{key}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\n{key}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).unwrap();
@@ -79,13 +87,24 @@ struct Running {
     thread: Option<std::thread::JoinHandle<()>>,
     lane: Option<std::thread::JoinHandle<()>>,
     first: u64,
+    /// The command API's backend.
+    path: Option<mfdk_runtime::replica::api::Path>,
     /// The singleton's command state, shared with its threads.
     live: Live,
     /// Whether the singleton took this start as its first.
     first_start: bool,
+    /// What the arrival observer sees of the input `in`.
+    seen: Arc<Mutex<Vec<Seen>>>,
+    /// What the lane was told of its margin and of the output `out`.
+    margins: Margins,
+    out: Enabled,
     /// Takes IS-12 writes to the journal.
     is12: Option<mfdk_runtime::replica::api::Is12Submit>,
 }
+
+/// The most the margin rises to; the input `in` needs more for a flow with
+/// a definition.
+const FLOOR: u64 = 60_000_000;
 
 fn run(dir: &std::path::Path) -> Running {
     start(dir, [1; 32], |_| {}).unwrap_or_else(|e| panic!("{}", e.message))
@@ -132,6 +151,7 @@ fn start_serving(
         tau: 20_000_000,
         config_hash: hash,
         followed: Vec::new(),
+        is05: vec![SENDER.into(), RECEIVER.into()],
         // Every request to the command API is the operator's.
         authenticate: std::sync::Arc::new(|_: &mfdk_api::HeaderMap| {
             Some(mfdk_replica::entry::Principal {
@@ -145,7 +165,7 @@ fn start_serving(
         )),
         fixed: Fixed {
             config: json!({"level": 0}),
-            inputs: Vec::new(),
+            inputs: vec![("in".into(), Value::Null)],
             outputs: vec!["out".into()],
         },
     };
@@ -153,6 +173,7 @@ fn start_serving(
     let api = single.api.unwrap();
     held(api);
     let live = single.commands.clone();
+    let path = single.path.clone();
     let first_start = single.first_start;
     let is12 = single.is12.clone();
     let timing = Timing {
@@ -165,10 +186,11 @@ fn start_serving(
     let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
     let first = Harness.first_index_from(rate(), tai_now() + 200_000_000);
     let (feeder, taker) = feed();
+    let (margins, out) = (taker.margins(), taker.outputs(1).next().unwrap());
     let (told, applied) = mfdk_rt::ring::ring(64);
     let (catch, committed) = single.catch(applied);
     let at = (1 << 20, Domain::new("tick"), rate(), 1);
-    let reducer = Reducer::<Counter>::new(
+    let mut reducer = Reducer::<Counter>::new(
         &single.commands.timeline().lock().unwrap(),
         &CONFIG,
         at,
@@ -176,12 +198,21 @@ fn start_serving(
         (feeder, told),
     )
     .unwrap();
+    reducer.outputs(["out"].into_iter());
+    let seen = Arc::new(Mutex::new(Vec::new()));
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let watched = seen.clone();
     let thread = std::thread::spawn(move || {
-        let seen = Mutex::new(Vec::<Seen>::new());
         let margin = AtomicU64::new(schedule.timing().margin);
         let ticks = (&schedule, first, &margin);
-        let run = reducer::run_single(reducer, single, &seen, ticks, tai_now, stop);
+        let run = {
+            let floor: mfdk_runtime::replica::InputFloor = Box::new(|_, def| Floor {
+                m: def.map_or(0, |_| 2 * FLOOR),
+                tagged: def.is_some(),
+            });
+            let floors = (&floor, FLOOR);
+            reducer::run_single(reducer, single, &watched, ticks, floors, tai_now, stop)
+        };
         run.unwrap();
     });
     let ran = Arc::new(Mutex::new(BTreeMap::new()));
@@ -198,8 +229,12 @@ fn start_serving(
         thread: Some(thread),
         lane: Some(lane),
         first,
+        path,
         live,
         first_start,
+        seen,
+        margins,
+        out,
         is12,
     })
 }
@@ -255,6 +290,20 @@ fn lane(
 }
 
 impl Running {
+    /// The answer to the PATCH `body` of `port`, sent again until the
+    /// leader enabled the command's digest.
+    fn patched(&self, c: &impl Backend, port: &Port, body: Value) -> (u16, Value) {
+        let deadline = Instant::now() + STUCK;
+        loop {
+            match patch(port, c, &body, tai_now(), &mut false) {
+                Err((409 | 503, why)) => assert!(Instant::now() < deadline, "{why}"),
+                Err((status, why)) => return (status, why.into()),
+                Ok(answer) => return answer,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The activation tick returned by the command API.
     fn set(&self, to: u64) -> u64 {
         let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
@@ -303,6 +352,216 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     let mut again = run(dir.path());
     assert_eq!(again.params(again.first), 5);
     again.end();
+}
+
+// An activation scheduled on a singleton that stops before its apply point
+// is pending on the start after it, and applies at the instant the PATCH
+// answered.
+#[test]
+fn a_scheduled_connection_outlives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let domain = tempfile::tempdir().unwrap();
+    let later = json!({"mode": "activate_scheduled_relative", "requested_time": "5:0"});
+    let off = json!({"master_enable": false, "activation": later});
+    let first = run(dir.path());
+    let (c, port) = connect(first.path.clone(), domain.path());
+    let staged = format!("/x-nmos/connection/v1.2/single/senders/{}/staged", port.id);
+    let routes = routes(vec![port], Arc::new(c));
+    let deadline = Instant::now() + STUCK;
+    let doc = loop {
+        let answer = routes("PATCH", &staged, off.to_string().as_bytes());
+        let doc: Value = serde_json::from_slice(&answer.body).unwrap();
+        // Until the leader enabled the command's digest.
+        if !matches!(answer.status, 409 | 503) {
+            break (answer.status, doc);
+        }
+        assert!(Instant::now() < deadline, "{doc}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(doc.0, 202, "{}", doc.1);
+    first.end();
+
+    let again = run(dir.path());
+    let (c, port) = connect(again.path.clone(), domain.path());
+    let state = c.state(&port);
+    let at = state.pending.expect("pending").1;
+    let written = format!("{}:{}", at / 1_000_000_000, at % 1_000_000_000);
+    assert_eq!(doc.1["activation"]["activation_time"], written);
+    assert!(state.active.is_none() && tai_now() < at);
+    let active = loop {
+        match c.state(&port).active {
+            Some(active) => break active,
+            None => assert!(Instant::now() < deadline, "not applied"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(tai_now() >= at);
+    assert_eq!((&active.0["master_enable"], active.2), (&json!(false), at));
+    // The lane writes the output up to that tick and not from it on.
+    let tick = Harness.first_index_from(rate(), at);
+    assert_eq!([tick - 1, tick].map(|k| again.out.at(k)), [true, false]);
+
+    // The reducer is past the next activation a second before the clock is:
+    // until then the one in force is the active one.
+    let later = json!({"mode": "activate_scheduled_relative", "requested_time": "2:0"});
+    let on = json!({"master_enable": true, "activation": later});
+    let (status, doc) = again.patched(&c, &port, on);
+    assert_eq!(status, 202, "{doc}");
+    let next = c.state(&port).pending.expect("pending").1;
+    while tai_now() < next + 200_000_000 {
+        let before = tai_now();
+        let active = c.state(&port).active.expect("active").2;
+        let after = tai_now();
+        if after < next {
+            assert_eq!(active, at, "{} ns before the next", next - after);
+        } else if before >= next {
+            assert_eq!(active, next);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    again.end();
+}
+
+/// The receiver `in`, reading a flow.
+fn receiver() -> Port {
+    Port {
+        role: Role::Receiver,
+        id: "0a3dd688-81d2-5503-9247-ac8c75580665".into(),
+        command: RECEIVER.into(),
+        flow: Some("3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5c".into()),
+    }
+}
+
+// An input switched off and on again. The reducer runs a second ahead of the
+// clock, so until the second activation applies the observer still sees the
+// input closed: that says nothing of the flow it reads from there, which
+// stays live. The floor of a flow it committed raises the margin,
+// at most to its ceiling.
+#[test]
+fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let domain = tempfile::tempdir().unwrap();
+    let run = run(dir.path());
+    let (c, _) = connect(run.path.clone(), domain.path());
+    let port = receiver();
+    let see = |route, readable: bool| {
+        *run.seen.lock().unwrap() = vec![Seen {
+            def: readable.then(|| r#"{"id": "a", "format": "b"}"#.into()),
+            history_ns: 1_000_000_000,
+            readable,
+            route,
+            mismatch: None,
+        }];
+    };
+    see(0, true);
+    let deadline = Instant::now() + STUCK;
+    let ahead = || Harness.first_index_from(rate(), tai_now() + 900_000_000);
+    while run.margins.at(ahead()) != Some(FLOOR) {
+        assert!(Instant::now() < deadline, "the margin was not raised");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let switch = |on: bool| {
+        let now = json!({"mode": "activate_immediate"});
+        let body = json!({"master_enable": on, "activation": now});
+        let (status, doc) = run.patched(&c, &port, body);
+        assert_eq!(status, 200, "{doc}");
+        let live = run.live.timeline().lock().unwrap();
+        let active = &live.observed().connections[RECEIVER].active;
+        let at = active.last().unwrap().0;
+        // The answer says that the connection is in use.
+        assert!(tai_now() >= at, "answered {} ns early", at - tai_now());
+        at
+    };
+    let wait = |at: u64| {
+        while tai_now() < at {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let off = switch(false);
+    wait(off);
+    see(off, false);
+    std::thread::sleep(Duration::from_millis(500));
+    std::thread::scope(|s| {
+        let sent = s.spawn(|| switch(true));
+        let on = loop {
+            let live = run.live.timeline().lock().unwrap();
+            let last = live.observed().connections[RECEIVER].active.last().cloned();
+            drop(live);
+            if let Some((at, _)) = last.filter(|(at, _)| *at > off) {
+                break at;
+            }
+            assert!(Instant::now() < deadline, "not activated");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(tai_now() < on, "the reducer runs ahead of the clock");
+        let down = |until: u64| {
+            while tai_now() < until {
+                let live = run.live.timeline().lock().unwrap();
+                let entered = live.observed().live.get(&0).cloned().unwrap_or_default();
+                drop(live);
+                assert!(
+                    !entered.iter().any(|&(a, live)| a >= on && !live),
+                    "entered as failed: {entered:?} after {on}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        down(on);
+        see(on, true);
+        down(on + 1_500_000_000);
+        assert_eq!(sent.join().unwrap(), on);
+    });
+    // The command API lists the port's commands no more than it takes them.
+    let (status, listed) = request(run.api, "GET", "/api/v1/commands", "", "");
+    assert_eq!(status, 200, "{listed}");
+    assert!(!listed.to_string().contains("mfdk.is05"), "{listed}");
+    run.end();
+}
+
+// The definition of a flow present in the domain is checked before the
+// PATCH enters the log: another format, and a rate the input cannot read,
+// answer 400. The field rate counts for interlaced video, and a flow not
+// there is taken.
+#[test]
+fn a_flow_the_receiver_cannot_read_answers_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let domain = tempfile::tempdir().unwrap();
+    let run = run(dir.path());
+    let (c, _) = connect(run.path.clone(), domain.path());
+    let port = receiver();
+    let flow = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5d";
+    let video = |numerator: u32, denominator: u32, mode: &str| {
+        json!({
+            "format": "urn:x-nmos:format:video", "media_type": "video/v210",
+            "frame_width": 64, "frame_height": 4, "interlace_mode": mode,
+            "grain_rate": {"numerator": numerator, "denominator": denominator},
+        })
+    };
+    let audio = json!({
+        "format": "urn:x-nmos:format:audio", "media_type": "audio/float32",
+        "sample_rate": {"numerator": 48000},
+    });
+    let mut late = video(50, 1, "progressive");
+    late["tags"] = json!({"late": []});
+    let at = domain.path().join(format!("{flow}.mxl-flow"));
+    std::fs::create_dir(&at).unwrap();
+    for (def, status, names) in [
+        (late, 400, "margin_ceiling"),
+        (audio, 400, "caps"),
+        (video(25, 1, "progressive"), 400, "grain_rate"),
+        (video(60000, 1001, "progressive"), 400, "grain_rate"),
+        (video(50, 1, "interlaced_tff"), 400, "grain_rate"),
+        (video(50, 1, "progressive"), 200, ""),
+        (video(25, 1, "interlaced_tff"), 200, ""),
+    ] {
+        std::fs::write(at.join("flow_def.json"), def.to_string()).unwrap();
+        let params = json!([{"mxl_flow_id": flow}]);
+        let (answer, doc) = run.patched(&c, &port, json!({"transport_params": params}));
+        assert_eq!(answer, status, "{def}: {doc}");
+        assert!(doc.to_string().contains(names), "{doc}");
+    }
+    run.end();
 }
 
 // A singleton serving IS-12 enables the IS-12 write in its journal: a
@@ -419,7 +678,7 @@ fn post(api: std::net::SocketAddr, name: &str, body: &str) -> (u16, Value) {
     let key = format!("idempotency-key: {:x}\r\n", tai_now());
     let deadline = Instant::now() + STUCK;
     loop {
-        let (status, record) = keyed(api, &path, body, &key);
+        let (status, record) = request(api, "POST", &path, body, &key);
         if record["retryable"] != true {
             return (status, record);
         }

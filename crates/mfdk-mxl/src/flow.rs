@@ -443,6 +443,40 @@ pub fn check_scan(essence: &Essence, rate: Rate) -> Result<(), Mismatch> {
     }
 }
 
+/// Checks the grain rate the definition `def` of a discrete flow gives, the
+/// field rate for interlaced video as libmxl runs the flow, against the
+/// domain's `rate`, as [`check_input`] does once the flow is open. A
+/// definition without one passes.
+///
+/// ```
+/// use mfdk_mxl::flow::check_grain_rate;
+/// use mfdk_time::Rate;
+/// let def = r#"{"grain_rate": {"numerator": 25},
+///     "interlace_mode": "interlaced_tff"}"#;
+/// assert!(check_grain_rate(def, Rate::new(50, 1).unwrap()).is_ok());
+/// assert!(check_grain_rate(def, Rate::new(25, 1).unwrap()).is_err());
+/// ```
+pub fn check_grain_rate(def: &str, rate: Rate) -> Result<(), Mismatch> {
+    let def: Value = serde_json::from_str(def).unwrap_or_default();
+    let Some(frames) = def["grain_rate"]["numerator"].as_i64() else {
+        return Ok(());
+    };
+    let per = def["grain_rate"]
+        .get("denominator")
+        .map_or(Some(1), Value::as_i64);
+    let mode = def["interlace_mode"].as_str().unwrap_or_default();
+    let grains = frames.saturating_mul(1 + i64::from(mode.starts_with("interlaced")));
+    let found = per.and_then(|d| Rate::new(grains, d));
+    if found.is_some_and(|r| r.same_as(rate)) {
+        return Ok(());
+    }
+    Err(Mismatch {
+        field: "grain_rate",
+        expected: format!("{}/{}", rate.numerator(), rate.denominator()),
+        found: format!("{grains}/{}", per.unwrap_or_default()),
+    })
+}
+
 /// The sample rate of the audio flow whose definition is `def`, IS-04's
 /// `sample_rate`, whose denominator defaults to 1.
 ///

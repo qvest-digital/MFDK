@@ -1,4 +1,4 @@
-# NMOS IS-04 and IS-12
+# NMOS IS-04, IS-05 and IS-12
 
 A function with IS-04 on (`d.nmos(Nmos::on())`) appears in NMOS as one
 instance: every engine serves its resources on the IS-04 v1.3 Node API,
@@ -67,6 +67,131 @@ id. OPTIONS answers 200, as a browser's preflight needs, and every answer
 allows any origin. A PUT of an existing Receiver's deprecated `target`
 answers 501; any other method 405. An error carries the NMOS body
 `{"code", "error", "debug"}`.
+
+## Connection API
+
+With IS-05 declared (`nmos.is05`, on by default) and the command API
+listening (`MFDK_API_LISTEN`), the same listener serves the IS-05 v1.2
+Connection API at `/x-nmos/connection/v1.2/` for every sender and
+receiver, with the MXL transport parameters `mxl_flow_id` and
+`mxl_domain_id`. The Device lists it as an
+`urn:x-nmos:control:sr-ctrl/v1.2` control at the registrar's address.
+
+| endpoint | answer |
+| --- | --- |
+| `constraints` | a sender: its output flow and the domain; a receiver: the domain, any flow |
+| `staged`, `active` | from the replicated state, the same on every replica |
+| `transporttype` | `urn:x-nmos:transport:mxl` |
+| `transportfile` | 404: MXL has none |
+| `bulk/senders`, `bulk/receivers` | POST, one code per port; 400 for a body that names a port twice |
+
+**It takes no credentials.** Whoever reaches the NMOS port can switch
+outputs off and route inputs elsewhere, a page of any web origin included,
+also where the command API asks for a sign-in. Declare `nmos.is05`
+false, or limit who reaches the port with the chart's
+`networkPolicy.nmosFrom`.
+
+Every PATCH that changed something, or still can, leaves one
+[audit record](../reference/http-api.md#audit) per port. A refused one
+leaves an `nmos.write_refused` event instead, under the event rate limit,
+whose `count` is the refusals since the one before it. An engine takes 256
+connections at once, then 20 a second, and answers 503 past that; a cancel
+is not counted. So no client can fill the log.
+
+A port starts with the flow configured for it, enabled when it has one.
+The domain id is the `id` of the domain's `domain_def.json`, read again
+every 10 s while it cannot be. Until it is read the process is not ready
+and logs `nmos.domain_unread` once. The agent that manages a node's
+domain writes that file; the chart writes one into a domain that is the
+pod's own `emptyDir`.
+
+```text
+PATCH staged
+  -> no object, or no valid activation        400
+  -> an activation pending on the port        423, but mode null cancels it,
+                                              200 whatever is staged
+  -> schema and constraints                   400
+  -> receiver left enabled: a flow in the     400 (an absent flow passes)
+     domain that its caps refuse, at a rate
+     it cannot read, or past margin_ceiling
+  -> activation: "auto" resolved, or          500
+  -> the port's IS-05 command to the log      503 with no leader in 2 s,
+                                              before every engine takes it,
+                                              or past the write rate
+       no activation                          200, staged at commit
+       immediate                              200 once its instant passed,
+                                              500 while its fate is unknown
+       scheduled, absolute or relative        202
+       over 24 h ahead                        400
+```
+
+`margin_ceiling`: the write lateness a flow publishes in its MXL
+definition sets the margin its reader needs. A set raises its margin to
+that only within its raise allowance, so a flow that needs more is
+refused with the margin needed and the write lateness the set's outputs
+publish. A flow that publishes none is admitted. So is one whose
+definition is not in the domain on the replica that took the PATCH: the
+lateness its IS-04 Flow carries is not looked up at a registry.
+
+Each PATCH is a command `mfdk.is05.<sender|receiver>.<port>` in the log.
+It is taken only here: the command API neither lists nor accepts it. A
+relative time counts from the receipt, one instant for all ports of a
+bulk, and is absolute from there on. The immediate activations of a bulk
+are sent together but are commands of their own, so they can apply at
+different ticks. An activation, immediate or scheduled, locks its port on
+every replica until it applies. A scheduled activation is restamped or voided
+`activation_late` like any scheduled command.
+
+Every replica stages a PATCH's parameters at its commit and makes an
+activation's parameters active at its apply point, which
+`activation_time` names. From the first tick that starts there:
+
+| active | input | output |
+| --- | --- | --- |
+| `master_enable` true and a flow | reads that flow | is written |
+| `master_enable` false, or no flow id | reads nothing and renders its fill | computes its ticks and writes none of them |
+
+```mermaid
+sequenceDiagram
+    participant L as log
+    participant R as reducer
+    participant O as opener thread
+    participant T as tick thread
+    L->>R: activation committed, apply point A
+    R->>O: the new flow, ahead of A
+    O->>T: its reader, beside the one in use
+    R->>T: change at the first tick from A on
+    T->>T: swap the reader and the flow id
+    T->>O: hand the old reader back
+```
+
+A flow absent at A is a failed read and rendered as the input's fill
+until it is there. A flow of the format in use switches without a missed
+tick when its reader opened in time. One of another format fails its
+reads until the set commits its definition, and is refused where the
+input or an output that follows it cannot take it. The input counts as
+live at A whatever was seen of the flow before. A process that starts
+later starts on the flows then active.
+
+Until the tick the opener looks at the new flow every 100 ms, so one
+created again meanwhile is opened anew and read as it is then. A flow of
+another kind or rate than the input reads, which the PATCH could not see
+yet, opens no reader: its reads fail and the reason is logged.
+
+`/delivering` says `disabled` of an output that is switched off, which
+does not make the process unready. No replica has content of it to
+compare, so one that joins a set whose hashed outputs are all off takes
+its place, as with outputs at identity L2, once it computed a whole unit.
+
+In IS-04 the port's `subscription.active` is its active `master_enable`.
+A receiver names its `sender_id` only while active; a sender's
+`receiver_id` is always null, as IS-04 keeps it for a sender that pushes
+to one receiver. The versions of the Device, senders and receivers rise
+to the activation's apply point.
+
+An activation applied at a tick that `process` or `derive` faults on is
+voided with the tick's other commands: every replica goes back to the
+connection before it.
 
 ## Registration
 
@@ -201,7 +326,8 @@ When the set stops (`stop` or `all departing`), it attempts a DELETE
 at every current registry after the last step completes. A roll keeps
 the Node registered. A stopped singleton leaves its Node to expire.
 
-Snapshot format 10 requires a [fresh set](../guides/upgrade.md#a-running-set).
+The changed configuration hash requires a
+[fresh set](../guides/upgrade.md#a-running-set).
 
 ## IS-12 device model
 

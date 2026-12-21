@@ -1167,6 +1167,7 @@ mod tests {
             input,
             state,
             flow,
+            route: None,
         };
         let absent = InputState::Absent;
         let live = InputState::Live;
@@ -1248,6 +1249,7 @@ mod tests {
                 input: 1,
                 state,
                 flow: Some(Flow::Unjudged),
+                route: None,
             };
             let log = Script {
                 changes: vec![unjudged],
@@ -1278,6 +1280,7 @@ mod tests {
                     digest: 8,
                     black: vec![],
                 }),
+                route: None,
             };
             let log = Script {
                 changes: vec![committed],

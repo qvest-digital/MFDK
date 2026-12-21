@@ -22,8 +22,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write as _};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ use tungstenite::{Error, Message};
 
 use mfdk_obs::ops::Takeover;
 
-use crate::{Ids, models};
+use crate::{Ids, Writes, models};
 
 /// Where the control protocol is served, on the Node API's listener.
 pub const PATH: &str = "/x-nmos/ncp/v1.0";
@@ -54,12 +54,6 @@ const IDLE: Duration = Duration::from_secs(30);
 /// The most characters a string property takes, which each object names
 /// in its `runtimePropertyConstraints`.
 pub const MAX_CHARACTERS: usize = 128;
-
-/// The writes the model takes at once, one of each property of a large
-/// model, and then each second, whatever sessions they come from. Each
-/// costs an entry of the log and an audit record.
-const WRITES: u32 = 256;
-const WRITES_PER_SECOND: u32 = 20;
 
 const BLOCK: &[u32] = &[1, 1];
 const WORKER: &[u32] = &[1, 2];
@@ -131,8 +125,7 @@ pub struct Device {
     manufacturer: Value,
     product: Value,
     serial: String,
-    /// The writes it takes now, and when that was counted.
-    room: Mutex<(f64, Instant)>,
+    writes: Writes,
 }
 
 type Answer = Result<Value, (u16, String)>;
@@ -212,7 +205,7 @@ impl Device {
             product: json!({"name": function, "key": function, "revisionLevel": revision,
                             "brandName": null, "uuid": null, "description": null}),
             serial: ids.id(&["device"]),
-            room: Mutex::new((f64::from(WRITES), Instant::now())),
+            writes: Writes::default(),
         }
     }
 
@@ -566,17 +559,6 @@ impl Device {
         }
     }
 
-    /// Whether a write stays within [`WRITES_PER_SECOND`], counting it.
-    fn takes_write(&self) -> bool {
-        let mut room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
-        let (left, at) = *room;
-        let refill = at.elapsed().as_secs_f64() * f64::from(WRITES_PER_SECOND);
-        let left = (left + refill).min(f64::from(WRITES));
-        let takes = left >= 1.0;
-        *room = (if takes { left - 1.0 } else { left }, Instant::now());
-        takes
-    }
-
     /// The result of command `c`. With `full` it carries no value: the
     /// answer has no room for one.
     fn command(&self, c: &Value, link: &dyn Link, full: bool) -> Value {
@@ -586,7 +568,7 @@ impl Device {
         let oid = oid.try_into().unwrap_or(0);
         let values = link.values();
         let call = match self.invoke(oid, method, &c["arguments"], &values) {
-            Ok(Call::Write(_)) if !self.takes_write() => {
+            Ok(Call::Write(_)) if !self.writes.take() => {
                 fail(NOT_READY, "too many writes, try again in a second")
             }
             call => call,
@@ -775,6 +757,9 @@ fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    use crate::{WRITES, WRITES_PER_SECOND};
 
     fn ids() -> Ids {
         Ids {

@@ -66,6 +66,8 @@ pub struct Start<'a> {
     pub config_hash: [u8; 32],
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,
+    /// The IS-05 commands of the NMOS ports.
+    pub is05: Vec<String>,
     pub authenticate: mfdk_api::Authenticate,
     /// The function's own UI, with its policy.
     pub ui: Option<(mfdk_describe::describe::Ui, Option<String>)>,
@@ -86,6 +88,8 @@ pub struct Single {
     pub recorded: Option<Recorded>,
     journal: Journal,
     liveness: Liveness,
+    /// Per input, its IS-05 command.
+    receivers: Vec<String>,
     leader: Option<Leader>,
     contact: Contact,
     calls: mpsc::Receiver<CommandCall>,
@@ -109,6 +113,8 @@ pub struct Single {
     runtime: Option<Runtime>,
     /// Where the command API listens, with `MFDK_API_LISTEN` set.
     pub api: Option<std::net::SocketAddr>,
+    /// The command API's backend, with `MFDK_API_LISTEN` set.
+    pub path: Option<api::Path>,
 }
 
 /// What [`Single::caught`] takes from the tick thread and the lane.
@@ -126,7 +132,7 @@ struct Side {
 
 /// Binds the journal in `dir` to the config hash `hash`: written once, then
 /// checked at every start.
-fn bind(dir: &std::path::Path, hash: &[u8; 32]) -> Result<(), Exit> {
+pub(crate) fn bind(dir: &std::path::Path, hash: &[u8; 32]) -> Result<(), Exit> {
     let file = dir.join("config");
     let io = |e: std::io::Error| Exit::error(format!("journal config {}: {e}", file.display()));
     std::fs::create_dir_all(dir).map_err(io)?;
@@ -161,8 +167,15 @@ impl Single {
         let dir =
             PathBuf::from(var("MFDK_STORE").ok_or_else(|| Exit::refused("MFDK_STORE is not set"))?);
         let component = &start.descriptor["components"][0];
-        let known = crate::replica::command_digests(start.descriptor);
-        let decls = api::decls(component);
+        let mut known = crate::replica::command_digests(start.descriptor);
+        let mut decls = api::decls(component);
+        let receivers = (start.fixed.inputs.iter())
+            .map(|(name, _)| crate::routes::command("receiver", name))
+            .collect();
+        for name in &start.is05 {
+            known.insert(name.clone(), mfdk_replica::entry::is05_digest(name));
+            decls.insert(name.clone(), crate::nmos::is05_decl(name));
+        }
         let mut commands = Commands::new(known.clone(), start.config_hash, decls.clone());
         commands.follow(start.followed.clone());
         bind(&dir, &start.config_hash)?;
@@ -206,6 +219,7 @@ impl Single {
             applied: Arc::new(AtomicU64::new(journal.last())),
             journal,
             liveness: Liveness::new(start.tau),
+            receivers,
             leader: None,
             contact: Contact::alone(me, start.timing),
             calls,
@@ -220,6 +234,7 @@ impl Single {
             side: None,
             runtime: None,
             api: None,
+            path: None,
         };
         if let Some(addr) = var("MFDK_API_LISTEN") {
             single.serve(&addr, &start, &var)?;
@@ -264,6 +279,7 @@ impl Single {
         )
         .map(Arc::new)
         .map_err(Exit::refused)?;
+        self.path = Some(served.path(runtime.handle().clone()));
         self.is12 = Some(served.is12_submit(runtime.handle().clone()));
         served.spawn(&runtime, listener, api);
         self.runtime = Some(runtime);
@@ -368,16 +384,23 @@ impl Single {
     /// Appends and applies the observations of `seen`, taken at `now`, to
     /// apply at `start`: `InputLiveness` once an input's readability held
     /// against its state for the hold, `InputFlow` and `InputHistory` as a
-    /// set of one engine enters them.
+    /// set of one engine enters them. What was seen under another route than
+    /// the input reads by at `start` says nothing of it there.
     pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) -> Result<(), Exit> {
         let bodies: Vec<Body> = {
             let commands = self.commands.get();
             let observed = commands.observed();
+            let there = |input: u16| {
+                let command = self.receivers.get(usize::from(input));
+                let route = command.and_then(|c| crate::routes::route_at(observed, c, start));
+                route.map_or(0, |r| r.at) == seen[usize::from(input)].route
+            };
             let mut bodies: Vec<Body> = (0..)
                 .zip(seen)
                 .filter_map(|(input, s)| {
                     let live = observed.live_at(input, start);
-                    let live = self.liveness.observe(input, live, Some(s.readable), now)?;
+                    let vote = there(input).then_some(s.readable);
+                    let live = self.liveness.observe(input, live, vote, now)?;
                     Some(Body::InputLiveness {
                         input,
                         live,
@@ -385,7 +408,8 @@ impl Single {
                     })
                 })
                 .collect();
-            let records: Vec<_> = records(seen).into_iter().map(|r| (0, r)).collect();
+            let records = records(seen).into_iter().filter(|r| there(r.input));
+            let records: Vec<_> = records.map(|r| (0, r)).collect();
             let own = |input, digest| own(seen, input, digest);
             bodies.extend(observed.input_entries(&records, 1, own, start));
             bodies

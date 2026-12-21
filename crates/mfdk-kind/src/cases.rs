@@ -633,52 +633,19 @@ pub fn nms_001(run: &Run) -> Outcome {
             "http://{}:8010/x-nmos/query/v1.3/nodes",
             svc["spec"]["clusterIP"].as_str().unwrap_or_default()
         );
-        let node = format!("{}-control-plane", run.cluster.name);
-        // The status and body of a GET from a node; Err when none came.
-        let get = |url: &str| -> Result<(u16, Value), String> {
-            let args = [
-                "exec",
-                &node,
-                "curl",
-                "-sS",
-                "--max-time",
-                "5",
-                "-w",
-                "\n%{http_code}",
-                url,
-            ];
-            let out =
-                cluster::run("docker", &args).map_err(|Infra(why)| format!("{url}: {why}"))?;
-            let (body, code) = out.trim_end().rsplit_once('\n').unwrap_or(("", out.trim()));
-            Ok((
-                code.parse().unwrap_or(0),
-                serde_json::from_str(body).unwrap_or_default(),
-            ))
-        };
+        let get = |url: &str| request(run.cluster, "GET", url, "");
         // The Node API at `ip` answers with the Node `id`.
         let answers =
             |ip: &str, id: &str| match get(&format!("http://{ip}:8081/x-nmos/node/v1.3/self")) {
                 Ok((200, n)) if n["id"] == id => Ok(()),
                 other => Err(format!("the Node API at {ip} answered {other:?}")),
             };
-        let (engines, _) = pods(run.cluster, rel)?;
-        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-        // The engines' pods as they run: name, uid and address.
-        let running = || -> Result<Vec<EnginePod>, Infra> {
-            let all = run.cluster.get(&["-n", ns, "get", "pods"])?;
-            let all = all["items"].as_array().into_iter().flatten();
-            let engine = all.filter(|p| engines.contains(&name(p)));
-            Ok(engine
-                .map(|p| {
-                    (
-                        name(p),
-                        text(&p["metadata"]["uid"]),
-                        text(&p["status"]["podIP"]),
-                    )
-                })
-                .collect())
+        // The engines' pods as they run.
+        let running = || engine_pods(run.cluster, rel);
+        let host = |n: &Value| {
+            let host = n["api"]["endpoints"][0]["host"].as_str();
+            host.unwrap_or_default().to_owned()
         };
-        let host = |n: &Value| text(&n["api"]["endpoints"][0]["host"]);
         let mut next = Instant::now();
         let (id, registrar) = loop {
             let nodes = get(&query);
@@ -760,6 +727,188 @@ pub fn nms_001(run: &Run) -> Outcome {
             thread::sleep(next.saturating_duration_since(Instant::now()));
         }
     })
+}
+
+/// MFDK-NMS-002: with IS-05 on and a sender, in the first replicated mode
+/// the profile offers, a sender is switched off through one engine at a
+/// time ahead, and that engine's pod is deleted. Its replacement is Ready
+/// before that time, and every engine then names the same pending
+/// activation. After it every engine shows the sender off since the same
+/// instant and withholds its writes, each with the same sender and flow
+/// ids. The pod is deleted again and its replacement turns Ready with the
+/// sender off. Switched on again, the release is ready. A function without an
+/// IS-05 sender or a replicated mode passes without an install.
+pub fn nms_002(run: &Run) -> Outcome {
+    // Past the replacement of a pod: its start, join and readiness.
+    const AHEAD: Duration = Duration::from_secs(180);
+    let expected = "a sender switched off at one instant on every engine, the engine that took the request replaced before it, under one sender and flow id, and on again";
+    let mode = Mode::offered(run.descriptor)
+        .into_iter()
+        .find(|m| *m != Mode::Singleton);
+    let Some(mode) = mode.filter(|_| connects(run.descriptor)) else {
+        return Outcome::pass(NMS_002, expected);
+    };
+    installed(run, NMS_002, expected, mode, run.chart, |rel| {
+        let ns = &rel.namespace;
+        if let Err(why) = ready(run, rel)? {
+            return Ok(Err(why));
+        }
+        // One read of every engine: the first sender and its connection.
+        let look = |what: &str,
+                    ok: &dyn Fn(&Value) -> bool|
+         -> Result<Result<Vec<Value>, String>, Infra> {
+            let by = Instant::now() + ADVANCE_WITHIN;
+            loop {
+                let mut seen = Vec::new();
+                for (pod, _, ip) in engine_pods(run.cluster, rel)? {
+                    seen.push(match connection(run.cluster, &ip) {
+                        Ok(c) => c,
+                        Err(why) => json!({"pod": pod, "unread": why}),
+                    });
+                }
+                if !seen.is_empty() && seen.iter().all(|c| ok(c) && *c == seen[0]) {
+                    return Ok(Ok(seen));
+                }
+                if Instant::now() >= by {
+                    return Ok(Err(format!("{what}, not on every engine alike: {seen:?}")));
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+        };
+        let on = |c: &Value| c["active"]["master_enable"] == true;
+        let before = match look("a sender switched on", &on)? {
+            Ok(seen) => seen[0].clone(),
+            Err(why) => return Ok(Err(why)),
+        };
+        let patch = |ip: &str, body: Value| {
+            let id = before["sender"].as_str().unwrap_or_default();
+            let url = format!("http://{ip}:8081/x-nmos/connection/v1.2/single/senders/{id}/staged");
+            request(run.cluster, "PATCH", &url, &body.to_string())
+        };
+        let engines = engine_pods(run.cluster, rel)?;
+        let Some((pod, _, ip)) = engines.first() else {
+            return Ok(Err("the release runs no engine".into()));
+        };
+        let later = json!({
+            "mode": "activate_scheduled_relative",
+            "requested_time": format!("{}:0", AHEAD.as_secs()),
+        });
+        let sent = Instant::now();
+        let at = match patch(ip, json!({"master_enable": false, "activation": later})) {
+            Ok((202, doc)) => doc["activation"]["activation_time"].clone(),
+            other => return Ok(Err(format!("{pod} answered the PATCH {other:?}"))),
+        };
+        let uid = delete(run.cluster, ns, pod)?;
+        if let Err(why) = replaced(run.cluster, ns, pod, &uid)? {
+            return Ok(Err(why));
+        }
+        let pending = |c: &Value| on(c) && c["staged"]["activation"]["activation_time"] == at;
+        if let Err(why) = look(&format!("switched on and off at {at}"), &pending)? {
+            return if sent.elapsed() < AHEAD {
+                Ok(Err(why))
+            } else {
+                Err(Infra(format!(
+                    "{pod} replaced only past the activation: {why}"
+                )))
+            };
+        }
+        thread::sleep(AHEAD.saturating_sub(sent.elapsed()));
+        let off = |c: &Value| {
+            c["active"]["master_enable"] == false
+                && c["active"]["activation"]["activation_time"] == at
+                && c["flow"] == before["flow"]
+                && c["subscribed"] == false
+        };
+        if let Err(why) = look(&format!("switched off at {at}"), &off)? {
+            return Ok(Err(why));
+        }
+        let mut last = Value::Null;
+        for (pod, _, ip) in engine_pods(run.cluster, rel)? {
+            match page(run.cluster, ns, &pod, "delivering")? {
+                Ok(p)
+                    if p["outputs"]
+                        .as_array()
+                        .is_some_and(|o| o.iter().any(|o| o["disabled"] == true)) => {}
+                other => return Ok(Err(format!("{pod} delivers {other:?}"))),
+            }
+            last = json!(ip);
+        }
+        // With no output written, a pod started again still turns Ready.
+        let uid = delete(run.cluster, ns, pod)?;
+        if let Err(why) = replaced(run.cluster, ns, pod, &uid)? {
+            return Ok(Err(format!("while switched off: {why}")));
+        }
+        if let Err(why) = look(&format!("still off since {at}"), &off)? {
+            return Ok(Err(why));
+        }
+        let now = json!({"master_enable": true, "activation": {"mode": "activate_immediate"}});
+        match patch(last.as_str().unwrap_or_default(), now) {
+            Ok((200, _)) => {}
+            other => return Ok(Err(format!("switching it on answered {other:?}"))),
+        }
+        let again = |c: &Value| on(c) && c["subscribed"] == true && c["flow"] == before["flow"];
+        if let Err(why) = look("switched on again", &again)? {
+            return Ok(Err(why));
+        }
+        ready(run, rel)
+    })
+}
+
+/// The first sender of the engine at `ip` as its NMOS listener serves it:
+/// its id, flow id and subscription, and its staged and active connection.
+fn connection(cluster: &Cluster, ip: &str) -> Result<Value, String> {
+    let get = |path: &str| {
+        let url = format!("http://{ip}:8081/x-nmos/{path}");
+        match request(cluster, "GET", &url, "")? {
+            (200, body) => Ok(body),
+            other => Err(format!("{url} answered {other:?}")),
+        }
+    };
+    let sender = get("node/v1.3/senders/")?[0].take();
+    let id = sender["id"].as_str().ok_or("no sender")?;
+    let single = format!("connection/v1.2/single/senders/{id}");
+    Ok(json!({
+        "sender": id,
+        "flow": sender["flow_id"],
+        "subscribed": sender["subscription"]["active"],
+        "staged": get(&format!("{single}/staged"))?,
+        "active": get(&format!("{single}/active"))?,
+    }))
+}
+
+/// The status and body of a request from a node; Err when none came.
+fn request(cluster: &Cluster, method: &str, url: &str, body: &str) -> Result<(u16, Value), String> {
+    let node = format!("{}-control-plane", cluster.name);
+    let mut args = vec!["exec", &node, "curl", "-sS", "--max-time", "5"];
+    args.extend(["-w", "\n%{http_code}", "-X", method]);
+    if !body.is_empty() {
+        args.extend(["-H", "Content-Type: application/json", "-d", body]);
+    }
+    args.push(url);
+    let out = cluster::run("docker", &args).map_err(|Infra(why)| format!("{url}: {why}"))?;
+    let (body, code) = out.trim_end().rsplit_once('\n').unwrap_or(("", out.trim()));
+    Ok((
+        code.parse().unwrap_or(0),
+        serde_json::from_str(body).unwrap_or_default(),
+    ))
+}
+
+/// The release's engine pods as they run: name, uid and address.
+fn engine_pods(cluster: &Cluster, rel: &Release) -> Result<Vec<EnginePod>, Infra> {
+    let (engines, _) = pods(cluster, rel)?;
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let all = cluster.get(&["-n", &rel.namespace, "get", "pods"])?;
+    let all = all["items"].as_array().into_iter().flatten();
+    let engine = all.filter(|p| engines.contains(&name(p)));
+    Ok(engine
+        .map(|p| {
+            (
+                name(p),
+                text(&p["metadata"]["uid"]),
+                text(&p["status"]["podIP"]),
+            )
+        })
+        .collect())
 }
 
 /// Whether the witness `pod` holds a committed timing.
@@ -1239,6 +1388,11 @@ mod tests {
         assert_eq!(selected(&d), ids);
         d["parameters"] = json!({});
         d["components"][0]["profile"] = json!({"values":["lockstep"]});
+        assert_eq!(
+            selected(&d),
+            [KND_001, RED_009, CFG_004, RED_001, NMS_001, NMS_002]
+        );
+        d["nmos"]["is05"] = json!(false);
         assert_eq!(selected(&d), [KND_001, RED_009, CFG_004, RED_001, NMS_001]);
         d["nmos"]["is04"] = json!(false);
         assert_eq!(selected(&d), [KND_001, RED_009, CFG_004, RED_001]);

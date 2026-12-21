@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MAX_STATE, MS, STUCK, Set, TIMING, all_commit, decide, decide_at,
-    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, SENDER, STUCK, Set, TIMING, all_commit, connect, decide,
+    decide_at, decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
+use mfdk_nmos::connection::{Backend, State, patch};
 use mfdk_replica::NodeId;
 use mfdk_replica::contact::PERIOD;
 use mfdk_replica::depart::{Api, Class, Step};
@@ -3628,6 +3629,201 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
             assert_eq!((status, &record["status"]), (200, &json!("cancelled")));
         }
     });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A connection staged through one replica is every replica's. A scheduled
+// activation answers 202 and locks the port everywhere until another
+// replica cancels it. An immediate one answers 200 once it applied, and
+// each replica then shows it active from the same instant. With a majority
+// gone no replica leads, and a PATCH answers 503.
+#[test]
+fn a_connection_patched_on_one_replica_is_every_replicas() {
+    let mut set = Set::new(3, false);
+    set.is05 = vec![SENDER.into()];
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let domain = tempfile::TempDir::new().unwrap();
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    leading(&replicas, || {
+        committing(&mut fences, &mut tick);
+        let lead = leader(&replicas);
+        let at = |k: usize| connect(replicas[(lead + k) % 3].path.clone(), domain.path());
+        // Ticks commit and each timeline is taken up to now while the PATCH
+        // waits, as a lane and a reducer do. One refused before every
+        // engine enabled the command is sent again.
+        let mut patched = |k: usize, body: Value| {
+            let deadline = Instant::now() + STUCK;
+            loop {
+                let ((c, port), body) = (at(k), body.clone());
+                let sent =
+                    std::thread::spawn(move || patch(&port, &c, &body, tai_now(), &mut false));
+                while !sent.is_finished() {
+                    committing(&mut fences, &mut tick);
+                    for r in &replicas {
+                        let mut c = r.commands.timeline().lock().unwrap();
+                        c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
+                    }
+                }
+                match sent.join().unwrap() {
+                    Err((409 | 503, why)) => assert!(Instant::now() < deadline, "{why}"),
+                    answer => return answer,
+                }
+            }
+        };
+        // Every replica shows what `ok` takes, soon after one answered.
+        let all = |what: &str, ok: &dyn Fn(State) -> bool| {
+            let deadline = Instant::now() + STUCK;
+            for k in 0..3 {
+                let (c, port) = at(k);
+                while !ok(c.state(&port)) {
+                    assert!(Instant::now() < deadline, "replica {k}: {what}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+
+        let later = json!({"mode": "activate_scheduled_relative", "requested_time": "60:0"});
+        let off = json!({"master_enable": false, "activation": later});
+        let (status, doc) = patched(1, off).unwrap();
+        assert_eq!(status, 202, "{doc}");
+        assert!(doc["activation"]["activation_time"].is_string(), "{doc}");
+        all("pending", &|s| s.pending.is_some() && s.active.is_none());
+        let (status, why) = patched(2, json!({"master_enable": false})).unwrap_err();
+        assert_eq!(status, 423, "{why}");
+        let (status, doc) = patched(2, json!({"activation": {"mode": null}})).unwrap();
+        assert_eq!(status, 200, "{doc}");
+        all("cancelled", &|s| s.pending.is_none() && s.active.is_none());
+
+        let off = json!({"master_enable": false, "activation": {"mode": "activate_immediate"}});
+        let (status, doc) = patched(1, off).unwrap();
+        assert_eq!(status, 200, "{doc}");
+        all("active", &|s| {
+            s.active.is_some_and(|(params, _, at)| {
+                let from = format!("{}:{}", at / 1_000_000_000, at % 1_000_000_000);
+                params["master_enable"] == false && doc["activation"]["activation_time"] == from
+            })
+        });
+    });
+
+    // No replica writes the output, so a voter that withdrew, as one started
+    // again does, has no unit to resume on and records none: it resumes once
+    // it computed one whole.
+    for (_, decider, _) in &mut fences {
+        decider.senders(vec![SENDER.into()]);
+    }
+    let s = (0..3)
+        .find(|&k| !named_first(&fences[k], replicas[k].id))
+        .unwrap();
+    fences[s].2.with(|c, _| c.withdraw(0));
+    let resumed = (0..50).any(|_| {
+        tick += 1;
+        let start = tai_now() + 20 * MS;
+        let end = start + 20 * MS;
+        let times = Times {
+            start,
+            end,
+            due: end,
+            earliest: end,
+            bound: end + TIMING.d,
+            withhold: end + TIMING.d + TIMING.w,
+        };
+        decide_at(&mut fences, tick, times, [0; 3]);
+        fences[s].2.with(|c, _| c.withdrawn().is_none())
+    });
+    assert!(resumed, "still withdrawn after 50 ticks");
+    let last = replicas.pop().unwrap();
+    for r in replicas {
+        r.stop();
+    }
+    let (c, port) = connect(last.path.clone(), domain.path());
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let answer = patch(
+            &port,
+            &c,
+            &json!({"master_enable": true}),
+            tai_now(),
+            &mut false,
+        );
+        if matches!(answer, Err((503, _))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{answer:?}");
+    }
+    last.stop();
+}
+
+// The leader is lost between the PATCH that schedules an activation and its
+// apply point: both replicas left apply it at the instant answered.
+#[test]
+fn a_scheduled_connection_applies_though_its_leader_is_lost() {
+    let mut set = Set::new(3, false);
+    set.is05 = vec![SENDER.into()];
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let domain = tempfile::TempDir::new().unwrap();
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    let later = json!({"mode": "activate_scheduled_relative", "requested_time": "5:0"});
+    let off = json!({"master_enable": false, "activation": later});
+    let mut lead = 0;
+    let mut written = Value::Null;
+    leading(&replicas, || {
+        committing(&mut fences, &mut tick);
+        lead = leader(&replicas);
+        let (c, port) = connect(replicas[lead].path.clone(), domain.path());
+        let deadline = Instant::now() + STUCK;
+        written = loop {
+            match patch(&port, &c, &off, tai_now(), &mut false) {
+                Err((409 | 503, why)) => assert!(Instant::now() < deadline, "{why}"),
+                answer => {
+                    let (status, doc) = answer.unwrap();
+                    assert_eq!(status, 202, "{doc}");
+                    break doc["activation"]["activation_time"].clone();
+                }
+            }
+            committing(&mut fences, &mut tick);
+        };
+        // Committed, so on a majority; each follower applies it soon after.
+        for r in &replicas {
+            let (c, port) = connect(r.path.clone(), domain.path());
+            while c.state(&port).pending.is_none() {
+                assert!(Instant::now() < deadline, "{} has none pending", r.id);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    drop(fences);
+    replicas.remove(lead).stop();
+    let deadline = Instant::now() + STUCK;
+    for r in &replicas {
+        let (c, port) = connect(r.path.clone(), domain.path());
+        assert!(
+            c.state(&port).active.is_none(),
+            "lost after the apply point"
+        );
+        let (params, _, at) = loop {
+            let mut commands = r.commands.timeline().lock().unwrap();
+            commands.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
+            drop(commands);
+            if let Some(active) = c.state(&port).active {
+                break active;
+            }
+            assert!(Instant::now() < deadline, "{} did not apply it", r.id);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let from = format!("{}:{}", at / 1_000_000_000, at % 1_000_000_000);
+        assert_eq!(
+            (&params["master_enable"], written.as_str()),
+            (&json!(false), Some(&*from))
+        );
+    }
+    // The two elect a leader.
+    leader(&replicas);
     for r in replicas {
         r.stop();
     }

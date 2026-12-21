@@ -671,6 +671,8 @@ pub struct Observed {
     /// records it or a second registrar is named, which may succeed one
     /// that registered without recording it, so it heartbeats first.
     pub registered: Option<Vec<(String, String, String)>>,
+    /// What IS-05 commands made of each NMOS port, by command name.
+    pub connections: BTreeMap<String, Connection>,
     /// The IS-12 property values written, by the object's role path, the
     /// property's level and its index, as JSON. With `resets` they encode
     /// to at most [`PROPERTY_BYTES`].
@@ -680,6 +682,55 @@ pub struct Observed {
     pub resets: BTreeMap<Vec<String>, u64>,
 }
 
+/// How long before the tick reduced through the activation then in force is
+/// kept: past the arming window, the most a reducer runs ahead of the clock.
+const ACTIVE_NS: u64 = mfdk_time::W_ARM_NS + mfdk_time::W_ARM_NS / 2;
+
+/// What IS-05 commands made of an NMOS port: the staged parameters of the
+/// last one admitted, set at its commit, and from each apply point on the
+/// parameters and the activation of one applied there, each the JSON the
+/// command carries.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Connection {
+    pub staged: Option<String>,
+    pub active: Vec<(u64, (String, String))>,
+}
+
+/// A port's activations: each one's apply point, params and activation.
+type Active = Vec<(u64, (String, String))>;
+
+/// The activations in force and scheduled at a tick, and the liveness of
+/// each input, which an activation raises.
+pub(crate) struct Activations {
+    active: BTreeMap<String, Active>,
+    live: BTreeMap<u16, Vec<(u64, bool)>>,
+}
+
+impl Connection {
+    /// The parameters and activation in force at `t`, with their apply
+    /// point.
+    pub fn active_at(&self, t: u64) -> Option<(u64, &(String, String))> {
+        let i = self.active.partition_point(|(a, _)| *a <= t);
+        i.checked_sub(1)
+            .map(|i| (self.active[i].0, &self.active[i].1))
+    }
+}
+
+/// The parameters and the activation of an IS-05 command's arguments, and
+/// the input it connects.
+fn is05_args(args: &[u8]) -> Option<(String, serde_json::Value, Option<u16>)> {
+    let mut v: serde_json::Value = serde_json::from_slice(args).ok()?;
+    let params = v.get("params").filter(|p| p.is_object())?.to_string();
+    let input = v["input"].as_u64().and_then(|i| i.try_into().ok());
+    Some((params, v["activation"].take(), input))
+}
+
+/// Whether the IS-05 command of the arguments `args` activates what is
+/// staged, at once or later, rather than staging alone.
+pub(crate) fn activates(args: &[u8]) -> bool {
+    is05_args(args).is_some_and(|(_, a, _)| a.is_object())
+}
+
 /// A lane's build on its followed inputs: the apply point of the entry
 /// that gave the last of them a flow, and each one's flow there, in the
 /// order of the followed inputs.
@@ -687,6 +738,15 @@ pub struct Observed {
 pub struct Built {
     pub at: u64,
     pub flows: Vec<Flow>,
+}
+
+/// Whether the flow definitions `a` and `b` name two flow ids.
+fn other_id(a: &str, b: &str) -> bool {
+    let id = |def| {
+        let def: Option<serde_json::Value> = serde_json::from_str(def).ok();
+        def.and_then(|d| d["id"].as_str().map(str::to_owned))
+    };
+    a != b && id(a) != id(b)
 }
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
@@ -707,6 +767,74 @@ fn at<T>(schedule: &[(u64, T)], t: u64) -> Option<&T> {
 }
 
 impl Observed {
+    /// Stages the parameters the IS-05 command `name` carries in `args`,
+    /// at its admission. Arguments that do not decode change nothing, on
+    /// every replica alike.
+    pub fn stage(&mut self, name: &str, args: &[u8]) {
+        if let Some((params, ..)) = is05_args(args) {
+            self.connections.entry(name.into()).or_default().staged = Some(params);
+        }
+    }
+
+    /// Makes active, from `at` on, the parameters the IS-05 command `name`
+    /// carries in `args` when it asks for an activation; one that only
+    /// stages changes nothing. The `input` a receiver's arguments name is up
+    /// from `at` on: what was observed of the flow it leaves says nothing
+    /// of the one it reads from there. Returns that input, when the entry
+    /// that says so was made here.
+    pub fn activate(&mut self, name: &str, args: &[u8], at: u64) -> Option<u16> {
+        let mut raised = None;
+        if let Some((params, activation, input)) = is05_args(args).filter(|(_, a, _)| a.is_object())
+        {
+            let active = &mut self.connections.entry(name.into()).or_default().active;
+            // A restore after a fault applies it again at the same point.
+            active.retain(|(a, _)| *a != at);
+            keep(active, at, (params, activation.to_string()));
+            let live = input.and_then(|i| self.live.get_mut(&i));
+            // An observation that applies there stands, whichever of the
+            // two a replica applies first.
+            if let Some(live) = live.filter(|l| l.iter().all(|(a, _)| *a != at)) {
+                keep(live, at, true);
+                raised = input;
+            }
+        }
+        raised
+    }
+
+    /// What [`Observed::activate`] writes, to undo it by.
+    pub(crate) fn activations(&self) -> Activations {
+        let active = |(name, c): (&String, &Connection)| (name.clone(), c.active.clone());
+        Activations {
+            active: self.connections.iter().map(active).collect(),
+            live: self.live.clone(),
+        }
+    }
+
+    /// Undoes every activation since `before` was taken, which raised the
+    /// inputs `raised` at their apply points: a fault voided them. What was
+    /// staged and observed since stays, as neither follows from them.
+    pub(crate) fn undo(&mut self, mut before: Activations, raised: &[(u16, u64)]) {
+        for (name, c) in &mut self.connections {
+            c.active = before.active.remove(name).unwrap_or_default();
+        }
+        for (input, at) in raised {
+            let live = self.live.entry(*input).or_default();
+            if let Some(i) = live.iter().position(|e| *e == (*at, true)) {
+                live.remove(i);
+            }
+        }
+        // Those from before that were pruned meanwhile are in force again.
+        for (input, earlier) in before.live {
+            let live = self.live.entry(input).or_default();
+            let since = std::mem::replace(live, earlier);
+            for (at, on) in since {
+                if !live.contains(&(at, on)) {
+                    keep(live, at, on);
+                }
+            }
+        }
+    }
+
     /// Applies the IS-12 write in `args` of an entry stamped `e_ns`, and
     /// says whether it changed what is held. A write past [`VALUE_BYTES`]
     /// or [`PROPERTY_BYTES`] is refused with its code and changes nothing.
@@ -885,7 +1013,9 @@ impl Observed {
     /// - `InputFlow` where a strict majority of the counted engines reads a
     ///   flow other than the one in force at `apply_ns`. `own` gives the
     ///   leader's definition of an input when its own flow has the digest
-    ///   asked for; without it the entry carries the digest alone.
+    ///   asked for; without it the entry carries the digest alone. A flow
+    ///   of the same digest is entered again when `own` gives one of
+    ///   another id than the one in force, whose write lateness can differ.
     ///
     /// Each engine votes once per input: records of one engine that name
     /// two flows count for neither. A value scheduled past `apply_ns` is
@@ -927,7 +1057,14 @@ impl Observed {
             }
             let digests: Vec<u64> = of().filter_map(|(_, d)| *d).collect();
             let last = self.flow_at(input, apply_ns);
-            let changed = |d: &u64| last.is_none_or(|f| f.digest != *d);
+            let changed = |d: &u64| {
+                last.is_none_or(|f| {
+                    f.digest != *d
+                        || (f.definition.as_deref()).is_some_and(|old| {
+                            own(input, *d).is_some_and(|new| other_id(old, &new))
+                        })
+                })
+            };
             if let Some(digest) = majority(&digests, engines).filter(changed) {
                 entries.push(Body::InputFlow {
                     input,
@@ -1098,6 +1235,10 @@ impl Observed {
         for s in self.history.values_mut() {
             prune(s, through);
         }
+        for c in self.connections.values_mut() {
+            // Served by the clock, which a singleton reduces ahead of.
+            prune(&mut c.active, through.saturating_sub(ACTIVE_NS));
+        }
         let flow = &self.flow;
         self.entered.retain(|_, (input, at, digest, _)| {
             let kept = |(a, f): &(u64, Flow)| a == at && f.digest == *digest;
@@ -1109,6 +1250,19 @@ impl Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A restore after a fault applies an activation again at its apply
+    // point: the port holds it once, as a replica that never faulted does.
+    #[test]
+    fn an_activation_applied_again_at_its_point_is_kept_once() {
+        let mut o = Observed::default();
+        let args = br#"{"params":{},"activation":{"mode":"m"},"input":0}"#;
+        o.activate("p", args, 5);
+        let once = o.clone();
+        o.activate("p", args, 5);
+        assert_eq!(o.connections["p"].active.len(), 1);
+        assert_eq!(o.connections, once.connections);
+    }
 
     const TAU: u64 = 20 * MS;
     const FLOOR: Requirement = Requirement {
@@ -1770,6 +1924,47 @@ mod tests {
         };
         assert_eq!(o.join_history(0, [(2, window), (1, window)]), Err(short));
         assert_eq!(o.join_history(0, [(2, window), (3, window)]), Ok(65 * MS));
+    }
+
+    // An activation brings its input up at its apply point, as what was
+    // seen of the flow it leaves says nothing of the next; an observation
+    // that applies at that very point stands, in whichever order a replica
+    // applies the two. An input never seen down gets no entry.
+    #[test]
+    fn an_activation_brings_its_input_up_unless_seen_down_there() {
+        let args = br#"{"params": {}, "activation": {"mode": "x"}, "input": 3}"#;
+        let down = |apply_ns| Body::InputLiveness {
+            input: 3,
+            live: false,
+            apply_ns,
+        };
+        let mut o = Observed::default();
+        o.activate("mfdk.is05.receiver.in", args, 50);
+        assert!(o.live.is_empty());
+        o.apply(&down(100));
+        o.activate("mfdk.is05.receiver.in", args, 200);
+        assert!(!o.live_at(3, 199) && o.live_at(3, 200));
+        let mut other = o.clone();
+        o.apply(&down(300));
+        o.activate("mfdk.is05.receiver.in", args, 300);
+        other.activate("mfdk.is05.receiver.in", args, 300);
+        other.apply(&down(300));
+        assert!(!o.live_at(3, 300) && !other.live_at(3, 300));
+    }
+
+    // A flow of the digest in force is entered again once the leader reads
+    // one of another id, as its write lateness can differ, and not for a
+    // definition that differs in anything else.
+    #[test]
+    fn a_flow_of_the_same_digest_and_another_id_is_entered_again() {
+        let records = [(1, record(1, 140 * MS, 7))];
+        let mut o = Observed::default();
+        o.apply(&history(1, 140 * MS));
+        o.apply(&flow(1, 7, Some(r#"{"id": "a"}"#), 0));
+        let entries = |def: &str| o.input_entries(&records, 1, |_, _| Some(def.into()), 9);
+        assert_eq!(entries(r#"{"id": "a", "label": "x"}"#), []);
+        let b = r#"{"id": "b"}"#;
+        assert_eq!(entries(b), [flow(1, 7, Some(b), 9)]);
     }
 
     // Three engines counted: input 1's flow 7 is read by two, a majority,

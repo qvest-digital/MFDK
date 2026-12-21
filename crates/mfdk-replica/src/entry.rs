@@ -35,6 +35,21 @@ pub type CommandDigest = [u8; 32];
 /// target applies after it, and is refused `too_late` otherwise.
 pub const CANCEL: &str = "mfdk.cancel";
 
+/// The prefix of the framework commands that carry an IS-05 PATCH of one
+/// NMOS port, `mfdk.is05.sender.<port>` or `mfdk.is05.receiver.<port>`,
+/// with JSON arguments `{"params": {..}, "activation": {..} | null}`: the
+/// port's staged parameters, resolved by the receiving replica, and the
+/// activation as the request wrote it. No declared command can take the
+/// name, since a declared name holds no `.`. Each is enabled under
+/// [`is05_digest`] like a declared command, so a build without IS-05
+/// refuses its entries.
+pub const IS05: &str = "mfdk.is05.";
+
+/// The digest the IS-05 command `name` is enabled under.
+pub fn is05_digest(name: &str) -> CommandDigest {
+    Sha256::digest(format!("mfdk.is05/v1\0{name}")).into()
+}
+
 /// The name of the framework command that writes the IS-12 device model,
 /// with an [`Is12`] in postcard as its arguments. It is admitted under
 /// [`is12_digest`], which a build announces only with IS-12 on, so a set

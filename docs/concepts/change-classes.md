@@ -41,6 +41,11 @@ flowchart LR
   key, so a `roll` change would leave peers with different input
   capabilities.
 
+Ports have no declared class: adding, removing, renaming or reordering an
+input or output, or a member of a family, is `breaking`. The log and the
+replicas' reports name a port by its index, so the port names in order
+enter the config hash.
+
 ## The sweep
 
 `Component::plan` computes the capabilities of each input declared

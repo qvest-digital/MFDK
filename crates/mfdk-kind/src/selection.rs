@@ -31,6 +31,7 @@ impl Mode {
     }
 }
 pub const NMS_001: &str = "MFDK-NMS-001";
+pub const NMS_002: &str = "MFDK-NMS-002";
 pub const KND_001: &str = "MFDK-KND-001";
 pub const RED_009: &str = "MFDK-RED-009";
 pub const RED_001: &str = "MFDK-RED-001";
@@ -48,11 +49,22 @@ pub fn eligible(descriptor: &Value, id: &str) -> bool {
         KND_001 | RED_009 | CFG_004 => true,
         RED_001 => replicated,
         NMS_001 => replicated && descriptor["nmos"]["is04"] == true,
+        NMS_002 => replicated && connects(descriptor),
         RED_007 => modes.contains(&Mode::TwoPlusWitness),
         CFG_003 => replicated && breaking_change(descriptor).is_some(),
         CFG_005 => writes_ahead(descriptor),
         _ => false,
     }
+}
+
+/// Whether the function of `descriptor` serves the Connection API for a
+/// sender.
+pub fn connects(descriptor: &Value) -> bool {
+    let nmos = &descriptor["nmos"];
+    let outputs = descriptor["components"][0]["outputs"].as_array();
+    nmos["is04"] == true
+        && nmos["is05"] == true
+        && outputs.is_some_and(|o| o.iter().any(|o| o["nmos"] == "sender"))
 }
 
 /// Whether MFDK-CFG-005 installs the function of `descriptor`: it offers
@@ -84,6 +96,6 @@ pub fn breaking_change(descriptor: &Value) -> Option<(String, Value)> {
     })
 }
 
-pub const CASES: [&str; 8] = [
-    KND_001, RED_009, CFG_004, RED_001, RED_007, CFG_003, CFG_005, NMS_001,
+pub const CASES: [&str; 9] = [
+    KND_001, RED_009, CFG_004, RED_001, RED_007, CFG_003, CFG_005, NMS_001, NMS_002,
 ];

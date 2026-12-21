@@ -5,6 +5,8 @@
 //!
 //! ```text
 //! observed at T(k), per input:
+//!   IS-05 activation in force routes it ------------> Change { route }
+//!   routed to no flow -------------------------------> Filled(fill)
 //!   InputFlow in force -> judge(digest, carried, own) -> refused: Absent
 //!   InputHistory in force below the reader's need ----> Absent
 //!   InputLiveness down ------------------------------> Filled(fill)
@@ -21,13 +23,14 @@ use mfdk_obs::log::{self, events};
 use mfdk_replica::observe::{Observed, RESYNC_NS};
 use mfdk_rt::accept::{Judged, Refusal, judge};
 use mfdk_rt::lane::InputSpec;
-use mfdk_rt::params::{Change, Flow};
+use mfdk_rt::params::{Change, Flow, Route};
 use mfdk_rt::schedule::Schedule;
 use mfdk_time::IndexMath;
 use serde_json::json;
 
 use crate::arrivals::{Seen, span_ns};
 use crate::exit::Exit;
+use crate::routes;
 
 /// What a reader of an input needs of its flow's readable history
 /// besides the input's own terms: the margin M in force, the declared
@@ -112,6 +115,12 @@ pub struct InputChanges {
     /// Per input, whether its history in force was below its need.
     short: Vec<bool>,
     pending: VecDeque<Change>,
+    /// Per input, its IS-05 command, what it reads at the last tick, and
+    /// what the opener was told last.
+    commands: Vec<String>,
+    routes: Vec<Route>,
+    announced: Vec<Route>,
+    announcements: VecDeque<(usize, Route)>,
 }
 
 impl InputChanges {
@@ -119,12 +128,22 @@ impl InputChanges {
     /// flow, as the lane starts them.
     pub fn new(specs: Vec<InputSpec>) -> Self {
         let last = vec![(InputState::Live, None); specs.len()];
+        let command = |s: &InputSpec| routes::command("receiver", &s.name);
+        let configured = |s: &InputSpec| Route {
+            at: 0,
+            flow: Some(s.flow.clone()),
+        };
+        let routes: Vec<Route> = specs.iter().map(configured).collect();
         InputChanges {
             replaying: false,
             last,
             judged: vec![None; specs.len()],
             followed: vec![Vec::new(); specs.len()],
             short: vec![false; specs.len()],
+            commands: specs.iter().map(command).collect(),
+            announced: routes.clone(),
+            routes,
+            announcements: VecDeque::new(),
             specs,
             pending: VecDeque::new(),
         }
@@ -133,8 +152,57 @@ impl InputChanges {
     pub(crate) fn replay(&self) -> Self {
         let mut copy = Self::new(self.specs.clone());
         copy.follow(self.followed.clone());
+        copy.routes = self.routes.clone();
         copy.replaying = true;
         copy
+    }
+
+    /// The inputs as the lane starts them at `start`: each on the flow the
+    /// activation in force there routes it to, an empty id for none.
+    pub fn start(&mut self, observed: &Observed, start: u64) -> Vec<InputSpec> {
+        let mut specs = self.specs.clone();
+        for (i, spec) in specs.iter_mut().enumerate() {
+            if let Some(route) = routes::route_at(observed, &self.commands[i], start) {
+                spec.flow = route.flow.clone().unwrap_or_default();
+                self.routes[i].flow = route.flow;
+                self.announced[i] = self.routes[i].clone();
+            }
+        }
+        specs
+    }
+
+    /// Queues for the opener the flow of each activation `pending`, the
+    /// commands committed and not applied as `(apply point, name, arguments)`, so it is
+    /// open at its tick. An activation cancelled since is superseded by the
+    /// route in force.
+    pub fn announce<'e>(&mut self, pending: impl Iterator<Item = (u64, &'e str, &'e [u8])>) {
+        let mut wanted = self.routes.clone();
+        for (at, name, args) in pending {
+            let input = self.commands.iter().position(|c| c == name);
+            if let Some(i) = input
+                && let Some(route) = routes::activates(at, args)
+                && route.flow != self.routes[i].flow
+            {
+                wanted[i] = route;
+            }
+        }
+        for (i, route) in wanted.into_iter().enumerate() {
+            if route != self.announced[i] {
+                self.announcements.push_back((i, route.clone()));
+                self.announced[i] = route;
+            }
+        }
+    }
+
+    /// The route to announce next, taken by
+    /// [`InputChanges::announced`].
+    pub fn announcement(&self) -> Option<&(usize, Route)> {
+        self.announcements.front()
+    }
+
+    /// The route [`InputChanges::announcement`] gave is announced.
+    pub fn announced(&mut self) {
+        self.announcements.pop_front();
     }
 
     pub(crate) fn pop(&mut self) -> Option<Change> {
@@ -180,7 +248,9 @@ impl InputChanges {
     /// digest is committed. An input whose history in force is below what
     /// its reader needs at `fit` is refused too, alike on every replica
     /// from the committed history and flow, and logged once each time it
-    /// becomes so. Returns the refusals of the judgments made.
+    /// becomes so. An activation that routes an input to another flow, or to
+    /// none, changes it at the first tick from its apply point on. Returns
+    /// the refusals of the judgments made.
     pub fn at(
         &mut self,
         observed: &Observed,
@@ -192,6 +262,17 @@ impl InputChanges {
         let mut refusals = Vec::new();
         for (i, spec) in self.specs.iter().enumerate() {
             let Ok(input) = u16::try_from(i) else { break };
+            let route = routes::route_at(observed, &self.commands[i], start);
+            let route = route.unwrap_or_else(|| Route {
+                at: start,
+                flow: Some(spec.flow.clone()),
+            });
+            // One to the flow it reads already changes nothing.
+            let route = (route.flow != self.routes[i].flow).then(|| {
+                self.routes[i] = route.clone();
+                route
+            });
+            let closed = self.routes[i].flow.is_none();
             let committed = observed.flow_at(input, start);
             let kept = |(d, j): &(u64, Judged)| {
                 committed.is_some_and(|f| f.digest == *d) && j.flow != Flow::Unjudged
@@ -229,16 +310,17 @@ impl InputChanges {
             }
             self.short[i] = short.is_some();
             let state = match (
+                closed,
                 judged.is_some_and(|j| j.refused.is_some()) || short.is_some(),
                 observed.live_at(input, start),
             ) {
-                (true, _) => InputState::Absent,
-                (false, false) => InputState::Filled(spec.fill),
-                (false, true) => InputState::Live,
+                (true, ..) | (_, false, false) => InputState::Filled(spec.fill),
+                (_, true, _) => InputState::Absent,
+                (_, false, true) => InputState::Live,
             };
             let flow = judged.map(|j| j.flow.clone());
             let (last_state, last_flow) = &mut self.last[i];
-            if state == *last_state && flow == *last_flow {
+            if state == *last_state && flow == *last_flow && route.is_none() {
                 continue;
             }
             if !self.replaying
@@ -251,6 +333,7 @@ impl InputChanges {
                 input: i,
                 state,
                 flow: flow.clone().filter(|f| last_flow.as_ref() != Some(f)),
+                route,
             });
             (*last_state, *last_flow) = (state, flow);
         }
@@ -488,11 +571,99 @@ mod tests {
             input: 0,
             state,
             flow: None,
+            route: None,
         };
         assert_eq!(at(2, 100), [change(2, InputState::Filled(Fill::Black))]);
         assert_eq!(at(3, 200), []);
         assert_eq!(at(4, 300), [change(4, InputState::Live)]);
         assert_eq!(at(5, 400), []);
+    }
+
+    /// The arguments that activate an input's `enable` and flow `id`.
+    fn args(enable: bool, id: &str) -> Vec<u8> {
+        let params = json!({"master_enable": enable, "transport_params": [{"mxl_flow_id": id}]});
+        let activation = json!({"mode": "activate_immediate"});
+        let args = json!({"params": params, "activation": activation, "input": 0});
+        args.to_string().into()
+    }
+
+    // An activation routes its input at the first tick from its apply
+    // point on, one that names the flow in use changes nothing, and one
+    // that disables the input closes it to its fill. Enabled again it is
+    // live at that activation's tick, though the set saw the input down
+    // while it was closed.
+    #[test]
+    fn an_activation_routes_its_input_at_its_tick() {
+        let rx = "mfdk.is05.receiver.in";
+        let configured = spec("in").flow;
+        let mut observed = Observed::default();
+        observed.activate(rx, &args(true, &configured), 100);
+        observed.activate(rx, &args(true, "b"), 200);
+        observed.activate(rx, &args(false, "b"), 300);
+        observed.apply(&Body::InputLiveness {
+            input: 0,
+            live: false,
+            apply_ns: 350,
+        });
+        observed.activate(rx, &args(true, "b"), 500);
+        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut at = |k, start| {
+            inputs.at(&observed, (k, start), &[None], takes, Fit::default());
+            let change = changes(&mut inputs);
+            change.into_iter().map(|c| (c.state, c.route)).next()
+        };
+        let to = |at, flow: Option<&str>| {
+            let flow = flow.map(str::to_owned);
+            Some(Route { at, flow })
+        };
+        assert_eq!(at(1, 100), None, "the flow in use");
+        assert_eq!(at(2, 199), None);
+        assert_eq!(at(3, 210), Some((InputState::Live, to(200, Some("b")))));
+        let fill = InputState::Filled(Fill::Black);
+        assert_eq!(at(4, 300), Some((fill, to(300, None))));
+        assert_eq!(at(5, 400), None);
+        assert_eq!(at(6, 500), Some((InputState::Live, to(500, Some("b")))));
+        // A process that starts later starts on the flow then in force.
+        let mut late = InputChanges::new(vec![spec("in")]);
+        assert_eq!(late.start(&observed, 250)[0].flow, "b");
+        late.at(&observed, (1, 250), &[None], takes, Fit::default());
+        assert_eq!(changes(&mut late), []);
+        assert_eq!(late.start(&observed, 310)[0].flow, "");
+    }
+
+    // The opener is told the flow of a pending activation once, before it
+    // applies; a cancel takes it back with the route in force, and one
+    // that only stages, or keeps the flow, is not told.
+    #[test]
+    fn a_pending_activation_is_announced_and_a_cancelled_one_taken_back() {
+        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut told = |pending: Option<&[u8]>| {
+            inputs.announce(
+                pending
+                    .map(|a| (900, "mfdk.is05.receiver.in", a))
+                    .into_iter(),
+            );
+            let told = inputs.announcement().cloned();
+            inputs.announced();
+            told
+        };
+        let to = |at, flow: String| {
+            (
+                0,
+                Route {
+                    at,
+                    flow: Some(flow),
+                },
+            )
+        };
+        let staged = br#"{"params": {}, "activation": null}"#;
+        assert_eq!(told(Some(staged)), None);
+        assert_eq!(told(Some(&args(true, &spec("in").flow))), None);
+        let next = args(true, "b");
+        assert_eq!(told(Some(&next)), Some(to(900, "b".into())));
+        assert_eq!(told(Some(&next)), None);
+        assert_eq!(told(None), Some(to(0, spec("in").flow)));
+        assert_eq!(told(None), None);
     }
 
     // A committed flow is judged once on the definition the entry carries
@@ -532,6 +703,7 @@ mod tests {
             input,
             state,
             flow: Some(flow),
+            route: None,
         };
         assert_eq!(
             changes(&mut inputs),
@@ -594,6 +766,7 @@ mod tests {
             input: 0,
             state: InputState::Absent,
             flow: Some(judged(d).flow),
+            route: None,
         };
         assert_eq!(
             at(1, Some(&d48)),
@@ -787,6 +960,7 @@ mod tests {
             input: 0,
             state,
             flow,
+            route: None,
         };
         // 69 ms needed at M = 20 ms, 59 ms at M = 10 ms.
         let live = InputState::Live;

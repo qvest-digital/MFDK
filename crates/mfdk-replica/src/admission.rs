@@ -46,9 +46,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::Error;
 use crate::decide::covers;
 use crate::entry::{
-    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, IS12, Stamp, When, size,
+    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, IS05, IS12, Stamp, When, size,
 };
-use crate::observe::{PROPERTY_BYTES, VALUE_BYTES};
+use crate::observe::{PROPERTY_BYTES, VALUE_BYTES, activates};
 use crate::timeline::{CommandRecord, Fate, Slot};
 
 /// How long, in stamping-floor time, a dedup record is kept.
@@ -477,10 +477,11 @@ impl Admission {
                 out.push((envelope.id, Admitted::Locked { by, at: at.0 }));
                 continue;
             }
-            // Scheduled, it locks until P passes its apply point.
-            let lock = (decl.is_some_and(|d| d.lock)
-                && matches!(envelope.requested, When::Absolute(_))
-                && stamp.apply_at >= self.floor)
+            // Scheduled, it locks until P passes its apply point, and an
+            // IS-05 activation also when it is immediate.
+            let locks = matches!(envelope.requested, When::Absolute(_))
+                || (envelope.name.starts_with(IS05) && activates(&envelope.args));
+            let lock = (decl.is_some_and(|d| d.lock) && locks && stamp.apply_at >= self.floor)
                 .then(|| (envelope.id, keys.to_vec()));
             // An IS-12 write applies at its commit and is never pending.
             if stamp.apply_at >= self.e && envelope.name != IS12 {
@@ -1065,6 +1066,42 @@ pub(crate) mod tests {
         let later = commands(10 * S, vec![(named(1, "cut", Some(at)), at)]);
         a.admit(2, &later, &NONE).unwrap();
         assert!(!a.holds_lock(&(at, 2, 0)));
+    }
+
+    // An immediate IS-05 activation locks its port until it applies, on
+    // every replica alike; a PATCH that stages alone does not.
+    #[test]
+    fn an_immediate_is05_activation_locks_and_staging_does_not() {
+        let name = format!("{IS05}sender.out");
+        let port = crate::entry::Decl {
+            keys: vec![name.clone()],
+            lock: true,
+            ..Default::default()
+        };
+        let d = Decls::from([(name.clone(), port)]);
+        let mut a = Admission::default();
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(vec![(name.clone(), [1; 32])]),
+        };
+        a.admit(1, &enable, &d).unwrap();
+        let patch = |id: u8, activation: &str| {
+            let mut e = named(id, &name, None);
+            e.args = format!(r#"{{"params":{{}},"activation":{activation}}}"#).into_bytes();
+            e
+        };
+        let staged = commands(10 * S, vec![(patch(1, "null"), 11 * S)]);
+        assert_eq!(a.admit(2, &staged, &d).unwrap()[0].1, Admitted::Yes);
+        let now = r#"{"mode":"activate_immediate"}"#;
+        let active = commands(10 * S, vec![(patch(2, now), 11 * S)]);
+        assert_eq!(a.admit(3, &active, &d).unwrap()[0].1, Admitted::Yes);
+        let again = commands(10 * S, vec![(patch(3, "null"), 11 * S)]);
+        let locked = Admitted::Locked {
+            by: CommandId([2; 16]),
+            at: 11 * S,
+        };
+        assert_eq!(a.admit(4, &again, &d).unwrap()[0].1, locked);
     }
 
     // A restamp moves the lock with its command, a void clears it.

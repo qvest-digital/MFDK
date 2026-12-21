@@ -111,6 +111,25 @@ pub struct Booked {
     pub entry: usize,
 }
 
+/// Adds this instance's ports, in the order the config hash takes them, to
+/// a refusal over that hash, which alone does not say that a release moved
+/// one.
+pub(crate) fn name_ports(mut exit: crate::Exit, ports: &str) -> crate::Exit {
+    if exit.code == crate::exit::REFUSED && exit.message.contains("another config hash") {
+        exit.message += &format!("; this instance's ports in order: {ports}");
+    }
+    exit
+}
+
+/// The names of `inputs` and `outputs`, in order.
+pub(crate) fn port_names(inputs: &[Booked], outputs: &[Booked]) -> String {
+    let names = |ports: &[Booked]| {
+        let names: Vec<&str> = ports.iter().map(|p| p.name.as_str()).collect();
+        names.join(", ")
+    };
+    format!("inputs [{}], outputs [{}]", names(inputs), names(outputs))
+}
+
 /// The extensions `F` registers in `describe`, in registration order.
 pub fn extensions<F: Component>() -> Vec<Extension> {
     let mut d = Describe::default();
@@ -455,6 +474,33 @@ fn ports(io: &Value) -> Result<(Vec<(String, String)>, Vec<(String, String)>), E
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // A release that swaps two literal inputs would read the entries of
+    // each for the other: what the release before bound is refused, and the
+    // reason names the ports in this release's order.
+    #[test]
+    fn a_release_that_swaps_two_inputs_is_refused_by_name() {
+        let release = |inputs: [&str; 2]| {
+            let ports = inputs.map(|name| json!({"name": name}));
+            let descriptor = json!({"components": [{"inputs": ports}]});
+            let ids = ["main", "aux"].map(|p| (p.to_owned(), format!("id-{p}")));
+            let (none, no) = (Families::default(), json!({}));
+            let booked = booked("input", &ports.to_vec().into(), &ids, &none.inputs).unwrap();
+            let hash = config_hash(&descriptor, &no, &no, &Value::Null, &none);
+            let hash = crate::replica::digest(&hash).unwrap();
+            (hash, port_names(&booked, &[]))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bind = |(hash, ports): (_, String)| {
+            crate::single::bind(dir.path(), &hash).map_err(|e| name_ports(e, &ports))
+        };
+        bind(release(["main", "aux"])).unwrap();
+        bind(release(["main", "aux"])).unwrap();
+        let e = bind(release(["aux", "main"])).unwrap_err();
+        assert_eq!(e.code, crate::exit::REFUSED);
+        let ports = "ports in order: inputs [aux, main], outputs []";
+        assert!(e.message.ends_with(ports), "{}", e.message);
+    }
 
     // An engine computes under the key of its descriptor, its instance's key
     // values and this core, and reports the versions it is built under. A

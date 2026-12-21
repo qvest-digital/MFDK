@@ -231,9 +231,11 @@ input's floor at its flow's rate off the tick thread, and the lane
 raises M to it, never lowers it, from the tick after the open on,
 logged as the `input.margin` event. The
 outputs' W stays at the M of the first start, which a later start
-takes from the bootstrap marker. The singleton does not measure
-its inputs' arrival or raise M from it, so an input that arrives later
-than M is filled on every tick.
+takes from the bootstrap marker. A flow committed for an input later, as
+after an [IS-05 activation](nmos.md#connection-api), raises M to its
+floor too, at the tick it applies and by at most the raise allowance. The
+singleton does not measure its inputs' arrival or raise M from it, so an
+input that arrives later than M is filled on every tick.
 
 ### Geometry from an input
 

@@ -154,11 +154,12 @@ descriptor mismatch. It tests engine replacement for replicated modes,
 witness replacement for 2 + W, a breaking upgrade for a replicated
 mode with a changeable breaking rate or flag, and write-ahead for a
 singleton with at least 20 ms available. It checks NMOS registration
-when IS-04 is on and the profile offers a replicated mode.
+when IS-04 is on and the profile offers a replicated mode, and there a
+scheduled connection when IS-05 is on and an output is a sender.
 
 The cases that install the function run in the order MFDK-RED-009,
 MFDK-CFG-004, MFDK-RED-001, MFDK-RED-007, MFDK-CFG-003, MFDK-CFG-005,
-MFDK-NMS-001, each release in a namespace `<case>-<mode>` of its own. After its case,
+MFDK-NMS-001, MFDK-NMS-002, each release in a namespace `<case>-<mode>` of its own. After its case,
 also when its install failed or was refused, the release, its pods and
 the namespace are removed, whichever of them exists, the pods without
 their grace period, so the next install finds the nodes' CPU free. An
@@ -181,6 +182,7 @@ values.
 | MFDK-CFG-004 | the function's image under a chart rendered from another build's descriptor: the engine exits 78 within 300 s, and the release is not ready |
 | MFDK-CFG-005 | where the profile offers a singleton and a domain declares a write-ahead `ahead.maxMs` of at least 20, a singleton configured with `timing.aheadMs` 20 turns ready within 300 s and its engine's `/metrics` holds `mfdk_output_write_ahead_seconds 0.02`; any other function passes it without an install |
 | MFDK-NMS-001 | with IS-04 on, in the first replicated mode the profile offers, a ready release names an NMOS registry that then starts in its namespace; within 60 s of the registry turning available it holds exactly one Node naming an engine pod (ignoring the registry's own Node), where `GET /x-nmos/node/v1.3/self` answers with that Node; within 60 s of that pod's deletion, with no answer from the registry that it lacks the Node, the Node names the address of another engine pod that ran before the deletion and still runs, and the Node API answers there. Each look counts at the time it completed; a look the registry left unanswered during the move, or until a deadline, makes the case an error rather than a pass or fail. A function with IS-04 off or no replicated mode passes it without an install |
+| MFDK-NMS-002 | with IS-05 on and a sender, in the first replicated mode the profile offers, a PATCH through one engine switches the sender off 180 s ahead and that engine's pod is deleted; its replacement turns Ready first, and every engine names the same pending activation. After it every engine shows the sender off from the same `activation_time`, with the same sender and flow ids, and `disabled` in `/delivering`, and a replacement of the pod turns Ready with the sender off; switched on again through another engine, every engine shows it on and the release is ready. Whether they stop at the same tick is not read here: the process tests read the member flows. A function without an IS-05 sender or a replicated mode passes it without an install |
 
 ## Report
 

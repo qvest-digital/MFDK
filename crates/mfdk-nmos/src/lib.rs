@@ -8,15 +8,48 @@
 //! serves the same bytes.
 
 pub mod caps;
+pub mod connection;
 pub mod device;
 pub mod discovery;
 pub mod models;
 pub mod node;
 pub mod register;
 
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
 use mfdk_mxl::flow::{Essence, FlowDef, Scan};
 use mfdk_mxl::member::uuid_v5;
 use serde_json::{Value, json};
+
+/// The writes a control API without credentials takes at once, and then
+/// each second, whoever they come from. Each costs an entry of the log and
+/// an audit record.
+const WRITES: u32 = 256;
+const WRITES_PER_SECOND: u32 = 20;
+
+/// Counts the writes an engine takes against that rate.
+#[derive(Debug)]
+pub struct Writes(Mutex<(f64, Instant)>);
+
+impl Default for Writes {
+    fn default() -> Writes {
+        Writes(Mutex::new((f64::from(WRITES), Instant::now())))
+    }
+}
+
+impl Writes {
+    /// Whether one more stays within the rate, counting it.
+    pub fn take(&self) -> bool {
+        let mut room = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (left, at) = *room;
+        let refill = at.elapsed().as_secs_f64() * f64::from(WRITES_PER_SECOND);
+        let left = (left + refill).min(f64::from(WRITES));
+        let takes = left >= 1.0;
+        *room = (if takes { left - 1.0 } else { left }, Instant::now());
+        takes
+    }
+}
 
 /// The namespace of the ids, RFC 9562's NameSpace_X500,
 /// 6ba7b814-9dad-11d1-80b4-00c04fd430c8.
@@ -86,11 +119,20 @@ pub fn canon(flow: &FlowDef) -> String {
     }
 }
 
+/// What a port's active connection says of it: whether it is enabled, and
+/// the id of the receiver or sender at its other end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Subscription {
+    pub active: bool,
+    pub peer: Option<String>,
+}
+
 /// An output port: its name and the definition of the flow it writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sender {
     pub name: String,
     pub flow: FlowDef,
+    pub subscription: Subscription,
 }
 
 /// An input port: its name, IS-04 format and the media types it takes.
@@ -101,6 +143,7 @@ pub struct Receiver {
     pub group_hint: String,
     pub read_lateness_ns: i64,
     pub offset: u64,
+    pub subscription: Subscription,
 }
 
 /// A resource type of the Node and registration APIs.
@@ -163,6 +206,8 @@ pub struct Instance {
     /// The command API's base URL and whether it requires a token, the
     /// Device's [`CONTROL`] entry; none without one.
     pub control: Option<(String, bool)>,
+    /// The Connection API is served beside the Node API.
+    pub connection: bool,
     /// The Device names the IS-12 control protocol on the Node API's
     /// listener.
     pub ncp: bool,
@@ -212,7 +257,11 @@ impl Instance {
                         "href": format!("ws://{url_host}:{}{}", self.port, device::PATH),
                     })).into_iter().chain(self.control.iter().map(|(href, authorization)| json!({
                         "type": CONTROL, "href": href, "authorization": authorization,
-                    }))).collect::<Vec<_>>(),
+                    })).chain(self.connection.then(|| json!({
+                        "type": connection::CONTROL,
+                        "href": format!("http://{url_host}:{}/x-nmos/connection/{}/", self.port, connection::API_VERSION),
+                        "authorization": false,
+                    })))).collect::<Vec<_>>(),
                 }),
             ),
         ];
@@ -250,7 +299,8 @@ impl Instance {
             sender["transport"] = json!(TRANSPORT);
             sender["manifest_href"] = Value::Null;
             sender["interface_bindings"] = json!([]);
-            sender["subscription"] = json!({"receiver_id": null, "active": false});
+            sender["subscription"] =
+                json!({"receiver_id": s.subscription.peer, "active": s.subscription.active});
             out.push((Kind::Sender, sender));
         }
         for r in &self.receivers {
@@ -262,7 +312,8 @@ impl Instance {
             receiver["tags"] = caps::receiver_tags(&r.group_hint, r.read_lateness_ns, r.offset);
             receiver["transport"] = json!(TRANSPORT);
             receiver["interface_bindings"] = json!([]);
-            receiver["subscription"] = json!({"sender_id": null, "active": false});
+            receiver["subscription"] =
+                json!({"sender_id": r.subscription.peer, "active": r.subscription.active});
             out.push((Kind::Receiver, receiver));
         }
         out
@@ -345,13 +396,19 @@ mod tests {
             senders: vec![Sender {
                 name: "program-video".into(),
                 flow: video(1920, Scan::Progressive),
+                subscription: Subscription::default(),
             }],
             receivers: vec![Receiver {
                 name: "cam-a".into(),
                 caps:caps::Constraints::resolve(&json!({"kind":"video","formats":["video/v210"],"caps":{"formats":["video/v210"]}}),None).unwrap(),
                 group_hint:"cam-a:Video".into(),read_lateness_ns:-50,offset:2,
+                subscription: Subscription {
+                    active: true,
+                    peer: Some("5fbec3b1-1b0f-417d-9059-8b94a47197ed".into()),
+                },
             }],
             control: None,
+            connection: false,
             ncp: false,
             ports_at: 1_798_761_600_000_000_007,
             registrar_at: 1_798_761_601_500_000_000,
@@ -415,6 +472,19 @@ mod tests {
                 "href": "http://mixer.production-demo:8080/api/v1",
                 "authorization": true,
             }])
+        );
+        // With IS-05, the registrar's Connection API, on the Node API's
+        // listener, is a control of its own.
+        i.connection = true;
+        let all = i.resources();
+        let device = &all.iter().find(|(k, _)| *k == Kind::Device).unwrap().1;
+        assert_eq!(
+            device["controls"][2],
+            json!({
+                "type": "urn:x-nmos:control:sr-ctrl/v1.2",
+                "href": "http://10.0.0.7:8081/x-nmos/connection/v1.2/",
+                "authorization": false,
+            })
         );
     }
 }

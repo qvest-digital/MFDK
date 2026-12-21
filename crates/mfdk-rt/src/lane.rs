@@ -25,6 +25,12 @@
 //! judge, and a black fill with nothing to render. Such a read's repeat or
 //! black fill is an empty grain on every replica.
 //!
+//! A change can also route an input to another flow ([`Route`]): from its
+//! tick on the input reads that flow, with the reader the opener opened
+//! ahead, or none until the flow is there. The change that names no flow
+//! closes the input. An output the params disable ([`Enabled`]) writes
+//! nothing of its ticks from there on, which are still computed.
+//!
 //! The computed tick waits in the pending queue for its commit: a
 //! singleton's at its earliest commit, a replica's once its fence decides.
 //! A tick the runtime withholds is committed as such at its last instant:
@@ -56,7 +62,7 @@ use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
 
 use crate::clock::{ClockSteps, Watch};
-use crate::params::{Change, Flow, Taker};
+use crate::params::{Change, Enabled, Flow, Route, Taker};
 use crate::ring::{Consumer, Producer, ring};
 use crate::schedule::{Profile, Schedule, Times};
 use crate::start::Start;
@@ -67,6 +73,9 @@ pub const POLL_NS: u64 = 500_000;
 
 /// The reports a lane keeps for the control side before it drops one.
 pub const REPORTS: usize = 1024;
+
+/// The readers an input holds opened ahead.
+const AHEAD: usize = 2;
 
 /// Why a tick was withheld.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +446,14 @@ pub(crate) struct Input<'d, 'l> {
     asked: bool,
     /// No request goes to the opener before this instant.
     next_ask: u64,
+    /// The apply point of the route the input reads by ([`Route::at`]).
+    at: u64,
+    /// The readers opened ahead, each for the route from an apply point
+    /// on, oldest first: one can be waiting for its tick while the next
+    /// is announced, so [`AHEAD`] at most.
+    ahead: VecDeque<(u64, Opened<'d, 'l>)>,
+    /// A change routed the input at the tick being computed.
+    routed: bool,
 }
 
 // SAFETY: the cells are touched only by the thread that runs the lane's
@@ -482,6 +499,9 @@ impl<'d, 'l> Input<'d, 'l> {
             flow: SetFlow::Open,
             asked: false,
             next_ask: 0,
+            at: 0,
+            ahead: VecDeque::with_capacity(AHEAD),
+            routed: false,
         }
     }
 
@@ -705,11 +725,21 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 
     /// Takes the input's committed state and flow from `change`. A
-    /// committed flow's black grain replaces a black fill's held slot;
-    /// returns what goes back, a grain no input renders, or an empty slot.
-    fn take_change(&mut self, change: Change) -> Vec<u8> {
+    /// committed flow's black grain replaces a black fill's held slot; a
+    /// route replaces the flow id and takes the old flow's reader out.
+    /// Returns what goes back: a grain no input renders, the reader and the
+    /// flow id.
+    fn take_change(&mut self, change: Change) -> [Option<Spent<'d, 'l>>; 3] {
         self.state = change.state;
-        match change.flow {
+        let (reader, flow) = match change.route {
+            None => (None, None),
+            Some(Route { at, flow }) => {
+                (self.at, self.routed, self.next_ask) = (at, true, 0);
+                let old = std::mem::replace(&mut self.spec.flow, flow.unwrap_or_default());
+                (self.detach().map(Spent::Reader), Some(Spent::Flow(old)))
+            }
+        };
+        let grain = match change.flow {
             None => Vec::new(),
             Some(Flow::Unjudged) => {
                 self.flow = SetFlow::Unjudged;
@@ -725,7 +755,40 @@ impl<'d, 'l> Input<'d, 'l> {
                     black
                 }
             }
-        }
+        };
+        [
+            (grain.capacity() > 0).then_some(Spent::Slot(grain)),
+            reader,
+            flow,
+        ]
+    }
+
+    /// Reads the head of the input for the tick over `range` of the
+    /// domain's `rate`, and prepares its view.
+    fn poll(
+        &mut self,
+        math: &impl IndexMath,
+        rate: Rate,
+        range: Range<u64>,
+    ) -> Option<Result<u64, Failure>> {
+        let spec = &self.spec;
+        let discrete = spec.format.discrete();
+        self.prepare_view(input_range(
+            math,
+            rate,
+            range,
+            spec.rate,
+            discrete,
+            spec.offset,
+        ));
+        let need = if discrete {
+            self.range.start
+        } else {
+            self.range.end
+        };
+        let head = self.reader.as_ref().map(|r| r.head());
+        self.arrived = matches!(head, Some(Ok(h)) if h != u64::MAX && h >= need);
+        head
     }
 
     #[cfg(test)]
@@ -736,24 +799,29 @@ impl<'d, 'l> Input<'d, 'l> {
 
 /// Takes the input changes in force at tick `k` from `params`, once they
 /// cover it. A committed flow's black grain replaces a black fill's held
-/// slot; what it replaces, a grain no input renders, and the grain of a
-/// change for an input the lane does not have, go back to the opener.
-fn take_changes<P>(
+/// slot, and a route its flow id and reader; what they replace, a grain no
+/// input renders, and what a change for an input the lane does not have
+/// holds, go back to the opener.
+fn take_changes<'d, 'l, P>(
     params: &mut Taker<P>,
-    inputs: &mut [Input<'_, '_>],
-    links: &mut Links<'_, '_>,
+    inputs: &mut [Input<'d, 'l>],
+    links: &mut Links<'d, 'l>,
     k: u64,
 ) {
     while let Some(change) = params.change(k) {
         let spent = match inputs.get_mut(change.input) {
             Some(input) => input.take_change(change),
-            None => match change.flow {
-                Some(Flow::Judged { black, .. }) => black,
-                _ => continue,
-            },
+            None => {
+                let grain = match change.flow {
+                    Some(Flow::Judged { black, .. }) => Some(Spent::Slot(black)),
+                    _ => None,
+                };
+                let flow = change.route.and_then(|r| r.flow).map(Spent::Flow);
+                [grain, flow, None]
+            }
         };
-        if spent.capacity() > 0 {
-            links.hand_back(Spent::Slot(spent));
+        for spent in spent.into_iter().flatten() {
+            links.hand_back(spent);
         }
     }
 }
@@ -788,7 +856,7 @@ pub(crate) struct Opened<'d, 'l> {
     /// first reads of it take no page fault.
     reader: Reader<'d, 'l>,
     /// The inode of its data file.
-    inode: u64,
+    pub(crate) inode: u64,
     /// The held slot the input's fill needs over it: room for one grain
     /// for a repeat, its black grain for black, nothing for any other.
     held: Vec<u8>,
@@ -952,6 +1020,8 @@ pub(crate) struct Writing<'d, 'l> {
     /// Another writer moved the head past the guard or behind `done`: this
     /// one writes no more.
     foreign: bool,
+    /// Whether each tick is written.
+    enabled: Enabled,
     /// The control side was told of the other writer.
     reported: bool,
     /// Where a write that cannot reach the flow lands, and where a repeat
@@ -1040,6 +1110,12 @@ impl Writing<'_, '_> {
         }
     }
 
+    /// Whether nothing of tick `k` is written: another writer took the
+    /// flow, or the output is disabled.
+    fn silent(&self, k: u64) -> bool {
+        self.foreign || !self.enabled.at(k)
+    }
+
     /// Sets the guard to the head the commit of tick `k` over `range`
     /// moves the flow to, before it is made.
     fn arm(&mut self, k: u64, range: &Range<u64>) {
@@ -1059,12 +1135,13 @@ impl Writing<'_, '_> {
     /// The grain `process` writes for tick `k`: staged or in place, or
     /// scratch when the flow cannot take it.
     fn grain(&mut self, k: u64, staged: bool) -> &mut [u8] {
+        let silent = self.silent(k);
         let n = self.opened.len() as u64;
         self.opened[(k % n) as usize] = k;
         let Writer::Grains(w) = &mut self.writer else {
             return &mut [];
         };
-        let bytes = if self.foreign {
+        let bytes = if silent {
             None
         } else if staged {
             Some(w.stage(k))
@@ -1087,7 +1164,7 @@ impl Writing<'_, '_> {
     /// to scratch, or another writer took the flow.
     fn computed(&mut self, k: u64) -> Option<&[u8]> {
         let n = self.opened.len() as u64;
-        if self.foreign || self.opened[(k % n) as usize] != k {
+        if self.silent(k) || self.opened[(k % n) as usize] != k {
             return None;
         }
         let Writer::Grains(w) = &mut self.writer else {
@@ -1110,7 +1187,7 @@ impl Writing<'_, '_> {
         block: Option<&Block>,
     ) -> Result<(), WriteError> {
         self.check_foreign();
-        if self.foreign {
+        if self.silent(k) {
             return Ok(());
         }
         self.arm(k, &range);
@@ -1137,7 +1214,7 @@ impl Writing<'_, '_> {
         fill: Option<(Fill, Events)>,
     ) -> Result<(), WriteError> {
         self.check_foreign();
-        if self.foreign {
+        if self.silent(k) {
             return Ok(());
         }
         self.arm(k, &range);
@@ -1405,14 +1482,35 @@ pub(crate) enum Answer<'d, 'l> {
 pub(crate) enum Spent<'d, 'l> {
     Reader(Reader<'d, 'l>),
     Slot(Vec<u8>),
+    /// The id of a flow an input was routed away from.
+    Flow(String),
+    /// A flow opened that the input does not read.
+    Opened(Opened<'d, 'l>),
 }
 
-/// The links to the opener thread: an input, the inode of the flow it
-/// reads and whether it holds a reader; the answer for an input; what the
-/// tick thread hands back.
+/// The opener's answer to a request, or a flow it opened ahead: the input,
+/// the apply point of the route it is for ([`Route::at`]), and the answer
+/// or the flow, `None` to drop one opened before.
+pub(crate) type Answered<'d, 'l> = (usize, u64, Answer<'d, 'l>);
+pub(crate) type Ahead<'d, 'l> = (usize, u64, Option<Opened<'d, 'l>>);
+
+/// A request to the opener.
+#[derive(Clone, Copy)]
+pub(crate) struct Request {
+    pub(crate) input: usize,
+    /// The apply point of the route the input reads by.
+    pub(crate) at: u64,
+    /// The inode of the data file it reads, 0 without a reader.
+    pub(crate) inode: u64,
+    pub(crate) held: bool,
+}
+
+/// The links to the opener thread: the requests, the answers, the flows
+/// opened ahead, and what the tick thread hands back.
 pub(crate) struct Links<'d, 'l> {
-    pub(crate) requests: Producer<(usize, u64, bool)>,
-    pub(crate) answers: Consumer<(usize, Answer<'d, 'l>)>,
+    pub(crate) requests: Producer<Request>,
+    pub(crate) answers: Consumer<Answered<'d, 'l>>,
+    pub(crate) aheads: Consumer<Ahead<'d, 'l>>,
     pub(crate) spent: Producer<Spent<'d, 'l>>,
     /// What was leaked because the spent ring was full.
     leaked: Arc<AtomicU64>,
@@ -1596,8 +1694,13 @@ impl crate::replay::History for Replayed<'_, '_, '_, '_> {
     }
 
     fn change(&mut self, change: Change) {
-        if let Some(input) = self.inputs.0.get_mut(change.input) {
+        let i = change.input;
+        if let Some(input) = self.inputs.0.get_mut(i) {
             input.take_change(change);
+            if std::mem::take(&mut input.routed) {
+                // Its digest is known before the tick's reads.
+                self.open(i);
+            }
         }
     }
 }
@@ -1651,6 +1754,10 @@ pub struct Lane<'d, 'l, P, M> {
     stall_ns: u64,
     /// The margin in force, which a pull host's clock thread follows.
     pub(crate) margin: Arc<AtomicU64>,
+    /// The margin the last open of an audio input raised a singleton to,
+    /// under which the params take it no more; 0 before. A pull host's clock
+    /// thread times by it too.
+    pub(crate) raised: Arc<AtomicU64>,
     /// Held slots and silences whose lock was refused.
     unlocked: Arc<AtomicU64>,
     /// Where `process` writes its metrics and log records.
@@ -1735,8 +1842,10 @@ pub struct OpenerEnd<'d, 'l> {
     pub(crate) inputs: Vec<InputSpec>,
     pub(crate) rate: Rate,
     pub(crate) block: u64,
-    pub(crate) requests: Consumer<(usize, u64, bool)>,
-    pub(crate) answers: Producer<(usize, Answer<'d, 'l>)>,
+    pub(crate) requests: Consumer<Request>,
+    pub(crate) answers: Producer<Answered<'d, 'l>>,
+    pub(crate) aheads: Producer<Ahead<'d, 'l>>,
+    pub(crate) routes: Consumer<(usize, Route)>,
     pub(crate) spent: Consumer<Spent<'d, 'l>>,
     pub(crate) refused: Producer<(usize, Absent)>,
     pub(crate) unlocked: Arc<AtomicU64>,
@@ -1773,7 +1882,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         schedule: Schedule<M>,
         depth: u8,
         first: u64,
-        params: Taker<P>,
+        mut params: Taker<P>,
         inputs: Vec<InputSpec>,
         outputs: Vec<OutputSpec>,
         fence: Option<Box<dyn Fence + Send>>,
@@ -1797,8 +1906,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let mut lane_outputs = Vec::with_capacity(outputs.len());
         let mut scratch = Vec::with_capacity(outputs.len());
         let mut overlong = None;
-        for (i, spec) in outputs.into_iter().enumerate() {
-            let (output, slots, longest) = output(domain, spec, depth, capacity, tick, first)?;
+        let enabled = params.outputs(outputs.len());
+        for (i, (spec, enabled)) in outputs.into_iter().zip(enabled).enumerate() {
+            let shape = (depth, capacity, tick, first);
+            let (output, slots, longest) = output(domain, spec, enabled, shape)?;
             if let Some(longest) = longest.filter(|&l| tick > l) {
                 overlong = overlong.or(Some((i, longest)));
             }
@@ -1813,9 +1924,13 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let n = lanes_inputs.len().max(1);
         let (requests, requests_rx) = ring(n);
         let (answers_tx, answers) = ring(n);
-        // An input hands back a reader, a held slot and a silence at most
-        // per answer, and one held slot per change of its committed flow.
-        let (spent, spent_rx) = ring(4 * n);
+        let (aheads_tx, aheads) = ring(n);
+        let routes = params.routes.take().unwrap_or_else(|| ring(1).1);
+        // Between two turns of the opener an input hands back at most a
+        // reader, a held slot and a silence per answer, two flows opened
+        // ahead, and per change a held slot, a reader and a flow id, and
+        // the two slots its next reader replaces.
+        let (spent, spent_rx) = ring(12 * n);
         let (refused, refused_rx) = ring(n);
         let unlocked = Arc::new(AtomicU64::new(0));
         let opener = OpenerEnd {
@@ -1825,6 +1940,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             block: tick,
             requests: requests_rx,
             answers: answers_tx,
+            aheads: aheads_tx,
+            routes,
             spent: spent_rx,
             refused,
             unlocked: unlocked.clone(),
@@ -1832,6 +1949,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let lane = Lane {
             stall_ns: tick_ns.saturating_mul(50).max(2_000_000_000),
             margin: Arc::new(AtomicU64::new(schedule.timing().margin)),
+            raised: Arc::default(),
             unlocked: unlocked.clone(),
             schedule,
             depth,
@@ -1869,6 +1987,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             links: Links {
                 requests,
                 answers,
+                aheads,
                 spent,
                 leaked: leaked.clone(),
             },
@@ -2025,6 +2144,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             && need > self.schedule.timing().margin
             && self.schedule.set_margin(need).is_ok()
         {
+            self.raised.store(need, Ordering::Release);
             self.margin.store(need, Ordering::Release);
             self.report(Report::Margin {
                 input: i,
@@ -2052,10 +2172,11 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// cover it, so that tick and every later one is due at it: a
     /// replicated set's M, from the tick its timing entry applies to. An M
     /// the timeline cannot hold (`Overflow`) leaves the lane at the M
-    /// before.
+    /// before. Each open of an audio input raises a singleton's beside the
+    /// params, which then lower it no further than there.
     pub(crate) fn follow_margin(&mut self) {
         if let Some(m) = self.params.margin(self.next) {
-            self.set_margin(m);
+            self.set_margin(m.max(self.raised.load(Ordering::Acquire)));
         }
     }
 
@@ -2170,10 +2291,32 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     }
 
     /// Takes the input states and flows in force at tick `k`, once its
-    /// params cover it.
+    /// params cover it. An input routed there takes the reader opened ahead
+    /// for the route, and its head is polled again, as [`Lane::prepare`]
+    /// polled the flow before.
     pub(crate) fn commit_inputs(&mut self, k: u64) {
         take_changes(&mut self.params, &mut self.inputs, &mut self.links, k);
+        for i in 0..self.inputs.len() {
+            let input = &mut self.inputs[i];
+            if !std::mem::take(&mut input.routed) {
+                continue;
+            }
+            while input.ahead.front().is_some_and(|(at, _)| *at < input.at) {
+                let stale = input.ahead.pop_front().map(|(_, o)| Spent::Opened(o));
+                stale.into_iter().for_each(|s| self.links.hand_back(s));
+            }
+            if input.ahead.front().is_some_and(|(at, _)| *at == input.at)
+                && let Some((_, opened)) = input.ahead.pop_front()
+            {
+                self.attach(i, opened, 0);
+            }
+            if let Some(range) = self.schedule.range(k) {
+                let (math, rate) = (self.schedule.math(), self.schedule.rate());
+                self.inputs[i].poll(math, rate, range);
+            }
+        }
     }
+
     pub(crate) fn with_tick<R>(
         &mut self,
         tick: u64,
@@ -2239,11 +2382,20 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// reader of an input whose flow was created again, which libmxl must
     /// release before it opens the new flow, and swaps in the readers the
     /// opener opened. Nothing is released on this thread: what it replaces
-    /// goes back to the opener.
+    /// goes back to the opener. A flow opened ahead waits for its route's
+    /// tick, or is read at once when that tick has passed.
     pub(crate) fn swap_readers(&mut self, now: u64) {
-        while let Some((i, answer)) = self.links.answers.pop() {
+        while let Some((i, at, answer)) = self.links.answers.pop() {
             let input = &mut self.inputs[i];
             input.asked = false;
+            if at != input.at {
+                // The input was routed since it asked.
+                input.next_ask = now;
+                if let Answer::Opened(o) = answer {
+                    self.links.hand_back(Spent::Opened(o));
+                }
+                continue;
+            }
             input.next_ask = now.saturating_add(self.stall_ns);
             let spent = match answer {
                 Answer::Unchanged => [None, None, None],
@@ -2253,11 +2405,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                     input.next_ask = now;
                     [input.detach().map(Spent::Reader), None, None]
                 }
-                Answer::Opened(o) if input.reader.is_some() => [
-                    Some(Spent::Reader(o.reader)),
-                    Some(Spent::Slot(o.held)),
-                    Some(Spent::Slot(o.zeros)),
-                ],
+                Answer::Opened(o) if input.reader.is_some() => [Some(Spent::Opened(o)), None, None],
                 Answer::Opened(o) => {
                     self.attach(i, o, now);
                     self.report(Report::Reopen { input: i });
@@ -2266,6 +2414,21 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             };
             for spent in spent.into_iter().flatten() {
                 self.links.hand_back(spent);
+            }
+        }
+        while let Some((i, at, opened)) = self.links.aheads.pop() {
+            let input = &mut self.inputs[i];
+            // The newest announcement stands: what was opened for this
+            // route or a later one, since cancelled, goes back.
+            while input.ahead.back().is_some_and(|(a, _)| *a >= at) || input.ahead.len() == AHEAD {
+                let old = input.ahead.pop_back().map(|(_, o)| Spent::Opened(o));
+                old.into_iter().for_each(|s| self.links.hand_back(s));
+            }
+            match opened {
+                Some(o) if at > input.at => input.ahead.push_back((at, o)),
+                Some(o) if at == input.at && input.reader.is_none() => self.attach(i, o, now),
+                Some(o) => self.links.hand_back(Spent::Opened(o)),
+                None => {}
             }
         }
     }
@@ -2281,22 +2444,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             return;
         };
         for (i, input) in self.inputs.iter_mut().enumerate() {
-            let spec = &input.spec;
-            input.prepare_view(input_range(
-                math,
-                rate,
-                range.clone(),
-                spec.rate,
-                spec.format.discrete(),
-                spec.offset,
-            ));
-            let need = if input.spec.format.discrete() {
-                input.range.start
-            } else {
-                input.range.end
-            };
-            let head = input.reader.as_ref().map(|r| r.head());
-            input.arrived = matches!(head, Some(Ok(h)) if h != u64::MAX && h >= need);
+            let head = input.poll(math, rate, range.clone());
             let stalled = match head {
                 None | Some(Err(Failure::FlowInvalid)) => true,
                 Some(Ok(h)) if h != input.watch.0 => {
@@ -2306,12 +2454,18 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 _ => now.saturating_sub(input.watch.1) >= self.stall_ns,
             };
             if stalled
+                && !input.spec.flow.is_empty()
                 && !input.asked
                 && now >= input.next_ask
                 && self
                     .links
                     .requests
-                    .push((i, input.inode, input.reader.is_some()))
+                    .push(Request {
+                        input: i,
+                        at: input.at,
+                        inode: input.inode,
+                        held: input.reader.is_some(),
+                    })
                     .is_ok()
             {
                 input.asked = true;
@@ -2435,7 +2589,7 @@ pub(crate) fn show_withheld(
     };
     // SAFETY: the committing thread holds tick k's block.
     match unsafe { output.block(k) } {
-        Some(b) if b.tick == k && !w.foreign => {
+        Some(b) if b.tick == k && !w.silent(k) => {
             let content = Content::Samples {
                 bytes: &b.bytes,
                 channels: b.channels,
@@ -2597,10 +2751,8 @@ pub fn data_inode(domain: &Domain<'_>, id: &str) -> u64 {
 fn output<'d, 'l>(
     domain: &'d Domain<'l>,
     spec: OutputSpec,
-    depth: u8,
-    capacity: usize,
-    tick: u64,
-    first: u64,
+    enabled: Enabled,
+    (depth, capacity, tick, first): (u8, usize, u64, u64),
 ) -> Result<(Output<'d, 'l>, Scratch, Option<u64>), Error> {
     let format = match spec.def.essence {
         Essence::Video { .. } => Format::Video,
@@ -2675,6 +2827,7 @@ fn output<'d, 'l>(
             guard: None,
             done: None,
             foreign: false,
+            enabled,
             reported: false,
             scratch: vec![0; grain],
             template,
@@ -3323,6 +3476,7 @@ mod tests {
                 input,
                 state: InputState::Absent,
                 flow,
+                route: None,
             };
             assert!(feeder.change(change).is_ok());
         }
@@ -3332,6 +3486,7 @@ mod tests {
         let mut links = Links {
             requests: ring(1).0,
             answers: ring(1).1,
+            aheads: ring(1).1,
             spent,
             leaked: leaked.clone(),
         };
@@ -3348,10 +3503,69 @@ mod tests {
         let back: Vec<usize> = std::iter::from_fn(|| back.pop())
             .map(|spent| match spent {
                 Spent::Slot(slot) => slot.len(),
-                Spent::Reader(_) => panic!("no reader was handed back"),
+                _ => panic!("only grains were handed back"),
             })
             .collect();
         assert_eq!(back, [8, 32]);
         assert_eq!(leaked.load(Ordering::Relaxed), 1);
+    }
+
+    // An input reads its route's flow id from the route's tick on, not
+    // before, and a route without a flow closes it. The tick thread frees
+    // no flow id: the one replaced goes back, and so does the one routed to
+    // an input the lane does not have.
+    #[test]
+    fn a_route_replaces_the_flow_at_its_tick_and_frees_nothing() {
+        let live = |_| InputState::Live;
+        let mut inputs = [committed(
+            Format::Video,
+            false,
+            Fill::Repeat,
+            vec![7; 8],
+            live,
+        )];
+        inputs[0].spec.flow = "a".into();
+        let (mut feeder, mut taker) = crate::params::feed::<()>();
+        for (from, input, at, flow) in [
+            (2, 0, 100, Some("b".to_owned())),
+            (2, 1, 100, Some("c".to_owned())),
+            (4, 0, 200, None),
+        ] {
+            let change = crate::params::Change {
+                from,
+                input,
+                state: InputState::Live,
+                flow: None,
+                route: Some(Route { at, flow }),
+            };
+            assert!(feeder.change(change).is_ok());
+        }
+        feeder.cover(5);
+        let (spent, mut back) = ring(4);
+        let leaked = Arc::new(AtomicU64::new(0));
+        let mut links = Links {
+            requests: ring(1).0,
+            answers: ring(1).1,
+            aheads: ring(1).1,
+            spent,
+            leaked: leaked.clone(),
+        };
+        for (k, flow, at) in [(1, "a", 0), (2, "b", 100), (3, "b", 100), (4, "", 200)] {
+            let ((), n) = crate::gate::rt(|| {
+                take_changes(&mut taker, &mut inputs, &mut links, k);
+            });
+            assert_eq!(n, 0);
+            assert_eq!((inputs[0].spec.flow.as_str(), inputs[0].at), (flow, at));
+        }
+        // The repeat holds no grain of the flow left.
+        assert!(inputs[0].held().is_empty());
+        let back: Vec<String> = std::iter::from_fn(|| back.pop())
+            .map(|spent| match spent {
+                Spent::Flow(flow) => flow,
+                _ => panic!("only flow ids were handed back"),
+            })
+            .collect();
+        assert_eq!(back, ["a", "c", "b"]);
+        assert_eq!(leaked.load(Ordering::Relaxed), 0);
     }
 }

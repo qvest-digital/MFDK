@@ -1,5 +1,6 @@
 //! The generator in NMOS IS-04: a singleton's registration, and a set's
-//! documents and Node while engines leave it. Each case runs against a
+//! documents and Node while engines leave it, and its sender switched off
+//! through the Connection API. Each case runs against a
 //! registry in the test and against the registry at
 //! `MFDK_TEST_NMOS_REGISTRY`, `host:port`. The registry in the test
 //! expires a Node after [`EXPIRY`] and records the longest interval
@@ -9,7 +10,7 @@
 mod process;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::net::TcpStream;
@@ -18,6 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mfdk_mxl::domain::Domain;
+use mfdk_mxl::flow::Format;
+use mfdk_mxl::member_flow_id;
+use mfdk_time::{IndexMath, Mxl, Rate};
+use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::{Value, json};
 
 fn bin() -> String {
@@ -29,14 +35,23 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Engines, Set, lines, wait, wait_for};
+use process::{Booking, Engines, Set, lines, ops_code, ops_get, ops_read, wait, wait_for};
 
 /// The status and body of a GET of `path` at `addr`, `None` when
 /// nothing answers.
 fn get(addr: &str, path: &str) -> Option<(u16, String)> {
+    request("GET", addr, path, "")
+}
+
+/// [`get`] with the method `method` and the JSON `body`.
+fn request(method: &str, addr: &str, path: &str, body: &str) -> Option<(u16, String)> {
     let mut s = TcpStream::connect(addr).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let length = body.len();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
+    );
     s.write_all(request.as_bytes()).ok()?;
     let mut out = String::new();
     s.read_to_string(&mut out).ok()?;
@@ -542,6 +557,184 @@ fn a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(reg: &Reg, name
         thread::sleep(Duration::from_secs(1));
     }
     reg.steady(&id);
+}
+
+/// The first tick that starts at or after the `activation_time` of the
+/// connection document `doc`, at 50 grains a second.
+fn activated(doc: &Value, mxl: &Mxl<'_>) -> u64 {
+    let at = doc["activation"]["activation_time"].as_str().unwrap();
+    let (s, ns) = at.split_once(':').unwrap();
+    let at = s.parse::<u64>().unwrap() * 1_000_000_000 + ns.parse::<u64>().unwrap();
+    mxl.first_index_from(Rate::new(50, 1).unwrap(), at)
+}
+
+// A sender switched off through one engine at a time ahead is switched off
+// on every engine at the same tick: each survivor writes up to it and
+// nothing from it on, though the engine that took the PATCH is killed
+// first. The Node says so, the engines stay ready, the killed one turns
+// ready again with nothing written, and all write from the tick the
+// activation names once it is switched on again.
+#[test]
+#[ignore = "needs the domain runtime"]
+fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
+    let reg = fake();
+    let mut set = Set::new("nmos-is05", 3, false);
+    for b in &mut set.engines {
+        b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
+        b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+        b.set("MFDK_AUTH_MODE", "off");
+    }
+    let (mut engines, said) = set.start();
+    let apis: Vec<String> = set
+        .engines
+        .iter()
+        .map(|b| env(b, "MFDK_NMOS_LISTEN").to_owned())
+        .collect();
+    let senders = |api: &str| -> Option<Value> {
+        let (200, body) = get(api, "/x-nmos/node/v1.3/senders/")? else {
+            return None;
+        };
+        serde_json::from_str::<Value>(&body)
+            .ok()
+            .filter(|s| s[0]["id"].is_string())
+    };
+    within(30, "a sender on every engine", || {
+        apis.iter().all(|a| senders(a).is_some())
+    });
+    let sender = senders(&apis[0]).unwrap()[0].clone();
+    assert_eq!(sender["subscription"]["active"], true, "{sender}");
+    let id = sender["id"].as_str().unwrap();
+    let staged = format!("/x-nmos/connection/v1.2/single/senders/{id}/staged");
+    let patch = |api: &str, body: &str| {
+        let (status, doc) = request("PATCH", api, &staged, body).unwrap();
+        (status, serde_json::from_str::<Value>(&doc).unwrap())
+    };
+
+    let (status, off) = patch(
+        &apis[1],
+        r#"{"master_enable":false,"activation":{"mode":"activate_scheduled_relative","requested_time":"15:0"}}"#,
+    );
+    assert_eq!(status, 202, "{off}");
+    engines.0[1].0.kill().unwrap();
+    engines.0[1].0.wait().unwrap();
+
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
+    let (mxl, rate) = (Mxl::new(&libmxl), Rate::new(50, 1).unwrap());
+    let survivors = [0, 2];
+    let readers = survivors.map(|k| {
+        let member = member_flow_id(FLOW, k);
+        domain.reader(&member, Format::Data, rate).unwrap()
+    });
+    // The ticks each survivor committed, read well within the 280 ms the
+    // ring holds, until `done`.
+    let mut wrote = survivors.map(|_| BTreeSet::new());
+    let mut watch = |done: &dyn Fn(&[BTreeSet<u64>; 2]) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done(&wrote) {
+            assert!(Instant::now() < deadline, "committed {wrote:?}");
+            for (r, wrote) in readers.iter().zip(&mut wrote) {
+                let head = r.head().unwrap();
+                wrote.extend((head.saturating_sub(12)..=head).filter(|&k| r.grain(k).is_ok()));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let from = activated(&off, &mxl);
+    let past = |ticks: u64| mxl.first_index_from(rate, mxl.now()) >= from + ticks;
+    assert!(!past(0), "the activation passed before the ring was read");
+    watch(&|_| past(100));
+
+    for k in survivors {
+        let sender = &senders(&apis[k as usize]).unwrap()[0];
+        assert_eq!(sender["subscription"]["active"], false, "engine {k}");
+        let ops = said[k as usize]
+            .lines()
+            .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+            .unwrap();
+        let page: Value = serde_json::from_str(&ops_get(ops, "/delivering")).unwrap();
+        assert_eq!(page["outputs"][0]["disabled"], true, "{page}");
+        assert_eq!(ops_code(ops, "/readyz"), Some(200), "engine {k}");
+    }
+    // Started again until it is ready: a stalled host can end a start past
+    // its catch-up budget.
+    let ready_by = Instant::now() + Duration::from_secs(120);
+    'start: loop {
+        let mut child = set.engines[1]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = lines(&mut child);
+        engines.0[1] = (child, said);
+        let mut ops = None;
+        while engines.0[1].0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < ready_by, "engine 1 not ready while off");
+            for line in engines.0[1].1.try_iter() {
+                let addr = line.strip_prefix("mfdk: ops listener on ");
+                ops = addr.map(str::to_owned).or(ops);
+            }
+            if ops
+                .as_ref()
+                .is_some_and(|a| ops_code(a, "/readyz") == Some(200))
+            {
+                break 'start;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let (status, on) = patch(
+        &apis[2],
+        r#"{"master_enable":true,"activation":{"mode":"activate_immediate"}}"#,
+    );
+    assert_eq!(status, 200, "{on}");
+    let to = activated(&on, &mxl);
+    watch(&|wrote| wrote.iter().all(|w| w.range(to..).count() >= 25));
+    for (k, wrote) in survivors.iter().zip(&wrote) {
+        // A stalled host withholds ticks, but not a quarter second of them.
+        assert!(wrote.range(from - 12..from).count() > 0, "engine {k}");
+        let silent: Vec<_> = wrote.range(from..to).collect();
+        assert!(silent.is_empty(), "engine {k} wrote {silent:?}");
+        assert!(wrote.range(to..to + 12).count() > 0, "engine {k}");
+    }
+    within(30, "engine 1 writing again", || {
+        let r = domain.reader(&member_flow_id(FLOW, 1), Format::Data, rate);
+        r.is_ok_and(|r| {
+            let head = r.head().unwrap();
+            head >= to && (head.saturating_sub(5)..=head).any(|k| r.grain(k).is_ok())
+        })
+    });
+}
+
+// A connection names the domain's id: without it the engine writes and
+// stays unready, and turns ready once the definition is there.
+#[test]
+#[ignore = "needs the domain runtime"]
+fn an_engine_is_unready_until_its_domain_has_an_id() {
+    let mut b = Booking::new("nmos-no-domain-id");
+    b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+    b.set("MFDK_AUTH_MODE", "off");
+    let path = b.dir.join("mxl/domain_def.json");
+    let def = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let lines = lines(&mut child);
+    let ops = std::iter::from_fn(|| lines.recv_timeout(Duration::from_secs(10)).ok())
+        .find_map(|l| Some(l.strip_prefix("mfdk: ops listener on ")?.to_owned()));
+    let ops = &ops.expect("the ops listener");
+    within(30, "a tick written", || {
+        ops_read(ops, "/delivering").is_ok_and(|page| {
+            let page: Value = serde_json::from_str(&page).unwrap_or_default();
+            page["outputs"][0]["newestWritten"].is_u64()
+        })
+    });
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(ops_code(ops, "/readyz"), Some(503));
+    std::fs::write(&path, def).unwrap();
+    within(30, "ready", || ops_code(ops, "/readyz") == Some(200));
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(25)), Some(0));
 }
 
 /// An IS-12 control session with the engine whose Node API is `nmos`.

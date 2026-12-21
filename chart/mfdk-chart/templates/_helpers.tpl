@@ -86,14 +86,29 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
 {{/*
-The member flow slot .slot writes for the output flow .flow: the version 5
-UUID (RFC 9562) over <flow> NUL "replica-" <slot> in the namespace
+The version 5 UUID (RFC 9562) over the string given in the namespace
 8ff3673d-e110-4192-97ee-847aa91e0b3c, whose 16 bytes are the base64 below.
 */}}
-{{- define "mfdk.memberFlow" -}}
-{{- $h := sha1sum (printf "%s%s\x00replica-%d" (b64dec "j/NnPeEQQZKX7oR6qR4LPA==") .flow (int .slot)) -}}
+{{- define "mfdk.uuid" -}}
+{{- $h := sha1sum (printf "%s%s" (b64dec "j/NnPeEQQZKX7oR6qR4LPA==") .) -}}
 {{- $variant := dict "0" "8" "1" "9" "2" "a" "3" "b" "4" "8" "5" "9" "6" "a" "7" "b" "8" "8" "9" "9" "a" "a" "b" "b" "c" "8" "d" "9" "e" "a" "f" "b" -}}
 {{- printf "%s-%s-5%s-%s%s-%s" (substr 0 8 $h) (substr 8 12 $h) (substr 13 16 $h) (get $variant (substr 16 17 $h)) (substr 17 20 $h) (substr 20 32 $h) -}}
+{{- end -}}
+
+{{/* The member flow slot .slot writes for the output flow .flow: over <flow> NUL "replica-" <slot>. */}}
+{{- define "mfdk.memberFlow" -}}
+{{- include "mfdk.uuid" (printf "%s\x00replica-%d" .flow (int .slot)) -}}
+{{- end -}}
+
+{{/*
+The definition of an MXL domain the pod makes itself, an emptyDir: NMOS
+connections name the domain by its id, and nobody else writes one there.
+Empty without NMOS or with a domain from elsewhere, which holds its own.
+*/}}
+{{- define "mfdk.domainDef" -}}
+{{- if and .Values.mfdk.nmos (not .Values.mxl.csi.enabled) (hasKey (.Values.mxl.volume | default dict) "emptyDir") -}}
+{{- toJson (dict "id" (include "mfdk.uuid" (printf "domain\x00%s\x00%s" .Release.Namespace .Release.Name)) "label" .Release.Name "description" "" "tags" dict) -}}
+{{- end -}}
 {{- end -}}
 
 {{/* The route host: ingress.hostname, else <release>-<namespace><suffix>.<clusterDomain>. */}}
