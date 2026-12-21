@@ -32,6 +32,12 @@ with its own table and a type name.
 | `MFDK_T_RATIONAL` | `rational` | `mfdk_rational` |
 | `MFDK_T_STRUCT` | a named struct | a nested struct |
 
+From minor 9, `mfdk_d_nmos_worker` declares an
+[IS-12 worker](../concepts/nmos.md#is-12-device-model) by role.
+`libmfdk.so` embeds the AMWA models the IS-12 device model answers from;
+their licence and notice are installed as
+`share/doc/mfdk/nmos-models-LICENSE` and `nmos-models-NOTICE`.
+
 From minor 8, `mfdk_input_desc` and `mfdk_output_desc` accept optional
 `group` and `role` strings for [port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities).
 For audio or video inputs, `cap_formats` with `ncap_formats` selects

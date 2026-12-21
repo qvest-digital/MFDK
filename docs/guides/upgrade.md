@@ -521,10 +521,11 @@ git -C "$checkout" switch "$original"
 
 ## A running set
 
-Snapshot format 9 requires a fresh set, even with NMOS off. Stop every
+Snapshot format 10 requires a fresh set, even with NMOS off. Stop every
 old engine and witness before starting the new set with empty stores.
-A rolling upgrade or rollback across this boundary is unsafe. Older
-builds cannot read the two new registration entries. Each build refuses
+A rolling upgrade or rollback across this boundary is unsafe. A
+snapshot now carries the values written through
+[IS-12](../concepts/nmos.md#is-12-device-model), and each build refuses
 snapshots of another format with exit 78.
 
 **Replacement loses state.** The chart stores logs and snapshots in

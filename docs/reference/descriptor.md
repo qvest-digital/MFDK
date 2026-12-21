@@ -196,7 +196,7 @@ two files.
 | family cardinality | 1 to 1 |
 | L3 video output verify | `sampled` |
 | data or event output maxBytes | 4096 |
-| nmos | IS-04, IS-05 and IS-12 off |
+| nmos | IS-04, IS-05 and IS-12 off; no `workers`, see [IS-12](../concepts/nmos.md#is-12-device-model) |
 | auth roles | viewer, operator, admin |
 | platforms | linux/amd64, linux/arm64 |
 | telemetry maxHz | 25 |
