@@ -78,10 +78,11 @@ chosen, and holds that state for its life: a state loaded from an empty
 product, at the start or on a reset, is a copy of it, so a reset never
 constructs one on a running lane. A large `Default` state takes its
 memory once more.
-It derives the params of the state it loaded then as well, and the
-first tick takes them unless a command, a reset or a restore changed
-the state since: a slow first `derive` delays the start, not the first
-tick.
+Unless the [fault record](faults.md#the-fault-record) holds a fault,
+the start thread derives the loaded state's params before choosing the
+first tick. That tick takes them unless a command, reset or restore
+changed the state. With a fault on file, the reducer checks for a halt
+before deriving again.
 
 A snapshot install on a running engine, and the restore after a fault
 Void, replace the timeline's state and pending commands. The reducer
@@ -105,9 +106,10 @@ state replaced (Commands::resets changed)
 A replica that restarts with a fault record runs the same reset up to
 the tick boundary before the faulted tick before its first step, and
 halts there when the state is the one the fault was raised on
-([Common-mode faults](faults.md)). Before each tick the reducer hands
-the tick thread the command applied last and the commands the tick
-applies, for the fault record.
+([Common-mode faults](faults.md)). The reducer thread enters each
+`reduce` and `derive` call in the record itself. Before each tick the
+reducer hands the tick thread the command applied last and the commands
+the tick applies, for the fault record.
 
 ## Restart empty
 
@@ -197,10 +199,10 @@ input observation -----------^                        |
   the fault Void from its own report, as a lockstep leader does, and
   journals it; replay applies the Void and does not fault on the command
   again.
-- A fatal signal in `reduce` or `process` is written to the fault record,
+- A fatal signal in `reduce`, `derive` or `process` is written to the
+  fault record,
   `MFDK_STORE/fault`, before the process dies. A restart halts on it
-  before the first tick and holds the command back, and the singleton
-  journals the Void as above
+  before the first tick, and the singleton journals the Void as above
   ([Common-mode faults](faults.md#on-a-singletons-reducer-thread)).
 - The stamp lead is the contact core's `c + M`, with no window, skew or
   hold, since no peer is waited for.

@@ -33,14 +33,16 @@ pub enum Cmd {
     Add { by: u32 },
     /// Waits in `reduce` at [`REDUCE`] for `at` 0 and at [`RETAKE`] for
     /// 2, panics in `reduce` for 3, aborts the process in `reduce` for 5,
-    /// and for any other leaves a state whose `derive` waits at
-    /// [`DERIVE`].
+    /// leaves a state whose `derive` aborts it for 6, and for any other
+    /// one whose `derive` waits at [`DERIVE`].
     #[mfdk(name = "park", keys = ["/value"], affects = [OUT])]
     Park { at: u32 },
 }
 
 /// The state a `park` leaves for `derive` to wait on.
 const PARKED: u64 = u32::MAX as u64 - 1;
+/// The state a `park` leaves for `derive` to abort the process on.
+const ABORTS: u64 = u32::MAX as u64 - 4;
 
 /// Where a `park` command waits, until the test opens it.
 pub struct Gate {
@@ -145,6 +147,7 @@ impl Component for Counter {
             Cmd::Park { at: 2 } => RETAKE.wait(),
             Cmd::Park { at: 3 } => panic!("reduce faults on park 3"),
             Cmd::Park { at: 5 } => std::process::abort(),
+            Cmd::Park { at: 6 } => s.value = ABORTS,
             Cmd::Park { .. } => s.value = PARKED,
         }
         Ok(())
@@ -155,6 +158,9 @@ impl Component for Counter {
         assert_ne!(s.value, u64::from(u32::MAX), "derive faults on u32::MAX");
         if s.value == PARKED {
             DERIVE.wait();
+        }
+        if s.value == ABORTS {
+            std::process::abort();
         }
         s.value
     }

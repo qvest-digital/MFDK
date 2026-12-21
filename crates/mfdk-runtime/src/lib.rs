@@ -1563,13 +1563,19 @@ where
         // takes long to construct or derive delays the start rather than
         // making the ticks then due late.
         let reducer = {
-            let commands = match (&replica, &single) {
-                (Some((r, _)), _) => r.commands.get(),
-                (None, Some(s)) => s.commands.get(),
+            let (commands, record, recorded) = match (&replica, &single) {
+                (Some((r, _)), _) => (r.commands.get(), r.record, r.recorded.as_ref()),
+                (None, Some(s)) => (s.commands.get(), s.record, s.recorded.as_ref()),
                 (None, None) => return Err(Exit::error("no log of one")),
             };
             let ring = (feeder, told);
-            let mut reducer = Reducer::<F>::prepared(&commands, &booking.config, at, &math, ring)?;
+            let mut reducer = Reducer::<F>::prepared(
+                (&commands, record, recorded),
+                &booking.config,
+                at,
+                &math,
+                ring,
+            )?;
             reducer.inputs = inputs::InputChanges::new(watched.clone());
             reducer.inputs.follow(essences);
             reducer

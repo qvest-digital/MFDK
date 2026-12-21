@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::os::unix::process::ExitStatusExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -237,8 +239,10 @@ fn the_start_derives_before_it_chooses_the_start_tick() {
         at_clock.set(Some(derives() - before));
         t(100)
     };
+    let dir = tempfile::tempdir().unwrap();
+    let (record, _) = mfdk_rt::fault::Record::open(&dir.path().join("fault")).unwrap();
     let (mut r, first) = Reducer::<Counter>::start(
-        &c.lock().unwrap(),
+        (&c.lock().unwrap(), &record, None),
         &CONFIG,
         at,
         &Harness,
@@ -1258,4 +1262,74 @@ fn encoding_and_loading_a_state_construct_no_default() {
     assert_eq!(St::decode(&bytes).unwrap(), St { value: 7 });
     reduction.load(&bytes).unwrap();
     assert_eq!(defaults() - before, 0);
+}
+
+/// Set in the child process of
+/// [`a_crash_in_reduce_on_a_replicas_reducer_thread_is_recorded`].
+const CHILD: &str = "MFDK_REDUCER_CHILD";
+
+// A replica's reducer thread, `reducer::run`, arms a slot of the
+// replica's fault record and enters each `reduce` call on it: a command
+// whose `reduce` aborts the process is recorded there, in `reduce`, with
+// the one command the call applied, before the process dies. The run is
+// a child process, whose set keeps its stores under the parent's
+// directory.
+#[test]
+fn a_crash_in_reduce_on_a_replicas_reducer_thread_is_recorded() {
+    let name = "a_crash_in_reduce_on_a_replicas_reducer_thread_is_recorded";
+    if std::env::var_os(CHILD).is_some() {
+        // No core file: the child dies on purpose.
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `none` is a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) }, 0);
+        // A stuck child dies of SIGALRM instead of hanging the case.
+        // SAFETY: alarm only schedules the signal.
+        unsafe { libc::alarm(180) };
+        let (_set, replicas, leader, term) = set();
+        let runtime = current_thread();
+        let now = tai_now();
+        let first = Harness.first_index_from(rate(), now);
+        let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.w + 2 * TIMING.g);
+        // `at` 5 aborts the process in reduce.
+        let park = commands(now, term, &[(Cmd::Park { at: 5 }, t(apply))]);
+        for e in [enable(), park] {
+            write(&runtime, &replicas[leader], &e);
+        }
+        // The handler writes the record installed last, the last
+        // engine's, so that engine runs the reducer.
+        let replica = replicas.last().unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let mut taker = start(s, replica, first, &stop);
+            let mut k = first;
+            loop {
+                match taker.take(k) {
+                    Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
+                    _ => k += 1,
+                }
+            }
+        });
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, "1")
+        .env("TMPDIR", dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{stderr}");
+    // Engine 2, the last of the three `set` starts.
+    let record = (std::fs::read_dir(dir.path()).unwrap())
+        .map(|e| e.unwrap().path().join("2").join("fault"))
+        .find(|f| f.exists())
+        .expect("the last engine's store");
+    let recorded = mfdk_rt::fault::Record::open(&record).unwrap().1;
+    let recorded = recorded.expect("the crash is recorded");
+    assert_eq!(recorded.cause, mfdk_rt::fault::Cause::Signal(libc::SIGABRT));
+    let call = recorded.call.expect("in a call");
+    assert_eq!((call.stage, call.count), (mfdk_rt::fault::Stage::Reduce, 1));
 }

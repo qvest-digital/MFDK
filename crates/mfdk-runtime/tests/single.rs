@@ -1,7 +1,7 @@
 //! A singleton takes commands through its journal: it stamps and applies
 //! a REST command at its tick, and a restart on the same directory
-//! replays the command. A fatal signal in `reduce` or `process` is a child
-//! process that dies of it, restarted on the same directory.
+//! replays the command. A fatal signal in `reduce`, `derive` or `process`
+//! is a child process that dies of it, restarted on the same directory.
 
 mod common;
 
@@ -37,8 +37,10 @@ const CONFIG: Config = Config { level: 0 };
 const CHILD: &str = "MFDK_SINGLE_CHILD";
 /// Set in a child process to `crash`, `crash-process` or `restart`.
 const PHASE: &str = "MFDK_SINGLE_PHASE";
+/// Set in a child process to the `park` argument that aborts it.
+const ABORT: &str = "MFDK_SINGLE_ABORT";
 /// The params on which the lane's `process` aborts the process.
-const ABORT: u64 = 4242;
+const FATAL: u64 = 4242;
 /// The params on which the lane's `process` panics.
 const PANICS: u64 = 4343;
 
@@ -177,10 +179,10 @@ fn start(
 
 /// The lane's part from tick `first` on: at each tick's start, `process`
 /// runs under `catch` on the tick's params, aborts the process on
-/// [`ABORT`] and panics on [`PANICS`]; each tick neither the reducer nor
+/// [`FATAL`] and panics on [`PANICS`]; each tick neither the reducer nor
 /// the catch halted goes to `committed`. The reducer runs a turn
-/// `mfdk_rt::params::W_ARM_NS` ahead of each tick, so the turns of later ticks have run
-/// by then.
+/// `mfdk_rt::params::W_ARM_NS` ahead of each tick, so the turns of later
+/// ticks have run by then.
 fn lane(
     mut taker: Taker<u64>,
     (mut catch, mut committed): (Catch, Producer<u64>),
@@ -210,7 +212,7 @@ fn lane(
         }
         let done = params.filter(|&p| {
             let outcome = catch.call(&mut armed, start, || {
-                if p == ABORT {
+                if p == FATAL {
                     std::process::abort();
                 }
                 assert_ne!(p, PANICS, "process faults on its params");
@@ -428,10 +430,10 @@ fn a_journal_of_another_format_is_refused() {
 }
 
 /// In a child process: a singleton on the directory [`CHILD`] names. In
-/// the `crash` phase it sets the value to 4, then posts the command whose
-/// `reduce` aborts the process; in `crash-process`, the command that sets
-/// the [`ABORT`] value `process` aborts on. In the `restart` phase it runs
-/// on until
+/// the `crash` phase it sets the value to 4, then posts the `park` of
+/// [`ABORT`], which aborts the process in `reduce` or `derive`; in
+/// `crash-process`, the command that sets the [`FATAL`] value `process`
+/// aborts on. In the `restart` phase it runs on until
 /// the Void let the ticks run on, then starts again without the fault
 /// record, from the journal alone. Returns false in the parent.
 fn child() -> bool {
@@ -454,12 +456,17 @@ fn child() -> bool {
     if phase.starts_with("crash") {
         assert_eq!(post(single.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
         assert_eq!(single.params(single.first + 100), 4);
+        let at = std::env::var(ABORT).unwrap();
         match phase.as_str() {
-            "crash" => post(single.api, "park", r#"{"args": {"at": 5}}"#),
+            "crash" => post(
+                single.api,
+                "park",
+                &format!(r#"{{"args": {{"at": {at}}}}}"#),
+            ),
             _ => post(
                 single.api,
                 "set",
-                &format!(r#"{{"args": {{"to": {ABORT}}}}}"#),
+                &format!(r#"{{"args": {{"to": {FATAL}}}}}"#),
             ),
         };
         std::thread::sleep(STUCK);
@@ -476,13 +483,14 @@ fn child() -> bool {
     std::process::exit(0);
 }
 
-/// Runs case `name` as a child in phase `phase` on `dir`: the signal it
-/// died of, if one killed it.
-fn spawn(name: &str, dir: &Path, phase: &str) -> Option<i32> {
+/// Runs case `name` as a child in phase `phase` on `dir`, aborted by the
+/// `park` of `at`: the signal it died of, if one killed it.
+fn spawn(name: &str, dir: &Path, phase: &str, at: u32) -> Option<i32> {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, dir)
         .env(PHASE, phase)
+        .env(ABORT, at.to_string())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -490,6 +498,21 @@ fn spawn(name: &str, dir: &Path, phase: &str) -> Option<i32> {
         assert_eq!(out.status.code(), Some(0), "{phase}: {stderr}");
     }
     out.status.signal()
+}
+
+/// Case `name`: the child dies of the `park` of `at` in `stage`, the
+/// record names that call and its one command, and the restart does not
+/// die again.
+fn crash_and_restart(name: &str, at: u32, stage: Stage) {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(spawn(name, dir.path(), "crash", at), Some(libc::SIGABRT));
+    let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
+    let recorded = recorded.expect("the crash is recorded");
+    assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
+    let call = recorded.call.expect("in a call");
+    assert_eq!((call.stage, call.count), (stage, 1));
+    let restarted = spawn(name, dir.path(), "restart", at);
+    assert_eq!(restarted, None, "no crash again");
 }
 
 // A command whose `reduce` aborts the process is recorded in the fault
@@ -504,14 +527,20 @@ fn a_crash_in_reduce_is_recorded_and_the_restart_voids_the_command() {
         return;
     }
     let name = "a_crash_in_reduce_is_recorded_and_the_restart_voids_the_command";
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(spawn(name, dir.path(), "crash"), Some(libc::SIGABRT));
-    let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
-    let recorded = recorded.expect("the crash is recorded");
-    assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
-    let call = recorded.call.expect("in a call");
-    assert_eq!((call.stage, call.count), (Stage::Reduce, 1));
-    assert_eq!(spawn(name, dir.path(), "restart"), None, "no crash again");
+    crash_and_restart(name, 5, Stage::Reduce);
+}
+
+// A command that leaves a state whose `derive` aborts the process: the
+// record names the tick and the command, the restart halts at that tick
+// without deriving there, and the Void restores the state from before
+// it, 4, from which the ticks run on.
+#[test]
+fn a_crash_in_derive_is_recorded_and_the_restart_voids_the_command() {
+    if child() {
+        return;
+    }
+    let name = "a_crash_in_derive_is_recorded_and_the_restart_voids_the_command";
+    crash_and_restart(name, 6, Stage::Derive);
 }
 
 // A tick whose `process` aborts the process is recorded in the fault
@@ -527,7 +556,7 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
     let name = "a_crash_in_process_is_recorded_and_the_restart_halts_its_tick";
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
-        spawn(name, dir.path(), "crash-process"),
+        spawn(name, dir.path(), "crash-process", 0),
         Some(libc::SIGABRT)
     );
     let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
@@ -535,7 +564,11 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
     assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
     let call = recorded.call.expect("in a call");
     assert_eq!((call.stage, call.count), (Stage::Process, 1));
-    assert_eq!(spawn(name, dir.path(), "restart"), None, "no crash again");
+    assert_eq!(
+        spawn(name, dir.path(), "restart", 0),
+        None,
+        "no crash again"
+    );
 }
 
 // The state kept from before each tick that applied commands goes once
