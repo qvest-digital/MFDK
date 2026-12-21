@@ -8,7 +8,9 @@
 //! serves the same bytes.
 
 pub mod caps;
+pub mod device;
 pub mod discovery;
+pub mod models;
 pub mod node;
 pub mod register;
 

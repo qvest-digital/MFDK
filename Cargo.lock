@@ -1668,6 +1668,7 @@ dependencies = [
  "mfdk-time",
  "resolv-conf",
  "serde_json",
+ "tungstenite",
 ]
 
 [[package]]

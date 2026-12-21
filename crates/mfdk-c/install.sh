@@ -4,7 +4,8 @@
 #   cargo build --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
 # under a prefix: libmfdk.so with mfdk.h, the libm archive, the harness
 # archive with mfdk_harness.h, mfdk-libm-check, and the pkg-config
-# modules and CMake package mfdk, and the libm crate's licence.
+# modules and CMake package mfdk, the libm crate's licence, and the
+# licence and notice of the AMWA models libmfdk.so embeds.
 #   install.sh <profile dir> <prefix>
 set -eu
 
@@ -38,6 +39,10 @@ install -m 0755 "$here/libm-check.sh" "$prefix/bin/mfdk-libm-check"
 libm=$(awk '/^name = "libm"$/ { getline; gsub(/"/, "", $3); print $3 }' "$here/../../Cargo.lock")
 set -- "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"libm-$libm"/LICENSE.txt
 install -m 0644 "$1" "$prefix/share/doc/mfdk/libm-LICENSE.txt"
+# libmfdk.so embeds the AMWA models of mfdk-nmos.
+for f in LICENSE NOTICE; do
+    install -m 0644 "$here/../mfdk-nmos/models/$f" "$prefix/share/doc/mfdk/nmos-models-$f"
+done
 for pc in mfdk mfdk-libm mfdk-harness; do
     subst "$here/pkg/$pc.pc.in" "$prefix/lib/pkgconfig/$pc.pc"
 done

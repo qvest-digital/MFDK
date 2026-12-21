@@ -5,7 +5,8 @@
 # workspace crates and the trees of packages resolved alongside, lists a
 # crate once however many binaries hold it, writes an SPDX expression
 # for a licence written with '/', and takes the texts in images/licenses
-# for a crate that publishes none. It fails on a binary whose section
+# for a crate that publishes none, and adds those of the AMWA models
+# mfdk-nmos embeds. It fails on a binary whose section
 # lacks a crate of the tree and on one without the section. Runs in the
 # workspace after a build, offline.
 # usage: crates_test.sh TRIPLE
@@ -55,6 +56,10 @@ jq -e '.components[] | select(.name == "maplit") | .licenses == [{expression: "M
 while read -r name version; do
     grep -q "^$name $version (" "$tmp/notices" || fail "the notices lack $name $version"
 done < "$tmp/tree"
+[ "$(grep -c '^AMWA MS-05-02 ' "$tmp/notices")" = 1 ] ||
+    fail "the notices do not name the AMWA models once"
+grep -qF 'THIS AMWA SPECIFICATION IS BEING OFFERED' "$tmp/notices" ||
+    fail "the notices lack the AMWA NOTICE"
 
 lacking=$(head -n 1 "$tmp/tree")
 sed 1d "$tmp/tree" > "$tmp/short"
