@@ -107,6 +107,10 @@ pub trait Log {
 /// index: in a runtime, readers of the flows whose rings hold the
 /// history.
 pub trait History {
+    /// Prepares the tick view of an input that takes its committed fill
+    /// without reading the ring. Stateless histories need no preparation.
+    fn fill(&mut self, _input: usize, _range: Range<u64>) {}
+
     /// Reads the indices `range` of input `input`, as numbered in
     /// [`Attempt::inputs`], for the tick being replayed. While it reads no
     /// flow of the input, the read fails, as a read without a reader does
@@ -328,9 +332,6 @@ impl<M: IndexMath, L: Log, H: History> Attempt<'_, M, L, H> {
                 apart = apart.or(Some(i));
                 continue;
             }
-            if state != InputState::Live {
-                continue;
-            }
             let indices = input_range(
                 self.schedule.math(),
                 self.schedule.rate(),
@@ -339,6 +340,10 @@ impl<M: IndexMath, L: Log, H: History> Attempt<'_, M, L, H> {
                 spec.format.discrete(),
                 spec.offset,
             );
+            if state != InputState::Live {
+                self.history.fill(i, indices);
+                continue;
+            }
             match self.history.read(i, indices.clone()) {
                 Err(failure) if aged(failure, indices.start) => return Reads::Aged,
                 read => waiting |= settle(read, due, true).is_none(),

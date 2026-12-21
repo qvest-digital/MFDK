@@ -253,6 +253,37 @@ struct Copy<'a, 'r, F: Component> {
     kept: &'a Cell<bool>,
 }
 
+impl<F> Copy<'_, '_, F>
+where
+    F: EntryPoints,
+    F::State: Clone + PartialEq,
+{
+    fn prime(
+        &mut self,
+        tick: (u64, u64),
+        history: &mut mfdk_rt::lane::Replayed<'_, '_, '_, '_>,
+    ) -> Result<(), Failed> {
+        self.commands
+            .catch_up(&self.replica.store, self.replica.horizon().1)?;
+        let fit = self.update(tick);
+        let observed = self.commands.replay.observed();
+        self.budget.history =
+            history.reach_by(|i, _, local| self.inputs.reach(i, local, observed, tick.1, fit));
+        Ok(())
+    }
+
+    fn update(&mut self, tick: (u64, u64)) -> Fit {
+        update::<F>(
+            &mut self.inputs,
+            self.replica,
+            self.commands.reduction.config,
+            self.commands.replay.observed(),
+            tick,
+            self.fit,
+        )
+    }
+}
+
 impl<F> Log for Copy<'_, '_, F>
 where
     F: EntryPoints,
@@ -279,15 +310,7 @@ where
             .commands
             .advance(start, live, unresolved, || applied, armed)?;
         if advanced {
-            let observed = self.commands.replay.observed();
-            update::<F>(
-                &mut self.inputs,
-                r,
-                self.commands.reduction.config,
-                observed,
-                (k, start),
-                self.fit,
-            );
+            self.update((k, start));
         }
         Ok(advanced)
     }
@@ -559,42 +582,31 @@ where
     };
     // A seed whose state does not decode fails before a donor copies.
     let request = core_request(&replay, j.replica.recorded.as_ref(), faulted);
-    let mut commands = Reducing::new(replay, &mut j.reduction).map_err(Failed::Exit)?;
+    let commands = Reducing::new(replay, &mut j.reduction).map_err(Failed::Exit)?;
     let core = j.replica.core(request, j.max, stop)?;
     core.check(F::COMPUTE_VERSION)?;
     let state = install(&core.bytes, F::mfdk_signal)?;
     let started = clock.now();
     let inputs = j.lane.inputs().to_vec();
     let fit = Fit::new(j.schedule, j.schedule.timing().margin);
-    commands.catch_up(&j.replica.store, j.replica.horizon().1)?;
-    let observed = commands.replay.observed();
-    let mut changes = j.inputs.replay();
-    let first_fit = update::<F>(
-        &mut changes,
-        j.replica,
-        commands.reduction.config,
-        observed,
-        (core.k0 + 1, core.next),
-        fit,
-    );
     let mut replayed = j.lane.history(j.domain);
-    let budget = Budget {
-        prepared: started.saturating_sub(requested),
-        lag: started.saturating_sub(core.next),
-        history: replayed
-            .reach_by(|i, _, local| changes.reach(i, local, observed, core.next, first_fit)),
+    let mut log = Copy {
+        replica: j.replica,
+        inputs: j.inputs.replay(),
+        fit,
+        commands,
+        budget: Budget {
+            prepared: started.saturating_sub(requested),
+            lag: started.saturating_sub(core.next),
+            history: u64::MAX,
+        },
+        kept,
     };
+    log.prime((core.k0 + 1, core.next), &mut replayed)?;
     let mut a = Attempt {
         schedule: j.schedule,
         inputs: &inputs,
-        log: Copy {
-            replica: j.replica,
-            inputs: changes,
-            fit,
-            commands,
-            budget,
-            kept,
-        },
+        log,
         history: replayed,
         started,
         armed: Some(armed),
@@ -866,3 +878,7 @@ mod tests {
         assert!(given_up(Failed::Refused).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "replay_test.rs"]
+mod replay_test;

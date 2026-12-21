@@ -376,6 +376,19 @@ where
         self.prepared = self.reduction.derive().ok();
     }
 
+    pub(crate) fn step_live(
+        &mut self,
+        commands: &crate::replica::Live,
+        k: u64,
+        start: u64,
+        held: impl Fn(u64) -> bool,
+        armed: Option<&mut Armed<'_>>,
+    ) -> Result<(), Exit> {
+        self.step(commands.timeline(), k, start, held, armed)?;
+        commands.remember(k, self.fingerprint);
+        Ok(())
+    }
+
     /// Reduces through tick `k`, which starts at TAI `start`: takes the
     /// commands `commands` holds with an apply point at or before `start`
     /// out, but those of entries `held` names, applies them in apply order
@@ -716,9 +729,7 @@ where
             }
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
-        let timeline = replica.commands.timeline();
-        reducer.step(timeline, k, start, held, Some(&mut armed))?;
-        replica.commands.remember(k, reducer.fingerprint);
+        reducer.step_live(&replica.commands, k, start, held, Some(&mut armed))?;
         let own: Vec<Option<String>> = (replica.seen.lock())
             .unwrap_or_else(|e| e.into_inner())
             .iter()

@@ -227,7 +227,30 @@ impl Live {
         }
     }
 
-    pub(crate) fn fingerprint(&self, tick: u64) -> Option<u64> {
+    pub(crate) fn verify(
+        &self,
+        tick: u64,
+        verifier: &mut crate::verifier::Verifier<'_, '_, impl IndexMath>,
+        record: impl FnMut(UnitRecord),
+    ) -> bool {
+        let Some(fingerprint) = self.fingerprint(tick) else {
+            return false;
+        };
+        verifier.committed_with(tick, fingerprint, record);
+        true
+    }
+
+    fn shadow(&self, tick: u64, whole_second: bool) -> Answer {
+        match self.fingerprint(tick) {
+            Some(fingerprint) => Answer::Shadow {
+                fingerprint,
+                whole_second,
+            },
+            None => Answer::Withhold,
+        }
+    }
+
+    fn fingerprint(&self, tick: u64) -> Option<u64> {
         self.1.lock().unwrap().at(tick)
     }
 
@@ -2618,15 +2641,9 @@ impl Decider {
         }
         let answer = verdict(&self.decided).map(|commit| match commit {
             true => Answer::Commit,
-            false if shadow && self.hashed.contains(&true) => {
-                match self.commands.fingerprint(held.tick) {
-                    Some(fingerprint) => Answer::Shadow {
-                        fingerprint,
-                        whole_second: verify::whole_second(math, self.rate, held.tick),
-                    },
-                    None => Answer::Withhold,
-                }
-            }
+            false if shadow && self.hashed.contains(&true) => self
+                .commands
+                .shadow(held.tick, verify::whole_second(math, self.rate, held.tick)),
             false => Answer::Withhold,
         });
         let answered = answer.is_some_and(|a| self.answers.push((held.tick, a)).is_ok());
@@ -3504,6 +3521,25 @@ mod tests {
     // another tick shown after it.
     #[test]
     fn only_a_tick_withheld_in_shadow_is_hashed() {
+        let data = Hashed::Data { max_bytes: 8 };
+        let grain = [7u8; 8];
+        let shadow = Answer::Shadow {
+            fingerprint: 37,
+            whole_second: false,
+        };
+        let got = shadow_record(shadow, &grain);
+        let (hash, whole) = data.grain(0, 2, false, &grain).unwrap();
+        let expected = UnitRecord {
+            output: 0,
+            unit: 2,
+            hash,
+            fingerprint: 37,
+            whole,
+        };
+        assert_eq!(got, expected);
+    }
+
+    fn shadow_record(shadow: Answer, grain: &[u8]) -> UnitRecord {
         let (ask, _asks) = ring(IN_FLIGHT);
         let (mut answer, answers) = ring(IN_FLIGHT);
         let (unit, mut units) = ring(IN_FLIGHT);
@@ -3537,31 +3573,105 @@ mod tests {
             digest: 0,
             may_commit_through: true,
         };
-        let grain = [7u8; 8];
-        let shadow = Answer::Shadow {
-            fingerprint: 37,
-            whole_second: false,
-        };
         for a in [(1, Answer::Withhold), (2, shadow), (3, Answer::Commit)] {
             answer.push(a).unwrap();
         }
         for tick in 1..=3 {
             assert_eq!(fence.decide(&held(tick), 0), Some(tick == 3));
             for output in 0..2 {
-                fence.withheld(tick, output, Content::Grain(&grain));
+                fence.withheld(tick, output, Content::Grain(grain));
             }
-            fence.withheld(tick + 1, 0, Content::Grain(&grain));
+            fence.withheld(tick + 1, 0, Content::Grain(grain));
         }
-        let (hash, whole) = data.grain(0, 2, false, &grain).unwrap();
-        let expected = UnitRecord {
-            output: 0,
-            unit: 2,
-            hash,
-            fingerprint: 37,
-            whole,
-        };
-        assert_eq!(units.pop(), Some(expected));
+        let record = units.pop().unwrap();
         assert_eq!(units.pop(), None);
+        record
+    }
+
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn both_verifiers_report_the_commands_each_reducer_applied() {
+        use crate::common::function::{Cmd, Config, Counter, commands, commit, enable, timeline};
+        use crate::reducer::Reducer;
+        use crate::verifier::{
+            Output, Verifier,
+            tests::{Dir, def, libmxl},
+        };
+        use mfdk_mxl::{domain::Domain, flow::Essence};
+        use mfdk_time::Harness;
+
+        let lib = libmxl();
+        let dir = Dir::new("entries");
+        let domain = Domain::open(&lib, &dir.0).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
+        let data = def(0, rate, Essence::Data { max_bytes: 8 });
+        let mut writer = domain.grain_writer(&data).unwrap();
+        for k in 2..=3 {
+            let mut g = writer.open(k).unwrap();
+            g.payload().fill(7);
+            g.commit().unwrap();
+        }
+        let outputs = [Output {
+            flow: data.id,
+            hashed: Some(Hashed::Data { max_bytes: 8 }),
+            foreign: AtomicBool::new(false),
+        }];
+        let (mut verifier, absent) = Verifier::open(&domain, &outputs, Harness, (rate, 1), 0);
+        assert!(absent.is_empty());
+        // The same two commands at tick 2, either first in the batch or
+        // after another command that already applied on tick 1.
+        let reduce = |earlier: bool| {
+            let mut batch = vec![(Cmd::Set { to: 9 }, 20), (Cmd::Add { by: 1 }, 20)];
+            if earlier {
+                batch.insert(0, (Cmd::Set { to: 1 }, 10));
+            }
+            let mut c = timeline();
+            commit(&mut c, 1, &enable());
+            commit(&mut c, 2, &commands(0, 1, &batch));
+            let live = Live::new(c);
+            let at = (
+                1 << 20,
+                mfdk_describe::describe::Domain::new("tick"),
+                rate,
+                1,
+            );
+            let mut reducer = Reducer::<Counter>::new(
+                &live.get(),
+                &Config { level: 0 },
+                at,
+                &Harness,
+                (mfdk_rt::params::feed().0, ring(8).0),
+            )
+            .unwrap();
+            for k in 1..=3 {
+                reducer
+                    .step_live(&live, k, k * 10, |_| false, None)
+                    .unwrap();
+            }
+            live
+        };
+        let mut record = |live: Live| {
+            let mut units = Vec::new();
+            for k in 2..=3 {
+                assert!(live.verify(k, &mut verifier, |u| units.push(u)));
+            }
+            assert_eq!(units.len(), 2);
+            assert_ne!(units[0].fingerprint, 0);
+            assert_eq!(units[1].fingerprint, 0);
+            assert_eq!(
+                live.shadow(3, false),
+                Answer::Shadow {
+                    whole_second: false,
+                    fingerprint: 0
+                }
+            );
+            let shadow = shadow_record(live.shadow(2, false), &[7; 8]);
+            assert_eq!(units[0], shadow);
+            shadow
+        };
+        let first = record(reduce(false));
+        assert_eq!(first, record(reduce(false)));
+        assert_ne!(first.fingerprint, record(reduce(true)).fingerprint);
     }
 
     #[test]

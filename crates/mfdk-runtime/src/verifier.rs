@@ -389,7 +389,7 @@ fn page_hash(reader: &Reader<'_, '_>, page: u64) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::{env, fs};
 
@@ -403,7 +403,7 @@ mod tests {
 
     const SEED: u64 = 0x5eed;
 
-    fn libmxl() -> Libmxl {
+    pub(crate) fn libmxl() -> Libmxl {
         let runtime = env::var_os("MFDK_DOMAIN_RUNTIME").expect("a runtime prefix");
         // SAFETY: the path names libmxl, whose initialisers need nothing
         // from the caller.
@@ -411,10 +411,10 @@ mod tests {
     }
 
     /// An empty domain directory, removed when dropped.
-    struct Dir(PathBuf);
+    pub(crate) struct Dir(pub(crate) PathBuf);
 
     impl Dir {
-        fn new(name: &str) -> Dir {
+        pub(crate) fn new(name: &str) -> Dir {
             let dir = PathBuf::from(format!(
                 "/dev/shm/mfdk-verifier-{}-{name}",
                 std::process::id()
@@ -431,7 +431,7 @@ mod tests {
         }
     }
 
-    fn def(slot: u32, rate: Rate, essence: Essence) -> FlowDef {
+    pub(crate) fn def(slot: u32, rate: Rate, essence: Essence) -> FlowDef {
         FlowDef {
             id: member_flow_id("3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b", slot),
             label: "out".into(),
@@ -443,7 +443,7 @@ mod tests {
         }
     }
 
-    fn video(rate: Rate, slot: u32, height: u32, scan: Scan) -> FlowDef {
+    pub(crate) fn video(rate: Rate, slot: u32, height: u32, scan: Scan) -> FlowDef {
         let essence = Essence::Video {
             media_type: "video/v210".into(),
             width: 96,
