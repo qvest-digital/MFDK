@@ -1692,7 +1692,7 @@ impl<M: Marker + Send + Sync> Form<M> {
     /// task of its own, one at a time, so no copy of it commits after it.
     async fn turn(&mut self) {
         let deadline = tokio::time::Instant::now() + TURN;
-        if !self.ready_for_turn().await {
+        if self.advance_startup().await {
             return;
         }
         let m = self.raft.metrics().borrow().clone();
@@ -1896,19 +1896,20 @@ impl<M: Marker + Send + Sync> Form<M> {
             let _ = within(deadline, self.raft.change_membership(to, false)).await;
         }
     }
-    async fn ready_for_turn(&mut self) -> bool {
+    /// Returns true when startup or rejoin consumes this turn.
+    async fn advance_startup(&mut self) -> bool {
         if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
-            return false;
+            return true;
         }
         if let Err(e) = self.rejoin.period(&self.raft, &self.exchange).await {
             *self.rejoined.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit(e));
-            return false;
+            return true;
         }
         if let Some(boot) = self.boot.take() {
             self.boot = self.boot(boot).await;
-            return false;
+            return true;
         }
-        true
+        false
     }
 }
 

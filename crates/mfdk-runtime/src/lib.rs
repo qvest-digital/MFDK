@@ -733,10 +733,7 @@ struct ClockDomain {
     block_max: u64,
 }
 
-/// The descriptor's one clock domain at the booking's `values`, refused
-/// unless its execution is the entry point's `execution`.
-/// The booking's write-ahead, ns, from its resolved `timing`: `aheadMs`,
-/// none where the booking sets it 0 or not at all.
+/// The configured write-ahead in nanoseconds, zero when absent.
 fn ahead_ns(timing: &Value) -> u64 {
     timing["aheadMs"]
         .as_u64()
@@ -744,6 +741,7 @@ fn ahead_ns(timing: &Value) -> u64 {
         .saturating_mul(1_000_000)
 }
 
+/// Resolves the single clock domain and checks its execution mode against the entry point.
 fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<ClockDomain, Exit> {
     let domains = descriptor["components"][0]["domains"]
         .as_object()
@@ -1001,8 +999,7 @@ where
         .filter(|(_, spec)| declared.iter().any(|out| follows(out, spec)))
         .map(|(i, _)| i)
         .collect();
-    let audio = |out: &&Value| out["geometry"].get("channels").is_some();
-    let continuous = declared.iter().any(audio);
+    let continuous = declared.iter().copied().any(audio_output);
     let tau = tick_ns(rate, block);
     let guard = replica::guard(&booking.descriptor);
     // Every output is pending until the lane runs, from before the first
@@ -2862,6 +2859,10 @@ fn probed(probe: &mut Readiness, ready: bool, majority: bool, booked: bool, now:
     probe.observe(ready && booked, ready && majority, now)
 }
 
+fn audio_output(out: &Value) -> bool {
+    out["geometry"].get("channels").is_some()
+}
+
 fn output_timing(
     name: &str,
     rate: Rate,
@@ -2870,10 +2871,7 @@ fn output_timing(
 ) -> Result<(Rate, Vec<bool>, Vec<Splice>), Exit> {
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
-    let discrete: Vec<bool> = declared
-        .iter()
-        .map(|out| out["geometry"].get("channels").is_none())
-        .collect();
+    let discrete: Vec<bool> = declared.iter().map(|out| !audio_output(out)).collect();
     // An audio output switches keys on a page boundary, a grain output at
     // every tick: the fence decides each tick by them, and the leader
     // names a baseline by them.
