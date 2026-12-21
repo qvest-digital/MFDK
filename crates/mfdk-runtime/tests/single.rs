@@ -226,6 +226,15 @@ fn lane(
 }
 
 impl Running {
+    /// The activation tick returned by the command API.
+    fn set(&self, to: u64) -> u64 {
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        let (status, record) = post(self.api, "set", &body);
+        assert_eq!(status, 200, "{record}");
+        let at = record["activation"]["activation_time"].as_str().unwrap();
+        Harness.index_at(rate(), mfdk_api::activation::parse_time(at).unwrap())
+    }
+
     /// The params of tick `k`, once the lane ran it.
     fn params(&mut self, k: u64) -> u64 {
         let deadline = Instant::now() + STUCK;
@@ -536,14 +545,20 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
 fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = run(dir.path());
+    let mut ticks = Vec::new();
     for to in 1..=20 {
-        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
-        assert_eq!(post(s.api, "set", &body).0, 200);
+        ticks.push((s.set(to), to));
     }
-    assert_eq!(s.params(s.first + 200), 20);
-    s.params(s.first + 210);
-    let unprocessed = s.live.timeline().lock().unwrap().unprocessed();
-    assert_eq!(unprocessed, None, "a committed tick's state is still kept");
+    for (tick, value) in ticks {
+        assert_eq!(s.params(tick), value, "tick {tick}");
+    }
+    // The reducer takes the lane's commit reports on its next turn.
+    let deadline = Instant::now() + STUCK;
+    let unprocessed = || s.live.timeline().lock().unwrap().unprocessed();
+    while let Some(index) = unprocessed() {
+        assert!(Instant::now() < deadline, "entry {index} is still kept");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     s.end();
 }
 
@@ -556,11 +571,27 @@ fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
 fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = run(dir.path());
-    assert_eq!(post(s.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
-    assert_eq!(s.params(s.first + 60), 4);
-    let panics = format!(r#"{{"args": {{"to": {PANICS}}}}}"#);
-    assert_eq!(post(s.api, "set", &panics).0, 200);
-    assert_eq!(s.params(s.first + 250), 4, "the Void restored the state");
+    let applied = s.set(4);
+    assert_eq!(s.params(applied), 4);
+    let fault = s.set(PANICS);
+    let deadline = Instant::now() + STUCK;
+    loop {
+        {
+            let ran = s.ran.lock().unwrap();
+            if let Some(result) = ran.get(&fault) {
+                assert_eq!(*result, None, "the faulting tick halted");
+                if let Some(value) = ran.range(fault + 1..).find_map(|(_, value)| *value) {
+                    assert_eq!(value, 4, "the Void restored the state");
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no recovery from fault at {fault}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     s.end();
 }
 
