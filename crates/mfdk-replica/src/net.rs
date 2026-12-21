@@ -572,12 +572,41 @@ pub(crate) async fn accept(
     endpoint: &Endpoint,
 ) -> io::Result<(TlsStream<TcpStream>, Hello)> {
     tcp.set_nodelay(true)?;
+    keep_alive(&tcp)?;
     let greeted = tokio::time::timeout(HELLO_WITHIN, greet(tcp, tls, endpoint)).await;
     let (stream, theirs) = greeted
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         .inspect_err(|e| endpoint.series.tls_failed(UNKNOWN, e))?;
     endpoint.meet(theirs.clone())?;
     Ok((stream, theirs))
+}
+
+/// Probes an accepted connection once it is idle for a minute, so one whose
+/// peer's host died without closing it ends and frees its descriptor.
+fn keep_alive(tcp: &TcpStream) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let options = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
+    ];
+    for (level, name, value) in options {
+        let value: libc::c_int = value;
+        // SAFETY: `tcp` owns the descriptor for the call, and `value` is a
+        // c_int whose size is given.
+        let r = unsafe {
+            libc::setsockopt(
+                tcp.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// A client without a certificate is dropped, whatever the acceptor allows.
@@ -1277,6 +1306,48 @@ mod tests {
     use crate::wire::{HEADER, WIRE, epoch_frame};
     use serde::Serialize;
     use serde::de::DeserializeOwned;
+
+    // The kernel ends an idle connection of a host that is gone only with
+    // both options set, read back here from an accepted socket.
+    #[tokio::test]
+    async fn an_accepted_connection_is_probed_while_idle() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        drop(TcpStream::connect(listener.local_addr().unwrap()).await);
+        let (tcp, _) = listener.accept().await.unwrap();
+        // The peer closed, so the handshake fails; the options stay.
+        let tcp = tcp.into_std().unwrap();
+        let taken = TcpStream::from_std(tcp.try_clone().unwrap()).unwrap();
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
+        let ring = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let tls = tokio_rustls::rustls::ServerConfig::builder_with_provider(ring)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(
+                tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
+            ));
+        let (endpoint, _) = Endpoint::new(hello(1, WIRE), false);
+        let accepted = accept(taken, &Arc::new(tls).into(), &endpoint).await;
+        assert!(accepted.is_err());
+        for (level, name, set) in [
+            (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+            (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
+        ] {
+            let mut value: libc::c_int = 0;
+            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `tcp` owns the descriptor, and `value` and `len`
+            // describe one c_int to write to.
+            let r = unsafe {
+                let to = (&raw mut value).cast();
+                libc::getsockopt(tcp.as_raw_fd(), level, name, to, &mut len)
+            };
+            assert_eq!((r, value), (0, set));
+        }
+    }
     use tokio::io::AsyncWriteExt;
 
     /// Reads a frame of no epoch, as the far end of a connection.
