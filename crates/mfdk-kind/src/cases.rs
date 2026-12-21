@@ -244,28 +244,29 @@ pub fn cfg_003(run: &Run) -> Outcome {
         if let Err(why) = ready(run, rel)? {
             return Ok(Err(why));
         }
-        let (engines, _) = pods(run.cluster, rel)?;
-        let Some((first, rest)) = engines.split_last() else {
+        let (mut engines, _) = pods(run.cluster, rel)?;
+        if engines.is_empty() {
             return Ok(Err("the release runs no engine".into()));
-        };
+        }
         // The roll is to replace one engine of a settled set, which the
         // others then refuse: every engine commits and is available first.
         // A roll started while the engines were Ready for less than the
         // StatefulSet's minReadySeconds replaced every engine at once.
-        if let Err(why) = advancing(run.cluster, ns, &engines)? {
-            return Ok(Err(why));
-        }
         let start = Instant::now();
         let engine = loop {
             let set = engine_set(run.cluster, rel)?;
-            if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
-                break set;
-            }
+            // Availability can lag a restart. Establish both conditions
+            // in the same attempt before changing the revision.
+            let why = if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
+                match advancing(run.cluster, ns, &engines)? {
+                    Ok(()) => break set,
+                    Err(why) => why,
+                }
+            } else {
+                "not every engine available".into()
+            };
             if start.elapsed() >= READY_WITHIN {
-                return Ok(Err(format!(
-                    "not every engine available within {} s",
-                    READY_WITHIN.as_secs()
-                )));
+                return Ok(Err(format!("the set did not settle: {why}")));
             }
             thread::sleep(Duration::from_secs(2));
         };
@@ -279,9 +280,21 @@ pub fn cfg_003(run: &Run) -> Outcome {
             return Ok(Err(why));
         }
         let start = Instant::now();
+        let first = loop {
+            if let Some(i) = first_rolled(&engines, &old, |pod| {
+                run.cluster.get(&["get", "pod", pod, "-n", ns])
+            })? {
+                break engines.remove(i);
+            }
+            if start.elapsed() >= READY_WITHIN {
+                return Ok(Err("the upgrade replaced no engine".into()));
+            }
+            thread::sleep(Duration::from_secs(2));
+        };
+        let rest = engines.as_slice();
         loop {
             // The roll deletes and recreates it, so it may be missing a while.
-            match run.cluster.get(&["get", "pod", first, "-n", ns]) {
+            match run.cluster.get(&["get", "pod", &first, "-n", ns]) {
                 Ok(pod) if exited(&pod, 78) && revision(&pod) != old => break,
                 Err(e) if !e.0.contains("NotFound") => return Err(e),
                 _ => {}
@@ -658,7 +671,21 @@ fn exited(pod: &Value, code: i64) -> bool {
         })
 }
 
-/// The StatefulSet revision `pod` runs.
+fn first_rolled(
+    engines: &[String],
+    old: &str,
+    mut get: impl FnMut(&str) -> Result<Value, Infra>,
+) -> Result<Option<usize>, Infra> {
+    // A Parallel roll replaces unavailable pods before available ones,
+    // even when a lower ordinal lost readiness after the gate passed.
+    for (i, pod) in engines.iter().enumerate() {
+        if moved(get(pod), old)? {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a pod read as `got` has left revision `old`: replaced, or gone
 /// while the roll replaces it.
 fn moved(got: Result<Value, Infra>, old: &str) -> Result<bool, Infra> {
@@ -970,8 +997,20 @@ mod tests {
         assert_eq!(behind(&two(1, 1), &two(2, 2)), None);
     }
 
-    // A pod the roll is replacing is briefly missing: that is the roll
-    // having reached it, a fail of the case and not an error of the run.
+    #[test]
+    fn the_first_replacement_can_be_a_lower_ordinal() {
+        let engines = ["a", "b", "c"].map(String::from);
+        let rolled = |changed: &str| {
+            first_rolled(&engines, "old", |pod| {
+                let rev = if pod == changed { "new" } else { "old" };
+                Ok(json!({"metadata": {"labels": {"controller-revision-hash": rev}}}))
+            })
+        };
+        assert_eq!(rolled(""), Ok(None));
+        assert_eq!(rolled("c"), Ok(Some(2)));
+        assert_eq!(rolled("b"), Ok(Some(1)));
+    }
+
     #[test]
     fn a_missing_pod_has_left_the_old_revision() {
         let pod = |rev: &str| json!({"metadata": {"labels": {"controller-revision-hash": rev}}});
