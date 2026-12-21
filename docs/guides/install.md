@@ -8,11 +8,28 @@ so everything is built from source.
 
 | tool | for |
 |---|---|
-| Linux on amd64 or arm64 | the only platforms CI builds and tests |
+| Linux on amd64 (x86-64-v3) or arm64 (armv8.5-a) | the only platforms CI builds and tests |
 | git | the source |
 | [rustup](https://rustup.rs) | the Rust toolchain; it installs the version `rust-toolchain.toml` pins on first use |
 | a C compiler, such as gcc or clang | crates that build C code, `ring` among them |
 | Docker with buildx, and [yq](https://github.com/mikefarah/yq) 4 | the domain runtime and the images |
+
+The images check the CPU before starting the function. Missing features
+give exit 78. See [Preflight](../concepts/rt-setup.md#preflight).
+
+Docker needs a writable configuration directory (`DOCKER_CONFIG`, by
+default `~/.docker`). On a shared machine, choose unused image tags.
+`--load -t` can move an existing tag. For example, replace `:host` with
+`:demo7` on both images throughout the guides, including `docker run`,
+`--build-arg BUILDER=mfdk-builder:demo7` and
+`--build-arg RUNTIME=mfdk-runtime:demo7`.
+
+A host Cargo job limit stops at the container boundary. To cap builds,
+pass `-e CARGO_BUILD_JOBS=2` to `docker run` before the image. For builds
+inside Dockerfiles, set `ENV CARGO_BUILD_JOBS=2` in each stage that runs
+Cargo, before the first build. The builder requires a clean checkout.
+For a local limit, use a copy outside the checkout and pass its path
+as the final `--file PATH` option to `images/build.sh`.
 
 The [deploy guide](deploy.md) also needs kind, kubectl and Helm.
 
@@ -22,6 +39,16 @@ network for rustup, crates, libmxl's source, CI's golden image, the
 MFDK's own repository on GitHub and kind's node image.
 
 ## 1. Get the source
+
+Both the host and the builder need anonymous HTTPS access to the
+repository. If Git tries SSH, check URL rewrites (`insteadOf`).
+Check the identity for the scaffold's first commit before building.
+Both commands must print a value.
+
+```sh
+git config user.name
+git config user.email
+```
 
 ```sh
 git clone https://github.com/qvest-digital/MFDK.git
@@ -50,16 +77,14 @@ rows](../concepts/goldens.md), `check` runs a function's checks in one
 run, [`mfdk check`](../reference/check.md), and `new` writes a new
 function's repository, [`mfdk new`](../reference/new.md). `bless` and
 `new` load libmxl, as does the golden step of `check`, so the later
-steps run `bless` and `new` in a container. This `mfdk` runs them on a
-machine with the domain runtime at `/opt/mxl`, step 4's last
-paragraph, and its `new` takes the checkout with `--mfdk-path`.
+steps run both in a container without installing libmxl on the host.
 
 ## 3. Build the domain runtime
 
 A function reads and writes media through libmxl, the library of the
 [MXL](https://github.com/dmf-mxl/mxl) project. The domain runtime is
-libmxl built from the revision `bom/bom.yaml` pins, for this machine's
-arch:
+libmxl built for this machine's arch. The bill of materials (BOM)
+in `bom/bom.yaml` pins its revision.
 
 ```sh
 domain-runtime/build.sh runtime target/domain-runtime
@@ -104,7 +129,9 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mx
 It builds inside the container, so nothing it writes stays behind, and it
 ends with `test result: ok. 6 passed; 0 failed; 0 ignored`. Without
 libmxl at that path the tests panic with `DlOpen { desc:
-"/opt/mxl/lib/libmxl.so.1: cannot open ..." }`. A machine with the tree
+"/opt/mxl/lib/libmxl.so.1: cannot open ..." }`.
+
+**Optional host install.** A machine with the tree
 copied to `/opt/mxl`, which needs root, runs the same `cargo` command
 without the container.
 
@@ -151,11 +178,28 @@ wrote: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1)
 
 `../functions/demo` holds one commit. `--arch host` blesses rows for
 this machine's arch only; the builder for one arch holds that arch's
-sysroot alone, so `--arch all` needs the builder of both, which CI
-builds: [The bless flow](../concepts/goldens.md#the-bless-flow).
-`cargo test --locked` in `../functions/demo` runs on this machine
-without libmxl; its first `cargo` command fetches the MFDK from GitHub
-at the pinned commit. `mfdk new` leaves the build it blessed with in
+sysroot (the target's headers and libraries) alone. For `--arch all`,
+use the builder with both sysroots that CI builds: [The bless flow](../concepts/goldens.md#the-bless-flow).
+
+Test without libmxl on the host. The first run fetches MFDK at the pin.
+
+```sh
+(cd ../functions/demo && cargo test --locked)
+echo "exit $?"
+```
+
+Expect passing tests and `exit 0`. Cargo can also print these errors for
+the unfilled templates `crates/mfdk-cli/templates/rust/Cargo.toml` and
+`crates/mfdk-cli/templates/rust/compute/Cargo.toml`, respectively.
+
+```text
+error: missing key for inline table element, expected key
+error: invalid character `{` in package name: `{{name}}-compute`, the first character must be a Unicode XID start character (most letters or `_`)
+```
+
+Investigate any other error or nonzero exit.
+
+`mfdk new` leaves the build it blessed with in
 `demo/target`, about 2 GB, which git ignores and `rm -rf demo/target`
 removes. [`mfdk new`](../reference/new.md) lists what it writes.
 

@@ -44,14 +44,8 @@ for the timecode example.
 
 ## 1. Test on the host
 
-Cargo scans the unfilled `Cargo.toml` templates under
-`crates/mfdk-cli/templates/rust` in its copy of MFDK. These diagnostics
-can recur on each command without failing the build:
-
-```text
-error: missing key for inline table element, expected key
-error: invalid character `{` in package name: `{{name}}-compute`, the first character must be a Unicode XID start character (most letters or `_`)
-```
+See [the first test run](install.md#5-start-a-function) for the two
+template diagnostics Cargo can repeat.
 
 In `../functions/demo`, check the test results and exit status (0):
 
@@ -195,6 +189,7 @@ The self-check prints nothing and exits 0. The image is for this
 machine's arch; [Builder](../reference/images.md#builder) says what the
 other arch's needs.
 
-[`mfdk-render`](../reference/chart.md#rendering-a-chart) renders the
-chart of a function outside this repository from its descriptor.
+To render and install the [demo chart](../reference/chart.md#rendering-a-chart),
+return to the MFDK checkout (`cd ../../MFDK` for the default clone name).
+
 [Deploy](deploy.md) installs the timecode example's chart on kind.

@@ -129,6 +129,23 @@ and written to `/dev/termination-log`, which Kubernetes shows as the
 container's last termination reason. The log, the metrics and the ops
 listener are in [Observability](../reference/observability.md).
 
+### An unready pod
+
+Read `kubectl describe pod POD` for events and the last termination
+reason. Compare `kubectl logs POD` with `kubectl logs POD --previous`
+after a restart. Replace `POD` with the pod name.
+
+| symptom | check |
+|---|---|
+| exit 75 | Domain access, device availability or the `rejoin` termination message above |
+| exit 78 | [Start checks](#start-checks) and the input history requirements above for `history_short` |
+| rollout stuck | [Roll gate](departures.md#the-gate) and the voters still up |
+
+Before rolling back or deleting a pod, read the
+[fault record restrictions](faults.md#the-fault-record),
+[rollback limits](faults.md#halting-on-a-fault) and
+[stale pod after a revert](departures.md#the-pod-a-revert-left-behind).
+
 ## The lane
 
 The domain's rate and block come from the descriptor, a parameter taken

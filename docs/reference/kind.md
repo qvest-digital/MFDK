@@ -14,9 +14,14 @@ flowchart LR
     down --> report["report.json, exit code"]
 ```
 
+Before running either command, check the [cluster name](#cluster).
+The runner deletes an existing cluster named `mfdk-` followed by the
+first eight hex digits of the checkout path's SHA-256 hash.
+
 ```sh
+mfdk-kind --descriptor FILE --node-image REF --case MFDK-KND-001
 mfdk-kind --descriptor FILE --library DIR --node-image REF \
-    [--image REF] [--load REF]... [--crd FILE]... [--case ID]... \
+    --image REF [--load REF]... [--crd FILE]... [--case ID]... \
     [--checkout DIR] [--out DIR]
 ```
 
