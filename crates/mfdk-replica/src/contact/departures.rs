@@ -61,7 +61,7 @@ fn departure(voter: NodeId, class: Class) -> Departure {
     }
 }
 
-fn built(cs: &mut [Contact]) {
+pub(super) fn built(cs: &mut [Contact]) {
     let versions = crate::report::Versions::default();
     for c in cs.iter_mut() {
         c.set_identity([0; 32], versions, [0; 32]);
@@ -391,11 +391,7 @@ fn a_producing_peer_commits_and_does_not_depart() {
 fn a_committing_donor_commits_on_this_voters_key() {
     let mut cs = mesh(None);
     let versions = crate::report::Versions::default();
-    for c in &mut cs {
-        c.set_identity([0; 32], versions, [0; 32]);
-        c.set_built(true, false);
-        c.set_processed(Some(MS), None);
-    }
+    built(&mut cs);
     rounds(&mut cs, 0, 20 * MS, &[]);
     assert!(cs[0].committing_donor(20 * MS));
     cs[0].set_identity([1; 32], versions, [0; 32]);

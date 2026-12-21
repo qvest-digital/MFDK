@@ -96,12 +96,7 @@ fn rounds(cs: &mut [Contact], from: u64, to: u64, cut: &[(NodeId, NodeId)]) {
 #[test]
 fn a_resync_needs_a_quorum_without_the_engine_and_a_donor() {
     let mut cs = mesh(5);
-    let versions = crate::report::Versions::default();
-    for c in cs.iter_mut() {
-        c.set_identity([0; 32], versions, [0; 32]);
-        c.set_built(true, false);
-        c.set_processed(Some(MS), None);
-    }
+    super::departures::built(&mut cs);
     rounds(&mut cs, 0, 20 * MS, &[]);
     assert!(!cs[3].ask_resync(20 * MS), "not diverged");
     cs[3].diverge();
@@ -150,13 +145,7 @@ fn a_resync_needs_a_quorum_without_the_engine_and_a_donor() {
 #[test]
 fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
     let mut cs = mesh(3);
-    let versions = crate::report::Versions::default();
-    let start = |c: &mut Contact| {
-        c.set_identity([0; 32], versions, [0; 32]);
-        c.set_built(true, false);
-        c.set_processed(Some(MS), None);
-    };
-    cs.iter_mut().for_each(start);
+    super::departures::built(&mut cs);
     rounds(&mut cs, 0, 20 * MS, &[]);
     cs[1].diverge();
     cs[2].withdraw(0);
@@ -166,7 +155,7 @@ fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
     assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
     cs[1] = Contact::new(2, Role::Engine, T);
     cs[1].set_config(config(&[&[1, 2, 3]]), &[]);
-    start(&mut cs[1]);
+    super::departures::built(&mut cs[1..2]);
     for c in &mut cs[..2] {
         c.set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
         c.record_unit(unit(TICK.index, 5));
@@ -186,12 +175,7 @@ fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
 #[test]
 fn a_resync_waits_for_the_engines_to_roll() {
     let mut cs = mesh(3);
-    let versions = crate::report::Versions::default();
-    for c in cs.iter_mut() {
-        c.set_identity([0; 32], versions, [0; 32]);
-        c.set_built(true, false);
-        c.set_processed(Some(MS), None);
-    }
+    super::departures::built(&mut cs);
     cs[0].set_revision(1);
     cs[1].set_revision(1);
     rounds(&mut cs, 0, 20 * MS, &[]);
@@ -228,12 +212,7 @@ fn a_resync_waits_for_the_engines_to_roll() {
 #[test]
 fn two_withdrawn_engines_never_resync_on_a_lone_committer_that_differs() {
     let mut cs = mesh(3);
-    let versions = crate::report::Versions::default();
-    for c in cs.iter_mut() {
-        c.set_identity([0; 32], versions, [0; 32]);
-        c.set_built(true, false);
-        c.set_processed(Some(MS), None);
-    }
+    super::departures::built(&mut cs);
     cs[0].withdraw(0);
     cs[1].withdraw(0);
     cs[2].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
@@ -323,12 +302,7 @@ fn an_unbuilt_or_diverged_report_clears_verified() {
 #[test]
 fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     let mut cs = mesh(3);
-    let versions = crate::report::Versions::default();
-    for c in cs.iter_mut() {
-        c.set_identity([0; 32], versions, [0; 32]);
-        c.set_built(true, false);
-        c.set_processed(Some(MS), None);
-    }
+    super::departures::built(&mut cs);
     cs[0].diverge();
     rounds(&mut cs, 0, 20 * MS, &[]);
     assert!(!cs[0].rebuild(20 * MS), "beside a donor");

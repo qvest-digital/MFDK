@@ -1413,13 +1413,7 @@ mod tests {
             })
             .collect();
         for now in (NOW..=NOW + 10 * MS).step_by(crate::contact::PERIOD as usize) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
         }
         cs
     }
@@ -2232,13 +2226,7 @@ mod tests {
                 c.set_inputs(records);
             }
             for now in (from..from + 60 * MS).step_by(period) {
-                let mut sent = Vec::new();
-                for c in cs.iter_mut() {
-                    c.period(now, |to, r| sent.push((to, r.clone())));
-                }
-                for (to, r) in sent {
-                    cs[to as usize - 1].fold(&r, now, now);
-                }
+                crate::contact::departures::exchange(cs, now, &[]);
                 let passes: Passes<'_> = &|_, _, d| d != "B";
                 let followed = (2, 20 * MS, &[0, 1][..], passes);
                 for e in l.inputs(
@@ -2729,13 +2717,7 @@ mod tests {
         cs[2].depart(Some(Class::Roll), true);
         let at = NOW + 20 * MS;
         for now in (NOW + 12 * MS..=at).step_by(crate::contact::PERIOD as usize) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
         }
         let mut l = leader();
         let entries = l.depart(&Harness, &mut cs[0], 1, at);
@@ -2776,13 +2758,7 @@ mod tests {
         let mut entered = Vec::new();
         let period = crate::contact::PERIOD as usize;
         for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
             for e in l.inputs(
                 &Harness,
                 &mut cs[0],
@@ -2934,13 +2910,7 @@ mod tests {
                 if now == NOW + 150 * MS {
                     cs[0].note_commit(LogId::new(CommittedLeaderId::new(1, 1), 1));
                 }
-                let mut sent = Vec::new();
-                for c in cs.iter_mut() {
-                    c.period(now, |to, r| sent.push((to, r.clone())));
-                }
-                for (to, r) in sent {
-                    cs[to as usize - 1].fold(&r, now, now);
-                }
+                crate::contact::departures::exchange(&mut cs, now, &[]);
                 // Until 100 ms on, this replica reads another flow.
                 let own = |_, _| (now >= NOW + 100 * MS).then(|| "def".to_string());
                 for e in l.inputs(
@@ -3006,13 +2976,7 @@ mod tests {
         let mut entered = Vec::new();
         let period = crate::contact::PERIOD as usize;
         for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
-            let mut sent = Vec::new();
-            for c in cs.iter_mut() {
-                c.period(now, |to, r| sent.push((to, r.clone())));
-            }
-            for (to, r) in sent {
-                cs[to as usize - 1].fold(&r, now, now);
-            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
             let own = |_, _| Some("def".to_string());
             for e in l.inputs(
                 &Harness,
