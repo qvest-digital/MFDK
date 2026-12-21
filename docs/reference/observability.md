@@ -51,10 +51,10 @@ first read waits for an input's flow, a followed input holds its lane
 unbuilt or the lane builds the start hold, `startHold`, its reason
 `inputs_pending`, `lane_building` or, for an engine whose build failed
 after the lane started on the others,
-`opening`. Each input names its state, `live`, `filled`, `refused` or
-`unconfigured`, from the tick the lane took it at, and once committed
-its flow's readable history, `historyNs`, and the upstream's earliest
-commit its definition carries, `earliestCommitNs`. The witness's page
+`opening`. Each entry in `inputs` gives `name`, `floorSource` and `state`
+(`live`, `filled`, `refused` or `unconfigured`). Where available,
+`historyNs` gives the readable history and `earliestCommitNs` the
+upstream's earliest commit. The witness's page
 carries its role, indices, timing in force, log bytes
 against the cap, whether it is late or still measuring w, and per engine
 its snapshot index and whether it is in contact. `/delivering` and
@@ -198,6 +198,14 @@ logged as `function.records_dropped`. A tick a class-3 replica replays
 while it joins drops its writes and records without counting them.
 
 ## Logs
+
+| Symptom | Check first |
+|---|---|
+| Process exited with an error | `exit.failed` gives `code` and `reason`. See [Exit codes](../concepts/runtime.md#exit-codes). |
+| Ready engine is idle | Check `startHold` in [`/status`](../concepts/runtime.md#the-lane). |
+| Output missing | Check `replica.withhold_branch` for changes in the [withhold decision](../concepts/commit-and-withhold.md) and `output.write_failed` for write errors. |
+| Replica cannot join | Check `replica.replay_fault` and [join requirements](../concepts/joins.md). |
+| Processing halted after restart | Check `fault.record` and [recovery](../concepts/faults.md#the-fault-record). |
 
 Each record is one JSON object on a line of stdout:
 

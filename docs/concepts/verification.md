@@ -105,8 +105,11 @@ that unit with XXH3-64 and reports its hash and entry fingerprint.
 | audio | the page's sample bit patterns, channels interleaved per sample |
 | data, events | the header and the first `maxBytes` (default 4096) of the slot, which the writer zeroes before each write |
 
-A divergence on lines never drawn shows on the next whole grain, within
-a second. A grain is numbered by its tick and an audio page by its page
+The next whole grain reveals a difference only if it persists until
+then. A change to unsampled lines in a single frame can go undetected.
+Use `verify: full` to hash every video grain in full.
+
+A grain is numbered by its tick and an audio page by its page
 index, so a tick longer than a page that completes two reports two
 units. A peer's hash of a unit counts once the peer committed the tick
 that completes it, the tick that holds the unit's last sample.

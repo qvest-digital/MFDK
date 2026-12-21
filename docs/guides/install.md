@@ -31,7 +31,7 @@ Cargo, before the first build. The builder requires a clean checkout.
 For a local limit, use a copy outside the checkout and pass its path
 as the final `--file PATH` option to `images/build.sh`.
 
-The [deploy guide](deploy.md) also needs kind, kubectl and Helm.
+The [deploy guide](deploy.md) also needs kind, kubectl, Helm and curl.
 
 Allow space for the images, the demo and the
 [example builds](../../examples/README.md#build-and-test). The guides need the
@@ -42,13 +42,11 @@ MFDK's own repository on GitHub and kind's node image.
 
 Both the host and the builder need anonymous HTTPS access to the
 repository. If Git tries SSH, check URL rewrites (`insteadOf`).
-Check the identity for the scaffold's first commit before building.
-Both commands must print a value.
-
-```sh
-git config user.name
-git config user.email
-```
+If a global rewrite redirects HTTPS to SSH, prefix just the clone
+below with `GIT_CONFIG_GLOBAL=/dev/null`. Use the same prefix for
+affected dependency fetches, for example `GIT_CONFIG_GLOBAL=/dev/null
+cargo fetch --locked` in `../functions/demo` after step 5. Exporting
+the variable also hides the global commit identity.
 
 ```sh
 git clone https://github.com/qvest-digital/MFDK.git
@@ -154,9 +152,16 @@ images/build.sh runtime target/domain-runtime/opt/mxl \
 ```
 
 [Builder](../reference/images.md#builder) lists what the builder holds.
-This writes `../functions/demo` with the builder's `mfdk` and hands the
-files to this machine's user. The commit takes the name and email
-`git config` gives here:
+Check the commit identity in `MFDK/`
+with the normal Git configuration. Both commands must print a value.
+
+```sh
+git config user.name
+git config user.email
+```
+
+The builder uses those values for the first commit in `../functions/demo`
+and returns ownership of the files to the current user.
 
 ```sh
 mkdir -p ../functions

@@ -67,11 +67,11 @@ returns six files:
 |---|---|
 | `Chart.yaml` | the function's name, `options.version`, and a dependency on `mfdk-chart` at the MFDK version from `oci://ghcr.io/qvest-digital/charts` |
 | `values.yaml` | the values below, with their defaults, each key the chart reads under a comment holding its description |
-| `values.schema.json` | a JSON Schema (draft 7) of those values: closed below every top-level key, while an unknown top-level key is admitted and ignored; every key the chart reads but those pinned to the descriptor carries a `description` |
+| `values.schema.json` | a draft 7 JSON Schema with a `description` for each key the chart reads except those pinned to the descriptor |
 | `templates/function.yaml` | `{{- include "mfdk.function" . }}` |
 | `files/mfdk.rules.yaml`, `files/mfdk-function.json` | MFDK's alert rules and dashboard, which `monitoring.prometheusRule` and `monitoring.dashboard` render |
 
-The schema refuses a key the chart does not read. The values under `mfdk`
+The schema rejects unknown keys in closed nested objects. Values under `mfdk`
 come from the descriptor and the schema pins each to its generated value,
 but for `mfdk.component.replicas`, `mfdk.io`, `mfdk.rollGate` and
 `mfdk.secrets`. `config` takes the schema of the
@@ -119,8 +119,8 @@ descriptor's parameters.
 
 `redundancy`, `witness` and `nmos` are refused where the profile does not
 offer them, `timing` where the component takes no timing key, and
-`metrics` where it has no input. Any
-other top-level key is admitted and ignored.
+`metrics` where it has no input. Other unknown top-level keys are
+ignored, so a typo can silently leave a default in place.
 
 The description of `redundancy` lists each mode the profile offers, the
 values that select it and the default mode; those of `replicaCount` and
@@ -386,6 +386,36 @@ engines waits at least `minReadySeconds` and one poll, 12 s, a settled
 set included; one begun right after an install or a whole-set restart
 waits until the engines are available. Its arguments are
 `--name=value` tokens only, and a binary skips a name it does not know.
+
+## Share a flow between two functions
+
+These values fragments connect two singletons on one node with the
+MXL CSI driver installed. Mount the same domain in both pods. For
+[v210](../../examples/v210/), use an existing `video/v210` source at
+50 grains/s up to 1920x1080. Replace the `src` ID with its flow ID.
+
+```yaml
+redundancy:
+  enabled: false
+mxl: {domainName: media, csi: {enabled: true}}
+mfdk:
+  io:
+    - {direction: Input, port: src, type: MxlFlow, id: 8f7e9be3-e818-4a43-92ff-e945410ed730}
+    - {direction: Output, port: clean, type: MxlFlow, id: 6fe114bb-07db-471b-a3bf-f39c06c11ed8}
+```
+
+For [probe](../../examples/probe/), give `watched-00` the ID of `clean`.
+
+```yaml
+mxl: {domainName: media, csi: {enabled: true}}
+mfdk:
+  io:
+    - {direction: Input, port: watched-00, type: MxlFlow, id: 6fe114bb-07db-471b-a3bf-f39c06c11ed8}
+```
+
+In the probe's [`/status`](observability.md), look in `inputs` for
+`name` equal to `watched-00` and `state` equal to `live`. This checks
+the input connection. For replicated outputs see [Merged outputs](#merged-outputs).
 
 ## Merged outputs
 

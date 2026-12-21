@@ -44,7 +44,9 @@ flowchart LR
 
 A 64-bit integer holds values up to 2^53 - 1 in magnitude, as the
 vocabulary does; a larger value does not encode. Floats, `HashMap`,
-`HashSet`, `usize`, tuples and generic types are refused at compile time.
+`HashSet`, `usize` and tuples are refused at compile time. The declared
+type cannot have generic parameters. Its fields can use the containers
+in the table, such as `Vec<T>` and `Option<T>`.
 
 A signal state, the `self` of `process`, derives `Snapshot` instead.
 It has no vocabulary type: `Snapshot` copies the raw bytes of each

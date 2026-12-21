@@ -44,14 +44,16 @@ The receiving replica turns the request into an envelope
 
 The replica hands the envelope to the leader: to its own leader's
 queue, or over the wire to the leader it knows, on the control
-connection, when that leader speaks wire version 2 or later. The
-leader's next turn, started by the command's arrival and at most 100 ms
-away, stamps or refuses it, and the answer goes back to the receiving
-replica before the entry is written. A replica that does not lead
-answers that it took nothing. A leader that stops leading drops what
-it queued, and so does one whose turn comes 2 s after a command's
-receipt. The receiving replica answers `not_applied` once 2 s from
-receipt passed without a stamp and its own admission of the entry.
+connection, when that leader speaks wire version 2 or later.
+The command prompts a leader turn within 100 ms. If the leader can
+[stamp commands](commit-and-withhold.md#the-leaders-turn), it stamps or refuses the
+command and answers before writing the entry. A replica that does
+not lead answers that it took nothing. A leader drops queued commands
+on losing leadership and discards unstamped commands near their deadline.
+
+The receiving replica allows 2 s from receipt for both the stamp and
+its own admission of the entry. On timeout it returns HTTP 503
+`not_applied`. Retry with the same payload and `Idempotency-Key`.
 
 ```text
 receiving replica                leader

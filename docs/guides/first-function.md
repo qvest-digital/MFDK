@@ -38,9 +38,8 @@ journal on its store:
 lockstep N and 2 + W the chart renders an `MxlFlowRedundancySet` per
 output, a custom resource of
 [mxl-k8s](https://github.com/qvest-digital/mxl-k8s), and 2 + W also
-runs a witness image;
-[Customize](customize.md#run-lockstep-and-send-a-command) sets up both
-for the timecode example.
+runs a witness image. [Customize](customize.md#run-lockstep-and-send-a-command)
+installs the resource definition and runs timecode in lockstep.
 
 ## 1. Test on the host
 
@@ -68,10 +67,11 @@ None of them needs libmxl.
 
 ## 2. Change the computation
 
-In `compute/src/lib.rs`, count every tick twice, and change the test
-that pins the result:
+In `compute/src/lib.rs`, update the comment and function to count each
+tick twice. Change the test to match.
 
 ```rust
+/// Twice the number of ticks plus the offset.
 pub fn count(ticks: u64, offset: u32) -> u64 {
     2 * ticks + u64::from(offset)
 }
@@ -135,7 +135,9 @@ rows](../concepts/goldens.md#scenarios-and-rows) lists the key.
 
 ## 4. Raise the compute version
 
-In `src/lib.rs`, raise `compute_version` from 1 to 2:
+In `src/lib.rs`, change "the number of ticks processed" to "twice the
+number of ticks processed" in the crate comment. Raise `compute_version`
+from 1 to 2:
 
 ```rust
 #[mfdk::function(name = "demo", compute_version = 2)]

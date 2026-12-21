@@ -15,8 +15,7 @@ and a keyless one admitted before a replica started from a snapshot
 reads 404 there. A client that reads 404 from another replica right
 after a 202 retries the read, or reads from the replica that answered
 the 202. `MFDK_AUTH_MODE` says who may use it ([Identity and
-roles](#identity-and-roles)); without it a replica refuses every
-request 401.
+roles](#identity-and-roles)).
 
 ## Routes
 
@@ -252,10 +251,11 @@ each restamp, is answered 202 with its record as it stands, `scheduled`.
 ```text
 request -> Idempotency-Key                400 malformed
         -> 64 unanswered on the connection?  429 too_many_in_flight
-        -> body at most 64 KiB, JSON      413 too_large, 400 malformed
+        -> readable body at most 64 KiB   413 too_large, 400 malformed
         -> an established identity        401 unauthenticated
         -> a declared command             404 not_found
         -> the command's role             403 forbidden
+        -> valid JSON                     400 malformed
         -> its operation's schema         422 schema
         -> preempt with the preempt role  403 forbidden
         -> the backend                    the record, or a problem
@@ -331,9 +331,12 @@ extensions carry the declaration from the descriptor:
 
 ## Identity and roles
 
-The API takes requests only from an identity that the `Authenticator`
-given to `Api::new` establishes; without one, every request is refused
-401. A read needs `viewer`. A command needs the role it declares, or a
+Without an identity from the `Authenticator` given to `Api::new`, an
+otherwise valid REST request gets 401. A [command request](#a-command-request)
+can fail earlier, for example on body size. A valid [view stream](#the-view-stream)
+upgrade succeeds without `viewer`, then the socket closes with 4003.
+
+A read needs `viewer`. A command needs the role it declares, or a
 role above it, in the order `viewer`, `operator`, `admin`; a cancel
 needs `operator`, and a request with `preempt: true` needs the role
 `preempt` as well.

@@ -23,12 +23,11 @@ is 1 or 2. The timeline is libmxl's, `i64` nanoseconds. Every duration
 is checked against it when the schedule is made, and an instant past it
 is `None`.
 
-A wake computes the next tick not yet computed, in index order: none is
-skipped and none computed twice. When more ticks are due than the
-catch-up budget, one for video and data and two for audio, and never
-fewer than cover 10 ms, `max(ticks, ceil(10 ms / tau))`, the domain is
-beyond it: a replica stops and a singleton resumes per its state
-class. The ticks a singleton skips are not computed; each output's fill
+Normally a wake computes due ticks once each in index order. The
+catch-up budget is one tick for video and data or two for audio,
+raised to at least `ceil(10 ms / tau)` ticks. Beyond this budget a
+replica stops and a singleton resumes according to its state class.
+The singleton skips computation for missed ticks. Each output's fill
 covers them, the newest the pending queue takes on the hard-rt host and
 every one the clock thread withholds on the pull host.
 
@@ -195,9 +194,12 @@ flowchart TD
   P --> S
 ```
 
-Every tick is computed, in index order. The heads of a tick's inputs
-are read when its thread wakes for it, at or after its due time: an
-input whose head has not reached the tick's index then has failed for
+A [halted replica](faults.md#halting-on-a-fault) skips processing.
+A tick computed into scratch still runs `process` even if the runtime
+withholds the write.
+
+The thread reads the input heads when it wakes for the tick, at or
+after its due time. An input whose head has not reached the tick's index then has failed for
 it, whatever arrives later, and the slices of a discrete grain are
 judged when `process` reads it. A failed read hands `process` the
 input's fill: the last good grain, held in a slot of the flow's grain

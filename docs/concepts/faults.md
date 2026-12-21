@@ -42,9 +42,17 @@ so the next attempt takes a core past it
 
 ## The fault record
 
+After a restart, look for `fault.record` in the log. Check [which
+faults halt processing](#halting-on-a-fault) before sending a corrective
+command. A halted replica retries processing on the first tick after
+the fault that applies a command. For repeated replay failures, check
+the [rollback restrictions](#replay-failures-and-rollback).
+
 A valid `<store>/fault` record with a different format or an unknown
 flag bit stops startup with exit 78. After a rollback, deleting that
 file loses any halt it records and can replay the faulting tick.
+
+### Recording a crash
 
 A fault that kills the process on a thread that holds a slot of the
 record is recorded before the process exits, in a file a container
@@ -87,6 +95,8 @@ per call   armed.enter(stage, tick, last, applied) -> InCall
            InCall drops            the call is left
 a panic    caught while the InCall lives -> in_call.write()
 ```
+
+### Signal delivery
 
 The handler writes what the thread a signal arrived on was doing:
 
@@ -236,7 +246,9 @@ next attempt -> CoreRequest { horizon: max(the seed's, k + 1) }
              -> the core covers tick k, the copy replays from the tick after
 ```
 
-Each attempt a caught fault fails logs `replica.replay_fault` at warn,
+### Replay failures and rollback
+
+Each attempt that fails on a caught fault logs `replica.replay_fault` at warn,
 with the stage and the tick
 ([Observability](../reference/observability.md)). The fault is in the
 function's own code: report it to the function's authors. If every
