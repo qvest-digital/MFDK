@@ -12,7 +12,11 @@
 //! golden       the dry run on the host's triple                          MFDK-DET-002,
 //!                                                                        MFDK-GLD-001
 //! keys         against the highest vX.Y.Z tag below HEAD                 MFDK-KEY-001..003
-//! rt, budget   not run: `skip` with reason `not_built`
+//! rt           a hard-rt `process`: the RT deny list over the library,  MFDK-LNT-002
+//!              the no-allocation test, under RealtimeSanitizer too, and
+//!              a soak timing it per tick, as findings
+//! budget       the descriptor's computeUs against admission at every
+//!              rate and the smallest and largest block
 //! decisions    the descriptor's provisional marks                        MFDK-DEC-001
 //! kind         on request: a scratch cluster and the native image
 //! ```
@@ -23,6 +27,7 @@
 //! did.
 
 mod kind;
+mod rt;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -374,26 +379,11 @@ fn check(function: &Function, options: &Options) -> Report {
             report.push(Outcome::new(step, None, Status::Skip, "build").saw("", &why));
         }
     }
-    not_built(
-        Step::Rt,
-        "the no-allocation test, RealtimeSanitizer and the measured process time",
-        &mut report,
-    );
-    not_built(
-        Step::Budget,
-        "the measured compute time against compute_us; describe admits the declared one",
-        &mut report,
-    );
+    rt::rt(function, built, &triples, &mut report);
+    rt::budget(function, &mut report);
     decisions(function, &mut report);
     kind::check(function, options, built, &triples, &mut report);
     report
-}
-
-/// A step this mfdk has no code for: `skip` with reason `not_built`,
-/// never a pass, naming what it would check.
-fn not_built(step: Step, what: &str, report: &mut Report) {
-    let observed = format!("this mfdk runs no {} step: {what}", step.name());
-    report.push(Outcome::new(step, None, Status::Skip, "not_built").saw("", &observed));
 }
 
 /// Runs `command`: its output, or why it could not start.

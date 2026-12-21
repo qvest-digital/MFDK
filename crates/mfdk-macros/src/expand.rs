@@ -357,6 +357,10 @@ fn state_struct(name: &Ident, fields: &Fields) -> Result<TokenStream> {
         // can take long to construct, and every encode and decode reads it.
         #[automatically_derived]
         impl #k::declare::Vocabulary for #name {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "encode and decode read it off RT, which the RT deny list allows"
+            )]
             fn ty() -> #k::vocab::Type {
                 static TY: ::std::sync::OnceLock<#k::vocab::Type> = ::std::sync::OnceLock::new();
                 TY.get_or_init(|| {

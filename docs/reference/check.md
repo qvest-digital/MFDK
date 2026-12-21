@@ -17,8 +17,8 @@ flowchart LR
   skills -- current --> env[environment] --> build[build]
   build -- host triple built --> unit[unit] --> golden[golden] --> keys[keys]
   build -- not built --> skipped["unit, golden, keys: skip build"]
-  keys --> nb["rt, budget: skip not_built"] --> dec[decisions] --> kind["kind on request"]
-  skipped --> nb
+  keys --> rt[rt] --> budget[budget] --> dec[decisions] --> kind["kind on request"]
+  skipped --> rt
 ```
 
 ## Steps
@@ -31,8 +31,8 @@ flowchart LR
 | unit | `cargo test --workspace --locked` on the host, `mfdk_descriptor_is_current` included; a run of zero tests fails | |
 | golden | the dry run of [`mfdk bless`](../concepts/goldens.md) for the host's triple, against the merge base with `--base` | MFDK-DET-002, MFDK-GLD-001 |
 | keys | against the highest `vX.Y.Z` tag reachable from HEAD that does not point at HEAD: a golden row at a key that tag's rows hold, with other output hashes (001) or the same outputs and another state hash (002); a command of that tag's `mfdk.lock.json` whose digest changed or that is gone, unless the package's version is a major version over the tag's: a higher major version, or below 1.0.0 a higher minor version, the rule of a [release](release.md#change-from-the-previous-release) (003). A new command passes | MFDK-KEY-001..003 |
-| rt | not run: `skip` with reason `not_built`. No no-allocation test, RealtimeSanitizer or measured `process` time | |
-| budget | not run: `skip` with reason `not_built`. No measured compute time against `compute_us`; the admission check of the declared figure fails `describe`, so the descriptor test | |
+| rt | a hard-rt domain only, on the host: `cargo clippy --lib` with the RT deny list (`crates/mfdk-rt/clippy.toml`) as its configuration, which lints every crate of the function's workspace the library depends on, the compute crate among them; `cargo test --test no_alloc`, the harness `mfdk new` writes; the same on the nightly the builder image holds, built with RealtimeSanitizer; and the harness's ignored `soak`, built with `--release`, at the default and the smallest block | MFDK-LNT-002 ([deny lists](../concepts/rt-setup.md)) |
+| budget | the descriptor's `computeUs` against the admission checks at every rate the function can be configured to, at the smallest and the largest block: the start-time check's refusals of a redundant `unbounded` component, `depth_exceeds_one` and `compute_exceeds_half_tick`, in its words; the latency and throughput bounds; and a donor's copy of the declared signal state | |
 | decisions | the descriptor's provisional marks: `skip` with reason `provisional`, naming each by JSON pointer, while one remains | MFDK-DEC-001 |
 | kind | [Install and test the native image](#kind) on request | [Kind cases](kind.md#cases) |
 
@@ -61,6 +61,26 @@ with reason `ci` too where this machine cannot build it: a toolchain
 without its target, or the host builder, whose linker refuses the other
 arch. `observed` says which, and that the CI cell of that triple builds
 it. A first run off the builder where everything else passes exits 0.
+
+## RT gates and budget
+
+The harness `tests/no_alloc.rs` installs `mfdk::gate::Counting` as its
+global allocator and asserts that `process`, run inside `gate::rt`,
+allocates and frees nothing. Built with RealtimeSanitizer, `gate::rt` is
+a nonblocking function, and a blocking call inside it aborts the test.
+Its ignored test `soak` reads the file to write from `MFDK_SOAK` and the
+blocks from `MFDK_SOAK_BLOCKS`, and writes a line per block: the block,
+then the nanoseconds each tick's `process` took. Each line becomes a
+`review` finding with the median and the p99.99 by nearest rank, against
+`computeUs` scaled linearly from the largest block to that block. A
+fresh scaffold's, on one machine:
+
+```
+process at block 1 over 100000 ticks: p50 30 ns, p99.99 260 ns, against computeUs scaled to the block, 100000 ns
+```
+
+The finding never fails the step; a time above the scaled figure ends
+in `, above it`. The budget step reads only the declared figures.
 
 ## Kind
 
@@ -117,7 +137,9 @@ status, a one-line reason, and what was expected and observed.
 | `no_previous`, `emulation`, `mfdk_ci` | accepted by `--require` but never emitted by these steps |
 | `not_requested` | add `--kind` to run the cluster checks |
 | `no_image` | a builder or runtime image is absent and cannot be pulled |
-| `not_built` | a step this `mfdk` has no code for |
+| `not_hard_rt` | rt: the domain is soft-rt pull, which the RT gates do not hold |
+| `no_harness` | rt: the function has no `tests/no_alloc.rs` |
+| `no_toolchain` | rt: the nightly RealtimeSanitizer builds on is not installed; `observed` names it |
 
 `error` with reason `no_baseline` is a history to compare with that is
 missing: no merge base with `--base`, a shallow clone, or no git
@@ -126,7 +148,7 @@ repository.
 Findings fail nothing. Each names who acts on it: `host`, a change to
 the machine, such as no libmxl at `/opt/mxl/lib/libmxl.so.1` or a kernel
 with no TAI offset; `review`, such as a merged golden row this branch
-pruned.
+pruned, or the soak's time per tick.
 
 The report is written to `target/mfdk/check/report.json`, and printed
 instead of the result lines with `--format json`.
@@ -144,8 +166,9 @@ instead of the result lines with `--format json`.
 The exempt skip reasons are `ci`, `no_previous`, `emulation` and
 `mfdk_ci`; of those, this `mfdk`'s steps report only `ci`. So
 `--require decisions` fails while a provisional mark remains,
-`--require keys` fails before the first release, and requiring `rt` or
-`budget` always fails.
+`--require keys` fails before the first release, and `--require rt`
+fails on a soft-rt pull domain, without the harness, and where the
+nightly RealtimeSanitizer builds on is not installed.
 
 ## Merging the CI cells
 

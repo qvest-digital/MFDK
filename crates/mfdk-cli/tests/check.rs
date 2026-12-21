@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use mfdk_golden::{Key, Platform, Row, Table};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -51,6 +51,25 @@ fn main_rs(hash: &str) -> String {
     )
 }
 
+/// A descriptor on the host's platform alone: a singleton, stateless
+/// component with one 50p domain of `execution`, its keys replaced by
+/// those of `with`.
+fn descriptor(execution: &str, with: Value) -> String {
+    let mut component = json!({
+        "profile": {"values": ["singleton"], "witness": false, "default": "singleton"},
+        "state": {"class": "stateless"},
+        "domains": {"tick": {
+            "rate": {"lit": [50, 1]}, "block": 1, "execution": execution,
+            "depth": 1, "computeUs": 100,
+        }},
+        "outputs": [],
+    });
+    for (key, value) in with.as_object().unwrap() {
+        component[key] = value.clone();
+    }
+    json!({"platforms": {"values": [Platform::host().name]}, "components": [component]}).to_string()
+}
+
 /// A function crate that passes every step, committed on `main`: like a
 /// scaffold, it holds this mfdk's skills and a compute crate takes the
 /// BOM's libm; an `mfdk` package by
@@ -82,12 +101,12 @@ fn repository() -> tempfile::TempDir {
     );
     write(dir, "mfdk/src/lib.rs", "");
     write(dir, "src/main.rs", &main_rs("computed"));
+    write(dir, "src/lib.rs", "");
     write(dir, ".gitignore", "target/\n");
-    let platform = Platform::host().name;
     write(
         dir,
         "mfdk.descriptor.json",
-        &format!(r#"{{"platforms": {{"values": ["{platform}"]}}}}"#),
+        &descriptor("soft-rt-pull", json!({})),
     );
     write(dir, "mfdk.lock.json", r#"{"commands": {"a": "sha256:1"}}"#);
     write(dir, "tests/golden/s.json", r#"{"range": [0, 1]}"#);
@@ -185,16 +204,20 @@ fn a_function_that_meets_every_check_exits_0() {
             .iter()
             .any(|r| r["step"] == "kind" && r["observed"] == "run mfdk check --kind")
     );
-    for step in ["rt", "budget"] {
-        assert_eq!(result(&report, step, None), ("skip", "not_built"), "{step}");
-    }
+    assert_eq!(
+        result(&report, "budget", None),
+        ("pass", "1 rate at blocks 1..=1")
+    );
+    assert_eq!(result(&report, "rt", None), ("skip", "not_hard_rt"));
     let written = fs::read(dir.join("target/mfdk/check/report.json")).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&written).unwrap(), report);
 
     // A required step that skips for any but an exempt reason exits 1,
-    // and so does one this mfdk does not run.
-    let (out, _) = check(dir, &["--require", "keys"]);
-    exit(&out, 1);
+    // rt on a domain it does not gate among them.
+    for step in ["keys", "rt"] {
+        let (out, _) = check(dir, &["--require", step]);
+        exit(&out, 1);
+    }
 }
 
 // The decisions step skips while a mark remains, which only a required
@@ -203,14 +226,11 @@ fn a_function_that_meets_every_check_exits_0() {
 fn a_provisional_mark_fails_only_where_decisions_are_required() {
     let tmp = repository();
     let dir = tmp.path();
-    let platform = Platform::host().name;
+    let profile = json!({"values": ["singleton"], "default": "singleton", "provisional": true});
     write(
         dir,
         "mfdk.descriptor.json",
-        &format!(
-            r#"{{"platforms": {{"values": ["{platform}"]}},
-                "components": [{{"profile": {{"default": "singleton", "provisional": true}}}}]}}"#
-        ),
+        &descriptor("soft-rt-pull", json!({"profile": profile})),
     );
     git(dir, &["commit", "-qam", "provisional"]);
     let (out, report) = check(dir, &[]);
@@ -221,6 +241,170 @@ fn a_provisional_mark_fails_only_where_decisions_are_required() {
     );
     let (out, _) = check(dir, &["--require", "decisions"]);
     exit(&out, 1);
+}
+
+/// A harness whose no-allocation test passes or fails, and whose soak
+/// writes three ticks, 1, 2 and 3 us, at each block it is given.
+fn harness(allocates: bool) -> String {
+    format!(
+        "#[test]\nfn process_allocates_nothing() {{\n    assert!(!std::hint::black_box({allocates}), \"an allocation\");\n}}\n\n\
+         #[test]\n#[ignore]\nfn soak() {{\n    \
+         let blocks = std::env::var(\"MFDK_SOAK_BLOCKS\").unwrap();\n    \
+         let lines: Vec<String> = blocks.split(',').map(|b| format!(\"{{b}} 1000 2000 3000\")).collect();\n    \
+         std::fs::write(std::env::var(\"MFDK_SOAK\").unwrap(), lines.join(\"\\n\")).unwrap();\n}}\n"
+    )
+}
+
+// A hard-rt domain runs the RT deny list over the library, the harness,
+// under RealtimeSanitizer where the pinned nightly is installed, and the
+// soak at the default and the smallest block, whose times are findings
+// against computeUs scaled to each block. A failing harness or a denied
+// call fails the step; a missing harness skips it.
+#[test]
+fn a_hard_rt_function_runs_the_rt_gates() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let domain = json!({"tick": {
+        "rate": {"lit": [48000, 1]}, "block": {"param": "block"}, "execution": "hard-rt",
+        "depth": 1, "computeUs": 8,
+    }});
+    let mut d: Value =
+        serde_json::from_str(&descriptor("hard-rt", json!({"domains": domain}))).unwrap();
+    d["parameters"] = json!({"block": {"default": 4, "u32": {"range": [2, 8]}}});
+    // Both platforms: without a harness, only the lint leaves the other
+    // cell a ci skip to meet, which --merge would otherwise fail.
+    let mut both = d.clone();
+    both["platforms"]["values"] = json!(mfdk_golden::PLATFORMS.map(|p| p.name));
+    write(dir, "mfdk.descriptor.json", &both.to_string());
+    git(dir, &["commit", "-qam", "hard-rt"]);
+    let (_, report) = check(dir, &[]);
+    let on = |triple: &str| -> Vec<(&Value, &Value, &Value)> {
+        let results = report["results"].as_array().unwrap().iter();
+        results
+            .filter(|r| r["step"] == "rt" && r["triple"] == triple)
+            .map(|r| (&r["id"], &r["status"], &r["reason"]))
+            .collect()
+    };
+    assert_eq!(
+        on(Platform::host().triple),
+        [
+            (&json!("MFDK-LNT-002"), &json!("pass"), &json!("")),
+            (&Value::Null, &json!("skip"), &json!("no_harness")),
+        ]
+    );
+    let other = mfdk_golden::PLATFORMS
+        .iter()
+        .find(|p| **p != Platform::host())
+        .unwrap()
+        .triple;
+    assert_eq!(
+        on(other),
+        [(&json!("MFDK-LNT-002"), &json!("skip"), &json!("ci"))]
+    );
+    write(dir, "mfdk.descriptor.json", &d.to_string());
+    git(dir, &["commit", "-qam", "host"]);
+
+    write(dir, "tests/no_alloc.rs", &harness(false));
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "harness"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    let rt: Vec<(&str, &str)> = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["step"] == "rt" && r["id"].is_null())
+        .map(|r| (r["status"].as_str().unwrap(), r["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(rt[0], ("pass", "the no-allocation test"));
+    assert!(
+        [
+            ("pass", "the no-allocation test under RealtimeSanitizer"),
+            ("skip", "no_toolchain")
+        ]
+        .contains(&rt[1]),
+        "{rt:?}"
+    );
+    assert_eq!(rt[2], ("pass", "the soak"));
+    let findings: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["step"] == "rt" && f["fix"] == "review")
+        .map(|f| f["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            "process at block 4 over 3 ticks: p50 2000 ns, p99.99 3000 ns, against \
+             computeUs scaled to the block, 4000 ns",
+            "process at block 2 over 3 ticks: p50 2000 ns, p99.99 3000 ns, against \
+             computeUs scaled to the block, 2000 ns, above it",
+        ]
+    );
+
+    write(dir, "tests/no_alloc.rs", &harness(true));
+    write(
+        dir,
+        "src/lib.rs",
+        "pub fn wait() {\n    std::thread::sleep(std::time::Duration::ZERO);\n}\n",
+    );
+    git(dir, &["commit", "-qam", "allocates and sleeps"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 1);
+    let (status, reason) = result(&report, "rt", Some("MFDK-LNT-002"));
+    assert_eq!(status, "fail");
+    assert!(
+        reason.contains("std::thread::sleep"),
+        "{reason}\n{report:#}"
+    );
+    assert_eq!(
+        result(&report, "rt", None),
+        ("fail", "the no-allocation test failed")
+    );
+}
+
+// A redundant unbounded component computing above half its tick fails the
+// budget step in the start-time check's words; a singleton computing as
+// much is not held to the half tick.
+#[test]
+fn a_compute_that_admission_refuses_fails_the_budget() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let redundant = |values: Value| {
+        json!({
+            "profile": {"values": values, "witness": false, "default": "singleton"},
+            "state": {"class": "unbounded", "signalMaxBytes": 64},
+            "domains": {"tick": {
+                "rate": {"lit": [48000, 1]}, "block": 48, "execution": "soft-rt-pull",
+                "depth": 1, "computeUs": 600,
+            }},
+        })
+    };
+    let at = |values: Value| descriptor("soft-rt-pull", redundant(values));
+    write(
+        dir,
+        "mfdk.descriptor.json",
+        &at(json!(["singleton", "lockstep"])),
+    );
+    git(dir, &["commit", "-qam", "lockstep"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 1);
+    let (status, reason) = result(&report, "budget", None);
+    assert_eq!(status, "fail");
+    assert_eq!(
+        reason,
+        "compute_exceeds_half_tick: 600 us at block 48 exceeds half the tick at block 48 \
+         and rate 48000/1"
+    );
+    write(dir, "mfdk.descriptor.json", &at(json!(["singleton"])));
+    git(dir, &["commit", "-qam", "singleton"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    assert_eq!(
+        result(&report, "budget", None),
+        ("pass", "1 rate at blocks 48..=48")
+    );
 }
 
 // Against the release tag: an output at the released key that changed,
@@ -614,8 +798,7 @@ fn kind_builds_the_native_image_and_keeps_case_evidence_and_exit_status() {
     let descriptor = |witness: bool| {
         let file = dir.join("mfdk.descriptor.json");
         let mut d: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        d["components"] =
-            serde_json::json!([{"profile":{"values":["singleton"],"witness":witness}}]);
+        d["components"][0]["profile"] = json!({"values": ["singleton"], "witness": witness});
         fs::write(file, d.to_string()).unwrap();
     };
     descriptor(false);

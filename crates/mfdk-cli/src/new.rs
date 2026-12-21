@@ -89,6 +89,10 @@ const TEMPLATES: &[(&str, &str)] = &[
         "tests/golden/count.json",
         include_str!("../templates/rust/tests/golden/count.json"),
     ),
+    (
+        "tests/no_alloc.rs",
+        include_str!("../templates/rust/tests/no_alloc.rs"),
+    ),
 ];
 
 /// The parsed command line.

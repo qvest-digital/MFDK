@@ -16,7 +16,8 @@
 //!
 //! `mfdk::test::Harness`, with the `harness` feature that only tests turn
 //! on, runs a function offline for its tests; [`golden`] is the golden
-//! mode of a function's binary.
+//! mode of a function's binary; [`gate`] counts what a hard-rt `process`
+//! allocates, for its no-allocation test.
 
 pub use mfdk_describe::declare::{
     AsValue, Commands, FlowId, Function, Idx, NoCommands, OutputName, Param, Parameters, Rational,
@@ -38,6 +39,7 @@ pub use mfdk_describe::tick::{
     OutputRef, Outputs, Outs, Read, Samples, SamplesMut, Source, Tick,
 };
 pub use mfdk_macros::{Commands, Parameters, Snapshot, State, function};
+pub use mfdk_rt::gate;
 pub use mfdk_rt::host::Signal;
 pub use mfdk_rt::lane::Stop;
 pub use mfdk_runtime::Pull;

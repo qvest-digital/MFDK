@@ -460,6 +460,13 @@ an unintended change, which bless refuses there; a raised compute
 version takes the new result:
 [Raise the compute version](first-function.md#4-raise-the-compute-version).
 
+A hard-rt function scaffolded before `tests/no_alloc.rs` existed prints
+`skip  rt x86_64-unknown-linux-gnu: no_harness`; step 3 carries the
+harness over from the template like any other file. The rt step's lint
+also reads library code that runs off RT, such as `describe`, which
+takes an `#[allow]` where it formats or locks:
+[RT gates and budget](../reference/check.md#rt-gates-and-budget).
+
 Step 7 uses the local images from step 2 through the `BUILDER` and
 `RUNTIME` build arguments. No repository variables are needed.
 

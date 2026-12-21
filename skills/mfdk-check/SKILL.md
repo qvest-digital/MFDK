@@ -37,13 +37,17 @@ Each result has a `step`, an `id`, a `triple`, a `status`, a one-line
   - `not_requested`: `--kind` starts a scratch cluster. Check the
     cluster name before running it. `--require kind` also runs it.
   - `no_image`: check the named Dockerfile pin or image override.
-  - `not_built`: a step this `mfdk` has no code for.
+  - `not_hard_rt`: a soft-rt pull domain, which the RT gates do not hold.
+  - `no_harness`: a hard-rt function without `tests/no_alloc.rs`.
+  - `no_toolchain`: RealtimeSanitizer's nightly is not installed; the
+    builder image has it.
   - `build`, `first_release`, `not_declared`, `golden`: what the reason
     says.
 
 | id | fail | fix |
 |---|---|---|
 | MFDK-LNT-001 | a clippy warning, or a call `compute/clippy.toml` denies | the code |
+| MFDK-LNT-002 | a call the RT deny list denies in the library | the code; code that runs off RT allows the lint with a reason |
 | MFDK-LNT-003 | a `libm` without `force-soft-floats`, or a `num-traits` with `std`, in the function's own graph | the dependency's features |
 | MFDK-LNT-004 | a `describe` that branches on the target or a feature | the code |
 | MFDK-PIN-001 | `Cargo.lock` off the BOM's content pins, or `mfdk` at another commit than the CLI's | the dependency, never `Cargo.lock` by hand |
