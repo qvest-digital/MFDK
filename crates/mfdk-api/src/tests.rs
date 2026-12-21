@@ -398,3 +398,12 @@ fn only_a_request_past_its_role_checks_is_audited() {
     );
     assert_eq!(refusal(&Method::POST, "jam", Some(&viewer), 422), None);
 }
+
+// A full limit logs its first refusal, then one every FULL_EVERY.
+#[test]
+fn a_full_limit_is_logged_once_an_interval() {
+    let limit = Limit::new("streams", 0);
+    let first = Instant::now();
+    let due = [0, 1, 9, 10, 11, 20].map(|s| limit.due(first + Duration::from_secs(s)));
+    assert_eq!(due, [true, false, false, true, false, true]);
+}

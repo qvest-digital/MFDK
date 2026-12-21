@@ -17,6 +17,17 @@ after a 202 retries the read, or reads from the replica that answered
 the 202. `MFDK_AUTH_MODE` says who may use it ([Identity and
 roles](#identity-and-roles)).
 
+A replica serves at most 256 connections at once and closes another
+unanswered. View streams take at most 192 of them, so 64 stay for
+commands, sign-in and reads; another stream is closed with
+[1013](#the-view-stream) and can be tried again. Either limit, once
+reached, is logged as `command_api.full`.
+
+It closes a connection that served no request for 30 s, which a view
+stream is not subject to. An answer counts as served once it is ready,
+so one a client takes longer than that to read can be cut off. A
+request body not received within 30 s is `malformed`.
+
 ## Routes
 
 | Method and path | Answer |
@@ -343,6 +354,7 @@ The extra space covers the stream fields.
 | --- | --- |
 | 1001 | the replica stopped or departs |
 | 1009 | a client message longer than 65 KiB: a command body's 64 KiB and 1 KiB for the stream's members |
+| 1013 | the replica serves its most streams, 192; try again after a pause |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
 | 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked; by session cookie, also an upgrade from another origin |
 | 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command` or `cancel` |
