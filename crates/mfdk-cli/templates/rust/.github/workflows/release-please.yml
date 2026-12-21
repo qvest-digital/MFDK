@@ -1,0 +1,38 @@
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please
+
+jobs:
+  # Opens the release PR, and tags v<version> once it merges. A tag or PR
+  # made with GITHUB_TOKEN starts no workflow, so neither the release PR's
+  # CI nor the release would run: the repository secret
+  # RELEASE_PLEASE_TOKEN holds a token that may write contents and pull
+  # requests.
+  release-please:
+    runs-on: ubuntu-24.04
+    # What the action needs of GITHUB_TOKEN when the secret is unset.
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Token
+        env:
+          TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::RELEASE_PLEASE_TOKEN is not set: the release PR and tag GITHUB_TOKEN makes start no workflow"
+          fi
+      - uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json

@@ -47,11 +47,16 @@ ENV RUSTUP_TOOLCHAIN=1.100.1 \
 WORKDIR /src
 COPY . .
 
+# cargo judges a local crate fresh by its files' times, and COPY keeps
+# the context's, so a tree older than the output in the shared /target
+# cache would reuse that output: every build into the cache touches the
+# sources first.
 # The witness is static against musl. setcap runs last on the count
 # example, as rewriting a file drops its capabilities.
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=mfdk-target,target=/target \
-    triple="$(uname -m)-linux-gnu" \
+    find . -type f -exec touch {} + \
+ && triple="$(uname -m)-linux-gnu" \
  && musl="$(uname -m)-unknown-linux-musl" \
  && major=$(sed -n 's/^#define MFDK_ABI_MAJOR //p' crates/mfdk-c/include/mfdk.h) \
  && rustup target add "$musl" \
@@ -288,15 +293,22 @@ ARG MFDK_SOURCE_REV
 ARG TRIPLES="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
 WORKDIR /src
 COPY . .
+# The sources are touched for the shared /target cache, as in the build
+# stage.
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=mfdk-builder-target,target=/target \
-    test -n "$MFDK_SOURCE_REV" \
+    find . -type f -exec touch {} + \
+ && test -n "$MFDK_SOURCE_REV" \
  && MFDK_SOURCE_REV=$MFDK_SOURCE_REV CARGO_TARGET_DIR=/target \
-      cargo +1.100.1 build --release --locked -p mfdk-cli --bin mfdk \
- && install -D -m 0755 /target/release/mfdk /out/bin/mfdk
+      cargo +1.100.1 build --release --locked -p mfdk-cli --bin mfdk -p mfdk-chart --bin mfdk-render \
+ && install -D -m 0755 /target/release/mfdk /out/bin/mfdk \
+ && install -D -m 0755 /target/release/mfdk-render /out/bin/mfdk-render \
+ && mkdir -p /out/share \
+ && cp -r chart/mfdk-chart /out/share/mfdk-chart
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=mfdk-builder-target,target=/target \
-    for t in $TRIPLES; do \
+    find . -type f -exec touch {} + \
+ && for t in $TRIPLES; do \
       CARGO_TARGET_DIR=/target cargo +1.100.1 build --release --locked --target "$t" \
         -p mfdk-c -p mfdk-libm -p mfdk-c-harness --lib; \
       crates/mfdk-c/install.sh "/target/$t/release" "/out/sysroot/$t/opt/mfdk"; \
@@ -332,6 +344,7 @@ RUN host=$(uname -m) \
     done \
  && ln -s "/opt/mfdk/sysroot/$host-unknown-linux-gnu/opt/mxl" /opt/mxl \
  && ln -s /opt/mfdk/bin/mfdk /usr/local/bin/mfdk \
+ && ln -s /opt/mfdk/bin/mfdk-render /usr/local/bin/mfdk-render \
  && if [ "$TRIPLES" != "$host-unknown-linux-gnu" ]; then \
       ln -s "$other-unknown-linux-gnu" /opt/mfdk/sysroot/emulated; \
     else \

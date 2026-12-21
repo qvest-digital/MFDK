@@ -47,6 +47,14 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/rust/.github/workflows/ci.yml"),
     ),
     (
+        ".github/workflows/release-please.yml",
+        include_str!("../templates/rust/.github/workflows/release-please.yml"),
+    ),
+    (
+        ".github/workflows/release.yml",
+        include_str!("../templates/rust/.github/workflows/release.yml"),
+    ),
+    (
         ".dockerignore",
         include_str!("../templates/rust/.dockerignore"),
     ),
@@ -202,6 +210,7 @@ pub fn render(name: &str, pin: &Pin) -> Vec<(&'static str, String)> {
                 .replace("{{name}}", name)
                 .replace("{{crate}}", &krate)
                 .replace("{{mfdk}}", &pin.dependency)
+                .replace("{{rev}}", &pin.rev)
                 .replace("{{version}}", &pin.version);
             (*path, text)
         })
@@ -329,7 +338,13 @@ fn scaffold(options: &Options, dir: &Path, pin: &Pin) -> Result<(), Fail> {
 mod tests {
     use super::*;
 
-    const PLACEHOLDERS: [&str; 4] = ["{{name}}", "{{crate}}", "{{mfdk}}", "{{version}}"];
+    const PLACEHOLDERS: [&str; 5] = [
+        "{{name}}",
+        "{{crate}}",
+        "{{mfdk}}",
+        "{{rev}}",
+        "{{version}}",
+    ];
 
     fn pin() -> Pin {
         Pin {
@@ -441,6 +456,9 @@ mod tests {
             "{}",
             text("Cargo.toml")
         );
+        assert!(
+            text(".github/workflows/release.yml").contains(&format!("function-release.yml@{rev}"))
+        );
         let Err(Fail(code, message)) = super::pin(&options, None) else {
             panic!("a pin without a commit or a checkout");
         };
@@ -477,7 +495,8 @@ mod tests {
         }
         for (path, text) in &files {
             assert!(
-                !text.contains(rev) || *path == "Cargo.toml",
+                !text.contains(rev)
+                    || matches!(*path, "Cargo.toml" | ".github/workflows/release.yml"),
                 "{path} names the commit"
             );
         }

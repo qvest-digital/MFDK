@@ -56,6 +56,11 @@ exports. It writes the in-image BOM, `/opt/mfdk/share/mfdk/bom.json`:
 `libmxlSha256`, the sha256 of the domain runtime's libmxl.
 The runtime image carries the label
 `org.qvest-digital.mfdk.domain-runtime` with that key.
+Every build into a shared `/target` cache mount touches its sources
+first: cargo judges a local crate fresh by its files' times, which
+`COPY` keeps from the context, so a checkout older than the cached
+output would reuse it. `images/cache_test.sh` checks both in CI's
+`builder` job.
 
 ## SBOM and notices
 
@@ -155,6 +160,9 @@ either arch. It holds:
 - `mfdk`, the CLI, built from the commit the image is built from, which
   pins the functions `mfdk new` scaffolds at that commit; `images/build.sh`
   builds the builder only from a clean tree.
+- [`mfdk-render`](chart.md#rendering-a-chart), built from the same
+  commit, and that commit's library chart at `/opt/mfdk/share/mfdk-chart`
+  for its `--library`.
 
 Its Debian packages come from the Debian snapshot archive at one date,
 and kind, kubectl and Helm are release binaries by version and sha256,

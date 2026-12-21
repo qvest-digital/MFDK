@@ -102,6 +102,66 @@ jobs:
 
       - name: Merge
         run: mfdk check --merge reports/*/report.json
+==> .github/workflows/release-please.yml <==
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please
+
+jobs:
+  # Opens the release PR, and tags v<version> once it merges. A tag or PR
+  # made with GITHUB_TOKEN starts no workflow, so neither the release PR's
+  # CI nor the release would run: the repository secret
+  # RELEASE_PLEASE_TOKEN holds a token that may write contents and pull
+  # requests.
+  release-please:
+    runs-on: ubuntu-24.04
+    # What the action needs of GITHUB_TOKEN when the secret is unset.
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Token
+        env:
+          TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::RELEASE_PLEASE_TOKEN is not set: the release PR and tag GITHUB_TOKEN makes start no workflow"
+          fi
+      - uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
+==> .github/workflows/release.yml <==
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # The workflow follows the pinned commit. For an unreleased commit,
+  # both image variables must name builds from that commit.
+  release:
+    permissions:
+      contents: read
+      packages: write
+    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      builder: ${{ vars.MFDK_BUILDER }}
+      runtime: ${{ vars.MFDK_RUNTIME }}
 ==> .dockerignore <==
 /.git
 /target

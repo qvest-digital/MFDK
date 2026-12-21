@@ -350,6 +350,8 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         "-shellcheck=",
         "-pyflakes=",
         ".github/workflows/ci.yml",
+        ".github/workflows/release-please.yml",
+        ".github/workflows/release.yml",
     ]));
     ok(&mut cargo(&["fmt", "--check"]));
     let out = mfdk(&dir, &config)

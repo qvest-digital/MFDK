@@ -159,7 +159,7 @@ file. `rust-toolchain.toml` is the function's `rust-toolchain.toml`,
 and `crates/mfdk-lint/compute/clippy.toml` its `compute/clippy.toml`.
 In a template `{{name}}` stands for the function's name, `{{crate}}`
 for its crate's name, the name with `_` for `-`, `{{version}}` for the
-workspace version, and `{{mfdk}}` for the `mfdk` dependency's keys, `git =
+workspace version, `{{rev}}` for the workflow commit, and `{{mfdk}}` for the `mfdk` dependency's keys, `git =
 "https://github.com/qvest-digital/MFDK", rev = "<commit>"`.
 
 A file the function has not changed since `mfdk new` wrote it takes the
@@ -172,20 +172,21 @@ changed since `mfdk new` committed it:
 git -C ../functions/demo diff --stat "$(git -C ../functions/demo rev-list --max-parents=0 HEAD)"
 ```
 
-Read the target version from the new checkout. For an unmodified
-`ci.yml` and `Dockerfile`, render both from the target templates:
+Read the target version from the new checkout. For unmodified
+files, render the workflows and Dockerfile from the target templates:
 
 ```sh
 version=$(cargo metadata --no-deps --format-version 1 |
   jq -er '.packages[] | select(.name == "mfdk") | .version')
-for file in .github/workflows/ci.yml Dockerfile; do
-  sed "s/{{version}}/$version/g; s/{{name}}/demo/g" \
+for file in .github/workflows/ci.yml .github/workflows/release.yml Dockerfile; do
+  sed "s/{{rev}}/$new/g; s/{{version}}/$version/g; s/{{name}}/demo/g" \
     "crates/mfdk-cli/templates/rust/$file" > "../functions/demo/$file"
 done
 ```
 
 For a customized file, keep the edits and set the default image tags
-by hand to `$version` in both CI jobs and both Dockerfile arguments.
+by hand to `$version` in both CI jobs and both Dockerfile arguments. Pin
+`function-release.yml` in the release workflow to `$new`.
 
 The MFDK's own two files hold no placeholder, so a copy takes them
 whole:
@@ -324,7 +325,8 @@ The default images match only when `$new` is the release commit for
 `$version`. A later commit can still carry that version. In that case,
 or before a release, set [`MFDK_BUILDER`](../reference/new.md#a-builder-for-ci)
 to a builder built at `$new` and use both build arguments in step 7.
-On a release commit, remove any stale override or update it to match.
+Set `MFDK_RUNTIME` to the matching runtime for function releases.
+On a release commit, remove stale overrides or update them to match.
 
 ## 7. Commit and build the image
 
