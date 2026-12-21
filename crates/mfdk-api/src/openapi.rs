@@ -208,7 +208,7 @@ pub fn document(
         "/api/v1/commands/{id}:cancel".into(),
         json!({"post": {"parameters": [id()], "responses": cancel}}),
     );
-    let mut records = problems(&READ);
+    let mut records = problems(&[&READ[..], &["malformed"]].concat());
     records.insert(
         "200".into(),
         json!({

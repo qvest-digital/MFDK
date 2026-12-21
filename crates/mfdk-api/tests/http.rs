@@ -391,6 +391,19 @@ async fn records_cancels_and_reads_have_their_routes() {
         let r = call(&addr, "GET", &path, &[], "").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
     }
+    // A value that does not decode is refused, not taken as absent.
+    for query in [
+        "state?min_cursor=%+1",
+        "commands?status=%zz",
+        "commands?status=scheduled&key=%2",
+    ] {
+        let r = call(&addr, "GET", &format!("/api/v1/{query}"), &[], "").await;
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (StatusCode::BAD_REQUEST, &json!("malformed")),
+            "{query}"
+        );
+    }
     for (path, field) in [
         ("/api/v1/time", "tai"),
         ("/api/v1/replicas", "leader"),

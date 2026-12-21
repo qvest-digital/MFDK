@@ -43,7 +43,9 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema |
 | `GET /api/v1/openapi.json` | the OpenAPI 3.1 document |
 
-A command id is 32 lowercase hex digits.
+A command id is 32 lowercase hex digits. A query value with a percent
+escape that is not two hex digits, or that is not UTF-8 once decoded, is
+`malformed`.
 
 ## The view
 

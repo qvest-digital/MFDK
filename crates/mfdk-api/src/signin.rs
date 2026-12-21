@@ -188,16 +188,15 @@ fn escape(s: &str) -> String {
         .collect()
 }
 
-fn unescape(s: &str) -> Option<String> {
+/// `s` percent-decoded, with `+` as a space.
+pub(crate) fn unescape(s: &str) -> Option<String> {
     let mut out = Vec::new();
     let mut bytes = s.bytes();
+    let hex = |b: Option<u8>| char::from(b?).to_digit(16);
     while let Some(b) = bytes.next() {
         out.push(match b {
             b'+' => b' ',
-            b'%' => {
-                let hex = [bytes.next()?, bytes.next()?];
-                u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
-            }
+            b'%' => (hex(bytes.next())? << 4 | hex(bytes.next())?) as u8,
             b => b,
         });
     }
@@ -721,6 +720,9 @@ mod tests {
         let uri: Uri = format!("/x?v={}&w=1", escape(v)).parse().unwrap();
         let q = query(&uri);
         assert_eq!((q["v"].as_str(), q["w"].as_str()), (v, "1"));
+        for bad in ["%+1", "%-1", "%1", "%", "%zz"] {
+            assert_eq!(unescape(bad), None, "{bad}");
+        }
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
     }
 }

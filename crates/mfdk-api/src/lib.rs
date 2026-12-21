@@ -509,12 +509,13 @@ impl Api {
             "time" => get(is_get, backend.time()),
             "replicas" => get(is_get, backend.replicas()),
             "state" if is_get => {
-                let min_cursor = match param(&query, "min_cursor").map(|c| Cursor::parse(&c)) {
-                    Some(Some(c)) => Some(c),
-                    Some(None) => {
-                        return problem(&Problem::new("malformed").detail("min_cursor"));
-                    }
-                    None => None,
+                let min_cursor = match param(&query, "min_cursor") {
+                    Ok(None) => None,
+                    Ok(Some(c)) => match Cursor::parse(&c) {
+                        Some(c) => Some(c),
+                        None => return problem(&malformed("min_cursor")),
+                    },
+                    Err(p) => return problem(&p),
                 };
                 match backend.state(min_cursor).await {
                     Ok(state) => json_response(200, &state),
@@ -523,8 +524,10 @@ impl Api {
             }
             "state" => not_allowed("GET"),
             "commands" if is_get => {
-                let status = param(&query, "status");
-                let key = param(&query, "key");
+                let (status, key) = match (param(&query, "status"), param(&query, "key")) {
+                    (Ok(status), Ok(key)) => (status, key),
+                    (Err(p), _) | (_, Err(p)) => return problem(&p),
+                };
                 let records: Vec<Value> = backend
                     .records(status.as_deref(), key.as_deref())
                     .iter()
@@ -891,26 +894,18 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// The value of the query parameter `name`, percent-decoded.
-fn param(query: &str, name: &str) -> Option<String> {
-    let raw = query
-        .split('&')
-        .filter_map(|p| p.split_once('='))
-        .find(|(k, _)| *k == name)?
-        .1;
-    let mut out = Vec::with_capacity(raw.len());
-    let mut bytes = raw.bytes();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'%' => {
-                let hex = [bytes.next()?, bytes.next()?];
-                out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-            }
-            b'+' => out.push(b' '),
-            b => out.push(b),
-        }
-    }
-    String::from_utf8(out).ok()
+fn malformed(detail: &str) -> Problem {
+    Problem::new("malformed").detail(detail)
+}
+
+/// The value of the query parameter `name`, percent-decoded, if the query
+/// has it; one that does not decode is malformed.
+fn param(query: &str, name: &str) -> Result<Option<String>, Problem> {
+    let mut pairs = query.split('&').filter_map(|p| p.split_once('='));
+    pairs
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| signin::unescape(v).ok_or_else(|| malformed(name)))
+        .transpose()
 }
 
 fn json_response(status: u16, body: &Value) -> Response<Full<Bytes>> {

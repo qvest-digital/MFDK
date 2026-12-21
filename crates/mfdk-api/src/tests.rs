@@ -206,11 +206,11 @@ fn ids_and_query_parameters_read_as_written() {
     assert_eq!(parse_id("AB"), None);
     assert_eq!(parse_id(&"AB".repeat(16)), None);
     assert_eq!(
-        param("status=scheduled&key=%2Fprogram", "key").as_deref(),
-        Some("/program")
+        param("status=scheduled&key=%2Fprogram", "key"),
+        Ok(Some("/program".into()))
     );
-    assert_eq!(param("status=scheduled", "key"), None);
-    assert_eq!(param("key=%2", "key"), None);
+    assert_eq!(param("status=scheduled", "key"), Ok(None));
+    assert_eq!(param("key=%2", "key"), Err(malformed("key")));
 }
 
 // The 65th unanswered command on a connection finds no slot; a slot
