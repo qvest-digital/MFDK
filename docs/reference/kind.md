@@ -107,7 +107,8 @@ the cluster is.
 ## Releases and the handle
 
 The function chart is rendered from the descriptor with `--image` and
-the library chart at `--library`, not taken from a published bundle. A
+the library chart at `--library`, as [`mfdk-render`](chart.md#rendering-a-chart)
+renders it, not taken from a published bundle. A
 booking's values set only the keys the class schema renders: the mode's
 `redundancy` keys, one booked output id per declared output, and an
 in-memory `emptyDir` per pod as the MXL domain. An output id is a

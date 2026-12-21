@@ -686,6 +686,10 @@ jobs:
       - name: Readiness
         run: cargo test --locked -p mfdk-kind --test readiness -- --ignored
 
+      # mfdk-render with the library packaged, rendered by helm.
+      - name: Render
+        run: cargo test --locked -p mfdk-chart --test render -- --ignored
+
       - name: Cases
         run: >-
           cargo run --locked -p mfdk-kind --

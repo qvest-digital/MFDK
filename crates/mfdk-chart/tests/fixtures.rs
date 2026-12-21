@@ -447,3 +447,38 @@ fn derived_figures_follow_the_descriptor() {
     assert_eq!(get("timecode")["outputs"][0]["ringBytes"], json!(53_248));
     assert!(get("timecode").get("arch").is_none());
 }
+
+// The chart is all a team reads to configure an instance, so every key it
+// reads says what it does, in the schema and as a comment in values.yaml.
+// The parameters' descriptions are the function's own.
+#[test]
+fn every_key_the_chart_reads_is_described() {
+    fn walk(schema: &Value, path: &str, missing: &mut Vec<String>) {
+        for (k, v) in schema["properties"].as_object().into_iter().flatten() {
+            let at = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            if v.is_boolean() || v.get("const").is_some() || path == "config" {
+                continue;
+            }
+            if v["description"].as_str().is_none_or(str::is_empty) {
+                missing.push(at.clone());
+            }
+            walk(v, &at, missing);
+        }
+    }
+    for (name, d) in descriptors() {
+        let chart = render(&d, &options(name)).unwrap();
+        let schema: Value = serde_json::from_str(&chart.files["values.schema.json"]).unwrap();
+        let mut missing = Vec::new();
+        walk(&schema, "", &mut missing);
+        assert!(missing.is_empty(), "{name}: {missing:?}");
+        let values = &chart.files["values.yaml"];
+        assert!(
+            values.contains("# The engine image.\nimage: "),
+            "{name}: {values}"
+        );
+    }
+}

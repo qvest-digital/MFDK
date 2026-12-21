@@ -4,6 +4,31 @@ A function's Helm chart is generated from its descriptor. The chart holds
 no templates of its own: it includes `mfdk.function` from the library
 chart `mfdk-chart` in `chart/mfdk-chart`, which renders every object.
 
+## Rendering a chart
+
+`mfdk-render` writes a function's chart from the function's descriptor:
+
+```sh
+cargo run --locked -p mfdk-chart --bin mfdk-render -- \
+  --descriptor mfdk.descriptor.json --image <repository>:<tag> \
+  --version <chart version> --out <dir> [--library chart/mfdk-chart]
+```
+
+```
+<dir>/
+  Chart.yaml, values.yaml, values.schema.json, templates/
+                  the four files below
+  charts/         with --library: the library chart, packaged by helm
+```
+
+Without `--library` the chart depends on `mfdk-chart` in its OCI
+repository, where no version is published before the MFDK's first
+release; with it, `helm package` puts the library chart from that
+directory into `charts/`, and the chart installs without the repository.
+`mfdk-render` exits 0 when the chart is written, 1 when the descriptor
+cannot be read or has no chart, a file cannot be written or `helm
+package` fails, and 2 on a usage error.
+
 ## Generating a chart
 
 `mfdk_chart::render(descriptor, options)` takes the descriptor's bytes and
@@ -12,13 +37,13 @@ returns four files:
 | file | content |
 |---|---|
 | `Chart.yaml` | the function's name, `options.version`, and a dependency on `mfdk-chart` at the MFDK version from `oci://ghcr.io/qvest-digital/charts` |
-| `values.yaml` | the values below, with their defaults |
-| `values.schema.json` | a JSON Schema (draft 7) of those values: closed below every top-level key, while an unknown top-level key is admitted and ignored |
+| `values.yaml` | the values below, with their defaults, each key the chart reads under a comment holding its description |
+| `values.schema.json` | a JSON Schema (draft 7) of those values: closed below every top-level key, while an unknown top-level key is admitted and ignored; every key the chart reads but those pinned to the descriptor carries a `description` |
 | `templates/function.yaml` | `{{- include "mfdk.function" . }}` |
 
 The schema refuses a key the chart does not read. The values under `mfdk`
 come from the descriptor and the schema pins each to its generated value,
-but for `mfdk.component.replicas` and `mfdk.io`. `config` takes the schema of the
+but for `mfdk.component.replicas`, `mfdk.io` and `mfdk.rollGate`. `config` takes the schema of the
 descriptor's parameters.
 
 | key | default | meaning |
@@ -41,7 +66,7 @@ descriptor's parameters.
 | `rt.mode` | the descriptor's | `capabilities` or `none`; `capabilities` only with a hard-rt domain |
 | `rt.smt` | `true` | whether hard-rt cores have an SMT sibling |
 | `resources.cpu` | `""` | the CPU request without hard-rt capabilities, `1` when empty |
-| `resources.memoryBaseMiB` | `256` | the engine's memory beside rings, log and store |
+| `resources.memoryBaseMiB` | `256` | the engine's memory beside its rings, heap, signal state and a replica's store |
 | `startup.maxSeconds` | `60` | how long the startup probe waits |
 | `identity.uid`, `identity.gid` | `65532` | the pods' user and group |
 | `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source |
@@ -51,7 +76,7 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
-| `auth.mode` | `""` | who may use the command API at n and 2w: `oidc`, `token`, `off`; empty, nobody |
+| `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
 | `oidc.issuer`, `clientId`, `clientSecret` | `""` | the issuer and this function's client; the secret for browser sign-in |
 | `oidc.roleClaim`, `roleMap`, `defaultRole` | `roles`, `{}`, `none` | the claim the roles come from, each value's role, the role without one |
@@ -62,6 +87,10 @@ descriptor's parameters.
 offer them, `timing` where the component takes no timing key, and
 `metrics` where it has no input. Any
 other top-level key is admitted and ignored.
+
+The description of `redundancy` lists each mode the profile offers, the
+values that select it and the default mode; those of `replicaCount` and
+`mfdk.component.replicas` list the engine counts lockstep takes.
 
 ## Modes
 
