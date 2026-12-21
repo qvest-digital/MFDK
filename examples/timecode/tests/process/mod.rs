@@ -855,9 +855,14 @@ impl<'s> Restarting<'s> {
     /// Starts every engine of `set` and waits until each writes its member
     /// flow.
     pub fn new(set: &'s Set) -> Restarting<'s> {
+        Self::from_engines(set, set.spawn())
+    }
+
+    /// Supervise engines already started by the test.
+    pub fn from_engines(set: &'s Set, engines: Engines) -> Restarting<'s> {
         Restarting {
             set,
-            engines: set.spawn(),
+            engines,
             exits: Vec::new(),
             said: vec![String::new(); set.engines.len()],
             rejoins: false,
@@ -962,6 +967,33 @@ impl<'s> Restarting<'s> {
     /// deadline, or on an exit [`Restarting::tend`] does not restart.
     pub fn join_and_commit_alike(&mut self, joiners: &[usize], from: u64) {
         self.commits(joiners, from, None);
+    }
+
+    /// Kill one engine, optionally discard its store and require fresh
+    /// matching commits after the replacement is a ready, producing voter.
+    pub fn restart_slot(&mut self, k: usize, empty: bool, replay: bool) {
+        let (child, out) = &mut self.engines.0[k];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if empty {
+            fs::remove_dir_all(self.set.dir.join(k.to_string())).unwrap();
+        }
+        *child = self.set.engines[k]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        *out = lines(child);
+        self.said[k].clear();
+        self.commits(
+            if replay {
+                std::slice::from_ref(&k)
+            } else {
+                &[]
+            },
+            0,
+            Some((k, empty)),
+        );
     }
 
     fn commits(&mut self, joiners: &[usize], from: u64, recovery: Option<(usize, bool)>) {
@@ -1079,28 +1111,7 @@ pub fn kill_each(set: &Set, empty: bool, replay: bool) {
     let mut run = Restarting::new(set);
     run.join_and_commit_alike(if replay { &[1, 2] } else { &[] }, 0);
     for k in 0..set.engines.len() {
-        let (child, out) = &mut run.engines.0[k];
-        child.kill().unwrap();
-        child.wait().unwrap();
-        if empty {
-            fs::remove_dir_all(set.dir.join(k.to_string())).unwrap();
-        }
-        *child = set.engines[k]
-            .command()
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        *out = lines(child);
-        run.said[k].clear();
-        run.commits(
-            if replay {
-                std::slice::from_ref(&k)
-            } else {
-                &[]
-            },
-            0,
-            Some((k, empty)),
-        );
+        run.restart_slot(k, empty, replay);
     }
     run.end();
 }
