@@ -521,6 +521,13 @@ pub struct Observed {
     /// its latest stamp, kept while its flow is: a decision on a late one
     /// moves or drops that flow.
     pub entered: BTreeMap<u64, (u16, u64, u64, u8)>,
+    /// The NMOS registrar's ordinal and pod address, and the TAI stamp
+    /// of the entry that named it, later than every earlier one's.
+    pub registrar: Option<(u32, String, u64)>,
+    /// What a registrar last recorded as registered: `None` until one
+    /// records it or a second registrar is named, which may succeed one
+    /// that registered without recording it, so it heartbeats first.
+    pub registered: Option<Vec<(String, String, String)>>,
 }
 
 /// A lane's build on its followed inputs: the apply point of the entry
@@ -550,6 +557,17 @@ fn at<T>(schedule: &[(u64, T)], t: u64) -> Option<&T> {
 }
 
 impl Observed {
+    /// Records the registrar a `Registrar` entry stamped `e_ns` names.
+    /// Its stamp is raised past the previous registrar's, so the
+    /// documents' versions never go back across a takeover.
+    pub fn registrar(&mut self, ordinal: u32, pod_ip: String, e_ns: u64) {
+        let after = self.registrar.as_ref().map_or(0, |(_, _, at)| at + 1);
+        if self.registrar.is_some() {
+            self.registered.get_or_insert_default();
+        }
+        self.registrar = Some((ordinal, pod_ip, e_ns.max(after)));
+    }
+
     /// Records `body` if it is an observation, a clock verdict or a rank
     /// order.
     pub fn apply(&mut self, body: &Body) {

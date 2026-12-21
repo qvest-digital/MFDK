@@ -55,6 +55,17 @@ impl Response {
 /// The answer to a GET of a path, `None` for a path it does not serve.
 pub type Routes = dyn Fn(&str) -> Option<Response> + Send + Sync;
 
+/// Routes that answer every request, by method and path.
+pub type AnyRoutes = dyn Fn(&str, &str) -> Response + Send + Sync;
+
+type Respond = dyn Fn(&[u8]) -> Response + Send + Sync;
+
+/// What a page of any origin may send, as an NMOS API allows.
+const ANY_ORIGIN: &str = "Access-Control-Allow-Origin: *\r\n\
+    Access-Control-Allow-Methods: GET, HEAD, PUT, OPTIONS\r\n\
+    Access-Control-Allow-Headers: Content-Type, Accept\r\n\
+    Access-Control-Max-Age: 3600\r\n";
+
 /// Binds `listen`, or [`DEFAULT_LISTEN`] when it is `None`.
 pub fn bind(listen: Option<&str>) -> std::io::Result<TcpListener> {
     TcpListener::bind(listen.unwrap_or(DEFAULT_LISTEN))
@@ -64,6 +75,29 @@ pub fn bind(listen: Option<&str>) -> std::io::Result<TcpListener> {
 /// until the process ends. A failed accept, such as one out of file
 /// descriptors, is logged and retried after [`BACKOFF`].
 pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<SocketAddr> {
+    run(listener, Arc::new(move |head| respond(head, &*routes)), "")
+}
+
+/// Serves `routes` as [`serve`] does, but with every method passed to
+/// them, and each response allowing a browser page of any origin to send
+/// it the methods and headers `ANY_ORIGIN` names (CORS), as the NMOS
+/// APIs require.
+pub fn serve_any_origin(
+    listener: TcpListener,
+    routes: Arc<AnyRoutes>,
+) -> std::io::Result<SocketAddr> {
+    let respond = move |head: &[u8]| {
+        let (method, path) = request(head);
+        routes(&method, &path)
+    };
+    run(listener, Arc::new(respond), ANY_ORIGIN)
+}
+
+fn run(
+    listener: TcpListener,
+    routes: Arc<Respond>,
+    headers: &'static str,
+) -> std::io::Result<SocketAddr> {
     let addr = listener.local_addr()?;
     let open = Arc::new(AtomicUsize::new(0));
     thread::Builder::new().name("ops".into()).spawn(move || {
@@ -85,7 +119,7 @@ pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<Sock
             let spawned = thread::Builder::new()
                 .name("ops-conn".into())
                 .spawn(move || {
-                    let _ = answer(stream, &*routes);
+                    let _ = answer(stream, &*routes, headers);
                     held.fetch_sub(1, Ordering::AcqRel);
                 });
             if spawned.is_err() {
@@ -97,7 +131,7 @@ pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<Sock
     Ok(addr)
 }
 
-fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, respond: &Respond, headers: &str) -> std::io::Result<()> {
     // One deadline for the whole exchange, not one per read or write.
     let deadline = Instant::now() + TIMEOUT;
     let mut head = Vec::new();
@@ -114,7 +148,7 @@ fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
         }
         head.extend_from_slice(&buf[..n]);
     }
-    let response = respond(&head, routes);
+    let response = respond(&head);
     let head_only = head.starts_with(b"HEAD ");
     let allow = if response.status == 405 {
         "Allow: GET, HEAD\r\n"
@@ -122,7 +156,7 @@ fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
         ""
     };
     let mut out = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}{headers}Connection: close\r\n\r\n",
         response.status,
         reason(response.status),
         response.content_type,
@@ -148,16 +182,22 @@ fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
 }
 
 /// The answer to the request whose head is `head`.
-fn respond(head: &[u8], routes: &Routes) -> Response {
+/// The method and path of a request's head.
+fn request(head: &[u8]) -> (String, String) {
     let line = head.split(|&b| b == b'\r').next().unwrap_or_default();
     let line = String::from_utf8_lossy(line);
     let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let path = target.split('?').next().unwrap_or("");
+    (method.into(), path.into())
+}
+
+fn respond(head: &[u8], routes: &Routes) -> Response {
+    let (method, path) = request(head);
     if method != "GET" && method != "HEAD" {
         return Response::text(405, "only GET and HEAD\n");
     }
-    let path = target.split('?').next().unwrap_or("");
-    routes(path).unwrap_or_else(|| Response::text(404, "not found\n"))
+    routes(&path).unwrap_or_else(|| Response::text(404, "not found\n"))
 }
 
 fn reason(status: u16) -> &'static str {
@@ -165,6 +205,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "",
     }
@@ -196,6 +237,25 @@ mod tests {
         assert!(head.ends_with("Connection: close\r\n\r\n"), "{head}");
         assert!(get(addr, "GET /nothing HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
         assert!(get(addr, "POST /metrics HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+    }
+
+    // A browser reads an NMOS API from a page of another origin; the ops
+    // port allows no other origin.
+    #[test]
+    fn only_a_server_for_any_origin_allows_one() {
+        let any: Arc<AnyRoutes> = Arc::new(|method, _| Response::text(200, method));
+        let cors = "Access-Control-Allow-Origin: *\r\n";
+        let open = serve_any_origin(bind(Some("127.0.0.1:0")).unwrap(), any).unwrap();
+        assert!(get(open, "GET / HTTP/1.1\r\n\r\n").contains(cors));
+        // A preflight reaches the routes and is told what may follow.
+        let preflight = get(open, "OPTIONS / HTTP/1.1\r\n\r\n");
+        assert!(preflight.starts_with("HTTP/1.1 200"), "{preflight}");
+        assert!(preflight.contains("Access-Control-Allow-Methods: GET, HEAD, PUT, OPTIONS\r\n"));
+        assert!(preflight.ends_with("OPTIONS"));
+        let routes: Arc<Routes> = Arc::new(|_| Some(Response::text(200, "x")));
+        let ops = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
+        assert!(!get(ops, "GET / HTTP/1.1\r\n\r\n").contains(cors));
+        assert!(get(ops, "OPTIONS / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
     }
 
     // A client that sends no request holds its connection only to the

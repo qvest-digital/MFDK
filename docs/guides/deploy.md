@@ -71,11 +71,17 @@ mxl:
 mfdk:
   io:
     - {direction: Output, port: timecode, type: MxlFlow, id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}
+nmos:
+  clusterSeed: mfdk-tutorial
 EOF
 ```
 
 Without the `mfdk.io` entry the process refuses to start: it exits 78
-with `io.json configures output timecode 0 times, not once`.
+with `io.json configures output timecode 0 times, not once`. The
+timecode example has NMOS IS-04 on, so it also needs `nmos.clusterSeed`,
+a name for the cluster that its NMOS ids are derived from
+([NMOS IS-04](../concepts/nmos.md)); without it the process exits 78
+with `NMOS is on and MFDK_NMOS_SEED is empty`.
 
 ## 5. Install it
 

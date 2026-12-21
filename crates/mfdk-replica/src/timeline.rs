@@ -66,7 +66,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 8;
+pub const SNAPSHOT_FORMAT: u16 = 9;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -1539,6 +1539,7 @@ impl State for Commands {
             self.decide(index, *of, verdicts);
         }
         let outcomes = self.admission.admit(index, &entry, &self.decls)?;
+        let e_ns = entry.e_ns;
         match entry.body {
             Body::Commands(commands) => {
                 for (position, ((envelope, stamp), (id, admitted))) in
@@ -1556,6 +1557,12 @@ impl State for Commands {
             }
             Body::Decide { .. } => {}
             Body::FaultVerdict { slot, void } => self.fault_verdict(index, slot, void),
+            Body::Registrar { ordinal, pod_ip } => self.observed.registrar(ordinal, pod_ip, e_ns),
+            Body::Registered { registrar_at, held } => {
+                if self.observed.registrar.as_ref().map(|(_, _, at)| *at) == Some(registrar_at) {
+                    self.observed.registered = Some(held);
+                }
+            }
             body => {
                 self.observed.apply(&body);
                 if let Body::InputFlow {
@@ -2414,6 +2421,48 @@ pub(crate) mod tests {
         let mut restored = known();
         restored.decode(&c.encode()).unwrap();
         assert!(!restored.observed().live_at(1, 9 * S));
+        assert_eq!(restored.observed(), c.observed());
+    }
+
+    // The NMOS registrar and what it registered are in the snapshot a
+    // joiner installs, and a successor's stamp never goes back.
+    #[test]
+    fn a_snapshot_carries_the_nmos_registrar_and_registration() {
+        let mut c = enabled();
+        let named = |ordinal: u32, e_ns| {
+            let pod_ip = format!("10.0.0.{ordinal}");
+            let body = Body::Registrar { ordinal, pod_ip };
+            let entry = Entry {
+                e_ns,
+                floor_ns: e_ns,
+                body,
+            };
+            entry.encode().unwrap()
+        };
+        c.apply(at(2), Some(&named(0, 5 * S))).unwrap();
+        // The first registrar starts afresh; a successor of one that may
+        // have registered without recording it does not.
+        assert_eq!(c.observed().registered, None);
+        c.apply(at(3), Some(&named(1, 4 * S))).unwrap();
+        assert_eq!(c.observed().registered, Some(Vec::new()));
+        let successor = Some((1, "10.0.0.1".to_string(), 5 * S + 1));
+        assert_eq!(c.observed().registrar, successor);
+        let held = vec![("node".into(), "n".into(), "5:1".into())];
+        // A record of the deposed registrar's reign is ignored.
+        let stale = Body::Registered {
+            registrar_at: 5 * S,
+            held: held.clone(),
+        };
+        c.apply(at(4), Some(&body(stale))).unwrap();
+        assert_eq!(c.observed().registered, Some(Vec::new()));
+        let current = Body::Registered {
+            registrar_at: 5 * S + 1,
+            held: held.clone(),
+        };
+        c.apply(at(5), Some(&body(current))).unwrap();
+        let mut restored = known();
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(restored.observed().registered, Some(held));
         assert_eq!(restored.observed(), c.observed());
     }
 

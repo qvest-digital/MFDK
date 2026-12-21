@@ -2072,7 +2072,7 @@ pub const HISTOGRAM_SERIES: u32 = 19;
 /// them, and every subsystem of the runtime's event catalogue a function
 /// name can spell. `schemas/mfdk-descriptor-v1.schema.json` refuses the
 /// same names.
-pub const RESERVED_FUNCTION_NAMES: [&str; 22] = [
+pub const RESERVED_FUNCTION_NAMES: [&str; 23] = [
     "mfdk",
     "mxl",
     "otlp",
@@ -2095,6 +2095,7 @@ pub const RESERVED_FUNCTION_NAMES: [&str; 22] = [
     "function",
     "auth",
     "audit",
+    "nmos",
 ];
 
 /// Refuses a function name that [`RESERVED_FUNCTION_NAMES`] holds, or
@@ -2794,6 +2795,7 @@ mod tests {
             "replica",
             "exit",
             "rt",
+            "nmos",
         ] {
             assert_eq!(
                 function_name(name).unwrap_err().at,

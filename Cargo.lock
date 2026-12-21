@@ -1454,6 +1454,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-nmos"
+version = "0.0.0"
+dependencies = [
+ "mfdk-mxl",
+ "mfdk-obs",
+ "mfdk-time",
+ "serde_json",
+]
+
+[[package]]
 name = "mfdk-obs"
 version = "0.0.0"
 dependencies = [
@@ -1513,6 +1523,7 @@ dependencies = [
  "mfdk-api",
  "mfdk-describe",
  "mfdk-mxl",
+ "mfdk-nmos",
  "mfdk-obs",
  "mfdk-replica",
  "mfdk-rt",

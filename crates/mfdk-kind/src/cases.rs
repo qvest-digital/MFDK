@@ -30,6 +30,7 @@ const RED_007: &str = "MFDK-RED-007";
 const CFG_003: &str = "MFDK-CFG-003";
 const CFG_004: &str = "MFDK-CFG-004";
 const CFG_005: &str = "MFDK-CFG-005";
+const NMS_001: &str = "MFDK-NMS-001";
 
 /// How long the nodes have to turn Ready, and a cold install its handle.
 const READY_WITHIN: Duration = Duration::from_secs(300);
@@ -511,6 +512,203 @@ fn ready(run: &Run, rel: &Release) -> Result<Result<(), String>, Infra> {
     }
 }
 
+/// The NMOS registry MFDK-NMS-001 runs in the cluster; CI's process
+/// tests register with the same image, read from the same file.
+const REGISTRY: &str = include_str!("../nmos-registry").trim_ascii();
+
+/// MFDK-NMS-001: with IS-04 on, in the first replicated mode the profile
+/// offers, a ready release names a registry that then starts in its
+/// namespace. Within 60 s of the registry turning available it holds one
+/// Node, whose API endpoint is an engine pod's address, where the Node API
+/// answers with that Node. Within 60 s of that pod's deletion, the
+/// registry never having answered that it lacks the Node, the Node names
+/// the address of another engine pod that ran before the deletion and
+/// still runs, and the Node API answers there. A function with IS-04 off
+/// or no replicated mode passes without an install.
+pub fn nms_001(run: &Run) -> Outcome {
+    const POLL: Duration = Duration::from_secs(2);
+    let expected = "one Node at a registry in the cluster naming an engine pod whose Node API answers, kept through that pod's deletion and moved to a surviving engine";
+    let replicated = Mode::offered(run.descriptor)
+        .into_iter()
+        .find(|m| *m != Mode::Singleton);
+    let Some(mode) = replicated.filter(|_| run.descriptor["nmos"]["is04"] == true) else {
+        return Outcome::pass(NMS_001, expected);
+    };
+    let at = format!(
+        "http://nmos-registry.{}-{}:8010",
+        NMS_001.to_lowercase(),
+        mode.name()
+    );
+    let registry = |v: &mut Value| v["nmos"]["registry"] = json!(at);
+    installed_with(run, NMS_001, expected, (mode, run.chart), registry, |rel| {
+        let ns = &rel.namespace;
+        if let Err(why) = ready(run, rel)? {
+            return Ok(Err(why));
+        }
+        let image = format!("--image={REGISTRY}");
+        run.cluster.kubectl(&[
+            "-n",
+            ns,
+            "create",
+            "deployment",
+            "nmos-registry",
+            &image,
+            "--port=8010",
+        ])?;
+        run.cluster.kubectl(&[
+            "-n",
+            ns,
+            "expose",
+            "deployment",
+            "nmos-registry",
+            "--port=8010",
+        ])?;
+        let available = [
+            "-n",
+            ns,
+            "wait",
+            "--for=condition=Available",
+            "deployment/nmos-registry",
+            "--timeout=300s",
+        ];
+        run.cluster.kubectl(&available)?;
+        let registered_by = Instant::now() + ADVANCE_WITHIN;
+        let svc = run
+            .cluster
+            .get(&["-n", ns, "get", "service", "nmos-registry"])?;
+        let query = format!(
+            "http://{}:8010/x-nmos/query/v1.3/nodes",
+            svc["spec"]["clusterIP"].as_str().unwrap_or_default()
+        );
+        let node = format!("{}-control-plane", run.cluster.name);
+        // The status and body of a GET from a node; Err when none came.
+        let get = |url: &str| -> Result<(u16, Value), String> {
+            let args = [
+                "exec",
+                &node,
+                "curl",
+                "-sS",
+                "--max-time",
+                "5",
+                "-w",
+                "\n%{http_code}",
+                url,
+            ];
+            let out =
+                cluster::run("docker", &args).map_err(|Infra(why)| format!("{url}: {why}"))?;
+            let (body, code) = out.trim_end().rsplit_once('\n').unwrap_or(("", out.trim()));
+            Ok((
+                code.parse().unwrap_or(0),
+                serde_json::from_str(body).unwrap_or_default(),
+            ))
+        };
+        // The Node API at `ip` answers with the Node `id`.
+        let answers =
+            |ip: &str, id: &str| match get(&format!("http://{ip}:8081/x-nmos/node/v1.3/self")) {
+                Ok((200, n)) if n["id"] == id => Ok(()),
+                other => Err(format!("the Node API at {ip} answered {other:?}")),
+            };
+        let (engines, _) = pods(run.cluster, rel)?;
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        // The engines' pods as they run: name, uid and address.
+        let running = || -> Result<Vec<EnginePod>, Infra> {
+            let all = run.cluster.get(&["-n", ns, "get", "pods"])?;
+            let all = all["items"].as_array().into_iter().flatten();
+            let engine = all.filter(|p| engines.contains(&name(p)));
+            Ok(engine
+                .map(|p| {
+                    (
+                        name(p),
+                        text(&p["metadata"]["uid"]),
+                        text(&p["status"]["podIP"]),
+                    )
+                })
+                .collect())
+        };
+        let host = |n: &Value| text(&n["api"]["endpoints"][0]["host"]);
+        let mut next = Instant::now();
+        let (id, registrar) = loop {
+            let nodes = get(&query);
+            let engines = running()?;
+            let found = match &nodes {
+                Ok((200, Value::Array(n))) => engine_node(n, &engines),
+                _ => None,
+            };
+            let look = match (&nodes, &found) {
+                (_, Some(_)) => Look::Found,
+                (Err(_), _) => Look::Missed,
+                _ => Look::NotYet,
+            };
+            // The Node API check counts towards the deadline too.
+            if let Some((id, p)) = &found
+                && let Err(why) = answers(&p.2, id)
+            {
+                return Ok(Err(why));
+            }
+            let context = || format!("the registry answered {nodes:?}, engines {engines:?}");
+            match verdict(look, Instant::now(), registered_by, false) {
+                Some(Verdict::Pass) => break found.unwrap_or_default(),
+                Some(Verdict::Fail(why)) => return Ok(Err(format!("{why}: {}", context()))),
+                Some(Verdict::Inconclusive(why)) => {
+                    return Err(Infra(format!("{why}: {}", context())));
+                }
+                None => {}
+            }
+            next += POLL;
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        };
+        let survivors: Vec<_> = running()?
+            .into_iter()
+            .filter(|p| p.0 != registrar.0)
+            .collect();
+        delete(run.cluster, ns, &registrar.0)?;
+        let moved_by = Instant::now() + ADVANCE_WITHIN;
+        let (mut next, mut missed) = (Instant::now(), false);
+        loop {
+            let answer = get(&format!("{query}/{id}"));
+            let still = running()?;
+            let at = match &answer {
+                Ok((200, n)) => Some(host(n)),
+                _ => None,
+            };
+            let look = match &answer {
+                Ok((200, _))
+                    if survivors
+                        .iter()
+                        .any(|p| Some(&p.2) == at.as_ref() && still.contains(p)) =>
+                {
+                    Look::Found
+                }
+                Ok((200, _)) => Look::NotYet,
+                Ok(_) => Look::Gone,
+                Err(_) => Look::Missed,
+            };
+            let context = || {
+                format!(
+                    "with {} deleted the registry answered {answer:?} for the Node, survivors {survivors:?}",
+                    registrar.0
+                )
+            };
+            if let (Look::Found, Some(at)) = (look, &at)
+                && let Err(why) = answers(at, &id)
+            {
+                return Ok(Err(why));
+            }
+            match verdict(look, Instant::now(), moved_by, missed) {
+                Some(Verdict::Pass) => return Ok(Ok(())),
+                Some(Verdict::Fail(why)) => return Ok(Err(format!("{why}: {}", context()))),
+                Some(Verdict::Inconclusive(why)) => {
+                    return Err(Infra(format!("{why}: {}", context())));
+                }
+                None => {}
+            }
+            missed |= look == Look::Missed;
+            next += POLL;
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    })
+}
+
 /// Whether the witness `pod` holds a committed timing.
 fn timed(cluster: &Cluster, namespace: &str, pod: &str) -> Result<Result<(), String>, Infra> {
     let status = match page(cluster, namespace, pod, "status")? {
@@ -871,11 +1069,108 @@ fn condition(object: &Value, kind: &str) -> bool {
         .any(|c| c["type"] == kind && c["status"] == "True")
 }
 
+/// One look at the registry while a case waits for the Node to arrive
+/// where it should.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    /// The Node, where it should be.
+    Found,
+    /// The Node, not yet where it should be.
+    NotYet,
+    /// The registry answered that it holds no such Node.
+    Gone,
+    /// No answer.
+    Missed,
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Pass,
+    Fail(&'static str),
+    Inconclusive(&'static str),
+}
+
+type EnginePod = (String, String, String);
+
+// The registry can advertise its own Node alongside the release's.
+fn engine_node(nodes: &[Value], engines: &[EnginePod]) -> Option<(String, EnginePod)> {
+    let mut found = nodes.iter().filter_map(|n| {
+        let ip = n["api"]["endpoints"][0]["host"].as_str()?;
+        let pod = engines.iter().find(|p| !ip.is_empty() && p.2 == ip)?;
+        Some((n["id"].as_str()?.to_owned(), pod.clone()))
+    });
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
+}
+
+/// The verdict on a wait whose latest look is `look`, completed at
+/// `done`, for the deadline `by`, `missed` saying whether an earlier look
+/// went unanswered, so that the Node may have been absent unseen; `None`
+/// to look again.
+fn verdict(look: Look, done: Instant, by: Instant, missed: bool) -> Option<Verdict> {
+    match look {
+        Look::Gone => Some(Verdict::Fail("the registry held no such Node")),
+        Look::Found if done > by => Some(Verdict::Fail("the Node arrived after 60 s")),
+        Look::Found if missed => Some(Verdict::Inconclusive("a look went unanswered")),
+        Look::Found => Some(Verdict::Pass),
+        _ if done < by => None,
+        Look::NotYet => Some(Verdict::Fail("the Node did not arrive within 60 s")),
+        Look::Missed => Some(Verdict::Inconclusive("no answer within 60 s")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_one_node_may_name_an_engine() {
+        let pod = ("engine".into(), "uid".into(), "10.0.0.1".into());
+        let engines = std::slice::from_ref(&pod);
+        let node = |id, ip| json!({"id":id,"api":{"endpoints":[{"host":ip}]}});
+        let mut nodes = vec![node("registry", "10.0.0.2"), node("instance", "10.0.0.1")];
+        assert_eq!(
+            engine_node(&nodes, engines),
+            Some(("instance".into(), pod.clone()))
+        );
+        nodes.push(node("duplicate", "10.0.0.1"));
+        assert_eq!(engine_node(&nodes, engines), None);
+    }
+
+    // A look counts by when it completed: a Node found after the
+    // deadline fails however early the look began, one found after an
+    // unanswered look proves no continuity, and a registry that never
+    // answered proves nothing either way.
+    #[test]
+    fn a_registry_wait_judges_each_look_by_its_completion() {
+        let by = Instant::now();
+        let (early, late) = (by - Duration::from_secs(1), by + Duration::from_millis(1));
+        assert_eq!(verdict(Look::Found, early, by, false), Some(Verdict::Pass));
+        assert!(matches!(
+            verdict(Look::Found, late, by, false),
+            Some(Verdict::Fail(_))
+        ));
+        assert!(matches!(
+            verdict(Look::Found, early, by, true),
+            Some(Verdict::Inconclusive(_))
+        ));
+        assert!(matches!(
+            verdict(Look::Gone, early, by, false),
+            Some(Verdict::Fail(_))
+        ));
+        assert_eq!(verdict(Look::NotYet, early, by, false), None);
+        assert_eq!(verdict(Look::Missed, early, by, false), None);
+        assert!(matches!(
+            verdict(Look::NotYet, by, by, false),
+            Some(Verdict::Fail(_))
+        ));
+        assert!(matches!(
+            verdict(Look::Missed, by, by, false),
+            Some(Verdict::Inconclusive(_))
+        ));
+    }
 
     fn descriptor() -> Value {
         serde_json::from_str(include_str!(
