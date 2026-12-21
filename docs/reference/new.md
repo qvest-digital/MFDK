@@ -34,14 +34,16 @@ triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
 The scaffold depends on the MFDK by git at the commit the `mfdk` binary
 was built from, which the build reads from `MFDK_SOURCE_REV`; a binary
 built without it refuses unless `--mfdk-path` names a checkout, which
-the scaffold then depends on by path. The binary's MFDK version names
-the builder image the scaffold's CI runs in and the builder and runtime
-images its `Dockerfile` builds in and on. The MFDK publishes them at its
-release tags only ([Release](images.md#release)): for a version not
-released, the repository variable `MFDK_BUILDER` names the builder to
-run in, and `BUILDER` and `RUNTIME` name images built from its
-`images/Dockerfile`, which [Builder](images.md#builder) shows for a host
-of either arch. See [A builder for CI](#a-builder-for-ci).
+the scaffold then depends on by path. The binary's MFDK version sets
+the default builder and runtime image tags. Those images match only
+when the pin is the [release](images.md#release) commit. A later
+commit can carry the same version. The pull then succeeds but
+`mfdk check` rejects the builder's commit.
+
+For any other pin, build both images at the pinned commit. Set
+[`MFDK_BUILDER`](#a-builder-for-ci) to that builder for CI and pass
+`BUILDER` and `RUNTIME` as [build arguments](images.md#builder) for
+the function image.
 
 The builder image carries `mfdk`, built from the commit the image is
 built from, so `mfdk new` run there pins that commit. Cargo fetches the
