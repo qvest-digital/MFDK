@@ -2,7 +2,9 @@
 //!
 //! A dry run compares the rows computed now with the tree's rows and with
 //! the rows at the merge base with the default branch, which tells a row
-//! of this branch from a merged one. Each difference has one class:
+//! of this branch from a merged one. A [`determinism_fault`] takes precedence
+//! even for a merged row. The CLI exits 1 and the code needs a fix.
+//! Only other differences have a golden class:
 //!
 //! | class | the row | cleared by |
 //! |---|---|---|
@@ -13,8 +15,8 @@
 //! An emulated result that differs from a merged or a native row is a
 //! [`note`](notes), never a finding: emulation decides no row a native
 //! run computed. A bless writes rows of this branch only: it refuses a
-//! native result that differs from a merged row of the same key, so a
-//! content change turns green only through a version bump.
+//! native result that differs from a merged row of the same key. An
+//! intentional content change needs a version bump (exit 3).
 //!
 //! ```
 //! use mfdk_golden::check::{self, Class, Matrix};
@@ -130,7 +132,8 @@ impl Matrix {
 /// The differences between the rows computed now, `native` on this host
 /// and `emulated` under emulation, and the rows of the tree, `committed`,
 /// and of the merge base, `base`. One finding per key, a merged row's
-/// first.
+/// first. Check [`determinism_fault`] separately. A conflicting native
+/// replay has no golden class and cannot be cleared by blessing.
 pub fn check(
     native: &[Row],
     emulated: &[Row],
@@ -152,6 +155,10 @@ pub fn check(
         }
     }
     for result in native {
+        // The determinism check reports this separately, with no bless remedy.
+        if determinism_fault(result, committed, base) {
+            continue;
+        }
         let (class, reason) = match committed.get(&result.key) {
             None => (Class::MissedBless, Reason::NoRow),
             Some(row) if row.same_hashes(result) => continue,
@@ -229,7 +236,7 @@ pub fn pruned(committed: &Table, base: &Table, matrix: &Matrix) -> Vec<Key> {
         .collect()
 }
 
-/// A bless refused: results that differ from merged rows of their keys.
+/// A bless refused: merged rows or native replays conflict at these keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub Vec<Key>);
 
@@ -238,7 +245,7 @@ impl fmt::Display for Refused {
         for key in &self.0 {
             writeln!(
                 f,
-                "refused: {key}: a merged row holds other hashes; fix the code or raise the compute or state version"
+                "refused: {key}: conflicting hashes, see `mfdk bless --dry-run`"
             )?;
         }
         Ok(())
@@ -257,16 +264,17 @@ pub struct Blessed {
 /// scenarios and triples computed at versions no result has. A merged row
 /// is never edited; one the tree lost is put back. An emulated result
 /// replaces only an emulated row of this branch. Returns what changed, or
-/// every key whose native result differs from a merged row, writing
+/// every key whose native result conflicts with a merged row or replay, writing
 /// nothing.
 pub fn bless(fresh: &[Row], committed: &mut Table, base: &Table) -> Result<Blessed, Refused> {
     let refused: Vec<Key> = fresh
         .iter()
         .filter(|r| {
-            !r.emulated
-                && base
-                    .get(&r.key)
-                    .is_some_and(|merged| !merged.same_hashes(r))
+            determinism_fault(r, committed, base)
+                || !r.emulated
+                    && base
+                        .get(&r.key)
+                        .is_some_and(|merged| !merged.same_hashes(r))
         })
         .map(|r| r.key.clone())
         .collect();
@@ -320,43 +328,76 @@ pub fn prune(committed: &mut Table, matrix: &Matrix) -> Vec<Key> {
     gone
 }
 
-/// A CI row that `adopt` refuses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotNative(pub Key);
+/// A native replay of the same inputs must reproduce both sets of hashes.
+pub fn determinism_fault(result: &Row, committed: &Table, base: &Table) -> bool {
+    !result.emulated
+        && result.source.is_some()
+        && [committed, base].iter().any(|table| {
+            table.get(&result.key).is_some_and(|held| {
+                !held.emulated && held.source == result.source && !held.same_hashes(result)
+            })
+        })
+}
 
-impl fmt::Display for NotNative {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: CI writes native rows only, this one is emulated",
-            self.0
-        )
-    }
+/// A rejected CI batch. Only a source mismatch needs local file diagnostics.
+#[derive(Debug)]
+pub enum ImportError {
+    SourceMismatch(Key),
+    Invalid(String),
 }
 
 /// Writes CI's native rows `ci` of the build's matrix into `committed`
 /// for the triples other than `host`'s, which the host can bless only
 /// under emulation: each in place of a missing, emulated or stale row of
 /// this branch. A merged row and one with equal hashes are left alone, the
-/// latter keeping its `emulated` tag. Returns the keys written.
+/// latter keeping its `emulated` tag. A foreign source or determinism
+/// fault rejects the entire batch. Returns the keys written.
 pub fn adopt(
     ci: &[Row],
+    source: &str,
     host: &str,
     matrix: &Matrix,
     committed: &mut Table,
     base: &Table,
-) -> Result<Vec<Key>, NotNative> {
-    if let Some(row) = ci.iter().find(|r| r.emulated) {
-        return Err(NotNative(row.key.clone()));
-    }
+) -> Result<Vec<Key>, ImportError> {
+    let mut pending = Table::default();
     let mut written = Vec::new();
     for row in ci {
-        let equal = committed.get(&row.key).is_some_and(|c| c.same_hashes(row));
-        if row.key.triple == host || !matrix.produces(&row.key) || merged(base, row) || equal {
+        if row.emulated {
+            return Err(ImportError::Invalid(format!(
+                "{}: CI writes native rows only, this one is emulated",
+                row.key
+            )));
+        }
+        if !matrix.produces(&row.key) {
             continue;
         }
-        committed.insert(row.clone());
-        written.push(row.key.clone());
+        let Some(origin) = &row.source else {
+            return Err(ImportError::Invalid(format!(
+                "{}: missing CI source, regenerate the artifact with a CLI that records source digests",
+                row.key
+            )));
+        };
+        if origin != source {
+            return Err(ImportError::SourceMismatch(row.key.clone()));
+        }
+        if determinism_fault(row, committed, base) || determinism_fault(row, &pending, base) {
+            return Err(ImportError::Invalid(format!(
+                "determinism_fault: {}: native results differ for the same source",
+                row.key
+            )));
+        }
+        if pending.get(&row.key).is_some() {
+            continue;
+        }
+        pending.insert(row.clone());
+        let equal = committed.get(&row.key).is_some_and(|c| c.same_hashes(row));
+        if row.key.triple != host && !merged(base, row) && !equal {
+            written.push(row.key.clone());
+        }
+    }
+    for key in &written {
+        committed.insert(pending.get(key).unwrap().clone());
     }
     Ok(written)
 }
@@ -622,22 +663,65 @@ mod tests {
         assert_eq!(committed, base);
     }
 
+    fn native(triple: &str, hash: &str) -> Row {
+        Row {
+            source: Some("current".into()),
+            ..row(triple, hash)
+        }
+    }
+
+    #[test]
+    fn only_a_known_same_source_native_replay_can_fault() {
+        let ci = native(ARM, "new");
+        let empty = Table::default();
+        let mut old = native(ARM, "old");
+        assert!(determinism_fault(&ci, &table(&[old.clone()]), &empty));
+        let mut held = table(&[old.clone()]);
+        assert!(bless(&[ci.clone()], &mut held, &empty).is_err());
+        assert_eq!(held.get(&old.key), Some(&old));
+        old.outputs = ci.outputs.clone();
+        old.state = "different".into();
+        assert!(determinism_fault(&ci, &empty, &table(&[old.clone()])));
+        old.source = Some("previous".into());
+        for prior in [old, row(ARM, "old"), emulated(native(ARM, "old"))] {
+            let mut rows = table(&[prior]);
+            adopt(&[ci.clone()], "current", X86, &matrix(), &mut rows, &empty).unwrap();
+            assert_eq!(rows.get(&ci.key), Some(&ci));
+        }
+        let mut rows = Table::default();
+        let error = adopt(
+            &[ci, native(ARM, "different")],
+            "current",
+            X86,
+            &matrix(),
+            &mut rows,
+            &empty,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ImportError::Invalid(message) if message.contains("determinism_fault"))
+        );
+        assert!(rows.is_empty());
+    }
+
     #[test]
     fn adopt_takes_ci_rows_of_the_other_arch_only_where_this_branch_lacks_them() {
         let base = table(&[row(ARM, "merged")]);
         let mut committed = table(&[emulated(row(ARM, "merged"))]);
-        let other = Row::new(Key::new("t", ARM, [1, 1, 1]), [("out", "ci")], "0");
+        let mut other = Row::new(Key::new("t", ARM, [1, 1, 1]), [("out", "ci")], "0");
         let stale = Row::new(Key::new("u", ARM, [1, 1, 1]), [("out", "old")], "0");
         committed.insert(stale.clone());
-        let ci_u = Row::new(stale.key.clone(), [("out", "ci")], "0");
+        let mut ci_u = Row::new(stale.key.clone(), [("out", "ci")], "0");
+        other.source = Some("current".into());
+        ci_u.source = Some("current".into());
         let ci = [
-            row(ARM, "ci"),
-            row(X86, "host"),
+            native(ARM, "ci"),
+            native(X86, "host"),
             other.clone(),
             ci_u.clone(),
         ];
         let matrix = Matrix::new(["s", "t", "u"], &[X86, ARM]);
-        let written = adopt(&ci, X86, &matrix, &mut committed, &base).unwrap();
+        let written = adopt(&ci, "current", X86, &matrix, &mut committed, &base).unwrap();
         // The merged row and the host's own are left alone.
         assert_eq!(written, [other.key.clone(), ci_u.key.clone()]);
         assert_eq!(
@@ -653,13 +737,14 @@ mod tests {
         let ci = [emulated(row(ARM, "a"))];
         let err = adopt(
             &ci,
+            "current",
             X86,
             &matrix(),
             &mut Table::default(),
             &Table::default(),
         )
         .unwrap_err();
-        assert_eq!(err, NotNative(ci[0].key.clone()));
+        assert!(matches!(err, ImportError::Invalid(message) if message.contains("emulated")));
     }
 
     // A matching row keeps its emulated tag as provenance, and a row of a
@@ -669,8 +754,16 @@ mod tests {
         let confirmed = emulated(row(ARM, "a"));
         let mut committed = table(&[confirmed.clone()]);
         let foreign = Row::new(Key::new("elsewhere", ARM, [1, 1, 1]), [("out", "a")], "0");
-        let ci = [row(ARM, "a"), foreign];
-        let written = adopt(&ci, X86, &matrix(), &mut committed, &Table::default()).unwrap();
+        let ci = [native(ARM, "a"), foreign];
+        let written = adopt(
+            &ci,
+            "current",
+            X86,
+            &matrix(),
+            &mut committed,
+            &Table::default(),
+        )
+        .unwrap();
         assert_eq!(written, []);
         assert_eq!(committed, table(&[confirmed]));
     }

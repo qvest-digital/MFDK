@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
 
+use mfdk_describe::descriptor::sha256;
 use mfdk_golden::check::{self, Matrix};
 use mfdk_golden::{Platform, Row, Table};
 use serde_json::Value;
@@ -72,6 +73,7 @@ impl Options {
 }
 
 /// A failure that ends the run, with its exit code.
+#[derive(Debug)]
 pub(crate) struct Fail(pub(crate) u8, pub(crate) String);
 
 impl<E: std::fmt::Display> From<E> for Fail {
@@ -93,30 +95,61 @@ pub fn run(options: &Options) -> ExitCode {
 pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
     let function = Function::locate(&options.manifest)?;
     let golden = function.dir.join("tests/golden");
-    let Golden {
-        scenarios,
-        triples,
-        matrix,
-        base,
-        committed,
-    } = {
+    let inputs = {
         let (base, notice) = function.base(options.base.as_deref())?;
         if let Some(notice) = notice {
             println!("{notice}");
         }
         Golden::of(&function, &base)?
     };
+    let Golden {
+        triples,
+        matrix,
+        base,
+        committed,
+        ..
+    } = &inputs;
     let host = Platform::host();
 
     if let Some(dir) = &options.from_ci {
-        let ci = read_ci_rows(dir, &function.package)?;
+        let dir = dir.canonicalize()?;
+        if dir.starts_with(&function.root)
+            && !(function.target.starts_with(&function.root)
+                && function.target != function.root
+                && dir.starts_with(&function.target))
+        {
+            return Err(Fail(
+                2,
+                format!(
+                    "move the CI download outside the workspace or under the Cargo target directory ({})",
+                    function.target.display()
+                ),
+            ));
+        }
+        let ci = read_ci_rows(&dir, &function.package)?;
         let mut rows = committed.clone();
-        let written = check::adopt(&ci, host.triple, &matrix, &mut rows, &base)?;
+        let (source, local) = function.source()?;
+        let written = check::adopt(&ci, &source, host.triple, matrix, &mut rows, base)
+            .map_err(|error| {
+                let message = match error {
+                    check::ImportError::Invalid(message) => message,
+                    check::ImportError::SourceMismatch(key) => {
+                        let mut message = format!("{key}: different CI source, check the revision and local edits");
+                        if !local.is_empty() {
+                            message.push_str("\nPossible local inputs (untracked or ignored):\n");
+                            message.push_str(&local.join("\n"));
+                            message.push_str("\nMove scratch files outside the workspace or under the Cargo target directory, or commit intended inputs and run CI on that revision.");
+                        }
+                        message
+                    }
+                };
+                Fail(1, message)
+            })?;
         let blessed = check::Blessed {
             written,
             removed: Vec::new(),
         };
-        return finish(&golden, &committed, rows, blessed, options.prune, &matrix);
+        return finish(&golden, committed, rows, blessed, options.prune, matrix);
     }
     if options.all
         && triples.iter().any(|t| *t != host.triple)
@@ -135,21 +168,21 @@ pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
         native,
         emulated,
         unstable,
-    } = compute(&function, &scenarios, &triples, options.all)?;
+    } = compute(&function, &inputs, options.all)?;
     for message in &unstable {
         eprintln!("MFDK-DET-002 fail: {message}");
     }
-    for key in check::notes(&emulated, &committed, &base) {
+    for key in check::notes(&emulated, committed, base) {
         println!(
             "note: {key}: the result under emulation differs from the native row, which stays"
         );
     }
     if options.dry_run {
-        let findings = check::check(&native, &emulated, &committed, &base, &matrix);
+        let findings = check::check(&native, &emulated, committed, base, matrix);
         for finding in &findings {
             eprintln!("MFDK-GLD-001 {finding}");
         }
-        for key in check::pruned(&committed, &base, &matrix) {
+        for key in check::pruned(committed, base, matrix) {
             println!("pruned: {key}: a merged row, removed by this branch");
         }
         let checked = native.len() + emulated.len();
@@ -161,8 +194,8 @@ pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
     }
     let fresh: Vec<Row> = native.into_iter().chain(emulated).collect();
     let mut rows = committed.clone();
-    let blessed = check::bless(&fresh, &mut rows, &base).map_err(|r| Fail(3, r.to_string()))?;
-    finish(&golden, &committed, rows, blessed, options.prune, &matrix)
+    let blessed = check::bless(&fresh, &mut rows, base).map_err(|r| Fail(3, r.to_string()))?;
+    finish(&golden, committed, rows, blessed, options.prune, matrix)
 }
 
 /// A function's golden scenarios and declared triples, the matrix they
@@ -199,32 +232,36 @@ pub(crate) struct Computed {
     pub(crate) unstable: Vec<String>,
 }
 
-pub(crate) fn compute(
-    function: &Function,
-    scenarios: &[String],
-    triples: &[&'static str],
-    all: bool,
-) -> Result<Computed, Fail> {
+pub(crate) fn compute(function: &Function, inputs: &Golden, all: bool) -> Result<Computed, Fail> {
     let host = Platform::host();
     let mut computed = Computed {
         native: Vec::new(),
         emulated: Vec::new(),
         unstable: Vec::new(),
     };
-    for triple in triples {
+    let (source, _) = function.source()?;
+    for triple in &inputs.triples {
         let platform = Platform::of_triple(triple).expect("a declared platform's triple");
         let emulate = platform != host;
         if emulate && !all {
             continue;
         }
         let runner = function.build_runner(triple)?;
-        for scenario in scenarios {
-            match function.golden(&runner, platform, emulate, scenario)? {
+        for scenario in &inputs.scenarios {
+            match function.golden(&runner, platform, emulate, scenario, &source)? {
                 Ok(mut row) if emulate => {
                     row.emulated = true;
                     computed.emulated.push(row);
                 }
-                Ok(row) => computed.native.push(row),
+                Ok(row) => {
+                    if check::determinism_fault(&row, &inputs.committed, &inputs.base) {
+                        computed.unstable.push(format!(
+                            "determinism_fault: {}: native results differ for the same source",
+                            row.key
+                        ));
+                    }
+                    computed.native.push(row);
+                }
                 Err(message) => computed
                     .unstable
                     .push(format!("{scenario} on {triple}: {message}")),
@@ -410,6 +447,84 @@ impl Function {
         })
     }
 
+    /// Hash working bytes, including new files, in workspace-relative order.
+    /// Per-file hashes keep the input bounded even with large fixtures.
+    fn source(&self) -> Result<(String, Vec<String>), Fail> {
+        let mut local = Vec::new();
+        let mut git = Command::new("git");
+        git.arg("-C").arg(&self.root).args([
+            "ls-files",
+            "-t",
+            "-z",
+            "--cached",
+            "--others",
+            "--eol",
+            "--exclude=__pycache__/",
+            "--exclude=/.claude/worktrees/",
+        ]);
+        // Avoid reading build artifacts while Git inspects line endings.
+        if let Ok(target) = self.target.strip_prefix(&self.root)
+            && !target.as_os_str().is_empty()
+        {
+            git.arg("--")
+                .arg(format!(":(exclude,literal){}", target.display()));
+        }
+        let listing = run_ok(&mut git)?;
+        let names = std::str::from_utf8(&listing.stdout)?;
+        let mut files = std::collections::BTreeMap::new();
+        for entry in names.split_terminator('\0') {
+            let (info, name) = entry
+                .split_once('\t')
+                .ok_or("missing git file attributes")?;
+            let path = Path::new(name);
+            let full = self.root.join(path);
+            let generated = path.parent().is_some_and(|p| p.ends_with("tests/golden"))
+                && name.ends_with(".rows.json");
+            if generated || !full.try_exists()? {
+                continue;
+            }
+            if info.starts_with("? ") {
+                if matches!(name, ".cargo/config" | ".cargo/config.toml") {
+                    continue;
+                }
+                local.push(format!("{name:?}"));
+            }
+            if full.is_dir() {
+                if full.is_symlink() {
+                    files.insert(
+                        name,
+                        sha256(fs::read_link(full)?.as_os_str().as_encoded_bytes()),
+                    );
+                    continue;
+                }
+                return Err(Fail(2, format!("cannot identify source directory {name}")));
+            }
+            let bytes = fs::read(full)?;
+            // Git reports explicit text and binary attributes separately
+            // from its guess about the bytes in the working copy.
+            let attr = info
+                .split_once("attr/")
+                .ok_or("missing git text attribute")?
+                .1
+                .trim();
+            let text = match attr {
+                "" => path.extension().is_some_and(|ext| ext == "rs"),
+                "text" | "text eol=lf" | "text eol=crlf" => true,
+                _ => false,
+            };
+            let hash = if text
+                && let Ok(value) = std::str::from_utf8(&bytes)
+                && !value.contains('\0')
+            {
+                sha256(value.replace("\r\n", "\n").as_bytes())
+            } else {
+                sha256(&bytes)
+            };
+            files.insert(name, hash);
+        }
+        Ok((sha256(&serde_json::to_vec(&files)?), local))
+    }
+
     /// The scenario names in `tests/golden/`.
     pub(crate) fn scenarios(&self) -> Result<Vec<String>, Fail> {
         Ok(files(&self.dir.join("tests/golden"), ".json")?
@@ -548,6 +663,7 @@ impl Function {
         platform: Platform,
         emulate: bool,
         scenario: &str,
+        source: &str,
     ) -> Result<Result<Row, String>, Fail> {
         let dir = if emulate { "golden-emulated" } else { "golden" };
         let out_dir = self
@@ -558,6 +674,10 @@ impl Function {
             .join(&self.package);
         fs::create_dir_all(&out_dir)?;
         let out = out_dir.join(format!("{scenario}.rows.json"));
+        // A runner that leaves no output must not give an old artifact a new source.
+        if out.try_exists()? {
+            fs::remove_file(&out)?;
+        }
         // binfmt_misc hands another arch's runner to its emulator with the
         // arguments and the environment unchanged: QEMU_CPU selects a
         // qemu-user's CPU model, QEMU_LD_PREFIX its sysroot.
@@ -590,7 +710,15 @@ impl Function {
         }
         let table = Table::parse(&fs::read(&out)?)?;
         match table.rows().next().cloned() {
-            Some(row) if row.key.triple == platform.triple => Ok(Ok(row)),
+            Some(mut row) if row.key.triple == platform.triple && row.key.scenario == scenario => {
+                if !emulate {
+                    row.source = Some(source.into());
+                    let mut artifact = Table::default();
+                    artifact.insert(row.clone());
+                    fs::write(out, artifact.to_text())?;
+                }
+                Ok(Ok(row))
+            }
             _ => Err(Fail(
                 2,
                 format!("{}: no row of {}", out.display(), platform.triple),
@@ -637,6 +765,137 @@ pub(crate) fn run_ok(command: &mut Command) -> Result<Output, Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn workspace() -> (tempfile::TempDir, Function) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let function = Function {
+            manifest: root.join("Cargo.toml"),
+            dir: root.clone(),
+            target: root.join("custom-build"),
+            root,
+            package: "demo".into(),
+            version: "1".into(),
+            bin: "demo".into(),
+        };
+        (tmp, function)
+    }
+
+    fn put(root: &Path, name: &str, bytes: &[u8]) {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn source_accounts_for_an_untracked_build_input() {
+        let (_tmp, f) = workspace();
+        put(&f.root, ".gitignore", b"rules/\n");
+        let before = f.source().unwrap().0;
+        put(&f.root, "rules/generator.in", b"override");
+        assert_ne!(before, f.source().unwrap().0);
+    }
+
+    #[test]
+    fn source_keeps_opaque_utf8_bytes() {
+        let (_tmp, f) = workspace();
+        put(&f.root, "assets/lut.dat", b"a\r\nb");
+        run_ok(
+            Command::new("git")
+                .arg("-C")
+                .arg(&f.root)
+                .args(["add", "assets/lut.dat"]),
+        )
+        .unwrap();
+        let before = f.source().unwrap().0;
+        put(&f.root, "assets/lut.dat", b"a\nb");
+        assert_ne!(before, f.source().unwrap().0);
+    }
+
+    #[test]
+    fn source_respects_explicit_binary_and_text_attributes() {
+        let (_tmp, f) = workspace();
+        put(&f.root, ".gitattributes", b"*.rs binary\n*.in text\n");
+        put(&f.root, "src/data.rs", b"a\r\nb");
+        put(&f.root, "rules/input.in", b"a\r\nb");
+        let before = f.source().unwrap().0;
+        put(&f.root, "rules/input.in", b"a\nb");
+        assert_eq!(before, f.source().unwrap().0);
+        put(&f.root, "src/data.rs", b"a\nb");
+        assert_ne!(before, f.source().unwrap().0);
+    }
+
+    #[test]
+    fn source_is_portable_across_checkouts() {
+        for text in [b"fn main() {}\n".as_slice(), b"fn main() {}\r\n"] {
+            let (_tmp, f) = workspace();
+            put(&f.root, "src/main.rs", text);
+            put(&f.root, "assets/lut.bin", b"\0\r\n");
+            put(
+                &f.root,
+                ".cargo/config.toml",
+                b"[build]\ntarget-dir='custom-build'",
+            );
+            put(&f.target, "scratch.rs", b"local");
+            put(&f.target, "src/generated.rs", b"build");
+            put(&f.root, "tests/golden/demo.rows.json", b"generated");
+            assert_eq!(
+                f.source().unwrap().0,
+                "sha256:20bd35c7da3439b934ecd1483135348e0afb06587da0e990f8fbfccd3cb4ea48"
+            );
+        }
+    }
+
+    #[test]
+    fn source_tracks_working_inputs_and_preserves_binary_bytes() {
+        let (_tmp, f) = workspace();
+        let inputs = [
+            "assets/lut.bin",
+            "assets/data.rows.json",
+            "build.rs",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "tests/golden/demo.json",
+            "fixtures/sample.raw",
+            "rules/generator.in",
+            "text/message.txt",
+        ];
+        put(&f.root, "tests/golden/demo.rows.json", b"generated");
+        for name in inputs {
+            put(&f.root, name, b"first");
+        }
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&f.root)
+                .args(["add", "-A"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let original = f.source().unwrap().0;
+        for name in inputs {
+            put(&f.root, name, b"second");
+            assert_ne!(f.source().unwrap().0, original, "{name}");
+            put(&f.root, name, b"first");
+        }
+        put(&f.root, "assets/lut.bin", b"a\r\nb");
+        let binary = f.source().unwrap().0;
+        put(&f.root, "assets/lut.bin", b"a\nb");
+        assert_ne!(f.source().unwrap().0, binary);
+        put(&f.root, "assets/lut.bin", b"first");
+        put(&f.root, "tests/golden/demo.rows.json", b"updated");
+        assert_eq!(f.source().unwrap().0, original);
+    }
 
     fn parse(args: &[&str]) -> Result<Options, String> {
         Options::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())

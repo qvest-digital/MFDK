@@ -116,6 +116,8 @@ pub struct Row {
     /// Computed under emulation on a host of another arch. A row keeps
     /// the tag once a native run confirms it.
     pub emulated: bool,
+    /// Digest of the native build inputs. Absent on older rows and under emulation.
+    pub source: Option<String>,
     /// The hash of each output's ticks, by output name.
     pub outputs: BTreeMap<String, String>,
     /// The hash of the state after each command.
@@ -133,6 +135,7 @@ impl Row {
         Row {
             key,
             emulated: false,
+            source: None,
             outputs: outputs
                 .into_iter()
                 .map(|(name, hash)| (name.to_owned(), hash.to_owned()))
@@ -147,7 +150,7 @@ impl Row {
     }
 
     fn to_value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "scenario": self.key.scenario,
             "triple": self.key.triple,
             "contentVersion": self.key.content_version,
@@ -156,14 +159,18 @@ impl Row {
             "emulated": self.emulated,
             "outputs": self.outputs,
             "state": self.state,
-        })
+        });
+        if let Some(source) = &self.source {
+            value["source"] = source.as_str().into();
+        }
+        value
     }
 
     fn from_value(value: &Value) -> Result<Row, Error> {
         let row = value
             .as_object()
             .ok_or_else(|| Error::new("a row is an object"))?;
-        const FIELDS: [&str; 8] = [
+        const FIELDS: [&str; 9] = [
             "scenario",
             "triple",
             "contentVersion",
@@ -172,6 +179,7 @@ impl Row {
             "emulated",
             "outputs",
             "state",
+            "source",
         ];
         if let Some(unknown) = row.keys().find(|k| !FIELDS.contains(&k.as_str())) {
             return Err(Error::new(format!("a row has no field {unknown}")));
@@ -199,6 +207,7 @@ impl Row {
             })
             .collect::<Result<_, _>>()?;
         Ok(Row {
+            source: row.get("source").map(|_| text("source")).transpose()?,
             key: Key {
                 scenario: text("scenario")?,
                 triple: text("triple")?,

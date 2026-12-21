@@ -172,8 +172,10 @@ git commit -m "feat: count every tick twice"
 `--arch host` wrote the row of this machine's triple only. `mfdk bless
 --arch all` also writes the other arch's, under qemu-user, with the
 needs [The bless flow](../concepts/goldens.md#the-bless-flow) lists;
-`mfdk bless --from-ci <dir>` takes them from a CI run's artifacts
-downloaded to `<dir>`.
+`mfdk bless --from-ci <dir>` takes them from artifacts downloaded to
+`<dir>` from a CI run on the same source. Download outside the workspace
+or under the Cargo target directory. For a source mismatch, check the
+[local inputs](../concepts/goldens.md#the-bless-flow) before retrying.
 
 ## 5. Build its image
 
