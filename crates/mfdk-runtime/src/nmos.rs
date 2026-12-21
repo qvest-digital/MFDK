@@ -75,7 +75,7 @@ pub(crate) fn listen(addr: &str, served: Arc<Served>) -> Result<std::net::Socket
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     });
-    mfdk_obs::ops::serve_any_origin(listener, routes)
+    mfdk_obs::ops::serve_any_origin(listener, routes, None)
         .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))
 }
 
