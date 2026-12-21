@@ -3455,10 +3455,15 @@ fn output_timing(
     // An audio output switches keys on a page boundary, a grain output at
     // every tick: the fence decides each tick by them, and the leader
     // names a baseline by them.
-    let splices: Vec<Splice> = (0..)
+    // A tick commits on every output or on none, so all switch where the
+    // output with the fewest switch points does: a page boundary is a
+    // grain's start too.
+    let mut splices: Vec<Splice> = (0..)
         .zip(&discrete)
         .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
         .collect();
+    let ticks = splices.iter().map(|s| s.ticks).max().unwrap_or(1);
+    splices.iter_mut().for_each(|s| s.ticks = ticks);
     Ok((tick_rate, discrete, splices))
 }
 
@@ -4942,6 +4947,22 @@ mod tests {
         let withheld = Fate::Withheld(mfdk_rt::lane::Reason::Fence);
         settled.take(tick(5, withheld), &outputs);
         assert_eq!(settled.newest, Some(4));
+    }
+
+    // A tick commits on every output or on none: a grain output that
+    // switched keys before the audio beside it would leave ticks neither
+    // key's replicas commit.
+    #[test]
+    fn every_output_switches_keys_at_the_audio_pages() {
+        let audio = json!({"geometry": {"channels": 2}});
+        let grain = json!({"geometry": {}});
+        let ticks = |declared: &[&Value]| {
+            let rate = Rate::new(48000, 1).unwrap();
+            let (.., splices) = output_timing("d", rate, 960, declared).unwrap();
+            splices.iter().map(|s| s.ticks).collect::<Vec<_>>()
+        };
+        assert_eq!(ticks(&[&grain, &audio]), [16, 16]);
+        assert_eq!(ticks(&[&grain]), [1]);
     }
 
     // At 50/1 a tick is 20 ms: an unbounded component computing more than

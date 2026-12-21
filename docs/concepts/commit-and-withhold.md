@@ -301,11 +301,11 @@ naming carries a key nobody computes under.
 ### Version mismatch
 
 A replica whose compatibility key differs from the baseline's computes
-nothing that commits: on each output, from the first switch point at or
-after the naming's apply point, it withholds every tick. A switch point
-is a tick start that is also a unit start: every grain, and for audio
-the first tick that starts a [page](verification.md#unit-hashes), so
-the old key's last page and the
+nothing that commits: from the first switch point at or after the
+naming's apply point, it withholds every tick. A switch point is a tick
+start that is also a unit start on every output of the domain: every
+grain, and with audio among them the first tick that starts a
+[page](verification.md#unit-hashes), so the old key's last page and the
 new key's first are whole. It decides each such tick as any other and
 withholds it where it would commit. The key alone does not withdraw it,
 since it computed under another key, not wrongly; every other cause
