@@ -4,7 +4,8 @@ use crate::common::{
     function::{Config, Counter, entry},
 };
 use crate::reducer::Reducer;
-use crate::verifier::tests::{Dir, def, libmxl, video};
+use crate::test_support::{Dir, libmxl};
+use crate::verifier::tests::{def, video};
 use mfdk_describe::describe::{Audio, Domain as Port, Fill, In, Video};
 use mfdk_describe::tick::{Outcome, Read};
 use mfdk_mxl::flow::{Essence, Format, Scan};
@@ -36,7 +37,7 @@ fn replay_processes_the_same_committed_fills_as_the_live_lane() {
         .build()
         .unwrap();
     let lib = libmxl();
-    let dir = Dir::new("copy");
+    let dir = Dir::new("verifier", "copy");
     let domain = Domain::open(&lib, &dir.0).unwrap();
     let own = Domain::open(&lib, &dir.0).unwrap();
     let upstream = Domain::open(&lib, &dir.0).unwrap();

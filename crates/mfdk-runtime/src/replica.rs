@@ -3593,15 +3593,13 @@ mod tests {
     fn both_verifiers_report_the_commands_each_reducer_applied() {
         use crate::common::function::{Cmd, Config, Counter, commands, commit, enable, timeline};
         use crate::reducer::Reducer;
-        use crate::verifier::{
-            Output, Verifier,
-            tests::{Dir, def, libmxl},
-        };
+        use crate::test_support::{Dir, libmxl};
+        use crate::verifier::{Output, Verifier, tests::def};
         use mfdk_mxl::{domain::Domain, flow::Essence};
         use mfdk_time::Harness;
 
         let lib = libmxl();
-        let dir = Dir::new("entries");
+        let dir = Dir::new("verifier", "entries");
         let domain = Domain::open(&lib, &dir.0).unwrap();
         let rate = Rate::new(50, 1).unwrap();
         let data = def(0, rate, Essence::Data { max_bytes: 8 });
