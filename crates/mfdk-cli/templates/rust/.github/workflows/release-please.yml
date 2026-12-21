@@ -31,7 +31,7 @@ jobs:
           if [ -z "$TOKEN" ]; then
             echo "::warning::RELEASE_PLEASE_TOKEN is not set: the release PR and tag GITHUB_TOKEN makes start no workflow"
           fi
-      - uses: googleapis/release-please-action@v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: .github/release-please-config.json
