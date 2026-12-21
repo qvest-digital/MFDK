@@ -153,6 +153,92 @@ id. The command may still apply. The client never resends an attempted
 write because the server can evict its key at any time. Check the
 effect before deciding whether to issue a new action.
 
+## Browser module
+
+Serve [mfdk.js](../../clients/browser/mfdk.js),
+[worker.js](../../clients/browser/worker.js) and
+[protocol.js](../../clients/browser/protocol.js) together as JavaScript
+on the same HTTPS origin as the API. Copy all three from the same
+revision when upgrading. The module uses a dedicated worker and the
+browser's [session cookie](#browser-sign-in). No build step is needed.
+
+This page sends one command to the timecode example. The button stays
+busy until the call settles. The page shows the current view separately.
+
+```html
+<button disabled>Jam</button>
+<output></output>
+<pre></pre>
+<script type="module">
+import { connect } from "./mfdk.js";
+const client = connect({ base: "/api/v1", standby: true });
+const button = document.querySelector("button");
+const output = document.querySelector("output");
+let available = false;
+function update() {
+    button.disabled = !available || button.hasAttribute("aria-busy");
+}
+client.addEventListener("status", ({ detail }) => {
+    available = detail.commands === "available" && !detail.leaving;
+    update();
+});
+client.addEventListener("view", ({ detail }) => {
+    document.querySelector("pre").textContent = JSON.stringify(detail.view);
+});
+client.addEventListener("error", ({ detail }) => {
+    available = false;
+    output.textContent = String(detail);
+    update();
+});
+button.onclick = async () => {
+    button.setAttribute("aria-busy", "true");
+    update();
+    try {
+        const record = await client.command("jam", { tc_frames: 1 });
+        output.textContent = record.status;
+    } catch (problem) {
+        output.textContent = problem.code ?? String(problem);
+    } finally {
+        button.removeAttribute("aria-busy");
+        update();
+    }
+};
+</script>
+```
+
+- `command(name, args, options)` takes the optional envelope fields
+  such as `activation`. Each call generates a fresh id. It resolves with
+  the acknowledged record or rejects with the problem. A lost reply,
+  `not_applied` or three seconds without an answer gives status
+  `unknown`. Check the effect before issuing another command. The worker
+  never replays an attempted write.
+- `set(name, args, key)` is for commands with effect `set`. Give each
+  independent control a stable string key. The newest unsent value per
+  name and key replaces the previous one, which resolves with status
+  `superseded`. The limit is `ui.maxRateHz` from `describe`, else 50 Hz.
+- `view` carries the view and cursor, plus `applyAt` for deltas. The
+  worker estimates the boundary from the welcome TAI clock and elapsed
+  time since receipt. Network delay and browser scheduling affect
+  display time. `pending` carries the current list. `command`, `commands`
+  and `status` carry the corresponding stream messages.
+- `sync` names a snapshot or resume. After sync and every three
+  seconds the worker reads `describe`. A changed descriptor digest
+  raises `schemaChanged` even if the view stayed compatible. Changed
+  command UI hints raise `uiChanged`. These events describe HTTP
+  responses. During a roll another build may answer HTTP, so hints
+  such as rate limits can differ from the stream's until the builds
+  converge. The API exposes no page bundle digest.
+- Optional `standby` searches for a second engine. A healthy standby
+  takes over after disconnect or at least 250 ms of uninterrupted
+  loss of contact or command availability while the standby is healthy.
+  A direct switch needs matching visible cursors and no queued deltas.
+  Otherwise the worker reconnects from the last displayed cursor.
+- The worker detaches a silent socket after 750 ms without a pong and
+  gives a new connection six seconds to sync. It checks the session on initial sync, at
+  renewal, on close 4003 or after three abnormal closes without sync.
+  A 401 or redirect takes the page to sign-in. Call `client.close()`
+  to stop the worker and settle outstanding calls as unknown.
+
 ## The view stream
 
 `GET /api/v1/ws` upgrades to a WebSocket of JSON text messages, each an

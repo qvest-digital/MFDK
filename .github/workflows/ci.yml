@@ -59,6 +59,20 @@ jobs:
           sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
           cargo test --workspace --locked
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Browser control stream
+        run: |
+          node --test clients/browser/*.test.mjs
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts playwright@1.65.1
+          export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          "$NODE_PATH/.bin/playwright" install --with-deps --only-shell chromium
+          cargo test --locked -p mfdk-api --test http browser_control_stream -- --ignored --exact |
+            tee "$RUNNER_TEMP/browser-test.log"
+          grep -Fx 'test browser_control_stream ... ok' "$RUNNER_TEMP/browser-test.log"
+
       # The install guide's step 2 as the page writes it, so the page fails
       # CI when it drifts: the command installs mfdk, which prints its
       # usage and exits 2.
