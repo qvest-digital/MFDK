@@ -42,17 +42,9 @@ impl Options {
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            let mut value = || {
-                args.next()
-                    .cloned()
-                    .ok_or_else(|| format!("{arg} takes a value"))
-            };
+            let mut value = || crate::option_value(arg, &mut args);
             match arg.as_str() {
-                "--arch" => match value()?.as_str() {
-                    "all" => options.all = true,
-                    "host" => options.all = false,
-                    other => return Err(format!("--arch is host or all, not {other}")),
-                },
+                "--arch" => options.all = crate::all_arches(&value()?)?,
                 "--dry-run" => options.dry_run = true,
                 "--prune" => options.prune = true,
                 "--from-ci" => options.from_ci = Some(value()?.into()),

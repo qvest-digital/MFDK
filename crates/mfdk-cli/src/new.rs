@@ -109,17 +109,9 @@ impl Options {
         let mut mfdk_path = None;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            let mut value = || {
-                args.next()
-                    .cloned()
-                    .ok_or_else(|| format!("{arg} takes a value"))
-            };
+            let mut value = || crate::option_value(arg, &mut args);
             match arg.as_str() {
-                "--arch" => match value()?.as_str() {
-                    "all" => all = true,
-                    "host" => all = false,
-                    other => return Err(format!("--arch is host or all, not {other}")),
-                },
+                "--arch" => all = crate::all_arches(&value()?)?,
                 "--mfdk-path" => mfdk_path = Some(value()?.into()),
                 flag if flag.starts_with('-') => return Err(format!("unknown argument {flag}")),
                 _ if name.is_some() => return Err(format!("a second name {arg}")),
