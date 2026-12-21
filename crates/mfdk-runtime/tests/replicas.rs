@@ -1140,6 +1140,86 @@ fn slot_0_starts_no_set_while_a_slot_is_unheard() {
     }
 }
 
+// A peer can establish the group after the last report and before the
+// marker create returns. A core request takes the epoch even though a
+// fresh engine has no state to donate.
+#[test]
+fn slot_0_rejoins_when_a_call_takes_the_epoch_during_marker_creation() {
+    use mfdk_replica::join::{CoreRefused, CoreRequest};
+    use mfdk_replica::net::{Endpoint, Network};
+    use mfdk_replica::wire::{Hello, WIRE};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Default)]
+    struct Paused {
+        creating: Arc<Notify>,
+        resume: Arc<Notify>,
+    }
+    impl Marker for Paused {
+        async fn read(&self) -> std::io::Result<Found> {
+            Ok(Found::Absent)
+        }
+        async fn claim(&self, _: &mfdk_replica::kube::Starting) -> std::io::Result<bool> {
+            self.creating.notify_one();
+            self.resume.notified().await;
+            Ok(true)
+        }
+    }
+
+    let set = Set::new(3, false);
+    let marker = Paused::default();
+    let zero = set
+        .engine_with(0, [7; 32], tai_now, marker.clone(), |_| None)
+        .unwrap();
+    let one = set.engine(1, [7; 32]).unwrap();
+    let two = set.engine(2, [7; 32]).unwrap();
+    let (peer, _) = Endpoint::new(
+        Hello {
+            node: one.id,
+            slot: "1".into(),
+            incarnation_seq: 2,
+            wire: WIRE,
+            digests: Vec::new(),
+        },
+        false,
+    );
+    let epoch = 1 << 40;
+    peer.epochs().set(Some(epoch), 0, 0);
+    let (_, connector) = set.tls();
+    let network = Network::new(connector, peer);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(STUCK, marker.creating.notified())
+            .await
+            .unwrap();
+        assert_eq!(zero.store.group_epoch(), None);
+        let request = CoreRequest { horizon: 0 };
+        let reply = tokio::time::timeout(STUCK, network.core(zero.id, set.log(0), request, 0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, Err(CoreRefused::NotBuilt)));
+        assert_eq!(zero.store.group_epoch(), Some(epoch));
+        marker.resume.notify_one();
+    });
+    let deadline = Instant::now() + STUCK;
+    let exit = loop {
+        if let Some(e) = zero.stopped() {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "slot 0 did not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(exit.code, UNREACHABLE, "{}", exit.message);
+    assert_eq!(zero.store.group_epoch(), Some(epoch));
+    assert!(zero.store.is_empty());
+    assert_eq!(zero.store.record().unwrap().rejoins.get("group"), Some(&1));
+    zero.stop();
+    one.stop();
+    two.stop();
+}
+
 // Slot 0 on an empty store, the bootstrap marker gone, beside a set that
 // lives hears the others in their group: it starts no second set beside
 // it, takes no epoch and creates no marker, but stops with exit 75.

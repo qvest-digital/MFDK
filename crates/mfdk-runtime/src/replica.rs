@@ -331,24 +331,34 @@ enum FirstStart {
 // Only poll the marker create once every slot has ruled out a live set.
 async fn first_start(
     record: &mfdk_replica::store::RestartRecord,
-    epoch: Option<u64>,
+    epochs: &Epochs,
     grouped: bool,
     all_heard: bool,
     claim: &mut Claim,
-) -> std::io::Result<FirstStart> {
+) -> Result<FirstStart, Exit> {
     use FirstStart::*;
-    Ok(if record.heard_group > 0 || epoch.is_some() {
-        Rejoin("group", "slot 0 heard a group epoch at its first start")
+    let group = Rejoin("group", "slot 0 heard a group epoch at its first start");
+    Ok(if record.heard_group > 0 || epochs.group().is_some() {
+        group
     } else if record.vote.is_some() {
         Rejoin("vote", "slot 0 holds a vote and waits for a proposal")
     } else if grouped || !all_heard {
         // A report may arrive after the restart rules ran. Give the
         // next period a turn to persist the group epoch before exit.
         Wait
-    } else if claim.await? {
-        Initialise
-    } else {
+    } else if !claim
+        .await
+        .map_err(|e| Exit::error(format!("bootstrap marker: {e}")))?
+    {
         Rejoin("marker", "slot 0 found the bootstrap marker present")
+    } else {
+        // A peer call may have established the group during the create.
+        let epoch = mfdk_replica::epoch_above(record.heard, mfdk_replica::draw());
+        if epochs.try_start(epoch).map_err(exit)? {
+            Initialise
+        } else {
+            group
+        }
     })
 }
 
@@ -1546,7 +1556,7 @@ impl<M: Marker + Send + Sync> Form<M> {
         let grouped = latest.values().any(|l| l.standing.group_epoch.is_some());
         let decision = first_start(
             &record,
-            self.store.group_epoch(),
+            &self.epochs,
             grouped,
             latest.len() + 1 >= self.target,
             &mut boot.claim,
@@ -1555,7 +1565,7 @@ impl<M: Marker + Send + Sync> Form<M> {
         match decision {
             Ok(FirstStart::Wait) => return Some(boot),
             Ok(FirstStart::Initialise) => {
-                if let Err(e) = self.initialise(record.heard, boot.alone).await {
+                if let Err(e) = self.initialise(boot.alone).await {
                     self.stop(e);
                 }
             }
@@ -1574,23 +1584,13 @@ impl<M: Marker + Send + Sync> Form<M> {
                 );
                 self.stop(exit(Error::Restarted(why)));
             }
-            Err(e) => self.stop(Exit::error(format!("bootstrap marker: {e}"))),
+            Err(e) => self.stop(e),
         }
         None
     }
 
-    /// Initialises the set alone under an epoch above `heard`, the highest
-    /// epoch heard, the Default state its own.
-    async fn initialise(
-        &mut self,
-        heard: u64,
-        alone: BTreeMap<NodeId, Member>,
-    ) -> Result<(), Exit> {
-        let epoch = mfdk_replica::epoch_above(heard, mfdk_replica::draw());
-        // The guard passed: no group epoch heard and no vote, so no bar
-        // and no floor. Fence incoming calls before changing the store.
-        self.epochs.set(Some(epoch), 0, 0);
-        self.store.take_epoch(epoch).map_err(exit)?;
+    /// Initialises the set alone under the epoch taken at first start.
+    async fn initialise(&mut self, alone: BTreeMap<NodeId, Member>) -> Result<(), Exit> {
         if !self.built.load(Ordering::Acquire) {
             self.exchange.with(|c, _| c.set_built(true, false));
             self.built.store(true, Ordering::Release);
@@ -2689,19 +2689,19 @@ mod tests {
         let record = Default::default();
         let mut claim: Claim = Box::pin(async { Ok(true) });
         assert_eq!(
-            first_start(&record, None, false, false, &mut claim)
+            first_start(&record, &Epochs::default(), false, false, &mut claim)
                 .await
                 .unwrap(),
             Wait
         );
         assert_eq!(
-            first_start(&record, None, true, true, &mut claim)
+            first_start(&record, &Epochs::default(), true, true, &mut claim)
                 .await
                 .unwrap(),
             Wait
         );
         assert_eq!(
-            first_start(&record, None, false, true, &mut claim)
+            first_start(&record, &Epochs::default(), false, true, &mut claim)
                 .await
                 .unwrap(),
             Initialise
@@ -2719,7 +2719,7 @@ mod tests {
         };
         let mut claim: Claim = Box::pin(async { panic!("created a marker") });
         assert!(
-            matches!(first_start(&record, None, false, true, &mut claim).await.unwrap(),
+            matches!(first_start(&record, &Epochs::default(), false, true, &mut claim).await.unwrap(),
             FirstStart::Rejoin("vote", why) if why.contains("vote"))
         );
     }
@@ -2728,14 +2728,16 @@ mod tests {
     async fn first_start_rejoins_on_an_admitted_epoch_or_a_lost_marker_race() {
         let record = Default::default();
         let mut claim: Claim = Box::pin(async { Ok(false) });
+        let admitted = Epochs::default();
+        admitted.set(Some(1), 0, 0);
         assert!(matches!(
-            first_start(&record, Some(1), false, true, &mut claim)
+            first_start(&record, &admitted, false, true, &mut claim)
                 .await
                 .unwrap(),
             FirstStart::Rejoin("group", _)
         ));
         assert!(matches!(
-            first_start(&record, None, false, true, &mut claim)
+            first_start(&record, &Epochs::default(), false, true, &mut claim)
                 .await
                 .unwrap(),
             FirstStart::Rejoin("marker", _)

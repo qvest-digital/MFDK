@@ -179,7 +179,28 @@ struct EpochState {
     refused: BTreeMap<NodeId, u64>,
 }
 
+impl EpochState {
+    fn take(&mut self, epoch: u64) -> Result<(), Error> {
+        if let Some(store) = &self.store {
+            store.take_epoch(epoch)?;
+        }
+        self.group = Some(epoch);
+        Ok(())
+    }
+}
+
 impl Epochs {
+    /// Takes the first group epoch unless a peer call already took one.
+    /// The store and frame headers change together under the admission lock.
+    pub fn try_start(&self, epoch: u64) -> Result<bool, Error> {
+        let mut g = lock(&self.0);
+        if g.group.is_some() {
+            return Ok(false);
+        }
+        g.take(epoch)?;
+        Ok(true)
+    }
+
     /// The epochs of `store`: its group epoch, its bar and floor from its
     /// restart record. An admitted call on a fresh voter takes its epoch
     /// in the store before it is decoded.
@@ -235,10 +256,7 @@ impl Epochs {
             (Kind::Answer, None) => epoch == NO_EPOCH,
             (Kind::Call, None) if epoch == NO_EPOCH => true,
             (Kind::Call, None) if epoch >= g.bar => {
-                if let Some(store) = &g.store {
-                    store.take_epoch(epoch).map_err(io::Error::other)?;
-                }
-                g.group = Some(epoch);
+                g.take(epoch).map_err(io::Error::other)?;
                 true
             }
             (Kind::Call, None) => false,

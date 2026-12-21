@@ -302,22 +302,26 @@ impl Set {
         Replica::start_on(tai, setup, var, marker)
     }
 
-    /// Starts the witness on `runtime`.
-    pub fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
-        let (_, log, contact) = self.voters.last().unwrap();
+    pub fn tls(&self) -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
         #[expect(
             deprecated,
             reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
         )]
         let provider = std::sync::Arc::new(ring::default_provider());
         let file = |n: &str| self.path(n).display().to_string();
-        let (acceptor, connector) = mfdk_replica::net::tls(
+        mfdk_replica::net::tls(
             provider,
             &file("cert.pem"),
             &file("key.pem"),
             &file("ca.pem"),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Starts the witness on `runtime`.
+    pub fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
+        let (_, log, contact) = self.voters.last().unwrap();
+        let (acceptor, connector) = self.tls();
         let peers = self.voters[..self.engines as usize]
             .iter()
             .enumerate()
