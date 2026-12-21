@@ -52,12 +52,19 @@ Cargo needs the target commit on GitHub.
 checkout=$PWD
 original=$(git branch --show-current)
 old=$(sed -n 's/^mfdk = .*rev = "\([0-9a-f]*\)".*/\1/p' ../functions/demo/Cargo.toml)
-git fetch origin
-new=$(git rev-parse origin/main)
+new=
+git fetch origin refs/heads/main:refs/remotes/origin/main &&
+  new=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
 ```
 
-For a fixed target, replace the last line with `new=` and the full
-commit ID. The target ships the skills step 3 writes:
+Stop if the fetch or lookup fails. A failed fetch can leave a stale
+`origin/main`. If HTTPS turns into SSH, retry with
+[Install's per-command workaround](install.md#1-get-the-source).
+Keep the normal Git configuration for commits.
+
+For a fixed target, replace only the `new=$(...)` line with `new=`
+and the full commit ID. Verify that the target ships the skills for
+step 3.
 
 ```sh
 git rev-parse --verify "$new^{commit}"
@@ -95,17 +102,41 @@ commits the move leaves out.
 
 ## 2. Build the images and the command line
 
-Build the domain runtime, the builder and the runtime image at the new
-commit, as [Build the domain runtime](install.md#3-build-the-domain-runtime)
-and [Start a function](install.md#5-start-a-function) do. The builder is
-built only from a checkout with no change. The build moves the tags
-`mfdk-builder:host` and `mfdk-runtime:host` to the new images, so
-`docker tag` first keeps the images `demo` was written with under tags
-of the old commit:
+The build replaces the two `host` tags. To save the old images, set
+`builder_id` and `runtime_id` to the full image IDs (`sha256:...`)
+recorded when building `$old`. A tag or domain runtime key alone
+cannot prove the source commit. If either ID is unknown, skip the
+backup and cleanup. Use [unused build tags](install.md) in place of
+`:host` throughout, including in steps 6 and 7.
+
+Use only tags you control. Keep this shell open through step 7.
+The checks below require both source IDs to match and both destination
+tags to be free before saving either image.
 
 ```sh
-docker tag mfdk-builder:host "mfdk-builder:$old"
-docker tag mfdk-runtime:host "mfdk-runtime:$old"
+saved_builder=
+saved_runtime=
+save_images() {
+  test -n "$old" && test -n "$builder_id" && test -n "$runtime_id" || return 1
+  for image in mfdk-builder mfdk-runtime; do
+    taken=$(docker image ls -q "${image}:$old") || return 1
+    test -z "$taken" || return 1
+  done
+  test "$(docker image inspect -f '{{.Id}}' mfdk-builder:host)" = "$builder_id" &&
+  test "$(docker image inspect -f '{{.Id}}' mfdk-runtime:host)" = "$runtime_id" &&
+  docker tag "$builder_id" "mfdk-builder:$old" &&
+  saved_builder="mfdk-builder:$old" &&
+  docker tag "$runtime_id" "mfdk-runtime:$old" &&
+  saved_runtime="mfdk-runtime:$old"
+}
+save_images || { echo "Backup failed. Stop before building." >&2; false; }
+```
+
+Stop on any failure. Step 7 can also clean up a partial backup.
+From the clean checkout, build the new images as in
+[Install](install.md#3-build-the-domain-runtime).
+
+```sh
 rm -rf target/domain-runtime
 domain-runtime/build.sh runtime target/domain-runtime
 images/build.sh builder-host target/domain-runtime/opt/mxl \
@@ -118,8 +149,7 @@ The `host` tags now name the images of the new commit. The builder's
 `mfdk` pins that commit, and `mfdk check` there refuses with exit 3 a
 function whose skills differ from that commit's, and fails MFDK-PIN-001
 on one that pins another commit: `the function pins the MFDK at <old>,
-this mfdk is built from <new>: run the builder image of <old>`, here
-`mfdk-builder:<old>`. Step 7 removes the tags of the old commit.
+this mfdk is built from <new>: run the builder image of <old>`.
 
 The `mfdk` that [Install the command line](install.md#2-install-the-command-line)
 put in `~/.cargo/bin` is built from the old commit. Install it from the
@@ -374,16 +404,28 @@ docker run --rm demo:local --mfdk-selfcheck
 self-check prints nothing and exits 0. The image holds the function
 built at the new commit, on the runtime image of that commit.
 
-Once no function pins the old commit, this removes the tags step 2
-kept:
+Once no function needs the backup, remove only the tags saved in
+step 2. Skip this block if you skipped the backup. If a tag has moved,
+leave it alone.
 
 ```sh
-docker image rm "mfdk-builder:$old" "mfdk-runtime:$old"
+remove_saved() {
+  test -n "$1" || return 0
+  current_id=$(docker image inspect -f '{{.Id}}' "$1") || return 1
+  if test "$current_id" != "$2"; then
+    echo "Skipping reassigned tag $1"
+    return 0
+  fi
+  docker image rm "$1"
+}
+cleanup_failed=0
+remove_saved "$saved_builder" "$builder_id" && saved_builder= || cleanup_failed=1
+remove_saved "$saved_runtime" "$runtime_id" && saved_runtime= || cleanup_failed=1
+test "$cleanup_failed" = 0
 ```
 
-It prints an `Untagged:` line for each tag, and `Deleted:` lines for an
-image no other tag names. A runtime image that step 2's build reused
-stays, under `mfdk-runtime:host`.
+Each removed tag prints an `Untagged:` line. If inspection or removal
+fails, fix the error and repeat the block to retry only failed tags.
 
 Return the MFDK checkout to its original branch. The function keeps
 its new pin.
