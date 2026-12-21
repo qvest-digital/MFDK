@@ -478,8 +478,8 @@ fn skills_an_older_mfdk_synced_refuse_the_check_until_a_sync() {
 fn an_invalid_skills_manifest_is_an_error() {
     let tmp = repository();
     let dir = tmp.path();
-    let outside =
-        serde_json::json!({"format": "mfdk-skills/v1", "files": {"../x.md": "sha256:00"}});
+    let sum = format!("sha256:{}", "0".repeat(64));
+    let outside = serde_json::json!({"format": "mfdk-skills/v1", "files": {"../x.md": sum}});
     for (manifest, said) in [
         (outside.to_string(), "not a path below the skills directory"),
         (

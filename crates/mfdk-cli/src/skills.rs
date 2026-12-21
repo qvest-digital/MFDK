@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use mfdk_describe::descriptor::sha256;
@@ -140,21 +140,24 @@ fn written(manifest: &Path) -> Result<BTreeMap<String, String>, Fail> {
     };
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| Fail(2, format!("{}: {e}", manifest.display())))?;
-    if value["format"] != FORMAT {
-        return Err(Fail(
-            2,
-            format!("{}: no {FORMAT} manifest", manifest.display()),
-        ));
-    }
-    let files: BTreeMap<String, String> = value["files"]
+    let malformed = || Fail(2, format!("{}: no {FORMAT} manifest", manifest.display()));
+    let entries = value["files"]
         .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-        .collect();
+        .filter(|_| value["format"] == FORMAT)
+        .ok_or_else(malformed)?;
+    let mut files = BTreeMap::new();
+    for (path, sum) in entries {
+        let sum = sum
+            .as_str()
+            .filter(|s| is_digest(s))
+            .ok_or_else(malformed)?;
+        files.insert(path.clone(), sum.to_owned());
+    }
+    // Only the spelling the sync writes: an alias such as `a//b` of a
+    // shipped path would read as a file that left the set, and be removed.
     let below = |path: &str| {
-        let mut parts = Path::new(path).components().peekable();
-        parts.peek().is_some() && parts.all(|c| matches!(c, Component::Normal(_)))
+        path.split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
     };
     if let Some(path) = files.keys().find(|p| !below(p)) {
         return Err(Fail(
@@ -195,6 +198,12 @@ fn inside(root: &Path, dir: &Path) -> bool {
         (Ok(root), Ok(at)) => at.starts_with(root),
         _ => false,
     }
+}
+
+fn is_digest(sum: &str) -> bool {
+    sum.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn is_link(path: &Path) -> bool {
@@ -277,14 +286,17 @@ pub(crate) fn sync(place: &Place) -> Result<Vec<String>, Fail> {
         .chain(&removals)
         .filter_map(|target| linked(&place.dir, target))
         .collect();
-    // The directory the project's link is to be made in.
-    links.extend(
-        place
-            .link
-            .as_ref()
-            .filter(|link| fs::symlink_metadata(link).is_err())
-            .and_then(|link| link.parent())
-            .filter(|parent| is_link(parent))
+    // The directory the project's link is to be made in: a link, or a
+    // file, which would fail the sync after the skills are written.
+    let parent = place
+        .link
+        .as_ref()
+        .filter(|link| fs::symlink_metadata(link).is_err())
+        .and_then(|link| link.parent());
+    links.extend(parent.filter(|p| is_link(p)).map(Path::to_path_buf));
+    refused.extend(
+        parent
+            .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
             .map(Path::to_path_buf),
     );
     links.sort();
@@ -437,9 +449,43 @@ mod tests {
         found
     }
 
+    /// The first flag of `words` that no usage line of `verb` names.
+    fn unknown_flag(verb: &str, words: &[String]) -> Option<String> {
+        let named: Vec<&str> = crate::USAGE
+            .lines()
+            .filter(|line| line.contains(&format!("mfdk {verb} ")))
+            .flat_map(|line| line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')))
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        words
+            .iter()
+            .find(|w| w.starts_with("--") && !named.contains(&w.as_str()))
+            .cloned()
+    }
+
+    #[test]
+    fn a_flag_is_known_only_whole_and_only_to_its_verb() {
+        let words = |w: &[&str]| args(w);
+        assert_eq!(unknown_flag("check", &words(&["--breaking"])), None);
+        assert_eq!(unknown_flag("check", &words(&["--merge", "x"])), None);
+        assert_eq!(unknown_flag("skills", &words(&["sync", "--user"])), None);
+        assert_eq!(
+            unknown_flag("check", &words(&["--bas"])),
+            Some("--bas".into())
+        );
+        assert_eq!(
+            unknown_flag("check", &words(&["--user"])),
+            Some("--user".into())
+        );
+        assert_eq!(
+            unknown_flag("new", &words(&["--prune"])),
+            Some("--prune".into())
+        );
+    }
+
     // A skill that names a verb or a flag this mfdk lacks fails here: a
     // command to run through the parser its verb runs, a command named in
-    // the text against the usage.
+    // the text against its verb's usage.
     #[test]
     fn every_command_a_skill_names_parses() {
         let commands = commands();
@@ -452,11 +498,9 @@ mod tests {
         for (path, block, words) in &commands {
             let (verb, rest) = words.split_first().expect("a verb");
             let parsed = match verb.as_str() {
-                _ if !*block => rest
-                    .iter()
-                    .filter(|w| w.starts_with("--"))
-                    .find(|w| !crate::USAGE.contains(w.as_str()))
-                    .map_or(Ok(()), |w| Err(format!("no flag {w}"))),
+                _ if !*block => {
+                    unknown_flag(verb, rest).map_or(Ok(()), |w| Err(format!("no flag {w}")))
+                }
                 "new" => crate::new::Options::parse(rest).map(drop),
                 "check" => crate::check::Options::parse(rest).map(drop),
                 "bless" => crate::bless::Options::parse(rest).map(drop),
@@ -480,18 +524,86 @@ mod tests {
                 .and_then(|t| t.split_once("\n---\n"))
                 .map(|(f, _)| f)
                 .unwrap_or_else(|| panic!("{path}: no frontmatter"));
-            let field = |key: &str| {
-                front
-                    .lines()
-                    .find_map(|l| l.strip_prefix(key)?.strip_prefix(": "))
-                    .unwrap_or_else(|| panic!("{path}: no {key}"))
-            };
-            assert_eq!(field("name"), dir, "{path}");
-            let description = field("description");
+            // As a harness reads it: YAML.
+            let meta: BTreeMap<String, String> =
+                serde_yaml_ng::from_str(front).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(meta["name"], dir, "{path}");
+            let description = &meta["description"];
             assert!(description.len() <= 1024, "{path}");
             assert!(description.contains("Use when"), "{path}");
             assert!(text.is_ascii(), "{path}");
         }
+    }
+
+    fn synced() -> (tempfile::TempDir, Place) {
+        let tmp = tempfile::tempdir().unwrap();
+        let place = Place::project(tmp.path());
+        sync(&place).unwrap_or_else(|Fail(_, m)| panic!("{m}"));
+        (tmp, place)
+    }
+
+    fn manifest(place: &Place, files: Value) {
+        let m = json!({"format": FORMAT, "files": files});
+        fs::write(&place.manifest, m.to_string()).unwrap();
+    }
+
+    // A key spelling a shipped file another way, `a//b` or `a/./b`, names
+    // that file: read as one that left the set, it would be removed.
+    #[test]
+    fn a_manifest_key_spelled_another_way_refuses_the_sync() {
+        let (_tmp, place) = synced();
+        let sum = digests(&PROJECT)["mfdk-check/SKILL.md"].clone();
+        for alias in ["mfdk-check//SKILL.md", "mfdk-check/./SKILL.md"] {
+            manifest(&place, json!({alias: &sum}));
+            let Err(Fail(code, _)) = sync(&place) else {
+                panic!("{alias} synced");
+            };
+            assert_eq!(code, 3, "{alias}");
+            assert!(place.dir.join("mfdk-check/SKILL.md").is_file(), "{alias}");
+        }
+    }
+
+    // Entries that are not path-to-digest strings are no manifest: an
+    // error, exit 2, with nothing written, never read as no entries.
+    #[test]
+    fn a_manifest_whose_entries_are_not_digests_is_an_error() {
+        let (_tmp, place) = synced();
+        let sum = digests(&PROJECT)["mfdk-check/SKILL.md"].clone();
+        for files in [
+            json!([]),
+            json!({"mfdk-check/SKILL.md": false}),
+            json!({"mfdk-check/SKILL.md": "sha256:00"}),
+            json!({"mfdk-check/SKILL.md": &sum, "../bad": false}),
+        ] {
+            manifest(&place, files.clone());
+            let before = fs::read(&place.manifest).unwrap();
+            let Err(Fail(code, _)) = sync(&place) else {
+                panic!("{files} synced");
+            };
+            assert_eq!(code, 2, "{files}");
+            assert!(matches!(stale(&place), Err(Fail(2, _))), "{files}");
+            assert_eq!(fs::read(&place.manifest).unwrap(), before, "{files}");
+        }
+    }
+
+    // A file at .claude refuses the sync before the skills are written:
+    // making the link in it would fail after them.
+    #[test]
+    fn a_file_where_the_link_directory_goes_refuses_the_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".claude"), "mine\n").unwrap();
+        let place = Place::project(tmp.path());
+        let Err(Fail(code, message)) = sync(&place) else {
+            panic!("synced");
+        };
+        assert_eq!(code, 3, "{message}");
+        assert!(message.contains(".claude"), "{message}");
+        assert!(!tmp.path().join(".agents").exists());
+        assert!(!place.manifest.exists());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(".claude")).unwrap(),
+            "mine\n"
+        );
     }
 
     // A project reached through a symbolic link, as a checkout under a
