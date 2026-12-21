@@ -223,11 +223,16 @@ no voter applied it, the leader voids it with `activation_late`.
 
 ## Enabling commands
 
-A command's digest is enabled by an entry of its own once every engine
-voter and learner of the current configuration announces it
-(`admission::to_enable`). The witness is left out. Until then a request
-for the command is refused with 409 `command_unavailable`
-(`Admission::is_enabled`). An enabled digest stays enabled.
+The leader proposes an `EnableCommands` entry for new digests announced
+by every engine voter and every learner in the current configuration.
+It counts a voter as an engine until a report identifies it as a
+witness. A missing Hello counts as an empty digest list. The witness
+also announces an empty list, so it can delay enablement after a
+leader restart until its role report arrives.
+
+The receiving replica returns 409 `command_unavailable` until it
+applies the entry enabling the digest, even if all required announcements
+have arrived. An enabled digest stays enabled.
 
 A build that lacks an enabled digest cannot apply the log and exits 78:
 at start over the stored log, and before it stores an entry that enables

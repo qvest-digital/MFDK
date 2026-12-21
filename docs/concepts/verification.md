@@ -158,24 +158,26 @@ each tick it could not queue and logs the count at most once a second,
 
 ### Verdicts
 
-The leader judges a unit once every engine that has not withdrawn
-reported it. Among the replicas whose entry fingerprint equals the
-baseline's, a strict majority hash wins and the others are named in a
-`UnitVerdict`; without one, as always with two engines, the baseline's
-hash wins and the disagreement is alarmed, logged as `replica.no_majority_hash`,
-`output <o> unit <u>: no strict majority hash`. The verdict lists the
-replicas named and those whose hash won, and whether that hash is a
-strict majority of the configured engines, which a set of two engines
-always counts as. A replica named in one that is diverges on the commit
-and withholds until a resync; named in one that is not, as when one of
-three engines was out and two were compared, it only withdraws, and
-resumes as below. A verdict that agrees with an engine no committed
-verdict agreed with yet is committed even when it names none. While the
-set has no baseline ([commit and withhold](commit-and-withhold.md)),
-only a hash a strict majority of the configured engines computed wins;
-a unit without one names nobody, so at 2 + W no verdict falls until the
-baseline returns or another is named. A
-withdrawn replica's hash takes no part, so it is not named again.
+The leader waits for a unit report from each active engine on the
+current key. Withdrawn engines take no part. With a [baseline](commit-and-withhold.md),
+the leader compares only reports with the baseline's entry fingerprint.
+A strict majority of those reports wins. Otherwise the baseline hash
+wins and the leader logs `replica.no_majority_hash`.
+
+The `UnitVerdict` lists the engines that agree and names those that
+disagree. A separate flag says whether the winners form a strict
+majority of all configured engines. On commit, a named replica
+diverges and withholds until resync if the flag is set. Otherwise it
+withdraws and can [resume](#resume). A verdict that first verifies
+an engine is committed even if it names nobody.
+
+**Two engines with a baseline.** The flag is always set. If both report the same
+fingerprint but different hashes, neither hash wins outright. The
+baseline breaks the tie. The other engine diverges on commit.
+
+**No baseline.** A strict majority of all configured engines must
+agree on both fingerprint and hash. With two engines a disagreement
+then yields no verdict.
 
 ### Resume
 

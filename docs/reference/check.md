@@ -43,8 +43,13 @@ Editing the pull request title reruns the check.
 as for `mfdk bless`: by default `origin/HEAD`, else, in a repository
 with no remote default branch, such as a fresh scaffold, the local
 `main`, which a `review` finding says. With neither, the golden step is
-an error, `no_baseline`, naming `--base HEAD`. The descriptor, the lock
-and the golden rows are read from the checkout; `mfdk bless` writes them.
+an error, `no_baseline`, naming `--base HEAD`. The check reads the
+descriptor, lock and golden rows from the checkout.
+
+In the scaffold, run `MFDK_BLESS=1 cargo test --locked` to update the
+descriptor and lock. Then use the guide's `mfdk_bless --base HEAD`
+helper to refresh the golden rows in the builder. See [Raise the
+compute version](../guides/first-function.md#4-raise-the-compute-version).
 
 The other declared triple's `unit` and `golden` results are `skip` with
 reason `ci`: they run only natively, in the CI cell of that arch, and

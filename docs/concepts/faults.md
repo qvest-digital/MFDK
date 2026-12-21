@@ -11,10 +11,11 @@ replica's, such as a local resource failure. The leader tells the two
 apart from what each engine voter reports, so neither becomes a
 divergence between replicas.
 
-This page describes the panic catch in `reduce` and `derive`, the fault
-record, how a replica halts on a fault, the runtime's part on a replica's
-tick thread and on a singleton's reducer thread, and the leader's
-verdict.
+If processing stops, check the [fault record](#the-fault-record),
+[when a corrective command helps](#halting-on-a-fault) and
+[rollback restrictions](#replay-failures-and-rollback). An idle engine
+can also have a [held start](runtime.md#the-lane) or a
+[permanent core refusal](joins.md#in-the-runtime).
 
 ## Reduce and derive
 
@@ -42,11 +43,7 @@ so the next attempt takes a core past it
 
 ## The fault record
 
-After a restart, look for `fault.record` in the log. Check [which
-faults halt processing](#halting-on-a-fault) before sending a corrective
-command. A halted replica retries processing on the first tick after
-the fault that applies a command. For repeated replay failures, check
-the [rollback restrictions](#replay-failures-and-rollback).
+After a restart, look for `fault.record` in the log.
 
 A valid `<store>/fault` record with a different format or an unknown
 flag bit stops startup with exit 78. After a rollback, deleting that
@@ -202,8 +199,13 @@ no call, or of a call a replay thread entered, halts nothing. `Record::clear` em
 
 ## Halting on a fault
 
-A fault halts the replica's processing at the tick it was raised for,
-not its reducing. `timeline::Commands` holds the halt:
+| Condition | What happens |
+|---|---|
+| Processing halted | The replica withholds ticks but continues reducing commands. |
+| A later tick applies a command | Processing retries from that tick. A corrective command can let it resume. |
+| Startup finds an unsupported [fault record](#the-fault-record) format | The process exits 78. |
+
+`timeline::Commands` holds the halt from the faulting tick:
 
 | fault | how it reaches the timeline | the commands it falls on |
 |---|---|---|

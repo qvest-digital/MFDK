@@ -61,8 +61,8 @@ Every later command runs from this directory.
 cargo install --locked --path crates/mfdk-cli
 ```
 
-This builds `mfdk` and puts it in `~/.cargo/bin`. Run it with no
-arguments:
+This builds `mfdk` and puts it in `~/.cargo/bin`. If that directory
+is outside `PATH`, run `~/.cargo/bin/mfdk` instead. Run it with no arguments.
 
 ```sh
 mfdk
@@ -156,6 +156,17 @@ Check the commit identity in `MFDK/`
 with the normal Git configuration. Both commands must print a value.
 
 ```sh
+git config user.name
+git config user.email
+```
+
+If either value is missing, replace the placeholders below with your
+commit identity. These settings apply only to this checkout. Repeat
+both checks before continuing.
+
+```sh
+git config --local user.name "YOUR NAME"
+git config --local user.email "YOUR EMAIL"
 git config user.name
 git config user.email
 ```

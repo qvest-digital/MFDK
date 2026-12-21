@@ -389,10 +389,15 @@ waits until the engines are available. Its arguments are
 
 ## Share a flow between two functions
 
+[Deploy](../guides/deploy.md) checks one process in a private domain.
+To use these values, supply an existing shared domain, a
+live video source and the MXL CSI driver. Supply images and
+[generated charts](#rendering-a-chart) for both functions.
+
 The MXL domain uses shared memory on one node. Both singletons need
-the source's node and domain. These fragments assume the CSI driver
-is installed. In both releases replace `media` with the source's domain
-and `worker-1` with its node's `kubernetes.io/hostname` label value.
+the source's node and domain. In both releases replace `media` with
+the source's domain and `worker-1` with its node's
+`kubernetes.io/hostname` label value.
 
 For [v210](../../examples/v210/), use an existing `video/v210` source at
 50 grains/s up to 1920x1080. Replace the `src` ID with its flow ID.

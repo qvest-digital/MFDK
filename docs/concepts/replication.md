@@ -192,15 +192,19 @@ its issue for 24 h, for server and client authentication, and names:
 | URI | `urn:mfdk:peer:<namespace>:<release>-<component>:<slot>`, the slot an ordinal or `w` |
 | DNS or IP | `MFDK_PEER_HOST`, the name the voter is dialed at |
 
-Every 10 s a voter re-reads `MFDK_PEER_CA`, and it issues a new leaf
-when the CA it issues from changed or its leaf is 8 h old. A read that
-fails keeps the last CA read and logs `replica.peer_ca_unread`; an issue that
-fails keeps the current leaf, counts in
+Every 10 s a voter re-reads `MFDK_PEER_CA`. It issues a new leaf when
+the trust bundle or signing certificate changes or the leaf reaches
+8 h. A failed read keeps the last CA and logs `replica.peer_ca_unread`.
+A failed issue keeps the current leaf, increments
 `mfdk_peer_leaf_reissue_failures_total` and logs `replica.peer_leaf_unissued`.
 Each logs once as it starts failing.
 
-The CA rotates without a restart, in three writes to the Secret, each
-once every voter has read the one before:
+Rotate the CA without a restart in three writes to the Secret.
+After each write, confirm every voter has loaded the update before
+continuing. The runtime exposes no identifier for the loaded trust bundle.
+Expiry metrics and a quiet log cannot confirm both certificates are
+trusted. Stop before switching keys or removing the old certificate
+if you cannot confirm the update on every voter.
 
 1. `ca.crt` holds the old and the new certificate; `ca.key` stays.
 2. `ca.key` is the new key; every voter reissues its leaf from the new
