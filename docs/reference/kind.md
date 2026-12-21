@@ -180,3 +180,17 @@ fails the job, and skips the upload, if any file there is named like a
 kubeconfig or holds `client-key-data`, `PRIVATE KEY`, or `token:`
 with a value of 16 or more characters, quoted or not. The chart's own
 `token: false` is not one.
+
+### Singleton journals
+
+[Journal recovery](../../chart/tests/journal.sh) runs two timecode cases
+on a fresh node. Each posts `set_user_bits` and checks the applied value
+before and after a restart. The new container must log a nonempty replay.
+
+| Store | Restart | What stays |
+| --- | --- | --- |
+| Disk `emptyDir` | Kill the container | The pod UID |
+| `profile.persistent: true` | Delete the pod | The volume bound to the persistent volume claim |
+
+The second case changes the storage setting in a temporary copy of the
+chart fixture. Both cases run the same image.

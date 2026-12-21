@@ -701,6 +701,9 @@ jobs:
           --load ghcr.io/qvest-digital/mfdk-witness:0.0.0
           --crd "$RUNNER_TEMP/crd.yaml"
 
+      - name: Singleton journal recovery
+        run: chart/tests/journal.sh mfdk-smoke-timecode:ci
+
       # The artifact is public: a kubeconfig or a client key in it fails
       # the job and is not uploaded.
       - name: Check the evidence for credentials
