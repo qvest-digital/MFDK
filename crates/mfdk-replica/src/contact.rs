@@ -2143,13 +2143,14 @@ impl Contact {
 
     // A learner can report the log for catch-up. Only a voter can
     // supply an echo for a quorum, even across a membership change.
-    fn voter_echo(&self, voter: NodeId) -> Option<Echo> {
+    fn voter_echo(&self, voter: NodeId, from: u64) -> Option<Echo> {
         let p = self.peer(voter)?;
         let r = p.last.as_ref()?;
         if p.restart.is_some() || !r.config.contains(voter) {
             return None;
         }
         r.echo
+            .filter(|e| self.sent_at(e.seq).is_some_and(|s| s >= from))
     }
 
     /// Whether the tick from `start` to `end`, due at `due`, passed the
@@ -2162,10 +2163,8 @@ impl Contact {
         let from = end.saturating_sub(t.w);
         let void_from = due.saturating_sub(t.g);
         let echoed = |v: NodeId| {
-            self.voter_echo(v).is_some_and(|e| {
-                self.sent_at(e.seq).is_some_and(|s| s >= from)
-                    && e.silent_at.is_none_or(|s| s < void_from)
-            })
+            self.voter_echo(v, from)
+                .is_some_and(|e| e.silent_at.is_none_or(|s| s < void_from))
         };
         let counted = self.counted(now);
         let sets = || counted.iter().flat_map(|c| c.sets.iter());
@@ -2179,14 +2178,7 @@ impl Contact {
     /// A majority of every counted set, including this voter where
     /// named, echoed a report sent within w of `now`.
     pub fn majority_contact(&self, now: u64) -> bool {
-        let w = self.timing(now).w;
-        let heard = |&&v: &&NodeId| {
-            v == self.me
-                || self
-                    .voter_echo(v)
-                    .and_then(|e| self.sent_at(e.seq))
-                    .is_some_and(|sent| now.saturating_sub(sent) < w)
-        };
+        let heard = |&&v: &&NodeId| self.in_contact(v, now);
         !self.config.sets.is_empty()
             && self
                 .counted(now)
@@ -2196,15 +2188,10 @@ impl Contact {
     }
 
     /// Whether a majority of every set of this voter's configuration, this
-    /// voter included, was heard after `t`, on the TAI clock: a quorum that
+    /// voter included, echoed a report sent after `t` on the TAI clock: a quorum that
     /// outlived an incarnation started at `t`.
     pub fn heard_after(&self, t: u64) -> bool {
-        let heard = |v: NodeId| {
-            v == self.me
-                || self
-                    .peer(v)
-                    .is_some_and(|p| p.last.is_some() && p.rx_at > t)
-        };
+        let heard = |v: NodeId| v == self.me || self.voter_echo(v, t.saturating_add(1)).is_some();
         !self.config.sets.is_empty()
             && (self.config.sets.iter())
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
@@ -2229,14 +2216,12 @@ impl Contact {
         2 * (own + self.peers.iter().enumerate().filter(first).count()) > self.booked
     }
 
-    /// Whether this voter heard `voter` directly within w of `now`; itself
-    /// always.
+    /// Whether `voter` echoed a report sent less than w ago. The
+    /// local voter always counts where named.
     pub fn in_contact(&self, voter: NodeId, now: u64) -> bool {
         let w = self.timing(now).w;
-        voter == self.me
-            || self
-                .peer(voter)
-                .is_some_and(|p| p.last.is_some() && p.rx_at + w > now)
+        let from = now.saturating_add(1).saturating_sub(w);
+        voter == self.me || self.voter_echo(voter, from).is_some()
     }
 
     /// The newest `own` of `voter` this voter holds, heard directly or
@@ -2779,7 +2764,7 @@ impl Contact {
     /// the resync, so a resync never takes a second engine out of a set
     /// already short of one.
     fn resync_passes(&self, voter: NodeId, now: u64) -> bool {
-        let heard = |v: NodeId| v != voter && (v == self.me || self.in_contact(v, now));
+        let heard = |v: NodeId| v != voter && self.in_contact(v, now);
         let own = |v: NodeId| match v == self.me {
             true => Some(self.own),
             false => self.peer(v)?.last.as_ref().map(|r| r.own),

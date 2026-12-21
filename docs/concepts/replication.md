@@ -407,9 +407,9 @@ the leader's unit hash compare marks it diverged.
 
 An engine leader that holds its quorum, with a committed configuration
 of one half, replaces a slot's incarnation in it with a later one that
-slot reports: once a majority of every set of its configuration was
-heard after the leader first heard the new incarnation, on its own
-clock, it adds the new one as a learner, then changes the voters. A
+slot reports. The leader waits for a majority of each set to echo
+a report sent after it first heard the new incarnation, counting
+itself where named. It adds the new learner, then changes the voters. A
 majority not heard since may have been lost with the slot's store, and
 the add would draw a fresh engine into a group with no quorum.
 A witness leader replaces none, since it knows no engine's log address

@@ -179,8 +179,13 @@ The timeout is the minimum election timeout. A leader no quorum has
 acknowledged in its term yet is timed from when the gate first saw it
 lead. Majority contact requires a majority of every counted set to
 echo a report sent within w. The local voter counts where named.
-Only a peer named as a voter in its own configuration supplies a
-quorum echo, including while in shadow. `Exchange::may_lead` is true only
+A peer supplies an echo only while named as a voter in its own
+configuration, including while in shadow. A restart-only answer
+invalidates its previous echo. Initial readiness counts distinct
+configured voter slots in contact. Resync requires a majority in contact in
+each set of the local configuration without the departing voter.
+
+`Exchange::may_lead` is true only
 while the gate is open. While a hand-over by silence runs, the gate
 leaves the heartbeats alone.
 

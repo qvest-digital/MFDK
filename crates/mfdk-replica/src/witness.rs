@@ -495,12 +495,20 @@ mod tests {
             .sets
             .push(heapless::Vec::from_slice(&[1, 2, w]).unwrap())
             .unwrap();
-        c.set_config(config, &[]);
+        c.set_config(config.clone(), &[]);
         let now = 1_000 * MS;
+        c.period(now, |_, _| {});
         let report = Report {
             from: 1,
             seq: 1,
             snapshot_index: Some(40),
+            config,
+            sent_at: now,
+            echo: Some(crate::report::Echo {
+                seq: c.seq(),
+                received_at: now,
+                silent_at: None,
+            }),
             ..Report::default()
         };
         c.fold(&report, now, now);
