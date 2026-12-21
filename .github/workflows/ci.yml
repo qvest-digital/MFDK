@@ -1046,17 +1046,39 @@ jobs:
       # The attestations function-release.yml signed, read back for what
       # the registry serves.
       - if: needs.release-test.outputs.attested == 'true'
+        id: verify
         name: Verify the attestations
         env:
           GH_TOKEN: ${{ github.token }}
           INDEX: ${{ needs.release-test.outputs.index }}
           CHART: ${{ needs.release-test.outputs.chart }}@${{ needs.release-test.outputs.chart-digest }}
         run: |
-          set -eu
-          for subject in "oci://$INDEX" "$CHART"; do
-            gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/function-release.yml"
-          done
+          set -euo pipefail
+          # A local reusable workflow comes from the caller workflow's commit.
+          verify() {
+            gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/function-release.yml" \
+              --signer-digest "${2:?}" --source-ref "${GITHUB_REF:?}" --source-digest "${GITHUB_SHA:?}" \
+              --format json
+          }
+          # Both subjects have the same signer. Match the signed name and digest together.
+          matches() {
+            local ref=${1#oci://}
+            jq -e --arg name "${ref%@*}" --arg sha "${ref##*@sha256:}" \
+              'any(.[].verificationResult.statement.subject[]; .name == $name and .digest.sha256 == $sha)'
+          }
+          index=$(verify "oci://$INDEX" "$GITHUB_WORKFLOW_SHA")
+          chart=$(verify "$CHART" "$GITHUB_WORKFLOW_SHA")
+          matches "$INDEX" <<< "$index"
+          matches "$CHART" <<< "$chart"
+          if matches "$CHART" <<< "$index"; then
+            echo "::error::index evidence also accepted for the chart"
+            exit 1
+          fi
+          if verify "oci://$INDEX" 0000000000000000000000000000000000000000; then
+            echo "::error::accepted an untrusted signer revision"
+            exit 1
+          fi
       - if: needs.release-test.outputs.attested != 'true'
         run: echo "::notice::no attestations to verify, since release-test attests only on a release-please PR from this repository"
 

@@ -26,6 +26,37 @@ refuses() {
   echo "ok: $name"
 }
 
+# Exercise the CI verifier even on runs that issue no attestations.
+verify=$(yq -r '.jobs.release-kind.steps[] | select(.id == "verify") | .run' \
+  "$(dirname "$wf")/ci.yml")
+(
+  export GITHUB_REPOSITORY=o/r GITHUB_REF=refs/tags/v1 GITHUB_SHA=source GITHUB_WORKFLOW_SHA=signer
+  export INDEX=demo@sha256:abc CHART=oci://demo/charts/demo@sha256:def
+  gh() {
+    local subject=${3#oci://}
+    local workflow=o/r/.github/workflows/function-release.yml
+    local expected="attestation verify $3 --repo o/r --signer-workflow $workflow"
+    expected+=" --signer-digest signer --source-ref refs/tags/v1 --source-digest source"
+    [[ $* == "$expected --format json" ]] || return 1
+    case ${swap:-} in
+      index) subject=demo/charts/demo@${subject##*@} ;;
+      name) subject=demo@${subject##*@} ;;
+      digest) subject=${subject%@*}@sha256:abc ;;
+    esac
+    printf '[{"verificationResult":{"statement":{"subject":[{"name":"%s","digest":{"sha256":"%s"}}]}}}]\n' \
+      "${subject%@*}" "${subject##*@sha256:}"
+  }
+  export -f gh
+  bash -c "$verify" || fail "distinct signer and source commits"
+  if GITHUB_WORKFLOW_SHA=other bash -c "$verify"; then fail "wrong signer commit"; fi
+  if GITHUB_REF=refs/tags/v2 bash -c "$verify"; then fail "wrong source tag"; fi
+  if GITHUB_SHA=other bash -c "$verify"; then fail "wrong source commit"; fi
+  if swap=index bash -c "$verify"; then fail "chart name for index"; fi
+  if swap=name bash -c "$verify"; then fail "index name for chart"; fi
+  if swap=digest bash -c "$verify"; then fail "index digest for chart"; fi
+)
+echo "ok: signer revision, source ref and commit, and distinct subjects"
+
 # A platform without a runner.
 mkdir -p "$t/fn"
 echo '{"function":{"name":"x"},"platforms":{"values":["linux/riscv64"]}}' > "$t/fn/mfdk.descriptor.json"

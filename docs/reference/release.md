@@ -98,14 +98,30 @@ stored with the repository's attestations. A private repository, a
 pull request from a fork and a run with `attest` false skip them: a
 private repository has attestations only on some GitHub plans, which
 the run cannot tell, and a fork's pull request gets no OIDC token. The
-output `attested` says whether they were made. The signer is
-`function-release.yml` at the commit the caller pins, not at a
-`refs/tags/v*` ref until the MFDK cuts releases, so
-`--signer-workflow` checks the workflow's path only:
+output `attested` says whether they were made.
 
-```sh
-gh attestation verify oci://<image>@<digest> --repo <owner>/<repository> \
-  --signer-workflow qvest-digital/MFDK/.github/workflows/function-release.yml
+Set `workflow_sha` to the commit pinned in the caller's `uses` line.
+From trusted release records, set `function_repo` to `owner/repo`,
+`tag` to the full tag including `v` and `function_sha` to the tagged
+commit. Use the release outputs `index`
+(image path with digest), `chart` (OCI URL) and `chart-digest` (set
+`chart_digest` to this value).
+
+Run in Bash with `gh` and `jq`. Each check prints `true` only when
+one verified subject contains both the expected name and digest.
+The script stops on verification failure or a missing match.
+
+```bash
+set -euo pipefail
+for ref in "oci://$index" "$chart@$chart_digest"; do
+  path=${ref#oci://}
+  gh attestation verify "$ref" --repo "$function_repo" \
+    --signer-workflow qvest-digital/MFDK/.github/workflows/function-release.yml \
+    --signer-digest "${workflow_sha:?}" --source-ref "refs/tags/${tag:?}" \
+    --source-digest "${function_sha:?}" --format json |
+    jq -e --arg name "${path%@*}" --arg sha "${path##*@sha256:}" \
+      'any(.[].verificationResult.statement.subject[]; .name == $name and .digest.sha256 == $sha)'
+done
 ```
 
 ## Install a published chart
@@ -144,11 +160,12 @@ containerd at it for `localhost:5000`, and runs `helm install` of the
 pushed chart with its default mode, an MXL volume and a flow per output.
 With `rt.smt=false`, the engine requests three CPUs and leaves one for
 system pods.
-On a release-please PR it first verifies the attestations of the index
-and the chart with `gh attestation verify` against
-`function-release.yml` as the signer. `release-test` attests only
-there, `attest` false elsewhere: each attestation of a public
-repository is a permanent entry in Sigstore's public transparency log.
+Only a release-please PR issues attestations, since each public record
+is permanent. Before installation, CI checks both subjects against
+the local reusable workflow at `GITHUB_WORKFLOW_SHA` and the pull
+request merge ref and commit. It also checks that the index evidence
+cannot stand in for the chart and that a wrong signer commit fails.
+Other runs report the skip.
 It passes when the release's StatefulSets have rolled out and its pods
 are ready.
 
