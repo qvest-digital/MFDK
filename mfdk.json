@@ -1,0 +1,63 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "customManagers": [
+    {
+      "description": "Follow release tags for the pinned Cargo commit.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": [
+        "\nmfdk = \\{ git = \"https://github\\.com/qvest-digital/MFDK\", rev = \"(?<currentDigest>[0-9a-f]{40})\" \\} # (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "depNameTemplate": "qvest-digital/MFDK",
+      "datasourceTemplate": "github-tags",
+      "autoReplaceStringTemplate": "\nmfdk = { git = \"https://github.com/qvest-digital/MFDK\", rev = \"{{newDigest}}\" } # {{newValue}}"
+    },
+    {
+      "description": "Read both builder defaults inside CI expressions.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": [
+        "\\n  (?:check|ci):(?:\\n+    [^\\n]*)*",
+        "\\n    container: \\$\\{\\{ vars\\.MFDK_BUILDER \\|\\| '(?<depName>ghcr\\.io/qvest-digital/mfdk-builder):(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)' \\}\\}"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Never advance a Cargo commit to the tip of a branch.",
+      "matchManagers": ["cargo"],
+      "matchDatasources": ["git-refs"],
+      "matchPackageNames": ["https://github.com/qvest-digital/MFDK"],
+      "enabled": false
+    },
+    {
+      "description": "Use the same release tags for image defaults and commits, even on branch refresh.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["ghcr.io/qvest-digital/mfdk-builder", "ghcr.io/qvest-digital/mfdk-runtime"],
+      "overrideDatasource": "github-tags",
+      "overridePackageName": "qvest-digital/MFDK",
+      "extractVersion": "^v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$",
+      "versioning": "semver"
+    },
+    {
+      "matchDatasources": ["github-tags"],
+      "matchPackageNames": ["qvest-digital/MFDK"],
+      "allowedVersions": "/^v?[0-9]+\\.[0-9]+\\.[0-9]+$/",
+      "groupName": "mfdk",
+      "groupSlug": "mfdk-{{newMajor}}.{{newMinor}}.{{newPatch}}",
+      "minimumGroupSize": 6,
+      "semanticCommits": "enabled",
+      "semanticCommitType": "deps",
+      "semanticCommitScope": "mfdk",
+      "separateMajorMinor": false
+    },
+    {
+      "description": "A development commit can share a version with a release.",
+      "matchPackageNames": ["qvest-digital/MFDK"],
+      "matchUpdateTypes": ["digest"],
+      "enabled": false
+    }
+  ]
+}

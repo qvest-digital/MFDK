@@ -16,7 +16,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@{{rev}}
+    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@{{rev}} # v{{version}}
     with:
       builder: ${{ vars.MFDK_BUILDER }}
       runtime: ${{ vars.MFDK_RUNTIME }}

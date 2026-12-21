@@ -60,6 +60,14 @@ repository has no configuration of its own, so its commit takes the
 same. A step that fails after the first file is written removes what
 `mfdk new` wrote, so a rerun can write it.
 
+### Dependency updates
+
+The generated `renovate.json` extends the public
+[`github>qvest-digital/MFDK:mfdk`](../../mfdk.json) preset. Enable
+Renovate on the function repository to receive one `deps(mfdk)` pull
+request per [upgrade](../guides/upgrade.md#release-updates). A path
+dependency stays local.
+
 ### A builder for CI
 
 Local builds and tests end before publication. This optional CI setup

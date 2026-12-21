@@ -16,7 +16,7 @@ publish.workspace = true
 
 [dependencies]
 compute = { package = "{{name}}-compute", path = "compute" }
-mfdk = { {{mfdk}} }
+mfdk = { {{mfdk}} } # v{{version}}
 
 [profile.release]
 strip = "symbols"

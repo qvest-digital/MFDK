@@ -268,6 +268,10 @@ runtime's and the witness's own SBOMs and signs each pushed digest. The
 builder is not gated: it is a build tool image, never deployed into a
 function's pod. A release creates indexes only once every cell passed.
 The builder's version and commit tags name the same index.
+The [function preset](new.md#dependency-updates) groups the builder
+and runtime defaults in the Dockerfile with both builder defaults in
+CI. Overrides still take precedence. Update or remove them when moving
+to a release.
 
 Every signature of a tag run is keyless, from the job's GitHub OIDC
 token, with the identity `https://github.com/qvest-digital/MFDK/.github/workflows/release.yml@refs/tags/vX.Y.Z`
