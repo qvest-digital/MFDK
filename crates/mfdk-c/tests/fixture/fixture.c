@@ -313,12 +313,16 @@ const mfdk_function fx_audio = {
     .process = au_process,
 };
 
-/* The pull loop: runs and commits the first tick, leaves the second
+/* The pull loop: a call without room for the tick's index is refused and
+ * takes no tick. It runs and commits the first tick, leaves the second
  * unrun for the clock thread to withhold, refuses to withhold a tick
  * that ran, and returns. *fates gets the fate of each commit. */
 mfdk_status fx_audio_loop(void* user, mfdk_pull* pull) {
     mfdk_fate* fates = user;
-    mfdk_pull_info info = {.struct_size = sizeof info};
+    mfdk_pull_info info = {0};
+    if (mfdk_pull_next(pull, NULL) != MFDK_ERR_ARG || mfdk_pull_next(pull, &info) != MFDK_ERR_ARG)
+        return MFDK_ERR_ARG;
+    info.struct_size = sizeof info;
     if (mfdk_pull_next(pull, &info) != MFDK_OK || mfdk_pull_run(pull) != MFDK_OK) return MFDK_ERR_ARG;
     if (mfdk_pull_withhold(pull) != MFDK_ERR_STATE) return MFDK_ERR_ARG;
     if (mfdk_pull_commit(pull, &fates[0]) != MFDK_OK) return MFDK_ERR_ARG;

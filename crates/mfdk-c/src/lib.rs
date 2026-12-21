@@ -1062,12 +1062,17 @@ pub unsafe extern "C" fn mfdk_pull_next(
         };
         match p.next() {
             Ok((index, late)) => {
+        // Checked before a tick is taken.
+        // SAFETY: NULL or the caller's struct.
+        if unsafe { decl::read(out) }.is_none() {
+            return MFDK_ERR_ARG;
+        }
                 let info = mfdk_pull_info {
                     struct_size: 0,
                     index,
                     late,
                 };
-                // SAFETY: NULL or the caller's struct.
+                // SAFETY: the caller's struct, checked above.
                 unsafe { decl::write(out, info) };
                 OK
             }
