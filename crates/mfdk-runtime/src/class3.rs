@@ -406,7 +406,9 @@ where
         wait = POLL;
         let requested = clock.now();
         let kept = Cell::new(false);
-        let failed = match attempt(j, requested, faulted, &kept, &mut armed, clock, stop) {
+        let failed = match logged_attempt(&mut waits, log::logger(), || {
+            attempt(j, requested, faulted, &kept, &mut armed, clock, stop)
+        }) {
             Ok(Attempted::Handed(at)) => {
                 j.replica.exchange.with(|c, _| c.took_state());
                 log::log(
@@ -417,13 +419,7 @@ where
                 return Ok(());
             }
             Ok(Attempted::Stopped) => return Ok(()),
-            Ok(Attempted::Unseeded) => {
-                wait_on(&mut waits, Waits::Seed, || {
-                    "the store holds no snapshot to replay from and not the log from its start"
-                        .into()
-                });
-                continue;
-            }
+            Ok(Attempted::Unseeded) => continue,
             Ok(Attempted::Timeline) => return Err(Exit::error("no replayed tick on the timeline")),
             Err(failed) => failed,
         };
@@ -459,10 +455,6 @@ where
                 json!({"too_slow": too_slow}),
             );
         }
-        if !matches!(retry, Retry::Never) {
-            let cause = Waits::Failed(std::mem::discriminant(&failed));
-            wait_on(&mut waits, cause, || format!("{failed:?}"));
-        }
         match retry {
             Retry::Saved => {}
             Retry::After(after) => wait = after,
@@ -487,20 +479,33 @@ enum Waits {
     Failed(std::mem::Discriminant<Failed>),
 }
 
-/// Logs what the join waits on once each time it changes, so a join that
-/// does not end says why; true when it logged.
-fn wait_on(last: &mut Option<Waits>, now: Waits, why: impl FnOnce() -> String) -> bool {
-    let changed = last.as_ref() != Some(&now);
-    if changed {
-        let why = why();
-        log::log(
+/// Report the first wait and each change of cause, never a terminal end.
+fn logged_attempt(
+    last: &mut Option<Waits>,
+    logger: &log::Logger,
+    run: impl FnOnce() -> Result<Attempted, Failed>,
+) -> Result<Attempted, Failed> {
+    let result = run();
+    let cause = match &result {
+        Ok(Attempted::Unseeded) => Waits::Seed,
+        Err(f) if f.retries() => Waits::Failed(std::mem::discriminant(f)),
+        _ => return result,
+    };
+    if last.as_ref() != Some(&cause) {
+        let why = match &result {
+            Err(f) => format!("{f:?}"),
+            Ok(_) => {
+                "the store holds no snapshot to replay from and not the log from its start".into()
+            }
+        };
+        logger.log(
             events::REPLICA_JOIN_WAIT,
             &format!("join waits: {why}"),
             json!({"cause": why}),
         );
-        *last = Some(now);
+        *last = Some(cause);
     }
-    changed
+    result
 }
 
 /// How a join that retries no more ends: the process exits with the code
@@ -919,18 +924,40 @@ mod tests {
     #[test]
     fn a_join_logs_what_it_waits_on_once_per_change() {
         let mut last = None;
-        let kind = |f: &Failed| Waits::Failed(std::mem::discriminant(f));
-        assert!(wait_on(&mut last, Waits::Seed, String::new));
-        assert!(!wait_on(&mut last, Waits::Seed, String::new));
-        assert!(wait_on(&mut last, kind(&Failed::NoCore), String::new));
-        assert!(!wait_on(&mut last, kind(&Failed::NoCore), String::new));
-        let fpenv = |tick| kind(&Failed::Fpenv { tick });
-        assert!(wait_on(&mut last, fpenv(3), String::new));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let logger = log::Logger::new(Box::new(file.reopen().unwrap()));
+        for result in [
+            Ok(Attempted::Unseeded),
+            Ok(Attempted::Unseeded),
+            Err(Failed::NoCore),
+            Err(Failed::NoCore),
+            Err(Failed::Fpenv { tick: 3 }),
+            Err(Failed::Fpenv { tick: 4 }),
+            Ok(Attempted::Unseeded),
+            Err(Failed::Refused),
+        ] {
+            let _ = logged_attempt(&mut last, &logger, || result);
+        }
+        let lines = std::fs::read_to_string(file.path()).unwrap();
+        let records: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 4, "{lines}");
         assert!(
-            !wait_on(&mut last, fpenv(4), String::new),
-            "the kind, not its fields"
+            records
+                .iter()
+                .all(|r| r["event"] == "replica.join_wait" && r["level"] == "warn")
         );
-        assert!(wait_on(&mut last, Waits::Seed, String::new));
+        assert!(
+            records[0]["cause"]
+                .as_str()
+                .unwrap()
+                .contains("no snapshot")
+        );
+        assert_eq!(records[1]["cause"], "NoCore");
+        assert_eq!(records[2]["cause"], "Fpenv { tick: 3 }");
+        assert_eq!(records[3]["cause"], records[0]["cause"]);
     }
 }
 
