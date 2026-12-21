@@ -4,8 +4,8 @@ release: {name: r, namespace: ns1, upgrade: true}
 values: [modes/cluster.yaml, modes/timecode/n.yaml]
 # The mocked objects carry their numbers as strings, which the template
 # reads with int, since the mock client cannot copy an int. A lockstep
-# render is 12 documents without the gate Job, as an upgrade renders no
-# CA Secret, a singleton's 9.
+# render is 14 documents without the gate Job, as an upgrade renders no
+# CA Secret, a singleton's 11.
 tests:
   # A live set whose pod template is another than the render's, and the
   # ControllerRevision its current revision names, which holds the live
