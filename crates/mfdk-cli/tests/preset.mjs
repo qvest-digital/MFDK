@@ -1,13 +1,19 @@
 // Offline dry run. Pass the directory of an installed renovate@45.46.0.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 
 const load = name => import(resolve(process.argv[2], "dist", name + ".js"));
 await (await load("logger/index")).init();
 const { GlobalConfig } = await load("config/global");
-GlobalConfig.set({ localDir: import.meta.dirname });
-const { compile } = await load("util/template/index");
+const localDir = mkdtempSync(resolve(tmpdir(), "mfdk-preset-"));
+process.on("exit", () => rmSync(localDir, { recursive: true, force: true }));
+GlobalConfig.set({ localDir });
+const { fetchUpdates } = await load("workers/repository/process/fetch");
+const { doAutoReplace } = await load("workers/repository/update/branch/auto-replace");
+const { getDatasourceFor } = await load("modules/datasource/common");
+const memory = await load("util/cache/memory/index");
 const { applyPackageRules } = await load("util/package-rules/index");
 const { getConfig } = await load("config/defaults");
 const { branchifyUpgrades } = await load("workers/repository/updates/branchify");
@@ -23,20 +29,9 @@ assert.equal(consumer.extends.pop(), "github>qvest-digital/MFDK:mfdk");
 const preset = JSON.parse(read("../../../mfdk.json"));
 const { config } = await resolveConfigPresets({ ...consumer, ...preset });
 const settings = { ...getConfig(), ...config, errors: [], warnings: [] };
-const packages = {};
+
+const initial = "a".repeat(40);
 const sha = "b".repeat(40);
-async function extract(manager, packageFile, options = {}) {
-  const { extractPackageFile } = await load("modules/manager/" + manager + "/index");
-  const file = await extractPackageFile(files[packageFile], packageFile, options);
-  for (const dep of file.deps) {
-    dep.packageName ??= dep.depName;
-    const next = dep.currentValue === "v0.0.0" ? "v1.2.3" : "1.2.3";
-    dep.updates = dep.currentValue?.endsWith("0.0.0")
-      ? [{ updateType: "major", newValue: next, newVersion: next, newDigest: dep.currentDigest && sha }]
-      : [];
-  }
-  (packages[manager.split("/").pop()] ??= []).push({ ...file, packageFile });
-}
 // A raw Git revision must never race the versioned commit update.
 const { extractPackageFile } = await load("modules/manager/cargo/index");
 async function cargoPin(text) {
@@ -50,18 +45,78 @@ const tagged = await cargoPin(files["Cargo.toml"].replace(/rev = "[a-f0-9]+"/, '
 assert.equal(tagged.groupName, "mfdk");
 
 files.Dockerfile += "\nFROM example/other:0.0.0\n";
-await extract("dockerfile", "Dockerfile");
-await extract("github-actions", ".github/workflows/release.yml");
-for (const rule of preset.customManagers) {
-  for (const path of Object.keys(files)) {
-    if (rule.managerFilePatterns.some(p => new RegExp(p.slice(1, -1)).test(path))) {
-      await extract("custom/regex", path, rule);
+const ci = ".github/workflows/ci.yml";
+const container = files[ci].split("\n").find(line => line.includes("container:"));
+files[ci] = files[ci].replace(container, "    # " + container + "\n" + container)
+  + "\n  other:\n" + container + "\n";
+
+// Only the feeds are synthetic. Run lookup, grouping and file replacement
+// against the same base twice, as for an unmerged proposal.
+async function plan(tag, image) {
+  memory.init();
+  const git = getDatasourceFor("github-tags");
+  git.getReleases = async () => ({ releases: [
+    { version: "v0.0.0", newDigest: pin.currentDigest },
+    { version: "v1.2.2", newDigest: initial },
+    ...(tag === "1.2.3" ? [{ version: "v1.2.3", newDigest: sha }] : []),
+  ] });
+  getDatasourceFor("docker").getReleases = async () => ({
+    releases: ["0.0.0", image].map(version => ({ version })),
+  });
+  const packages = {};
+  async function extract(manager, packageFile, options = {}) {
+    const { extractPackageFile } = await load("modules/manager/" + manager + "/index");
+    const file = await extractPackageFile(files[packageFile], packageFile, options);
+    for (const dep of file.deps) {
+      dep.packageName ??= dep.depName;
+      if (!dep.currentValue?.endsWith("0.0.0")) dep.enabled = false;
+    }
+    (packages[manager.split("/").pop()] ??= []).push({ ...file, packageFile });
+  }
+  await extract("dockerfile", "Dockerfile");
+  await extract("github-actions", ".github/workflows/release.yml");
+  for (const rule of preset.customManagers) {
+    for (const path of Object.keys(files)) {
+      if (rule.managerFilePatterns.some(p => new RegExp(p.slice(1, -1)).test(path))) {
+        await extract("custom/regex", path, rule);
+      }
     }
   }
+  await fetchUpdates(settings, packages);
+  const { branches } = await branchifyUpgrades(settings, packages);
+  return branches;
 }
-const { branches } = await branchifyUpgrades(settings, packages);
+
+async function rebuild(branch) {
+  const writes = {};
+  for (const update of branch.upgrades) {
+    const path = update.packageFile;
+    writes[path] = await doAutoReplace(update, writes[path] ?? files[path], false);
+  }
+  return writes;
+}
+
+const first = await plan("1.2.2", "1.2.2");
+const open = first.find(b => b.branchName === "renovate/mfdk-1.2.2");
+assert.ok(open.upgrades.length >= open.minimumGroupSize);
+const original = await rebuild(open);
+assert.equal(Object.keys(original).length, 4);
+
+// Existing branches bypass minimumGroupSize. A refresh must either retire
+// the previous branch or reproduce all four files, including both commits.
+const branches = await plan("1.2.3", "1.2.2");
+const refresh = branches.find(b => b.branchName === open.branchName);
+if (refresh) {
+  const rebuilt = await rebuild(refresh);
+  assert.deepEqual(Object.keys(rebuilt).sort(), Object.keys(original).sort());
+  assert.deepEqual(rebuilt, original);
+}
 assert.equal(branches.length, 2);
-const group = branches.find(b => b.branchName === "renovate/mfdk");
+const group = branches.find(b => b.branchName === "renovate/mfdk-1.2.3");
+assert.ok(group.upgrades.length >= group.minimumGroupSize);
+for (const update of group.upgrades.filter(u => u.packageFile === ci)) {
+  assert.equal(update.replaceString, "\n" + container);
+}
 assert.match(group.prTitle, /^deps\(mfdk\): /);
 assert.deepEqual(group.upgrades.map(u => u.packageFile).sort(), [
   ".github/workflows/ci.yml", ".github/workflows/ci.yml",
@@ -76,7 +131,16 @@ for (const update of commits) {
     ...settings, packageName: update.packageName, updateType: "digest",
   });
   assert.equal(digest.enabled, false);
-  const replacement = compile(update.autoReplaceStringTemplate, update);
-  assert.equal(replacement, update.replaceString.replace(pin.currentDigest, sha)
-    .replace("v0.0.0", "v1.2.3"));
+}
+const writes = await rebuild(group);
+for (const [path, content] of Object.entries(writes)) {
+  assert.equal(content, original[path].replaceAll(initial, sha).replaceAll("1.2.2", "1.2.3"));
+  if (path === ci) {
+    assert.equal(content.split(container.replace("0.0.0", "1.2.3")).length - 1, 2);
+  } else if (path === "Dockerfile") {
+    assert.match(content, /mfdk-builder:1\.2\.3/);
+    assert.match(content, /mfdk-runtime:1\.2\.3/);
+  } else {
+    assert.ok(content.includes(sha) && content.includes("# v1.2.3"));
+  }
 }

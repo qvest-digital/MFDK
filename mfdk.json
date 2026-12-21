@@ -16,7 +16,11 @@
       "description": "Read both builder defaults inside CI expressions.",
       "customType": "regex",
       "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
-      "matchStrings": ["'(?<depName>ghcr\\.io/qvest-digital/mfdk-builder):(?<currentValue>[^']+)'"],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": [
+        "\\n  (?:check|ci):(?:\\n+    [^\\n]*)*",
+        "\\n    container: \\$\\{\\{ vars\\.MFDK_BUILDER \\|\\| '(?<depName>ghcr\\.io/qvest-digital/mfdk-builder):(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)' \\}\\}"
+      ],
       "datasourceTemplate": "docker"
     }
   ],
@@ -29,10 +33,21 @@
       "enabled": false
     },
     {
-      "matchDatasources": ["github-tags", "docker"],
-      "matchPackageNames": ["qvest-digital/MFDK", "ghcr.io/qvest-digital/mfdk-builder", "ghcr.io/qvest-digital/mfdk-runtime"],
+      "description": "Use the same release tags for image defaults and commits, even on branch refresh.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["ghcr.io/qvest-digital/mfdk-builder", "ghcr.io/qvest-digital/mfdk-runtime"],
+      "overrideDatasource": "github-tags",
+      "overridePackageName": "qvest-digital/MFDK",
+      "extractVersion": "^v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$",
+      "versioning": "semver"
+    },
+    {
+      "matchDatasources": ["github-tags"],
+      "matchPackageNames": ["qvest-digital/MFDK"],
       "allowedVersions": "/^v?[0-9]+\\.[0-9]+\\.[0-9]+$/",
       "groupName": "mfdk",
+      "groupSlug": "mfdk-{{newMajor}}.{{newMinor}}.{{newPatch}}",
+      "minimumGroupSize": 6,
       "semanticCommits": "enabled",
       "semanticCommitType": "deps",
       "semanticCommitScope": "mfdk",

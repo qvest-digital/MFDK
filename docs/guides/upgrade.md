@@ -13,18 +13,81 @@ defines.
 
 ## Release updates
 
-For an older scaffold, append `"github>qvest-digital/MFDK:mfdk"` to
-`extends` in `renovate.json`. Append the current version as a comment
-like ` # v1.2.3` to the `mfdk` git dependency line in `Cargo.toml` and
-the `function-release.yml` call in `.github/workflows/release.yml`.
-Keep the full commit on each line. Without the comments a bare commit
-has no release to follow.
+Renovate takes both commits and all four image defaults from one
+release tag for a `deps(mfdk)` pull request. The tag can appear before
+the images. Wait for both images before accepting the change, even
+on a refreshed branch. The six-update minimum only guards creation.
 
-On a `deps(mfdk)` branch, verify both commits against the new tag and
-check the [image defaults](../reference/images.md#release). Keep those
-edits, run `cargo update -p mfdk` in the function with the new builder
-and review `Cargo.lock`. Carry over template changes, sync the skills
-and run the checks below. For a manual move, start at step 1.
+For an older scaffold, append `"github>qvest-digital/MFDK:mfdk"` to
+`extends` in `renovate.json`. Use this exact spacing and key order,
+substituting the current release commit and version. Keep both comments
+in sync with the commits, including in customized release workflows.
+
+```toml
+mfdk = { git = "https://github.com/qvest-digital/MFDK", rev = "<40 hex digits>" } # v1.2.3
+```
+
+```yaml
+    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@<40 hex digits> # v1.2.3
+```
+
+Check out the proposed branch in `../functions/demo`. Start on a clean
+branch in the MFDK checkout. In place of step 1's initial commands,
+read the old pin from the function's merge base and the target from
+the proposal. Keep this shell open.
+
+```sh
+checkout=$PWD
+original=$(git branch --show-current)
+fn=../functions/demo
+pin() {
+  git -C "$fn" show "$1:Cargo.toml" |
+    sed -n 's/^mfdk = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p'
+}
+git -C "$fn" fetch origin refs/heads/main:refs/remotes/origin/main &&
+  base=$(git -C "$fn" merge-base HEAD refs/remotes/origin/main) &&
+  old=$(pin "$base") && new=$(pin HEAD)
+version=$(sed -n 's/^mfdk = .* # v\([0-9.]*\)$/\1/p' "$fn/Cargo.toml")
+```
+
+Stop on any error, empty value or unchanged pin. Fetch the proposed
+release tag in the MFDK checkout. Require its commit on both lines and
+its version in both image arguments and both CI jobs.
+
+```sh
+images=ghcr.io/qvest-digital
+git fetch origin "refs/tags/v$version" &&
+  test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$new" &&
+  grep -Fx "    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@$new # v$version" "$fn/.github/workflows/release.yml" &&
+  grep -Fx "ARG BUILDER=$images/mfdk-builder:$version" "$fn/Dockerfile" &&
+  grep -Fx "ARG RUNTIME=$images/mfdk-runtime:$version" "$fn/Dockerfile" &&
+  test "$(grep -Fxc "    container: \${{ vars.MFDK_BUILDER || '$images/mfdk-builder:$version' }}" "$fn/.github/workflows/ci.yml")" = 2 &&
+  docker buildx imagetools inspect "$images/mfdk-builder:$version" &&
+  docker buildx imagetools inspect "$images/mfdk-runtime:$version"
+```
+
+Stop if the chain fails. Inspect the diff for overrides and confirm
+the two containers belong to `check` and `ci`. Resume step 1 at
+`git rev-parse --verify "$new^{commit}"`, including the detached
+checkout. Run steps 2 and 3 to build the images, install the target
+CLI, carry template changes and run `mfdk skills sync`.
+
+The commits already moved. Replace step 4 with the following lock
+refresh in the new builder (use the builder tag from step 2).
+
+```sh
+cd "$fn"
+docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" \
+  mfdk-builder:host sh -euc '
+  s=0 && cargo update -p mfdk || s=$?
+  chown "$OWNER" Cargo.lock
+  exit $s'
+git diff -- Cargo.lock
+```
+
+Review the lock, then follow steps 5 through 7 on the proposed branch.
+Commit only additional changes. The bot does not sync skills, bless
+golden rows or run the builder checks.
 
 ## What names the commit
 
