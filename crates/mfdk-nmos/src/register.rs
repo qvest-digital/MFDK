@@ -18,7 +18,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -137,6 +137,9 @@ fn key(kind: Kind, doc: &Value) -> Held {
     (kind, s(&doc["id"]), s(&doc["version"]))
 }
 
+const HISTORY_CAP: usize = 64;
+const HISTORY_AGE: Duration = Duration::from_secs(600);
+
 /// The registrar's view of what the registries hold.
 #[derive(Debug, Default)]
 pub struct Registration {
@@ -144,6 +147,8 @@ pub struct Registration {
     registered: Option<Vec<Held>>,
     /// Last known resources per URL, for removing stale children on return.
     previous: Vec<Vec<Held>>,
+    /// A DNS withdrawal can be shorter than the life of a registered Node.
+    withdrawn: std::collections::VecDeque<(Instant, Http, Vec<Held>)>,
     /// A takeover or registry switch requires a full repost after a heartbeat.
     repost: bool,
     /// The documents a registry refused, which are not sent again.
@@ -163,6 +168,52 @@ impl Registration {
     /// The index of the registry in use.
     pub fn current(&self) -> usize {
         self.current
+    }
+
+    /// DNS may replace or reorder the endpoints between steps. Keep
+    /// history and the pending attempt attached to their addresses.
+    pub fn refresh(&mut self, old: &[Http], new: &[Http]) {
+        self.refresh_at(old, new, Instant::now());
+    }
+
+    fn refresh_at(&mut self, old: &[Http], new: &[Http], now: Instant) {
+        let active = old.get(self.current);
+        self.previous.resize_with(old.len(), Vec::new);
+        if active.is_some() && !self.repost {
+            self.previous[self.current] = self.registered.clone().unwrap_or_default();
+        }
+        // Restore returning addresses before evicting any history to
+        // make room for this turn's withdrawals.
+        self.withdrawn
+            .retain(|(at, _, _)| now.duration_since(*at) < HISTORY_AGE);
+        let mut next = vec![Vec::new(); new.len()];
+        for (i, http) in new.iter().enumerate() {
+            if let Some(j) = self.withdrawn.iter().position(|(_, h, _)| h == http) {
+                next[i] = self.withdrawn.remove(j).unwrap().2;
+            }
+        }
+        for (http, held) in old.iter().zip(self.previous.drain(..)) {
+            if held.is_empty() {
+                continue;
+            }
+            if let Some(i) = new.iter().position(|h| h == http) {
+                next[i] = held;
+            } else {
+                if self.withdrawn.len() == HISTORY_CAP {
+                    self.withdrawn.pop_front();
+                }
+                self.withdrawn.push_back((now, http.clone(), held));
+            }
+        }
+        self.previous = next;
+        // Preserve the next attempt even if DNS reorders the list.
+        self.current = active
+            .and_then(|a| new.iter().position(|h| h == a))
+            .unwrap_or(0);
+        if active != new.get(self.current) {
+            self.repost = self.registered.is_some();
+            self.refused = None;
+        }
     }
 
     /// One step at the registry in use of `registries`: registers
@@ -643,6 +694,75 @@ mod tests {
         registry.down = false;
         next.step(&mut [&mut registry], &now, Some(&held)).unwrap();
         assert!(registry.held.contains_key("s"));
+    }
+
+    #[test]
+    fn unrelated_dns_changes_preserve_pending_failover() {
+        let urls = Http::parse("http://a:80,http://b:80,http://c:80").unwrap();
+        let mut r = Registration::default();
+        let mut regs = [Fake::default(), Fake::default(), Fake::default()];
+        regs[0].down = true;
+        let docs = resources("1:0", &[]);
+        assert!(r.step(&mut regs[..2], &docs, None).is_err());
+        r.refresh(&urls[..2], &urls);
+        r.step(&mut regs, &docs, None).unwrap();
+        assert!(regs[1].held.contains_key("n"));
+    }
+
+    #[test]
+    fn a_returning_registry_with_an_expired_node_needs_no_deletes() {
+        let a = Http::parse("http://a:80").unwrap();
+        let mut r = Registration::default();
+        r.step(&mut [Fake::default()], &resources("1:0", &["old"]), None)
+            .unwrap();
+        r.refresh(&a, &[]);
+        r.refresh(&[], &a);
+        let mut empty = Fake::default();
+        r.step(&mut [&mut empty], &resources("2:0", &["new"]), None)
+            .unwrap();
+        assert_eq!(empty.log[0], "POST health/nodes/n");
+        assert!(!empty.log.iter().any(|entry| entry.starts_with("DELETE")));
+        assert!(empty.held.contains_key("new"));
+    }
+
+    #[test]
+    fn sustained_dns_churn_evicts_the_oldest_history() {
+        let mut r = Registration::default();
+        let mut urls = Vec::new();
+        let docs = resources("1:0", &["s"]);
+        for i in 0..4097 {
+            let next = vec![Http {
+                addr: format!("r{i}:80"),
+            }];
+            r.refresh(&urls, &next);
+            r.step(&mut [Fake::default()], &docs, None).unwrap();
+            urls = next;
+        }
+        assert_eq!(r.withdrawn.len(), 64);
+        assert_eq!(r.withdrawn.front().unwrap().1.addr, "r4032:80");
+        let later = Instant::now() + Duration::from_secs(600);
+        r.refresh_at(&urls, &[], later);
+        assert_eq!(r.withdrawn.len(), 1);
+        assert_eq!(r.withdrawn.front().unwrap().1.addr, "r4096:80");
+    }
+
+    #[test]
+    fn a_registry_returning_to_dns_still_knows_its_old_children() {
+        let a = Http::parse("http://a:80").unwrap();
+        let b = Http::parse("http://b:80").unwrap();
+        let (mut first, mut second) = (Fake::default(), Fake::default());
+        let mut r = Registration::default();
+        r.step(&mut [&mut first], &resources("1:0", &["old"]), None)
+            .unwrap();
+        let now = Instant::now();
+        r.refresh_at(&a, &b, now);
+        let new = resources("2:0", &["new"]);
+        r.step(&mut [&mut second], &new, None).unwrap();
+        r.refresh_at(&b, &a, now + Duration::from_secs(61));
+        first.log.clear();
+        r.step(&mut [&mut first], &new, None).unwrap();
+        assert_eq!(first.log[0], "POST health/nodes/n");
+        assert_eq!(first.held, second.held);
     }
 
     #[test]

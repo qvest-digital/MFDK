@@ -51,7 +51,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
@@ -2617,26 +2617,9 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
             n.receivers.push(receiver);
         }
     }
-    if n.registries.is_empty() {
-        log(
-            events::NMOS_UNREGISTERED,
-            "NMOS is on and MFDK_NMOS_REGISTRY is empty: the Node API is served, nothing registers",
-            Value::Null,
-        );
-    }
     let served = Arc::new(Mutex::new(n.resources(replica)));
     let listen = env::var("MFDK_NMOS_LISTEN").unwrap_or_else(|_| format!("0.0.0.0:{}", nmos::PORT));
-    let bound = mfdk_obs::ops::bind(Some(&listen));
-    let listener = bound.map_err(|e| Exit::refused(format!("MFDK_NMOS_LISTEN {listen}: {e}")))?;
-    let shared = Arc::clone(&served);
-    let routes = mfdk_nmos::node::routes(move || {
-        shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    });
-    mfdk_obs::ops::serve_any_origin(listener, routes)
-        .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))?;
+    nmos::listen(&listen, Arc::clone(&served))?;
     Ok(Some((n, served)))
 }
 

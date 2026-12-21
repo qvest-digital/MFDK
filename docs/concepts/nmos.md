@@ -102,11 +102,53 @@ stateDiagram-v2
     registered --> registered: no answer, heartbeat at next registry, POST all
 ```
 
-`MFDK_NMOS_REGISTRY` lists registries as comma-separated `http://`
-URLs in priority order. A registry that does not answer or answers
-with a server error is left for the next one, after a backoff from 1 s
-doubling to 10 s. After each switch, including a return to a previous
-registry, the registrar heartbeats first. A 200 confirms the Node exists.
+### Finding a registry
+
+A nonempty `MFDK_NMOS_REGISTRY` supplies the complete list of HTTP
+URLs in priority order. Even if every URL fails, the registrar stays
+with that list.
+
+With no URLs, the registrar looks up `_nmos-register._tcp` in the
+search domains from `/etc/resolv.conf`, in order. It uses the first
+usable answer and retries truncated unicast replies over TCP. Long
+searches continue on the next turn. Registration pauses until discovery
+has checked every instance in the answer. Each record lasts its TTL
+from the turn that asked for it. If a record an endpoint needs has
+expired when the search ends, discovery asks once more for the PTR
+record and the expired records, keeps the rest, and uses that second
+answer even if part of it has expired again. A unicast record with
+TTL 0 counts for its own search only; multicast drops TTL 0 records.
+
+Only a local process tries IPv4 multicast DNS in `.local`. This requires
+a loopback `MFDK_POD_IP` and neither `MFDK_POD_NAME` nor
+`KUBERNETES_SERVICE_HOST`. A unicast service advertisement suppresses
+multicast even when the advertised API is incompatible.
+
+```text
+PTR -> service instance -> SRV -> host and port -> A or AAAA
+                        -> TXT -> compatibility and priority
+```
+
+The TXT record must advertise `api_proto=http`, `api_auth=false`,
+`v1.3` in `api_ver` and a `pri` from 0 to 99. Lower numbers come
+first. Development registries (100 and above) need explicit URLs.
+Ties use a randomized order stable across refreshes. The shortest
+record lifetime sets the next refresh. With no compatible registry,
+the Node API stays up and discovery retries after 1, 2, 4, 8 and
+then 10 seconds.
+
+### Changing registries
+
+A timeout or server error moves registration to the next endpoint
+after a delay that doubles from 1 to 10 seconds. DNS refresh preserves
+the delay and the pending endpoint while it remains listed.
+
+The registrar remembers child IDs for up to 64 withdrawn addresses
+for 10 minutes, dropping the oldest first. After eviction, the registrar
+cannot remove stale children known only from that address.
+
+After each switch the registrar heartbeats first. A 200 confirms the
+Node exists.
 The registrar removes obsolete children known from either registry and
 reposts all current resources without deleting the Node. A 404 starts
 a full registration. A 401 or 403 is asked again after the
@@ -114,13 +156,12 @@ backoff, a heartbeat first. A 409, a Node registered under another API
 version, holds the registration: each step after the backoff only
 heartbeats, until the answer is no longer 409. Any other 4xx refuses
 the documents, which are not sent again until they change; the
-registrar stays, as a successor would send the same documents. An engine that stops leading
-stops heartbeating without a DELETE. A set deletes its Node at every
-registry when a departure is classified as a stop of the set (`stop` or
-`all departing`), never in a roll; the DELETE waits for a step in
-flight, and no step runs after it. A singleton sends no DELETE on stop:
-on a stop its heartbeats end and the registry's expiry removes the
-Node.
+registrar stays, as a successor would send the same documents.
+
+An engine that stops leading stops heartbeating without a DELETE.
+When the set stops (`stop` or `all departing`), it attempts a DELETE
+at every current registry after the last step completes. A roll keeps
+the Node registered. A stopped singleton leaves its Node to expire.
 
 Snapshot format 9 requires a [fresh set](../guides/upgrade.md#a-running-set).
 
@@ -130,11 +171,8 @@ Snapshot format 9 requires a [fresh set](../guides/upgrade.md#a-running-set).
 |---|---|
 | `MFDK_NMOS_INSTANCE` | without it IS-04 stays off and `nmos.unregistered` says so |
 | `MFDK_NMOS_SEED`, `MFDK_NAMESPACE`, `MFDK_POD_IP` | with `MFDK_NMOS_INSTANCE`; missing, the start is refused with exit 78. The seed is needed without a registry too, so no id changes when one is added |
-| `MFDK_NMOS_REGISTRY` | empty: the Node API is served, nothing registers (`nmos.unregistered`); a URL of another scheme than `http` refuses the start |
+| `MFDK_NMOS_REGISTRY` | comma-separated HTTP URLs, empty for [DNS-SD](#finding-a-registry). Any other scheme refuses the start |
 | `MFDK_NMOS_LISTEN`, `MFDK_NMOS_NODE_LABEL`, `MFDK_NMOS_CONTROL` | optional, as above |
-
-Registry discovery by DNS-SD is not implemented: only the configured
-URLs are used.
 
 ## Port groups and receiver capabilities
 
