@@ -2945,13 +2945,25 @@ mod two_plus_w {
             addr: waddr,
             ..Default::default()
         };
+        // Exercise a first turn before the witness has a log.
+        assert!(!w.turn(tai_now()).await.unwrap());
         e1.raft.add_learner(w.id, node, true).await.unwrap();
         e1.raft
             .change_membership(BTreeSet::from([e1.id, e2.id, w.id]), false)
             .await
             .unwrap();
-        // The first turn reports the group of the log the witness joined.
+        // The engines can commit membership before the witness sees it.
+        // Its next turn must publish the group before contact can count.
+        w.raft
+            .wait(WAIT)
+            .metrics(
+                |m| m.membership_config.log_id().is_some(),
+                "the witness received a configuration",
+            )
+            .await
+            .unwrap();
         w.turn(tai_now()).await.unwrap();
+
         let peers = |me: usize| {
             (0..3)
                 .filter(|&i| i != me)
