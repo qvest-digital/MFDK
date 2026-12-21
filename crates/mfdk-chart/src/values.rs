@@ -565,13 +565,12 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     let mut component_values = object(json!({"name": component["name"]}));
     let mut component_schema = object(json!({"name": {"const": component["name"]}}));
 
-    let io_item = closed(object(json!({
+    let mut io_item = closed(object(json!({
         "direction": {"enum": ["Input", "Output"]},
         "port": {"type": "string"},
         "type": {"enum": ["MxlFlow", "Stream"]},
         "id": {"type": "string"},
     })));
-    let mut io_item = io_item;
     io_item["required"] = json!(["direction", "type", "id"]);
     io_item["properties"]["domain"] = json!({"type": "string"});
     io_item["properties"]["mediaType"] = json!({"type": "string"});
@@ -707,32 +706,16 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     let mut required: Vec<String> = schema.keys().cloned().collect();
     required.retain(|k| k != "global" && k != crate::LIBRARY);
 
-    if let Some(group) = p.redundancy() {
-        values.insert(
-            vocab::RESERVED_PARAMETER.into(),
-            group.default.clone().expect("a default"),
-        );
+    for (name, group) in [
+        (vocab::RESERVED_PARAMETER, p.redundancy()),
+        (timing::GROUP, timing::group(d)),
+        (metrics::GROUP, metrics::group(d)),
+    ] {
+        let Some(group) = group else { continue };
+        values.insert(name.into(), group.default.clone().expect("a default"));
         let s = group.ty.json_schema().map_err(|e| err(e.to_string()))?;
-        schema.insert(vocab::RESERVED_PARAMETER.into(), s);
-        required.push(vocab::RESERVED_PARAMETER.into());
-    }
-    if let Some(group) = timing::group(d) {
-        values.insert(
-            timing::GROUP.into(),
-            group.default.clone().expect("a default"),
-        );
-        let s = group.ty.json_schema().map_err(|e| err(e.to_string()))?;
-        schema.insert(timing::GROUP.into(), s);
-        required.push(timing::GROUP.into());
-    }
-    if let Some(group) = metrics::group(d) {
-        values.insert(
-            metrics::GROUP.into(),
-            group.default.clone().expect("a default"),
-        );
-        let s = group.ty.json_schema().map_err(|e| err(e.to_string()))?;
-        schema.insert(metrics::GROUP.into(), s);
-        required.push(metrics::GROUP.into());
+        schema.insert(name.into(), s);
+        required.push(name.into());
     }
     if witness {
         values.insert(
