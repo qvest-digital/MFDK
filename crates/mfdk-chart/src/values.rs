@@ -630,56 +630,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     let config_schema = params
         .json_schema()
         .map_err(|e| err(format!("parameters: {e}")))?;
-    let config: Map<String, Value> = parameters
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| (k.clone(), v["default"].clone()))
-        .collect();
-
-    let rt_mode = component["rt"]["mode"].clone();
-    let mut values = object(json!({
-        "mfdk": mfdk,
-        "config": config,
-        "replicaCount": 1,
-        "image": image,
-        "imagePullSecrets": [],
-        "nodeSelector": {},
-        "tolerations": [],
-        "affinity": {},
-        "runtimeClassName": "",
-        "rt": {"mode": rt_mode, "smt": true},
-        "resources": {"cpu": "", "memoryBaseMiB": 256},
-        "startup": {"maxSeconds": 60},
-        "identity": {"uid": 65532, "gid": 65532},
-        "mxl": {"domainName": "", "csi": {"enabled": false}, "volume": {}, "memoryFsTypes": []},
-        "ingress": {
-            "httproute": {"enabled": false, "parentRefs": []},
-            "hostname": "",
-            "hostnameSuffix": "",
-            "clusterDomain": "",
-        },
-        "networkPolicy": {"enabled": false, "apiFrom": [], "opsFrom": []},
-        "monitoring": {
-            "serviceMonitor": {"enabled": false, "labels": {}},
-            "prometheusRule": {"enabled": false, "labels": {}},
-            "dashboard": {"enabled": false, "labels": {}},
-        },
-        "auth": {"mode": "", "token": false},
-        "oidc": {
-            "issuer": "",
-            "clientId": "",
-            "clientSecret": "",
-            "scopes": "openid",
-            "roleClaim": "roles",
-            "roleMap": {},
-            "defaultRole": "none",
-            "allowedClients": [],
-            "aggregatorAudience": "",
-            "audience": "",
-            "trustBundle": "",
-        },
-    }));
+    let mut values = defaults(mfdk, parameters, image, &component["rt"]["mode"]);
     let string_map = json!({"type": "object", "additionalProperties": {"type": "string"}});
     let list = json!({"type": "array"});
     let names = json!({"type": "array", "items": {"type": "string"}});
@@ -848,8 +799,24 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "What the library reads from the descriptor. The schema pins every key to\nits generated value but {exceptions}."
         ),
     );
+    describe_properties(&mut schema, &p, &modes, &counts);
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": required,
+        "properties": schema,
+    });
+    Ok((Value::Object(values), schema))
+}
+
+fn describe_properties(
+    schema: &mut Map<String, Value>,
+    p: &Profile,
+    modes: &[Mode],
+    counts: &[u64],
+) {
     for (path, text) in DESCRIPTIONS {
-        describe(&mut schema, path, text);
+        describe(schema, path, text);
     }
     for (side, what) in [("inputs", "input"), ("outputs", "output")] {
         let names: Vec<String> = schema
@@ -859,11 +826,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             .unwrap_or_default();
         for name in names {
             let text = format!("The declared {what} or family {name}.");
-            describe(
-                &mut schema,
-                &format!("{}.{side}.{name}", timing::GROUP),
-                &text,
-            );
+            describe(schema, &format!("{}.{side}.{name}", timing::GROUP), &text);
         }
     }
     if let Some(group) = p.redundancy() {
@@ -878,33 +841,83 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             p.default_mode().name(),
             each.join("\n")
         );
-        describe(&mut schema, vocab::RESERVED_PARAMETER, &text);
+        describe(schema, vocab::RESERVED_PARAMETER, &text);
     }
     let parked = "0 parks the instance, 1 runs it";
     let text = if modes == [Mode::Lockstep] {
         format!(
             "0 parks the instance, mfdk.component.replicas ({}) runs that many\nengines, and 1 runs one engine of them.",
-            counted(&counts)
+            counted(counts)
         )
     } else {
         format!("{parked}.")
     };
-    describe(&mut schema, "replicaCount", &text);
+    describe(schema, "replicaCount", &text);
     describe(
-        &mut schema,
+        schema,
         "mfdk.component.replicas",
-        &format!("The engine count of lockstep: {}.", counted(&counts)),
+        &format!("The engine count of lockstep: {}.", counted(counts)),
     );
     describe(
-        &mut schema,
+        schema,
         "mfdk.io",
         "Binds the declared ports to flows: per port its direction, Input or\nOutput, its name as port, its type, MxlFlow or Stream, and the flow id,\nwith an optional domain and mediaType.",
     );
-    let schema = json!({
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "type": "object",
-        "required": required,
-        "properties": schema,
-    });
-    Ok((Value::Object(values), schema))
+}
+
+fn defaults(
+    mfdk: Map<String, Value>,
+    parameters: &Value,
+    image: &str,
+    rt_mode: &Value,
+) -> Map<String, Value> {
+    let config: Map<String, Value> = parameters
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v["default"].clone()))
+        .collect();
+
+    object(json!({
+        "mfdk": mfdk,
+        "config": config,
+        "replicaCount": 1,
+        "image": image,
+        "imagePullSecrets": [],
+        "nodeSelector": {},
+        "tolerations": [],
+        "affinity": {},
+        "runtimeClassName": "",
+        "rt": {"mode": rt_mode, "smt": true},
+        "resources": {"cpu": "", "memoryBaseMiB": 256},
+        "startup": {"maxSeconds": 60},
+        "identity": {"uid": 65532, "gid": 65532},
+        "mxl": {"domainName": "", "csi": {"enabled": false}, "volume": {}, "memoryFsTypes": []},
+        "ingress": {
+            "httproute": {"enabled": false, "parentRefs": []},
+            "hostname": "",
+            "hostnameSuffix": "",
+            "clusterDomain": "",
+        },
+        "networkPolicy": {"enabled": false, "apiFrom": [], "opsFrom": []},
+        "monitoring": {
+            "serviceMonitor": {"enabled": false, "labels": {}},
+            "prometheusRule": {"enabled": false, "labels": {}},
+            "dashboard": {"enabled": false, "labels": {}},
+        },
+        "auth": {"mode": "", "token": false},
+        "oidc": {
+            "issuer": "",
+            "clientId": "",
+            "clientSecret": "",
+            "scopes": "openid",
+            "roleClaim": "roles",
+            "roleMap": {},
+            "defaultRole": "none",
+            "allowedClients": [],
+            "aggregatorAudience": "",
+            "audience": "",
+            "trustBundle": "",
+        },
+    }))
 }
