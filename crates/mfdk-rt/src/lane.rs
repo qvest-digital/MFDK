@@ -1783,45 +1783,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
         let rate = schedule.rate();
         let tick_ns = schedule.tick_ns();
-        // Ticks from due to last instant, and one being computed.
-        let span = schedule
-            .times(first)
-            .map_or(0, |t| t.withhold.saturating_sub(t.due) / tick_ns.max(1));
-        let capacity = usize::try_from(span)
-            .unwrap_or(usize::MAX)
-            .saturating_add(2);
-        let video = |o: &OutputSpec| matches!(o.def.essence, Essence::Video { .. });
-        let grains =
-            |o: &OutputSpec| o.events.is_none() && !matches!(o.def.essence, Essence::Audio { .. });
-        for (port, fill, video, grains, content) in inputs
-            .iter()
-            .map(|i| {
-                let grains = !i.events && i.format.discrete();
-                let content = !i.constant.is_empty();
-                (&i.name, i.fill, i.format == Format::Video, grains, content)
-            })
-            .chain(
-                outputs
-                    .iter()
-                    .map(|o| (&o.name, o.fill, video(o), grains(o), true)),
-            )
-        {
-            let constant = fill == Fill::Constant && !(grains && content);
-            if constant || (fill == Fill::Black && !video) {
-                return Err(Error::Fill {
-                    port: port.clone(),
-                    fill,
-                });
-            }
-        }
-        if let Some(i) = inputs
-            .iter()
-            .find(|i| i.frame.is_some() && i.format != Format::Video)
-        {
-            return Err(Error::Frame {
-                port: i.name.clone(),
-            });
-        }
+        let capacity = pending_capacity(&schedule, first);
+        validate_ports(&inputs, &outputs)?;
         let tick = schedule.range(first).map_or(1, |r| r.end - r.start);
         let lanes_inputs = inputs
             .into_iter()
@@ -2210,6 +2173,32 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// params cover it.
     pub(crate) fn commit_inputs(&mut self, k: u64) {
         take_changes(&mut self.params, &mut self.inputs, &mut self.links, k);
+    }
+    pub(crate) fn with_tick<R>(
+        &mut self,
+        tick: u64,
+        range: Range<u64>,
+        start: u64,
+        place: Place,
+        run: impl FnOnce(&mut mfdk_describe::tick::Tick<'_>, &P) -> R,
+    ) -> R {
+        self.commit_inputs(tick);
+        let crate::params::Take::Params(params) = self.params.take(tick) else {
+            unreachable!("params covering the tick");
+        };
+        let inputs = TickInputs(&self.inputs);
+        let mut outputs = TickOutputs {
+            outputs: &self.outputs,
+            scratch: &mut self.scratch,
+            tick,
+            place,
+        };
+        let mut t = mfdk_describe::tick::Tick::new(range, start, &inputs, &mut outputs)
+            .with_members(&self.members);
+        if let Some(records) = self.records.as_deref() {
+            t = t.with_records(records);
+        }
+        run(&mut t, params)
     }
 
     /// Where `process` writes a tick the runtime does not yet withhold.
@@ -2698,6 +2687,51 @@ fn output<'d, 'l>(
         block: block(channels),
     };
     Ok((output, scratch, longest))
+}
+
+fn pending_capacity(schedule: &Schedule<impl IndexMath>, first: u64) -> usize {
+    // Ticks from due to last instant, and one being computed.
+    let span = schedule.times(first).map_or(0, |t| {
+        t.withhold.saturating_sub(t.due) / schedule.tick_ns().max(1)
+    });
+    usize::try_from(span)
+        .unwrap_or(usize::MAX)
+        .saturating_add(2)
+}
+fn validate_ports(inputs: &[InputSpec], outputs: &[OutputSpec]) -> Result<(), Error> {
+    let video = |o: &OutputSpec| matches!(o.def.essence, Essence::Video { .. });
+    let grains =
+        |o: &OutputSpec| o.events.is_none() && !matches!(o.def.essence, Essence::Audio { .. });
+    for (port, fill, video, grains, content) in inputs
+        .iter()
+        .map(|i| {
+            let grains = !i.events && i.format.discrete();
+            let content = !i.constant.is_empty();
+            (&i.name, i.fill, i.format == Format::Video, grains, content)
+        })
+        .chain(
+            outputs
+                .iter()
+                .map(|o| (&o.name, o.fill, video(o), grains(o), true)),
+        )
+    {
+        let constant = fill == Fill::Constant && !(grains && content);
+        if constant || (fill == Fill::Black && !video) {
+            return Err(Error::Fill {
+                port: port.clone(),
+                fill,
+            });
+        }
+    }
+    if let Some(i) = inputs
+        .iter()
+        .find(|i| i.frame.is_some() && i.format != Format::Video)
+    {
+        return Err(Error::Frame {
+            port: i.name.clone(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
