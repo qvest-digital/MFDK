@@ -1,0 +1,28 @@
+[package]
+name = "mfdk-client"
+description = "Resumable control streams and HTTP reads for Rust applications"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+webpki-roots = "1"
+rand = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+mfdk-api = { path = "../mfdk-api" }
+base64 = "0.23"
+mfdk-replica = { path = "../mfdk-replica" }
+ring = "0.17"
+rcgen = "0.14"

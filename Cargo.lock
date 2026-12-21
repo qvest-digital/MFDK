@@ -1233,6 +1233,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-client"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mfdk-api",
+ "mfdk-replica",
+ "rand 0.10.5",
+ "rcgen",
+ "ring",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "webpki-roots",
+]
+
+[[package]]
 name = "mfdk-describe"
 version = "0.0.0"
 dependencies = [
@@ -1358,12 +1379,16 @@ dependencies = [
 name = "mfdk-kind"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "mfdk-chart",
+ "mfdk-client",
  "mfdk-mxl",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

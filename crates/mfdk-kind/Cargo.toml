@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+mfdk-client = { path = "../mfdk-client" }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 mfdk-chart = { path = "../mfdk-chart" }
 # The member flow id each engine writes.
 mfdk-mxl = { path = "../mfdk-mxl" }
@@ -19,3 +21,5 @@ sha2 = "0.10"
 serde = "1"
 # The documents helm template prints.
 serde_yaml_ng = "0.10"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

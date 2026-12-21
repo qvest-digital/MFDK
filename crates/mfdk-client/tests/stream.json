@@ -1,0 +1,17 @@
+[
+  [
+    {"type":"welcome","v":1,"replica":1},
+    {"type":"snapshot","cursor":"a","view":{"x":0},"pending":[],"commands":{}},
+    {"type":"delta","cursor":"b","applyAt":"1:000000000","ops":[{"op":"replace","path":"/x","value":1}],"entries":[]},
+    {"type":"ack","cursor":"later","id":"key","record":{"idem":"key"}}
+  ],
+  [
+    {"type":"welcome","v":1,"replica":2},
+    {"type":"resume","from":"b","pending":[],"commands":{}},
+    {"type":"delta","cursor":"c","applyAt":"2:000000000","ops":[{"op":"replace","path":"/x","value":2}],"entries":[]}
+  ],
+  [
+    {"type":"welcome","v":1,"replica":3},
+    {"type":"snapshot","cursor":"fresh","view":{"x":0},"pending":[],"commands":{}}
+  ]
+]
