@@ -115,13 +115,18 @@ of them:
     exit 1
   fi
   curl -fsS --max-time 10 -w '%{http_code}\n' 127.0.0.1:19090/readyz || exit 1
-  curl -fsS --max-time 10 127.0.0.1:19090/metrics | grep '^mfdk_tick_total'
+  for sample in 1 2; do
+    date +%s
+    curl -fsS --max-time 10 127.0.0.1:19090/metrics | grep '^mfdk_tick_total' || exit 1
+    if [ "$sample" = 1 ]; then sleep 5; fi
+  done
 )
 ```
 
 `/readyz` prints `ok` and `200` while the function is ready.
-`mfdk_tick_total{output="timecode"}` counts the ticks it ran, and grows
-at 50 a second, the domain's rate.
+`mfdk_tick_total{output="timecode"}` counts ticks. Divide the increase
+by the elapsed seconds between timestamps. At the default 50 ticks
+per second, expect about 250 more ticks after five seconds.
 
 A singleton and each replica of a lockstep set serve the command API on
 the `api` port, 8080, to the identities the chart's `auth` keys set up. With `auth.mode` unset, the default and what this guide's

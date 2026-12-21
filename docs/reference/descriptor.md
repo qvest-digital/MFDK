@@ -212,7 +212,10 @@ A telemetry topic's `type` is a scalar, `bool`, `u8` to `u64`, `i8` to
 
 ### Checks
 
-The descriptor is refused, with the JSON Pointer of the entry, for:
+A refusal gives the JSON Pointer of the entry. Check the matching
+section first.
+
+#### Mode and state under `/components/0`
 
 - `witness()` without lockstep, `per_booking` with `Mode::Singleton`,
   `per_booking(Mode::TwoPlusWitness).witness()`, a default mode not
@@ -221,6 +224,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   without lockstep;
 - a state type without `#[mfdk(version = N)]`, or whose `{}` decodes to
   something other than its `Default`;
+
+#### Domains and sizes under `/components/0/domains` and ports
+
 - no clock domain or more than one, a domain without rate or
   `computeUs`, a depth outside 1 or 2, a rate parameter that is not a
   `Rational`, a params pool or state bound of zero bytes, or an
@@ -230,6 +236,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   range whose values are all at least 1, since the admission checks and
   the chart take a count at its largest value, or a cardinality whose
   minimum exceeds its maximum;
+
+#### Ports under `/components/0/inputs` and `/components/0/outputs`
+
 - an input without formats, caps of another kind or without formats, a
   frame on caps not a video input's or channels on caps not an audio
   input's, a cardinality on a single port, a repeated fill option, or a
@@ -241,6 +250,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   literal, a geometry following no declared video input, `maxBytes`
   above 4096, or an event output without a capacity or with one of
   zero;
+
+#### Names and limits across the document, including `/metrics` and `/logEvents`
+
 - a port name declared twice among the inputs or among the outputs, or
   a secret, metric, log event, telemetry topic, extension, device
   resource, role, platform or CPU baseline platform declared twice;
@@ -261,6 +273,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 - an NMOS sender or receiver while IS-04 is off, a log event of more
   than five fields, a telemetry array of no items or rate outside 1 to
   60, or a reference essence that names no output;
+
+#### Cross-field checks on `/components/0/state`, outputs and platforms
+
 - an `unbounded` component on a `soft-rt-pull` domain, which has no
   tick boundary to snapshot its signal state at;
 - an `unbounded` component whose type does not derive
@@ -280,6 +295,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   exceeds its `maxBytes`,
   a platform narrowing to both platforms or without a reason, or a CPU
   baseline without a reason;
+
+#### Uses of `/parameters` and admission
+
 - a rate parameter without an allowed-rate set (`rates`): the
   admission checks, the output rings and the skew budget are taken at
   every rate an instance can choose;
@@ -300,6 +318,10 @@ A [donor](../concepts/joins.md#the-donors-copy) copies state for a
 joining replica. A tick settles when its output is committed or
 withheld. The [fence](../concepts/contact.md#the-fence) guards that
 decision.
+
+For example, take a stateless video domain at 25/1, block 1 and
+depth 2. At 40 ms per tick, the 8 ms fence leaves 32 ms. A
+`computeUs` of 32001 fails. With 32000 the compute and fence fit.
 
 `Admission::check` takes one domain at one rate and one block, in
 integers. The descriptor runs it at the literal rate or at each value

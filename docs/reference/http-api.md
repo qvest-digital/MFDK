@@ -174,17 +174,21 @@ client                               replica
   /api/v1/commands/{name}` takes it, with the command's `name` and as
   `id` the client key it is sent under, as `Idempotency-Key` names it
   over REST. A `cancel` names the command it cancels by `target`. Each
-  is checked as its REST request is, the role it needs and its 64 KiB
-  body included, and answered with `ack` and the record, or with
-  `problem` and the problem. The `ack` of a command that applied comes
+  needs the same role as its REST request. The answer is an `ack`
+  with the record or a `problem`. The `ack` of a command that applied comes
   after the `delta` of its change and carries the view's `cursor`; that
   of a scheduled one comes after its `pending` `add`. A stream holds at
   most 64 calls unanswered, and the next is answered
   `too_many_in_flight`.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
-  pings more often sees a lost link in its own time. A client message
-  is at most 64 KiB, as a command request's body is.
+  pings more often sees a lost link in its own time.
+
+The complete client message can be up to 65 KiB. For a command, the
+server removes `type`, `id` and `name`, then encodes the remaining JSON
+again. A message between 64 and 65 KiB passes the size check on the
+stream, but a re-encoded body over 64 KiB gets a `too_large` problem.
+The extra space covers the stream fields.
 
 | Close code | Why |
 | --- | --- |

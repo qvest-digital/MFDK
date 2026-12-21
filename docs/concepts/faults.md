@@ -42,6 +42,10 @@ so the next attempt takes a core past it
 
 ## The fault record
 
+A valid `<store>/fault` record with a different format or an unknown
+flag bit stops startup with exit 78. After a rollback, deleting that
+file loses any halt it records and can replay the faulting tick.
+
 A fault that kills the process on a thread that holds a slot of the
 record is recorded before the process exits, in a file a container
 restart keeps (`mfdk_rt::fault::Record`). Every thread that runs the
@@ -185,12 +189,6 @@ A record that is empty, cut short or fails its checksum reads as none.
 halts at: the faulted call's tick, when the command its state applied
 last before that tick is the one the call names (see below). A fault of
 no call, or of a call a replay thread entered, halts nothing. `Record::clear` empties the record.
-The record carries its format, `fault::FORMAT`. A start that finds a
-sound record of another format, or with a flag bit the build does not
-know, exits 78: a build reads only its own. The message names the file,
-`<store>/fault`. After a rollback to a build that refuses it, deleting the
-file clears the refusal, at the cost of the halt it may record: the
-restart runs the faulted tick again.
 
 ## Halting on a fault
 

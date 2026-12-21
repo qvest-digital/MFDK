@@ -71,7 +71,9 @@ so a family outside its cardinality or a name no family of its
 direction takes is refused.
 
 Its rows are `tests/golden/<name>.rows.json`, written only by
-`mfdk bless`: one canonical JSON row per line, in key order. A row's key
+`mfdk bless` as a JSON array in key order. Each object occupies one
+line, with a comma after every object except the last. Parse the
+whole file. A row's key
 is
 
 | part | from |

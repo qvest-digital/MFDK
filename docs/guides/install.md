@@ -33,8 +33,8 @@ as the final `--file PATH` option to `images/build.sh`.
 
 The [deploy guide](deploy.md) also needs kind, kubectl and Helm.
 
-The guides take about 15 GB of free disk, most of it the builder image
-of step 5, 5.4 GB, and the build trees under `target/`. They need the
+Allow space for the images, the demo and the
+[example builds](../../examples/README.md#build-and-test). The guides need the
 network for rustup, crates, libmxl's source, CI's golden image, the
 MFDK's own repository on GitHub and kind's node image.
 
