@@ -211,7 +211,8 @@ records at its start, slot 0 that found the bootstrap marker, or a
 singleton with a marker or records in its journal or snapshot.
 A singleton saves its starting margin and absent inputs in the
 marker. A replacement takes both from it. A failed marker read
-ends the start with exit 1. With a missing or empty marker each start
+ends the start with exit 1. With no marker or a hand-written one
+without timing a singleton
 reads the inputs and can wait up to 120 s even with journal records.
 
 A replica is ready only in majority contact. From its first ready on, a process
@@ -394,6 +395,17 @@ restart empty forms a new group
 marker outlives the process, so slot 0 on an empty store holding no
 ballot always starts the set. A failed request for the marker ends the
 start with exit 1.
+
+The marker belongs to one instance of the function. It records the UID
+of the release's config ConfigMap, `MFDK_CONFIG_MAP`, which every
+install creates anew and an upgrade keeps, and that ConfigMap owns it,
+so the garbage collector deletes it with the release. A marker of
+another UID, left by an earlier install under the same name before the
+collector removed it, is absent to every start: slot 0, or a singleton,
+deletes it on its own UID and creates its own, so a reinstall is a
+first start and never takes the earlier instance's values. A StatefulSet
+deleted and created again under a live release, or a replaced pod,
+finds the marker of its UID.
 
 The store keeps a restart record beside the Raft records: the
 incarnation, the highest epoch heard, and whether it held a group

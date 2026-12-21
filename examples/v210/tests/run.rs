@@ -1266,7 +1266,10 @@ fn a_replaced_singleton_turns_ready_without_its_followed_input() {
         m: 0,
         cap: 100_000_000,
     };
-    b.in_cluster(&runtime, Some(process::bootstrap(&timing)));
+    b.in_cluster(
+        &runtime,
+        Some(process::bootstrap(&timing, process::INSTANCE)),
+    );
     let (child, lines) = spawn(&b);
     let ops = listening(&lines);
     let mut engines = Engines(vec![(child, lines)]);

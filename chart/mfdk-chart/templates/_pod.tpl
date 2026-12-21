@@ -139,6 +139,8 @@ spec:
         {{- include "mfdk.identityEnv" . | nindent 8 }}
         - name: MFDK_MARKER
           value: {{ include "mfdk.markerName" . }}
+        - name: MFDK_CONFIG_MAP
+          value: {{ include "mfdk.configName" . }}
         {{- if $replicated }}
         {{- include "mfdk.replicaEnv" . | nindent 8 }}
         {{- else }}

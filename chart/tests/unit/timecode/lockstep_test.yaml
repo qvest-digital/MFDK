@@ -142,5 +142,6 @@ tests:
           path: rules
           value:
             - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen]}
-            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get, delete], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-config]}
             - {apiGroups: [""], resources: [configmaps], verbs: [create]}
