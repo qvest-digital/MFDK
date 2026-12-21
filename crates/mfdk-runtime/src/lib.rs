@@ -70,7 +70,7 @@ use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
 use mfdk_rt::accept::judge;
 use mfdk_rt::clock::ClockSteps;
-use mfdk_rt::fault::Armed;
+use mfdk_rt::fault::{Armed, InCall};
 use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
@@ -129,9 +129,7 @@ where
         let Some(catch) = catch else {
             return Ok(hard::run_step(lane, signal, clock, stop));
         };
-        let armed = catch
-            .arm()
-            .map_err(|e| Exit::error(format!("fault record: {e}")))?;
+        let armed = arm(&catch)?;
         let mut caught = Caught {
             step: signal,
             catch,
@@ -139,6 +137,27 @@ where
         };
         Ok(hard::run_step(lane, &mut caught, clock, stop))
     })
+}
+
+/// The calling thread's slot of the fault record `catch` enters its calls
+/// in.
+fn arm(catch: &Catch) -> Result<Armed<'static>, Exit> {
+    catch
+        .arm()
+        .map_err(|e| Exit::error(format!("fault record: {e}")))
+}
+
+/// The pull thread's catch, which enters each of its `process` calls in
+/// the fault record on its slot.
+struct Entering {
+    catch: Catch,
+    armed: Armed<'static>,
+}
+
+impl pull::Enter for Entering {
+    fn enter(&mut self, start: u64) -> InCall<'_> {
+        self.catch.enter(&mut self.armed, start)
+    }
 }
 
 /// A step whose `process` runs under the fault record's catch, and which
@@ -181,13 +200,23 @@ where
     main::<F>(
         args,
         "soft-rt-pull",
-        move |lane, clock, stop, signal, threads, _| {
+        move |lane, clock, stop, signal, threads, catch| {
             let class = || {
                 if threads.set_up(&threads.clock).is_some() {
                     stop.store(true, Ordering::Release);
                 }
             };
-            match pull::run(lane, clock, stop, class, |puller| body(puller, signal)) {
+            let mut entering = match catch {
+                Some(catch) => Some(Entering {
+                    armed: arm(&catch)?,
+                    catch,
+                }),
+                None => None,
+            };
+            let enter = entering.as_mut().map(|e| e as &mut dyn pull::Enter);
+            match pull::run_entered(lane, clock, stop, class, enter, |puller| {
+                body(puller, signal)
+            }) {
                 Ok(()) => Ok(Stop::Stopped),
                 Err(stop) => Ok(stop),
             }
@@ -1781,6 +1810,7 @@ where
             giver,
             reduction,
             max,
+            obs,
         }),
         _ => None,
     };
@@ -1900,6 +1930,8 @@ where
                     Some(refused) => Err(refused),
                     None => class3::join(j, math, stop),
                 };
+                // A join that ended holds no start series.
+                obs.replay_too_slow(false);
                 if let Err(exit) = joined {
                     let _ = threads.refused.set(exit);
                     stop.store(true, Ordering::Release);

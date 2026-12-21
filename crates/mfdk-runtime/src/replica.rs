@@ -1392,8 +1392,16 @@ fn command_keys(component: &Value) -> BTreeMap<String, Vec<String>> {
 pub(crate) fn fault_record(
     dir: &std::path::Path,
 ) -> Result<(&'static Record, Option<Recorded>), Exit> {
-    let (record, recorded) =
-        Record::open(&dir.join("fault")).map_err(|e| Exit::error(format!("fault record: {e}")))?;
+    let path = dir.join("fault");
+    let (record, recorded) = Record::open(&path).map_err(|e| {
+        let message = format!("fault record {}: {e}", path.display());
+        // A record of another format is refused, as a store's is. Deleting
+        // the file clears the refusal and the halt it may hold.
+        match e.kind() {
+            std::io::ErrorKind::Unsupported => Exit::refused(message),
+            _ => Exit::error(message),
+        }
+    })?;
     if let Some(r) = &recorded {
         let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
             format!("in {:?} at tick {}", c.stage, c.tick)
@@ -3373,6 +3381,33 @@ mod tests {
             Some(old),
             "the new half, though the target is five"
         );
+    }
+
+    // A fault record of a flag bit this build does not know stops the
+    // start with exit 78 rather than being read with the bit ignored.
+    #[test]
+    fn a_fault_record_with_an_unknown_flag_is_refused_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fault");
+        let (record, _) = Record::open(&path).unwrap();
+        let mut armed = record.arm().unwrap();
+        armed
+            .enter(fault::Stage::Process, 7, None, &[])
+            .write()
+            .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[9] |= 0b100;
+        // FNV-1a 64 over all but the sum, as the record's layout says.
+        let sum = (bytes[..fault::LEN - 8].iter()).fold(0xcbf2_9ce4_8422_2325, |h: u64, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        bytes[fault::LEN - 8..].copy_from_slice(&sum.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let refused = fault_record(dir.path()).err().expect("refused");
+        assert_eq!(refused.code, crate::exit::REFUSED, "{}", refused.message);
+        // The message names the file, which an operator may delete.
+        let named = path.display().to_string();
+        assert!(refused.message.contains(&named), "{}", refused.message);
     }
 
     // A tick the catch skipped reaches the decider marked skipped, so it

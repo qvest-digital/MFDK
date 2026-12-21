@@ -287,7 +287,8 @@ it, so the heads keep moving while the function's thread is elsewhere.
 `next_tick` still hands that tick out, late, and `process` computes it
 into scratch. When the clock thread claimed one output first, the step
 withholds the tick on the outputs it claimed before it releases them.
-A panic in `process` withholds the tick and ends the run with a fault.
+A panic in `process` withholds the tick, is written to the fault record
+and ends the run with a fault.
 A video or data commit sleeps until the tick is committed or withheld.
 
 In a lane whose outputs are all audio the clock thread is the commit

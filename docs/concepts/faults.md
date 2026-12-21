@@ -35,8 +35,9 @@ mfdk-describe refuses to build with `panic = "abort"`, which CI checks.
 The offline harness and golden mode take a panic in `reduce` as a fault
 too: the run ends with `Error::Fault`, naming the command's index
 ([Golden rows](goldens.md#golden-mode)). The replay thread of a join
-catches a panic in `process` and halts the copy's commands at that
-tick, as the decider halts the set's for a panic on the tick thread
+catches a fault in `reduce`, `derive` or `process` of its copy, and
+fails the join attempt at that tick: the set may not share the fault,
+so the next attempt takes a core past it
 ([Joins](joins.md#the-replay-thread-and-the-hand-off)).
 
 ## The fault record
@@ -45,14 +46,26 @@ A fault that kills the process on a thread that holds a slot of the
 record is recorded before the process exits, in a file a container
 restart keeps (`mfdk_rt::fault::Record`). Every thread that runs the
 function's code records its crashes: it arms a slot once and enters each
-call on it. The start thread enters the first `derive` of the loaded
-state. The reducer thread enters each `reduce` and subsequent `derive`
-of a replica or singleton. A hard-rt tick thread enters each `process`.
+call on it. No other thread holds a slot.
 
 The first `derive` runs before the start tick is chosen. Its record
 names the loaded state's boundary and last command, with no commands
 applied by the call. A restart with any fault on file skips this call
 so the reducer can halt on the record before deriving again.
+
+| Thread | Of | Calls entered |
+|---|---|---|
+| start thread | a replica or a singleton | first `derive` of the loaded state |
+| reducer thread | a replica or a singleton | `reduce`, `derive` |
+| tick thread | a hard-rt domain | `process` |
+| pull thread | a soft-rt pull domain | each `PullTick::run` call, the function's work on a tick |
+| replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process`, each flagged `replay` |
+
+A panic `PullTick::run` catches is written to the record before the
+host exits, as a fatal signal is, so a restart halts there; a failed
+write is said once on stderr. Code on the pull thread outside `run`, its
+set-up and the code between ticks among it, and threads a function or a
+library starts are not recorded.
 
 The caller takes these steps:
 
@@ -161,17 +174,23 @@ comparing it would drop a notification the process armed.
 
 A record holds the cause (a panic, a signal by number, or a stack
 overflow) and the call, if one was entered: the stage, the tick, the
-last command applied before the tick, and the commands applied in it,
-the first 64 by id and their count. The write is one `pwritev` and one
-`ftruncate`, with no lock and no allocation; a call's write waits only
-for a write of no call under way, and lands after it. A thread holds one
-slot; arming a second one fails. A record that is empty, cut short or
-fails its checksum reads as none.
+last command applied before the tick, the commands applied in it, the
+first 64 by id and their count, and whether a replay thread entered it.
+The write is one `pwritev` and one `ftruncate`, with no lock and no
+allocation; a call's write waits only for a write of no call under way,
+and lands after it. A thread holds one slot; arming a second one fails.
+A record that is empty, cut short or fails its checksum reads as none.
 
 `Recorded::halts` gives the tick a replica restarting with a record
 halts at: the faulted call's tick, when the command its state applied
 last before that tick is the one the call names (see below). A fault of
-no call halts nothing. `Record::clear` empties the record.
+no call, or of a call a replay thread entered, halts nothing. `Record::clear` empties the record.
+The record carries its format, `fault::FORMAT`. A start that finds a
+sound record of another format, or with a flag bit the build does not
+know, exits 78: a build reads only its own. The message names the file,
+`<store>/fault`. After a rollback to a build that refuses it, deleting the
+file clears the refusal, at the cost of the halt it may record: the
+restart runs the faulted tick again.
 
 ## Halting on a fault
 
@@ -200,6 +219,34 @@ Recorded::halts(Commands::last()) names the tick
      the tick is reduced to first, then halted on
 otherwise -> no halt: the state differs from the one that faulted
 ```
+
+A crash on a class-3 joiner's replay thread is the joiner's own: the set
+ran that call, or voided a crash it shared. Its record halts nothing, the
+joiner's live reducer included. The next join attempt asks for a core
+past the record's tick (`class3::core_request`), so its copy starts after
+that tick, does not run the call again, and takes its halts from the log
+and the core, as its donor does. A fault the replay thread catches, in
+`reduce`, `derive` or `process`, fails the attempt the same
+way (`join::Failed::Fault`). Where the set shared the fault, its donors
+halt there, so the core past it carries the set's outcome:
+
+```text
+replay thread dies in a call for tick k -> record: the call at k, replay
+restart -> Recorded::halts is None: nothing halts
+replay thread catches a fault at tick k -> the attempt fails: Fault { at: k }
+next attempt -> CoreRequest { horizon: max(the seed's, k + 1) }
+             -> the core covers tick k, the copy replays from the tick after
+```
+
+Each attempt a caught fault fails logs `replica.replay_fault` at warn,
+with the stage and the tick
+([Observability](../reference/observability.md)). The fault is in the
+function's own code: report it to the function's authors. If every
+joiner logs it, roll the function back to a version that joins. At N = 3
+and 2 + W the roll gate refuses that rollback while the joiners are down,
+since taking an up voter leaves no majority up, so the rollback sets
+`mfdk.rollGate.skipOnce` to the chart version it rolls to
+([Roll gate](../reference/chart.md#roll-gate)).
 
 The record names the command applied last before the faulted tick: the
 reducer captures `Commands::last()` before it takes each tick's
