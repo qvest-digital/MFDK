@@ -19,40 +19,28 @@ const USAGE: &str = "usage: mfdk bless [--arch host|all] [--dry-run] [--prune] \
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.split_first() {
-        Some((verb, rest)) if verb == "bless" => match bless::Options::parse(rest) {
-            Ok(options) => bless::run(&options),
-            Err(e) => {
-                eprintln!("{e}\n{USAGE}");
-                ExitCode::from(2)
-            }
-        },
-        Some((verb, rest)) if verb == "check" => match check::Options::parse(rest) {
-            Ok(options) => check::run(&options),
-            Err(e) => {
-                eprintln!("{e}\n{USAGE}");
-                ExitCode::from(2)
-            }
-        },
-        Some((verb, rest)) if verb == "new" => match new::Options::parse(rest) {
-            Ok(options) => new::run(&options),
-            Err(e) => {
-                eprintln!("{e}\n{USAGE}");
-                ExitCode::from(2)
-            }
-        },
-        Some((verb, rest)) if verb == "skills" => match skills::Options::parse(rest) {
-            Ok(options) => skills::run(&options),
-            Err(e) => {
-                eprintln!("{e}\n{USAGE}");
-                ExitCode::from(2)
-            }
-        },
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
+    let Some((verb, rest)) = args.split_first() else {
+        return usage(USAGE);
+    };
+    match verb.as_str() {
+        "bless" => run(bless::Options::parse(rest), bless::run),
+        "check" => run(check::Options::parse(rest), check::run),
+        "new" => run(new::Options::parse(rest), new::run),
+        "skills" => run(skills::Options::parse(rest), skills::run),
+        _ => usage(USAGE),
     }
+}
+
+fn run<O>(options: Result<O, String>, verb: fn(&O) -> ExitCode) -> ExitCode {
+    match options {
+        Ok(options) => verb(&options),
+        Err(e) => usage(&format!("{e}\n{USAGE}")),
+    }
+}
+
+fn usage(text: &str) -> ExitCode {
+    eprintln!("{text}");
+    ExitCode::from(2)
 }
 
 fn option_value(arg: &str, args: &mut std::slice::Iter<'_, String>) -> Result<String, String> {
