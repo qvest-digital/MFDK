@@ -6,10 +6,12 @@ const net = require("node:net");
 const fs = require("node:fs");
 const { chromium } = require("playwright");
 
-let httpPort, wsPort, connection, refuse = false, hold = false, held;
+let csp, httpPort, wsPort, connection, refuse = false, hold = false, held;
 let sessions = 0, drops = 0, upgrades = 0, descriptions = 0, pongs = 0;
 const closes = [];
 const server = http.createServer((req, res) => {
+    // The policy a function's own UI is served under by default.
+    res.setHeader("Content-Security-Policy", csp);
     if (req.url === "/" || req.url.startsWith("/auth/login")) {
         res.setHeader("Content-Type", "text/html");
         return res.end("<button>Jam</button>");
@@ -77,7 +79,8 @@ server.on("upgrade", (req, socket, head) => {
     });
 });
 
-async function test({ ports, cookie }, origin) {
+async function test({ ports, cookie, csp: policy }, origin) {
+    csp = policy;
     httpPort = wsPort = ports[0];
     const browser = await chromium.launch();
     try {

@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 10
+#define MFDK_ABI_MINOR 11
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -321,6 +321,11 @@ mfdk_status mfdk_d_domain(mfdk_describer* d, const mfdk_domain_desc* domain);
  * the clock by up to max_ms, at least 1; a booking sets how far with its
  * timing key aheadMs. From minor 5. */
 mfdk_status mfdk_d_domain_ahead_ms(mfdk_describer* d, const char* domain, uint32_t max_ms);
+/* The function's web UI, the files of the image's directory dir, served at /
+ * on the API's listener under the Content-Security-Policy csp; NULL is
+ * "default-src 'self'; frame-ancestors 'self'; base-uri 'self'". From
+ * minor 11. */
+mfdk_status mfdk_d_ui(mfdk_describer* d, const char* dir, const char* csp);
 mfdk_status mfdk_d_input(mfdk_describer* d, const mfdk_input_desc* input, mfdk_port* out);
 mfdk_status mfdk_d_output(mfdk_describer* d, const mfdk_output_desc* output, mfdk_port* out);
 mfdk_status mfdk_d_parameters(mfdk_describer* d, const mfdk_field* fields, uint32_t n, size_t size);

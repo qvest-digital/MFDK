@@ -67,6 +67,8 @@ pub struct Start<'a> {
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,
     pub authenticate: mfdk_api::Authenticate,
+    /// The function's own UI, with its policy.
+    pub ui: Option<(mfdk_describe::describe::Ui, Option<String>)>,
     /// What the API's view holds beside the state.
     pub fixed: Fixed,
 }
@@ -249,6 +251,7 @@ impl Single {
         let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
         let name = component["name"].as_str().unwrap_or_default();
         let api = mfdk_api::Api::new(descriptor, name, &digest, start.authenticate.clone())
+            .and_then(|api| api.with_ui(start.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
             .map_err(Exit::refused)?;
         let types = descriptor["types"].as_object().cloned().unwrap_or_default();
         let served = api::Served::new(

@@ -9,7 +9,7 @@
 
 use mfdk::{
     ApplyCtx, Component, Describe, Domain, Envelope, EnvelopeWriter, Event, Exec, Fill, Identity,
-    In, Mode, Out, Outcome, Profile, Rate, Rational, Read, Reject, Tick,
+    In, Mode, Out, Outcome, Profile, Rate, Rational, Read, Reject, Tick, Ui,
 };
 
 const TICK: Domain = Domain::new("tick");
@@ -52,6 +52,11 @@ impl Component for Tally {
     fn describe(d: &mut Describe) {
         d.profile(Profile::per_booking(Mode::Lockstep).witness())
             .replicas(3, 3..=7);
+        // A page of links needs no script, style or image.
+        d.ui(
+            Ui::embedded(mfdk::include_ui!("web")),
+            Some("default-src 'none'; frame-ancestors 'self'; base-uri 'none'"),
+        );
         d.domain(TICK)
             .rate(Rate::param(Config::GRAIN_RATE))
             .execution(Exec::SoftRtPull)

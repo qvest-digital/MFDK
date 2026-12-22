@@ -8,7 +8,7 @@ use mfdk::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
     Extension, Fill, FlowDef, Function, Geometry, Identity, In, InFamily, InputFlows, Margin,
     MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Rational, Refuse, Role,
-    Scalar, State, StateClass, TelemetryType, UiBundle, Video,
+    Scalar, State, StateClass, TelemetryType, Ui, Video,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1240,7 +1240,10 @@ component!(
             .metric("frames", MetricKind::Counter)
             .log_event("jam", &["frames"])
             .targets(40, 200)
-            .ui(UiBundle::Embedded, Some("default-src 'self'"))
+            .ui(
+                Ui::embedded(mfdk::include_ui!("tests/web")),
+                Some("default-src 'self'"),
+            )
             .platforms(&[Platform::LinuxAmd64], "one build")
             .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
             .device(
@@ -1823,4 +1826,14 @@ fn bless_comes_from_the_environment() {
     for line in figures {
         assert!(text.contains(&line), "no {line} in:\n{text}");
     }
+}
+
+// The table holds every file of the directory by its path below it, but
+// the dot files, such as the `.env` a build leaves beside them.
+#[test]
+fn include_ui_embeds_the_directorys_files() {
+    let files = mfdk::include_ui!("tests/web");
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["assets/app-B4xRk2Qz.js", "index.html"]);
+    assert_eq!(files[1].1, include_bytes!("web/index.html"));
 }

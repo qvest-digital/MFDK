@@ -1092,6 +1092,7 @@ where
             default_floor,
         })
     };
+    let ui = start::ui::<F>();
     let replica = match &booking.replica {
         Some(r) => {
             // Until the log gives one, where this start does not
@@ -1111,6 +1112,7 @@ where
                 ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
+                ui: ui.clone(),
                 fixed: fixed(&booking),
                 timings: {
                     // Schedule::new refuses the overflow.
@@ -1251,6 +1253,7 @@ where
                 config_hash: booking.config_hash,
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
+                ui,
                 fixed: fixed(&booking),
             };
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();

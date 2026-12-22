@@ -2200,11 +2200,25 @@ impl PartialEq for Extension {
 
 impl Eq for Extension {}
 
-/// Where the function's static UI bundle comes from.
+/// The function's own web UI, served at `/` on the API's listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UiBundle {
-    Embedded,
+pub enum Ui {
+    /// Files in the binary, each by its path.
+    Embedded(&'static [(&'static str, &'static [u8])]),
+    /// A directory of the image, read once at start.
     Dir(String),
+}
+
+impl Ui {
+    /// The files `mfdk::include_ui!` reads when the function is built.
+    pub fn embedded(files: &'static [(&'static str, &'static [u8])]) -> Ui {
+        Ui::Embedded(files)
+    }
+
+    /// The files of the directory `path`, read once as the function starts.
+    pub fn dir(path: impl Into<String>) -> Ui {
+        Ui::Dir(path.into())
+    }
 }
 
 /// The most integer fields a log event carries.
@@ -2383,7 +2397,7 @@ pub struct Describe {
     series_budget: Option<u32>,
     log_events: Vec<(String, Vec<String>)>,
     targets: Option<(u32, u32)>,
-    ui: Option<(UiBundle, Option<String>)>,
+    ui: Option<(Ui, Option<String>)>,
     telemetry: Vec<TelemetryDecl>,
     platforms: Option<(Vec<Platform>, String)>,
     cpu_baselines: Vec<(Platform, String, String)>,
@@ -2550,10 +2564,17 @@ impl Describe {
         self
     }
 
-    /// The static UI bundle and its Content-Security-Policy.
-    pub fn ui(&mut self, bundle: UiBundle, csp: Option<&str>) -> &mut Self {
-        self.ui = Some((bundle, csp.map(str::to_owned)));
+    /// The function's web UI and its Content-Security-Policy, `None` for
+    /// `default-src 'self'; frame-ancestors 'self'; base-uri 'self'`. One
+    /// declared replaces that whole.
+    pub fn ui(&mut self, ui: Ui, csp: Option<&str>) -> &mut Self {
+        self.ui = Some((ui, csp.map(str::to_owned)));
         self
+    }
+
+    /// The UI declared, with its policy.
+    pub fn declared_ui(&self) -> Option<(&Ui, Option<&str>)> {
+        self.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))
     }
 
     /// A telemetry topic and its value type.
@@ -2837,8 +2858,8 @@ impl Describe {
         }
         if let Some((bundle, csp)) = &self.ui {
             let mut ui = match bundle {
-                UiBundle::Embedded => json!({"bundle": "embedded"}),
-                UiBundle::Dir(dir) => {
+                Ui::Embedded(_) => json!({"bundle": "embedded"}),
+                Ui::Dir(dir) => {
                     name("/ui/dir", dir)?;
                     json!({"bundle": "dir", "dir": dir})
                 }
@@ -3643,7 +3664,7 @@ mod tests {
             .series_budget(40)
             .log_event("jam", &["frames"])
             .targets(40, 200)
-            .ui(UiBundle::Dir("/srv/ui".into()), Some("default-src 'self'"))
+            .ui(Ui::dir("/srv/ui"), Some("default-src 'self'"))
             .platforms(&[Platform::LinuxArm64], "an arm64-only device stack")
             .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
             .extension(Extension::new("ext"))
@@ -3944,7 +3965,7 @@ mod tests {
             ),
             (
                 |d| {
-                    d.ui(UiBundle::Dir(String::new()), None);
+                    d.ui(Ui::dir(""), None);
                 },
                 "/ui/dir",
             ),

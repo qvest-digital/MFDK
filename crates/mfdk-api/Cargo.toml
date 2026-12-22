@@ -30,5 +30,6 @@ webpki-roots = "1"
 # The file descriptor limit of the accept test.
 libc = "0.2.191"
 rcgen = "0.14"
+tempfile = "3"
 hyper = { version = "1.13", features = ["client", "http1", "http2"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }

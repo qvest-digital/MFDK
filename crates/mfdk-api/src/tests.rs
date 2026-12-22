@@ -190,10 +190,11 @@ fn an_unknown_command_or_a_body_that_is_no_json_is_refused() {
 #[test]
 fn describe_carries_each_command_with_its_argument_schema() {
     let api = api();
-    assert_eq!(api.describe["api"], "mfdk-control/1");
-    assert_eq!(api.describe["descriptor"], "sha256:00");
+    let describe: Value = serde_json::from_slice(&api.documents[2]).unwrap();
+    assert_eq!(describe["api"], "mfdk-control/1");
+    assert_eq!(describe["descriptor"], "sha256:00");
     for (name, entry) in commands() {
-        let d = &api.describe["commands"][&name];
+        let d = &describe["commands"][&name];
         assert_eq!(d["digest"], entry["digest"]);
         assert_eq!(d["schema"]["type"], "object", "{name}");
     }

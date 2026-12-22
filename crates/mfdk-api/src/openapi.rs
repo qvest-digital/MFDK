@@ -23,6 +23,9 @@ pub const STATUSES: &[&str] = &[
     "voided",
 ];
 
+/// How a [`Cursor`](crate::Cursor) is written.
+pub(crate) const CURSOR_PATTERN: &str = "^[0-9a-f]{48}$";
+
 /// The problems every read can answer with.
 const READ: [&str; 2] = ["unauthenticated", "forbidden"];
 
@@ -104,6 +107,59 @@ fn json_response(description: &str) -> Value {
     json!({
         "description": description,
         "content": {"application/json": {"schema": {"type": "object"}}},
+    })
+}
+
+/// The answer of `GET /api/v1/state`: the view, its cursor and the tick
+/// boundary it was recorded at.
+fn state(
+    descriptor: &Value,
+    component: &Value,
+    types: &Map<String, Value>,
+) -> Result<Value, String> {
+    let read = |vocabulary: &Value, what: &str| {
+        let ty = from_vocabulary(vocabulary, types).map_err(|e| format!("{what}: {e}"))?;
+        ty.view_schema().map_err(|e| format!("{what}: {e}"))
+    };
+    let state = read(&component["state"]["type"], "state")?;
+    let config: Map<String, Value> = (descriptor["parameters"].as_object().into_iter().flatten())
+        .filter(|(_, p)| p["change"] != "roll")
+        .map(|(name, p)| (name.clone(), p.clone()))
+        .collect();
+    let config = read(&json!({"struct": config}), "parameters")?;
+    Ok(closed(json!({
+        "cursor": {"type": "string", "pattern": CURSOR_PATTERN},
+        "asOf": {"type": "string", "pattern": TIME_PATTERN},
+        "view": closed(json!({
+            "state": {"anyOf": [state, {"type": "null"}]},
+            "config": config,
+            "io": closed(json!({
+                "inputs": {"type": "object", "additionalProperties": closed(json!({
+                    "liveness": {"enum": ["live", "lost"]},
+                    "fill": {"type": ["string", "null"]},
+                }))},
+                "outputs": {"type": "object", "additionalProperties": closed(json!({
+                    "enabled": {"type": "boolean"},
+                }))},
+            })),
+        })),
+    })))
+}
+
+/// The schema of an object that holds every one of `properties` and no
+/// other member.
+pub(crate) fn closed(properties: Value) -> Value {
+    let required: Vec<&String> = properties
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k)
+        .collect();
+    json!({
+        "type": "object",
+        "required": required,
+        "properties": properties,
+        "additionalProperties": false,
     })
 }
 
@@ -234,8 +290,10 @@ pub fn document(
         &["malformed", "not_applied"],
     );
     state["get"]["parameters"] = json!([
-        {"name": "min_cursor", "in": "query", "schema": {"type": "string", "pattern": "^[0-9a-f]{48}$"}},
+        {"name": "min_cursor", "in": "query", "schema": {"type": "string", "pattern": CURSOR_PATTERN}},
     ]);
+    state["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"$ref": "#/components/schemas/State"});
     paths.insert("/api/v1/state".into(), state);
     paths.insert("/api/v1/time".into(), read("The clock and the floor", &[]));
     paths.insert(
@@ -244,6 +302,10 @@ pub fn document(
     );
     paths.insert("/api/v1/describe".into(), read("The commands", &[]));
     paths.insert("/api/v1/openapi.json".into(), read("This document", &[]));
+    paths.insert(
+        "/api/v1/asyncapi.json".into(),
+        read("The AsyncAPI document of the view stream", &[]),
+    );
     let document = json!({
         "openapi": "3.1.0",
         "info": {
@@ -252,6 +314,7 @@ pub fn document(
         },
         "paths": paths,
         "components": {"schemas": {
+            "State": self::state(descriptor, component, &types)?,
             "Problem": {
                 "type": "object",
                 "properties": {

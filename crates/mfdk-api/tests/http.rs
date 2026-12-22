@@ -18,6 +18,7 @@ use mfdk_api::{
     Admission, Api, Backend, CONNECTIONS, Cursor, Delta, IN_FLIGHT, Pending, Problem, Record,
     STREAMS, Status, TIMEOUT, serve,
 };
+use mfdk_describe::describe::Ui;
 use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Request, Requested};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -46,6 +47,44 @@ struct Fake {
     admitted: tokio::sync::watch::Sender<u64>,
     /// Records of commands no longer pending, by id.
     settled: Mutex<Vec<Record>>,
+}
+
+/// The view of the timecode example at its defaults, before a command.
+fn view() -> Value {
+    json!({
+        "state": {"at": 0, "mode": 0, "tc_frames": 0, "user_bits": 0},
+        "config": {
+            "drop_frame": false,
+            "grain_rate": {"numerator": 50, "denominator": 1},
+            "tai_utc_s": 37,
+            "utc_offset_s": 0,
+        },
+        "io": {"inputs": {}, "outputs": {"timecode": {"enabled": true}}},
+    })
+}
+
+/// The messages `side`, `client` or `replica`, sends by the AsyncAPI
+/// document the API serves for the timecode example.
+fn messages(side: &str) -> jsonschema::Validator {
+    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(mfdk_api::Off)).unwrap();
+    let document = api.asyncapi();
+    let all = document["components"]["messages"].as_object().unwrap();
+    let of = all.iter().filter(|(k, _)| k.starts_with(side));
+    let payloads: Vec<&Value> = of.map(|(_, m)| &m["payload"]).collect();
+    assert!(payloads.len() > 4);
+    let schema = json!({"oneOf": payloads, "components": document["components"]});
+    jsonschema::draft7::new(&schema).unwrap()
+}
+
+/// Fails unless `message` is one the document lets `side` send.
+fn documented(side: &str, message: &Value) {
+    static REPLICA: std::sync::LazyLock<jsonschema::Validator> =
+        std::sync::LazyLock::new(|| messages("replica"));
+    static CLIENT: std::sync::LazyLock<jsonschema::Validator> =
+        std::sync::LazyLock::new(|| messages("client"));
+    let of = if side == "client" { &CLIENT } else { &REPLICA };
+    assert!(of.is_valid(message), "{side}: undocumented {message}");
 }
 
 fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
@@ -120,7 +159,7 @@ impl Backend for Fake {
         if min_cursor.is_some_and(|c| c.at == u64::MAX) {
             return Err(Problem::new("not_applied"));
         }
-        Ok(json!({"cursor": CURSOR, "view": {}}))
+        Ok(json!({"cursor": CURSOR, "asOf": "1:0", "view": view()}))
     }
 
     fn since(&self, cursor: &Cursor) -> Option<Vec<Delta>> {
@@ -154,7 +193,10 @@ impl Backend for Fake {
 
     fn status(&self) -> Value {
         let leaving = self.leaving.load(Ordering::Relaxed);
-        json!({"replica": 1, "leader": true, "halted": false, "leaving": leaving})
+        json!({
+            "replica": 1, "contact": "ok", "leader": true, "halted": false,
+            "commands": "available", "leaving": leaving,
+        })
     }
 
     fn time(&self) -> Value {
@@ -409,6 +451,7 @@ async fn records_cancels_and_reads_have_their_routes() {
         ("/api/v1/replicas", "leader"),
         ("/api/v1/describe", "commands"),
         ("/api/v1/openapi.json", "paths"),
+        ("/api/v1/asyncapi.json", "channels"),
     ] {
         let r = call(&addr, "GET", path, &[], "").await;
         assert!(
@@ -751,7 +794,11 @@ async fn received(ws: &mut Ws) -> Value {
     loop {
         let message = tokio::time::timeout(DEADLINE, ws.next()).await.unwrap();
         match message {
-            Some(Ok(Message::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(Message::Text(t))) => {
+                let message = serde_json::from_str(&t).unwrap();
+                documented("replica", &message);
+                return message;
+            }
             Some(Ok(Message::Close(frame))) => {
                 let code = frame.map(|f| u16::from(f.code));
                 return json!({"close": code});
@@ -760,6 +807,259 @@ async fn received(ws: &mut Ws) -> Value {
             other => panic!("the stream ended: {other:?}"),
         }
     }
+}
+
+// The document takes the client messages the stream takes, and none it
+// closes or answers malformed: an unknown command, a second version, a
+// topic not offered, a call without its key.
+#[test]
+fn the_document_describes_what_a_client_sends() {
+    let id = "01".repeat(16);
+    for message in [
+        json!({"type": "hello", "v": 1}),
+        json!({"type": "hello", "v": 1, "resume": CURSOR, "topics": ["view", "pending"]}),
+        json!({"type": "command", "id": "k", "name": "jam", "args": {"tc_frames": 1}}),
+        json!({"type": "command", "id": "k", "name": "time_of_day", "args": {}, "late": "reject"}),
+        json!({"type": "cancel", "id": "k", "target": id}),
+        json!({"type": "ping", "t": "any"}),
+        json!({"type": "pong", "t": 3}),
+    ] {
+        documented("client", &message);
+    }
+    let client = messages("client");
+    for message in [
+        json!({"type": "hello", "v": 2}),
+        json!({"type": "hello", "v": 1, "topics": ["other"]}),
+        json!({"type": "command", "id": "k", "name": "other", "args": {}}),
+        json!({"type": "command", "id": "k", "name": "jam", "args": {}}),
+        json!({"type": "command", "name": "jam", "args": {"tc_frames": 1}}),
+        json!({"type": "cancel", "id": "", "target": id}),
+        json!({"type": "other"}),
+    ] {
+        assert!(!client.is_valid(&message), "{message}");
+    }
+}
+
+/// How much this process grows, in bytes, while one HTTP/2 connection
+/// leaves the answers of 200 requests for `path` unread.
+async fn growth(addr: &str, path: &str) -> u64 {
+    use hyper_util::rt::TokioExecutor;
+    let resident = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            * 1024
+    };
+    let stream = TcpStream::connect(addr).await.unwrap();
+    // The client's own windows stay small beside what is measured.
+    let (mut send, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535)
+        .handshake::<_, Full<Bytes>>(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let before = resident();
+    let mut unread = vec![];
+    for _ in 0..200 {
+        let uri = format!("http://{addr}{path}");
+        let req = HttpRequest::get(uri).body(Full::default()).unwrap();
+        let answer = send.send_request(req).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        unread.push(answer);
+    }
+    let grown = resident().saturating_sub(before);
+    println!("{path}: {grown} bytes");
+    grown
+}
+
+// An answer to HEAD is the headers of the GET alone, a refusal's too: an
+// HTTP/2 client resets a stream that sends a body.
+#[tokio::test]
+async fn head_over_http_2_answers_the_length_without_a_body() {
+    let addr = with_ui(Ui::embedded(&[("index.html", b"the page")]), None).await;
+    let stream = TcpStream::connect(&addr).await.unwrap();
+    let executor = hyper_util::rt::TokioExecutor::new();
+    let (mut send, conn) = hyper::client::conn::http2::handshake(executor, TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    for (path, status, length) in [("/", 200, Some("8")), ("/none.js", 404, None)] {
+        let req = HttpRequest::head(format!("http://{addr}{path}"));
+        let req = req.body(Full::<Bytes>::default()).unwrap();
+        let answer = send.send_request(req).await.unwrap();
+        assert_eq!(answer.status().as_u16(), status, "{path}");
+        let given = answer.headers()["content-length"].to_str().unwrap();
+        assert!(length.is_none_or(|l| l == given), "{path}: {given}");
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.is_empty(), "{path}");
+    }
+}
+
+// A client that has not signed in takes none of what it asked for: the
+// answers share the file's bytes, whose copies would be 400 MiB here.
+#[tokio::test]
+async fn unread_answers_of_a_ui_hold_no_copy_of_the_file() {
+    static SCRIPT: [u8; 2 << 20] = [b' '; 2 << 20];
+    static FILES: [(&str, &[u8]); 2] = [("index.html", b""), ("app.js", &SCRIPT)];
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "").unwrap();
+    std::fs::write(dir.path().join("app.js"), &SCRIPT[..]).unwrap();
+    for ui in [Ui::dir(dir.path().to_str().unwrap()), Ui::embedded(&FILES)] {
+        let addr = with_ui(ui, None).await;
+        assert!(growth(&addr, "/app.js").await < 100 << 20);
+    }
+    let (addr, _) = start(Fake::default()).await;
+    assert!(growth(&addr, "/api/v1/asyncapi.json").await < 100 << 20);
+}
+
+/// The timecode example's API with `ui` on a listener of its own.
+async fn with_ui(ui: Ui, csp: Option<&str>) -> String {
+    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    // Nobody is established: the page loads before its user signs in.
+    let nobody = Arc::new(|_: &hyper::HeaderMap| None);
+    let api = Api::new(&descriptor, "tcgen", "sha256:00", nobody).unwrap();
+    let api = api.with_ui(Some((&ui, csp))).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(listener, Arc::new(api), Arc::new(Fake::default())));
+    addr
+}
+
+fn header<'a>(r: &'a Reply, name: &str) -> &'a str {
+    r.headers.get(name).map_or("", |v| v.to_str().unwrap())
+}
+
+// The UI takes every path but the API's and the sign-in's: its files with
+// their type, the page for a path that names none, and nothing for an
+// asset it does not hold. Only a hashed name is cached for good; the page
+// is revalidated by its tag.
+#[tokio::test]
+async fn a_ui_is_served_beside_the_api() {
+    let ui = Ui::embedded(&[
+        ("index.html", b"\"page\""),
+        ("assets/app-B4xRk2Qz.js", b"\"script\""),
+        ("a b+c.json", b"\"data\""),
+    ]);
+    let addr = with_ui(ui, None).await;
+    let html = "text/html; charset=utf-8";
+    let script = "text/javascript; charset=utf-8";
+    let forever = "public, max-age=31536000, immutable";
+    for (path, body, kind, cache) in [
+        ("/", "page", html, "no-cache"),
+        ("/index.html?v=1", "page", html, "no-cache"),
+        ("/inputs/3", "page", html, "no-cache"),
+        ("/apiary", "page", html, "no-cache"),
+        ("/assets/app-B4xRk2Qz.js", "script", script, forever),
+        ("/a%20b+c.json", "data", "application/json", "no-cache"),
+    ] {
+        let r = call(&addr, "GET", path, &[], "").await;
+        assert_eq!(
+            (r.status, &r.body),
+            (StatusCode::OK, &json!(body)),
+            "{path}"
+        );
+        assert_eq!(header(&r, "content-type"), kind, "{path}");
+        assert_eq!(header(&r, "cache-control"), cache, "{path}");
+        assert_eq!(header(&r, "content-security-policy"), mfdk_api::ui::CSP);
+        assert_eq!(header(&r, "x-content-type-options"), "nosniff");
+    }
+    for (path, status) in [
+        ("/assets/app-00000000.js", 404),
+        ("/api", 404),
+        ("/api/v2/state", 404),
+        ("/auth", 404),
+        ("/auth/login", 404),
+        ("/%61pi/v1/state", 404),
+        ("/api%2fv1/state", 404),
+        ("//api/v1/state", 404),
+        ("/%61uth/login", 404),
+        ("/api/v1/state", 401),
+        ("/%zz", 400),
+    ] {
+        let r = call(&addr, "GET", path, &[], "").await;
+        assert_eq!(r.status.as_u16(), status, "{path}");
+        assert!(r.body["code"].is_string(), "{path}");
+    }
+    let r = call(&addr, "POST", "/", &[], "").await;
+    assert_eq!((r.status.as_u16(), header(&r, "allow")), (405, "GET, HEAD"));
+    let r = call(&addr, "HEAD", "/", &[], "").await;
+    assert_eq!(
+        (r.status.as_u16(), header(&r, "content-length")),
+        (200, "6")
+    );
+    // A proxy that compresses marks the tag weak.
+    let known = format!("\"other\", W/{}", header(&r, "etag"));
+    let r = call(&addr, "GET", "/", &[("if-none-match", &known)], "").await;
+    assert_eq!((r.status.as_u16(), &r.body), (304, &Value::Null));
+    assert_eq!(header(&r, "content-security-policy"), mfdk_api::ui::CSP);
+}
+
+// A directory serves what is below it and nothing else, by whatever way a
+// path leaves it, and a symlink within it, as a mounted volume has. The
+// declared policy replaces the default.
+#[tokio::test]
+async fn a_ui_directory_serves_nothing_outside_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ui");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let write = |path: &str, body: &str| std::fs::write(tmp.path().join(path), body).unwrap();
+    write("secret.txt", "\"secret\"");
+    write("ui/data/index.html", "\"page\"");
+    write("ui/data/a.txt", "\"a\"");
+    let link = |to: &str, from: &str| std::os::unix::fs::symlink(to, dir.join(from)).unwrap();
+    link("data/index.html", "index.html");
+    link("../secret.txt", "out.txt");
+    link("..", "up");
+    // As a mounted volume links them, and a link back up, which ends.
+    link("data", "linked");
+    link("../data", "data/again");
+    write("ui/.env", "\"secret\"");
+    let ui = || Ui::dir(dir.to_str().unwrap());
+    let addr = with_ui(ui(), Some("default-src 'none'")).await;
+    let r = call(&addr, "GET", "/", &[], "").await;
+    assert_eq!(r.body, "page");
+    assert_eq!(header(&r, "content-security-policy"), "default-src 'none'");
+    assert_eq!(call(&addr, "GET", "/data/a.txt", &[], "").await.body, "a");
+    assert_eq!(call(&addr, "GET", "/linked/a.txt", &[], "").await.body, "a");
+    assert_eq!(call(&addr, "GET", "/.env", &[], "").await.body, "page");
+    let absolute = format!("/{}/secret.txt", tmp.path().display());
+    for path in [
+        "/../secret.txt",
+        "/data/../../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/..%2fsecret.txt",
+        "/out.txt",
+        "/up/secret.txt",
+        &absolute,
+        "/a%00.txt",
+    ] {
+        let r = call(&addr, "GET", path, &[], "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    // Read at start, so a file gone since is still served.
+    std::fs::remove_file(dir.join("index.html")).unwrap();
+    assert_eq!(call(&addr, "GET", "/", &[], "").await.body, "page");
+    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    let start = |ui: &Ui, csp| {
+        let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(mfdk_api::Off)).unwrap();
+        api.with_ui(Some((ui, csp))).err().unwrap()
+    };
+    assert_eq!(start(&ui(), None), "ui: no index.html");
+    assert!(start(&Ui::dir("/no/ui"), None).starts_with("ui: /no/ui: No such file"));
+    let big = std::fs::File::create(dir.join("big.bin")).unwrap();
+    big.set_len(mfdk_api::ui::MAX_DIR).unwrap();
+    let refused = start(&ui(), None);
+    assert!(
+        refused.ends_with("bytes, above the limit of 33554432"),
+        "{refused}"
+    );
+    let page = Ui::embedded(&[("index.html", b"")]);
+    assert_eq!(start(&page, Some("a\nb")), "ui: the csp is no header value");
 }
 
 fn delta(at: u64, ops: Value) -> Delta {
@@ -789,7 +1089,7 @@ async fn a_stream_sends_a_snapshot_then_each_change() {
     assert_eq!(next(&mut ws).await["type"], "status");
     assert_eq!(
         next(&mut ws).await,
-        json!({"type": "snapshot", "cursor": CURSOR, "view": {}, "commands": {}})
+        json!({"type": "snapshot", "cursor": CURSOR, "asOf": "1:0", "view": view(), "commands": {}})
     );
     let op = json!([{"op": "replace", "path": "/state/v", "value": 2}]);
     *fake.deltas.lock().unwrap() = vec![delta(101, json!([])), delta(102, op.clone())];
@@ -1363,7 +1663,7 @@ async fn browser_control_stream() {
     writeln!(
         node.stdin.take().unwrap(),
         "{}",
-        json!({"ports":addresses,"cookie":cookie})
+        json!({"ports":addresses,"cookie":cookie,"csp":mfdk_api::ui::CSP})
     )
     .unwrap();
     assert!(node.wait().unwrap().success());

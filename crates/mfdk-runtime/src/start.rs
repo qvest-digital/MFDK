@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use mfdk_describe::codec;
 use mfdk_describe::declare::{AsValue, Vocabulary};
-use mfdk_describe::describe::{Component, Describe, Extension, InputFlows, Plan, check_plan};
+use mfdk_describe::describe::{Component, Describe, Extension, InputFlows, Plan, Ui, check_plan};
 use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
 use mfdk_describe::family::{Families, Members, resolve};
 use mfdk_describe::jcs;
@@ -116,6 +116,14 @@ pub fn extensions<F: Component>() -> Vec<Extension> {
     let mut d = Describe::default();
     F::describe(&mut d);
     d.extensions().to_vec()
+}
+
+/// The UI `F` declares in `describe`, with its policy.
+pub fn ui<F: Component>() -> Option<(Ui, Option<String>)> {
+    let mut d = Describe::default();
+    F::describe(&mut d);
+    let (ui, csp) = d.declared_ui()?;
+    Some((ui.clone(), csp.map(str::to_owned)))
 }
 
 /// The descriptor of `F` in its canonical bytes.

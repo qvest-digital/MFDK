@@ -1,7 +1,8 @@
-//! The OpenAPI document of each example, against its golden file under
-//! `tests/golden/` and against the JSON Schema of OpenAPI 3.1 that the
-//! OpenAPI Initiative publishes (`oas-3.1.schema.json`, its 2022-10-07
-//! release).
+//! The OpenAPI and AsyncAPI documents of each example, against their
+//! golden files under `tests/golden/` and against the JSON Schemas the
+//! two projects publish: OpenAPI 3.1's 2022-10-07 release
+//! (`oas-3.1.schema.json`) and AsyncAPI 3.0.0's, less what its `$comment`
+//! names (`asyncapi-3.0.schema.json`).
 //!
 //! `MFDK_BLESS=1 cargo test` rewrites the golden files.
 
@@ -14,8 +15,8 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Each example's name and the document its descriptor serves.
-fn documents() -> Vec<(String, Value)> {
+/// Each example's name and the API its descriptor gives.
+fn apis() -> Vec<(String, Api)> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root().join("examples")).unwrap() {
         let dir = dir.unwrap().path();
@@ -33,7 +34,7 @@ fn documents() -> Vec<(String, Value)> {
             )
             .unwrap();
             let example = dir.file_name().unwrap().to_string_lossy();
-            out.push((format!("{example}-{name}"), api.openapi().clone()));
+            out.push((format!("{example}-{name}"), api));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -41,8 +42,8 @@ fn documents() -> Vec<(String, Value)> {
     out
 }
 
-/// The examples' documents, and one of a command without a description.
-fn checked() -> Vec<(String, Value)> {
+/// The examples' APIs, and one of a command without a description.
+fn checked() -> Vec<(String, Api)> {
     let text = std::fs::read_to_string(root().join("examples/timecode/mfdk.descriptor.json"));
     let mut descriptor: Value = serde_json::from_str(&text.unwrap()).unwrap();
     let jam = descriptor["components"][0]["commands"]["jam"].as_object_mut();
@@ -54,8 +55,8 @@ fn checked() -> Vec<(String, Value)> {
         std::sync::Arc::new(|_: &hyper::HeaderMap| None),
     )
     .unwrap();
-    let mut out = documents();
-    out.push(("undocumented".into(), api.openapi().clone()));
+    let mut out = apis();
+    out.push(("undocumented".into(), api));
     out
 }
 
@@ -64,12 +65,40 @@ fn each_examples_document_is_valid_openapi_3_1() {
     let text = include_str!("oas-3.1.schema.json");
     let schema: Value = serde_json::from_str(text).unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
-    for (name, document) in checked() {
+    for (name, api) in checked() {
         let errors: Vec<String> = validator
-            .iter_errors(&document)
+            .iter_errors(api.openapi())
             .map(|e| format!("{}: {e}", e.instance_path()))
             .collect();
         assert!(errors.is_empty(), "{name}: {errors:#?}");
+    }
+}
+
+// The document is valid AsyncAPI, and each of its references, which its
+// schema does not follow, names something it holds.
+#[test]
+fn each_examples_stream_document_is_valid_asyncapi_3_0() {
+    let text = include_str!("asyncapi-3.0.schema.json");
+    let schema: Value = serde_json::from_str(text).unwrap();
+    let validator = jsonschema::draft7::new(&schema).unwrap();
+    for (name, api) in checked() {
+        let document = api.asyncapi();
+        let errors: Vec<String> = validator
+            .iter_errors(document)
+            .map(|e| format!("{}: {e}", e.instance_path()))
+            .collect();
+        assert!(errors.is_empty(), "{name}: {errors:#?}");
+        let text = document.to_string();
+        let refs: Vec<&str> = (text.split(r##""$ref":"#"##).skip(1))
+            .map(|r| r.split('"').next().unwrap())
+            .collect();
+        assert!(refs.len() > 20);
+        for r in refs {
+            assert!(document.pointer(r).is_some(), "{name}: {r}");
+        }
+        let mut broken = document.clone();
+        broken["channels"]["stream"]["adress"] = "/".into();
+        assert!(!validator.is_valid(&broken));
     }
 }
 
@@ -78,8 +107,13 @@ fn each_examples_document_matches_its_golden_file() {
     let bless = std::env::var_os("MFDK_BLESS").is_some_and(|v| v == "1");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let mut stale = Vec::new();
-    for (name, document) in documents() {
-        let path = dir.join(format!("{name}.openapi.json"));
+    for (path, document) in apis().iter().flat_map(|(name, api)| {
+        let at = |kind: &str| dir.join(format!("{name}.{kind}.json"));
+        [
+            (at("openapi"), api.openapi().clone()),
+            (at("asyncapi"), api.asyncapi().clone()),
+        ]
+    }) {
         let text = serde_json::to_string_pretty(&document).unwrap() + "\n";
         if bless {
             std::fs::create_dir_all(&dir).unwrap();

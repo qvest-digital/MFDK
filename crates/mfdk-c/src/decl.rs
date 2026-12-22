@@ -20,6 +20,7 @@ use mfdk::{
 };
 use mfdk_describe::codec::Error;
 use mfdk_describe::declare::{self, ApplyMode, Command, Effect, Late, Lock, Quantise, Timing};
+use mfdk_describe::describe::Ui;
 use mfdk_describe::vocab::{Change, Field, IntKind, Type};
 use serde_json::{Map, Value, json};
 
@@ -801,6 +802,22 @@ pub unsafe extern "C" fn mfdk_d_domain_ahead_ms(
             ));
         }
         b.describe.domain(Domain::new(name)).ahead_ms(max_ms);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_d_ui(
+    d: *mut mfdk_describer,
+    dir: *const c_char,
+    csp: *const c_char,
+) -> mfdk_status {
+    describe_call!(d, |b| {
+        // SAFETY: NULL or the caller's strings.
+        let (dir, csp) = unsafe { (text(dir, "the UI directory")?, opt_text(csp, "the csp")?) };
+        b.describe.ui(Ui::dir(dir), csp);
         Ok(())
     })
 }

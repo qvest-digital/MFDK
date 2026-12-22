@@ -1377,6 +1377,7 @@ dependencies = [
  "rcgen",
  "ring",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",

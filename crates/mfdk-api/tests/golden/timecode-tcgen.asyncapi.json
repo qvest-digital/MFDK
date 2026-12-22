@@ -1,0 +1,1332 @@
+{
+  "asyncapi": "3.0.0",
+  "channels": {
+    "stream": {
+      "address": "/api/v1/ws",
+      "bindings": {
+        "ws": {
+          "bindingVersion": "0.1.0",
+          "method": "GET"
+        }
+      },
+      "description": "The view stream, a WebSocket of JSON text messages. A client sends hello first, and holds at most 64 commands and cancels unanswered.",
+      "messages": {
+        "client.cancel": {
+          "$ref": "#/components/messages/client.cancel"
+        },
+        "client.command": {
+          "$ref": "#/components/messages/client.command"
+        },
+        "client.hello": {
+          "$ref": "#/components/messages/client.hello"
+        },
+        "client.ping": {
+          "$ref": "#/components/messages/client.ping"
+        },
+        "client.pong": {
+          "$ref": "#/components/messages/client.pong"
+        },
+        "replica.ack": {
+          "$ref": "#/components/messages/replica.ack"
+        },
+        "replica.behind": {
+          "$ref": "#/components/messages/replica.behind"
+        },
+        "replica.command": {
+          "$ref": "#/components/messages/replica.command"
+        },
+        "replica.commands": {
+          "$ref": "#/components/messages/replica.commands"
+        },
+        "replica.delta": {
+          "$ref": "#/components/messages/replica.delta"
+        },
+        "replica.pending": {
+          "$ref": "#/components/messages/replica.pending"
+        },
+        "replica.ping": {
+          "$ref": "#/components/messages/replica.ping"
+        },
+        "replica.pong": {
+          "$ref": "#/components/messages/replica.pong"
+        },
+        "replica.problem": {
+          "$ref": "#/components/messages/replica.problem"
+        },
+        "replica.resume": {
+          "$ref": "#/components/messages/replica.resume"
+        },
+        "replica.snapshot": {
+          "$ref": "#/components/messages/replica.snapshot"
+        },
+        "replica.status": {
+          "$ref": "#/components/messages/replica.status"
+        },
+        "replica.welcome": {
+          "$ref": "#/components/messages/replica.welcome"
+        }
+      }
+    }
+  },
+  "components": {
+    "messages": {
+      "client.cancel": {
+        "name": "cancel",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "target": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "type": {
+              "const": "cancel"
+            }
+          },
+          "required": [
+            "id",
+            "target",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Cancels the command target"
+      },
+      "client.command": {
+        "name": "command",
+        "payload": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "activation": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {
+                      "enum": [
+                        "activate_immediate",
+                        "activate_scheduled_absolute",
+                        "activate_scheduled_relative"
+                      ]
+                    },
+                    "requested_time": {
+                      "pattern": "^[0-9]+:[0-9]+$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                "args": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "tc_frames": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "tc_frames"
+                  ],
+                  "type": "object"
+                },
+                "expires": {
+                  "pattern": "^[0-9]+:[0-9]+$",
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "late": {
+                  "enum": [
+                    "earliest",
+                    "reject"
+                  ]
+                },
+                "name": {
+                  "const": "jam"
+                },
+                "preempt": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "command"
+                }
+              },
+              "required": [
+                "args",
+                "type",
+                "id",
+                "name"
+              ],
+              "title": "jam",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "activation": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {
+                      "enum": [
+                        "activate_immediate",
+                        "activate_scheduled_absolute",
+                        "activate_scheduled_relative"
+                      ]
+                    },
+                    "requested_time": {
+                      "pattern": "^[0-9]+:[0-9]+$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                "args": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "bits": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bits"
+                  ],
+                  "type": "object"
+                },
+                "expires": {
+                  "pattern": "^[0-9]+:[0-9]+$",
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "late": {
+                  "enum": [
+                    "earliest",
+                    "reject"
+                  ]
+                },
+                "name": {
+                  "const": "set_user_bits"
+                },
+                "preempt": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "command"
+                }
+              },
+              "required": [
+                "args",
+                "type",
+                "id",
+                "name"
+              ],
+              "title": "set_user_bits",
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "activation": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {
+                      "enum": [
+                        "activate_immediate",
+                        "activate_scheduled_absolute",
+                        "activate_scheduled_relative"
+                      ]
+                    },
+                    "requested_time": {
+                      "pattern": "^[0-9]+:[0-9]+$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                "args": {
+                  "additionalProperties": false,
+                  "properties": {},
+                  "type": "object"
+                },
+                "expires": {
+                  "pattern": "^[0-9]+:[0-9]+$",
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "late": {
+                  "enum": [
+                    "earliest",
+                    "reject"
+                  ]
+                },
+                "name": {
+                  "const": "time_of_day"
+                },
+                "preempt": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "command"
+                }
+              },
+              "required": [
+                "args",
+                "type",
+                "id",
+                "name"
+              ],
+              "title": "time_of_day",
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "A command request under the client key id"
+      },
+      "client.hello": {
+        "name": "hello",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "resume": {
+              "type": "string"
+            },
+            "topics": {
+              "items": {
+                "enum": [
+                  "view",
+                  "status",
+                  "pending"
+                ]
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "hello"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "type",
+            "v"
+          ],
+          "type": "object"
+        },
+        "summary": "The first message; topics is view and status when absent"
+      },
+      "client.ping": {
+        "name": "ping",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "t": {},
+            "type": {
+              "const": "ping"
+            }
+          },
+          "required": [
+            "t",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Answered by a pong of the same t"
+      },
+      "client.pong": {
+        "name": "pong",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "t": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "pong"
+            }
+          },
+          "required": [
+            "t",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Answers the replica's ping of the same t"
+      },
+      "replica.ack": {
+        "name": "ack",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "pattern": "^[0-9a-f]{48}$",
+              "type": "string"
+            },
+            "id": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "record": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "type": {
+              "const": "ack"
+            }
+          },
+          "required": [
+            "id",
+            "record",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "The record of the command or cancel sent under id"
+      },
+      "replica.behind": {
+        "name": "behind",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "behind"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "The view did not reach the resume cursor; closed 4002"
+      },
+      "replica.command": {
+        "name": "command",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "pattern": "^[0-9a-f]{48}$",
+              "type": "string"
+            },
+            "id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "record": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "status": {
+              "enum": [
+                "applied",
+                "unchanged",
+                "refused"
+              ]
+            },
+            "type": {
+              "const": "command"
+            }
+          },
+          "required": [
+            "id",
+            "record",
+            "status",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Topic pending: a command that applied or was refused"
+      },
+      "replica.commands": {
+        "name": "commands",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "log": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "commands"
+            }
+          },
+          "required": [
+            "enabled",
+            "log",
+            "name",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Topic view: a command enabled or not from the log index log"
+      },
+      "replica.delta": {
+        "name": "delta",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "applyAt": {
+              "pattern": "^[0-9]+:[0-9]+$",
+              "type": "string"
+            },
+            "cursor": {
+              "pattern": "^[0-9a-f]{48}$",
+              "type": "string"
+            },
+            "entries": {
+              "items": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ops": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "enum": [
+                      "add",
+                      "remove",
+                      "replace"
+                    ]
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "value": {}
+                },
+                "required": [
+                  "op",
+                  "path"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "delta"
+            }
+          },
+          "required": [
+            "applyAt",
+            "cursor",
+            "entries",
+            "ops",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Topic view: the RFC 6902 operations that make the next view"
+      },
+      "replica.pending": {
+        "name": "pending",
+        "payload": {
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "required": [
+                "add"
+              ]
+            },
+            {
+              "required": [
+                "change"
+              ]
+            },
+            {
+              "required": [
+                "remove"
+              ]
+            }
+          ],
+          "properties": {
+            "add": {
+              "additionalProperties": false,
+              "properties": {
+                "applyAt": {
+                  "pattern": "^[0-9]+:[0-9]+$",
+                  "type": "string"
+                },
+                "args": {},
+                "id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "key": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "record": {
+                  "$ref": "#/components/schemas/Record"
+                }
+              },
+              "required": [
+                "applyAt",
+                "args",
+                "id",
+                "key",
+                "name",
+                "record"
+              ],
+              "type": "object"
+            },
+            "change": {
+              "additionalProperties": false,
+              "properties": {
+                "applyAt": {
+                  "pattern": "^[0-9]+:[0-9]+$",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "key": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "applyAt",
+                "id",
+                "key"
+              ],
+              "type": "object"
+            },
+            "log": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "remove": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "log",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Topic pending: a command admitted, restamped or gone"
+      },
+      "replica.ping": {
+        "name": "ping",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "t": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "ping"
+            }
+          },
+          "required": [
+            "t",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Every 5 s; closed 4002 when the next is due unanswered"
+      },
+      "replica.pong": {
+        "name": "pong",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "t": {},
+            "type": {
+              "const": "pong"
+            }
+          },
+          "required": [
+            "t",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Answers the client's ping of the same t"
+      },
+      "replica.problem": {
+        "name": "problem",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {},
+            "problem": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "type": {
+              "const": "problem"
+            }
+          },
+          "required": [
+            "id",
+            "problem",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "The refusal of the command or cancel sent under id"
+      },
+      "replica.resume": {
+        "name": "resume",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "commands": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "enabled"
+                ],
+                "type": "object"
+              },
+              "type": "object"
+            },
+            "from": {
+              "pattern": "^[0-9a-f]{48}$",
+              "type": "string"
+            },
+            "pending": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "applyAt": {
+                    "pattern": "^[0-9]+:[0-9]+$",
+                    "type": "string"
+                  },
+                  "args": {},
+                  "id": {
+                    "pattern": "^[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "key": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "record": {
+                    "$ref": "#/components/schemas/Record"
+                  }
+                },
+                "required": [
+                  "applyAt",
+                  "args",
+                  "id",
+                  "key",
+                  "name",
+                  "record"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "resume"
+            }
+          },
+          "required": [
+            "commands",
+            "from",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Topic view: the deltas after the cursor from follow"
+      },
+      "replica.snapshot": {
+        "name": "snapshot",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "asOf": {
+              "pattern": "^[0-9]+:[0-9]+$",
+              "type": "string"
+            },
+            "commands": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "enabled"
+                ],
+                "type": "object"
+              },
+              "type": "object"
+            },
+            "cursor": {
+              "pattern": "^[0-9a-f]{48}$",
+              "type": "string"
+            },
+            "pending": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "applyAt": {
+                    "pattern": "^[0-9]+:[0-9]+$",
+                    "type": "string"
+                  },
+                  "args": {},
+                  "id": {
+                    "pattern": "^[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "key": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "record": {
+                    "$ref": "#/components/schemas/Record"
+                  }
+                },
+                "required": [
+                  "applyAt",
+                  "args",
+                  "id",
+                  "key",
+                  "name",
+                  "record"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "snapshot"
+            },
+            "view": {
+              "additionalProperties": false,
+              "properties": {
+                "config": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "drop_frame": {
+                      "description": "Drop-frame labels (29.97 and 59.94 only).",
+                      "type": "boolean"
+                    },
+                    "grain_rate": {
+                      "additionalProperties": false,
+                      "description": "Frame rate of the timecode grid.",
+                      "enum": [
+                        {
+                          "denominator": 1,
+                          "numerator": 25
+                        },
+                        {
+                          "denominator": 1001,
+                          "numerator": 30000
+                        },
+                        {
+                          "denominator": 1,
+                          "numerator": 30
+                        },
+                        {
+                          "denominator": 1,
+                          "numerator": 50
+                        },
+                        {
+                          "denominator": 1001,
+                          "numerator": 60000
+                        },
+                        {
+                          "denominator": 1,
+                          "numerator": 60
+                        }
+                      ],
+                      "properties": {
+                        "denominator": {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "numerator": {
+                          "maximum": 9007199254740991,
+                          "minimum": -9007199254740991,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "numerator",
+                        "denominator"
+                      ],
+                      "type": "object"
+                    },
+                    "tai_utc_s": {
+                      "description": "TAI minus UTC in seconds, for time-of-day mode.",
+                      "maximum": 2147483647,
+                      "minimum": -2147483648,
+                      "type": "integer"
+                    },
+                    "utc_offset_s": {
+                      "description": "Local offset from UTC in seconds, for time-of-day mode.",
+                      "maximum": 2147483647,
+                      "minimum": -2147483648,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "drop_frame",
+                    "grain_rate",
+                    "tai_utc_s",
+                    "utc_offset_s"
+                  ],
+                  "type": "object"
+                },
+                "io": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "inputs": {
+                      "additionalProperties": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "fill": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "liveness": {
+                            "enum": [
+                              "live",
+                              "lost"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "fill",
+                          "liveness"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "object"
+                    },
+                    "outputs": {
+                      "additionalProperties": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "enabled": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "enabled"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "inputs",
+                    "outputs"
+                  ],
+                  "type": "object"
+                },
+                "state": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "at": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "mode": {
+                          "maximum": 4294967295,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "tc_frames": {
+                          "maximum": 4294967295,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "user_bits": {
+                          "maximum": 4294967295,
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "mode",
+                        "tc_frames",
+                        "user_bits"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "config",
+                "io",
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "asOf",
+            "commands",
+            "cursor",
+            "type",
+            "view"
+          ],
+          "type": "object"
+        },
+        "summary": "Topic view: the whole view, when no held cursor was resumed"
+      },
+      "replica.status": {
+        "name": "status",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "commands": {
+              "enum": [
+                "available",
+                "unavailable"
+              ]
+            },
+            "contact": {
+              "enum": [
+                "ok",
+                "lost"
+              ]
+            },
+            "halted": {
+              "type": "boolean"
+            },
+            "leader": {
+              "type": "boolean"
+            },
+            "leaving": {
+              "type": "boolean"
+            },
+            "reason": {
+              "const": "no_leader"
+            },
+            "replica": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "status"
+            }
+          },
+          "required": [
+            "commands",
+            "contact",
+            "halted",
+            "leader",
+            "leaving",
+            "replica",
+            "type"
+          ],
+          "type": "object"
+        },
+        "summary": "Topic status: the replica, after welcome and on each change"
+      },
+      "replica.welcome": {
+        "name": "welcome",
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "replica": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tai": {
+              "pattern": "^[0-9]+:[0-9]+$",
+              "type": "string"
+            },
+            "type": {
+              "const": "welcome"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "replica",
+            "tai",
+            "type",
+            "v"
+          ],
+          "type": "object"
+        },
+        "summary": "Answers hello"
+      }
+    },
+    "schemas": {
+      "Problem": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "Record": {
+        "properties": {
+          "activation": {
+            "properties": {
+              "activation_time": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "type": "string"
+              },
+              "requested_time": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "cancellable_until": {
+            "pattern": "^[0-9]+:[0-9]+$",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idem": {
+            "type": "string"
+          },
+          "late_by": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "restamps": {
+            "type": "integer"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "scheduled",
+              "applied",
+              "unchanged",
+              "failed",
+              "cancelled",
+              "expired",
+              "voided"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "status",
+          "activation"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "defaultContentType": "application/json",
+  "info": {
+    "title": "tcgen",
+    "version": "1"
+  },
+  "operations": {
+    "receive": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/stream"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/stream/messages/client.hello"
+        },
+        {
+          "$ref": "#/channels/stream/messages/client.cancel"
+        },
+        {
+          "$ref": "#/channels/stream/messages/client.ping"
+        },
+        {
+          "$ref": "#/channels/stream/messages/client.pong"
+        },
+        {
+          "$ref": "#/channels/stream/messages/client.command"
+        }
+      ]
+    },
+    "send": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/stream"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/stream/messages/replica.welcome"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.status"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.snapshot"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.resume"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.behind"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.delta"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.commands"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.pending"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.command"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.ack"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.problem"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.ping"
+        },
+        {
+          "$ref": "#/channels/stream/messages/replica.pong"
+        }
+      ]
+    }
+  }
+}

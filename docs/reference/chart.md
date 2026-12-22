@@ -97,7 +97,7 @@ descriptor's parameters.
 | `rt.mode` | the descriptor's | `capabilities` or `none`; `capabilities` only with a hard-rt domain |
 | `rt.smt` | `true` | whether hard-rt cores have an SMT sibling |
 | `resources.cpu` | `""` | the CPU request without hard-rt capabilities, `1` when empty |
-| `resources.memoryBaseMiB` | `256` | the engine's memory beside its rings, heap, signal state and a replica's store |
+| `resources.memoryBaseMiB` | `256` | the engine's memory beside its rings, heap, signal state and a replica's store; the files of a UI directory are part of it |
 | `startup.maxSeconds` | `60` | how long the startup probe waits |
 | `identity.uid`, `identity.gid` | `65532` | the pods' user and group |
 | `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source |

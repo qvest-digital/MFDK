@@ -139,6 +139,10 @@ fn start_serving(
                 ..Default::default()
             })
         }),
+        ui: Some((
+            mfdk_describe::describe::Ui::embedded(&[("index.html", b"the page")]),
+            None,
+        )),
         fixed: Fixed {
             config: json!({"level": 0}),
             inputs: Vec::new(),
@@ -391,6 +395,8 @@ fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
     let dir = tempfile::tempdir().unwrap();
     let first = run(dir.path());
     assert_eq!(post(first.api, "set", r#"{"args": {"to": 5}}"#).0, 200);
+    // The declared UI has `/` and takes no POST; without one it is a 404.
+    assert_eq!(http(first.api, "/", "").0, 405);
     first.end();
 
     let held = |api| {

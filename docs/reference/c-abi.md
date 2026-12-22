@@ -70,6 +70,10 @@ content, or another length for an output,
 process exits, or, where an output follows an input's geometry, holds its
 start and builds the lane again.
 
+`mfdk_d_ui` names, from minor 11, a directory of the image as the
+function's [own UI](http-api.md#a-functions-own-ui), and its
+Content-Security-Policy or NULL for the default.
+
 `mfdk_d_signal_state` gives `process` a block of bytes, zero at start,
 that it keeps across ticks. With `mfdk_d_state_class(d,
 MFDK_STATE_UNBOUNDED)` a joining replica is handed those bytes from one
