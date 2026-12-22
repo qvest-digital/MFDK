@@ -1,6 +1,7 @@
 {
   "format": "mfdk-metrics/v1",
   "labelSources": {
+    "command": "a command name of the descriptor",
     "info": "any value; only in info series",
     "input": "an input port name of the descriptor",
     "output": "an output port name of the descriptor",
@@ -681,6 +682,88 @@
       "unit": "",
       "help": "Interruptions of a view stream: ring, a snapshot because the replica no longer held the client's cursor; send, a stream dropped because its client took longer than 5 s to take a message",
       "labels": {"cause": ["ring", "send"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Commands of the function received here, by how they ended: applied; unchanged, applied without a change; failed, refused or faulted by the function (not one voided after it applied); duplicate, a resend; rejected_auth, no identity or role; rejected_invalid, refused before it was taken for any other reason; late, too late for what it asked; not_applied, cancelled, superseded, or answered so because it was not taken or not committed in time",
+      "labels": {"command": "command", "outcome": ["applied", "unchanged", "failed", "duplicate", "rejected_auth", "rejected_invalid", "late", "not_applied"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_origin_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Commands received here and taken to the leader, cancels and connections included, by the way they came in",
+      "labels": {"origin": ["http", "ws", "nmos_is05", "is12", "surface", "automation", "system"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_latency_seconds",
+      "type": "histogram",
+      "unit": "seconds",
+      "help": "Per command received here that asked to apply at once: submit_to_commit, from its receipt until it is seen committed; commit_to_apply, from there until its apply point; apply_to_observed, how far past both its result was seen, 0 for one the reducer settled ahead of its apply point; end_to_end, the sum of the three. The result is that of the function state, not yet of the output",
+      "labels": {"stage": ["submit_to_commit", "commit_to_apply", "apply_to_observed", "end_to_end"]},
+      "buckets": [0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.2, 0.3, 0.5, 1, 2, 5],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_voided_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Admitted commands voided, by reason",
+      "labels": {"reason": ["command_late", "superseded", "activation_late", "reduce_fault", "derive_fault", "process_fault"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_enabled_digests",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while this build's version of the command is admitted, 0 while it is answered command_unavailable",
+      "labels": {"command": "command"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_restamps_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Decisions that moved a late command to a later apply point",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_late_seconds",
+      "type": "histogram",
+      "unit": "seconds",
+      "help": "How long after the instant it asked for a late command applied; one in time is not observed",
+      "labels": {},
+      "buckets": [0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.2, 0.3, 0.5, 1, 2, 5],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_pending",
+      "type": "gauge",
+      "unit": "",
+      "help": "Commands admitted and not applied yet",
+      "labels": {},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"

@@ -351,6 +351,7 @@ pub struct Api {
     authenticate: Authenticate,
     ui: Option<ui::Site>,
     streams: series::Streams,
+    counted: series::Commands,
     /// Where audit records go.
     audit: fn(Value),
 }
@@ -418,13 +419,16 @@ impl Api {
             authenticate,
             ui: None,
             streams: series::Streams::default(),
+            counted: series::Commands::default(),
             audit: |r| mfdk_obs::log::audit("command", r),
         })
     }
 
-    /// Reports the view streams to `series`.
-    pub fn reporting(mut self, series: series::Streams) -> Api {
-        self.streams = series;
+    /// Reports the view streams to `streams` and the commands it refuses
+    /// to `commands`.
+    pub fn reporting(mut self, streams: series::Streams, commands: series::Commands) -> Api {
+        self.streams = streams;
+        self.counted = commands;
         self
     }
 
@@ -714,6 +718,10 @@ impl Api {
         if method != Method::POST {
             return not_allowed("GET, POST");
         }
+        let problem = |p: &Problem| {
+            self.counted.refused(target, p);
+            problem(p)
+        };
         let respond_async = req
             .headers()
             .get_all("prefer")
@@ -742,12 +750,13 @@ impl Api {
             Ok(record) => record,
             Err(p) => return problem(&p),
         };
+        // It was taken, so what became of it is counted where it applies.
         let refused = |code| {
             let mut p = Problem::new(code).with("record", record.json());
             if let Some(reason) = &record.reason {
                 p = p.detail(reason.clone());
             }
-            problem(&p)
+            self::problem(&p)
         };
         let status = match record.status {
             Status::Scheduled => 202,

@@ -818,7 +818,7 @@ fn call(
 // and notifies its subscribers; a read-only property refuses a Set, and a
 // counter reset also answers once it applied. Each engine's metrics show
 // its store and the reports it sent each peer, one engine the registration,
-// and one a view stream and the token it refused.
+// and one a view stream, the token it refused and the commands it received.
 fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     let mut set = Set::new(name, 3, false);
     for b in &mut set.engines {
@@ -884,12 +884,12 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     };
     // The upgrade completes and the stream is refused on it.
     let _streams = [view("other"), view("held")];
+    // An engine started again says it once more.
+    let ops = |s: &String| {
+        let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
+        s.lines().filter_map(line).next_back()
+    };
     let sum = |series: &str| -> f64 {
-        // An engine started again says it once more.
-        let ops = |s: &String| {
-            let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
-            s.lines().filter_map(line).next_back()
-        };
         (run.said.iter().filter_map(ops))
             .map(|addr| {
                 let text = process::ops_get(&addr, "/metrics");
@@ -921,11 +921,12 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     assert!(checks("ok") > 0.0);
     assert!(sum("mfdk_store_bytes") > 0.0);
     assert!(sum("mfdk_store_bound_bytes") > sum("mfdk_store_bytes"));
-    for (k, said) in said.iter().enumerate() {
-        let addr = said
-            .lines()
-            .find_map(|l| l.strip_prefix("mfdk: ops listener on "));
-        let text = process::ops_get(addr.unwrap(), "/metrics");
+    // Each write counts once, at the engine that received it.
+    assert!(sum("mfdk_command_origin_total{origin=\"is12\"}") > 1.0);
+    let addrs: Vec<String> = run.said.iter().filter_map(ops).collect();
+    process::commands_count(&api, &addrs[0]);
+    for (k, addr) in addrs.iter().enumerate() {
+        let text = process::ops_get(addr, "/metrics");
         let sent = |peer: usize| {
             let series = format!("mfdk_peer_report_bytes_total{{peer=\"{peer}\"}} ");
             let line = text.lines().find_map(|l| l.strip_prefix(&series));

@@ -476,10 +476,15 @@ fn call<'a, B: Backend>(
     }
     let body = serde_json::to_vec(&body).map_err(|e| malformed(&e.to_string()))?;
     let (mut request, audit) =
-        api.submission(name, &body, Some(key.clone()), Some(principal.clone()))?;
+        (api.submission(name, &body, Some(key.clone()), Some(principal.clone())))
+            .inspect_err(|p| api.counted.refused(name, p))?;
     request.principal.via = Via::Ws;
+    let (name, counted) = (name.to_owned(), api.counted.clone());
     let answer = backend.submit(request, false);
-    Ok(Box::pin(async move { (json!(key), answer.await, audit) }))
+    Ok(Box::pin(async move {
+        let answer = answer.await.inspect_err(|p| counted.refused(&name, p));
+        (json!(key), answer, audit)
+    }))
 }
 
 /// Sends the `ack` or `problem` of a client's call, and completes its

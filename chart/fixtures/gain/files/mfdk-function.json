@@ -473,6 +473,55 @@
           "legendFormat": "{{pod}} to {{peer}} timed out"
         }
       ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Commands by outcome",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 72
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (command, outcome) (increase(mfdk_command_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{command}} {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (reason) (max without (pod, instance, replica) (increase(mfdk_command_voided_total{namespace=\"$namespace\", release=\"$release\"}[5m])))",
+          "legendFormat": "voided {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Command latency, p99",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 72
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, stage) (rate(mfdk_command_latency_seconds_bucket{namespace=\"$namespace\", release=\"$release\"}[5m])))",
+          "legendFormat": "{{stage}}"
+        }
+      ]
     }
   ]
 }

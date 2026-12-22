@@ -23,7 +23,7 @@ use mfdk_obs::{build_info, cgroup};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
-use mfdk_replica::series::Transport;
+use mfdk_replica::series::{Timeline, Transport};
 use mfdk_rt::lane::{Fate, Reason, Report};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
@@ -308,6 +308,10 @@ pub struct Obs {
     pub auth: mfdk_api::series::Auth,
     /// What the command API's view streams report to.
     pub streams: mfdk_api::series::Streams,
+    /// What the replica that receives commands reports to.
+    pub(crate) commands: mfdk_api::series::Commands,
+    /// What every replica counts of the commands in the log.
+    pub(crate) timeline: Timeline,
     /// What the NMOS registrar reports to, with IS-04 on.
     pub nmos: Option<crate::nmos::Series>,
 }
@@ -426,6 +430,9 @@ impl Obs {
                 (name, fields)
             })
             .collect();
+        let commands: Vec<&str> = (b.descriptor["components"][0]["commands"].as_object())
+            .map(|c| c.keys().map(String::as_str).collect())
+            .unwrap_or_default();
         Obs {
             lifecycle,
             tick_beat: beat("tick"),
@@ -492,6 +499,8 @@ impl Obs {
             },
             auth: mfdk_api::series::Auth::register(&r),
             streams: mfdk_api::series::Streams::register(&r),
+            commands: mfdk_api::series::Commands::register(&r, &commands),
+            timeline: Timeline::register(&r),
             nmos: (b.descriptor["nmos"]["is04"] == true).then(|| crate::nmos::Series::register(&r)),
             health: Arc::new(Health::exported(&r)),
             registry: r,
@@ -1317,6 +1326,7 @@ mod tests {
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
             "secrets": [{"name": "license", "keys": ["key"]}],
             "nmos": {"is04": true},
+            "components": [{"commands": {"cut": {}}}],
         })
     }
 
@@ -1671,7 +1681,7 @@ mod tests {
             text.lines().filter(|l| !l.starts_with('#')).count()
         };
         for profile in ["singleton", "lockstep", "2w"] {
-            for (histogram, most) in [(false, 21), (true, 40)] {
+            for (histogram, most) in [(false, 26), (true, 45)] {
                 let count = |i, o| series(profile, i, o, histogram);
                 let base = count(0, 0);
                 let per_input = count(1, 0) - base;

@@ -267,7 +267,7 @@ impl Single {
         let name = component["name"].as_str().unwrap_or_default();
         let api = mfdk_api::Api::new(descriptor, name, &digest, start.authenticate.clone())
             .map(|api| match crate::obs::get() {
-                Some(obs) => api.reporting(obs.streams.clone()),
+                Some(obs) => api.reporting(obs.streams.clone(), obs.commands.clone()),
                 None => api,
             })
             .and_then(|api| api.with_ui(start.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
@@ -281,7 +281,7 @@ impl Single {
             tai_now,
             start.fixed.clone(),
         )
-        .map(Arc::new)
+        .map(|served| Arc::new(served.reporting(crate::obs::get())))
         .map_err(Exit::refused)?;
         self.path = Some(served.path(runtime.handle().clone()));
         self.is12 = Some(served.is12_submit(runtime.handle().clone()));
