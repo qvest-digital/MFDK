@@ -2564,7 +2564,13 @@ impl Contact {
         if p.restart.is_some() || !r.config.contains(voter) {
             return None;
         }
-        r.echo.filter(|e| {
+        self.echo(r, from)
+    }
+
+    /// The echo `report` carries, if it is of a report this voter sent at
+    /// or after `from` and since its newest clock step.
+    fn echo(&self, report: &Report, from: u64) -> Option<Echo> {
+        report.echo.filter(|e| {
             self.sent_at(e.seq)
                 .is_some_and(|s| s >= from && plausible(s, e.received_at))
                 && e.seq > self.stepped_seq
@@ -2954,6 +2960,11 @@ impl Contact {
     /// it never states the silence; if it stated the silence first, its
     /// echo says so and is void.
     ///
+    /// That a voter withheld or holds the tick counts only in a report that
+    /// echoes one this voter sent at or after the fence point: on a clock
+    /// that ran ahead a voter withholds a tick long before that point, and
+    /// a process started since may commit it.
+    ///
     /// A voter that committed the tick with another digest, or that
     /// committed it through on this voter's silence, makes it withhold.
     /// Being withdrawn is no evidence: a withdrawn voter still commits
@@ -2964,6 +2975,7 @@ impl Contact {
         let Some(configs) = self.in_force(tick.end) else {
             return Evidence::Wait;
         };
+        let from = tick.end.saturating_sub(self.timing(tick.start).w);
         for &v in configs.flat_map(|c| c.sets.iter().flatten()) {
             if v == self.me || seen.contains(&v) {
                 continue;
@@ -2980,8 +2992,14 @@ impl Contact {
                     }
                     continue;
                 }
-                Some(run) if run.kind == Kind::Withheld => continue,
-                Some(run) if run.digest == digest || run.rank > rank => continue,
+                Some(run)
+                    if last.is_some_and(|r| self.echo(r, from).is_some())
+                        && (run.kind == Kind::Withheld
+                            || run.digest == digest
+                            || run.rank > rank) =>
+                {
+                    continue;
+                }
                 _ => {}
             }
             if self.held_silent(v, tick, now) {

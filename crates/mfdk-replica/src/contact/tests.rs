@@ -2644,7 +2644,8 @@ fn judged(two: (Kind, u64, u8), three: (Kind, u64, u8)) -> Evidence {
     let mut cs = mesh(3);
     status(&mut cs[1], two.0, two.1, two.2, &[]);
     status(&mut cs[2], three.0, three.1, three.2, &[]);
-    round(&mut cs, DUE, &[]);
+    // The second report echoes the first, sent past the fence point.
+    rounds(&mut cs, DUE - PERIOD, DUE, &[]);
     cs[0].evidence(&TICK, 7, 1, DUE)
 }
 

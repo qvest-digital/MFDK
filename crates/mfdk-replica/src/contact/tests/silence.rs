@@ -6,7 +6,7 @@
 use super::late_change::{commits, w};
 use super::net::*;
 use super::*;
-use crate::withhold::{Computed, step};
+use crate::withhold::{Computed, Decision, step};
 
 // Witness 3 states X silent and 2 counts it. Then 3's clock steps back 45 ms,
 // one report X sent past the fence point reaches it, and it holds X silent
@@ -321,4 +321,33 @@ fn a_silence_counts_by_the_largest_timing_a_snapshot_tells() {
     observed.prune(E);
     c.restore(&observed);
     assert_eq!(c.timing_high(2, E, E), Some((high.w, high.m)));
+}
+
+// X's clock runs 100 ms ahead: X finds the tick due, withholds it on that
+// clock and says so to 3 alone, since its reports to 2 are lost. Its clock
+// steps back, X restarts, and now 2 hears it and 3 does not: X commits the
+// tick clean. The status 3 still has is of a process that ended before the
+// tick's fence point, and shows nothing of the next one.
+#[test]
+fn a_status_from_before_the_fence_point_is_no_evidence() {
+    let mut n = Net::new(3, C3, 0);
+    n.off[0] = 100 * MS as i64;
+    let mut restart = |n: &mut Net, ms: i64, _| {
+        if ms == -60 {
+            assert_eq!(n.done[0], Some(Decision::Withheld));
+            let last = n.cs[2].peer(1).unwrap().last.as_ref().unwrap();
+            assert_eq!(status_of(last, &LAST).unwrap().kind, Kind::Withheld);
+            let config = n.cs[1].config.clone();
+            n.off[0] = 0;
+            n.done[0] = None;
+            n.cs[0] = Contact::new(1, Role::Engine, T);
+            n.cs[0].set_config(config, &[]);
+        }
+    };
+    let cut = |a: usize, b: usize, ms| match ms < -60 {
+        true => (a, b) == (0, 1),
+        false => a != b && a + b == 2,
+    };
+    n.run(&mut restart, cut, |i| if i == 0 { -100 } else { 0 });
+    n.committed(&[0]);
 }

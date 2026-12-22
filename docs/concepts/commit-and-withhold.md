@@ -79,6 +79,12 @@ voter gives evidence when it:
   them received a report it sent at or after the tick's fence point, the
   tick's end less w.
 
+That a voter withheld or holds the tick counts only in a report that
+echoes one this voter sent at or after the tick's fence point. A replica
+whose clock runs ahead withholds a tick long before that point, and may
+restart on a right clock and commit it. Over a link that carries reports
+one way only, a status is therefore no evidence.
+
 A voter that committed the tick with another digest, or committed it
 through counting this voter's silence, makes it withhold. A voter's own
 view of a peer's silence is not enough: cut off from that peer alone, it
@@ -91,6 +97,18 @@ therefore never counted silent for it: it may have committed the tick,
 though no report says so. When a replica is lost while the others hold
 their ticks degraded, they withhold those due within `w + M` of its last
 report that it did not report itself, M the margin in force.
+
+Both rules hold for one process of a replica, and assume two things of
+the next one, which no code enforces:
+
+- An engine that stops after it reported a tick held or withheld past
+  the tick's fence point is not back before the tick's commit bound,
+  `w + M + K + D` after that point; K is one tick at depth 2. Back
+  earlier, it could commit the tick clean while the others count the
+  status of the process before.
+- An engine that restarts after its clock was set back reaches no report
+  seq that another voter still echoes from the process before. Such an
+  echo would pass the fence for the new report.
 
 A voter that does not know yet that a change of w or M committed decides
 by the values before it. After such a change the later due time and the
