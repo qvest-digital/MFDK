@@ -36,6 +36,7 @@ pub mod exit;
 pub mod ext;
 pub mod inputs;
 mod is12;
+mod monitor;
 pub mod nmos;
 pub mod obs;
 pub mod reducer;
@@ -92,6 +93,7 @@ use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing, catch
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{donor, handoff, hard, opener};
 use mfdk_time::{ClockStatus, IndexMath, Mxl, Rate};
+use mxl_sys::monitoring::LIBMXL_MONITORING_PATH;
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::{Value, json};
 
@@ -942,6 +944,8 @@ where
     // SAFETY: the path holds the domain runtime's libmxl, whose
     // initialisers need nothing from the caller.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.map_err(|e| Exit::error(e.to_string()))?;
+    let var = |name: &str| env::var(name).ok();
+    let monitoring = monitor::needed(&booking.descriptor, var, LIBMXL_MONITORING_PATH)?;
     // Once libmxl is loaded, so that the build info names the one the
     // process mapped.
     let obs = obs::start(
@@ -1795,6 +1799,7 @@ where
         (rate, block),
         (replica.as_ref().map(|(r, _)| r), path, input_floors()),
         link,
+        (monitoring, &watched),
     )?;
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
     let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
@@ -2117,6 +2122,8 @@ where
             ended
         });
         let mut settled = Settled::default();
+        let monitors = (nmos.as_ref()).and_then(|(n, _)| n.monitors.clone());
+        let mut clock_verified = replica.as_ref().map(|_| true);
         let mut building = built.is_some();
         // Ready past the first start's wait while the lane waited.
         let (mut was_ready, mut lane_ready) = (obs.health.ready(), obs.health.ready());
@@ -2320,6 +2327,15 @@ where
                     );
                 }
                 obs.report(&report);
+                if let Some(m) = &monitors {
+                    m.report(
+                        &report,
+                        &schedule,
+                        || obs.input_filled(),
+                        now,
+                        clock_verified,
+                    );
+                }
                 if let Some((event, line)) = settled.take(report, &booking.outputs) {
                     log(event, &line, Value::Null);
                 }
@@ -2421,6 +2437,15 @@ where
                 obs.replica(sample);
                 obs.store(&r.store);
                 obs.membership(configuration.clone());
+            }
+            clock_verified = replica.as_ref().map(|_| verified);
+            if let Some(m) = &monitors {
+                m.turn(
+                    logged.get().observed(),
+                    schedule.tick_ns(),
+                    now,
+                    clock_verified,
+                );
             }
             let clock = ClockStatus::read(&math).ok();
             obs.sample(obs::Sample {
@@ -2680,7 +2705,8 @@ fn role_name(state: openraft::ServerState) -> &'static str {
 /// With NMOS IS-04 on, its configuration with the function's ports, whose
 /// member flows include the raise allowance `raise` and were built from the
 /// timing `base`, and the documents the Node API answers, which it serves
-/// from here on.
+/// from here on. With IS-12 on, `monitoring` monitors them; `inputs` are
+/// the lane's.
 fn nmos_node<F: mfdk_describe::describe::Component>(
     instance: &start::Booking<F>,
     outputs: &[(String, mfdk_mxl::flow::FlowDef)],
@@ -2692,6 +2718,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
         replica::InputFloor,
     ),
     link: Option<(replica::Live, Option<replica::api::Is12Submit>)>,
+    (monitoring, inputs): (Option<mxl_sys::monitoring::LibmxlMonitoring>, &[InputSpec]),
 ) -> Result<Option<(nmos::Nmos, Arc<nmos::Served>)>, Exit> {
     let started = mfdk_replica::exchange::tai_now();
     let Some(mut n) = nmos::Nmos::from_env(&instance.descriptor, |v| env::var(v).ok(), started)?
@@ -2765,7 +2792,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
     let connection = connection.map(|c| mfdk_nmos::connection::routes(c.ports.clone(), c));
     let d = &instance.descriptor;
     let mut upgrade = None;
-    if let (true, Some((commands, submit))) = (d["nmos"]["is12"] == true, link) {
+    if let (Some(monitoring), Some((commands, submit))) = (monitoring, link) {
         let receivers: Vec<_> = n.receivers.iter().map(|r| r.name.clone()).collect();
         let senders: Vec<_> = n.senders.iter().map(|s| s.name.clone()).collect();
         let workers: Vec<String> =
@@ -2778,11 +2805,37 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
         let ports = (&receivers[..], &senders[..]);
         let device = mfdk_nmos::device::Device::new(&n.ids, &n.label, function, ports, &workers);
         let device = Arc::new(device);
+        let position = |b: &[Booked], name: &str| b.iter().position(|b| b.name == name);
+        let receivers = receivers.iter().filter_map(|name| {
+            let index = position(&instance.inputs, name)?;
+            Some(monitor::Monitored {
+                name: name.clone(),
+                sender: false,
+                index,
+                samples: inputs.get(index)?.format == Format::Audio,
+                active: !instance.inputs[index].id.is_empty(),
+            })
+        });
+        let senders = n.senders.iter().filter_map(|s| {
+            Some(monitor::Monitored {
+                name: s.name.clone(),
+                sender: true,
+                index: position(&instance.outputs, &s.name)?,
+                samples: matches!(s.flow.essence, Essence::Audio { .. }),
+                active: true,
+            })
+        });
+        let ports = receivers.chain(senders).collect();
+        let domain = instance.domain.clone();
+        let monitors = monitor::Monitors::new(monitoring, ports, rate.0, domain, replica.is_none());
+        let monitors = Arc::new(monitors.map_err(Exit::refused)?);
         let link = is12::Link {
             device: device.clone(),
             commands,
             submit,
+            monitors: monitors.clone(),
         };
+        n.monitors = Some(monitors);
         let take = mfdk_nmos::device::upgrade(device.clone(), Arc::new(link));
         upgrade = Some(Arc::new(take) as Arc<mfdk_obs::ops::Upgrade>);
         n.device = Some(device);

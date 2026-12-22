@@ -5,7 +5,7 @@
 //! | step | passes when |
 //! |---|---|
 //! | `cpuBaseline` | the CPU has every feature of the BOM's baseline |
-//! | `domainRuntime` | libmxl loads, and its sha256 and the key of its domain runtime are the in-image BOM's |
+//! | `domainRuntime` | libmxl and libmxl-monitoring load, the second with the snapshot layout of its bindings, and libmxl's sha256 and the key of its domain runtime are the in-image BOM's |
 //! | `mfdkVersion` | the binary's MFDK version is the in-image BOM's |
 //! | `lock` | the image's lock is the lock of the descriptor the binary builds |
 //! | `capabilities` | the binary's permitted file capabilities are those its `rt.mode` needs |
@@ -23,6 +23,7 @@ use mfdk_obs::build_info;
 use mfdk_obs::health::Health;
 use mfdk_obs::metrics::Registry;
 use mfdk_obs::selfcheck::{self, Failed};
+use mxl_sys::monitoring::LIBMXL_MONITORING_PATH;
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::Value;
 
@@ -52,6 +53,7 @@ fn steps<F: Component>() -> Result<(), Failed> {
     // initialisers need nothing from the caller.
     let _libmxl =
         unsafe { Libmxl::new(LIBMXL_PATH) }.map_err(|e| ("domainRuntime", e.to_string()))?;
+    monitoring(LIBMXL_MONITORING_PATH)?;
     let bom: Value = fs::read(BOM)
         .map_err(|e| e.to_string())
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
@@ -64,6 +66,15 @@ fn steps<F: Component>() -> Result<(), Failed> {
     capabilities(exe_capabilities()?.as_deref(), &descriptor)?;
     selfcheck::resolver()?;
     selfcheck::livez(Arc::new(Health::default()).routes(Arc::new(Registry::new())))
+}
+
+/// `domainRuntime`: libmxl-monitoring at `path` serves this binary, which a
+/// process with IS-12 on needs to start.
+fn monitoring(path: &str) -> Result<(), Failed> {
+    match crate::monitor::open(path) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(("domainRuntime", e)),
+    }
 }
 
 /// `cpuBaseline`: `cpuinfo`, the text of `/proc/cpuinfo`, shows every
@@ -213,6 +224,16 @@ mod tests {
     // The BOM names the mapped libmxl, its key and the binary's version;
     // a replaced libmxl, another key or another version fails the step
     // that names it.
+    #[test]
+    fn a_missing_monitoring_library_is_the_domain_runtimes_fault() {
+        let (step, why) = monitoring("/nonexistent/lib.so").unwrap_err();
+        assert_eq!(step, "domainRuntime");
+        assert!(
+            why.starts_with("libmxl-monitoring at /nonexistent/lib.so"),
+            "{why}"
+        );
+    }
+
     #[test]
     fn the_bom_names_the_mapped_libmxl_and_the_version() {
         let bom = json!({"libmxlSha256": "ab", "domainRuntime": "dr-1", "mfdkVersion": "0.1.0"});

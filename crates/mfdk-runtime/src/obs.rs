@@ -844,6 +844,12 @@ impl Obs {
         }
     }
 
+    /// Whether an input is filled or refused at the tick reported last.
+    pub fn input_filled(&self) -> bool {
+        let state = |i: &Input| matches!(i.state.get(), Some("filled" | "refused"));
+        self.inputs.iter().any(state)
+    }
+
     /// A set-up report: each step's outcome, the worst over the threads
     /// that ran it, and one record for the report.
     pub fn setup(&self, report: &setup::Report) {

@@ -88,13 +88,16 @@ pub enum Write {
     Reset { oid: u32 },
 }
 
-/// The property values the log set, by object and property.
+/// The property values the log set and the monitors judged, by object and
+/// property.
 pub type Values = BTreeMap<(u32, u16, u16), Value>;
 
 /// What the model needs from the replica it runs on.
 pub trait Link: Send + Sync {
-    /// The values the log holds now.
+    /// The values the log and the monitors hold now.
     fn values(&self) -> Values;
+    /// The counters monitor `oid` answers its method `4m<method>` with.
+    fn counters(&self, oid: u32, method: u16) -> Vec<Value>;
     /// Takes `write` to the log and waits for its apply; the refusal's
     /// reason otherwise.
     fn submit(&self, write: Write) -> Result<(), String>;
@@ -288,12 +291,12 @@ impl Device {
             ((3, 8), DEVICE_MANAGER) => json!({"generic": 1, "deviceSpecificDetails": null}),
             ((3, 9), DEVICE_MANAGER) => json!(0),
             ((3, 3), _) if monitor => set(json!(3)),
-            ((4, 1), _) => json!(1),
-            ((4, 3 | 6 | 9 | 13), _) => json!(0),
             ((4, 14), _) => set(json!(true)),
-            // Statuses Inactive, synchronization NotUsed, messages and
-            // the synchronization source null: nothing judges them yet.
-            ((3, 1) | (4, 4 | 7 | 11), _) => json!(0),
+            // What the monitors judge. Without one: the link up, the other
+            // statuses inactive or not used, nothing counted.
+            ((4, 1), _) => set(json!(1)),
+            ((3, 1) | (4, 3 | 4 | 6 | 7 | 9 | 11 | 13), _) => set(json!(0)),
+            ((3, 2) | (4, 2 | 5 | 8 | 10 | 12), _) => set(Value::Null),
             _ => Value::Null,
         })
     }
@@ -331,7 +334,7 @@ impl Device {
     }
 
     /// The answer of method `method` of object `oid` with `args`: a value,
-    /// or a write the caller takes to the log.
+    /// the monitor's counters, or a write the caller takes to the log.
     fn invoke(
         &self,
         oid: u32,
@@ -409,8 +412,7 @@ impl Device {
             ((4, 3), RECEIVER_MONITOR) | ((4, 2), SENDER_MONITOR) => {
                 Ok(Call::Write(Write::Reset { oid }))
             }
-            // No counter is kept yet.
-            ((4, 1 | 2), _) => value(json!([])),
+            ((4, 1 | 2), _) => Ok(Call::Counters),
             _ => fail(NO_METHOD, format!("no method {}m{}", method.0, method.1)),
         }
     }
@@ -574,10 +576,11 @@ impl Device {
             call => call,
         };
         match call {
-            Ok(Call::Value(_)) if full => {
+            Ok(Call::Value(_) | Call::Counters) if full => {
                 json!({"status": TOO_BIG, "errorMessage": "the answer is full, ask again"})
             }
             Ok(Call::Value(v)) => json!({"status": OK, "value": v}),
+            Ok(Call::Counters) => json!({"status": OK, "value": link.counters(oid, method.1)}),
             Ok(Call::Write(w)) => match link.submit(w) {
                 Ok(()) => json!({"status": OK}),
                 Err(why) => json!({"status": DEVICE_ERROR, "errorMessage": why}),
@@ -591,10 +594,21 @@ impl Device {
         }
     }
 
+    /// The values `session` is told of when they change: those a controller
+    /// writes and those the monitors judge.
     fn watched(&self, session: &Session, values: &Values) -> Values {
         let mut out = Values::new();
         for &oid in &session.subscribed {
-            for (id, _) in self.writable(oid) {
+            let judged = values.range((oid, 3, 0)..(oid + 1, 0, 0));
+            let judged = judged.map(|((_, level, index), _)| (*level, *index));
+            let monitor = self.objects[oid as usize - 1].class.starts_with(&[1, 2, 2]);
+            let judged = judged.filter(|_| monitor);
+            for id in self
+                .writable(oid)
+                .into_iter()
+                .map(|(id, _)| id)
+                .chain(judged)
+            {
                 let v = self.get(oid, id, values).expect("a property of its class");
                 out.insert((oid, id.0, id.1), v);
             }
@@ -635,6 +649,8 @@ fn id_of(id: &Value) -> Option<Id> {
 
 enum Call {
     Value(Value),
+    /// The counters of the monitor and method called.
+    Counters,
     Write(Write),
 }
 
@@ -792,6 +808,9 @@ mod tests {
         fn values(&self) -> Values {
             self.values.lock().unwrap().clone()
         }
+        fn counters(&self, oid: u32, method: u16) -> Vec<Value> {
+            vec![json!([oid, method])]
+        }
         fn submit(&self, w: Write) -> Result<(), String> {
             if let Write::Set { oid, id, value } = &w {
                 self.values
@@ -939,8 +958,8 @@ mod tests {
         assert_eq!(sequence(6, 1, (2, 2)), READ_ONLY);
     }
 
-    // A reset is a write of the monitor's own method; the counters a
-    // monitor has no judgement for yet are empty.
+    // A reset is a write of the monitor's own method; each other method
+    // reads the monitor's own counters.
     #[test]
     fn a_monitor_resets_through_the_log() {
         let d = device();
@@ -951,7 +970,10 @@ mod tests {
             *log.writes.lock().unwrap(),
             [Write::Reset { oid: 5 }, Write::Reset { oid: 8 }]
         );
-        assert_eq!(call(&d, &log, 5, (4, 1), json!({}))["value"], json!([]));
+        let counters = |oid, index| call(&d, &log, oid, (4, index), json!({}))["value"].clone();
+        assert_eq!(counters(5, 1), json!([[5, 1]]));
+        assert_eq!(counters(5, 2), json!([[5, 2]]));
+        assert_eq!(counters(8, 1), json!([[8, 1]]));
         assert_eq!(call(&d, &log, 8, (4, 3), json!({}))["status"], NO_METHOD);
         assert_eq!(call(&d, &log, 9, (4, 3), json!({}))["status"], NO_METHOD);
     }
@@ -1050,6 +1072,45 @@ mod tests {
                 "sequenceItemIndex": null}}])
         );
         assert_eq!(d.notifications(&mut s, &log.values()), None);
+    }
+
+    // What the monitors judge is what a controller reads, and is told of
+    // when it changes, though none of it is writable.
+    #[test]
+    fn a_subscriber_is_notified_of_what_a_monitor_judged() {
+        let d = device();
+        let log = Log::default();
+        let judge = |id: Id, v: Value| log.values.lock().unwrap().insert((5, id.0, id.1), v);
+        let judged = [
+            ((3, 1), json!(3)),
+            ((3, 2), json!("1 grain lost")),
+            ((4, 1), json!(3)),
+            ((4, 4), json!(3)),
+            ((4, 5), json!("1 grain lost")),
+            ((4, 6), json!(2)),
+            ((4, 7), json!(1)),
+            ((4, 13), json!(4)),
+        ];
+        for (id, _) in &judged {
+            judge(*id, json!(0));
+        }
+        let mut s = Session::default();
+        let text = r#"{"messageType": 3, "subscriptions": [5]}"#;
+        message(&d, &mut s, text, &log);
+        for (id, v) in &judged {
+            judge(*id, v.clone());
+        }
+        let told = d.notifications(&mut s, &log.values()).unwrap();
+        let told: Vec<_> = (told["notifications"].as_array().unwrap().iter())
+            .map(|n| {
+                let data = &n["eventData"];
+                (id_of(&data["propertyId"]).unwrap(), data["value"].clone())
+            })
+            .collect();
+        assert_eq!(told, judged);
+        for (id, v) in judged {
+            assert_eq!(d.get(5, id, &log.values()).unwrap(), v);
+        }
     }
 
     #[test]

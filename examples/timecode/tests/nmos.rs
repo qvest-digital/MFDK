@@ -869,6 +869,27 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         .iter()
         .find(|m| m["classId"] == json!([1, 2, 2, 2]));
     let oid = monitor.unwrap()["oid"].as_u64().unwrap();
+    // Every engine judges its own writes and clock: the clock's status is
+    // set by a judgement, and past the reporting delay the others would be
+    // unhealthy without the lane's reports.
+    let judged = |k: usize| {
+        let mut ws = ncp(&nmos(k));
+        [(3, 1), (4, 1), (4, 4), (4, 7), (4, 11)].map(|(level, index)| {
+            let id = json!({"id": {"level": level, "index": index}});
+            call(&mut ws, oid, (1, 1), id)["value"].clone()
+        })
+    };
+    within(30, "the monitors judged", || {
+        (0..3).all(|k| judged(k)[3] == 1)
+    });
+    thread::sleep(Duration::from_secs(5));
+    for k in 0..3 {
+        within(10, "a healthy sender", || {
+            judged(k) == [1, 1, 1, 1, 1].map(Value::from)
+        });
+    }
+    let counters = call(&mut a, oid, (4, 1), json!({}))["value"].clone();
+    assert_eq!(counters.as_array().unwrap().len(), 3, "{counters}");
     assert_eq!(call(&mut b, oid, (4, 2), json!({}))["status"], 200);
     let view = |token: &str| {
         let url = format!("ws://{api}/api/v1/ws").parse().unwrap();
