@@ -276,6 +276,7 @@ runtime leaves it as the environment gives it.
 | `replica.journal_replayed` | info | a singleton started on its journal; `entries` replayed above the snapshot, `snapshot` the index the snapshot covers or null |
 | `replica.restamped` | warn | a leader stamps a `Restart` no voter held by its start tick again; `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.restart_turn` | debug | a turn of the restart rules whose reading or decision differs from the last one logged: the replica's group, leading, emptiness, vote and act, and each slot's report as read, each ballot with its proposer's slot |
+| `replica.not_leading` | info | a replica answered the `commands` commands handed to it as leader `not_applied`; `cause` is the first that holds: `not_leader`, `no_quorum` (no quorum acknowledges it, or it hands over its lead), `no_timing` (its log holds no timing entry) or `no_entry_of_term` (no entry of its own term committed) |
 | `replica.build_restamped` | warn | the leader restamped the building flow, learned late by every engine; `input`, `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.start_moved` | warn | the replica diverges if the record is voided, changes definitions, moves after the lane starts or leaves too little build lead. A tick below the takeover limit also causes divergence even with enough lead. `at` is the original apply point and `moved_to` the revised one, absent on void. |
 | `replica.restarted_empty` | error | this replica formed a group in place by restart empty; `epoch` and `cause` |
