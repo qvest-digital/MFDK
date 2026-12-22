@@ -466,7 +466,9 @@ pub struct Contact {
     /// diverged.
     verified: Ids,
     /// The committed rank orders, oldest first.
-    baselines: Fixed<Order, 4>,
+    /// Ordered by apply point: at least the newest four, and the first of
+    /// each key's before them ([`Contact::forget_order`]).
+    baselines: Fixed<Order, 8>,
     /// Slack records the other voters reported, for the leader's lead.
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     /// This voter's newest unit hashes, oldest first.
@@ -2358,9 +2360,7 @@ impl Contact {
                         o.late = late;
                         return;
                     }
-                    if self.baselines.is_full() {
-                        self.baselines.remove(0);
-                    }
+                    self.forget_order();
                     let _ = self.baselines.push(order);
                 }
             }
@@ -2470,8 +2470,8 @@ impl Contact {
     /// It merges, so it may run at any point after the install or the
     /// load: an order this voter already holds, the same order at the same
     /// apply point from an entry it saw commit, keeps the flag that commit
-    /// gave it. Like the commit path, it keeps the newest four orders,
-    /// which can drop the one in force at the snapshot's boundary.
+    /// gave it. Like the commit path, it makes room by
+    /// `Contact::forget_order`.
     ///
     /// The clock verdicts replace those it held, since the snapshot may
     /// cover the entry that cleared one. The state applies a verdict before
@@ -2502,14 +2502,11 @@ impl Contact {
             if self.baselines.iter().any(|o| o.same(&order)) {
                 continue;
             }
-            let mut i = self.baselines.partition_point(|o| o.at <= *at);
-            if self.baselines.is_full() {
-                if i == 0 {
-                    continue;
-                }
-                self.baselines.remove(0);
-                i -= 1;
+            if self.baselines.is_full() && order.at < self.baselines[0].at {
+                continue;
             }
+            self.forget_order();
+            let i = self.baselines.partition_point(|o| o.at <= *at);
             let _ = self.baselines.insert(i, order);
         }
         for (&index, &apply_ns) in &observed.held_back {
@@ -3599,6 +3596,17 @@ impl Contact {
     /// The latest apply point of the namings this voter knows, 0 for none.
     pub fn last_naming(&self) -> u64 {
         self.baselines.iter().map(|o| o.at).max().unwrap_or(0)
+    }
+
+    /// Makes room for one more rank order: the oldest that names the key of
+    /// the one before it goes, else the oldest. A tick is of the key in
+    /// force at its outputs' last switch point, which with audio lies many
+    /// namings back, so the first naming of a key outlives the later ones.
+    fn forget_order(&mut self) {
+        if self.baselines.is_full() {
+            let same = self.baselines.windows(2).position(|o| o[0].key == o[1].key);
+            self.baselines.remove(same.map_or(0, |i| i + 1));
+        }
     }
 
     fn baseline_at(&self, t: u64) -> Option<&Order> {

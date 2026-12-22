@@ -1524,7 +1524,7 @@ mod tests {
     // A naming whose lead is longer than INFLIGHT, here the 4.004 s of a
     // timing of w 2 s and g 1 s, is in flight until it is in force: the
     // leader names nothing before its apply point, so the contact core,
-    // which keeps the newest four orders, still holds it there.
+    // which keeps the newest orders, still holds it there.
     #[test]
     fn a_naming_with_a_long_lead_is_in_force_at_its_apply_point() {
         use openraft::{CommittedLeaderId, EntryPayload, LogId};

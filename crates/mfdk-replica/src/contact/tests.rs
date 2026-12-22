@@ -3388,32 +3388,39 @@ fn a_divergence_after_taking_the_state_is_kept() {
     assert_eq!(c.withdrawn(), Some(0));
 }
 
-// Six orders restored into four slots: the newest four stay, and an
-// order older than all four held is skipped, whichever comes first.
+// Twelve orders into eight slots, by a restore and by commits: the first
+// naming of each key stays, since a tick is of the key at its outputs'
+// last switch point, which can lie before them all; the newest orders
+// stay too. The key a voter is of then never becomes unknown.
 #[test]
-fn a_restore_past_four_orders_keeps_the_newest_four() {
-    let mut c = Contact::new(1, Role::Engine, T);
-    let orders: Vec<_> = (1..=6u64).map(|i| (i * 10 * MS, named(&[i, 1]))).collect();
-    c.restore(&crate::observe::Observed {
-        baselines: orders.clone(),
+fn a_full_list_of_orders_keeps_the_first_naming_of_each_key() {
+    let key = |i: u64| if i < 3 { 1 } else { 2 };
+    let entries: Vec<_> = (1..=12u64)
+        .map(|i| naming(&[i, 1], key(i), i * 10 * MS, i))
+        .collect();
+    let mut committed = Contact::new(1, Role::Engine, T);
+    for e in &entries {
+        committed.follow(Change::Stored(e), 0);
+        committed.follow(Change::Committed(e), 0);
+    }
+    let orders = (1..=12u64).map(|i| {
+        let named = crate::baseline::Named {
+            key: [key(i); 32],
+            ..named(&[i, 1])
+        };
+        (i * 10 * MS, named)
+    });
+    let mut restored = Contact::new(1, Role::Engine, T);
+    restored.restore(&crate::observe::Observed {
+        baselines: orders.collect(),
         ..Default::default()
     });
-    let ranks = |c: &Contact| (1..=6u64).map(|i| c.rank(i * 10 * MS)).collect::<Vec<_>>();
-    // Before 30 ms no order held applies: rank 0.
-    assert_eq!(ranks(&c), [0, 0, 1, 1, 1, 1]);
-    let mut late_first = Contact::new(1, Role::Engine, T);
-    let newest: Vec<_> = orders[2..].to_vec();
-    late_first.restore(&crate::observe::Observed {
-        baselines: newest,
-        ..Default::default()
-    });
-    late_first.restore(&crate::observe::Observed {
-        baselines: orders[..2].to_vec(),
-        ..Default::default()
-    });
-    assert_eq!(ranks(&late_first), ranks(&c));
-    assert_eq!(c.baselines.len(), 4);
-    assert_eq!(c.baselines[0].at, 30 * MS);
+    for mut c in [committed, restored] {
+        let at: Vec<_> = c.baselines.iter().map(|o| o.at / MS).collect();
+        assert_eq!(at, [10, 30, 70, 80, 90, 100, 110, 120]);
+        c.set_identity([2; 32], Default::default(), [0; 32]);
+        assert!(c.version_mismatch(29 * MS) && !c.version_mismatch(30 * MS));
+    }
 }
 
 pub(crate) fn naming(

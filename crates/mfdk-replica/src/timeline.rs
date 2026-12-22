@@ -4336,12 +4336,14 @@ pub(crate) mod tests {
     }
 
     // The rank orders travel in the snapshot, the one in force at the
-    // boundary and every later one, so a joiner ranks as the set does.
+    // boundary, every later one and the first of the key, so a joiner ranks
+    // as the set does and knows the key at a switch point before them.
     #[test]
     fn a_snapshot_keeps_the_rank_order_in_force_and_later_ones() {
         let mut c = enabled();
         let orders = [
-            (vec![1, 2, 3], S),
+            (vec![1, 2, 3], S / 2),
+            (vec![2, 3, 1], S),
             (vec![2, 1, 3], 2 * S),
             (vec![3, 2, 1], 4 * S),
         ];
@@ -4359,7 +4361,12 @@ pub(crate) mod tests {
         joiner.decode(&c.encode()).unwrap();
         assert_eq!(
             joiner.observed().baselines,
-            [(2 * S, vec![2, 1, 3]), (4 * S, vec![3, 2, 1])].map(|(at, order)| {
+            [
+                (S / 2, vec![1, 2, 3]),
+                (2 * S, vec![2, 1, 3]),
+                (4 * S, vec![3, 2, 1])
+            ]
+            .map(|(at, order)| {
                 let named = crate::baseline::Named {
                     order,
                     ..Default::default()
