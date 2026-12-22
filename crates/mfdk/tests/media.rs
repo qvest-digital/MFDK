@@ -5,7 +5,7 @@ use mfdk::golden;
 use mfdk::test::{Harness, Synth};
 use mfdk::{
     ApplyCtx, Audio, Caps, Component, Describe, Domain, EntryPoints, Exec, Expr, Function,
-    Geometry, In, Out, Outcome, Profile, Rate, Read, Reject, Tick, Video,
+    Geometry, In, Interlace, Out, Outcome, Profile, Rate, Read, Reject, Tick, Video,
 };
 use mfdk_describe::tick::Entry;
 
@@ -284,6 +284,66 @@ fn an_audio_output_holds_a_tick_of_samples_on_each_channel_of_its_geometry() {
     assert_eq!(
         floats(run.audio(HALF, 0))[..48],
         floats(one.audio(HALF, 0))[..]
+    );
+}
+
+/// An interlaced component of no input, whose domain runs at `$rate`.
+macro_rules! interlaced {
+    ($name:ident, $rate:literal) => {
+        #[derive(Default)]
+        pub struct $name;
+        entry_points!($name);
+
+        impl Component for $name {
+            type Config = Config;
+            type Command = Cmd;
+            type State = St;
+            type Params = St;
+
+            fn describe(d: &mut Describe) {
+                d.profile(Profile::singleton());
+                d.domain(D)
+                    .rate(Rate::lit($rate, 1))
+                    .execution(Exec::HardRt)
+                    .compute_us(1_000);
+                let geometry = Geometry::video(Expr::lit(96), Expr::lit(4));
+                d.output(CLEAN)
+                    .domain(D)
+                    .format("video/v210")
+                    .geometry(geometry.interlace(Interlace::Tff));
+            }
+
+            fn reduce(_: &mut St, _: &Cmd, _: &ApplyCtx<'_, Config>) -> Result<(), Reject> {
+                Ok(())
+            }
+
+            fn derive(s: &St, _: &Config) -> St {
+                *s
+            }
+
+            fn process(&mut self, t: &mut Tick<'_>, _: &St) -> Outcome {
+                t.split().1.get_mut(CLEAN).fill(0x40);
+                Outcome::Write
+            }
+        }
+    };
+}
+interlaced!(Fields, 50);
+interlaced!(Frames, 25);
+
+// An interlaced output's grain is one field, half the frame's lines, and
+// its domain runs at the field rate; at the frame rate golden mode refuses
+// it as an engine does.
+#[test]
+fn an_interlaced_output_holds_a_field_at_the_field_rate() {
+    let run = Harness::<Fields>::new().run(0..3);
+    assert_eq!(run.video(CLEAN, 2).len(), 2 * 256);
+    const TICKS: &[u8] = br#"{"range": [0, 10]}"#;
+    golden::row::<Fields>("fields", TICKS, &mfdk_time::Harness).unwrap();
+    let err = golden::row::<Frames>("frames", TICKS, &mfdk_time::Harness).unwrap_err();
+    assert!(
+        err.to_string().contains("expected 50/1 or 60000/1001"),
+        "{err}"
     );
 }
 

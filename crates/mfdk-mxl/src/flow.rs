@@ -47,8 +47,7 @@ const LATENESS_TAGS: [&str; 3] = [
     "urn:x-mfdk:its-shift",
 ];
 
-/// The definition of a flow a writer creates. For interlaced video `rate`
-/// is the frame rate; libmxl runs the flow at the field rate.
+/// The definition of a flow a writer creates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowDef {
     pub id: String,
@@ -63,6 +62,8 @@ pub struct FlowDef {
     /// output at index i carries the input's content of index i - d.
     /// Tagged as `<port>=<d>` in byte-wise port order; no tag when empty.
     pub its_shift: Vec<(String, u64)>,
+    /// The rate of the flow's indices: grains, fields for interlaced
+    /// video, or samples a second.
     pub rate: Rate,
     pub essence: Essence,
 }
@@ -88,9 +89,16 @@ impl FlowDef {
     /// assert!(json.contains(r#""urn:x-mfdk:earliest-commit-ns":["-10000000"]"#));
     /// assert!(json.contains(r#""urn:x-mfdk:its-shift":["cue=0","mics=480"]"#));
     /// ```
+    ///
+    /// The `grain_rate` of interlaced video is the frame rate, half of
+    /// `rate`: libmxl doubles it to one field a grain.
     pub fn to_json(&self) -> String {
-        let rate =
-            json!({"numerator": self.rate.numerator(), "denominator": self.rate.denominator()});
+        let (n, d) = (self.rate.numerator(), self.rate.denominator());
+        let (n, d) = match self.essence {
+            Essence::Video { scan, .. } if scan != Scan::Progressive => (n / 2, d),
+            _ => (n, d),
+        };
+        let rate = json!({"numerator": n, "denominator": d});
         let mut def = json!({
             "id": self.id,
             "label": self.label,
@@ -389,6 +397,52 @@ pub fn check_input(config: &mxlFlowConfigInfo, format: Format, rate: Rate) -> Re
     Ok(())
 }
 
+/// Checks that an output of `essence` can be written at `rate`: libmxl
+/// takes interlaced video of an even height only, at 25 or 30000/1001
+/// frames a second, so at twice that in fields.
+///
+/// ```
+/// use mfdk_mxl::flow::{Essence, Scan, check_scan};
+/// use mfdk_time::Rate;
+/// let tall = |scan, height| Essence::Video {
+///     media_type: "video/v210".into(), width: 1920, height, scan,
+///     colorspace: "BT709".into(), transfer: "SDR".into(),
+/// };
+/// let video = |scan| tall(scan, 1080);
+/// let rate = |n, d| Rate::new(n, d).unwrap();
+/// assert!(check_scan(&video(Scan::Tff), rate(50, 1)).is_ok());
+/// let odd = check_scan(&tall(Scan::Tff, 1081), rate(50, 1)).unwrap_err();
+/// assert_eq!(odd.field, "frame_height");
+/// assert!(check_scan(&video(Scan::Bff), rate(60000, 1001)).is_ok());
+/// let frames = check_scan(&video(Scan::Tff), rate(25, 1)).unwrap_err();
+/// assert_eq!((frames.field, frames.found.as_str()), ("grain_rate", "25/1"));
+/// assert!(check_scan(&video(Scan::Progressive), rate(25, 1)).is_ok());
+/// ```
+pub fn check_scan(essence: &Essence, rate: Rate) -> Result<(), Mismatch> {
+    let fields = [(50, 1), (60_000, 1001)];
+    let takes = |(n, d)| Rate::new(n, d).is_some_and(|r| r.same_as(rate));
+    match essence {
+        Essence::Video { scan, height, .. } if *scan != Scan::Progressive => {
+            if height % 2 != 0 {
+                return Err(Mismatch {
+                    field: "frame_height",
+                    expected: "even for interlaced video".into(),
+                    found: height.to_string(),
+                });
+            }
+            if fields.into_iter().any(takes) {
+                return Ok(());
+            }
+            Err(Mismatch {
+                field: "grain_rate",
+                expected: "50/1 or 60000/1001 fields a second".into(),
+                found: format!("{}/{}", rate.numerator(), rate.denominator()),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The sample rate of the audio flow whose definition is `def`, IS-04's
 /// `sample_rate`, whose denominator defaults to 1.
 ///
@@ -678,9 +732,10 @@ mod tests {
 
     #[test]
     fn a_video_geometry_becomes_the_flow_documents_video_fields() {
-        // libmxl takes interlaced video at 25/1 or 30000/1001 only.
+        // The rate is the field rate, the document's grain rate the frame
+        // rate, which libmxl takes at 25/1 or 30000/1001 only.
         let v = def(
-            rate(30000, 1001),
+            rate(60000, 1001),
             Essence::Video {
                 media_type: "video/v210".into(),
                 width: 1280,

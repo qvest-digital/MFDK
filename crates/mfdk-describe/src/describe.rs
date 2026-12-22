@@ -1579,7 +1579,8 @@ impl Geometry {
         Geometry::of(GeometryForm::Follow(src.name))
     }
 
-    /// Video only.
+    /// Video only. Interlaced, a grain is one field and the domain's rate
+    /// the field rate: 50/1 or 60000/1001, all libmxl takes.
     pub fn interlace(mut self, scan: Interlace) -> Self {
         self.interlace = Some(scan);
         self

@@ -62,7 +62,9 @@ use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Unresolved, geometry, lateness, media};
+use mfdk_mxl::flow::{
+    Essence, FlowDef, Format, Mismatch, Unresolved, check_scan, geometry, lateness, media,
+};
 use mfdk_mxl::member_flow_id;
 use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
@@ -2836,6 +2838,7 @@ fn outputs<'c>(
                 None,
             ),
         };
+        check_scan(&essence, rate).map_err(|m| refused(format!("geometry: {m}")))?;
         let (fill, constant) = fill(out, || constant(Port::Output(name)));
         specs.push(OutputSpec {
             name: name.clone(),
@@ -4129,6 +4132,30 @@ mod tests {
             ),
             ("fn aux-0", "aux-0:Data")
         );
+    }
+
+    // An interlaced output runs at the field rate: a domain at the frame
+    // rate, or at one libmxl takes no interlaced video at, is refused with
+    // the rates it takes, before a flow is created.
+    #[test]
+    fn an_interlaced_output_needs_a_field_rate() {
+        let mut d = ported();
+        let out = &mut d["components"][0]["outputs"][0];
+        out["kind"] = json!("video");
+        out["format"] = json!("video/v210");
+        out["geometry"] = json!({"width": 1920, "height": 1080, "interlace": "tff",
+            "colorspace": "BT709", "transfer": "SDR"});
+        let specs = |num, den| {
+            let rate = Rate::new(num, den).unwrap();
+            outputs(&d, &json!({}), &[booked("out", 0)], rate, content, |_| None)
+        };
+        assert!(specs(50, 1).is_ok() && specs(60_000, 1001).is_ok());
+        let refused = specs(25, 1).unwrap_err();
+        assert_eq!(
+            refused.message,
+            "output out: geometry: grain_rate is 25/1, expected 50/1 or 60000/1001 fields a second"
+        );
+        assert!(specs(60, 1).is_err());
     }
 
     // The member flows publish the write lateness at the starting values

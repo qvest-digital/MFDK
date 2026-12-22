@@ -7,12 +7,12 @@
 #[path = "../../timecode/tests/process/mod.rs"]
 mod process;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -88,6 +88,17 @@ fn source(id: &str) -> FlowDef {
     }
 }
 
+/// The lines of a grain of `def`: a field's for interlaced video.
+fn lines_of(def: &FlowDef) -> usize {
+    let Essence::Video { height, scan, .. } = def.essence else {
+        panic!("a video source")
+    };
+    match scan {
+        Scan::Progressive => height as usize,
+        Scan::Tff | Scan::Bff => height as usize / 2,
+    }
+}
+
 struct Sources {
     stop: Arc<AtomicBool>,
     from: Arc<AtomicU64>,
@@ -103,6 +114,18 @@ impl Sources {
     /// The sources at `height` lines a frame: at another height, another
     /// definition of the same flows.
     fn tall(dir: &Path, height: u32) -> Sources {
+        Sources::of(dir, 1, move |id| {
+            let mut def = source(id);
+            if let Essence::Video { height: h, .. } = &mut def.essence {
+                *h = height;
+            }
+            def
+        })
+    }
+
+    /// The sources of the definitions `def` gives, at their rate, written
+    /// `ahead_by` grains past the clock's.
+    fn of(dir: &Path, ahead_by: u64, def: impl Fn(&str) -> FlowDef + Send + 'static) -> Sources {
         let stop = Arc::new(AtomicBool::new(false));
         let from = Arc::new(AtomicU64::new(u64::MAX));
         let until = Arc::new(AtomicU64::new(u64::MAX));
@@ -113,26 +136,20 @@ impl Sources {
             // SAFETY: the path holds the domain runtime's libmxl.
             let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
             let domain = Domain::open(&libmxl, &dir).unwrap();
-            let def = |id: &str| {
-                let mut def = source(id);
-                if let Essence::Video { height: h, .. } = &mut def.essence {
-                    *h = height;
-                }
-                def
-            };
+            let (rate, lines) = (def(SOURCE).rate, lines_of(&def(SOURCE)));
             let mut writers = [SOURCE, OTHER].map(|id| domain.grain_writer(&def(id)).unwrap());
             created.send(()).unwrap();
             let mxl = Mxl::new(&libmxl);
-            let mut next = mxl.index_at(rate(), mxl.now());
+            let mut next = mxl.index_at(rate, mxl.now());
             while !stopped.load(Ordering::Relaxed) {
-                // One grain ahead, so the ring still holds each grain when
-                // the engines read it.
-                let ahead = mxl.index_at(rate(), mxl.now()) + 1;
+                // A few grains at most, so the ring still holds each grain
+                // when the engines read it.
+                let ahead = mxl.index_at(rate, mxl.now()) + ahead_by;
                 for k in next..ahead {
                     for (w, writer) in writers.iter_mut().enumerate() {
                         let mut grain = writer.open(k).unwrap();
                         let payload = grain.payload();
-                        let stride = payload.len() / height as usize;
+                        let stride = payload.len() / lines;
                         for (l, line) in payload.chunks_mut(stride).enumerate() {
                             let differs = w == 1
                                 && l == LINE
@@ -328,6 +345,149 @@ fn a_lockstep_set_of_three_on_one_picture_raises_no_verdict() {
     for k in 0..3 {
         assert_eq!(verdicts(&set, k), [], "engine {k}");
     }
+}
+
+/// How many fields past the clock the interlaced sources write.
+const AHEAD: u64 = 4;
+
+/// Waits until the engine `child`'s output flow in the domain at `dir`
+/// holds two seconds of the source's fields at `rate`, each shifted by the
+/// content offset the flow publishes, and checks that its definition names
+/// the frame rate and `mode`. A black field is the input's fill, which an
+/// engine rightly writes where a loaded host delays the source: it counts
+/// for nothing.
+fn fields_read_back(dir: &Path, child: &mut Child, rate: Rate, mode: &str) {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, dir).unwrap();
+    let lines = HEIGHT as usize / 2;
+    let mut good = BTreeSet::new();
+    let deadline = Instant::now() + STUCK;
+    while good.len() < 2 * rate.numerator() as usize / rate.denominator() as usize {
+        assert!(Instant::now() < deadline, "{} fields read back", good.len());
+        assert!(child.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(20));
+        let Ok(reader) = domain.reader(FLOW, Format::Video, rate) else {
+            continue;
+        };
+        let def: serde_json::Value = serde_json::from_str(&domain.flow_def(FLOW).unwrap()).unwrap();
+        let black = mfdk_mxl::flow::black(&def.to_string()).unwrap();
+        let grain_rate = &def["grain_rate"];
+        let fields = Rate::new(
+            2 * grain_rate["numerator"].as_i64().unwrap(),
+            grain_rate["denominator"].as_i64().unwrap(),
+        );
+        assert!(fields.unwrap().same_as(rate), "{def}");
+        assert_eq!(def["interlace_mode"], mode);
+        let shift = def["tags"]["urn:x-mfdk:its-shift"][0].as_str().unwrap();
+        let shift: u64 = shift.strip_prefix("src=").unwrap().parse().unwrap();
+        let Ok(head) = reader.head() else { continue };
+        for k in head.saturating_sub(16)..=head {
+            let Some(field) = process::copied(&reader, k).filter(|f| *f != black) else {
+                continue;
+            };
+            let stride = field.len() / lines;
+            for (l, line) in field.chunks(stride).enumerate() {
+                let want = ((k - shift) as u8).wrapping_add(l as u8);
+                assert!(line.iter().all(|b| *b == want), "field {k}, line {l}");
+            }
+            good.insert(k);
+        }
+    }
+}
+
+// An interlaced output holds its input's fields, one a tick, at both field
+// rates libmxl takes, and the instance's NMOS Flow names the frame rate
+// and the scan. A set's member flows take the same writer and definition.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_interlaced_output_writes_the_inputs_fields() {
+    let cases = [
+        (50, 1, Scan::Tff, "interlaced_tff"),
+        (60_000, 1001, Scan::Bff, "interlaced_bff"),
+    ];
+    for (n, d, scan, mode) in cases {
+        let rate = Rate::new(n, d).unwrap();
+        let fields = move |id: &str| {
+            let mut def = source(id);
+            def.rate = rate;
+            if let Essence::Video { scan: s, .. } = &mut def.essence {
+                *s = scan;
+            }
+            def
+        };
+        let mut b = process::Booking::new(&format!("fields-{n}"));
+        let src =
+            format!(r#"{{"direction":"Input","port":"src","type":"MxlFlow","id":"{SOURCE}"}}"#);
+        let clean =
+            format!(r#"{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{FLOW}"}}"#);
+        b.write("io.json", &format!("[{src},{clean}]"));
+        b.write(
+            "parameters.json",
+            &format!(r#"{{"rate":{{"numerator":{n},"denominator":{d}}},"redundancy":{{"enabled":false,"witness":false}}}}"#),
+        );
+        let _sources = Sources::of(&b.dir.join("mxl"), AHEAD, fields);
+        let mut engines = Engines(vec![spawn(&b)]);
+        fields_read_back(&b.dir.join("mxl"), &mut engines.0[0].0, rate, mode);
+        let (_, nodes) = b
+            .env
+            .iter()
+            .find(|(n, _)| *n == "MFDK_NMOS_LISTEN")
+            .unwrap();
+        let flows = ops_get(nodes, "/x-nmos/node/v1.3/flows");
+        let flows: serde_json::Value = serde_json::from_str(&flows).unwrap();
+        assert_eq!(flows[0]["interlace_mode"], mode, "{flows}");
+        assert_eq!(flows[0]["grain_rate"]["numerator"], n / 2, "{flows}");
+        engines.end();
+    }
+}
+
+// A domain at the frame rate does not read an interlaced input, which runs
+// at the field rate. The engine creates no output and says why, with both
+// rates, in the start hold, and the input's state agrees.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_interlaced_input_at_the_frame_rate_is_refused_with_both_rates() {
+    let mut b = process::Booking::new("frames");
+    let src = format!(r#"{{"direction":"Input","port":"src","type":"MxlFlow","id":"{SOURCE}"}}"#);
+    let clean =
+        format!(r#"{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{FLOW}"}}"#);
+    b.write("io.json", &format!("[{src},{clean}]"));
+    b.write(
+        "parameters.json",
+        r#"{"rate":{"numerator":25,"denominator":1},"redundancy":{"enabled":false,"witness":false}}"#,
+    );
+    let mxl = b.dir.join("mxl");
+    let _sources = Sources::of(&mxl, AHEAD, |id| {
+        let mut def = source(id);
+        def.rate = Rate::new(50, 1).unwrap();
+        if let Essence::Video { scan, .. } = &mut def.essence {
+            *scan = Scan::Tff;
+        }
+        def
+    });
+    let (child, lines) = spawn(&b);
+    let mut engines = Engines(vec![(child, mpsc::channel().1)]);
+    let said = process::wait_for(&lines, "mfdk: journal replayed: 0 entries");
+    let ops = said
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap();
+    let deadline = Instant::now() + STUCK;
+    let want = serde_json::json!([{"name": "src", "cause": "refused",
+        "reason": "grain_rate is 50/1, expected 25/1"}]);
+    loop {
+        let status: serde_json::Value =
+            serde_json::from_str(&ops_get(ops, "/status")).unwrap_or_default();
+        if status["startHold"]["inputs"] == want {
+            assert_eq!(status["inputs"][0]["state"], "refused", "{status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!mxl.join(format!("{FLOW}.mxl-flow")).exists());
+    engines.end();
 }
 
 // A followed input that is absent holds the set's start: slot 0's first

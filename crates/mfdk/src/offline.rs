@@ -38,7 +38,7 @@ use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
 use mfdk_describe::tick::{
     Entry, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
 };
-use mfdk_mxl::flow::{Essence, FlowDef, Scan, Unresolved, black_planes, geometry};
+use mfdk_mxl::flow::{Essence, FlowDef, Scan, Unresolved, black_planes, check_scan, geometry};
 use mfdk_rt::fpenv;
 use mfdk_rt::host::Signal;
 use mfdk_time::{IndexMath, Rate};
@@ -790,6 +790,8 @@ impl Setup {
                                 Unresolved::Follow(m) => format!("output {name}: geometry: {m}"),
                             })
                         })?;
+                    check_scan(&essence, rate)
+                        .map_err(|m| Error::Describe(format!("output {name}: geometry: {m}")))?;
                     let layout = Layout::of(essence, rate, block)
                         .ok_or_else(|| unsupported(&name, &format!("{kind} {format}")))?;
                     (layout, None)
