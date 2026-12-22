@@ -2260,6 +2260,12 @@ impl<M: Marker + Send + Sync> Form<M> {
     }
 }
 
+/// Takes the newest read of the revision a roll moves the engines to: none
+/// where it failed or nothing was asked, whatever an earlier one said.
+fn keep_target<E>(target: &Mutex<Option<u64>>, read: Result<Option<u64>, E>) {
+    *target.lock().unwrap_or_else(|e| e.into_inner()) = read.unwrap_or(None);
+}
+
 /// Keeps `target`, the revision a roll moves the engines to, read every
 /// [`TARGET`] while this replica leads and the engines' keys differ, and
 /// forgets it otherwise: a target of an earlier roll or an earlier lead
@@ -2274,12 +2280,11 @@ async fn follow_target(
     let mut told = String::new();
     loop {
         let leads = raft.metrics().borrow().state == ServerState::Leader && exchange.may_lead();
-        let mut read = None;
+        let mut answer = Ok(None);
         if leads && exchange.with(|c, now| c.mixed_keys(now)) {
-            let answer = match &kube {
-                Some(kube) => kube.target().await.map(Some),
-                None => Ok(None),
-            };
+            if let Some(kube) = &kube {
+                answer = kube.target().await.map(Some);
+            }
             let failed = answer.as_ref().err().map(ToString::to_string);
             let failed = failed.unwrap_or_default();
             if failed != told && !failed.is_empty() {
@@ -2290,9 +2295,8 @@ async fn follow_target(
                 );
             }
             told = failed;
-            read = answer.unwrap_or(None);
         }
-        *target.lock().unwrap_or_else(|e| e.into_inner()) = read;
+        keep_target(&target, answer);
         tokio::time::sleep(TARGET).await;
     }
 }
@@ -4331,5 +4335,18 @@ mod tests {
         assert_eq!(digest(&hex), Some([10; 32]));
         assert_eq!(digest("sha256:0a"), None);
         assert_eq!(digest(&"0a".repeat(32)), None);
+    }
+
+    // A target of an earlier roll would hand the output back: one that is
+    // not read again is forgotten.
+    #[test]
+    fn a_target_not_read_again_is_forgotten() {
+        let target = Mutex::new(None);
+        for none in [Ok(None), Err("the API is away")] {
+            keep_target(&target, Ok::<_, &str>(Some(7)));
+            assert_eq!(*target.lock().unwrap(), Some(7));
+            keep_target(&target, none);
+            assert_eq!(*target.lock().unwrap(), None);
+        }
     }
 }

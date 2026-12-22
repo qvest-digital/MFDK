@@ -1391,9 +1391,11 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
         Some((set.key)(k as u32))
     };
     let mut tick = 0;
+    // The inputs each engine fails to read at the next tick.
+    let failed = std::cell::Cell::new([0; 3]);
     let mut turn = || {
         tick += 1;
-        let committed = decide(&mut lanes, tick, [0; 3]).0;
+        let committed = decide(&mut lanes, tick, failed.take()).0;
         // As the supervisor tells the set's peers.
         let alone: Vec<bool> = (replicas.iter())
             .map(|r| r.keyed.load(Ordering::Acquire) == tick + 1)
@@ -1425,6 +1427,13 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
             assert_eq!(named(), Some(first), "handed over without a target");
         }
         let other = (0..3).find(|&k| (set.key)(k) != first).unwrap();
+        // An input that only `other` failed to read: it could not have
+        // committed the tick under any key.
+        failed.set(std::array::from_fn(|k| 7 * u64::from(k == other as usize)));
+        until("no tick", &|_, alone| {
+            assert!(!alone[other as usize], "withheld for its key alone");
+            true
+        });
         *update.lock().unwrap() = revision(other as usize).to_owned();
         let to = (set.key)(other);
         until("no hand-over", &|c, a| {

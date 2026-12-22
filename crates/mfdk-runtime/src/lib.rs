@@ -325,6 +325,17 @@ fn ready<M: IndexMath>(schedule: &Schedule<M>, newest: Option<u64>, now: u64) ->
         .is_some_and(|t| now <= t.withhold)
 }
 
+/// What a process reports of its ticks ([`Settled::standing`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Standing {
+    /// Its lane did its part of a tick.
+    started: bool,
+    /// It does its part of each tick in time.
+    ready: bool,
+    /// It writes each tick in time.
+    at_clock: bool,
+}
+
 /// What the lane's reports say of its writes.
 #[derive(Debug, Default)]
 struct Settled {
@@ -340,6 +351,23 @@ impl Settled {
     /// one past the newest of those ([`replica::Replica::keyed`]).
     fn healthy(&self, keyed: u64) -> Option<u64> {
         self.newest.max(keyed.checked_sub(1))
+    }
+
+    /// What the process reports at `now`. `able`: nothing but its ticks
+    /// keeps it from being ready.
+    fn standing<M: IndexMath>(
+        &self,
+        schedule: &Schedule<M>,
+        keyed: u64,
+        able: bool,
+        now: u64,
+    ) -> Standing {
+        let healthy = self.healthy(keyed);
+        Standing {
+            started: healthy.is_some(),
+            ready: able && ready(schedule, healthy, now),
+            at_clock: able && ready(schedule, self.newest, now),
+        }
     }
 
     /// Takes one report, and returns the record it is due: the first
@@ -2558,17 +2586,18 @@ where
                 kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
             });
             let keyed = (replica.as_ref()).map_or(0, |(r, _)| r.keyed.load(Ordering::Acquire));
-            let healthy = settled.healthy(keyed);
-            // A built lane starts once every output wrote its first tick,
-            // or withheld it for the replica's key alone.
-            if building && healthy.is_some() {
-                building = false;
-                obs.hold_start(None);
-            }
             // Its connections name the domain, so a port serves none before
             // the domain's id is read.
             let connects = (nmos.as_ref()).is_none_or(|(n, _)| n.domain_read());
-            let is_ready = !unready && connects && threads.fifo() && ready(&schedule, healthy, now);
+            let able = !unready && connects && threads.fifo();
+            let standing = settled.standing(&schedule, keyed, able, now);
+            // A built lane starts once every output wrote its first tick,
+            // or withheld it for the replica's key alone.
+            if building && standing.started {
+                building = false;
+                obs.hold_start(None);
+            }
+            let is_ready = standing.ready;
             let (majority, booked) = (replica.as_ref()).map_or((true, true), |(r, _)| {
                 r.exchange
                     .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
@@ -2608,7 +2637,6 @@ where
                     obs.input_reads(usize::from(i), reads, offset);
                 }
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
-                let at_clock = is_ready && ready(&schedule, settled.newest, now);
                 let outputs: Vec<Value> = (0..)
                     .zip(&booking.outputs)
                     .map(|(i, o)| {
@@ -2616,7 +2644,7 @@ where
                         let on = routes::written_at(logged.get().observed(), &command, now);
                         obs.output_off(i, !on);
                         json!({"name": o.name, "newestWritten": settled.newest.filter(|_| on),
-                               "atClock": at_clock, "disabled": !on})
+                               "atClock": standing.at_clock, "disabled": !on})
                     })
                     .collect();
                 obs.health
@@ -4983,6 +5011,29 @@ mod tests {
         assert_eq!(settled.healthy(6), Some(5));
         assert_eq!(settled.healthy(3), Some(4));
         assert_eq!(settled.newest, Some(4));
+    }
+
+    // A replica of the key a roll moves to writes nothing until its key is
+    // named, and the roll goes on only once it is ready: ticks withheld for
+    // its key alone start and keep it. It reports nothing written.
+    #[test]
+    fn a_replica_that_withholds_for_its_key_is_ready_and_delivers_nothing() {
+        let schedule = singleton(0);
+        let in_time = schedule.times(6).unwrap().withhold;
+        let standing = |newest, keyed, able, now| {
+            let settled = Settled {
+                newest,
+                failed: None,
+            };
+            let s = settled.standing(&schedule, keyed, able, now);
+            [s.started, s.ready, s.at_clock]
+        };
+        assert_eq!(standing(None, 0, true, in_time), [false; 3]);
+        assert_eq!(standing(None, 6, true, in_time), [true, true, false]);
+        assert_eq!(standing(Some(2), 6, true, in_time), [true, true, false]);
+        assert_eq!(standing(Some(5), 0, true, in_time), [true; 3]);
+        assert_eq!(standing(Some(5), 0, false, in_time), [true, false, false]);
+        assert_eq!(standing(None, 6, true, in_time + 1), [true, false, false]);
     }
 
     // A tick commits on every output or on none: a grain output that
