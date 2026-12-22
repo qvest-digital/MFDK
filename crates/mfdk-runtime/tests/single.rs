@@ -49,10 +49,15 @@ fn rate() -> Rate {
 }
 
 fn http(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, Value) {
+    keyed(addr, path, body, "")
+}
+
+/// [`http`] with the header lines `key`.
+fn keyed(addr: std::net::SocketAddr, path: &str, body: &str, key: &str) -> (u16, Value) {
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(STUCK)).unwrap();
     let request = format!(
-        "POST {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\n{key}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).unwrap();
@@ -282,16 +287,7 @@ impl Running {
 fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = run(dir.path());
-    let deadline = Instant::now() + STUCK;
-    // Until the leader enabled the command's digest the API answers 409.
-    let (status, record) = loop {
-        let (status, body) = http(first.api, "/api/v1/commands/set", r#"{"args": {"to": 5}}"#);
-        if status != 409 && status != 503 {
-            break (status, body);
-        }
-        assert!(Instant::now() < deadline, "{status} {body}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let (status, record) = post(first.api, "set", r#"{"args": {"to": 5}}"#);
     assert_eq!(status, 200, "{record}");
     assert_eq!(record["status"], "applied", "{record}");
     assert_eq!(first.params(first.first), 0, "the first tick precedes it");
@@ -407,13 +403,18 @@ fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
     again.end();
 }
 
-/// Posts `body` to the command `name` until the leader enabled its digest,
-/// and returns the status and record it answers.
+/// Posts `body` to the command `name` under one idempotency key while the
+/// answer is a retryable problem, as until the leader enabled its digest,
+/// and returns the status and record it answers. A singleton that never
+/// answers fails.
 fn post(api: std::net::SocketAddr, name: &str, body: &str) -> (u16, Value) {
+    let path = format!("/api/v1/commands/{name}");
+    // Unique also among the processes that share a journal.
+    let key = format!("idempotency-key: {:x}\r\n", tai_now());
     let deadline = Instant::now() + STUCK;
     loop {
-        let (status, record) = http(api, &format!("/api/v1/commands/{name}"), body);
-        if status != 409 && status != 503 {
+        let (status, record) = keyed(api, &path, body, &key);
+        if record["retryable"] != true {
             return (status, record);
         }
         assert!(Instant::now() < deadline, "{status} {record}");

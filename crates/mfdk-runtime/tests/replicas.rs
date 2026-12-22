@@ -3469,6 +3469,22 @@ fn an_is12_write_applies_on_every_engine_once_every_engine_announced_it() {
     }
 }
 
+/// What `send` answers once that is no retryable problem, as a client sends
+/// the same payload again under its key: a leader or its quorum can lapse
+/// for a moment on a loaded host. `between` runs before each resend. A set
+/// that never answers fails.
+fn settled(mut send: impl FnMut() -> (u16, Value), mut between: impl FnMut()) -> (u16, Value) {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let (status, body) = send();
+        if body["retryable"] != true {
+            return (status, body);
+        }
+        assert!(Instant::now() < deadline, "{status} {body}");
+        between();
+    }
+}
+
 // A command sent to a follower's API reaches the leader over the wire,
 // which stamps it once every engine announced its digest; the follower
 // answers with the record once the entry is committed and admitted. The
@@ -3493,15 +3509,12 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
         // Until every engine's digests are enabled, the command is
         // unavailable; a deadline only ends a stuck test.
         let deadline = Instant::now() + STUCK;
-        let (status, record) = loop {
-            let (status, body) =
-                keyed(api, "POST", "/api/v1/commands/set", in_a_minute, Some("k1"));
-            if status != 409 && status != 503 {
-                break (status, body);
-            }
-            assert!(Instant::now() < deadline, "{status} {body}");
-            committing(&mut fences, &mut tick);
+        let set = |at, body: &'static str, key| {
+            move || keyed(at, "POST", "/api/v1/commands/set", body, Some(key))
         };
+        let (status, record) = settled(set(api, in_a_minute, "k1"), || {
+            committing(&mut fences, &mut tick)
+        });
         assert_eq!(status, 202, "{record}");
         assert_eq!(record["status"], "scheduled");
         assert!(record["activation"]["activation_time"].is_string());
@@ -3526,28 +3539,18 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
             "{there}"
         );
         assert_eq!(there["revision"], got["revision"]);
-        let (status, resent) = loop {
-            let r = keyed(
-                other,
-                "POST",
-                "/api/v1/commands/set",
-                in_a_minute,
-                Some("k1"),
-            );
-            if r.0 != 503 {
-                break r;
-            }
-            assert!(Instant::now() < deadline, "{r:?}");
-            committing(&mut fences, &mut tick);
-        };
+        let (status, resent) = settled(set(other, in_a_minute, "k1"), || {
+            committing(&mut fences, &mut tick)
+        });
         assert_eq!((status, &resent["id"]), (202, &record["id"]), "{resent}");
         assert_eq!(resent["activation"], record["activation"]);
 
         let far = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "400:0"}}"#;
-        let (status, problem) = http(api, "POST", "/api/v1/commands/set", far);
+        let (status, problem) = settled(set(api, far, "k2"), || committing(&mut fences, &mut tick));
         assert_eq!((status, &problem["code"]), (422, &json!("too_far_ahead")));
         let past = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_absolute", "requested_time": "1:0"}, "late": "reject"}"#;
-        let (status, problem) = http(api, "POST", "/api/v1/commands/set", past);
+        let (status, problem) =
+            settled(set(api, past, "k3"), || committing(&mut fences, &mut tick));
         assert_eq!((status, &problem["code"]), (422, &json!("too_soon")));
         assert!(problem["earliest"].is_string());
 
@@ -3567,7 +3570,7 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
             sent.join().unwrap()
         };
         for at in [api, other] {
-            let (status, cancelled) = cancel(at);
+            let (status, cancelled) = settled(|| cancel(at), || ());
             let answer = (status, &cancelled["status"]);
             assert_eq!(answer, (200, &json!("cancelled")), "{cancelled}");
         }
