@@ -335,8 +335,10 @@ impl Nmos {
                 .discovery
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            // Deleted at a departure. The thread runs until the stop: one that
+            // ends before it counts as failed.
             let Some(discovery) = guard.as_mut() else {
-                return;
+                continue;
             };
             // The term first, then whether it leads, then one read of the
             // log for the documents and the registration: a view read in a
@@ -1389,7 +1391,7 @@ mod tests {
         let (served, stop) = (Served::default(), AtomicBool::new(false));
         thread::scope(|s| {
             let _stop = Stop(&stop);
-            s.spawn(|| n.run(None, &AtomicU64::new(0), &served, &stop));
+            let run = s.spawn(|| n.run(None, &AtomicU64::new(0), &served, &stop));
             while seen.lock().unwrap().is_empty() {
                 thread::sleep(Duration::from_millis(50));
             }
@@ -1402,6 +1404,8 @@ mod tests {
                 "{:?}",
                 seen.lock().unwrap()
             );
+            // A control thread that ends before the stop fails the process.
+            assert!(!run.is_finished());
         });
     }
 
