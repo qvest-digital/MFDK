@@ -1544,7 +1544,7 @@ impl Replayed<'_, '_, '_, '_> {
                 .reader
                 .as_ref()
                 .and_then(Reader::depth)
-                .and_then(|depth| crate::schedule::tick_ns(i.spec.rate, depth));
+                .and_then(|depth| mfdk_describe::timing::tick_ns(i.spec.rate, depth));
             reach = reach.min(usable(input, &i.spec, ns));
         }
         reach

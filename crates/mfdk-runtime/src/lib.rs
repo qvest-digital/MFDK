@@ -635,14 +635,8 @@ fn ring_short<M: IndexMath>(
     histories: &[u64],
 ) -> Option<(usize, u64)> {
     histories.iter().enumerate().find_map(|(o, history)| {
-        let bound = mfdk_rt::schedule::ring_bound(
-            *history,
-            schedule.tick_ns(),
-            replica::W_NS,
-            guard,
-            replica::J_W,
-            schedule.catch_up_ns(),
-        );
+        let reader = schedule.reader(replica::W_NS, guard, replica::J_W);
+        let bound = mfdk_rt::schedule::ring_bound(*history, reader);
         (schedule.ahead() > bound).then_some((o, bound))
     })
 }

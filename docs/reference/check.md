@@ -32,7 +32,7 @@ flowchart LR
 | golden | the dry run of [`mfdk bless`](../concepts/goldens.md) for the host's triple, against the merge base with `--base` | MFDK-DET-002, MFDK-GLD-001 |
 | keys | against the highest `vX.Y.Z` tag reachable from HEAD that does not point at HEAD: a golden row at a key that tag's rows hold, with other output hashes (001) or the same outputs and another state hash (002); a command of that tag's `mfdk.lock.json` whose digest changed or that is gone, unless the package's version is a major version over the tag's: a higher major version, or below 1.0.0 a higher minor version, the rule of a [release](release.md#change-from-the-previous-release) (003). A new command passes | MFDK-KEY-001..003 |
 | rt | a hard-rt domain only, on the host: `cargo clippy --lib` with the RT deny list (`crates/mfdk-rt/clippy.toml`) as its configuration, which lints every crate of the function's workspace the library depends on, the compute crate among them; `cargo test --test no_alloc`, the harness `mfdk new` writes; the same on the nightly the builder image holds, built with RealtimeSanitizer; and the harness's ignored `soak`, built with `--release`, at the default and the smallest block | MFDK-LNT-002 ([deny lists](../concepts/rt-setup.md)) |
-| budget | the descriptor's `computeUs` against the admission checks at every rate the function can be configured to, at the smallest and the largest block: the start-time check's refusals of a redundant `unbounded` component, `depth_exceeds_one` and `compute_exceeds_half_tick`, in its words; the latency and throughput bounds; and a donor's copy of the declared signal state | |
+| budget | the descriptor's `computeUs` against the admission checks at every rate the function can be configured to, at the smallest and the largest block: the start-time check's refusals of a redundant `unbounded` component, `depth_exceeds_one` and `compute_exceeds_half_tick`, in its words; the latency and throughput bounds; and a donor's copy of the declared signal state. `review` findings name the [history](#history) the outputs need | |
 | decisions | the descriptor's provisional marks: `skip` with reason `provisional`, naming each by JSON pointer, while one remains | MFDK-DEC-001 |
 | kind | [Install and test the native image](#kind) on request | [Kind cases](kind.md#cases) |
 
@@ -81,6 +81,29 @@ process at block 1 over 100000 ticks: p50 30 ns, p99.99 260 ns, against computeU
 
 The finding never fails the step; a time above the scaled figure ends
 in `, above it`. The budget step reads only the declared figures.
+
+### History
+
+A flow's readable history is fixed when it is created, from the history
+duration of its MXL domain, which the check cannot see. For a component
+with outputs, the budget step writes a `review` finding per rate at the
+smallest and the largest block: the least duration, rounded up to 1 ms,
+that leaves the reference reader of
+[writing ahead](../concepts/scheduler.md#writing-ahead) its history. Where
+the domain declares `ahead`, the finding also gives the duration its
+`maxMs` needs and how far ahead libmxl's default of 200 ms allows, rounded
+down to 0.1 ms. For the timecode example at 25p:
+
+```
+at rate 25/1 and block 1 the outputs need an MXL history (urn:x-mxl:option:history_duration/v1.0) of 240 ms, 280 ms to write the declared 40 ms ahead; libmxl's default of 200 ms allows 0.0 ms ahead
+```
+
+A domain needs the longest duration of the rates it runs. It is set in
+ns, as `urn:x-mxl:option:history_duration/v1.0` in the `options.json` at
+the MXL domain's root, and a flow created before the change keeps its
+history. A finding never
+fails the step. An input at a larger margin than the reference reader's,
+such as one of an ordered merge, needs more.
 
 ## Kind
 

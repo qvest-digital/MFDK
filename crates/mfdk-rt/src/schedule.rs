@@ -13,12 +13,12 @@
 
 use std::ops::Range;
 
+use mfdk_describe::timing::tick_ns;
+pub use mfdk_describe::timing::{Reader, catch_up_budget, ring_bound};
 use mfdk_time::{IndexMath, Rate};
 
 /// The last instant of the timeline: libmxl computes times as `i64`.
 const LAST_NS: u64 = i64::MAX as u64;
-/// The least wall-clock time the catch-up budget covers, in ns.
-const CATCH_UP_FLOOR_NS: u64 = 10_000_000;
 
 /// Whether the domain's ticks are fenced and held across replicas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +101,7 @@ pub struct Schedule<M> {
     floor: Timing,
     /// The durations in force: the floor, or what [`Schedule::adapt`] set.
     timing: Timing,
+    continuous: bool,
     budget: u64,
     /// The most a singleton's margin may rise to: its floor plus the raise
     /// allowance Y, so its write lateness stays within the `W_0 + Y` its
@@ -153,6 +154,7 @@ impl<M: IndexMath> Schedule<M> {
             timing: floor,
             ceiling: u64::MAX,
             ahead: 0,
+            continuous,
             budget: catch_up_budget(rate, block, continuous).ok_or(Error::Overflow)?,
         };
         // Every tick's instants are the end plus these durations.
@@ -187,6 +189,19 @@ impl<M: IndexMath> Schedule<M> {
     /// X, how far ahead of the clock the domain writes.
     pub fn ahead(&self) -> u64 {
         self.ahead
+    }
+
+    /// The reference reader [`ring_bound`] takes at this tick period, with
+    /// contact window `w`, clock guard `g` and writer jitter `jitter`.
+    pub fn reader(&self, w: u64, g: u64, jitter: u64) -> Reader {
+        Reader {
+            tau: self.tick_ns,
+            w,
+            g,
+            jitter,
+            catch_up: self.catch_up_ns(),
+            continuous: self.continuous,
+        }
     }
 
     /// The catch-up budget in ns: the ticks a lane may run behind, each
@@ -375,21 +390,6 @@ impl<M: IndexMath> Schedule<M> {
     }
 }
 
-/// The most a domain may write ahead of the clock on an output whose
-/// readable history is `history` ns: what the fit test of a reference
-/// reader leaves, `H - max(2 tau, 12 ms) - D - catch-up - x - 50 ms`, at
-/// least 0. The reader runs at tick period `tau` with contact window `w`,
-/// clock guard `g` and write jitter `jitter`, so D is `min(10 ms, tau -
-/// w)` and x `2g + jitter`; `catch_up` is its catch-up budget in ns.
-pub fn ring_bound(history: u64, tau: u64, w: u64, g: u64, jitter: u64, catch_up: u64) -> u64 {
-    const MS: u64 = 1_000_000;
-    let d = (10 * MS).min(tau.saturating_sub(w));
-    let x = g.saturating_mul(2).saturating_add(jitter);
-    [(2 * tau).max(12 * MS), d, catch_up, x, 50 * MS]
-        .into_iter()
-        .fold(history, u64::saturating_sub)
-}
-
 /// How long after a tick's end its output becomes readable at the
 /// declared floor, in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,25 +400,6 @@ pub struct Lateness {
     pub write: i64,
     /// E: `M + K - X`, the earliest an on-time member commits.
     pub earliest: i64,
-}
-
-/// How many ticks a domain at `rate` with `block` indices per tick may run
-/// behind before it is beyond its catch-up budget: two for a continuous
-/// domain, audio, one for a discrete one, video and data, and either as
-/// many as cover 10 ms where that is more. `None` on overflow.
-pub fn catch_up_budget(rate: Rate, block: u64, continuous: bool) -> Option<u64> {
-    let ticks = CATCH_UP_FLOOR_NS.div_ceil(tick_ns(rate, block)?);
-    Some(ticks.max(if continuous { 2 } else { 1 }))
-}
-
-/// The period of a tick of `block` indices at `rate`, rounded up to a whole
-/// nanosecond.
-pub(crate) fn tick_ns(rate: Rate, block: u64) -> Option<u64> {
-    let n = u128::from(rate.numerator().unsigned_abs());
-    let ns = u128::from(block)
-        .checked_mul(1_000_000_000)?
-        .checked_mul(u128::from(rate.denominator().unsigned_abs()))?;
-    u64::try_from(ns.div_ceil(n)).ok()
 }
 
 /// Whether the time of `index` at `rate` is on the timeline. The exact
@@ -527,20 +508,17 @@ mod tests {
     fn the_ring_bound_is_what_a_reference_readers_fit_leaves() {
         let us = MS / 1000;
         let fifty = schedule(rate(50, 1), 1, 1, Profile::Singleton);
-        let tau = fifty.tick_ns();
-        let bound = |g| ring_bound(180 * MS, tau, 8 * MS, g, 200 * us, fifty.catch_up_ns());
+        let bound = |g| ring_bound(180 * MS, fifty.reader(8 * MS, g, 200 * us));
         assert_eq!(bound(6 * MS), 47_800 * us);
         assert_eq!(bound(MS), 57_800 * us);
         let slow = schedule(rate(25, 1), 1, 1, Profile::Singleton);
-        let at25 = ring_bound(
-            160 * MS,
-            slow.tick_ns(),
-            8 * MS,
-            6 * MS,
-            200 * us,
-            slow.catch_up_ns(),
-        );
+        let at25 = ring_bound(160 * MS, slow.reader(8 * MS, 6 * MS, 200 * us));
         assert_eq!(at25, 0);
+        // Audio at 1 ms blocks holds its 10 ms although its tick is
+        // shorter than w: 105.8 ms of 200 readable.
+        let audio = schedule(rate(48000, 1), 48, 1, Profile::Singleton);
+        let at48k = ring_bound(200 * MS, audio.reader(8 * MS, 6 * MS, 200 * us));
+        assert_eq!(at48k, 105_800 * us);
     }
 
     // Written 15 ms ahead, past M + K = 10 ms, a tick's due, earliest

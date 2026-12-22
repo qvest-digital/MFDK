@@ -4,7 +4,8 @@
 //! budget  the committed descriptor's domain at every rate it can be
 //!         configured to, at its smallest and largest block: a redundant
 //!         unbounded component's depth and half tick in the start-time
-//!         check's words, then describe's latency, throughput and copy
+//!         check's words, then describe's latency, throughput and copy;
+//!         findings of the history its flows need
 //! rt      hard-rt only; clippy with the RT deny list     MFDK-LNT-002
 //!         cargo test --test no_alloc
 //!         the same on the pinned nightly with RealtimeSanitizer
@@ -15,6 +16,7 @@ use std::ops::RangeInclusive;
 
 use mfdk_describe::declare::Rational;
 use mfdk_describe::descriptor::{Admission, compute_at, within_half_tick};
+use mfdk_describe::timing::{DEFAULT_HISTORY_NS, History, guard};
 
 use super::*;
 
@@ -41,6 +43,12 @@ struct Domain {
     copied: Option<u64>,
     /// A domain without outputs is gated as a discrete one.
     outputs: bool,
+    /// The domain has an audio output.
+    audio: bool,
+    /// The clock guard g, in ns.
+    guard: u64,
+    /// The most the domain declares to write ahead, in ms.
+    ahead_ms: Option<u64>,
 }
 
 fn descriptor(function: &Function) -> Result<Value, String> {
@@ -134,6 +142,9 @@ fn domain(descriptor: &Value) -> Result<Domain, String> {
             .as_u64()
             .filter(|_| redundant),
         outputs: outputs.iter().any(|o| on_domain(&o)),
+        audio: (outputs.iter().filter(on_domain)).any(|o| o["kind"] == "audio"),
+        guard: guard(descriptor),
+        ahead_ms: d["ahead"]["maxMs"].as_u64(),
     })
 }
 
@@ -190,31 +201,76 @@ fn refusals(d: &Domain) -> Vec<String> {
     out
 }
 
+/// Per rate at the smallest and the largest block, the history duration an
+/// MXL domain must keep for a reader of the domain's flows, and for one
+/// that declares `ahead` how far libmxl's default lets it write ahead.
+/// Durations round up and the bound down.
+fn history_findings(d: &Domain) -> Vec<String> {
+    let mut out = Vec::new();
+    if !d.outputs {
+        return out;
+    }
+    let ms = |ns: u64| ns.div_ceil(1_000_000);
+    for rate in &d.rates {
+        for block in [*d.blocks.start(), *d.blocks.end()] {
+            let Some(h) = History::new(*rate, block, d.audio, d.admission.discrete, d.guard) else {
+                continue;
+            };
+            let mut line = format!(
+                "at rate {}/{} and block {block} the outputs need an MXL history \
+                 (urn:x-mxl:option:history_duration/v1.0) of {} ms",
+                rate.numerator,
+                rate.denominator,
+                ms(h.duration(0))
+            );
+            if let Some(ahead) = d.ahead_ms {
+                line += &format!(
+                    ", {} ms to write the declared {ahead} ms ahead; libmxl's default of {} ms \
+                     allows {:.1} ms ahead",
+                    ms(h.duration(ahead.saturating_mul(1_000_000))),
+                    ms(DEFAULT_HISTORY_NS),
+                    (h.ahead(DEFAULT_HISTORY_NS) / 100_000) as f64 / 10.0
+                );
+            } else if h.duration(0) > DEFAULT_HISTORY_NS {
+                line += &format!(", above libmxl's default of {} ms", ms(DEFAULT_HISTORY_NS));
+            }
+            out.push(line);
+        }
+    }
+    out.dedup();
+    out
+}
+
 pub(super) fn budget(function: &Function, report: &mut Report) {
     let step = Step::Budget;
     let outcome = match descriptor(function).and_then(|v| domain(&v)) {
         Err(e) => Outcome::new(step, None, Status::Error, &e),
-        Ok(d) => match refusals(&d).as_slice() {
-            [] => Outcome::new(
-                step,
-                None,
-                Status::Pass,
-                &format!(
-                    "{} rate{} at blocks {}..={}",
-                    d.rates.len(),
-                    if d.rates.len() == 1 { "" } else { "s" },
-                    d.blocks.start(),
-                    d.blocks.end()
+        Ok(d) => {
+            for line in history_findings(&d) {
+                report.find(step, "review", line);
+            }
+            match refusals(&d).as_slice() {
+                [] => Outcome::new(
+                    step,
+                    None,
+                    Status::Pass,
+                    &format!(
+                        "{} rate{} at blocks {}..={}",
+                        d.rates.len(),
+                        if d.rates.len() == 1 { "" } else { "s" },
+                        d.blocks.start(),
+                        d.blocks.end()
+                    ),
                 ),
-            ),
-            all => Outcome::new(step, None, Status::Fail, &all[0]).saw(
-                &format!(
-                    "computeUs admitted at every rate and block of domain {}",
-                    d.name
+                all => Outcome::new(step, None, Status::Fail, &all[0]).saw(
+                    &format!(
+                        "computeUs admitted at every rate and block of domain {}",
+                        d.name
+                    ),
+                    &all.join("\n"),
                 ),
-                &all.join("\n"),
-            ),
-        },
+            }
+        }
     };
     report.push(outcome);
 }
@@ -454,6 +510,9 @@ mod tests {
             admission,
             copied: None,
             outputs: true,
+            audio: false,
+            guard: 6_000_000,
+            ahead_ms: None,
         }
     }
 
@@ -705,5 +764,43 @@ mod tests {
         let image = include_str!("../../../../images/Dockerfile");
         assert!(ci.contains(&format!("NIGHTLY: {NIGHTLY}\n")));
         assert!(image.contains(&format!("rustup toolchain install {NIGHTLY} ")));
+    }
+
+    // Every rate gets its line: with `ahead` the bound at the default
+    // history and what the declared write-ahead needs, without it only
+    // what a reader needs. A domain without outputs has none.
+    #[test]
+    fn each_rate_is_told_the_history_its_flows_need() {
+        let mut d = of(video(100), &[(25, 1), (30000, 1001), (50, 1)], 1..=1);
+        assert_eq!(
+            history_findings(&d),
+            [
+                "at rate 25/1 and block 1 the outputs need an MXL history \
+                 (urn:x-mxl:option:history_duration/v1.0) of 240 ms, above \
+                 libmxl's default of 200 ms",
+                "at rate 30000/1001 and block 1 the outputs need an MXL history \
+                 (urn:x-mxl:option:history_duration/v1.0) of 234 ms, above \
+                 libmxl's default of 200 ms",
+                "at rate 50/1 and block 1 the outputs need an MXL history \
+                 (urn:x-mxl:option:history_duration/v1.0) of 160 ms",
+            ]
+        );
+        d.ahead_ms = Some(40);
+        assert_eq!(
+            history_findings(&d),
+            [
+                "at rate 25/1 and block 1 the outputs need an MXL history \
+                 (urn:x-mxl:option:history_duration/v1.0) of 240 ms, 280 ms to \
+                 write the declared 40 ms ahead; libmxl's default of 200 ms allows 0.0 ms ahead",
+                "at rate 30000/1001 and block 1 the outputs need an MXL history \
+                 (urn:x-mxl:option:history_duration/v1.0) of 234 ms, 267 ms \
+                 to write the declared 40 ms ahead; libmxl's default of 200 ms allows 0.0 ms ahead",
+                "at rate 50/1 and block 1 the outputs need an MXL history \
+                 (urn:x-mxl:option:history_duration/v1.0) of 160 ms, 200 ms to \
+                 write the declared 40 ms ahead; libmxl's default of 200 ms allows 47.8 ms ahead",
+            ]
+        );
+        d.outputs = false;
+        assert!(history_findings(&d).is_empty());
     }
 }

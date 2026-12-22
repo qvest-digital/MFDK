@@ -46,9 +46,6 @@ pub const VALUE_BYTES: usize = 1 << 10;
 /// role paths included.
 pub const PROPERTY_BYTES: usize = 32 << 10;
 
-/// The longest hold D.
-pub const MAX_D_NS: u64 = 10 * MS;
-
 /// The least lead cap.
 pub const MIN_CAP_NS: u64 = 50 * MS;
 
@@ -96,11 +93,7 @@ pub fn derive(r: Requirement, tau: u64, video: bool) -> Option<Timing> {
     if tau == 0 {
         return None;
     }
-    let d = if video {
-        MAX_D_NS.min(tau.saturating_sub(r.w))
-    } else {
-        MAX_D_NS
-    };
+    let d = mfdk_time::hold(tau, r.w, !video);
     let lead_min = COMMIT_NS
         .checked_add(r.w)?
         .checked_add(r.g.checked_mul(2)?)?
