@@ -2976,6 +2976,23 @@ fn an_entry_restored_above_the_snapshot_and_applied_before_the_restart_degrades_
     assert_eq!(listed.unwrap().len(), 2, "both listed");
 }
 
+// The same store, a peer listing entry 5 as committed before this log
+// commits it: it is held in time all the same, as this voter processed no
+// tick.
+#[test]
+fn a_restored_entry_a_peer_lists_as_committed_first_is_held_in_time() {
+    let mut cs = mesh(2);
+    let now = 100 * MS;
+    let e = stored_entry(id(1, 5), 0, 50 * MS);
+    for c in &mut cs {
+        c.follow(Change::Restored(&e), now);
+    }
+    cs[1].follow(Change::Committed(&e), now);
+    round(&mut cs, now, &[]);
+    cs[0].follow(Change::Committed(&e), now + PERIOD);
+    assert_eq!(held(&cs[0], id(1, 5)), Some(Held::InTime));
+}
+
 // The same store, entry 5 not yet committed. Until its commit is known
 // it is awaited, past its deadline too, and degrades every tick; once
 // this voter processed a tick that lacks it, its commit leaves it
