@@ -180,9 +180,15 @@ impl Component for Gain {
             let mut input = input.into_iter().flat_map(|part| part.as_chunks::<4>().0);
             let [a, b] = out.channel(ch);
             let samples = a.as_chunks_mut::<4>().0.iter_mut();
+            // Outside a ramp every sample has the same gain.
+            let mut held = (ramp.at(first), factor(ramp.at(first)));
             for (i, sample) in (first..).zip(samples.chain(b.as_chunks_mut::<4>().0)) {
                 let x = input.next().map_or(0.0, |x| f32::from_le_bytes(*x));
-                *sample = (x * factor(ramp.at(i))).to_le_bytes();
+                let q8 = ramp.at(i);
+                if q8 != held.0 {
+                    held = (q8, factor(q8));
+                }
+                *sample = (x * held.1).to_le_bytes();
             }
         }
         Outcome::Write
