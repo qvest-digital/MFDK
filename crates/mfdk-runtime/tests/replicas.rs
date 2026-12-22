@@ -5198,3 +5198,29 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
         r.stop();
     }
 }
+
+// Without an API to read, an engine classes its departure unknown and
+// waits at the gate. Once the others report theirs, the set stops and it
+// leaves; the gate would hold it for 120 s.
+#[test]
+fn an_unknown_departure_leaves_the_gate_once_the_others_depart() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let r = &replicas[2];
+    let mut drain = r.depart(|_| None, r.departure);
+    assert_eq!(r.drain(&mut drain), Step::Wait { gated: true });
+    for other in &replicas[..2] {
+        other
+            .exchange
+            .with(|c, _| c.depart(Some(mfdk_replica::depart::Class::Unknown), true));
+    }
+    let deadline = Instant::now() + STUCK;
+    while r.drain(&mut drain) != Step::Leave(None) {
+        assert!(Instant::now() < deadline, "it waits at the gate");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}

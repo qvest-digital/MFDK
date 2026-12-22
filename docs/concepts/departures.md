@@ -39,13 +39,19 @@ skipped from there.
 The API read that classifies a departure has 500 ms
 (`CLASSIFY_BUDGET`). All departing, from the contact reports, overrides
 any answer but a stop or a roll; without an answer by then the class is
-all departing or `Unknown`.
+all departing or `Unknown`. A StatefulSet the API no longer has was
+deleted, a stop, also where its pods were orphaned to run on: one of
+them evicted then leaves without handing over. An `Unknown` departure looks again at each step until
+its `Departure` committed: once every other engine reports a
+departure, classed neither roll nor resync, it is all departing and leaves, so a stop whose SIGTERMs land farther apart
+than the budget does not wait out the gate. A `Roll` stays gated,
+whatever its peers report.
 
 | class | from | gate | hands over | asks for a `Departure` |
 |---|---|---|---|---|
-| stop | `spec.replicas` 0, StatefulSet or instance deleting | no | no | no |
+| stop | `spec.replicas` 0, StatefulSet or instance deleting or gone | no | no | no |
 | roll | revision not the StatefulSet's update revision | yes | yes | yes |
-| all departing | every other engine voter reports departing, outside a roll | no | no | no |
+| all departing | every other engine voter reports departing, none of them for a roll or a resync | no | no | no |
 | scale-in | ordinal at or above `spec.replicas` | no | yes | yes, then the voter is removed |
 | eviction | any other API answer: eviction, drain, node shutdown | no | yes | yes |
 | unknown | no API answer within the budget | yes | if another engine produces | yes |

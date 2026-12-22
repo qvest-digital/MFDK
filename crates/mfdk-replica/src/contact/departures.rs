@@ -509,7 +509,7 @@ fn a_diverged_engine_is_no_successor() {
 fn all_departing_successor_and_a_producing_peer_read_the_reports() {
     let mut cs = mesh(None);
     rounds(&mut cs, 0, 20 * MS, &[]);
-    assert!(!cs[0].all_departing());
+    assert!(!cs[0].all_departing(false));
     assert!(cs[0].successor(2, 20 * MS) && !cs[0].successor(1, 20 * MS));
     // Unheard for longer than w but not yet held silent, 2 stays a
     // successor; held silent, it is none.
@@ -523,18 +523,32 @@ fn all_departing_successor_and_a_producing_peer_read_the_reports() {
         !cs[0].successor(2, 30 * MS),
         "a departing engine takes nothing over"
     );
-    assert!(!cs[0].all_departing());
+    assert!(!cs[0].all_departing(false));
     cs[2].depart(None, false);
     rounds(&mut cs, 32 * MS, 40 * MS, &[]);
-    assert!(cs[0].all_departing());
+    assert!(cs[0].all_departing(false));
+    // Not classed yet, either may be a roll.
+    assert!(!cs[0].all_departing(true));
     assert!(!cs[0].has_successor(40 * MS));
     assert!(!cs[0].peer_produces(40 * MS));
+    // One of them rolls or resyncs: it comes back.
+    cs[2].depart(Some(Class::Unknown), true);
+    for (at, class, all) in [
+        (42 * MS, Class::Unknown, true),
+        (52 * MS, Class::Roll, false),
+        (62 * MS, Class::Resync, false),
+    ] {
+        cs[1].depart(Some(class), true);
+        rounds(&mut cs, at, at + 8 * MS, &[]);
+        assert_eq!(cs[0].all_departing(true), all, "{class:?}");
+        assert_eq!(cs[0].all_departing(false), all, "{class:?}");
+    }
     // A single voter has nobody departing beside it.
     let mut one = Contact::new(1, Role::Engine, T);
     let mut config = Config::default();
     config.sets.push(Fixed::from_slice(&[1]).unwrap()).unwrap();
     one.set_config(config, &[]);
-    assert!(!one.all_departing());
+    assert!(!one.all_departing(false));
 }
 
 // At 2 + W an engine's other set is the witness and the witness's an
@@ -561,10 +575,19 @@ fn a_producing_peer_commits_and_does_not_depart() {
     }
     rounds(&mut cs, 0, 20 * MS, &[]);
     assert!(cs[0].peer_produces(20 * MS));
+    assert!(!cs[0].peer_produces(20 * MS + T.silence()), "held silent");
+    cs[1].withdraw(0);
+    cs[2].withdraw(0);
+    rounds(&mut cs, 22 * MS, 24 * MS, &[]);
+    assert!(!cs[0].peer_produces(24 * MS), "both withhold");
+    cs[1].resume();
+    cs[2].resume();
+    rounds(&mut cs, 26 * MS, 28 * MS, &[]);
+    assert!(cs[0].peer_produces(28 * MS));
     cs[1].depart(Some(Class::Unknown), true);
     cs[2].depart(Some(Class::Unknown), true);
-    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
-    assert!(!cs[0].peer_produces(30 * MS));
+    rounds(&mut cs, 30 * MS, 38 * MS, &[]);
+    assert!(!cs[0].peer_produces(38 * MS));
 }
 
 // A diverged voter resyncs from a peer committing on its own key: one

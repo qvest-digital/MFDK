@@ -463,6 +463,26 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: s, field: margin_ceiling}
       - {eval_time: 4m, alertname: MfdkMarginCeiling, exp_alerts: []}
+  # r-0 leaves with its gate timed out: one scrape reads the count before
+  # the process exits, and its next incarnation counts from 0. q-0 leaves
+  # through the gate.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_departure_gate_timeouts_total{namespace="a", release="r", pod="r-0", instance="1"}'
+        values: '0x8 1 _x60'
+      - series: 'mfdk_replica_departure_gate_timeouts_total{namespace="a", release="r", pod="r-0", instance="2"}'
+        values: '_x12 0x60'
+      - series: 'mfdk_replica_departure_gate_timeouts_total{namespace="a", release="q", pod="q-0", instance="1"}'
+        values: '0x9 _x60'
+      - series: 'mfdk_replica_departure_gate_timeouts_total{namespace="a", release="q", pod="q-0", instance="2"}'
+        values: '_x12 0x60'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: MfdkDepartureGateTimeout, exp_alerts: []}
+      - eval_time: 2m15s
+        alertname: MfdkDepartureGateTimeout
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, pod: r-0}
+      - {eval_time: 15m, alertname: MfdkDepartureGateTimeout, exp_alerts: []}
   # r-1 withholds fenced and s-1 withheld for 2m while a peer commits.
   # j-1 joins, fenced for 30 s. No replica of w commits. c-1 is cut off,
   # its clock unverified. In h, h-0 commits before it is ready, and h-1

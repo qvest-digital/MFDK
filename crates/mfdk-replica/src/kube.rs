@@ -154,9 +154,19 @@ impl Kube {
         }))
     }
 
-    /// What the API says of the pod's StatefulSet now.
+    /// What the API says of the pod's StatefulSet now. One that is gone was
+    /// deleted, its pods after it.
     pub async fn statefulset(&self) -> io::Result<Api> {
-        let set = self.get(&self.set_path(&self.set)).await?;
+        let (status, body) = self.request("GET", &self.set_path(&self.set), "").await?;
+        if status == 404 {
+            return Ok(Api {
+                current: true,
+                replicas: 0,
+                ordinal: self.ordinal,
+                deleting: true,
+            });
+        }
+        let set = json(ok(status, body)?)?;
         let missing = |name: &str| io::Error::other(format!("the StatefulSet has no {name}"));
         let replicas = set["spec"]["replicas"].as_u64();
         let update = set["status"]["updateRevision"].as_str();
@@ -826,6 +836,24 @@ mod tests {
             assert!(request.contains(&bearer), "{request}");
         }
         assert_eq!(requests.len(), 2);
+    }
+
+    // An uninstall that deletes in the background removes the StatefulSet
+    // before its pods: they stop, rather than waiting at the gate. An
+    // answer that is refused says nothing of the kind.
+    #[tokio::test]
+    async fn a_statefulset_that_is_gone_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers = Mutex::new(vec![403, 404]);
+        let answer = move |_: &str| (answers.lock().unwrap().pop().unwrap(), "{}".to_owned());
+        let (var, _requests) = api(dir.path(), answer).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let gone = kube.statefulset().await.unwrap();
+        assert_eq!(
+            crate::depart::classify(Some(&gone), false),
+            crate::depart::Class::Stop
+        );
+        assert!(kube.statefulset().await.is_err());
     }
 
     // Slot 0 creates the marker once, carrying the starting timing and the

@@ -2183,6 +2183,20 @@ where
         // the timing.
         let mut in_force = None;
         let mut draining: Option<(Drain, Instant)> = None;
+        let departs = |d: &Drain| {
+            // Only a stop of the whole set takes the Node off the registry;
+            // a roll keeps it.
+            if let (Some((n, _)), Class::Stop | Class::AllDeparting) = (&nmos, d.class()) {
+                n.delete();
+            }
+            let gate = if d.gated() { ", gated" } else { "" };
+            let class = class_name(d.class());
+            log(
+                events::DEPARTURE_CLASS,
+                &format!("departing: {class}{gate}"),
+                json!({"class": class, "gated": d.gated()}),
+            );
+        };
         let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
         let mut published: Option<Instant> = None;
         obs.health.start((8 * tau).max(1_000_000_000));
@@ -2239,7 +2253,16 @@ where
                 return threads.refused.get().cloned().unwrap_or(stopped);
             }
             if let (Some((d, signalled)), Some((r, _))) = (draining.as_mut(), &replica) {
+                let (class, waited_out) = (d.class(), d.timed_out());
                 let step = r.drain(d);
+                // Counted as the wait ends: the process has T_drain left,
+                // in which a scrape reads it.
+                if d.timed_out() && !waited_out {
+                    obs.gate_timed_out();
+                }
+                if d.class() != class {
+                    departs(d);
+                }
                 let line = departure(&step, d.timed_out());
                 if line != told {
                     log(
@@ -2256,9 +2279,6 @@ where
                         obs.health.drain();
                     }
                     Step::Leave(left) => {
-                        if d.timed_out() {
-                            obs.gate_timed_out();
-                        }
                         obs.health.drain();
                         report_ready(false, false);
                         unfinished = left;
@@ -2281,20 +2301,7 @@ where
                 match &replica {
                     Some((r, _)) => {
                         let d = r.depart(|n| env::var(n).ok(), r.departure);
-                        // Only a stop of the whole set takes the Node off
-                        // the registry; a roll keeps it.
-                        if let (Some((n, _)), Class::Stop | Class::AllDeparting) =
-                            (&nmos, d.class())
-                        {
-                            n.delete();
-                        }
-                        let gate = if d.gated() { ", gated" } else { "" };
-                        let class = class_name(d.class());
-                        log(
-                            events::DEPARTURE_CLASS,
-                            &format!("departing: {class}{gate}"),
-                            json!({"class": class, "gated": d.gated()}),
-                        );
+                        departs(&d);
                         draining = Some((d, signalled));
                     }
                     None => {

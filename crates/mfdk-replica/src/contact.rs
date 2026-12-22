@@ -891,8 +891,10 @@ impl Contact {
     }
 
     /// Whether every other engine voter of the newest configuration, one
-    /// at least, last reported departing.
-    pub fn all_departing(&self) -> bool {
+    /// at least, last reported departing, none of them for a roll or a
+    /// resync, which come back; with `classed`, one that has not classed
+    /// its departure yet, which may be either, does not count.
+    pub fn all_departing(&self, classed: bool) -> bool {
         let mut others = self
             .voters()
             .into_iter()
@@ -900,7 +902,11 @@ impl Contact {
             .filter_map(|v| self.peer(v)?.last.as_ref())
             .filter(|r| r.own.role == Role::Engine)
             .peekable();
-        others.peek().is_some() && others.all(|r| r.departing.is_some())
+        others.peek().is_some()
+            && others.all(|r| match r.departing.map(|d| d.class) {
+                Some(Some(class)) => !matches!(class, Class::Roll | Class::Resync),
+                unclassed => unclassed.is_some() && !classed,
+            })
     }
 
     /// Whether another engine voter not held silent commits and does not
