@@ -60,3 +60,33 @@ fn an_installed_voter_in_step_with_the_others_leaves_shadow() {
         }
     }
 }
+
+// Voter 2 installs at 606 ms while voter 1 stores each entry but learns no
+// commit from 604 to 616 ms. A tick comes due at 610 ms: voter 2 cannot list
+// the entries voter 1 has not reported committed, but voter 1 stores them
+// all, so it commits as many ticks as without the install.
+#[test]
+fn an_install_beside_a_voter_that_lags_a_commit_withholds_none_of_its_ticks() {
+    for seed in 0..8 {
+        let mut case = Case::new(seed);
+        case.offsets = vec![0; 3];
+        case.stalls = vec![Stall {
+            voter: 1,
+            part: Part::Commit,
+            at_ms: 604,
+            len: 12 * MS,
+        }];
+        let without = run(&case);
+        case.install = Some(Install {
+            voter: 2,
+            at_ms: 606,
+            len: 10 * MS,
+        });
+        let with = run(&case);
+        assert!(with.conflicts.is_empty(), "seed {seed}: {with:?}");
+        assert_eq!(
+            with.committed_by[1], without.committed_by[1],
+            "seed {seed}: {with:?}"
+        );
+    }
+}

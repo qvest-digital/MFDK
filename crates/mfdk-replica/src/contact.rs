@@ -35,6 +35,14 @@ const SENT: usize = 1024;
 /// report's listing.
 const KNOWN: usize = 4096 + crate::report::LISTED;
 
+/// The entries this voter is done with that it keeps to list. A voter that
+/// lacks more of them is told that some are left out, so it withholds.
+const SETTLED: usize = 1024;
+
+/// The leaders whose last stored entry is kept. A voter that forgot one
+/// withholds until its commit index reaches what a peer left out.
+const TAILS: usize = 8;
+
 /// Tick statuses held without allocating. A status stays until its
 /// `until`, `D + w + 2g` past its tick's `due + K`, so an output keeps
 /// `(D + w + 2g) / tau + 1` at most: 31 at the design's values (D 10 ms,
@@ -280,17 +288,25 @@ pub struct Contact {
     booked: usize,
     /// In (apply point, log index) order.
     known: Vec<Known>,
-    /// The entries this voter is done with, kept only to be listed to a
-    /// voter that has not reported them committed, in the order of
-    /// `known`. Nothing walks them each period, however long a voter is
-    /// gone.
+    /// The stored entries this voter is done with, applied or decided,
+    /// kept only to be listed to a voter that has not reported them
+    /// committed, in the order of `known`: at most [`SETTLED`]. A period
+    /// reads them only for a voter that lacks one.
     settled: Vec<Known>,
+    /// This voter cannot list every entry up to this index: a snapshot
+    /// stands for them, or `settled` was full. A voter that has not
+    /// reported them committed is told so, and withholds until its log
+    /// holds this one.
+    unlisted_through: Option<LogId<NodeId>>,
     /// No index in `settled` is above it.
     settled_last: u64,
     /// The index every counted voter had committed when `settled` was
     /// last pruned.
     pruned: Option<u64>,
     committed: Option<LogId<NodeId>>,
+    /// The last entry this voter's log holds of each of the newest leaders
+    /// it stored entries of, in log order.
+    tails: Fixed<LogId<NodeId>, TAILS>,
     floor: Option<u64>,
     /// The start of a `Restart` that holds commands: from when this voter
     /// stores one until it or an engine peer it hears reports itself
@@ -422,7 +438,9 @@ impl Contact {
             peers: Vec::with_capacity(crate::report::HEARD),
             booked: 1,
             known: Vec::with_capacity(KNOWN),
-            settled: Vec::new(),
+            settled: Vec::with_capacity(SETTLED),
+            unlisted_through: None,
+            tails: Fixed::new(),
             settled_last: 0,
             pruned: None,
             committed: None,
@@ -1805,8 +1823,10 @@ impl Contact {
     /// drops the stored entries it overwrote; a stored command entry raises
     /// the stamping floor to its own and is held from its earliest apply
     /// point; a commit is known from now on, and a committed decision
-    /// settles the entry it decides. An entry held at start at or below
-    /// the snapshot only raises the floor: it is applied already. One
+    /// settles the entry it decides, which stays listed. An entry held at
+    /// start at or below the snapshot only raises the floor: the snapshot's
+    /// state holds it, and no voter that lacks one of them commits a tick
+    /// while this one reports to it. One
     /// above it is listed again, and may still be uncommitted. If its apply
     /// point is not after the restart, it stays awaited until its commit is
     /// known; it counts as held in time then only if this voter processed
@@ -1817,11 +1837,20 @@ impl Contact {
         match change {
             Change::Truncated(from) => self.truncated(from),
             Change::Installed(last) => self.installed(last),
-            Change::Saved(last) => self.snapshot_index = Some(last.index),
+            Change::Saved(last) => {
+                self.snapshot_index = Some(last.index);
+                // The snapshot a restart begins on: its entries are
+                // committed, and the store no longer holds them all.
+                if self.committed.is_none() {
+                    self.unlisted_through = Some(last);
+                    self.note_commit(last);
+                }
+            }
             Change::Held(entry) => {
                 self.decode(entry);
             }
             Change::Stored(entry) => {
+                self.extend(entry.log_id);
                 let decoded = self.decode(entry);
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
@@ -1829,6 +1858,7 @@ impl Contact {
                 }
             }
             Change::Restored(entry) => {
+                self.extend(entry.log_id);
                 let decoded = self.decode(entry);
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
@@ -1846,8 +1876,7 @@ impl Contact {
                 match decoded.as_ref().map(|e| &e.body) {
                     Some(crate::entry::Body::Decide { index, .. }) => {
                         self.take_decided(*index, now);
-                        self.known.retain(|k| k.log_id.index != *index);
-                        self.settled.retain(|k| k.log_id.index != *index);
+                        self.keep_listed(None, |k| k.log_id.index == *index);
                     }
                     Some(crate::entry::Body::UnitVerdict {
                         unit,
@@ -1966,6 +1995,52 @@ impl Contact {
     pub fn truncated(&mut self, from: u64) {
         self.known.retain(|k| !(k.stored && k.log_id.index >= from));
         self.departures.retain(|(id, ..)| id.index < from);
+        while let [.., before, _] = &self.tails[..]
+            && before.index + 1 >= from
+        {
+            self.tails.pop();
+        }
+        if let Some(last) = self.tails.last_mut() {
+            last.index = last.index.min(from.saturating_sub(1));
+        }
+    }
+
+    /// This voter's log stored `id` as its last entry.
+    fn extend(&mut self, id: LogId<NodeId>) {
+        match self.tails.last_mut() {
+            Some(last) if last.leader_id == id.leader_id => *last = id,
+            _ => {
+                if self.tails.is_full() {
+                    self.tails.remove(0);
+                }
+                let _ = self.tails.push(id);
+            }
+        }
+    }
+
+    /// Whether this voter's log holds the committed entry `id`, and so every
+    /// entry before it: its commit index reached it, or it stores an entry
+    /// the same leader wrote at or after it. A later leader's entry alone
+    /// does not show it: that leader may have lost to one that kept `id`.
+    fn holds(&self, id: LogId<NodeId>) -> bool {
+        self.committed.is_some_and(|c| c.index >= id.index)
+            || (self.tails.iter()).any(|t| t.leader_id == id.leader_id && t.index >= id.index)
+    }
+
+    /// The lowest apply point up to `t` a voter not held silent at `now`
+    /// may have left out of its listing: 0 while this voter's log lacks the
+    /// entry the other cannot list up to. Once the log holds that one, it
+    /// stored each entry left out, and holds each by its own deadline.
+    fn left_out(&self, t: u64, now: u64) -> Option<u64> {
+        let heard = self.peers.iter().filter(|p| !self.silent(p.id, now));
+        heard
+            .filter_map(|p| p.last.as_ref())
+            .filter_map(|r| match r.unlisted_through {
+                Some(id) if !self.holds(id) => Some(0),
+                _ => r.unlisted_min,
+            })
+            .filter(|&a| a <= t)
+            .min()
     }
 
     /// Takes the timings, clock verdicts and rank orders of `observed`, the
@@ -2019,10 +2094,13 @@ impl Contact {
 
     /// This voter installed a leader's snapshot through `last`. Every
     /// entry at or below it is settled: applied in the snapshot's state,
-    /// or overwritten. None stays awaited, listed or unresolved, so none
-    /// degrades a tick from then on; what still applies is the snapshot's
-    /// pending set. The snapshot replaces the function state, so a voter
-    /// that diverged no longer is; it stays withdrawn until it resumes.
+    /// or overwritten. None stays awaited or unresolved, so none degrades
+    /// a tick from then on; what still applies is the snapshot's pending
+    /// set. This voter never stored some of them, so it lists none: it
+    /// tells a voter that has not reported them committed up to where
+    /// entries are left out, and that voter withholds until its log holds
+    /// them. The snapshot replaces the function state, so a voter that
+    /// diverged no longer is; it stays withdrawn until it resumes.
     ///
     /// Three things this relies on the caller for:
     /// - a snapshot carries no signal state, so a function that keeps one
@@ -2039,6 +2117,7 @@ impl Contact {
     pub fn installed(&mut self, last: LogId<NodeId>) {
         self.known.retain(|k| k.log_id.index > last.index);
         self.settled.retain(|k| k.log_id.index > last.index);
+        self.unlisted_through = self.unlisted_through.max(Some(last));
         self.departures
             .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.note_commit(last);
@@ -2347,19 +2426,14 @@ impl Contact {
         self.known
             .iter()
             .any(|k| k.held == Held::Unresolved && k.apply_ns <= t)
-            || self.peers.iter().any(|p| {
-                !self.silent(p.id, now)
-                    && p.last
-                        .as_ref()
-                        .and_then(|r| r.unlisted_min)
-                        .is_some_and(|a| a <= t)
-            })
+            || self.left_out(t, now).is_some()
     }
 
     /// A digest of the entries that degrade a tick holding apply points up
     /// to `t` at `now`: those unresolved or still awaited past their
     /// deadline, and the lowest apply point a peer in contact left
-    /// unlisted; 0 when none does. Replicas that hold the same entries unresolved
+    /// unlisted with this voter's commit index, since two voters told so
+    /// may lack different entries; 0 when none does. Replicas that hold the same entries unresolved
     /// compute the same digest.
     pub fn unresolved_digest(&self, t: u64, now: u64) -> u64 {
         let (mut digest, mut before) = (0, 0);
@@ -2371,12 +2445,9 @@ impl Contact {
                 digest = mix(digest, k.log_id.index);
             }
         }
-        let unlisted = self.peers.iter().filter_map(|p| {
-            let r = p.last.as_ref()?;
-            (!self.silent(p.id, now)).then_some(r.unlisted_min?)
-        });
-        if let Some(a) = unlisted.filter(|&a| a <= t).min() {
-            digest = mix(digest ^ 1, a);
+        if let Some(a) = self.left_out(t, now) {
+            let own = self.committed.map_or(0, |c| c.index);
+            digest = mix(mix(digest ^ 1, a), own);
         }
         digest
     }
@@ -3131,7 +3202,8 @@ impl Contact {
     /// intersection needs the echoing voter's report to list what it
     /// stores, whatever this voter has decided. That holds for a silent
     /// voter too: it can come back, hear this voter and pass the fence
-    /// before the log reaches it.
+    /// before the log reaches it. Past 1024 entries kept so, the
+    /// voter is told that some are left out instead.
     pub fn forget_through(&mut self, t: u64, now: u64) {
         let mut all = self.committed.map(|c| c.index);
         for &v in self
@@ -3150,16 +3222,34 @@ impl Contact {
             self.settled.retain(|k| !committed(k, all));
         }
         let own = self.committed.map(|c| c.index);
-        let (settled, last) = (&mut self.settled, &mut self.settled_last);
-        self.known.retain(|k| {
-            let done = k.held == Held::InTime && k.apply_ns <= t && committed(k, own);
-            if done && !committed(k, all) {
-                let i = settled.partition_point(|s| place(s) < place(k));
-                settled.insert(i, *k);
-                *last = (*last).max(k.log_id.index);
-            }
-            !done
+        self.keep_listed(all, |k| {
+            k.held == Held::InTime && k.apply_ns <= t && committed(k, own)
         });
+    }
+
+    /// Drops the known entries this voter is `done` with, and keeps each
+    /// one it stores and that lies above `all`, the index every voter
+    /// reported committed, to be listed. Once full it forgets the one
+    /// lowest in the log, which only a voter that far behind lacks.
+    fn keep_listed(&mut self, all: Option<u64>, done: impl Fn(&Known) -> bool) {
+        let lacked = |k: &Known| all.is_none_or(|c| k.log_id.index > c);
+        for k in self
+            .known
+            .iter()
+            .filter(|k| k.stored && done(k) && lacked(k))
+        {
+            if self.settled.len() == SETTLED {
+                let entries = self.settled.iter().enumerate();
+                let lowest = entries.min_by_key(|(_, s)| s.log_id.index);
+                let i = lowest.map_or(0, |(i, _)| i);
+                let left = self.settled.remove(i).log_id;
+                self.unlisted_through = self.unlisted_through.max(Some(left));
+            }
+            let i = self.settled.partition_point(|s| place(s) < place(k));
+            self.settled.insert(i, *k);
+            self.settled_last = self.settled_last.max(k.log_id.index);
+        }
+        self.known.retain(|k| !done(k));
     }
 
     /// The w this voter's measurements require: two periods, the p99.99
@@ -3287,6 +3377,8 @@ impl Contact {
                     break;
                 }
             }
+            out.unlisted_through =
+                (self.unlisted_through).filter(|id| above.is_none_or(|c| c < id.index));
             send(to, out);
         }
         self.slack.clear();

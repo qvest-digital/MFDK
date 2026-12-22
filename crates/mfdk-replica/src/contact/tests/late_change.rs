@@ -7,7 +7,7 @@ use std::vec::Vec;
 use super::*;
 use crate::withhold::{Computed, Decision, step};
 
-fn computed(c: &Contact, tick: Tick, now: u64) -> Computed {
+pub(super) fn computed(c: &Contact, tick: Tick, now: u64) -> Computed {
     Computed {
         tick,
         k: 0,
@@ -22,11 +22,11 @@ fn computed(c: &Contact, tick: Tick, now: u64) -> Computed {
     }
 }
 
-fn commits(d: &Option<Decision>) -> bool {
+pub(super) fn commits(d: &Option<Decision>) -> bool {
     matches!(d, Some(Decision::Committed | Decision::Through(_)))
 }
 
-fn w(ms: u64) -> Timing {
+pub(super) fn w(ms: u64) -> Timing {
     Timing { w: ms * MS, ..T }
 }
 

@@ -25,24 +25,25 @@ flowchart LR
 
 The contact thread wakes at each multiple of p on the TAI clock, and
 sleeps no longer than p, so a step of that clock back does not stop its
-reports. It folds
-the newest report from each peer, builds and encodes one report per
-addressee, and runs the quorum gate. A newer report replaces one not yet
-sent or folded. The thread does not allocate while the core stays within
-its capacities: a configuration that fits a report, 16 timings, 256 tick
-statuses and 4160 known entries. Only `forget_through` drops entries
-held in time, once every counted voter reports a commit index at or
-above them. An engine calls it at each tick it decides, the witness at
-each wake. While a voter is gone, the entries it lacks that this voter
-applied are kept apart: they are still listed to it, and no period walks
-them, but their number grows until it reports or leaves the
-configuration. A voter restarted on its store lists the entries above its
-snapshot again, though some may be uncommitted. One applying before the
-restart stays awaited until its commit is known, degrading every tick
-meanwhile; it then counts as held in time if the voter processed no tick
-since the restart, and as unresolved otherwise.
-`tests/contact.rs` counts every allocation on it. If the contact thread or the contact I/O thread
-ends before the exchange is dropped, the process aborts.
+reports. It folds the newest report from each peer, builds and encodes
+one report per addressee, and runs the quorum gate. A newer report
+replaces one not yet sent or folded. The thread does not allocate while
+the core stays within its capacities: a configuration that fits a
+report, 16 timings, 256 tick statuses, 4160 known entries and 1024 kept
+ones. An entry stays listed until every counted voter reports a commit
+index at or above it. An engine checks that at each tick it decides, the
+witness at each wake. Once this voter applied an entry, or the leader
+decided it, it moves from the known entries to the kept ones, which a
+period reads only for a voter that lacks one. So a voter that is gone
+makes neither the walk nor the report grow, and no more than 1024
+entries are kept for it. A voter restarted on its store lists the
+entries above its snapshot again, though some may be uncommitted. One
+applying before the restart stays awaited until its commit is known,
+degrading every tick meanwhile; it then counts as held in time if the
+voter processed no tick since the restart, and as unresolved otherwise.
+`tests/contact.rs` counts every allocation on it. If the contact thread
+or the contact I/O thread ends before the exchange is dropped, the
+process aborts.
 
 The contact I/O thread runs the reports over TLS with client
 certificates and the same `Hello` as the log's channels, on a listener
@@ -74,6 +75,7 @@ round trip and not of the period lateness.
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w: at most 64, lowest apply point first |
 | `unlisted_min` | the lowest apply point left out of a full listing |
+| `unlisted_through` | the last entry up to which the sender cannot list every one above the addressee's commit index |
 | `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
 | `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender's log committed it |
 | `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time, and the start of its withdrawal |
@@ -141,7 +143,30 @@ holds: entries the log drops for a new leader's are no longer listed.
 Committing an entry, with an apply point or without, drops every other
 entry known at its index.
 `unresolved_through(t)` says whether ticks up to t hold an unresolved
-entry, or reach the `unlisted_min` of a voter not held silent.
+entry, reach the `unlisted_min` of a voter not held silent, or whether
+this voter's log lacks the `unlisted_through` of one.
+
+The fence is safe only if the voter that echoes lists each entry it stores
+and the other lacks. Where it cannot, it says so, and the other withholds:
+
+| the addressee lacks | the report |
+|---|---|
+| up to 64 entries | lists them, decided and applied ones too |
+| more than 64 | lists the 64 with the lowest apply points, and names the next one: ticks from there on are degraded |
+| one of more than 1024 kept entries, lowest log index dropped first | `unlisted_through` that entry: every tick is degraded |
+| an entry at or below the snapshot the sender installed or restarted on | `unlisted_through` the snapshot's last entry, since the sender's log no longer holds them all |
+
+An `unlisted_through` counts only while the addressee's log lacks that
+entry. The entry is committed, so a log that holds it holds every entry
+before it too, and never drops one: the addressee stored each entry left
+out, and holds each unresolved if it came past its deadline. So a commit
+index that lags, or a sender that has not heard the addressee yet, degrades
+no tick. The log holds the entry once its commit index reaches it, or once
+it stores an entry the same leader wrote at or after it.
+
+The sender stops naming the entry once the addressee reports a commit index
+at or past it. The digest of a tick degraded so counts the addressee's own
+commit index, since two voters told so may lack different entries.
 
 A change of w or g in the log applies from its apply point, once the
 voter stores it and holds it in time. Each entry is judged under the
@@ -154,12 +179,13 @@ had already read the tick without, or that a peer on the other values
 fenced the tick without.
 
 A change held unresolved stands once the leader decides it. The voter
-then takes it from its apply point on, so no voter keeps the old values
-while its peers run the new ones. Where that lowers the guard, an entry
-whose old deadline had passed by then keeps it, since the reducer has
-read its tick. No entry is judged again: one logged after the change was
-held by the earlier deadline from the start, and every voter that took
-the change stores each one logged before it.
+then takes it from its apply point on. A voter that has not stored the
+change yet keeps the old values, and is listed the change until it
+reports it committed: it holds it unresolved and withholds. Where that
+lowers the guard, an entry whose old deadline had passed by then keeps
+it, since the reducer has read its tick. No entry is judged again: one
+logged after the change was held by the earlier deadline from the start,
+and every voter that took the change stores each one logged before it.
 
 ## Measured w
 

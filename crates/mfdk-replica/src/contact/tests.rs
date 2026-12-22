@@ -3367,9 +3367,9 @@ fn without_the_third(n: u64) -> Vec<Contact> {
     cs
 }
 
-// A voter that is gone keeps every entry since its last report listed for
-// it, or the first it lacks with the apply point of the next. The entries
-// every other voter is done with are not among those each period walks.
+// The newest entries stay kept for a voter that is gone, and it is told
+// that some are left out. The entries every other voter is done with are
+// not among those each period walks.
 #[test]
 fn entries_kept_for_a_voter_that_is_gone_leave_the_walked_ones() {
     let n = 2_000;
@@ -3379,11 +3379,13 @@ fn entries_kept_for_a_voter_that_is_gone_leave_the_walked_ones() {
     let mut to = std::collections::BTreeMap::new();
     cs[0].period((n + 2) * MS, |v, r| {
         let listed: std::vec::Vec<_> = r.listed.iter().map(|l| l.log_id.index).collect();
-        to.insert(v, (listed, r.unlisted_min));
+        to.insert(v, (listed, r.unlisted_through));
     });
     assert!(to[&2].0.is_empty(), "2 reported each committed");
-    let first: std::vec::Vec<u64> = (1..=64).collect();
-    assert_eq!(to[&3], (first, Some(105 * MS)));
+    assert_eq!(cs[0].settled.len(), SETTLED);
+    let first = cs[0].settled[0].log_id.index;
+    let listed: std::vec::Vec<u64> = (first..first + 64).collect();
+    assert_eq!(to[&3], (listed, Some(id(1, first - 1))));
     // 3 returns with all but the last ten committed: those alone are
     // listed, and once it has those too none is kept.
     for (seq, commit, left) in [(1, n - 10, 10), (2, n, 0)] {
@@ -3416,15 +3418,6 @@ fn entries_kept_and_walked_are_listed_together_in_apply_order() {
     assert!(listed.is_sorted());
 }
 
-// A decision settles its entry on every voter, one kept for 3 included.
-#[test]
-fn a_decided_entry_is_no_longer_kept_for_a_voter_that_is_gone() {
-    let mut cs = without_the_third(100);
-    assert!(cs[0].settled.iter().any(|k| k.log_id.index == 5));
-    cs[0].follow(Change::Committed(&decided(101, 5)), 200 * MS);
-    assert!(cs[0].settled.iter().all(|k| k.log_id.index != 5));
-}
-
 // A witness decides no tick, so its wake forgets what every voter
 // committed; else it would keep each entry of its uptime.
 #[test]
@@ -3454,3 +3447,4 @@ fn a_witness_forgets_what_every_voter_committed() {
 }
 
 mod late_change;
+mod listed;
