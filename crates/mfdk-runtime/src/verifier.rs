@@ -36,11 +36,7 @@ use serde_json::Value;
 pub enum Hashed {
     /// Grains of `lines` lines, a frame's or an interlaced field's:
     /// sampled, or each whole under `full`.
-    Video {
-        lines: usize,
-        interlaced: bool,
-        full: bool,
-    },
+    Video { lines: usize, full: bool },
     /// Pages of [`PAGE`] samples per channel.
     Audio,
     /// Grains, up to their first `max_bytes`.
@@ -61,7 +57,6 @@ impl Hashed {
                     Scan::Progressive => height,
                     Scan::Tff | Scan::Bff => height / 2,
                 } as usize,
-                interlaced: scan != Scan::Progressive,
                 full: entry["verify"] == "full",
             },
             Essence::Audio { .. } => Hashed::Audio,
@@ -101,18 +96,6 @@ impl Hashed {
             Hashed::Video { .. } => Format::Video,
             Hashed::Audio => Format::Audio,
             Hashed::Data { .. } => Format::Data,
-        }
-    }
-
-    /// The grain rate of a member flow the lane created at `rate`: libmxl
-    /// takes an interlaced video flow's rate as the frame rate and runs
-    /// the flow at the field rate.
-    fn grain_rate(self, rate: Rate) -> Rate {
-        match self {
-            Hashed::Video {
-                interlaced: true, ..
-            } => Rate::new(2 * rate.numerator(), rate.denominator()).unwrap_or(rate),
-            _ => rate,
         }
     }
 }
@@ -161,7 +144,7 @@ impl<'d, 'l, M: IndexMath> Verifier<'d, 'l, M> {
             let Some(h) = o.hashed else {
                 continue;
             };
-            match domain.reader(&o.flow, h.format(), h.grain_rate(rate)) {
+            match domain.reader(&o.flow, h.format(), rate) {
                 Ok(reader) => hashed.push((index, reader, h, &o.foreign)),
                 Err(why) => absent.push((o.flow.as_str(), why)),
             }
@@ -523,10 +506,10 @@ pub(crate) mod tests {
 
     // An output's descriptor entry says what is hashed of it: nothing at
     // L2, sampled video lines unless `verify: full`, a field's lines for
-    // interlaced video, read at the field rate libmxl runs the flow at.
+    // interlaced video.
     #[test]
     fn the_descriptor_entry_says_what_is_hashed() {
-        let rate = Rate::new(25, 1).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
         let tff = video(rate, 0, 1080, Scan::Tff).essence;
         let data = Essence::Data { max_bytes: 16 };
         let l3 = json!({"identity": "L3"});
@@ -537,7 +520,6 @@ pub(crate) mod tests {
             sampled,
             Hashed::Video {
                 lines: 540,
-                interlaced: true,
                 full: false
             }
         );
@@ -546,10 +528,11 @@ pub(crate) mod tests {
             Hashed::of(&tff, &full),
             Some(Hashed::Video { full: true, .. })
         ));
-        assert_eq!(sampled.grain_rate(rate), Rate::new(50, 1).unwrap());
         let progressive = video(rate, 0, 1080, Scan::Progressive).essence;
-        let progressive = Hashed::of(&progressive, &l3).unwrap();
-        assert_eq!(progressive.grain_rate(rate), rate);
+        assert!(matches!(
+            Hashed::of(&progressive, &l3),
+            Some(Hashed::Video { lines: 1080, .. })
+        ));
         assert_eq!(Hashed::of(&data, &l3), Some(Hashed::Data { max_bytes: 16 }));
     }
 
@@ -635,8 +618,8 @@ pub(crate) mod tests {
         assert_eq!(shadowed, recorded);
     }
 
-    // An interlaced output's flow is created at the domain's rate, which
-    // libmxl takes as the frame rate, and runs at the field rate. The
+    // An interlaced output's flow runs at the domain's rate, the field
+    // rate; its definition names half of that as the frame rate. The
     // verifier opens it as the lane wrote it and hashes a field's lines.
     #[test]
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
@@ -645,7 +628,7 @@ pub(crate) mod tests {
         let dir = Dir::new("verifier", "fields");
         let domain = Domain::open(&libmxl, &dir.0).unwrap();
         let math = Mxl::new(&libmxl);
-        let rate = Rate::new(25, 1).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
         let video = video(rate, 0, 4, Scan::Tff);
         let mut w = domain.grain_writer(&video).unwrap();
         let tick = 44_969_040_001;

@@ -261,6 +261,29 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: h, reason: inputs_pending}
       - {eval_time: 6m, alertname: MfdkStartHeld, exp_alerts: []}
+  # An input that is absent while its start is held is no lost input yet: it
+  # alerts a minute after the hold ends without it. Another engine's hold
+  # hides nothing.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_input_state{namespace="a", release="w", pod="w-0", input="key", state="filled"}'
+        values: '1x40'
+      - series: 'mfdk_replica_start_held{namespace="a", release="w", pod="w-0", reason="inputs_pending"}'
+        values: '1x8 0x32'
+      - series: 'mfdk_input_state{namespace="a", release="v", pod="v-0", input="key", state="filled"}'
+        values: '1x40'
+      - series: 'mfdk_replica_start_held{namespace="a", release="v", pod="v-1", reason="inputs_pending"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: MfdkInputLost
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: v, input: key}
+      - eval_time: 3m30s
+        alertname: MfdkInputLost
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: v, input: key}
+          - exp_labels: {severity: warning, namespace: a, release: w, input: key}
   # An input on the default floor alerts after 10 min and stays alerting;
   # one whose floor comes from its flow or is configured, or is not yet
   # known, does not.

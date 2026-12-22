@@ -276,7 +276,18 @@ the width, height, interlace mode and colorimetry of the input's
 committed flow definition. A definition without a transfer
 characteristic is SDR, as IS-04 defaults it. The rate is never
 followed. A parameter the instance does not set is a configuration
-error. A video input with a static frame cap is not opened on a flow
+error.
+
+An interlaced output writes one field a tick, so its domain runs at the
+field rate, 50/1 or 60000/1001, the two libmxl takes, and its height is
+even. A declared interlaced geometry at another rate is refused when the
+engine starts. An output that follows an interlaced input of another rate
+is not built: the [start hold](runtime.md#waiting-for-inputs-and-first-writes)
+names the input `refused` with both rates. The flow definition and the NMOS
+Flow name the frame rate, 25/1 or 30000/1001, as `grain_rate`. libmxl does
+not say which field a grain is, so a function sees fields, not frames.
+
+A video input with a static frame cap is not opened on a flow
 whose width or height is above it, and a followed geometry does not
 resolve from such a flow, so a following output's ring, sized at the
 cap, always holds the followed frame. A frame cap on an input that is

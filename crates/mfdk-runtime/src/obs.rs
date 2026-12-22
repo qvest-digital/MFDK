@@ -628,7 +628,8 @@ impl Obs {
         self.replay_too_slow.set(f64::from(u8::from(on)));
     }
 
-    /// Holds the start for `hold`, or releases it with `None`.
+    /// Holds the start for `hold`, or releases it with `None`. An input it
+    /// waits for is in the state of its cause until then.
     pub fn hold_start(&self, hold: Option<Hold>) {
         let is = |reason| {
             f64::from(u8::from(
@@ -648,7 +649,24 @@ impl Obs {
             }
             Some(Hold::Opening(error)) => json!({"reason": "opening", "error": error}),
         };
-        *self.start_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
+        let mut held = self.start_hold.lock().unwrap_or_else(|e| e.into_inner());
+        for i in &self.inputs {
+            let state = |hold: &Value| {
+                let inputs = hold["inputs"].as_array()?;
+                let cause = &inputs.iter().find(|v| v["name"] == *i.name)?["cause"];
+                match cause.as_str()? {
+                    "refused" => Some("refused"),
+                    "absent" => Some("filled"),
+                    _ => None,
+                }
+            };
+            match (state(&hold), state(&held)) {
+                (Some(now), _) => i.state.set(now),
+                (None, Some(_)) => i.state.set("live"),
+                (None, None) => {}
+            }
+        }
+        *held = hold;
     }
 
     /// Input `input`'s committed flow's readable history and its
@@ -1923,7 +1941,19 @@ mod tests {
                 clock_offset_s: 37,
             };
             let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
-            o.hold_start(Some(Hold::InputsPending(vec![refused])));
+            let absent = json!({"name": "in", "cause": "absent"});
+            for (pending, state) in [(&absent, "filled"), (&refused, "refused")] {
+                o.hold_start(Some(Hold::InputsPending(vec![pending.clone()])));
+                o.publish_status(false, None, 0, (false, true));
+                let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+                let status: Value = serde_json::from_slice(&page.body).unwrap();
+                assert_eq!(status["inputs"][0]["state"], state);
+                let page = (o.health.clone().routes(o.registry.clone()))("/metrics").unwrap();
+                let metrics = String::from_utf8(page.body).unwrap();
+                let series = format!("mfdk_input_state{{input=\"in\",state=\"{state}\"}} 1");
+                assert!(metrics.contains(&series), "{metrics}");
+            }
+            o.hold_start(None);
             o.set_auth_mode("oidc");
             o.input_history(0, Some(160_000_000), Some(-10_000_000));
             o.publish_status(true, Some(clock), 0, (false, true));
@@ -1946,6 +1976,13 @@ mod tests {
             assert_eq!(status["inputs"][0]["state"], "live");
             // Tick 5's report dropped, tick 6's moves it.
             o.report(&at(6));
+            o.hold_start(None);
+            assert_eq!(
+                o.inputs[0].state.get(),
+                Some("refused"),
+                "the lane's state stands"
+            );
+            o.hold_start(Some(Hold::InputsPending(vec![refused])));
             o.set_floor_sources(&[Some("default")]);
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
@@ -2016,7 +2053,7 @@ mod tests {
                 "{metrics}"
             );
             assert!(
-                metrics.contains("mfdk_input_state{input=\"in\",state=\"refused\"} 1"),
+                metrics.contains("mfdk_input_state{input=\"in\",state=\"live\"} 1"),
                 "{metrics}"
             );
             // A joiner held opening names the refused flow and counts in
