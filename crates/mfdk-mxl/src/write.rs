@@ -384,7 +384,7 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
     /// The most samples libmxl writes at once, half the flow's ring: it
     /// refuses to open a longer range.
     pub fn longest(&self) -> u64 {
-        self.ring / 2
+        self.depth()
     }
 
     /// Opens the samples `range`, at least one, ending within
