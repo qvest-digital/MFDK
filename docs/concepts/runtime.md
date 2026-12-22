@@ -206,7 +206,8 @@ open the opener refuses is logged once per input and cause, as the
 `input.unopened` event `input <port>: its flow is not opened: <field>
 is <found>, expected <expected>`, and the input stays filled. A constant fill, of
 an input or an output, is the content `Component::constant` gives the
-port at start, one grain of its flow. The lane checks that an input's
+port before the first tick, and an output again when its lane is built
+again: one grain of its flow, the same bytes on every replica. The lane checks that an input's
 constant is not empty; it does not check it against the input's flow.
 Each member of an output family writes its own flow, labelled by its
 member name.

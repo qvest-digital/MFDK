@@ -66,9 +66,10 @@ pub trait Component: Function {
     /// declared with [`Fill::Constant`]: one grain of the port's flow.
     /// The lane checks an output's against its flow's grain when it is
     /// built, and an input's only for being there, not against the
-    /// input's flow. Called
-    /// once at start, off RT, for each such port; the MFDK chooses no
-    /// media content.
+    /// input's flow. Called off RT for each such port before the first
+    /// tick, and for an output again each time the lane is built again.
+    /// Every replica must give the same bytes. The MFDK chooses no media
+    /// content.
     fn constant(port: Port<'_>, config: &Self::Config) -> Vec<u8> {
         let _ = (port, config);
         Vec::new()
