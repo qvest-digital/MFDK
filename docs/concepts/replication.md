@@ -370,6 +370,26 @@ follows. A diverged engine with no such peer, and that does not depart,
 rebuilds in place instead: it takes its own state as the set's,
 withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
 
+That ends a divergence a unit verdict caused. An engine whose
+[command timeline](commands.md) a decision contradicted lacks what the
+log decided, so its next tick diverges it again. A set whose engines all
+diverged that way stays dark: no engine commits a tick. Each logs
+`replica.diverged` with a null `unit`, `MfdkReplicaDiverged` fires, and
+`replica.rebuilt` repeats on each. Nothing in the set ends this. The
+operator does, by one of:
+
+- restarting the container of one engine: it replays its log on the
+  snapshot its store holds;
+- deleting the pod of one engine: its new incarnation replays the
+  leader's log on the leader's snapshot.
+
+Either works only if the state in that snapshot ends before the apply
+point of the command the decision contradicted. A later one lacks a
+command the log lets stand there, or has applied one the log moved or
+dropped, so the engine diverges again. Where neither works on any
+engine, only deleting every pod of the set is left, which starts it on
+the default state.
+
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.
 Its apply point is `2g + w` past that instant, and no earlier than the
