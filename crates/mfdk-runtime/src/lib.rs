@@ -1145,7 +1145,8 @@ where
                 ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
                 is05: is05_commands(&booking),
-                authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
+                authenticate: auth::authenticator(|n| env::var(n).ok(), &obs.auth)
+                    .map_err(Exit::refused)?,
                 ui: ui.clone(),
                 fixed: fixed(&booking),
                 timings: {
@@ -1278,7 +1279,8 @@ where
                 config_hash: booking.config_hash,
                 followed: followed.clone(),
                 is05: is05_commands(&booking),
-                authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
+                authenticate: auth::authenticator(|n| env::var(n).ok(), &obs.auth)
+                    .map_err(Exit::refused)?,
                 ui,
                 fixed: fixed(&booking),
             };
@@ -1765,6 +1767,8 @@ where
         (None, Some(s)) => Some((s.commands.clone(), s.is12.clone())),
         (None, None) => None,
     };
+    let rings = sent.iter().map(|(_, def)| domain.flow_bytes(&def.id));
+    obs.rings(rings.sum(), mfdk_obs::cgroup::ROOT);
     let nmos = nmos_node(
         &booking,
         &sent,
@@ -2396,6 +2400,7 @@ where
                 });
                 verified = sample.verified;
                 obs.replica(sample);
+                obs.store(&r.store);
                 obs.membership(configuration.clone());
             }
             let clock = ClockStatus::read(&math).ok();
@@ -2749,6 +2754,9 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
         let take = mfdk_nmos::device::upgrade(device.clone(), Arc::new(link));
         upgrade = Some(Arc::new(take) as Arc<mfdk_obs::ops::Upgrade>);
         n.device = Some(device);
+    }
+    if let Some(series) = obs::get().and_then(|o| o.nmos.clone()) {
+        n.series = series;
     }
     let served = Arc::new(Mutex::new(n.resources(replica)));
     let listen = env::var("MFDK_NMOS_LISTEN").unwrap_or_else(|_| format!("0.0.0.0:{}", nmos::PORT));

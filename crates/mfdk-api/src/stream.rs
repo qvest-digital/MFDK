@@ -79,6 +79,8 @@ const STATUS: Duration = Duration::from_secs(1);
 enum End {
     Close(u16),
     Gone,
+    /// The client took longer than [`SEND`] to take a message.
+    Slow,
 }
 
 /// Whether `headers` ask for a WebSocket: an `Upgrade` naming the
@@ -135,11 +137,17 @@ pub(crate) fn upgrade<B: Backend>(
         let who = (method, headers);
         let end = match sender(&api, &who).await {
             Ok(_) => match streams.take() {
-                Some(_stream) => run(&mut ws, &api, &*backend, &who).await,
+                Some(_stream) => {
+                    let _open = api.streams.opened();
+                    run(&mut ws, &api, &*backend, &who).await
+                }
                 None => End::Close(1013),
             },
             Err(end) => end,
         };
+        if let End::Slow = end {
+            api.streams.send.inc();
+        }
         if let End::Close(code) = end {
             let frame = CloseFrame {
                 code: CloseCode::from(code),
@@ -178,7 +186,8 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<(), End> {
     match tokio::time::timeout(SEND, ws.send(Message::text(message.to_string()))).await {
         Ok(Ok(())) => Ok(()),
-        _ => Err(End::Gone),
+        Ok(Err(_)) => Err(End::Gone),
+        Err(_) => Err(End::Slow),
     }
 }
 
@@ -356,7 +365,10 @@ async fn follow<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(from) = sent.at {
         match backend.since(&from) {
             Some(deltas) => sent.at = Some(deltas_after(ws, from, deltas).await?),
-            None => return snapshot(ws, backend, api, sent).await.map(|()| true),
+            None => {
+                api.streams.ring.inc();
+                return snapshot(ws, backend, api, sent).await.map(|()| true);
+            }
         }
         for (name, &on) in &admission.enabled {
             if sent.enabled.get(name) != Some(&on) {
@@ -570,10 +582,12 @@ async fn start<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
         if let Some(deltas) = backend.since(&from) {
             let mut resume = json!({"type": "resume", "from": from.to_string()});
             hold(api, &mut resume, admission, sent);
+            api.streams.resumed.inc();
             send(ws, resume).await?;
             sent.at = Some(deltas_after(ws, from, deltas).await?);
             return Ok(());
         }
+        api.streams.ring.inc();
     }
     snapshot(ws, backend, api, sent).await
 }

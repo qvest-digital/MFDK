@@ -699,3 +699,66 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 6m, alertname: MfdkClockOffsetHigh, exp_alerts: []}
+  # A refused static token fires for the 10 min after it; one taken, and a
+  # refused session or bearer, do not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_auth_requests_total{namespace="a", release="r", pod="r-0", method="token", outcome="refused"}'
+        values: '0x4 1x60'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="token", outcome="refused"}'
+        values: '0x64'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="token", outcome="ok"}'
+        values: '0+1x64'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="session", outcome="refused"}'
+        values: '0+1x64'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="bearer", outcome="refused"}'
+        values: '0+1x64'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: MfdkTokenRefused, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MfdkTokenRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 12m, alertname: MfdkTokenRefused, exp_alerts: []}
+  # A store above 80 % of its bound for 5 min fires until compacted; one at
+  # 80 %, and one briefly above, do not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_store_bytes{namespace="a", release="r", pod="r-0"}'
+        values: '10x40 5x20'
+      - series: 'mfdk_store_bound_bytes{namespace="a", release="r", pod="r-0"}'
+        values: '12x60'
+      - series: 'mfdk_store_bytes{namespace="a", release="q", pod="q-0"}'
+        values: '8x60'
+      - series: 'mfdk_store_bound_bytes{namespace="a", release="q", pod="q-0"}'
+        values: '10x60'
+      - series: 'mfdk_store_bytes{namespace="a", release="s", pod="s-0"}'
+        values: '10x16 5x44'
+      - series: 'mfdk_store_bound_bytes{namespace="a", release="s", pod="s-0"}'
+        values: '12x60'
+    alert_rule_test:
+      - {eval_time: 4m45s, alertname: MfdkStoreNearLimit, exp_alerts: []}
+      - eval_time: 6m
+        alertname: MfdkStoreNearLimit
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 12m, alertname: MfdkStoreNearLimit, exp_alerts: []}
+  # A set none of whose replicas is registered for 2 min fires; one whose
+  # registrar moves to another replica does not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_nmos_registered{namespace="a", release="r", pod="r-0"}'
+        values: '1x4 0x15 1x20'
+      - series: 'mfdk_nmos_registered{namespace="a", release="r", pod="r-1"}'
+        values: '0x40'
+      - series: 'mfdk_nmos_registered{namespace="a", release="q", pod="q-0"}'
+        values: '1x10 0x30'
+      - series: 'mfdk_nmos_registered{namespace="a", release="q", pod="q-1"}'
+        values: '0x12 1x28'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: MfdkNmosUnregistered, exp_alerts: []}
+      - eval_time: 4m
+        alertname: MfdkNmosUnregistered
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 6m, alertname: MfdkNmosUnregistered, exp_alerts: []}

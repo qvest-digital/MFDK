@@ -131,6 +131,20 @@ groups:
       - alert: MfdkAuthOff
         expr: max by (namespace, release) (mfdk_auth_mode{mode="off"}) == 1
         labels: {severity: warning}
+      # A client holds a static token of an earlier install. A request
+      # without a credential does not count.
+      - alert: MfdkTokenRefused
+        expr: |
+          sum by (namespace, release) (
+            increase(mfdk_auth_requests_total{method="token",outcome="refused"}[10m])
+          ) > 0
+        labels: {severity: warning}
+      # Only the registrar of a set registers, so its other replicas are
+      # at 0. Without IS-04 the series is absent.
+      - alert: MfdkNmosUnregistered
+        expr: max by (namespace, release) (mfdk_nmos_registered) == 0
+        for: 2m
+        labels: {severity: warning}
       - alert: MfdkTelemetryDropped
         expr: |
           sum by (namespace, release) (
@@ -217,6 +231,12 @@ groups:
       - alert: MfdkWitnessLogNearCap
         expr: max by (namespace, release) (mfdk_witness_log_bytes / mfdk_witness_log_cap_bytes) > 0.8
         for: 10m
+        labels: {severity: warning}
+      # A store at its bound refuses the next write: the replica exits 70 and
+      # joins again on an empty store.
+      - alert: MfdkStoreNearLimit
+        expr: max by (namespace, release) (mfdk_store_bytes / mfdk_store_bound_bytes) > 0.8
+        for: 5m
         labels: {severity: warning}
       # The peer CA under 180 days, or a voter's peer leaf, reissued 8 h
       # after issue, under 12 h of its 24 h.

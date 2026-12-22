@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use mfdk_api::issuer::Issuer;
 use mfdk_api::oidc::Settings;
+use mfdk_api::series::Auth;
 use mfdk_api::signin::{Keyring, Session, SignIn};
 use mfdk_api::token::{Beside, StaticToken};
 use mfdk_api::{Authenticate, HeaderMap, Off};
@@ -25,8 +26,11 @@ use serde_json::{Value, json};
 /// How often the session keys are read again.
 pub const RELOAD: Duration = Duration::from_secs(10);
 
-/// The authenticator `var`, the environment, names.
-pub fn authenticator(var: impl Fn(&str) -> Option<String>) -> Result<Authenticate, String> {
+/// The authenticator `var`, the environment, names, reporting to `series`.
+pub fn authenticator(
+    var: impl Fn(&str) -> Option<String>,
+    series: &Auth,
+) -> Result<Authenticate, String> {
     let var = |n: &str| var(n).filter(|v| !v.is_empty());
     let need = |n: &str| var(n).ok_or_else(|| format!("{n} is not set"));
     match var("MFDK_AUTH_MODE").as_deref() {
@@ -42,22 +46,24 @@ pub fn authenticator(var: impl Fn(&str) -> Option<String>) -> Result<Authenticat
         Some("token") => {
             let current = need("MFDK_API_TOKEN")?;
             let previous = var("MFDK_API_TOKEN_PREVIOUS").unwrap_or_default();
-            Ok(Arc::new(StaticToken::new([&*current, &*previous])))
+            Ok(Arc::new(
+                StaticToken::new([&*current, &*previous]).reporting(series.clone()),
+            ))
         }
         Some("oidc") => {
-            let oidc = oidc(&var)?;
+            let oidc = oidc(&var, series)?;
             let Some(current) = var("MFDK_API_TOKEN") else {
                 return Ok(oidc);
             };
             let previous = var("MFDK_API_TOKEN_PREVIOUS").unwrap_or_default();
-            let token = StaticToken::new([&*current, &*previous]);
+            let token = StaticToken::new([&*current, &*previous]).reporting(series.clone());
             Ok(Arc::new(Beside(token, oidc)))
         }
         Some(m) => Err(format!("MFDK_AUTH_MODE {m}: not oidc, token or off")),
     }
 }
 
-fn oidc(var: &dyn Fn(&str) -> Option<String>) -> Result<Authenticate, String> {
+fn oidc(var: &dyn Fn(&str) -> Option<String>, series: &Auth) -> Result<Authenticate, String> {
     let need = |n: &str| var(n).ok_or_else(|| format!("{n} is not set"));
     let list = |n: &str| {
         let v = var(n).unwrap_or_default();
@@ -85,7 +91,7 @@ fn oidc(var: &dyn Fn(&str) -> Option<String>) -> Result<Authenticate, String> {
         Some(path) => std::fs::read(&path).map_err(|e| format!("MFDK_OIDC_TRUST {path}: {e}"))?,
         None => Vec::new(),
     };
-    let issuer = Issuer::new(settings, &trust)?;
+    let issuer = Issuer::new(settings, &trust)?.reporting(series.clone());
     let Some(origin) = var("MFDK_PUBLIC_ORIGIN") else {
         return Ok(Arc::new(issuer));
     };
@@ -144,6 +150,32 @@ pub fn keyring(dir: &str) -> Result<Keyring, String> {
 mod tests {
     use super::*;
     use mfdk_api::{Method, header};
+
+    fn authenticator(var: impl Fn(&str) -> Option<String>) -> Result<Authenticate, String> {
+        super::authenticator(var, &Auth::default())
+    }
+
+    // The static token of either mode reports its checks.
+    #[test]
+    fn the_static_token_reports_its_checks() {
+        let token = [
+            ("MFDK_AUTH_MODE", "token"),
+            ("MFDK_API_TOKEN", "t1"),
+            ("MFDK_OIDC_ISSUER", "https://issuer.test"),
+            ("MFDK_OIDC_CLIENT_ID", "fn"),
+        ];
+        let mut oidc = token;
+        oidc[0].1 = "oidc";
+        for mode in [token, oidc] {
+            let r = mfdk_obs::metrics::Registry::new();
+            let a = super::authenticator(env(&mode), &Auth::register(&r)).unwrap();
+            let refused = "mfdk_auth_requests_total{method=\"token\",outcome=\"refused\"}";
+            assert!(r.render().contains(&format!("{refused} 0\n")));
+            assert!(roles(&a, Some("Bearer t2")).is_none());
+            assert!(roles(&a, None).is_none());
+            assert!(r.render().contains(&format!("{refused} 1\n")), "{mode:?}");
+        }
+    }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         |n| {

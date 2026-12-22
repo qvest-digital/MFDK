@@ -1,4 +1,4 @@
-//! The container's CPU throttling and pressure, from its cgroup v2 files.
+//! The container's CPU throttling and pressure, and its memory limit, from its cgroup v2 files.
 
 /// Where the container's cgroup is mounted.
 pub const ROOT: &str = "/sys/fs/cgroup";
@@ -16,6 +16,12 @@ pub fn pressure_some_avg10(cpu_pressure: &str) -> Option<f64> {
     let some = cpu_pressure.lines().find_map(|l| l.strip_prefix("some "))?;
     let avg10 = some.split(' ').find_map(|f| f.strip_prefix("avg10="))?;
     avg10.parse::<f64>().ok().map(|p| p / 100.0)
+}
+
+/// The memory limit in bytes of the cgroup at `root`; `None` without one.
+pub fn memory_max(root: &str) -> Option<u64> {
+    let max = std::fs::read_to_string(format!("{root}/memory.max")).ok()?;
+    max.trim().parse().ok()
 }
 
 /// Reads both from the cgroup at `root`.

@@ -174,6 +174,12 @@ pub struct Registration {
     refused: Vec<(Held, Option<String>)>,
     /// The Node is registered under another API version.
     conflict: bool,
+    /// The registry in use answered the last step, refused resources or not.
+    answered: bool,
+    /// When the registry in use accepted a heartbeat last.
+    beaten: Option<Instant>,
+    /// The resources the last step posted: accepted, and not.
+    posted: (u64, u64),
     /// The registry in use, an index into the step's list.
     current: usize,
 }
@@ -193,6 +199,40 @@ impl Registration {
     /// its end or not.
     pub fn progressed(&self) -> bool {
         self.progressed
+    }
+
+    /// Whether the registry in use holds the Node, as it answered the last
+    /// step.
+    pub fn holds_node(&self) -> bool {
+        self.answered && self.registered().is_some_and(|r| holds(r, Kind::Node))
+    }
+
+    /// When a registry accepted a heartbeat last.
+    pub fn beaten(&self) -> Option<Instant> {
+        self.beaten
+    }
+
+    /// How many resources the last step posted that the registry accepted,
+    /// and how many it did not.
+    pub fn posted(&self) -> (u64, u64) {
+        self.posted
+    }
+
+    fn post(&mut self, t: &mut impl Transport, kind: Kind, doc: &Value) -> Result<u16, Error> {
+        let posted = post(t, kind, doc);
+        match posted {
+            Ok(_) => self.posted.0 += 1,
+            Err(_) => self.posted.1 += 1,
+        }
+        posted
+    }
+
+    fn beat(&mut self, t: &mut impl Transport, node: &str) -> Result<bool, Error> {
+        let held = beat(t, node)?;
+        if held {
+            self.beaten = Some(Instant::now());
+        }
+        Ok(held)
     }
 
     fn progress(&mut self) {
@@ -242,6 +282,7 @@ impl Registration {
             .unwrap_or(0);
         if active != new.get(self.current) {
             self.switched = self.registered.is_some();
+            self.answered = false;
             self.refused.clear();
         }
     }
@@ -263,6 +304,7 @@ impl Registration {
         held: Option<&[Held]>,
     ) -> Result<Option<Vec<Held>>, Error> {
         self.progressed = false;
+        self.posted = (0, 0);
         let want: Vec<Held> = resources.iter().map(|(k, d)| key(*k, d)).collect();
         // No Node to register: nothing is sent, nothing deleted.
         if want.first().is_none_or(|(k, _, _)| *k != Kind::Node) || registries.is_empty() {
@@ -283,9 +325,10 @@ impl Registration {
             self.registered.iter_mut().for_each(forget);
         }
         let stepped = match self.conflict {
-            true => beat(t, &want[0].1).map(|_| None),
+            true => self.beat(t, &want[0].1).map(|_| None),
             false => self.apply(t, resources, &want),
         };
+        self.answered = matches!(stepped, Ok(_) | Err(Error::Refused(_)));
         match &stepped {
             Err(Error::Conflict(_)) => self.conflict = true,
             Err(e) => {
@@ -329,7 +372,7 @@ impl Registration {
         // Every step but a fresh one heartbeats first, so a registry asked
         // after a failover is never sent a diff it may not hold.
         let mut now = match self.registered.clone() {
-            Some(mut known) if beat(t, &node)? => {
+            Some(mut known) if self.beat(t, &node)? => {
                 if self.switched {
                     // The URLs may share a database or have independent
                     // histories: what only the other one took is not known here.
@@ -356,7 +399,7 @@ impl Registration {
             }
             None => {
                 let (kind, doc) = &resources[0];
-                let posted = post(t, *kind, doc).inspect_err(|e| {
+                let posted = self.post(t, *kind, doc).inspect_err(|e| {
                     if matches!(e, Error::Refused(_)) {
                         self.refused.push((want[0].clone(), None));
                     }
@@ -422,7 +465,7 @@ impl Registration {
             if orphan || self.refuses(key) || now.contains(key) {
                 continue;
             }
-            match post(t, *kind, doc) {
+            match self.post(t, *kind, doc) {
                 Ok(code) => {
                     if code == 201 && matches!(kind, Kind::Node | Kind::Device) {
                         // The registry did not hold it, so nothing under it
@@ -907,8 +950,10 @@ mod tests {
         let mut r = Registration::default();
         r.step(&mut [&mut first], &resources("1:0", &["old"]), None)
             .unwrap();
+        assert!(r.holds_node());
         let now = Instant::now();
         r.refresh_at(&a, &b, now);
+        assert!(!r.holds_node(), "the registry in use has not answered yet");
         let new = resources("2:0", &["new"]);
         r.step(&mut [&mut second], &new, None).unwrap();
         r.refresh_at(&b, &a, now + Duration::from_secs(61));
@@ -978,9 +1023,11 @@ mod tests {
             r.step(&mut [&mut fake], &all, None),
             Err(Error::Refused(_))
         ));
+        assert_eq!(r.posted(), (0, 1));
         fake.refuse = None;
         fake.log.clear();
         assert_eq!(r.step(&mut [&mut fake], &all, None), Ok(None));
+        assert_eq!(r.posted(), (0, 0), "nothing sent");
         assert!(fake.log.is_empty(), "{:?}", fake.log);
         let changed = resources("2:0", &["s"]);
         assert!(r.step(&mut [&mut fake], &changed, None).unwrap().is_some());
@@ -1040,6 +1087,8 @@ mod tests {
         let ids = |held: &[Held]| held.iter().map(|h| h.1.clone()).collect::<Vec<_>>();
         assert_eq!(fake.held.keys().collect::<Vec<_>>(), ["c", "d", "n"]);
         assert_eq!(ids(r.registered().unwrap()), ["n", "d", "c"]);
+        assert!(r.holds_node(), "a refused child leaves the Node registered");
+        assert_eq!(r.posted(), (3, 2));
         fake.log.clear();
         // The step that was refused two registered the others, which the
         // next one says.

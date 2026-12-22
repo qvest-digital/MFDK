@@ -464,6 +464,21 @@ impl<'l> Domain<'l> {
             .join(format!("{}.mxl-flow", id.to_ascii_lowercase()))
     }
 
+    /// The bytes of the files that hold flow `id`, its ring's among them.
+    pub fn flow_bytes(&self, id: &str) -> u64 {
+        fn bytes(dir: PathBuf) -> u64 {
+            let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+            entries
+                .map(|e| match e.metadata() {
+                    Ok(m) if m.is_dir() => bytes(e.path()),
+                    Ok(m) => m.len(),
+                    Err(_) => 0,
+                })
+                .sum()
+        }
+        bytes(self.flow_path(id))
+    }
+
     /// Whether the files libmxl maps for the flow `id`, which another
     /// process may have made, hold every byte a read or write reaches: a
     /// discrete flow, whose `slot` is its payload bytes, has a grain slot,

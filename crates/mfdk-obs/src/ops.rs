@@ -354,17 +354,20 @@ mod tests {
         });
         let addr =
             serve_any_origin(bind(Some("127.0.0.1:0")).unwrap(), any, Some(upgrade)).unwrap();
-        let taken: Vec<_> = (0..CONNECTIONS + 1)
-            .map(|_| {
+        let mut open = Vec::new();
+        // As many as the listener serves at once, all taken before one more
+        // is opened: it closes one that comes while it still counts them.
+        for connections in [CONNECTIONS, 1] {
+            for _ in 0..connections {
                 let mut s = TcpStream::connect(addr).unwrap();
                 s.write_all(b"GET /up HTTP/1.1\r\n\r\n").unwrap();
-                s
-            })
-            .collect();
-        let deadline = Instant::now() + 2 * TIMEOUT;
-        while held.lock().unwrap().len() < taken.len() {
-            assert!(Instant::now() < deadline, "a connection was not taken");
-            thread::sleep(Duration::from_millis(10));
+                open.push(s);
+            }
+            let deadline = Instant::now() + 2 * TIMEOUT;
+            while held.lock().unwrap().len() < open.len() {
+                assert!(Instant::now() < deadline, "a connection was not taken");
+                thread::sleep(Duration::from_millis(10));
+            }
         }
         assert!(get(addr, "GET / HTTP/1.1\r\n\r\n").ends_with("routes"));
     }

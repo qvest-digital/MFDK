@@ -11,6 +11,7 @@ use mfdk_nmos::discovery::Discovery;
 use mfdk_nmos::register::{self, Error, Fenced, Held, Http, Registration};
 use mfdk_nmos::{Ids, Instance, Kind, Receiver, Sender, Subscription};
 use mfdk_obs::log::{events, log};
+use mfdk_obs::metrics::{Counter, Gauge, Registry};
 use mfdk_replica::contact::Timing;
 use mfdk_replica::entry::{Body, Decl};
 use mfdk_replica::exchange::tai_now;
@@ -93,6 +94,35 @@ pub(crate) fn listen(
         .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))
 }
 
+/// What the registrar reports.
+#[derive(Clone, Default)]
+pub struct Series {
+    registered: Gauge,
+    heartbeat_age: Gauge,
+    accepted: Counter,
+    failed: Counter,
+}
+
+impl Series {
+    pub fn register(r: &Registry) -> Series {
+        let posts = |outcome| r.counter("mfdk_nmos_registrations_total", &[("outcome", outcome)]);
+        let heartbeat_age = r.gauge("mfdk_nmos_heartbeat_age_seconds", &[]);
+        heartbeat_age.set(f64::NAN);
+        Series {
+            registered: r.gauge("mfdk_nmos_registered", &[]),
+            heartbeat_age,
+            accepted: posts("ok"),
+            failed: posts("failed"),
+        }
+    }
+
+    fn turn(&self, reg: &Registration) {
+        self.registered.set(f64::from(u8::from(reg.holds_node())));
+        let age = reg.beaten().map(|at| at.elapsed().as_secs_f64());
+        self.heartbeat_age.set(age.unwrap_or(f64::NAN));
+    }
+}
+
 /// What the instance's documents and registration need from its start.
 pub struct Nmos {
     pub ids: Ids,
@@ -119,6 +149,7 @@ pub struct Nmos {
     /// were built from: a set's starting timing, a singleton's starting
     /// margin.
     pub base: Timing,
+    pub series: Series,
     /// Held across each step. A stop takes the last endpoints and
     /// prevents a later step from registering the Node again.
     discovery: Mutex<Option<Discovery>>,
@@ -180,6 +211,7 @@ impl Nmos {
             port,
             discovery: Mutex::new(Some(Discovery::new(registries.clone(), !local))),
             registries,
+            series: Series::default(),
             senders: Vec::new(),
             receivers: Vec::new(),
             control: var("MFDK_NMOS_CONTROL")
@@ -327,6 +359,7 @@ impl Nmos {
                 (reg, asked, fresh, schedule) =
                     (Registration::default(), None, false, Schedule::new());
             }
+            self.series.turn(&reg);
             let m = margin.load(Ordering::Acquire);
             if m != alone.0 {
                 alone = (m, tai_now());
@@ -394,7 +427,14 @@ impl Nmos {
                 })
                 .collect();
             let at = endpoints[reg.current()].addr.clone();
-            match reg.step(&mut registries, &resources, held.as_deref()) {
+            let stepped = reg.step(&mut registries, &resources, held.as_deref());
+            let (accepted, failed) = reg.posted();
+            self.series.accepted.add(accepted);
+            // One not sent for a lost lease did not fail.
+            if holds() {
+                self.series.failed.add(failed);
+            }
+            match stepped {
                 Ok(changed) => {
                     fresh = false;
                     if let Some(all) = changed {
@@ -448,6 +488,7 @@ impl Nmos {
         else {
             return;
         };
+        self.series.registered.set(0.0);
         let node = self.ids.id(&["node"]);
         for registry in discovery.current() {
             let _ = register::delete(&mut registry.clone(), Kind::Node, &node);
@@ -1274,6 +1315,11 @@ mod tests {
     /// A registry on a local port that holds the Node after a POST,
     /// forgets it on a DELETE and records each request line.
     fn registry() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        registry_down(Arc::default())
+    }
+
+    /// As [`registry`], answering 500 while `down`.
+    fn registry_down(down: Arc<AtomicBool>) -> (String, Arc<Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -1298,6 +1344,7 @@ mod tests {
                 r.read_exact(&mut vec![0; len]).unwrap();
                 let (method, path) = line.split_once(' ').unwrap();
                 let code = match (method, path.contains("/health/")) {
+                    _ if down.load(Ordering::Acquire) => 500,
                     ("POST", true) if !held => 404,
                     ("POST", _) => {
                         held = true;
@@ -1316,6 +1363,16 @@ mod tests {
         (addr, seen)
     }
 
+    /// Stops the registrar when dropped, so a failed assert ends the scope
+    /// that joins its thread.
+    struct Stop<'a>(&'a AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     // The stop's DELETE waits for a step in flight, and no step runs
     // after it, so a heartbeat due later cannot answer 404 and register
     // the Node again.
@@ -1331,6 +1388,7 @@ mod tests {
         let n = Nmos::from_env(&on, var, 7).unwrap().unwrap();
         let (served, stop) = (Served::default(), AtomicBool::new(false));
         thread::scope(|s| {
+            let _stop = Stop(&stop);
             s.spawn(|| n.run(None, &AtomicU64::new(0), &served, &stop));
             while seen.lock().unwrap().is_empty() {
                 thread::sleep(Duration::from_millis(50));
@@ -1344,8 +1402,68 @@ mod tests {
                 "{:?}",
                 seen.lock().unwrap()
             );
-            stop.store(true, Ordering::Release);
         });
+    }
+
+    // The registrar's series follow the registry: a post it does not take
+    // fails, a taken Node registers, a heartbeat it accepts has an age,
+    // and one that stops answering or the stop's DELETE ends the
+    // registration.
+    #[test]
+    fn the_series_follow_the_registration() {
+        let down = Arc::new(AtomicBool::new(true));
+        let (addr, _) = registry_down(down.clone());
+        let at = format!("http://{addr}");
+        let var = |n: &str| match n {
+            "MFDK_NMOS_REGISTRY" => Some(at.clone()),
+            n => env("")(n),
+        };
+        let on = json!({"nmos": {"is04": true}});
+        let mut n = Nmos::from_env(&on, var, 7).unwrap().unwrap();
+        let r = Registry::new();
+        n.series = Series::register(&r);
+        let read = |name: &str| {
+            let text = r.render();
+            let line = text
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+            line.unwrap().parse::<f64>().unwrap()
+        };
+        let registered = || read("mfdk_nmos_registered");
+        let age = || read("mfdk_nmos_heartbeat_age_seconds");
+        let posts = |o| read(&format!("mfdk_nmos_registrations_total{{outcome=\"{o}\"}}"));
+        assert_eq!(
+            (registered(), posts("ok"), posts("failed")),
+            (0.0, 0.0, 0.0)
+        );
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < 4 * HEARTBEAT, "{what}: {}", r.render());
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let (served, stop) = (Served::default(), AtomicBool::new(false));
+        thread::scope(|s| {
+            let _stop = Stop(&stop);
+            s.spawn(|| n.run(None, &AtomicU64::new(0), &served, &stop));
+            until("refused", &|| posts("failed") > 0.0);
+            assert_eq!((registered(), posts("ok")), (0.0, 0.0));
+            assert!(age().is_nan());
+            down.store(false, Ordering::Release);
+            until("registered", &|| registered() == 1.0);
+            let resources = served.lock().unwrap().len() as f64;
+            assert_eq!(posts("ok"), resources);
+            until("heartbeat", &|| age() < HEARTBEAT.as_secs_f64());
+            down.store(true, Ordering::Release);
+            until("lost", &|| registered() == 0.0);
+            let since = age();
+            until("ageing", &|| age() > since);
+            down.store(false, Ordering::Release);
+            until("back", &|| registered() == 1.0);
+        });
+        n.delete();
+        assert_eq!(registered(), 0.0);
     }
 
     // A registry that answers 404 must not end the cleanup before one

@@ -598,9 +598,9 @@ The runtime builds the authenticator from the environment:
 
 `off` makes every request the admin's. It logs `auth.off` at start,
 sets `mfdk_auth_mode{mode="off"}`, which `MfdkAuthOff` alerts on, and
-every answer carries `MFDK-Auth: off`. A replica's `/status` names the
-mode under `auth.mode`, `none` when it is unset. A mode missing a variable it
-needs refuses the start. Sign-in needs `MFDK_OIDC_CLIENT_SECRET`: a
+every answer carries `MFDK-Auth: off`. `/status` names the mode under
+`auth.mode`, `none` when it is unset. A mode missing a variable it needs
+refuses the start. Sign-in needs `MFDK_OIDC_CLIENT_SECRET`: a
 public client, without a secret, is not supported.
 
 ### Bearer tokens

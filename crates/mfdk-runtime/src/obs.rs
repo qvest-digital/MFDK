@@ -197,10 +197,11 @@ impl OneCounter {
 /// The replica's series.
 struct Replica {
     role: OneOf,
-    auth_mode: OneOf,
     term: Gauge,
     commit: Gauge,
     applied: Gauge,
+    store_bytes: Gauge,
+    store_bound: Gauge,
     reversals: Counter,
     unattributed: Gauge,
     gate_timeouts: Counter,
@@ -287,6 +288,7 @@ pub struct Obs {
     setup_series: BTreeMap<String, OneOf>,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
+    ring_shortfall: Gauge,
     read_cgroup: Mutex<Option<Instant>>,
     function: String,
     events: Vec<(String, Vec<String>)>,
@@ -297,6 +299,13 @@ pub struct Obs {
     function_dropped: Arc<AtomicU64>,
     told_function: AtomicBool,
     pub secrets: Secrets,
+    auth_mode: OneOf,
+    /// What sign-in reports to.
+    pub auth: mfdk_api::series::Auth,
+    /// What the command API's view streams report to.
+    pub streams: mfdk_api::series::Streams,
+    /// What the NMOS registrar reports to, with IS-04 on.
+    pub nmos: Option<crate::nmos::Series>,
 }
 
 impl Obs {
@@ -444,6 +453,7 @@ impl Obs {
             setup_series,
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
+            ring_shortfall: r.gauge("mfdk_process_ring_shortfall_bytes", &[]),
             read_cgroup: Mutex::default(),
             build: {
                 let mut build = json!({
@@ -471,6 +481,14 @@ impl Obs {
             function_dropped,
             told_function: AtomicBool::new(false),
             secrets: Secrets::new(b.descriptor, &r),
+            auth_mode: {
+                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
+                mode.set("none");
+                mode
+            },
+            auth: mfdk_api::series::Auth::register(&r),
+            streams: mfdk_api::series::Streams::register(&r),
+            nmos: (b.descriptor["nmos"]["is04"] == true).then(|| crate::nmos::Series::register(&r)),
             health: Arc::new(Health::exported(&r)),
             registry: r,
         }
@@ -576,18 +594,14 @@ impl Obs {
         if !hold.is_null() {
             m.insert("startHold".into(), hold.clone());
         }
-        if let Some(r) = &self.replica {
-            m.insert("auth".into(), json!({"mode": r.auth_mode.get()}));
-        }
+        m.insert("auth".into(), json!({"mode": self.auth_mode.get()}));
         m.insert("secrets".into(), self.secrets.status());
         m
     }
 
     /// Sets the command API's sign-in mode, `none` when it is unset.
     pub fn set_auth_mode(&self, mode: &str) {
-        if let Some(r) = &self.replica {
-            r.auth_mode.set(mode);
-        }
+        self.auth_mode.set(mode);
     }
 
     /// Takes the replica's newest configuration, as `/replicas` carries
@@ -901,6 +915,14 @@ impl Obs {
         }
     }
 
+    /// What the replica's `store` holds against its bound.
+    pub fn store(&self, store: &mfdk_replica::store::Store) {
+        if let Some(r) = &self.replica {
+            r.store_bytes.set(store.bytes() as f64);
+            r.store_bound.set(store.bound() as f64);
+        }
+    }
+
     /// The raises entered only up to the raise allowance, `total` so far,
     /// and whether the last requirement observed exceeds it.
     pub fn raise(&self, total: u64, capped: bool) {
@@ -961,6 +983,14 @@ impl Obs {
     /// write-ahead, so the lane does not start writing.
     pub fn ring_short(&self) {
         self.ring_short.set(1.0);
+    }
+
+    /// The outputs' rings hold `bytes`, charged to the cgroup at `root` as
+    /// they are written: what they need above its memory limit, 0 without
+    /// one.
+    pub fn rings(&self, bytes: u64, root: &str) {
+        let limit = cgroup::memory_max(root).unwrap_or(u64::MAX);
+        self.ring_shortfall.set(bytes.saturating_sub(limit) as f64);
     }
 
     /// X in force: how far ahead of the clock the domain writes, in ns.
@@ -1219,14 +1249,11 @@ impl Replica {
     fn register(r: &Registry, b: &Booking<'_>) -> Self {
         Replica {
             role: r.one_of("mfdk_replica_role", &[], "role"),
-            auth_mode: {
-                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
-                mode.set("none");
-                mode
-            },
             term: r.gauge("mfdk_replica_term", &[]),
             commit: r.gauge("mfdk_replica_commit_index", &[]),
             applied: r.gauge("mfdk_replica_applied_index", &[]),
+            store_bytes: r.gauge("mfdk_store_bytes", &[]),
+            store_bound: r.gauge("mfdk_store_bound_bytes", &[]),
             reversals: r.counter("mfdk_replica_void_reversal_total", &[]),
             unattributed: r.gauge("mfdk_replica_process_fault_unattributed", &[]),
             gate_timeouts: r.counter("mfdk_replica_departure_gate_timeouts_total", &[]),
@@ -1279,6 +1306,7 @@ mod tests {
             "metrics": [{"name": "frames_total", "kind": "counter"}],
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
             "secrets": [{"name": "license", "keys": ["key"]}],
+            "nmos": {"is04": true},
         })
     }
 
@@ -1584,6 +1612,27 @@ mod tests {
         }
     }
 
+    // Without IS-04 there is no registration to report, which an alert on
+    // a gauge at 0 would take for a lost one.
+    #[test]
+    fn without_nmos_the_registrar_has_no_series() {
+        let mut d = descriptor();
+        d["nmos"]["is04"] = false.into();
+        let b = Booking {
+            descriptor: &d,
+            profile: "lockstep",
+            slot: 0,
+            key: String::new(),
+            config_hash: None,
+            inputs: vec![],
+            outputs: vec![],
+            input_histogram: false,
+            tick_ns: 20_000_000,
+        };
+        let text = Obs::new(&b, Default::default()).registry.render();
+        assert!(!text.contains("mfdk_nmos_"), "{text}");
+    }
+
     // Per-port growth must stay linear. The total budget also bounds
     // growth in series independent of the number of ports.
     #[test]
@@ -1852,6 +1901,64 @@ mod tests {
         assert_eq!(v(&format!("{lateness}\"0.3\"}}")), 1.0);
     }
 
+    // The store series follow a replica's store as it is written.
+    #[test]
+    fn the_store_series_follow_the_store() {
+        use mfdk_replica::store::Store;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 4096).unwrap();
+        let o = obs("lockstep");
+        let read = || {
+            let text = o.registry.render();
+            ["mfdk_store_bytes", "mfdk_store_bound_bytes"].map(|s| value(&text, s))
+        };
+        assert_eq!(read(), [0.0, 0.0]);
+        o.store(&store);
+        let [before, bound] = read();
+        assert_eq!(bound, 4096.0);
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let vote = openraft::Vote::new(1, 1);
+        let mut writer = store.clone();
+        let written = openraft::storage::RaftLogStorage::save_vote(&mut writer, &vote);
+        runtime.unwrap().block_on(written).unwrap();
+        o.store(&store);
+        let [after, _] = read();
+        let log = std::fs::metadata(dir.path().join("log")).unwrap().len();
+        assert!(after > before && after == log as f64, "{after}, {log}");
+    }
+
+    // The rings of a flow libmxl made fall short of a memory limit below
+    // them, and of none that holds them.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn the_ring_shortfall_is_what_the_rings_need_above_the_limit() {
+        use crate::test_support::{Dir, libmxl};
+        use mfdk_mxl::domain::Domain;
+        use mfdk_mxl::flow::Essence;
+        let (libmxl, dir) = (libmxl(), Dir::new("obs", "rings"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let rate = mfdk_time::Rate::new(48_000, 1).unwrap();
+        let def = crate::verifier::tests::def(0, rate, Essence::Audio { channels: 2 });
+        assert_eq!(domain.flow_bytes(&def.id), 0);
+        let _writer = domain.sample_writer(&def).unwrap();
+        let ring = std::fs::metadata(domain.flow_path(&def.id).join("channels")).unwrap();
+        let bytes = domain.flow_bytes(&def.id);
+        assert!(ring.len() > 4096 && bytes >= ring.len(), "{bytes}");
+        let cgroup = tempfile::tempdir().unwrap();
+        let o = obs("singleton");
+        let shortfall = |limit: Option<&str>| {
+            if let Some(limit) = limit {
+                std::fs::write(cgroup.path().join("memory.max"), limit).unwrap();
+            }
+            o.rings(bytes, cgroup.path().to_str().unwrap());
+            value(&o.registry.render(), "mfdk_process_ring_shortfall_bytes")
+        };
+        assert_eq!(shortfall(None), 0.0);
+        assert_eq!(shortfall(Some("max\n")), 0.0);
+        assert_eq!(shortfall(Some("4096\n")), (bytes - 4096) as f64);
+        assert_eq!(shortfall(Some(&bytes.to_string())), 0.0);
+    }
+
     // Every set-up step mfdk-rt reports is a value of mfdk_rt_setup's step
     // set, its spaces underscores, so that none is skipped.
     #[test]
@@ -2013,9 +2120,9 @@ mod tests {
             let mut other = status.clone();
             other["inputs"][0]["floorSource"] = "unknown".into();
             assert!(!schema.is_valid(&other));
-            // A replica names its sign-in mode, one the schema lists.
-            let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
-            assert_eq!(status.get("auth").cloned(), auth, "{status:#}");
+            // Every profile names its sign-in mode, one the schema lists.
+            assert_eq!(status["auth"], json!({"mode": "oidc"}));
+            assert_eq!(value(&text, "mfdk_auth_mode{mode=\"oidc\"}"), 1.0);
             let mut mode = status.clone();
             mode["auth"] = json!({"mode": "basic"});
             assert!(!schema.is_valid(&mode));

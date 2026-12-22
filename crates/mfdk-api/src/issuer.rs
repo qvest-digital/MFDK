@@ -26,6 +26,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::oidc::{self, Invalid, Keys, Settings};
+use crate::series::Auth;
 use crate::{Answer, Authenticator, HeaderMap};
 
 /// The least time between two fetches of the keys.
@@ -49,6 +50,7 @@ pub struct Issuer {
     keys: Mutex<Keys>,
     /// When the keys were last fetched; held across a fetch.
     fetched: tokio::sync::Mutex<Option<Instant>>,
+    pub(crate) series: Auth,
 }
 
 impl Issuer {
@@ -74,7 +76,14 @@ impl Issuer {
             metadata: Mutex::default(),
             keys: Mutex::default(),
             fetched: tokio::sync::Mutex::default(),
+            series: Auth::default(),
         })
+    }
+
+    /// Reports to `series`.
+    pub fn reporting(mut self, series: Auth) -> Issuer {
+        self.series = series;
+        self
     }
 
     pub fn settings(&self) -> &Settings {
@@ -105,6 +114,15 @@ impl Issuer {
             return Ok(());
         }
         *fetched = Some(Instant::now());
+        let read = self.fetch_keys().await;
+        match read {
+            Ok(()) => self.series.refreshed.inc(),
+            Err(_) => self.series.refresh_failed.inc(),
+        }
+        read
+    }
+
+    async fn fetch_keys(&self) -> Result<(), String> {
         let m = self.metadata().await?;
         let url = m["jwks_uri"].as_str().ok_or("no jwks_uri")?;
         let (status, jwks) = self.call(Method::GET, url, None).await?;
@@ -202,9 +220,12 @@ impl Issuer {
                 .to_bytes();
             Ok((status, serde_json::from_slice(&body).map_err(err)?))
         };
-        tokio::time::timeout(TIMEOUT, exchange)
+        let answer = tokio::time::timeout(TIMEOUT, exchange)
             .await
-            .map_err(|_| format!("{url}: no answer within {TIMEOUT:?}"))?
+            .unwrap_or_else(|_| Err(format!("{url}: no answer within {TIMEOUT:?}")));
+        let up = matches!(&answer, Ok((status, _)) if !status.is_server_error());
+        self.series.provider_up.set(f64::from(u8::from(up)));
+        answer
     }
 }
 
@@ -230,6 +251,10 @@ impl Authenticator for Issuer {
         _: &'a Method,
         headers: &'a HeaderMap,
     ) -> Answer<'a, Option<Principal>> {
-        Box::pin(async move { self.verify(bearer(headers)?).await.ok() })
+        Box::pin(async move {
+            let p = self.verify(bearer(headers)?).await.ok();
+            self.series.bearer.count(p.is_some());
+            p
+        })
     }
 }

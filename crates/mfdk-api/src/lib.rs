@@ -28,6 +28,7 @@ pub mod issuer;
 pub mod oidc;
 pub mod openapi;
 pub mod problem;
+pub mod series;
 pub mod signin;
 pub mod stream;
 pub mod token;
@@ -349,6 +350,7 @@ pub struct Api {
     commands: BTreeMap<String, Declared>,
     authenticate: Authenticate,
     ui: Option<ui::Site>,
+    streams: series::Streams,
     /// Where audit records go.
     audit: fn(Value),
 }
@@ -415,8 +417,15 @@ impl Api {
             commands,
             authenticate,
             ui: None,
+            streams: series::Streams::default(),
             audit: |r| mfdk_obs::log::audit("command", r),
         })
+    }
+
+    /// Reports the view streams to `series`.
+    pub fn reporting(mut self, series: series::Streams) -> Api {
+        self.streams = series;
+        self
     }
 
     /// Serves the UI of `declared`, if any, at `/`. A directory that is
@@ -537,10 +546,12 @@ impl Api {
             false => not_allowed("GET"),
         };
         let is_get = method == Method::GET;
+        let mut viewer = None;
         if is_get {
             let principal = self.authenticate.principal(&method, req.headers()).await;
-            if let Err(p) = authorised(principal, VIEWER_ROLE) {
-                return problem(&p);
+            match authorised(principal, VIEWER_ROLE) {
+                Ok(p) => viewer = Some(p),
+                Err(p) => return problem(&p),
             }
         }
         match rest {
@@ -578,7 +589,15 @@ impl Api {
             }
             "commands" => not_allowed("GET"),
             _ => match rest.strip_prefix("commands/") {
-                Some(target) => self.command(backend, in_flight, req, target).await,
+                Some(target) => {
+                    // A GET was checked above, and each check counts.
+                    let principal = match viewer {
+                        None => self.authenticate.principal(&method, req.headers()).await,
+                        viewer => viewer,
+                    };
+                    self.command(backend, in_flight, req, target, principal)
+                        .await
+                }
                 None => problem(&Problem::new("not_found")),
             },
         }
@@ -593,9 +612,9 @@ impl Api {
         in_flight: &AtomicUsize,
         req: HttpRequest<Incoming>,
         target: &str,
+        principal: Option<Principal>,
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
-        let principal = self.authenticate.principal(&method, req.headers()).await;
         let who = principal.clone();
         let mut audit = None;
         let response = self

@@ -1,9 +1,11 @@
 //! Bearer tokens verified with the keys of a local issuer over TLS.
 
 mod common;
+mod metrics;
 
 use common::TestIssuer;
 use hyper::{HeaderMap, Method, header};
+use metrics::{checks, series};
 use mfdk_api::Authenticator;
 use mfdk_api::issuer::{Issuer, REFETCH, bearer};
 use mfdk_api::oidc::Invalid;
@@ -122,4 +124,49 @@ async fn the_authenticator_reads_a_bearer_header_only() {
     );
     let forged = with(format!("Bearer {token}x"));
     assert!(issuer.principal(&Method::GET, &forged).await.is_none());
+}
+
+// Each fetch of the keys counts by its outcome, one the interval holds
+// back not at all, and the issuer is up as its last exchange went.
+#[tokio::test]
+async fn the_series_follow_the_exchanges_with_the_issuer() {
+    let ti = TestIssuer::start().await;
+    let r = mfdk_obs::metrics::Registry::new();
+    let auth = mfdk_api::series::Auth::register(&r);
+    let issuer = Issuer::new(ti.settings(), &ti.trust)
+        .unwrap()
+        .reporting(auth);
+    let fetches = || {
+        ["ok", "failed"].map(|o| {
+            series(
+                &r,
+                &format!("mfdk_auth_jwks_refresh_total{{outcome=\"{o}\"}}"),
+            )
+        })
+    };
+    let up = || series(&r, "mfdk_auth_provider_up");
+    assert!(up().is_nan());
+    assert_eq!((fetches(), checks(&r, "bearer")), ([0.0, 0.0], (0.0, 0.0)));
+    let get = |token: String| {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        h
+    };
+    let ok = get(ti.token("k1"));
+    assert!(issuer.principal(&Method::GET, &ok).await.is_some());
+    assert_eq!((up(), fetches()), (1.0, [1.0, 0.0]));
+    ti.rotate("k2");
+    let rotated = get(ti.token("k2"));
+    ti.down();
+    assert!(issuer.principal(&Method::GET, &rotated).await.is_none());
+    assert_eq!((up(), fetches()), (1.0, [1.0, 0.0]), "within the interval");
+    tokio::time::sleep(REFETCH).await;
+    assert!(issuer.principal(&Method::GET, &rotated).await.is_none());
+    assert_eq!((up(), fetches()), (0.0, [1.0, 1.0]));
+    let none = issuer.principal(&Method::GET, &HeaderMap::new()).await;
+    assert!(none.is_none());
+    assert_eq!(checks(&r, "bearer"), (1.0, 2.0));
 }

@@ -70,6 +70,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_process_ring_shortfall_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "Bytes the files of the output flows, their rings above all, need above the container's memory limit, taken once the lane is built; 0 where they fit or there is no limit",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_rt_setup",
       "type": "gauge",
       "unit": "",
@@ -339,6 +349,26 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_store_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "Bytes the replica's store holds, purged entries not yet compacted included",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_store_bound_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "The store's bound, past which it refuses a write and the replica exits 70",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_withheld_ticks_total",
       "type": "counter",
       "unit": "",
@@ -581,7 +611,107 @@
       "labels": {
         "mode": ["none", "off", "token", "oidc"]
       },
-      "profiles": ["lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_auth_requests_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Checks of the credential a request carries, by its method: the static token, another bearer token or a browser session; an open view stream is checked again every second",
+      "labels": {"method": ["token", "bearer", "session"], "outcome": ["ok", "refused"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_auth_provider_up",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the OpenID Connect issuer answered the last request to it without a server error, 0 while it did not, NaN before the first",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_auth_jwks_refresh_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Fetches of the issuer's keys; a failed one keeps the keys held",
+      "labels": {"outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_auth_grace_requests_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Session checks admitted past the session's expiry, within the grace an unreachable issuer leaves it",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_ui_connections",
+      "type": "gauge",
+      "unit": "",
+      "help": "Open view streams of the command API",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_ui_resumes_total",
+      "type": "counter",
+      "unit": "",
+      "help": "View streams resumed from the cursor their client held",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_ui_stream_resets_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Interruptions of a view stream: ring, a snapshot because the replica no longer held the client's cursor; send, a stream dropped because its client took longer than 5 s to take a message",
+      "labels": {"cause": ["ring", "send"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_registered",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while this process keeps the Node registered, as the registry in use answered its last request; 0 on a replica that is not the registrar. Exported with IS-04 on",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_heartbeat_age_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "Time since a registry last accepted this process's heartbeat, NaN before the first and while it is not the registrar. Exported with IS-04 on",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_registrations_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Resources posted to a registry, by whether it accepted them. Exported with IS-04 on",
+      "labels": {"outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
     },

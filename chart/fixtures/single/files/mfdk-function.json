@@ -321,6 +321,131 @@
           "legendFormat": "{{pod}}"
         }
       ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Credential checks and issuer",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (method, outcome) (rate(mfdk_auth_requests_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{method}} {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "min by (pod) (mfdk_auth_provider_up{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} issuer up"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "View streams",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (mfdk_ui_connections{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} open"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (cause) (increase(mfdk_ui_stream_resets_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "resets {{cause}}"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Store against its bound",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_store_bytes{namespace=\"$namespace\", release=\"$release\"} / mfdk_store_bound_bytes{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "NMOS registration",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_nmos_registered{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} registered"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (outcome) (increase(mfdk_nmos_registrations_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "posts {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Ring memory above the limit",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 64
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_process_ring_shortfall_bytes{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
     }
   ]
 }

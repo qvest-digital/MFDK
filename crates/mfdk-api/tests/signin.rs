@@ -2,6 +2,7 @@
 //! the same session keys.
 
 mod common;
+mod metrics;
 
 use std::collections::BTreeMap;
 
@@ -9,6 +10,7 @@ use common::{SECRET, TestIssuer};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{HeaderMap, Method, Response, Uri, header};
+use metrics::{checks, series};
 use mfdk_api::Authenticator;
 use mfdk_api::issuer::Issuer;
 use mfdk_api::signin::{
@@ -21,7 +23,13 @@ use serde_json::Value;
 const ORIGIN: &str = "https://fn.test";
 
 fn replica_for(ti: &TestIssuer, context: &str) -> SignIn {
-    let issuer = Issuer::new(ti.settings(), &ti.trust).unwrap();
+    replica_with(ti, context, Default::default())
+}
+
+fn replica_with(ti: &TestIssuer, context: &str, auth: mfdk_api::series::Auth) -> SignIn {
+    let issuer = Issuer::new(ti.settings(), &ti.trust)
+        .unwrap()
+        .reporting(auth);
     let session = Session {
         origin: ORIGIN.into(),
         secret: SECRET.into(),
@@ -402,20 +410,26 @@ async fn a_session_reports_renew_by_a_leeway_before_it_expires() {
 #[tokio::test]
 async fn an_issuer_outage_keeps_a_session_serving_for_the_grace() {
     let ti = TestIssuer::start().await;
-    let a = replica(&ti);
+    let exported = mfdk_obs::metrics::Registry::new();
+    let a = replica_with(&ti, "ns/fn", mfdk_api::series::Auth::register(&exported));
+    let grace = || series(&exported, "mfdk_auth_grace_requests_total");
     ti.set_lifetime(-30);
     let stale = sign_in(&ti, &a).await;
     ti.down();
     let r = get(&a, "/auth/session", &[&stale]).await;
     assert_eq!(r.status(), 200);
     let held = set(&r)[SESSION_COOKIE].0.clone();
+    assert_eq!(series(&exported, "mfdk_auth_provider_up"), 0.0);
+    assert_eq!((grace(), checks(&exported, "session")), (0.0, (0.0, 0.0)));
     assert!(
         who(&a, Method::GET, headers(&[&stale], &[]))
             .await
             .is_none()
     );
+    assert_eq!(grace(), 0.0, "refused");
     let p = who(&a, Method::GET, headers(&[&held], &[])).await;
     assert_eq!(p.unwrap().sub, "u1");
+    assert_eq!((grace(), checks(&exported, "session")), (1.0, (1.0, 1.0)));
 }
 
 // The instance token serves beside sign-in on one instance: its bearer,
@@ -424,8 +438,10 @@ async fn an_issuer_outage_keeps_a_session_serving_for_the_grace() {
 #[tokio::test]
 async fn the_instance_token_serves_beside_sign_in() {
     let ti = TestIssuer::start().await;
-    let token = StaticToken::new(["machine", "rotated"]);
-    let a = Beside(token, std::sync::Arc::new(replica(&ti)));
+    let r = mfdk_obs::metrics::Registry::new();
+    let auth = mfdk_api::series::Auth::register(&r);
+    let token = StaticToken::new(["machine", "rotated"]).reporting(auth.clone());
+    let a = Beside(token, std::sync::Arc::new(replica_with(&ti, "ns/fn", auth)));
     let bearer = |t: String| headers(&[], &[("authorization", &format!("Bearer {t}"))]);
     for t in ["machine", "rotated"] {
         let p = who(&a, Method::POST, bearer(t.into())).await.unwrap();
@@ -446,4 +462,12 @@ async fn the_instance_token_serves_beside_sign_in() {
             .await
             .is_none()
     );
+    // Each credential counts once, under its own method.
+    assert_eq!(checks(&r, "token"), (2.0, 1.0));
+    let forged = who(&a, Method::POST, bearer("a.b.c".into())).await;
+    assert!(forged.is_none());
+    assert!(who(&a, Method::POST, HeaderMap::new()).await.is_none());
+    assert_eq!(checks(&r, "token"), (2.0, 1.0));
+    assert_eq!(checks(&r, "bearer"), (1.0, 1.0));
+    assert_eq!(checks(&r, "session"), (1.0, 0.0));
 }

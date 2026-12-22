@@ -201,7 +201,13 @@ fn a_domain_it_cannot_open_ends_the_process_with_75() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_producing_singleton_serves_its_metrics() {
-    let b = Booking::new("metrics");
+    let mut b = Booking::new("metrics");
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = free.local_addr().unwrap().to_string();
+    drop(free);
+    b.set("MFDK_API_LISTEN", &api);
+    b.set("MFDK_AUTH_MODE", "token");
+    b.set("MFDK_API_TOKEN", "held");
     let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);
     let said = wait_for(&lines, "mfdk: ready");
@@ -223,6 +229,35 @@ fn a_producing_singleton_serves_its_metrics() {
     // Producing, so started, alive and ready.
     for path in ["/startupz", "/livez", "/healthz", "/readyz"] {
         assert_eq!(get(path).0, 200, "{path}");
+    }
+    // The command API's sign-in reports to the same page.
+    for token in ["held", "other"] {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(&api).unwrap();
+        let head = format!("Host: {api}\r\nAuthorization: Bearer {token}\r\nConnection: close");
+        write!(s, "GET /api/v1/state HTTP/1.1\r\n{head}\r\n\r\n").unwrap();
+        s.read_to_string(&mut String::new()).unwrap();
+    }
+    let checked = get("/metrics").1;
+    assert!(
+        checked.contains("mfdk_auth_mode{mode=\"token\"} 1\n"),
+        "{checked}"
+    );
+    for outcome in ["ok", "refused"] {
+        let labels = format!("{{method=\"token\",outcome=\"{outcome}\"}}");
+        let one = format!("mfdk_auth_requests_total{labels} 1\n");
+        assert!(checked.contains(&one), "{checked}");
+    }
+    // So do its view streams.
+    let url = format!("ws://{api}/api/v1/ws").parse().unwrap();
+    let request =
+        tungstenite::ClientRequestBuilder::new(url).with_header("Authorization", "Bearer held");
+    let stream = std::net::TcpStream::connect(&api).unwrap();
+    let _view = tungstenite::client(request, stream).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !get("/metrics").1.contains("mfdk_ui_connections 1\n") {
+        assert!(Instant::now() < deadline, "the view stream is not counted");
+        thread::sleep(Duration::from_millis(50));
     }
     let schema = mfdk_obs::metrics::schema();
     let exported: BTreeSet<&str> = text
