@@ -75,7 +75,7 @@
         "properties": {
           "name": {"type": "string"},
           "floorSource": {"enum": ["flow", "untagged", "configured", "default", null]},
-          "state": {"enum": ["live", "filled", "refused", "unconfigured"]},
+          "state": {"enum": ["live", "filled", "disabled", "refused", "unconfigured"]},
           "historyNs": {"type": "integer", "minimum": 0},
           "earliestCommitNs": {"type": "integer"}
         }

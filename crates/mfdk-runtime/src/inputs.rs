@@ -337,7 +337,7 @@ impl InputChanges {
             if !self.replaying
                 && let Some(o) = crate::obs::get()
             {
-                o.input_change(i, state, k);
+                o.input_change(i, state, closed, k);
             }
             self.pending.push_back(Change {
                 from: k,

@@ -191,7 +191,10 @@ A flow absent at A is a failed read and rendered as the input's fill
 until it is there. A flow of the format in use switches without a missed
 tick when its reader opened in time. One of another format fails its
 reads until the set commits its definition, and is refused where the
-input or an output that follows it cannot take it. The input counts as
+input or an output that follows it cannot take it. An input switched off
+renders its fill, the black or silence of the flow the set committed
+last, and its state in `/status` and `mfdk_input_state` is `disabled`.
+Routed again, the input counts as
 live at A whatever was seen of the flow before. A process that starts
 later starts on the flows then active.
 

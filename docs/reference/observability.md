@@ -52,7 +52,8 @@ unbuilt or the lane builds the start hold, `startHold`, its reason
 `inputs_pending`, `lane_building` or, for an engine whose build failed
 after the lane started on the others,
 `opening`. Each entry in `inputs` gives `name`, `floorSource` and `state`
-(`live`, `filled`, `refused` or `unconfigured`). Where available,
+(`live`, `filled`, `disabled` while its NMOS receiver is switched off,
+`refused` or `unconfigured`). Where available,
 `historyNs` gives the readable history and `earliestCommitNs` the
 upstream's earliest commit. The witness's page
 carries its role, indices, timing in force, log bytes
@@ -114,15 +115,15 @@ series it does not list, a label it does not give the series, or a value
 outside a label's closed set. A label whose schema entry is a source,
 such as `output`, takes the instance's port names.
 
-Each input adds 10 series on a singleton and 23 on a replica. The
+Each input adds 11 series on a singleton and 24 on a replica. The
 replica's `mfdk_input_lateness_ratio` adds 11 buckets, a sum and a
-count. With the optional commit lateness histogram the totals are 29
-and 42. Two inputs therefore add 46 series to a replica, or 84 with
+count. With the optional commit lateness histogram the totals are 30
+and 43. Two inputs therefore add 48 series to a replica, or 86 with
 the histogram, on top of its base and output series.
 
 The runtime test checks the total for 64 inputs with 4 outputs and
-24 inputs with 9 outputs against `242 + 66 * outputs + 20 * inputs`
-(39 per input with the histogram). The extra three series per replica
+24 inputs with 9 outputs against `242 + 66 * outputs + 21 * inputs`
+(40 per input with the histogram). The extra three series per replica
 input use spare room in the combined base and output allowance. The
 test imposes no separate limit on each input.
 
@@ -376,7 +377,7 @@ only the namespace of their PrometheusRule.
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
-| `MfdkInputLost` | warning | an input has read its fill for 1 min: `mfdk_input_state{state="filled"}`, its flow absent or not advancing. Not while the start is held for its inputs (`inputs_pending`), which `MfdkStartHeld` covers |
+| `MfdkInputLost` | warning | an input has read its fill for 1 min: `mfdk_input_state{state="filled"}`, its flow absent or not advancing. Not for a receiver switched off, which is `disabled`, nor while the start is held for its inputs (`inputs_pending`), which `MfdkStartHeld` covers |
 | `MfdkMarginCeiling` | warning | for 1 min the margin or contact window an instance requires has been above its raise allowance: `mfdk_replica_raise_capped` of a set's leader or of a singleton. In a set it clears once the requirement fits, and is silent while the witness leads; a singleton's stays until it restarts |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, the lane has been building for 1 min, or a class-3 joiner has been too slow to join for 1 min |
 | `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
