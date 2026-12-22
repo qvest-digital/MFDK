@@ -3,10 +3,12 @@
 //! commits a tick another voter commits on its silence. Times are in ms
 //! from the tick's end.
 
+use std::vec::Vec;
+
 use super::late_change::{commits, w};
 use super::net::*;
 use super::*;
-use crate::withhold::{Computed, Decision, step};
+use crate::withhold::{Computed, Decision, hold_ahead, step};
 
 // Witness 3 states X silent and 2 counts it. Then 3's clock steps back 45 ms,
 // one report X sent past the fence point reaches it, and it holds X silent
@@ -189,6 +191,83 @@ fn an_echo_that_came_before_its_report_was_sent_never_counts() {
     }
 }
 
+/// What happens to a voter between a silence it stated and a report of the
+/// silent voter that was under way.
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    Nothing,
+    Restart,
+    ClockBack,
+    Timing(Timing),
+    Readded,
+}
+
+// 3 states X silent for the tick, and only then a report X sent past the
+// fence point reaches it. Its echo is void for the tick whatever happened
+// to 3 meanwhile: its clock stepped back, or a higher w or D no longer
+// holds X silent.
+#[test]
+fn a_silence_once_stated_voids_every_later_echo() {
+    let steps = [
+        Between::Nothing,
+        Between::Restart,
+        Between::ClockBack,
+        Between::Timing(w(40)),
+        Between::Timing(Timing { d: 60 * MS, ..T }),
+        Between::Readded,
+    ];
+    for between in steps {
+        let mut cs = mesh(3);
+        let from = E - T.w;
+        rounds(&mut cs, START, from - PERIOD, &[]);
+        let mut under_way = None;
+        for t in (from..=LAST.due).step_by(PERIOD as usize) {
+            cs[0].period(t, |to, r| {
+                under_way = (to == 3).then(|| r.clone()).or(under_way.take())
+            });
+            let mut sent = Vec::new();
+            for c in &mut cs[1..] {
+                c.period(t, |to, r| sent.push((to as usize - 1, r.clone())));
+            }
+            for (to, r) in sent {
+                cs[to].fold(&r, t, t);
+            }
+        }
+        let said = cs[1].peer(3).unwrap().last.as_ref().unwrap();
+        let stated = |s: &Silent| s.voter == 1 && s.heard_through < from;
+        assert!(said.sent_at >= LAST.due && said.silent.iter().any(stated));
+        let mut now = LAST.due + MS;
+        match between {
+            Between::Nothing => {}
+            Between::Restart => {
+                cs[2] = Contact::new(3, Role::Engine, T);
+                cs[2].set_config(config(&[C3]), &[]);
+            }
+            Between::ClockBack => {
+                now -= 15 * MS;
+                cs[2].clock_step(now);
+            }
+            Between::Timing(t) => {
+                cs[2].timings.push(((LAST.due + 1, 9), t));
+                assert!(!cs[2].silent(1, now));
+            }
+            Between::Readded => {
+                cs[2].set_config(config(&[&[2, 3]]), &[]);
+                cs[2].set_config(config(&[C3]), &[]);
+            }
+        }
+        cs[2].fold(&under_way.unwrap(), now, now);
+        let mut echo = None;
+        cs[2].period(now + MS / 2, |to, r| {
+            echo = (to == 1).then(|| r.clone()).or(echo.take())
+        });
+        let t = LAST.due + 2 * MS;
+        cs[0].fold(&echo.unwrap(), t, t);
+        let passed = cs[0].passed(LAST.start, LAST.end, LAST.due, t);
+        assert!(!passed, "{between:?}");
+    }
+}
+
 /// X stored the change of timing from `old` to `new` and learns that it
 /// committed at its apply point, too late, or never if not `told`; the
 /// others learn it in time. It applied `late` ms before the tick, whose
@@ -303,6 +382,101 @@ fn a_lower_timing_waits_until_every_engine_voter_is_heard() {
         rounds(&mut cs, START + 12 * MS, gone, &[(3, 1), (3, 2)]);
         assert_eq!(may(&cs[0], gone), [role == Role::Witness; 2]);
     }
+}
+
+// X, voter 1, and 2 hold a tick with different content behind an earlier
+// one, and witness 3 received no report either sent past the fence point.
+// The last report of each before it arrives late, so 3 states first X and
+// then 2 silent, each time on a clock the other verifies. Each of the two
+// would commit through on the other's silence, had it reported the tick held
+// without passing the fence: a held tick is not fenced again at its turn.
+#[test]
+fn a_tick_that_did_not_pass_the_fence_is_not_held_ahead() {
+    let mut n = Net::new(3, C3, 0);
+    n.cs[2].own.role = Role::Witness;
+    let mut under_way = Vec::new();
+    for t in (START..E + 60 * MS).step_by(PERIOD as usize) {
+        let ms = (t as i64 - E as i64) / MS as i64;
+        for (i, c) in n.cs.iter_mut().enumerate() {
+            c.period(t, |to, r| {
+                let delay = match (i, to, ms) {
+                    (2, ..) | (.., ..-10) => 0,
+                    (0, 3, -10) => 22,
+                    (1, 3, -10) => 4,
+                    _ => return,
+                };
+                under_way.push((t + delay * MS, to as usize - 1, r.clone()));
+            });
+        }
+        for (_, to, r) in under_way.extract_if(.., |(at, ..)| *at <= t) {
+            n.cs[to].fold(&r, t + MS / 10, t + MS / 10);
+        }
+        let now = t + MS;
+        for i in 0..2 {
+            let c = Computed {
+                digest: 7 + i as u64,
+                ..n.computed(i, LAST, now)
+            };
+            if n.done[i].is_none() && now >= LAST.due {
+                hold_ahead(&mut n.cs[i], &c, now);
+            }
+            if n.done[i].is_none() && now >= LAST.due + 3 * MS {
+                n.done[i] = step(&mut n.cs[i], &c, now);
+            }
+        }
+    }
+    assert_eq!(n.done[..2], [const { Some(Decision::Withheld) }; 2]);
+}
+
+// The others may have committed on the digest a tick is first held with: an
+// entry learned while it waits for its turn does not change it.
+#[test]
+fn a_tick_held_ahead_keeps_its_first_digest() {
+    let mut n = Net::new(3, C3, 0);
+    for t in (START..=LAST.due).step_by(PERIOD as usize) {
+        n.round(t, |_, _| false);
+    }
+    let hold = |n: &mut Net, now| {
+        let c = n.computed(1, LAST, now);
+        hold_ahead(&mut n.cs[1], &c, now);
+        n.cs[1].held(&LAST)
+    };
+    assert_eq!(hold(&mut n, LAST.due), Some(7));
+    n.cs[1].stored(id(1, 9), LAST.start, None, LAST.due + MS);
+    assert_eq!(hold(&mut n, LAST.due + MS), Some(7));
+}
+
+// 2 holds X silent from between two of its reports on, and commits at once
+// on that and on what 3 stated before. Before its next report w rises, so 2
+// holds X silent no longer, and X's report from past the fence point
+// arrives: 2 echoes it, and the echo is void though no report of 2 ever
+// stated the silence. The status of the commit stops X as well, but a
+// report short of room leaves it out.
+#[test]
+fn an_echo_after_a_commit_on_a_silence_is_void() {
+    let mut n = Net::new(3, C3, 0);
+    n.off[0] = -3 * MS as i64;
+    let mut late = None;
+    let mut run = |n: &mut Net, ms: i64, t: u64| match ms {
+        -4 => {
+            let now = n.clock(0, t);
+            n.cs[0].period(now, |to, r| {
+                late = (to == 2).then(|| r.clone()).or(late.take());
+            });
+        }
+        14 => {
+            assert!(commits(&n.done[1]), "{:?}", n.done);
+            n.cs[1].timings.push(((t, 9), w(40)));
+            assert!(!n.cs[1].silent(1, t));
+            n.cs[1].fold(late.as_ref().unwrap(), t, t);
+        }
+        _ => {}
+    };
+    let cut = |a: usize, b: usize, ms| a == 0 && (b == 2 && ms >= -20 || ms >= -4);
+    n.run(&mut run, cut, |i| if i == 0 { 16 } else { 0 });
+    let echo = n.cs[0].peer(2).unwrap().last.as_ref().unwrap().echo;
+    assert_eq!(echo.unwrap().silent_at, Some(E + 13 * MS));
+    n.committed(&[1]);
 }
 
 // Of the timings before the one a snapshot brought, a voter knows the
