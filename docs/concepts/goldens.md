@@ -66,7 +66,8 @@ A scenario is `tests/golden/<name>.json` in the function's crate:
 the port names configured for each family by family name, `inputs` a synth
 per input, a family member by its port name, and `commands` each
 command at an index within the range, with its arguments in the codec's
-encoding. Only `range` is required. Members resolve as an instance's do,
+encoding. Only `range` is required; a part of another JSON type than
+shown is refused. Members resolve as an instance's do,
 so a family outside its cardinality or a name no family of its
 direction takes is refused.
 
@@ -132,7 +133,6 @@ bytes. A perturbed grain has that alignment and no more, so content that
 depends on a grain's address below 64 bytes, such as where an aligned
 split of the grain begins, differs there as well.
 
-The later start is what a joiner of a function of state class
 A video output's grain is not zeroed at run time: it holds what an
 earlier tick left there. The plain run lends it zeroed; the perturbed and
 later-start runs fill it with a byte that varies with the index, on each
@@ -143,6 +143,7 @@ part of such a grain unwritten therefore fails, a line's padding
 included. The grain of any other tick is written INVALID or as a fill,
 without the bytes `process` left, so it is lent zeroed.
 
+The later start is what a joiner of a function of state class
 `stateless` does: it starts from the state alone, so signal history in
 `process` fails it. A function of class `unbounded` gets no later-start
 run.
