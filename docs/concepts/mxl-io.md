@@ -66,7 +66,8 @@ flowchart LR
     S -- "Filled(fill): the set took it down" --> F[not read]
     S -- "Absent: the set refused its flow" --> F
     F --> FV{declared fill<br/>renderable here?}
-    FV -- yes --> FR[Ready: the fill, not degraded]
+    FV -- "yes, no repeat" --> FR[Ready: the fill, not degraded]
+    FV -- repeat --> FP[Ready: the grain held, degraded]
     FV -- "fill none" --> FM[Missing, not degraded]
     FV -- "black, nothing to render" --> FF[Filled: empty, degraded]
 ```
@@ -95,6 +96,53 @@ A port declares the fills of its kind. Any other pair is refused in the
 | data | repeat, empty, constant, none | the same |
 | audio | silence, none | the same |
 | event | repeat, empty, none | the same |
+
+A repeat hands over a grain this replica read itself, and replicas can
+hold other ones: the last grain before a source stopped may have reached
+one engine alone, and one that joins while the input is away holds none.
+A tick that repeats is therefore degraded in every input state, and its
+digest covers the flow id, the index and the length of the grain held, or
+that none is. Degraded ticks
+[commit through on evidence](commit-and-withhold.md#evidence), so for as
+long as the input stays away:
+
+```mermaid
+flowchart TD
+    D[a tick repeats: digest of flow and grain held] --> E{digest equal to that of<br/>the first-ranked engine<br/>that can commit?}
+    E -- yes --> C[commits through with it]
+    E -- no --> W[withholds, and withdraws]
+    W --> B{input read again?}
+    B -- no --> D
+    B -- yes --> R[resumes once a unit it computes<br/>equals the committed one]
+```
+
+- The engines that hold the grain of the first-ranked one commit every
+  tick, each once it has seen what the others hold. If that engine is
+  lost, the next in rank takes over, with the grain it holds.
+- Engines that learned the [rank order](commit-and-withhold.md#the-rank-order)
+  past its apply deadline rank alike. If all of them did, none is first:
+  while they hold different grains every one withholds, until the input is
+  read again or a new order applies.
+- The digest covers the tick's fill, not the function state computed from
+  the fills of earlier ticks. Once the input is read again the digest is 0
+  on every engine, also on one whose state then differs.
+- An engine that is in contact but decides no ticks gives no evidence, so
+  the others withhold a repeated tick it leaves undecided to its hold end.
+- An engine that restarts meanwhile holds no grain. It commits beside
+  engines that hold none either, as on an open input whose flow never
+  carried one, and withholds beside engines that hold one, until the input
+  is read again.
+- An engine in shadow hashes no degraded tick, so it stays in shadow until
+  the input is read again or a naming puts it first, also where its output
+  equals the committed one. If the engine that commits stops meanwhile, no
+  tick is committed until a naming.
+- While ticks repeat, the loss of any engine costs the ticks until the
+  others hold it silent.
+- An activation that routes the input to another flow drops the grain held
+  of the flow before. One that names no flow closes the input: it holds no
+  grain on any engine, and its repeat is an empty grain that degrades
+  nothing. Neither does a repeat on an audio input, which
+  reads `Missing`.
 
 A constant fill's content is the bytes the function gives at set-up. On
 an output it must be one grain of the output's flow; on an input it is

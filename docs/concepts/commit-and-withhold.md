@@ -33,14 +33,15 @@ stateDiagram-v2
   withheld --> [*]
 ```
 
-A tick is degraded by an input read that failed, an entry held
-unresolved or still awaited past its apply deadline, a peer in contact
-that left an apply point up to the tick unlisted, or an entry the
-replica decided a tick without. Its digest names what degraded it, and
-replicas degraded alike compute equal digests. A tick first looked at
-past its commit bound is withheld even if it passed the fence: the bound
-is what the other replicas count on. A tick whose result is suspect, or
-whose output lacks its writer, never commits through.
+A tick is degraded by an input read that failed, an input that [repeats
+a grain](mxl-io.md#input-state-and-source), an entry held unresolved or
+still awaited past its apply deadline, a peer in contact that left an
+apply point up to the tick unlisted, or an entry the replica decided a
+tick without. Its digest names what degraded it, and replicas degraded
+alike compute equal digests. A tick first looked at past its commit
+bound is withheld even if it passed the fence: the bound is what the
+other replicas count on. A tick whose result is suspect, or whose output
+lacks its writer, never commits through.
 
 The sequence of one tick on replica R, degraded alike on R and L, with
 Q stalled:

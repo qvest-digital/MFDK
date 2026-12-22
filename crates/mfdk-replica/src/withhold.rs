@@ -63,8 +63,8 @@ pub struct Computed {
     pub tick: Tick,
     /// The compute allowance K, in ns.
     pub k: u64,
-    /// A digest of the inputs whose read failed and the entries applied
-    /// without their build; 0 when none.
+    /// A digest of the inputs whose read failed or that repeat a grain, and
+    /// of the entries applied without their build; 0 when none.
     pub digest: u64,
     /// False for a `Suspect` result or an output missing its writer,
     /// pipeline, encoder or model: such a tick never commits through,
