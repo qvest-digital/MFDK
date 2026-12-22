@@ -94,6 +94,8 @@ pub fn observe(
 
 struct Watched<'d, 'l> {
     spec: InputSpec,
+    /// The flow configured for it, which it reads without an activation.
+    configured: String,
     open: Option<Open<'d, 'l>>,
     /// Why the listed flow did not open, if it does not fit the input.
     mismatch: Option<String>,
@@ -165,6 +167,7 @@ impl<'d, 'l> Arrivals<'d, 'l> {
             .iter()
             .map(|spec| Watched {
                 spec: spec.clone(),
+                configured: spec.flow.clone(),
                 open: None,
                 mismatch: None,
                 list_at: 0,
@@ -182,17 +185,19 @@ impl<'d, 'l> Arrivals<'d, 'l> {
         }
     }
 
-    /// Watches the flow each of `routes` names, none for a closed input.
+    /// Watches the flow each of `routes` names, none for a closed input, and
+    /// the configured one without an activation, as once the first was
+    /// voided.
     fn route(&mut self, routes: Vec<Option<Route>>) {
         for (w, route) in self.inputs.iter_mut().zip(routes) {
-            let Some(Route { at, flow }) = route else {
-                continue;
+            let (at, flow, since) = match route {
+                Some(Route { at, flow }) => (at, flow.unwrap_or_default(), at),
+                None => (0, w.configured.clone(), self.math.now()),
             };
             w.route = at;
-            let flow = flow.unwrap_or_default();
             if flow != w.spec.flow {
                 w.spec.flow = flow;
-                (w.open, w.list_at, w.listed, w.since) = (None, 0, None, at);
+                (w.open, w.list_at, w.listed, w.since) = (None, 0, None, since);
             }
         }
     }
@@ -983,6 +988,8 @@ mod tests {
             seen(to(1_000_000_000, Some(1)), 1_060_000_000),
             (id(1), false)
         );
+        // Without one again, as once its first was voided.
+        assert_eq!(seen(None, 1_500_000_000).0, id(0));
         assert_eq!(seen(to(2_000_000_000, None), 2_000_000_000), (None, false));
     }
 
