@@ -3500,6 +3500,59 @@ fn audio_recovery(skip: bool) {
     );
 }
 
+// The decider of one engine alone turns, on four ticks each degraded: the
+// first waits for the others' statuses, and the three behind it are
+// reported held as well, each with its digest.
+#[test]
+fn the_ticks_behind_a_waiting_one_are_reported_held() {
+    use mfdk_replica::contact::Tick;
+
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let first = all_commit(&mut lanes, 0);
+    let (fence, decider, exchange) = &mut lanes[0];
+    let from = tai_now();
+    let ticks: Vec<Held> = (0..4)
+        .map(|i| {
+            let start = from + i * MS;
+            let end = start + MS;
+            Held {
+                tick: first + i,
+                times: Times {
+                    start,
+                    end,
+                    due: end,
+                    earliest: end,
+                    bound: end + TIMING.d,
+                    withhold: end + TIMING.d + TIMING.w,
+                },
+                allowance: 0,
+                digest: 7 + i,
+                may_commit_through: true,
+            }
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(10));
+    for h in &ticks {
+        assert_eq!(fence.decide(h, tai_now()), None);
+    }
+    decider.turn(&mfdk_time::Harness);
+    let held = |h: &Held| {
+        let tick = Tick {
+            output: 0,
+            index: h.tick,
+            start: h.times.start,
+            end: h.times.end,
+            due: h.times.due,
+        };
+        exchange.with(|c, _| c.held(&tick))
+    };
+    let digests: Vec<_> = ticks.iter().map(held).collect();
+    assert_eq!(digests, [Some(7), Some(8), Some(9), Some(10)]);
+}
+
 /// One HTTP/1.1 request to `addr`: the status and the JSON body.
 fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
     keyed(addr, method, path, body, None)

@@ -13,6 +13,8 @@
 //! A unit that hashes otherwise diverges it. A unit decided before any
 //! peer that committed it reported it is compared again as their reports
 //! arrive ([`Contact::await_unit`]): a tick in shadow is decided at once.
+//! Ticks are decided in order, and while one waits the later ones that
+//! would be held are reported held already ([`hold_ahead`]).
 //!
 //! ```text
 //! fenced --(passed, not degraded)--> committed
@@ -182,6 +184,62 @@ pub fn hold_cap(timing: &Timing, due: u64, k: u64) -> u64 {
     due + k + timing.d + timing.w + 2 * timing.g
 }
 
+/// What degrades `c` at `now`: 0 when nothing does.
+fn degraded(contact: &Contact, c: &Computed, now: u64) -> u64 {
+    match (c.digest, contact.unresolved_digest(c.tick.start, now)) {
+        (d, 0) => d,
+        (0, u) => u,
+        (d, u) => crate::contact::mix(d, u),
+    }
+}
+
+/// Why the voter withholds `c` whatever the others' statuses say.
+fn cause(contact: &Contact, c: &Computed) -> Option<Branch> {
+    let t = &c.tick;
+    let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
+    let unproven = !c.clock_verified || c.halted;
+    let causes = [
+        (departed, Branch::Departed),
+        (contact.named_at(t), Branch::Named),
+        (contact.diverged(), Branch::Diverged),
+        (contact.shadow(), Branch::Shadow),
+        (contact.outdated(t.start), Branch::Outdated),
+        (unproven, Branch::Unproven),
+    ];
+    causes.into_iter().find(|(w, _)| *w).map(|(_, b)| b)
+}
+
+/// Whether `c`, degraded by `digest`, commits without evidence.
+fn clean(contact: &Contact, c: &Computed, digest: u64) -> bool {
+    digest == 0 && c.may_commit_through && contact.withdrawn().is_none_or(|w| w > c.tick.start)
+}
+
+/// Reports `c` held at `now` while an earlier tick of its output still
+/// waits, where [`step`] would hold it: so the others have its status by
+/// its turn, and ticks shorter than a report's round trip do not queue up
+/// behind each other. A tick held commits through or not at all, with the
+/// digest and rank it was first held with, so the status stays true
+/// whatever the earlier tick's decision does. One that would crowd another
+/// tick's status out of the reports waits for its turn.
+pub fn hold_ahead(contact: &mut Contact, c: &Computed, now: u64) {
+    let t = &c.tick;
+    let timing = contact.timing(t.start);
+    let from = t.due + c.k;
+    if !(from..from + timing.d).contains(&now)
+        || c.diverged
+        || contact.held(t).is_some()
+        || cause(contact, c).is_some()
+        || !contact.passed(t.start, t.end, t.due, now)
+    {
+        return;
+    }
+    let digest = degraded(contact, c, now);
+    if !clean(contact, c, digest) && contact.reports_held(t, digest, c.rank) {
+        let until = hold_cap(&timing, t.due, c.k);
+        contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
+    }
+}
+
 /// Decides `c` at `now`, or `None` while it waits. A decided tick's status
 /// goes to the reports, and the entries held in time up to its start,
 /// applied by then, leave the contact core.
@@ -202,15 +260,10 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // A held tick keeps the digest it was computed under: entries this
     // voter learned since, or a decision committed since, change nothing in
     // the content it holds.
+    // Its rank stays as well: a peer may have committed on it.
     let held = contact.held(t);
-    let digest =
-        held.unwrap_or_else(
-            || match (c.digest, contact.unresolved_digest(t.start, now)) {
-                (d, 0) => d,
-                (0, u) => u,
-                (d, u) => crate::contact::mix(d, u),
-            },
-        );
+    let digest = held.unwrap_or_else(|| degraded(contact, c, now));
+    let rank = contact.held_rank(t).unwrap_or(c.rank);
     // Another voter committed a tick through on this voter's silence:
     // committing since before it, this voter withdraws, and it withholds
     // that tick itself.
@@ -240,17 +293,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         contact.diverge();
     }
     let held = held.is_some();
-    let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
-    let unproven = !c.clock_verified || c.halted;
-    let cause = [
-        (departed, Branch::Departed),
-        (contact.named_at(t), Branch::Named),
-        (contact.diverged(), Branch::Diverged),
-        (shadow, Branch::Shadow),
-        (contact.outdated(t.start), Branch::Outdated),
-        (unproven, Branch::Unproven),
-    ];
-    let (decision, branch) = if let Some((_, b)) = cause.into_iter().find(|(w, _)| *w) {
+    let (decision, branch) = if let Some(b) = cause(contact, c) {
         (Decision::Withheld, b)
     } else if !held && now >= bound {
         // First looked at past its commit bound: too late to commit,
@@ -258,15 +301,11 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         (Decision::Withheld, Branch::Late)
     } else if !held && !contact.passed(t.start, t.end, t.due, now) {
         return None;
-    } else if !held
-        && digest == 0
-        && c.may_commit_through
-        && contact.withdrawn().is_none_or(|w| w > t.start)
-    {
+    } else if !held && clean(contact, c, digest) {
         (Decision::Committed, Branch::Committed)
     } else {
         let evidence = if c.may_commit_through {
-            contact.evidence(t, digest, c.rank, now)
+            contact.evidence(t, digest, rank, now)
         } else {
             Evidence::Wait
         };
@@ -278,7 +317,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             Evidence::Withhold => (Decision::Withheld, Branch::Evidence),
             Evidence::Wait if now >= hold_end => (Decision::Withheld, Branch::Expired),
             Evidence::Wait => {
-                contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
+                contact.set_status(t, Kind::Held, digest, rank, Ids::new(), until);
                 return None;
             }
         }
@@ -299,7 +338,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         Decision::Through(s) => (Kind::Committed, s.clone()),
         Decision::Withheld => (Kind::Withheld, Ids::new()),
     };
-    contact.set_status(t, kind, digest, c.rank, silence, until);
+    contact.set_status(t, kind, digest, rank, silence, until);
     // In shadow every tick is withheld; a matching unit resumes the voter
     // all the same, and it commits from the next tick. A unit this voter
     // has not recorded yet, or no peer that committed it has reported, is
@@ -589,6 +628,118 @@ mod tests {
                 decided, expected,
                 "lost from {lost_from}, by 3 from {first_lost}"
             );
+        }
+    }
+
+    /// Tick `i` of a 1 ms output with M = 10 ms.
+    fn short(i: u64, digest: u64) -> Computed {
+        let start = i * MS;
+        Computed {
+            tick: Tick {
+                output: 0,
+                index: i,
+                start,
+                end: start + MS,
+                due: start + 11 * MS,
+            },
+            boundary: start,
+            ..computed(digest)
+        }
+    }
+
+    // Two engines are left, and every tick waits for the other's status,
+    // which takes a report. Reports go every 2 ms and ticks end every
+    // 1 ms: held only in turn, the ticks would queue up until they are late.
+    #[test]
+    fn ticks_shorter_than_a_report_period_commit_through_in_time() {
+        let mut cs = mesh();
+        let mut next = [40; 3];
+        let last = 400;
+        for ms in 0..last + 11 {
+            let now = ms * MS;
+            for v in 0..2 {
+                while let c = short(next[v], 7)
+                    && let Some(d) = step(&mut cs[v], &c, now)
+                {
+                    let through = matches!(d, Decision::Through(_));
+                    assert!(through, "{v}, tick {}: {d:?}", next[v]);
+                    next[v] += 1;
+                }
+                for i in next[v] + 1..next[v] + 32 {
+                    hold_ahead(&mut cs[v], &short(i, 7), now);
+                }
+            }
+            if ms % 2 == 0 {
+                round(&mut cs, now, &[(3, 1), (3, 2)]);
+            }
+        }
+        assert!(next[..2].iter().all(|&n| n + 5 > last), "{next:?}");
+    }
+
+    // Held ahead is what a turn would hold: not a clean tick, not one
+    // before its due time or past its bound, not one withheld for a cause.
+    // It keeps its digest and rank to its turn.
+    #[test]
+    fn a_tick_is_held_ahead_only_where_its_turn_would_hold_it() {
+        let clean = computed(0);
+        let missed = computed(7);
+        let unverified = Computed {
+            clock_verified: false,
+            ..missed
+        };
+        let halted = Computed {
+            halted: true,
+            ..missed
+        };
+        for (c, now, held) in [
+            (missed, TICK.due, true),
+            (clean, TICK.due, false),
+            (missed, TICK.due - 1, false),
+            (missed, BOUND, false),
+            (unverified, TICK.due, false),
+            (halted, TICK.due, false),
+        ] {
+            let mut cs = in_contact();
+            hold_ahead(&mut cs[0], &c, now);
+            assert_eq!(cs[0].held(&TICK), held.then_some(c.digest), "{c:?}");
+        }
+        let mut cs = in_contact();
+        cs[0].withdraw(0);
+        hold_ahead(&mut cs[0], &clean, TICK.due);
+        assert_eq!(cs[0].held(&TICK), Some(0), "withdrawn");
+        let other = Computed {
+            rank: 0,
+            ..computed(9)
+        };
+        assert_eq!(step(&mut cs[0], &other, TICK.due), None);
+        assert_eq!(cs[0].held(&TICK), Some(0));
+        assert_eq!(cs[0].held_rank(&TICK), Some(1));
+    }
+
+    // Digests that alternate take a run each. Once the reports are full,
+    // no tick held ahead pushes out the oldest, which the others wait for.
+    #[test]
+    fn a_tick_held_ahead_crowds_no_other_out_of_the_reports() {
+        let mut cs = mesh();
+        for now in (0..50 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        let now = 49 * MS;
+        let oldest = now / MS - 11 - 9;
+        // Two outputs of ten due ticks each: 20 runs for 16 places.
+        for i in oldest..oldest + 10 {
+            for output in 0..2 {
+                let mut c = short(i, 1 + i % 2);
+                c.tick.output = output;
+                hold_ahead(&mut cs[0], &c, now);
+            }
+        }
+        let mut runs = std::vec::Vec::new();
+        cs[0].period(now, |_, r| runs = r.status.to_vec());
+        assert_eq!(runs.len(), crate::report::RUNS);
+        for output in 0..2 {
+            let mut of = runs.iter().filter(|r| r.output == output);
+            assert!(of.any(|r| r.from == oldest), "output {output}");
         }
     }
 

@@ -2581,6 +2581,7 @@ impl Decider {
     /// is decided; whether it answered or dropped it.
     fn step(&mut self, math: &impl IndexMath) -> bool {
         let open = self.open.front().copied();
+        let mut later = Vec::new();
         let (fault, halted, diverged) = {
             let mut c = self.commands.get();
             // The tick was processed before the fence asked; one halted
@@ -2599,6 +2600,10 @@ impl Decider {
                     *now = self.hashed[o] && self.senders.get(o).is_none_or(on);
                 }
             }
+            // The later ticks are only read here: each is processed at its
+            // own turn.
+            let after = self.open.iter().skip(1);
+            later.extend(after.map(|&(h, skipped)| (h, skipped || c.halts(h.times.start))));
             (c.fault(), halted, c.diverged())
         };
         // A tick at or after the recorded fault ran `process`: the state
@@ -2659,9 +2664,10 @@ impl Decider {
             {
                 contact.set_shadow(true);
             }
-            for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
+            let computed = |contact: &Contact, held: &Held, halted, output: usize| {
+                let t = held.times;
                 let switch = splices[output].switch_at(held.tick);
-                let computed = Computed {
+                Computed {
                     tick: Tick {
                         output: output as u16,
                         index: held.tick,
@@ -2675,15 +2681,18 @@ impl Decider {
                     rank: contact.rank(t.start),
                     halted,
                     diverged,
-                    clock_verified,
-                    unit: unit(discrete[output], &splices[output], block, &held, math)
+                    clock_verified: contact.clock_verified(now) && !clock.fences(t.earliest),
+                    unit: unit(discrete[output], &splices[output], block, held, math)
                         .filter(|_| hashed[output]),
                     boundary: if switch == held.tick {
                         t.start
                     } else {
                         math.time_of(splices[output].rate, switch)
                     },
-                };
+                }
+            };
+            for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
+                let computed = computed(contact, &held, halted, output);
                 alone &= !contact.named_at(&computed.tick)
                     && contact.held(&computed.tick).is_none_or(|d| d == 0);
                 let decision = withhold::step(contact, &computed, now);
@@ -2693,6 +2702,16 @@ impl Decider {
                     && branch_changed(&mut branches[output], b)
                 {
                     changed.push((output, b));
+                }
+            }
+            // While this tick waits, the later ones report what they are
+            // held with, so each has the others' statuses by its turn.
+            if decided.contains(&None) {
+                for (tick, halted) in &later {
+                    for output in 0..decided.len() {
+                        let c = computed(contact, tick, *halted, output);
+                        withhold::hold_ahead(contact, &c, now);
+                    }
                 }
             }
             // Read after the step, which may have ended shadow.

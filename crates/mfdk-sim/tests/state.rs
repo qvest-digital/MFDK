@@ -82,14 +82,12 @@ fn the_others_commit_on_once_an_engine_stops() {
     }
 }
 
-// The rule in force: at 1 ms, a leader that stops with an entry stored but
-// not committed leaves the output with gaps for good. Every tick from the
-// entry on needs the other engine's status, and a voter reports none for a
-// tick until it decided the one before it. Reports go every 2 ms, so both
-// fall behind and withhold most ticks as late, also once a new leader
-// decided the entry and named a baseline.
+// At 1 ms, a leader stops with an entry stored but not committed. Every
+// tick from the entry on needs the other engine's status, and reports go
+// every 2 ms. A voter reports the later ticks held while the oldest one
+// waits, so the two others keep up and the output goes on.
 #[test]
-fn a_leader_lost_with_an_open_entry_locks_out_a_1_ms_output_under_the_rule_in_force() {
+fn a_leader_lost_with_an_open_entry_leaves_a_1_ms_output_running() {
     for seed in [1, 2, 8, 11] {
         let mut case = stateful(seed, Some(48), &[]);
         case.every = 7 * MS;
@@ -99,9 +97,9 @@ fn a_leader_lost_with_an_open_entry_locks_out_a_1_ms_output_under_the_rule_in_fo
         let o = run(&case);
         assert!(o.conflicts.is_empty(), "seed {seed}: {:?}", o.conflicts);
         assert_eq!((o.elections, o.diverged), (1, 0), "seed {seed}");
-        let late = 1_600..1_900;
-        let none = late.filter(|t| !o.committers.contains_key(t)).count();
-        assert!(none > 100, "seed {seed}: {none} of 300 ticks uncommitted");
+        let after = 830..1_900;
+        let none = after.filter(|t| !o.committers.contains_key(t)).count();
+        assert_eq!(none, 0, "seed {seed}: ticks uncommitted");
     }
 }
 
@@ -122,7 +120,7 @@ fn a_read_failed_on_one_engine_splits_under_the_rule_in_force() {
 
 // An engine commits a tick clean at its due time, and nothing it sends
 // arrives from some instant around then. The engines that degraded that
-// tick never commit other content through on its silence.
+// tick never commit other content through on its silence, and commit on.
 #[test]
 fn an_engine_cut_off_as_it_commits_is_never_counted_silent() {
     for (voters, witness) in [(3, false), (3, true), (5, false)] {
@@ -147,6 +145,8 @@ fn an_engine_cut_off_as_it_commits_is_never_counted_silent() {
                 let what = format!("{voters} voters, witness {witness}, {block:?}, cut at {at_ms}");
                 let split = o.conflicts.iter().any(|c| c.0 == tick);
                 assert!(!split, "{what}: {:?}", o.conflicts);
+                let last = 1_800 / tau;
+                assert!(o.committers.contains_key(&last), "{what}: locked out");
                 clean += usize::from(o.committers.get(&tick).is_some_and(|by| by == &[0]));
                 let others = 1..voters - usize::from(witness);
                 silent += usize::from(o.committers.get(&tick).is_some_and(|by| {

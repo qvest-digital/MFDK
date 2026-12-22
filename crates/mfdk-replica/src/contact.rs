@@ -3270,10 +3270,31 @@ impl Contact {
     /// waiting for evidence: the one it was computed under, whatever this
     /// voter learned since.
     pub fn held(&self, tick: &Tick) -> Option<u64> {
+        self.held_status(tick).map(|s| s.digest)
+    }
+
+    /// The rank this voter holds `tick` at: the one it was first held with.
+    pub(crate) fn held_rank(&self, tick: &Tick) -> Option<u8> {
+        self.held_status(tick).map(|s| s.rank)
+    }
+
+    fn held_status(&self, tick: &Tick) -> Option<&Status> {
         self.ticks
             .iter()
             .find(|s| s.output == tick.output && s.index == tick.index && s.kind == Kind::Held)
-            .map(|s| s.digest)
+    }
+
+    /// Whether the reports have room for `tick`, not reported yet, held
+    /// with `digest` at `rank`: it continues the run before it, or the
+    /// runs of every output still fit.
+    pub(crate) fn reports_held(&mut self, tick: &Tick, digest: u64, rank: u8) -> bool {
+        let held = |s: &Status| (s.kind, s.digest, s.rank) == (Kind::Held, digest, rank);
+        let before = |s: &Status| s.output == tick.output && s.index + 1 == tick.index;
+        if self.ticks.iter().any(|s| before(s) && held(s)) {
+            return true;
+        }
+        self.ticks.sort_unstable_by_key(|s| (s.output, s.index));
+        self.ticks.chunk_by(joins).count() < RUNS
     }
 
     /// Whether another voter committed `tick` through on this voter's
@@ -3581,12 +3602,14 @@ fn runs(ticks: &mut [Status], out: &mut heapless::Vec<Run, RUNS>) {
     }
 }
 
+/// Whether `s` continues the run of the status `p` before it.
+fn joins(p: &Status, s: &Status) -> bool {
+    (p.output, p.index + 1) == (s.output, s.index)
+        && (p.kind, p.digest, p.rank, &p.silence) == (s.kind, s.digest, s.rank, &s.silence)
+}
+
 /// The `n`-th newest run of one output's statuses, sorted by index.
 fn nth_newest_run(statuses: &[Status], n: usize) -> Option<Run> {
-    let joins = |p: &Status, s: &Status| {
-        p.index + 1 == s.index
-            && (p.kind, p.digest, p.rank, &p.silence) == (s.kind, s.digest, s.rank, &s.silence)
-    };
     let mut to = statuses.len();
     for k in 0.. {
         if to == 0 {

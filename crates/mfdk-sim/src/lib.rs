@@ -1486,6 +1486,30 @@ impl Sim<'_> {
                 boundary,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
+                // As the runtime's decider does with the ticks it was handed.
+                for j in voter.reads.range(i + 1..).map(|(&j, _)| j) {
+                    let (start, end) = (case.start(j), case.start(j + 1));
+                    if now < end + case.margin {
+                        break;
+                    }
+                    let missed = |o: &Input| o.missed.contains(&(v, j));
+                    let switch = splice(case).switch_at(case.index(j));
+                    let later = Computed {
+                        tick: Tick {
+                            index: j,
+                            start,
+                            end,
+                            due: end + case.margin,
+                            ..computed.tick
+                        },
+                        digest: u64::from(case.input.as_ref().is_some_and(missed)),
+                        rank: voter.contact.rank(start),
+                        unit: None,
+                        boundary: Harness.time_of(case.rate, switch),
+                        ..computed
+                    };
+                    withhold::hold_ahead(&mut voter.contact, &later, now);
+                }
                 return;
             };
             // The function's state advances at every tick, whatever became

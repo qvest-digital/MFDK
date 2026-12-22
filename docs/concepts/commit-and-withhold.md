@@ -94,6 +94,17 @@ from the change's apply point until 10 s after it. A replica that has
 such a change only listed, or is told that entries are left out, counts
 no silence from there on.
 
+Ticks are decided in order. While one waits for evidence, the replica
+already reports the later ones held that it would hold in their turn:
+past `due + K` and before their commit bound, past the fence, and degraded or
+due while it is withdrawn. A tick shorter than a report's round trip
+would otherwise queue up behind the ones before it until it is late. A
+held tick commits through or not at all, and keeps the digest and the
+rank it was first held with, so a status reported ahead stays true. At
+1 ms ticks an output has up to 31 statuses in the reports, in at most 16
+runs. A tick is reported ahead only while every run fits, so it never
+crowds out the status of the tick the others wait for.
+
 Each report carries the sender's recent statuses in runs per output, and
 the entries it holds unresolved; [Contact and the fence](contact.md) has
 the fields.
