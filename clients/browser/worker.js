@@ -146,7 +146,7 @@ function open(s) {
             spare.disconnect(1001);
         }
         if (m.type === "welcome" && s === spare && s.replica === primary.replica) {
-            if (++s.misses >= 16) s.retired = true;
+            s.misses++;
             disconnect(1001);
             return;
         }

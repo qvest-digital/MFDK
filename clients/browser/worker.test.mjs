@@ -144,3 +144,32 @@ test("no promotion while both engines lack contact", async t => {
     assert.equal(a.readyState, 1);
     assert.equal(b.readyState, 1);
 });
+
+test("the search for a standby goes on until another engine answers", async t => {
+    const { sockets, tick } = await start(t);
+    sockets[1].end();
+    const waits = [];
+    for (let miss = 0; miss < 40; miss++) {
+        let waited = 0;
+        while (sockets.length < miss + 3) {
+            assert.ok(waited <= 30000, "try " + miss);
+            // The primary answers its pings meanwhile.
+            sockets[0].receive({ type: "pong" });
+            tick(50);
+            waited += 50;
+        }
+        waits.push(waited);
+        sockets.at(-1).onopen();
+        sockets.at(-1).receive({ type: "welcome", v: 1, replica: 1 });
+    }
+    assert.ok(waits.slice(10).every(ms => ms >= 15000), "back-off: " + waits);
+    for (let waited = 0; waited <= 30000 && sockets.length < 43; waited += 50) {
+        sockets[0].receive({ type: "pong" });
+        tick(50);
+    }
+    sockets[42].sync(2);
+    sockets[0].end();
+    // The standby takes over, and the search for the next one starts.
+    assert.equal(sockets[42].readyState, 1);
+    assert.equal(sockets.length, 44);
+});

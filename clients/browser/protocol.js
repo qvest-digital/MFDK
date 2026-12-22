@@ -37,7 +37,9 @@ export class Stream {
         this.ready = false;
         this.status = null;
         if (code === 1006) this.drops++;
-        return Math.min(2000, 100 * 2 ** this.attempts++) * (0.5 + Math.random() / 2);
+        // A search that keeps reaching the primary's engine slows down more.
+        const most = this.misses ? 30000 : 2000;
+        return Math.min(most, 100 * 2 ** this.attempts++) * (0.5 + Math.random() / 2);
     }
 
     receive(m, now) {

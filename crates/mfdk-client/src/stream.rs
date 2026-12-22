@@ -208,7 +208,8 @@ impl Client {
         Ok(Some(m))
     }
 
-    /// Try up to sixteen upgrades for a different engine. The returned
+    /// Try up to sixteen upgrades for a different engine, with a growing
+    /// pause after each one that fails or is refused. The returned
     /// stream has consumed only welcome. Poll it independently and check
     /// replica again after each reconnect.
     pub fn standby(&self) -> impl Future<Output = Result<Option<Self>, Error>> + use<> {
@@ -217,15 +218,19 @@ impl Client {
         async move {
             let primary = primary.ok_or("no primary engine")?;
             let mut other = Self::at(endpoint);
+            let mut failures = 0;
             for _ in 0..16 {
                 other.renew();
-                if let Ok(Ok(Some(_))) = timeout(OPEN, async {
+                if failures > 0 {
+                    sleep(jitter(failures - 1)).await;
+                }
+                let welcome = timeout(OPEN, async {
                     other.connect().await?;
                     other.step().await
-                })
-                .await
-                    && other.replica().is_some_and(|id| id != primary)
-                {
+                });
+                if !matches!(welcome.await, Ok(Ok(Some(_)))) {
+                    failures += 1;
+                } else if other.replica().is_some_and(|id| id != primary) {
                     return Ok(Some(other));
                 }
             }
