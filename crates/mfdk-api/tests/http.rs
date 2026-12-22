@@ -52,6 +52,8 @@ struct Fake {
     settled: Mutex<Vec<Record>>,
     /// How a command submitted ended, in place of applied or scheduled.
     ended: Option<Status>,
+    /// Whether a command waited for gets on air.
+    on_air: bool,
 }
 
 /// The view of the timecode example at its defaults, before a command.
@@ -127,6 +129,10 @@ impl Backend for Fake {
         };
         let status = self.ended.unwrap_or(status);
         Ok(record(1, &request.name, status, request.requested))
+    }
+
+    async fn observed(&self, record: Record) -> (Record, bool) {
+        (record, self.on_air)
     }
 
     async fn cancel(
@@ -272,6 +278,40 @@ async fn call(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], bo
         status: parts.status,
         headers: parts.headers,
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+// A command that waits for the output is answered 200 once it is on air
+// and 202 while it is not, and the answer says which; any other value of
+// `wait` is malformed, and a request without it waits for no output.
+#[tokio::test]
+async fn a_command_says_whether_the_output_it_waited_for_holds_it() {
+    let args = r#"{"args": {"tc_frames": 1}}"#;
+    for (on_air, status) in [(true, StatusCode::OK), (false, StatusCode::ACCEPTED)] {
+        let fake = Fake {
+            on_air,
+            ..Fake::default()
+        };
+        let (addr, fake) = start(fake).await;
+        let path = "/api/v1/commands/jam?wait=observed";
+        let r = call(&addr, "POST", path, &[], args).await;
+        assert_eq!((r.status, &r.body["observed"]), (status, &json!(on_air)));
+        assert_eq!(r.body["status"], "applied");
+        // One still scheduled is answered without a wait.
+        let r = call(&addr, "POST", path, &[], SCHEDULED).await;
+        assert_eq!(
+            (r.status, &r.body["observed"]),
+            (StatusCode::ACCEPTED, &json!(false))
+        );
+        let r = call(&addr, "POST", "/api/v1/commands/jam", &[], args).await;
+        assert_eq!((r.status, r.body.get("observed")), (StatusCode::OK, None));
+        let path = "/api/v1/commands/jam?wait=applied";
+        let r = call(&addr, "POST", path, &[], args).await;
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (StatusCode::BAD_REQUEST, &json!("malformed"))
+        );
+        assert_eq!(fake.seen.lock().unwrap().len(), 3, "one was never sent on");
     }
 }
 

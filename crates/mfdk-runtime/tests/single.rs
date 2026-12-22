@@ -360,6 +360,99 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     again.end();
 }
 
+// A command that waits for the output is answered only once a tick at or
+// after its apply point is on air, though the reducer applied it before.
+// One whose ticks do not get there is answered 202 2 s after its apply
+// point. A client that goes away leaves nothing waiting, and its command
+// stands. One scheduled ahead is answered at once, also when resent, and
+// `observed` is false for one cancelled, which nothing carries.
+#[test]
+fn a_command_waiting_for_the_output_is_answered_once_it_is_on_air() {
+    let dir = memory();
+    let s = run(dir.path());
+    let (api, live) = (s.api, s.live.clone());
+    // The digest is enabled from here on.
+    s.set(1);
+    let waiting = |n: usize| {
+        let deadline = Instant::now() + STUCK;
+        while live.on_air().waiting() != n {
+            assert!(Instant::now() < deadline, "not {n} waiting");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let applied = |to: u64| {
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let (_, records) = request(api, "GET", "/api/v1/commands?status=applied", "", "");
+            let n = records.as_array().unwrap().len();
+            if n as u64 == to {
+                return records;
+            }
+            assert!(Instant::now() < deadline, "{records}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let sent = std::thread::spawn(move || post(api, "set?wait=observed", r#"{"args": {"to": 5}}"#));
+    waiting(1);
+    let records = applied(2);
+    let point = |r: &Value| {
+        let at = r["activation"]["activation_time"].as_str().unwrap();
+        mfdk_api::activation::parse_time(at).unwrap()
+    };
+    let at = records.as_array().unwrap().iter().map(point).max().unwrap();
+    // Several drains pass with the tick before it on air.
+    live.on_air().reached(at - 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!sent.is_finished(), "answered before it was on air");
+    live.on_air().reached(at);
+    let (status, record) = sent.join().unwrap();
+    assert_eq!((status, &record["observed"]), (200, &json!(true)));
+    assert_eq!((point(&record), &record["status"]), (at, &json!("applied")));
+
+    // Nothing goes on air: the ticks are withheld.
+    let (status, record) = post(api, "set?wait=observed", r#"{"args": {"to": 6}}"#);
+    assert_eq!((status, &record["observed"]), (202, &json!(false)));
+    assert_eq!(record["status"], "applied", "{record}");
+    assert!(tai_now() >= point(&record) + 2_000_000_000);
+
+    let body = r#"{"args": {"to": 7}}"#;
+    let mut gone = std::net::TcpStream::connect(api).unwrap();
+    write!(
+        gone,
+        "POST /api/v1/commands/set?wait=observed HTTP/1.1\r\nhost: api\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    waiting(1);
+    drop(gone);
+    waiting(0);
+    applied(4);
+
+    // Resending it would otherwise hold a connection until its apply
+    // point, 200 s ahead, for each copy.
+    let body = r#"{"args": {"to": 8}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "200:0"}}"#;
+    let path = "/api/v1/commands/set?wait=observed";
+    let key = "idempotency-key: ahead\r\n";
+    let send = || request(api, "POST", path, body, key);
+    let (status, scheduled) = send();
+    assert_eq!(
+        (status, &scheduled["status"], &scheduled["observed"]),
+        (202, &json!("scheduled"), &json!(false))
+    );
+    assert_eq!(send(), (status, scheduled.clone()));
+    let id = scheduled["id"].as_str().unwrap();
+    let cancel = format!("/api/v1/commands/{id}:cancel");
+    let (status, record) = request(api, "POST", &cancel, "", "");
+    assert_eq!(status, 200, "{record}");
+    live.on_air().reached(point(&scheduled));
+    let (status, record) = send();
+    assert_eq!(
+        (status, &record["status"], &record["observed"]),
+        (200, &json!("cancelled"), &json!(false))
+    );
+    s.end();
+}
+
 // A PATCH that only stages is in the journal, so a restart serves it, and
 // nothing of it is active.
 #[test]

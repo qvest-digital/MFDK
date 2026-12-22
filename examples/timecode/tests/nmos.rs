@@ -813,6 +813,9 @@ fn call(
 // counter reset also answers once it applied. Each engine's metrics show
 // its store and the reports it sent each peer, one engine the registration,
 // and one a view stream, the token it refused and the commands it received.
+// While the output is switched off, a command that waits for it goes by the
+// engine's own ticks; switched on, by the merged flow, which nothing writes
+// here.
 fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     let mut set = Set::new(name, 3, false);
     for b in &mut set.engines {
@@ -950,6 +953,19 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
                 }
             });
         }
+        let body = r#"{"args": {"bits": 1}}"#;
+        let mut s = TcpStream::connect(&api).unwrap();
+        write!(
+            s,
+            "POST /api/v1/commands/set_user_bits?wait=observed HTTP/1.1\r\nHost: {api}\r\n\
+             Authorization: Bearer held\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        let expected = if on { "HTTP/1.1 202" } else { "HTTP/1.1 200" };
+        assert!(answer.starts_with(expected), "on {on}: {answer}");
     }
     let view = |token: &str| {
         let url = format!("ws://{api}/api/v1/ws").parse().unwrap();

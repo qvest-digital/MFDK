@@ -461,6 +461,10 @@ The headers a command request reads:
 | `Idempotency-Key` | At most 256 bytes, scoped to issuer and subject. Reusing the key with the same payload returns the original record only while the server retains it. |
 | `Prefer: respond-async` | answer once the command is admitted, without waiting for the reducer |
 
+The query `?wait=observed` has the answer wait until the command is
+[on air](#waiting-for-the-output); any other value of `wait` is
+answered 400 `malformed`.
+
 [Admission](../concepts/commands.md#admission) retains records for
 15 minutes of stamping floor time. The shared 384 KiB limit can evict
 the oldest records sooner. A retry after expiry or eviction can run the
@@ -698,3 +702,44 @@ refused write or PATCH is an `nmos.write_refused` event instead.
 
 A command voided or cancelled before it applied is answered 200 with
 its record, whose `status` says so.
+
+### Waiting for the output
+
+A command answered `applied` has changed the state; its tick may still
+be to come. `POST /api/v1/commands/<name>?wait=observed` is answered once
+the output flows consumers read hold a tick at or after its apply point.
+The record in the answer then has one more member, `observed`:
+
+| Answer | `observed` | Meaning |
+| --- | --- | --- |
+| 200 | `true` | every output switched on holds a tick that carries the command |
+| 200 | `false` | voided or cancelled before it applied, as `status` says |
+| 202 | `false` | still scheduled, answered without waiting; or applied, and no such tick within 2 s |
+| 422, 503, ... | | refused as without `wait`, at once |
+
+```mermaid
+flowchart LR
+  C[command applied] --> S{singleton?}
+  S -- yes --> O[its lane committed the tick]
+  S -- no --> M[the merged output flow on this node holds a valid tick]
+  O --> A[200, observed true]
+  M --> A
+```
+
+- A set reads the merged flow, under the output's own flow id, in the
+  domain of the replica that received the request, so a replica that is
+  withdrawn answers too, except for audio. Where no merge writes that
+  flow, every wait ends in 202.
+- A withheld tick does not count; the next one that is committed does, as
+  it carries the state too. Withheld audio is zeros, which the flow does
+  not mark, so an audio tick counts only if this replica committed it:
+  on a withdrawn replica the wait for an audio output ends in 202.
+- A set that loses its majority after the command committed withholds its
+  ticks, so the wait ends in 202. Without a majority from the start the
+  command is refused 503 `not_applied`.
+- A command scheduled ahead is answered 202 at once, as without `wait`,
+  so a request never holds its connection until an instant its sender
+  chose. The same goes for `Prefer: respond-async` while the command has
+  not applied. Resent under its key once it applied, it waits.
+- A client that goes away ends the wait, not the command.
+- A stream's `command` message takes no `wait`.

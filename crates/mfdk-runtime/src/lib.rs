@@ -39,6 +39,7 @@ mod is12;
 mod monitor;
 pub mod nmos;
 pub mod obs;
+pub mod on_air;
 pub mod reducer;
 pub mod replica;
 pub mod routes;
@@ -99,6 +100,7 @@ use serde_json::{Value, json};
 
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
+use crate::on_air::Observer;
 use crate::reducer::{Reducer, Reduction};
 use crate::start::Booked;
 use crate::verifier::{Hashed, Verifier};
@@ -2072,6 +2074,31 @@ where
                 return e;
             }
         }
+        // Reads the flows consumers read, for the requests that wait for
+        // their command to be on air.
+        if let Some((r, _)) = replica.as_ref().filter(|(r, _)| r.path.is_some()) {
+            let flows = booking.outputs.iter().zip(&sent).map(|(b, (name, def))| {
+                (
+                    b.id.clone(),
+                    routes::command("sender", name),
+                    def.essence.clone(),
+                )
+            });
+            let mut observer = Observer::new(&domain, schedule, (rate, block), flows);
+            let (stop, math) = (&stop, &math);
+            let spawned = control.spawn(s, "on-air", move || {
+                while !stop.load(Ordering::Acquire) {
+                    let now = math.now();
+                    observer.turn(r.commands.on_air(), |command| {
+                        routes::written_at(r.commands.get().observed(), command, now)
+                    });
+                    thread::sleep(POLL);
+                }
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
         if let Some(dir) = &secrets_dir {
             let (stop, dir) = (&stop, Path::new(dir));
             let spawned = control.spawn(s, "secrets", move || {
@@ -2301,6 +2328,9 @@ where
                 {
                     unhashed.queue(c, tick);
                 }
+                logged
+                    .on_air()
+                    .report(&schedule, &report, replica.is_none());
                 if let Some((end, lateness)) = commit_lateness(&schedule, &report) {
                     obs.committed(end, lateness);
                 }
