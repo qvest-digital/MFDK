@@ -504,7 +504,10 @@ impl Obs {
             streams: mfdk_api::series::Streams::register(&r),
             commands: mfdk_api::series::Commands::register(&r, &commands),
             timeline: Timeline::register(&r),
-            nmos: (b.descriptor["nmos"]["is04"] == true).then(|| crate::nmos::Series::register(&r)),
+            nmos: (b.descriptor["nmos"]["is04"] == true).then(|| {
+                let is05 = b.descriptor["nmos"]["is05"] == true;
+                crate::nmos::Series::register(&r, is05)
+            }),
             health: Arc::new(Health::exported(&r)),
             registry: r,
         }
@@ -1340,7 +1343,7 @@ mod tests {
             "metrics": [{"name": "frames_total", "kind": "counter"}],
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
             "secrets": [{"name": "license", "keys": ["key"]}],
-            "nmos": {"is04": true},
+            "nmos": {"is04": true, "is05": true},
             "components": [{"commands": {"cut": {}}}],
         })
     }
@@ -1641,7 +1644,9 @@ mod tests {
     fn each_profile_exports_the_series_the_schema_gives_it() {
         for profile in ["singleton", "lockstep", "2w"] {
             let text = obs(profile).registry.render();
-            for spec in &metrics::schema().series {
+            // The API that serves the ports registers a port's series.
+            let of_port = |s: &&metrics::Spec| s.labels.contains_key("port");
+            for spec in metrics::schema().series.iter().filter(|s| !of_port(s)) {
                 let exported = text.contains(&format!("\n# TYPE {} ", spec.name))
                     || text.starts_with(&format!("# HELP {} ", spec.name));
                 let given = spec.profiles.iter().any(|p| p == profile);

@@ -731,6 +731,19 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     if !watch(&mut run, |r| r.tend(), &on_air) {
         return false;
     }
+    // The engine asked counts the activation; how late the scheduled one
+    // was, each knows from the log.
+    for (k, asked) in [(0, 0.0), (2, 1.0)] {
+        let lines = run.said[k].lines();
+        let ops = lines
+            .filter_map(|l| l.strip_prefix("mfdk: ops listener on "))
+            .next_back();
+        let read = |name: &str| process::series(ops.unwrap(), name);
+        let ok = "mfdk_nmos_activations_total{kind=\"immediate\",outcome=\"ok\"}";
+        assert_eq!(read(ok), asked, "engine {k}");
+        let late = "mfdk_nmos_activation_late_seconds{port=\"sender.timecode\"}";
+        assert!(read(late) >= 0.0, "engine {k}: {}", read(late));
+    }
     for (k, wrote) in survivors.iter().zip(&wrote) {
         // A stalled host withholds ticks, but not a quarter second of them.
         assert!(wrote.range(from - 12..from).count() > 0, "engine {k}");

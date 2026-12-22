@@ -11,7 +11,7 @@ use mfdk_nmos::discovery::Discovery;
 use mfdk_nmos::register::{self, Error, Fenced, Held, Http, Registration};
 use mfdk_nmos::{Ids, Instance, Kind, Receiver, Sender, Subscription};
 use mfdk_obs::log::{events, log};
-use mfdk_obs::metrics::{Counter, Gauge, Registry};
+use mfdk_obs::metrics::{Counter, Gauge, Registry, closed, spec};
 use mfdk_replica::contact::Timing;
 use mfdk_replica::entry::{Body, Decl};
 use mfdk_replica::exchange::tai_now;
@@ -94,17 +94,25 @@ pub(crate) fn listen(
         .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))
 }
 
-/// What the registrar reports.
+/// What the registrar and the Connection API report.
 #[derive(Clone, Default)]
 pub struct Series {
     registered: Gauge,
     heartbeat_age: Gauge,
     accepted: Counter,
     failed: Counter,
+    /// By kind and outcome, with IS-05 on.
+    activations: Vec<(String, String, Counter)>,
 }
 
 impl Series {
-    pub fn register(r: &Registry) -> Series {
+    pub fn register(r: &Registry, is05: bool) -> Series {
+        const ACTIVATIONS: &str = "mfdk_nmos_activations_total";
+        let values = |label| closed(spec(ACTIVATIONS), label);
+        let activation = |kind: &String, outcome: String| {
+            let c = r.counter(ACTIVATIONS, &[("kind", kind), ("outcome", &outcome)]);
+            (kind.clone(), outcome, c)
+        };
         let posts = |outcome| r.counter("mfdk_nmos_registrations_total", &[("outcome", outcome)]);
         let heartbeat_age = r.gauge("mfdk_nmos_heartbeat_age_seconds", &[]);
         heartbeat_age.set(f64::NAN);
@@ -113,6 +121,9 @@ impl Series {
             heartbeat_age,
             accepted: posts("ok"),
             failed: posts("failed"),
+            activations: (values("kind").iter().filter(|_| is05))
+                .flat_map(|k| values("outcome").into_iter().map(move |o| activation(k, o)))
+                .collect(),
         }
     }
 
@@ -120,6 +131,14 @@ impl Series {
         self.registered.set(f64::from(u8::from(reg.holds_node())));
         let age = reg.beaten().map(|at| at.elapsed().as_secs_f64());
         self.heartbeat_age.set(age.unwrap_or(f64::NAN));
+    }
+
+    fn activated(&self, kind: &str, ok: bool) {
+        let outcome = if ok { "ok" } else { "failed" };
+        let mut all = self.activations.iter();
+        if let Some((.., c)) = all.find(|(k, o, _)| k == kind && o == outcome) {
+            c.inc();
+        }
     }
 }
 
@@ -637,6 +656,7 @@ pub struct Connect {
     read: Mutex<Result<String, Option<Instant>>>,
     /// The commands it may still send the log now.
     writes: mfdk_nmos::Writes,
+    pub series: Series,
 }
 
 /// Refuses the flow of definition `def` whose rate an input of a domain at
@@ -670,6 +690,7 @@ impl Connect {
             ports,
             read,
             writes: Default::default(),
+            series: Default::default(),
         }
     }
 
@@ -714,6 +735,73 @@ impl Connect {
             }
         };
         (why, p.code() == "not_applied")
+    }
+
+    /// Takes the write `args` on `port` to the command path.
+    fn send(
+        &self,
+        port: &Port,
+        mut args: Value,
+        received: u64,
+    ) -> Result<(u16, Option<u64>), Failed> {
+        use mfdk_api::activation::parse_time;
+        use mfdk_replica::entry::{Late, Request, Requested};
+        if let Some(input) = self.inputs.iter().position(|c| *c == port.command) {
+            args["input"] = json!(input);
+        }
+        let a = &args["activation"];
+        let time = || {
+            a["requested_time"]
+                .as_str()
+                .and_then(parse_time)
+                .unwrap_or(0)
+        };
+        let requested = match a["mode"].as_str() {
+            Some("activate_scheduled_absolute") => Requested::Absolute(time()),
+            // From the one receipt, whichever ports of a bulk it activates.
+            Some("activate_scheduled_relative") => {
+                Requested::Absolute(received.saturating_add(time()))
+            }
+            _ => Requested::Immediate,
+        };
+        let stage_only = a.is_null();
+        let immediate = requested == Requested::Immediate && !stage_only;
+        let request = Request {
+            key: None,
+            principal: Connect::principal(),
+            name: port.command.clone(),
+            digest: mfdk_replica::entry::is05_digest(&port.command),
+            args: args.to_string().into_bytes(),
+            requested,
+            late: Late::Earliest,
+            expires: None,
+            preempt: false,
+        };
+        let record = (self.path.submit)(request, stage_only).map_err(Connect::failed)?;
+        use mfdk_api::Status::*;
+        match record.status {
+            Scheduled if stage_only => Ok((200, None)),
+            Scheduled if immediate => {
+                let why = "the activation is not applied yet: read /active";
+                Err(((500, why.into()), true))
+            }
+            Scheduled => Ok((202, record.apply_at)),
+            // A slow answer can find it applied already.
+            Applied | Unchanged if !immediate && !stage_only => Ok((202, record.apply_at)),
+            Applied | Unchanged => {
+                // The reducer runs ahead of the clock, a singleton's by a
+                // second: the answer says that the connection is in use.
+                let left = |at: u64| at.saturating_sub(tai_now());
+                if immediate && let Some(left) = record.apply_at.map(left) {
+                    thread::sleep(Duration::from_nanos(left));
+                }
+                Ok((200, record.apply_at))
+            }
+            _ => {
+                let why = record.reason.unwrap_or_else(|| "not applied".into());
+                Err(((500, why), false))
+            }
+        }
     }
 }
 
@@ -780,70 +868,23 @@ impl mfdk_nmos::connection::Backend for Connect {
     fn submit(
         &self,
         port: &Port,
-        mut args: Value,
+        args: Value,
         received: u64,
     ) -> Result<(u16, Option<u64>), Failed> {
         if !self.writes.take() {
             return Err(((503, "too many connections asked for".into()), false));
         }
-        use mfdk_api::activation::parse_time;
-        use mfdk_replica::entry::{Late, Request, Requested};
-        if let Some(input) = self.inputs.iter().position(|c| *c == port.command) {
-            args["input"] = json!(input);
+        let kind = match args["activation"]["mode"].as_str() {
+            Some("activate_scheduled_absolute") => Some("absolute"),
+            Some("activate_scheduled_relative") => Some("relative"),
+            Some(_) => Some("immediate"),
+            None => None,
+        };
+        let answer = self.send(port, args, received);
+        if let Some(kind) = kind {
+            self.series.activated(kind, answer.is_ok());
         }
-        let a = &args["activation"];
-        let time = || {
-            a["requested_time"]
-                .as_str()
-                .and_then(parse_time)
-                .unwrap_or(0)
-        };
-        let requested = match a["mode"].as_str() {
-            Some("activate_scheduled_absolute") => Requested::Absolute(time()),
-            // From the one receipt, whichever ports of a bulk it activates.
-            Some("activate_scheduled_relative") => {
-                Requested::Absolute(received.saturating_add(time()))
-            }
-            _ => Requested::Immediate,
-        };
-        let stage_only = a.is_null();
-        let immediate = requested == Requested::Immediate && !stage_only;
-        let request = Request {
-            key: None,
-            principal: Connect::principal(),
-            name: port.command.clone(),
-            digest: mfdk_replica::entry::is05_digest(&port.command),
-            args: args.to_string().into_bytes(),
-            requested,
-            late: Late::Earliest,
-            expires: None,
-            preempt: false,
-        };
-        let record = (self.path.submit)(request, stage_only).map_err(Connect::failed)?;
-        use mfdk_api::Status::*;
-        match record.status {
-            Scheduled if stage_only => Ok((200, None)),
-            Scheduled if immediate => {
-                let why = "the activation is not applied yet: read /active";
-                Err(((500, why.into()), true))
-            }
-            Scheduled => Ok((202, record.apply_at)),
-            // A slow answer can find it applied already.
-            Applied | Unchanged if !immediate && !stage_only => Ok((202, record.apply_at)),
-            Applied | Unchanged => {
-                // The reducer runs ahead of the clock, a singleton's by a
-                // second: the answer says that the connection is in use.
-                let left = |at: u64| at.saturating_sub(tai_now());
-                if immediate && let Some(left) = record.apply_at.map(left) {
-                    thread::sleep(Duration::from_nanos(left));
-                }
-                Ok((200, record.apply_at))
-            }
-            _ => {
-                let why = record.reason.unwrap_or_else(|| "not applied".into());
-                Err(((500, why), false))
-            }
-        }
+        answer
     }
 
     /// Under no rate of its own: it needs an activation that was. One the
@@ -1065,6 +1106,51 @@ mod tests {
         };
         let (c, port, _) = connect(applied);
         assert_eq!(c.submit(&port, relative, 7), Ok((202, Some(5))));
+    }
+
+    // Each activation counts by its kind and by whether the command path
+    // took it, and parameters staged alone count nowhere.
+    #[test]
+    fn an_activation_counts_by_kind_and_outcome() {
+        use mfdk_nmos::connection::Backend as _;
+        let r = Registry::new();
+        let series = Series::register(&r, true);
+        let kinds = [
+            ("activate_immediate", "immediate"),
+            ("activate_scheduled_absolute", "absolute"),
+            ("activate_scheduled_relative", "relative"),
+        ];
+        let send = |ok: bool, activation| {
+            let answer = move || match ok {
+                true => Ok(mfdk_api::Record {
+                    status: mfdk_api::Status::Applied,
+                    ..scheduled()
+                }),
+                false => Err(mfdk_api::Problem::new("too_far_ahead")),
+            };
+            let (mut c, port, _) = connect(answer);
+            c.series = series.clone();
+            let _ = c.submit(&port, json!({"params": {}, "activation": activation}), 7);
+        };
+        let counts = || {
+            let page = r.render();
+            let of = |kind, outcome| {
+                let labels = format!("{{kind=\"{kind}\",outcome=\"{outcome}\"}}");
+                let name = format!("mfdk_nmos_activations_total{labels} ");
+                let line = page.lines().find_map(|l| l.strip_prefix(&name)).unwrap();
+                line.parse::<u32>().unwrap()
+            };
+            kinds.map(|(_, k)| (of(k, "ok"), of(k, "failed")))
+        };
+        send(true, Value::Null);
+        assert_eq!(counts(), [(0, 0); 3]);
+        for (n, (mode, _)) in kinds.into_iter().enumerate() {
+            let activation = json!({"mode": mode, "requested_time": "2:0"});
+            send(true, activation.clone());
+            assert_eq!(counts()[n], (1, 0), "{mode}");
+            send(false, activation);
+            assert_eq!(counts()[n], (1, 1), "{mode}");
+        }
     }
 
     // Each refusal of the command path as IS-05 answers it, and whether the
@@ -1425,7 +1511,7 @@ mod tests {
         let on = json!({"nmos": {"is04": true}});
         let mut n = Nmos::from_env(&on, var, 7).unwrap().unwrap();
         let r = Registry::new();
-        n.series = Series::register(&r);
+        n.series = Series::register(&r, false);
         let read = |name: &str| {
             let text = r.render();
             let line = text

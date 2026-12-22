@@ -2712,6 +2712,9 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
             n.receivers.push(receiver);
         }
     }
+    if let Some(series) = obs::get().and_then(|o| o.nmos.clone()) {
+        n.series = series;
+    }
     let connection = path
         .filter(|_| instance.descriptor["nmos"]["is05"] == true)
         .map(|path| {
@@ -2726,7 +2729,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
             let inputs = (instance.inputs.iter())
                 .map(|b| routes::command("receiver", &b.name))
                 .collect();
-            let connect = nmos::Connect::new(
+            let mut connect = nmos::Connect::new(
                 path,
                 instance.domain.clone(),
                 caps,
@@ -2735,6 +2738,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
                 ceiling,
                 ports,
             );
+            connect.series = n.series.clone();
             Arc::new(connect)
         });
     n.connection = connection.clone();
@@ -2762,9 +2766,6 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
         let take = mfdk_nmos::device::upgrade(device.clone(), Arc::new(link));
         upgrade = Some(Arc::new(take) as Arc<mfdk_obs::ops::Upgrade>);
         n.device = Some(device);
-    }
-    if let Some(series) = obs::get().and_then(|o| o.nmos.clone()) {
-        n.series = series;
     }
     let served = Arc::new(Mutex::new(n.resources(replica)));
     let listen = env::var("MFDK_NMOS_LISTEN").unwrap_or_else(|_| format!("0.0.0.0:{}", nmos::PORT));

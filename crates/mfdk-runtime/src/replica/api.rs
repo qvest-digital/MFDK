@@ -25,6 +25,7 @@ use mfdk_api::{Backend, Cursor, Delta, Problem, Record, Status};
 use mfdk_describe::codec;
 use mfdk_describe::vocab::{Type, from_vocabulary};
 use mfdk_obs::log::{self, events};
+use mfdk_obs::metrics::{Gauge, Registry};
 use mfdk_replica::admission::Admitted;
 use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::covers;
@@ -498,6 +499,8 @@ pub struct Served<R> {
     through: AtomicU64,
     version: watch::Sender<u64>,
     series: mfdk_api::series::Commands,
+    /// By IS-05 command, how late its port's last scheduled activation was.
+    activated: Vec<(String, Gauge)>,
     /// The function's commands received here whose end is not counted yet.
     own: Mutex<BTreeMap<CommandId, Own>>,
 }
@@ -512,6 +515,21 @@ struct Own {
     scheduled: bool,
     /// When this replica saw it committed, TAI ns.
     committed: Option<u64>,
+}
+
+/// Registers how late each port with an IS-05 command among `known` was
+/// activated last.
+fn activated(r: &Registry, known: &[(String, CommandDigest)]) -> Vec<(String, Gauge)> {
+    let ports = known
+        .iter()
+        .filter_map(|(n, _)| Some((n, n.strip_prefix(IS05)?)));
+    ports
+        .map(|(name, port)| {
+            let late = r.gauge("mfdk_nmos_activation_late_seconds", &[("port", port)]);
+            late.set(f64::NAN);
+            (name.clone(), late)
+        })
+        .collect()
 }
 
 /// The ring of one history since a reset of the state.
@@ -629,6 +647,7 @@ impl<R: Route> Served<R> {
             through: AtomicU64::new(0),
             version: watch::channel(0).0,
             series: Default::default(),
+            activated: Vec::new(),
             own: Mutex::default(),
         })
     }
@@ -639,6 +658,7 @@ impl<R: Route> Served<R> {
             self.series = obs.commands.clone();
             let timeline = obs.timeline.clone();
             self.commands.get().report_to(timeline, (self.tai)());
+            self.activated = activated(&obs.registry, &self.known);
         }
         self
     }
@@ -853,6 +873,14 @@ impl<R: Route> Served<R> {
             own.remove(id);
         }
         for (id, settled) in settled {
+            let r = c
+                .record_of(*id)
+                .filter(|_| !matches!(settled, Settled::Restamped(_)));
+            if let Some(r) = r.filter(|r| r.requested != When::Immediate)
+                && let Some((_, late)) = self.activated.iter().find(|(n, _)| *n == r.name)
+            {
+                late.set(r.late_by as f64 / 1e9);
+            }
             let outcome = match settled {
                 Settled::Applied => "applied",
                 Settled::Unchanged => "unchanged",
@@ -1796,6 +1824,70 @@ mod tests {
         assert_eq!(admission.enabled, [("cut".to_owned(), true)].into());
         let pending: Vec<_> = admission.pending.iter().map(|p| &*p.name).collect();
         assert_eq!(pending, ["cut"]);
+    }
+
+    // A scheduled activation says how late its port was activated, on
+    // every replica alike; parameters staged alone and an activation at
+    // once asked for no instant.
+    #[test]
+    fn a_scheduled_activation_exports_how_late_it_applied() {
+        use mfdk_replica::state::State;
+        use openraft::{CommittedLeaderId, LogId};
+        let name = format!("{IS05}receiver.in");
+        let known = [(name.clone(), [1; 32])];
+        let c = Commands::new(known.clone().into(), [0; 32], Decls::new());
+        let route = Alone {
+            me: 1,
+            own: mpsc::channel(1).0,
+            applied: Arc::new(AtomicU64::new(0)),
+        };
+        let mut served = Served::new(
+            route,
+            Live::new(c),
+            (&json!({"u32": {}}), &serde_json::Map::new()),
+            (Decls::new(), known.to_vec()),
+            || 1,
+            Fixed::default(),
+        )
+        .unwrap();
+        let r = Registry::new();
+        served.activated = activated(&r, &known);
+        let mut index = 0;
+        let mut enter = |body| {
+            index += 1;
+            let entry = Entry {
+                e_ns: S,
+                floor_ns: S,
+                body,
+            };
+            let at = LogId::new(CommittedLeaderId::new(1, 1), index);
+            let mut c = served.commands.get();
+            c.apply(at, Some(&entry.encode().unwrap())).unwrap();
+            c.advance(u64::MAX, |_| false, |_| vec![]);
+            drop(c);
+            served.take();
+            r.render()
+        };
+        let late = "\nmfdk_nmos_activation_late_seconds{port=\"receiver.in\"} ";
+        let page = enter(Body::EnableCommands(known.to_vec()));
+        assert!(page.contains(&format!("{late}NaN\n")), "{page}");
+        let mut activate = |id, requested, late_by| {
+            let mut e = envelope(id, 1);
+            e.name = name.clone();
+            e.requested = requested;
+            let stamp = Stamp {
+                apply_at: (4 + u64::from(id)) * S,
+                late_by,
+                ..stamp()
+            };
+            enter(Body::Commands(vec![(e, stamp)]))
+        };
+        let page = activate(1, When::Absolute(4 * S), S / 2);
+        assert!(page.contains(&format!("{late}0.5\n")), "{page}");
+        let page = activate(2, When::Immediate, 0);
+        assert!(page.contains(&format!("{late}0.5\n")), "{page}");
+        let page = activate(3, When::Absolute(7 * S), 0);
+        assert!(page.contains(&format!("{late}0\n")), "{page}");
     }
 
     // A turn that does not lead answers what arrived and what is parked

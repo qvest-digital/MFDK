@@ -522,6 +522,33 @@
           "legendFormat": "{{stage}}"
         }
       ]
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "NMOS activations",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 80
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (kind, outcome) (increase(mfdk_nmos_activations_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{kind}} {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (port) (mfdk_nmos_activation_late_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{port}} late, s"
+        }
+      ]
     }
   ]
 }

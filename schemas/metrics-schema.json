@@ -5,6 +5,7 @@
     "info": "any value; only in info series",
     "input": "an input port name of the descriptor",
     "output": "an output port name of the descriptor",
+    "port": "a port with the Connection API, sender.<output> or receiver.<input>",
     "secret": "a secret name of the descriptor",
     "slot": "a replica slot: its ordinal, or w for the witness"
   },
@@ -804,6 +805,26 @@
       "unit": "",
       "help": "Resources posted to a registry, by whether it accepted them. Exported with IS-04 on",
       "labels": {"outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_activations_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Activations a PATCH of the Connection API asked for here and the command path was given, by kind and outcome: ok, applied or scheduled; failed, refused or not known to be applied",
+      "labels": {"kind": ["immediate", "absolute", "relative"], "outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_activation_late_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "How long after the instant it asked for the port's last scheduled activation applied; 0 for one in time, NaN before the first",
+      "labels": {"port": "port"},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
