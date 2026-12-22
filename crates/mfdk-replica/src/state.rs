@@ -419,6 +419,125 @@ mod tests {
         assert_eq!(*installed.lock().unwrap(), [at(50)]);
     }
 
+    // The log runs before the contact core follows it, so entries can
+    // commit in between. The core still takes each once: the rank order,
+    // the verdict and the commit index, and none stays unresolved.
+    #[tokio::test]
+    async fn a_core_that_follows_late_takes_what_was_applied_before() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::baseline::Named;
+        use crate::contact::{Contact, Timing};
+        use crate::entry::Body;
+        use crate::observe::Observed;
+        use crate::report::Role;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let entry = |index, body| Entry::<TypeConfig> {
+            log_id: at(index),
+            payload: EntryPayload::Normal(
+                crate::entry::Entry {
+                    e_ns: 0,
+                    floor_ns: 0,
+                    body,
+                }
+                .encode()
+                .unwrap(),
+            ),
+        };
+        let named = Named {
+            order: vec![2, 1],
+            key: [0; 32],
+            versions: Default::default(),
+        };
+        let baseline = entry(
+            1,
+            Body::Baseline {
+                order: named.order.clone(),
+                key: named.key,
+                versions: named.versions,
+                apply_ns: 100,
+            },
+        );
+        let out = |index, out| entry(index, Body::ClockVerdict { voter: 2, out });
+        let log = [baseline, out(2, true), out(3, false)];
+        let mut sm = StateMachine::new(store.clone(), Count::default()).unwrap();
+        store.keep(log.to_vec()).unwrap();
+        sm.apply(log[..2].to_vec()).await.unwrap();
+
+        let timing = Timing {
+            w: 8,
+            g: 6,
+            d: 10,
+            m: 0,
+            cap: 80,
+        };
+        let mut contact = Contact::new(1, Role::Engine, timing);
+        // The state it restored from holds the rank order already, beside
+        // three earlier ones: told again, it pushes none of them out.
+        let of = |at| Named {
+            order: if at == 40 {
+                vec![1, 2]
+            } else {
+                named.order.clone()
+            },
+            ..named.clone()
+        };
+        contact.restore(&Observed {
+            baselines: [40, 60, 80, 100].map(|at| (at, of(at))).to_vec(),
+            ..Default::default()
+        });
+        let contact = Arc::new(Mutex::new(contact));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        store.observe({
+            let (contact, seen) = (contact.clone(), seen.clone());
+            move |change| {
+                if let crate::store::Change::Committed(e) = &change {
+                    seen.lock().unwrap().push(e.log_id.index);
+                }
+                contact.lock().unwrap().follow(change, 200);
+            }
+        });
+        {
+            let c = contact.lock().unwrap();
+            assert_eq!(c.last_committed(), Some(at(2)), "3 is not committed");
+            assert_eq!((c.baseline(100), c.rank(100)), (Some(2), 1));
+            assert_eq!(c.baseline(40), Some(1));
+            assert_eq!(c.unresolved_digest(200, 200), 0);
+        }
+        sm.apply([log[2].clone()]).await.unwrap();
+        assert_eq!(contact.lock().unwrap().last_committed(), Some(at(3)));
+        assert_eq!(*seen.lock().unwrap(), [1, 2, 3]);
+    }
+
+    // A snapshot installed before the core follows the log is told as an
+    // install: its state holds what the log no longer shows.
+    #[tokio::test]
+    async fn a_late_observer_learns_of_an_earlier_install() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::store::Change;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let mut sm = StateMachine::new(store.clone(), Count::default()).unwrap();
+        let state = Cursor::new(50u64.to_le_bytes().to_vec());
+        sm.install_snapshot(&meta(50), Box::new(SnapshotBytes::Whole(state)))
+            .await
+            .unwrap();
+        let installed = Arc::new(Mutex::new(Vec::new()));
+        store.observe({
+            let installed = installed.clone();
+            move |change| {
+                if let Change::Installed(last) = change {
+                    installed.lock().unwrap().push(last);
+                }
+            }
+        });
+        assert_eq!(*installed.lock().unwrap(), [at(50)]);
+    }
+
     // The observer learns of a commit only once the state holds it: the
     // reducer, which reads the commit from the contact core, then finds
     // the entry's commands filed, and a decision already applied to the

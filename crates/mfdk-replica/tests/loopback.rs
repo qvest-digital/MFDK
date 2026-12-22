@@ -1285,6 +1285,16 @@ fn exchange<S>(
     peers: Vec<(String, String)>,
     listener: std::net::TcpListener,
 ) -> Exchange {
+    exchange_on(mfdk_replica::exchange::tai_now, voter, peers, listener)
+}
+
+/// As [`exchange`], on the TAI clock `tai`.
+fn exchange_on<S>(
+    tai: fn() -> u64,
+    voter: &Voter<S>,
+    peers: Vec<(String, String)>,
+    listener: std::net::TcpListener,
+) -> Exchange {
     voter.endpoint.epochs().try_start(1).unwrap();
     let (acceptor, connector) = voter.tls.clone();
     let mut contact = Contact::new(voter.id, Role::Engine, TIMING);
@@ -1293,10 +1303,8 @@ fn exchange<S>(
         ..Default::default()
     });
     let (raft, endpoint) = (voter.raft.clone(), voter.endpoint.clone());
-    Exchange::start(
-        contact, raft, peers, listener, acceptor, connector, endpoint,
-    )
-    .unwrap()
+    let tls = (acceptor, connector);
+    Exchange::start_on(tai, contact, raft, peers, listener, tls, endpoint).unwrap()
 }
 
 impl Contacts {
@@ -3088,6 +3096,68 @@ mod two_plus_w {
             .unwrap();
         let w = s.witness.raft.metrics().borrow().state;
         assert_ne!(w, ServerState::Leader);
+    }
+
+    // Both engines depart, so none may take the witness's leadership over.
+    // It judges engine 2's clock, 3 s off, out, and clears it once the
+    // clock is back: its own turn enters both verdicts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leading_witness_judges_a_clock_out_and_clears_it() {
+        use mfdk_replica::entry::{Body, Entry};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static AHEAD: AtomicU64 = AtomicU64::new(3_000 * MS);
+        fn ahead() -> u64 {
+            tai_now() + AHEAD.load(Ordering::Relaxed)
+        }
+
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut s = set_with(&ca, &dirs, Log::default, mfdk_replica::config).await;
+        let timing = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Timing {
+                timing: TIMING,
+                apply_ns: tai_now(),
+            },
+        };
+        let engines = s.engines.iter().collect::<Vec<_>>();
+        write(&s.engines[0].raft, &engines, &timing.encode().unwrap()).await;
+        s.in_contact().await;
+        let exchange = s.exchanges[1].take();
+        drop_within("an exchange stops", exchange).await;
+        let peers = vec![
+            (seat_of(1).slot, s.contact[0].clone()),
+            (SLOT.to_owned(), s.contact[2].clone()),
+        ];
+        let listener = std::net::TcpListener::bind(&s.contact[1]).unwrap();
+        s.exchanges[1] = Some(exchange_on(ahead, &s.engines[1], peers, listener));
+        for k in 0..2 {
+            s.of(k + 1).with(|c, _| c.depart(Some(Class::Roll), true));
+            s.engines[k as usize].raft.runtime_config().elect(false);
+        }
+        // Engine 1's log stops while its contact goes on.
+        s.engines[0].raft.shutdown().await.unwrap();
+        s.witness
+            .raft
+            .wait(WAIT)
+            .state(ServerState::Leader, "the witness leads")
+            .await
+            .unwrap();
+
+        let off = engine(2);
+        for out in [BTreeSet::from([off]), BTreeSet::new()] {
+            let judged = async {
+                while s.witness.timings.observed().clock_out != out {
+                    s.witness.turn(tai_now()).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            within_for(2 * WAIT.unwrap(), "the verdict commits", judged).await;
+            AHEAD.store(0, Ordering::Relaxed);
+            s.of(2).with(|c, now| c.clock_step(now));
+        }
     }
 
     // Engine 2 and the witness both ask to roll. The gate passes the

@@ -320,6 +320,7 @@ impl Series {
                         "id": id.to_string(),
                         "self": id == w.id,
                         "direct": c.in_contact(id, now),
+                        "clockOut": c.clock_out(id),
                         "heard": heard,
                     })
                 })
@@ -514,5 +515,83 @@ mod tests {
             let given = spec.profiles.iter().any(|p| p == "witness");
             assert_eq!(exported, given, "{}", spec.name);
         }
+    }
+
+    // A voter judged out reads `clockOut: true` in /replicas, and false
+    // once cleared.
+    #[test]
+    fn replicas_shows_a_voter_judged_out_by_its_clock() {
+        use mfdk_replica::entry::{Body, Entry};
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("mfdk-witness-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("store")).unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+        std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
+        std::fs::write(dir.join("ca.key"), ca.key().serialize_pem()).unwrap();
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
+        let provider = Arc::new(ring::default_provider());
+        let registry = Arc::new(Registry::new());
+        let mut series = Series::new(&registry, []);
+        let at = ("w", witness::SLOT);
+        let (every, watch) = (pki::Renew::default(), series.peer_tls.clone());
+        let (acceptor, connector) =
+            pki::tls(provider, &dir, at, "127.0.0.1", every, watch).unwrap();
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let params = Params {
+            cluster: "w".into(),
+            store: dir.join("store"),
+            peers: Vec::new(),
+            listener: bind(),
+            contact: bind(),
+            acceptor,
+            connector,
+            timing: START,
+            draw: mfdk_replica::fresh,
+        };
+        let health = Arc::new(Health::default());
+        let ops = mfdk_obs::ops::serve(bind(), health.clone().routes(registry.clone())).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let w = Witness::start(params).await.unwrap();
+            let own = std::collections::BTreeMap::from([(w.id, Default::default())]);
+            w.raft.initialize::<_>(own).await.unwrap();
+            let leads = w.raft.wait(Some(Duration::from_secs(10)));
+            leads.current_leader(w.id, "it leads").await.unwrap();
+            for out in [true, false] {
+                let body = Body::ClockVerdict { voter: w.id, out };
+                let entry = Entry {
+                    e_ns: 0,
+                    floor_ns: 0,
+                    body,
+                };
+                w.raft.client_write(entry.encode().unwrap()).await.unwrap();
+                series.sample(&w, &health, "producing");
+                let page = get(ops, "/replicas");
+                let voter = json!([w.id.to_string(), out]);
+                let read: Vec<_> = (page["voters"].as_array().unwrap().iter())
+                    .map(|v| json!([v["id"], v["clockOut"]]))
+                    .collect();
+                assert_eq!(read, [voter], "{page:#}");
+            }
+            w.raft.shutdown().await.unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn get(addr: std::net::SocketAddr, path: &str) -> Value {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
 }

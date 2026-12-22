@@ -86,8 +86,10 @@ grid of the reference rate, and every conversion goes through libmxl's
 index math.
 
 ```text
-E  most advanced processed end of the leader and of each counted engine
-   whose clock is verified and not judged out, aged on the leader's clock
+E  most advanced processed end of the counted engines, the leader included,
+   whose clock is verified and not judged out, aged on the leader's clock;
+   the leader's own too while there is none, or once it built its state
+   while none of them has
 P  = max(E on the grid + lead, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
      or the requested instant, on the grid, when it is not earlier
@@ -95,6 +97,11 @@ A  = P + build time of the slowest engine, on the grid
 
 - P only grows, across leaders too: a new leader whose E is behind
   stamps at the highest floor it knows.
+- A leader whose clock is ahead by more than the lead allows gets the
+  commands it stamps late itself: once one stands, applied by the others,
+  its state has diverged, so it
+  [hands the lead over by silence](replication.md) and resyncs once a
+  donor commits.
 - The leader refuses before ordering, by the command's declared timing:
 
   | Request | Outcome |

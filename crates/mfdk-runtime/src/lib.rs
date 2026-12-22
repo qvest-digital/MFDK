@@ -2422,6 +2422,7 @@ where
                                     "id": id.to_string(),
                                     "self": id == r.id,
                                     "direct": c.in_contact(id, at),
+                                    "clockOut": c.clock_out(id),
                                     "heard": heard,
                                 })
                             })

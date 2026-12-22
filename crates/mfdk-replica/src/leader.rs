@@ -30,7 +30,7 @@ use crate::entry::{
     Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS12, Late, Stamp,
     Verdict, Void, When,
 };
-use crate::observe::{Liveness, Observed};
+use crate::observe::{ClockJudge, Liveness, Observed};
 use crate::stamp::Lead;
 use crate::timeline::{Commands, Slot};
 
@@ -147,6 +147,7 @@ pub struct Leader {
     granted: Vec<(crate::NodeId, crate::depart::Class)>,
     /// The liveness votes on the inputs, once [`Leader::inputs`] ran.
     liveness: Option<Liveness>,
+    clocks: ClockJudge,
     /// The input, apply point, digest and new count of the building flow
     /// this leader restamped last in its term.
     restamped: Option<(u16, u64, u64, u8)>,
@@ -185,6 +186,7 @@ impl Leader {
             naming: Naming::default(),
             granted: Vec::new(),
             liveness: None,
+            clocks: ClockJudge::default(),
             restamped: None,
             followed_at: None,
         }
@@ -800,6 +802,17 @@ impl Leader {
                 }),
             })
             .collect()
+    }
+
+    /// The clock verdicts to enter at `now`, `out` the voters the state
+    /// holds judged out ([`ClockJudge::turn`]).
+    pub fn clocks(
+        &mut self,
+        contact: &Contact,
+        out: &BTreeSet<crate::NodeId>,
+        now: u64,
+    ) -> Vec<Entry> {
+        self.clocks.turn(contact, out, now)
     }
 
     /// The input observations to enter for `inputs` inputs on ticks of

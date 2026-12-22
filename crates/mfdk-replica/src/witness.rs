@@ -9,6 +9,7 @@
 //! own metadata-only    v
 //! snapshot ---------> purge_to: below the lowest engine snapshot,
 //!                     at LOG_CAP only engines in contact count
+//! leads, a voter's clock off the others' --> ClockVerdict
 //! leads, an engine in contact asked for a snapshot (declined),
 //! every other engine held silent --> stranded: empty the store, exit 70
 //! store_full --> empty the store, exit 70
@@ -17,7 +18,7 @@
 //! SIGTERM --> classify, hand over if it leads, its Departure, leave
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,7 +33,7 @@ use crate::depart::{self, Api, Set, Step, Unfinished};
 use crate::entry::{Body, Entry};
 use crate::exchange::{Exchange, tai_now};
 use crate::net::{Endpoint, Epochs, Network, serve};
-use crate::observe::Observed;
+use crate::observe::{ClockJudge, Observed};
 use crate::rejoin::Rejoin;
 use crate::report::Role;
 use crate::state::{State, StateMachine};
@@ -84,14 +85,15 @@ pub fn config() -> openraft::Config {
 }
 
 /// The witness's state: the timing values in force, from the log's
-/// timing entries or an engine leader's snapshot, and nothing else. Its
+/// timing entries or an engine leader's snapshot, the voters judged out by
+/// their clocks, which it judges on while it leads, and nothing else. Its
 /// snapshot is metadata only, and an engine leader's snapshot reaches it
 /// without its function state ([`Skim`](crate::timeline::Skim)).
 #[derive(Clone, Default)]
 pub struct Timings(Arc<Mutex<Observed>>);
 
 impl Timings {
-    /// The timing changes it holds, by apply point.
+    /// The timing changes, by apply point, and the clock verdicts it holds.
     pub fn observed(&self) -> Observed {
         self.lock().clone()
     }
@@ -102,11 +104,12 @@ impl Timings {
 }
 
 impl State for Timings {
-    /// Takes a timing entry and passes over every other, one it cannot
-    /// decode included: a later build's entry is the engines' to read.
+    /// Takes a timing entry or a clock verdict and passes over every other,
+    /// one it cannot decode included: a later build's entry is the engines'
+    /// to read.
     fn apply(&mut self, _: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
         if let Some(Ok(Entry {
-            body: body @ (Body::Timing { .. } | Body::Restart { .. }),
+            body: body @ (Body::Timing { .. } | Body::Restart { .. } | Body::ClockVerdict { .. }),
             ..
         })) = body.map(Entry::decode)
         {
@@ -118,19 +121,25 @@ impl State for Timings {
     }
 
     fn encode(&self) -> Vec<u8> {
-        postcard::to_stdvec(&(FORMAT, &self.lock().timing)).expect("timings encode")
+        let o = self.lock();
+        postcard::to_stdvec(&(FORMAT, &o.timing, &o.clock_out)).expect("timings encode")
     }
 
     /// Takes its own encoding whole, and of an engine leader's snapshot
-    /// only the timing. A snapshot it cannot read is refused, exit 78, as
-    /// an engine refuses one: one storage format runs, so it comes from
-    /// another build.
+    /// only the timing and the clock verdicts. A snapshot it cannot read is
+    /// refused, exit 78, as an engine refuses one: one storage format runs,
+    /// so it comes from another build.
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let timing = match postcard::from_bytes::<(u16, Vec<(u64, Timing)>)>(bytes) {
-            Ok((FORMAT, timing)) => timing,
-            _ => crate::timeline::observed(bytes)?.timing,
+        type Own = (u16, Vec<(u64, Timing)>, BTreeSet<NodeId>);
+        let (timing, clock_out) = match postcard::from_bytes::<Own>(bytes) {
+            Ok((FORMAT, timing, clock_out)) => (timing, clock_out),
+            _ => {
+                let o = crate::timeline::observed(bytes)?;
+                (o.timing, o.clock_out)
+            }
         };
-        self.lock().timing = timing;
+        let mut o = self.lock();
+        (o.timing, o.clock_out) = (timing, clock_out);
         Ok(())
     }
 
@@ -286,6 +295,7 @@ pub struct Witness {
     tasks: Vec<JoinHandle<()>>,
     readiness: Readiness,
     rejoin: Rejoin,
+    clocks: ClockJudge,
 }
 
 impl Witness {
@@ -381,16 +391,18 @@ impl Witness {
             tasks,
             readiness: Readiness::default(),
             rejoin,
+            clocks: ClockJudge::default(),
         })
     }
 
     /// One turn of the rules at `now`: runs the restart rules, purges what
-    /// [`purge_to`] allows and returns whether the witness is ready, or
-    /// the error it exits with: an act of the restart rules, a refused
-    /// write or apply, for `store_full` with its store
+    /// [`purge_to`] allows, enters the clock verdicts due while it leads
+    /// within its quorum ([`ClockJudge::turn`]) and returns whether the
+    /// witness is ready, or the error it exits with: an act of the restart
+    /// rules, a refused write or apply, for `store_full` with its store
     /// emptied, no wire version in common with a peer while joining, or a
-    /// stranded log, for which it empties its store first. Once joined,
-    /// it is no longer refused as a joiner.
+    /// stranded log, for which it empties its store first. Once joined, it
+    /// is no longer refused as a joiner.
     pub async fn turn(&mut self, now: u64) -> Result<bool, Error> {
         self.store.stopped()?;
         self.rejoin.period(&self.raft, &self.exchange).await?;
@@ -399,10 +411,11 @@ impl Witness {
                 return Err(e);
             }
         }
-        let (leads, applied) = {
+        let (leads, applied, term) = {
             let m = self.raft.metrics();
             let m = m.borrow();
-            (m.state == ServerState::Leader, m.last_applied)
+            let leads = m.state == ServerState::Leader;
+            (leads, m.last_applied, m.current_term)
         };
         let declined = self.network.take_declined();
         let own = self.store.snapshot_index();
@@ -427,6 +440,23 @@ impl Witness {
         }
         if joined {
             self.endpoint.joined();
+        }
+        if leads && timing_known && self.exchange.may_lead() {
+            let out = self.timings.observed().clock_out;
+            let clocks = &mut self.clocks;
+            let verdicts = self.exchange.with(|c, now| {
+                // Every verdict an earlier leader got committed is known.
+                let own = c.last_committed().is_some_and(|l| l.leader_id.term == term);
+                own.then(|| clocks.turn(c, &out, now))
+            });
+            for entry in verdicts.into_iter().flatten() {
+                if let Ok(bytes) = entry.encode() {
+                    let write = self.raft.client_write(bytes);
+                    let _ = tokio::time::timeout(TURN, write).await;
+                }
+            }
+        } else {
+            self.clocks = ClockJudge::default();
         }
         let ready = self.readiness.observe(joined && booked, healthy, now);
         self.exchange.with(|c, _| c.set_ready(ready));
@@ -521,6 +551,44 @@ mod tests {
 
     fn at(index: u64) -> LogId<NodeId> {
         LogId::new(CommittedLeaderId::new(1, 1), index)
+    }
+
+    // The witness keeps the clock verdicts across its own snapshot and
+    // takes those of an engine leader's, so it can clear one while it
+    // leads.
+    #[test]
+    fn the_witness_keeps_the_clock_verdicts() {
+        let entry = |body| {
+            let entry = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body,
+            };
+            entry.encode().unwrap()
+        };
+        let timing = entry(Body::Timing {
+            timing: T,
+            apply_ns: 5,
+        });
+        let out = |voter, out| entry(Body::ClockVerdict { voter, out });
+        let mut w = Timings::default();
+        let mut engine =
+            crate::timeline::Commands::new(BTreeMap::new(), [1; 32], Default::default());
+        for (i, e) in [timing, out(1, true), out(2, true), out(1, false)]
+            .iter()
+            .enumerate()
+        {
+            w.apply(at(i as u64 + 1), Some(e)).unwrap();
+            engine.apply(at(i as u64 + 1), Some(e)).unwrap();
+        }
+        let held = |t: &Timings| (t.observed().timing, t.observed().clock_out);
+        let want = (vec![(5, T)], BTreeSet::from([2]));
+        assert_eq!(held(&w), want);
+        for snapshot in [w.encode(), engine.encode()] {
+            let mut again = Timings::default();
+            again.decode(&snapshot).unwrap();
+            assert_eq!(held(&again), want);
+        }
     }
 
     // A full store is emptied before the witness exits 70, its

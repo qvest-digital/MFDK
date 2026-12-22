@@ -237,6 +237,13 @@ impl Order {
         }
     }
 
+    /// Whether `other` is the same order at the same apply point, however
+    /// this voter learned either.
+    fn same(&self, other: &Order) -> bool {
+        (self.at, &self.ids, self.key, self.versions)
+            == (other.at, &other.ids, other.key, other.versions)
+    }
+
     fn named(&self) -> crate::baseline::Named {
         crate::baseline::Named {
             order: self.ids.to_vec(),
@@ -880,12 +887,16 @@ impl Contact {
         std::iter::once((self.me, self.own)).chain(peers)
     }
 
-    /// E: the most advanced processed end of this voter and of each
-    /// counted engine whose clock is verified, each aged by the time since
-    /// its report arrived. A peer's processed end is a time on its own
-    /// clock, so one out of guard or fenced by a clock step does not count;
-    /// the leader's clock offset does not move E, since only this voter's
-    /// clock ages it.
+    /// E: the most advanced processed end of the counted engines whose
+    /// clock is verified and that no clock verdict judges out, this voter's
+    /// by the same rule, each aged by the time since its report arrived. A
+    /// processed end is a time on its engine's own clock, so one out of
+    /// guard, fenced by a clock step or judged out does not count: a leader
+    /// ahead of the others would raise the stamping floor for good. This
+    /// voter's own counts all the same while no other does, so that a
+    /// leader on its own still stamps, and, once it built its state, while
+    /// no other that built its own does, so that the leader stamps past what
+    /// the only full state processed while an engine joins.
     pub fn estimate(&self, now: u64) -> Option<u64> {
         let peers = self
             .peers
@@ -893,11 +904,12 @@ impl Contact {
             .filter(|p| !self.clock_out.contains(&p.id))
             .filter(|p| !self.silent(p.id, now))
             .filter_map(|p| Some((p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
-            .filter(|(own, _)| own.role == Role::Engine && own.clock_verified);
-        std::iter::once((self.own, 0))
-            .chain(peers)
-            .filter_map(|(own, age)| own.processed.map(|p| p.saturating_add(age)))
-            .max()
+            .filter(|(own, _)| own.role == Role::Engine && own.clock_verified)
+            .filter_map(|(own, age)| Some((own.processed?.saturating_add(age), own.built)));
+        let alone = peers.clone().all(|(_, built)| self.own.built && !built);
+        let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
+        let own = self.own.processed.filter(|_| counted || alone);
+        peers.map(|(end, _)| end).max().max(own)
     }
 
     /// Whether every counted engine, this voter included, processed past
@@ -1337,6 +1349,32 @@ impl Contact {
         let p = self.peer(peer)?;
         let best = p.exchanges.iter().min_by_key(|x| x.rtt)?;
         Some((best.offset, best.rtt / 2))
+    }
+
+    /// The offset of each voter's clock against this voter's and the most
+    /// it may be wrong by ([`Contact::clock_offset`]), for the leader's
+    /// clock verdicts: this voter's own, and that of each voter it does not
+    /// hold silent and has a full window of exchanges with.
+    pub(crate) fn clock_offsets(&self, now: u64) -> std::vec::Vec<(NodeId, i64, u64)> {
+        let measured = |v: NodeId| match v == self.me {
+            true => Some((v, 0, 0)),
+            false => {
+                let full = !self.silent(v, now) && self.peer(v)?.exchanges.is_full();
+                let (offset, delay) = self.clock_offset(v).filter(|_| full)?;
+                Some((v, offset, delay))
+            }
+        };
+        self.voters().into_iter().filter_map(measured).collect()
+    }
+
+    /// Whether a committed clock verdict judges `voter` out.
+    pub fn clock_out(&self, voter: NodeId) -> bool {
+        self.clock_out.contains(&voter)
+    }
+
+    /// The sets of voters of the newest configuration, two for a joint one.
+    pub(crate) fn voter_sets(&self) -> &[Fixed<NodeId, { crate::report::MEMBERS }>] {
+        &self.config.sets
     }
 
     /// Whether `peer`'s clock lies within g of this voter's: the estimate
@@ -1815,15 +1853,21 @@ impl Contact {
                     {
                         self.shadow = true;
                     }
-                    if self.baselines.is_full() {
-                        self.baselines.remove(0);
-                    }
                     let named = crate::baseline::Named {
                         order,
                         key,
                         versions,
                     };
-                    let _ = self.baselines.push(Order::new(apply_ns, &named, late));
+                    let order = Order::new(apply_ns, &named, late);
+                    // The state this voter restored can hold it already.
+                    if let Some(o) = self.baselines.iter_mut().find(|o| o.same(&order)) {
+                        o.late = late;
+                        return;
+                    }
+                    if self.baselines.is_full() {
+                        self.baselines.remove(0);
+                    }
+                    let _ = self.baselines.push(order);
                 }
             }
         }
@@ -1886,8 +1930,7 @@ impl Contact {
     /// The clock verdicts replace those it held, since the snapshot may
     /// cover the entry that cleared one. The state applies a verdict before
     /// this voter follows its commit, so `observed`, read once the snapshot
-    /// is in place, lacks none this voter saw. A witness's state holds no
-    /// verdict, and no witness reads one.
+    /// is in place, lacks none this voter saw.
     pub fn restore(&mut self, observed: &crate::observe::Observed) {
         if let Some((_, _, start)) = observed.restarted {
             self.raise_floor(start);
@@ -1904,12 +1947,7 @@ impl Contact {
         }
         for (at, named) in &observed.baselines {
             let order = Order::new(*at, named, false);
-            if self.baselines.iter().any(|o| {
-                Order {
-                    late: false,
-                    ..o.clone()
-                } == order
-            }) {
+            if self.baselines.iter().any(|o| o.same(&order)) {
                 continue;
             }
             let mut i = self.baselines.partition_point(|o| o.at <= *at);

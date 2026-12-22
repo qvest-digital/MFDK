@@ -1103,6 +1103,10 @@ impl Replica {
                     self.exchange
                         .with(|c, now| leader.depart(math, c, term, now)),
                 );
+                entries.extend(self.exchange.with(|c, now| {
+                    let commands = self.commands.get();
+                    leader.clocks(c, &commands.observed().clock_out, now)
+                }));
                 let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let own = |input, digest| crate::arrivals::own(&seen, input, digest);
                 let inputs = u16::try_from(seen.len()).unwrap_or(u16::MAX);

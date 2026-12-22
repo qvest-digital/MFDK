@@ -37,7 +37,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
 | `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
-| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only; its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
+| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, whether a [clock verdict](../concepts/verification.md#clock-verdicts) judges it out, `clockOut`, and what it last heard from it; a replica only; its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
 The chart's startup, readiness and liveness probes read `/startupz`,
@@ -250,6 +250,7 @@ runtime leaves it as the environment gives it.
 | `output.write_failed` | warn | the first failed write of a run |
 | `tick.gap` | warn | ticks not computed |
 | `clock.stepped` | warn | the clock stepped |
+| `clock.verdict` | warn | a [clock verdict](../concepts/verification.md#clock-verdicts) the leader entered committed: `voter`, whether it is judged `out` or cleared, its offset from the median, `offset_ns`, and the bound it was judged by, `bound_ns`, both null for a voter not measured |
 | `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back |
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
 | `output.built` | info | `tick` is the recorded start tick and `first` the start selected at build or handoff. A takeover or later handoff can change that selection. |
