@@ -83,8 +83,10 @@ and fails if the library lacks any function the headers declare.
 [libmxl-monitoring](https://github.com/marquies/libmxl-monitoring) counts
 what a process reads from and writes to its MXL flows, and judges the
 counts for the NMOS BCP-008 status monitors. The BOM pins its release
-under `libmxlMonitoring`. The runtime, flavour and builder images carry it;
-no MFDK crate calls it.
+under `libmxlMonitoring`. The runtime, flavour and builder images carry it.
+An engine that serves IS-12 judges its
+[status monitors](../concepts/nmos.md#status-monitors) with it and does
+not start without it; no other engine loads it.
 
 - The build compiles its core against the pinned libmxl, for the same CPU
   baseline, and runs its own tests on the arch it builds for. A cached

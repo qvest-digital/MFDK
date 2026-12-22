@@ -387,9 +387,8 @@ port or worker is declared under that name.
 Each monitor touches its IS-04 Receiver or Sender. The class manager
 answers from the MS-05-02 and monitoring feature set models embedded
 at build time. The device manager names the function as manufacturer
-and product, its compute version as revision. Monitors report inactive,
-all links up, zero counters and no messages. A counter reset is
-recorded in the log and changes nothing a controller reads.
+and product, its compute version as revision. The monitors report what
+the engine [observes of its ports](#status-monitors).
 
 Workers are declared with `d.nmos_worker("<role>")`, or
 `mfdk_d_nmos_worker` in C, which needs IS-04 and IS-12, and appear in
@@ -397,6 +396,55 @@ the descriptor as `nmos.workers`. A role is lower case letters, digits
 and `-`, unique, and not a block's. A worker's `enabled` property is
 stored, served and notified; it does not reach the function and has no
 effect on what the function does.
+
+### Status monitors
+
+Each monitor reports the statuses of BCP-008-01, for a receiver, or
+BCP-008-02, for a sender. The engine records what each tick read and
+wrote in [libmxl-monitoring](../reference/domain-runtime.md#libmxl-monitoring),
+which judges the record of each port once a second. An engine that serves
+IS-12 and cannot load the library refuses the start, exit 78.
+
+| status | reports |
+|---|---|
+| `linkStatus` | whether the MXL domain's directory is there, also of an inactive port |
+| `connectionStatus` of a receiver | whether its flow delivers, and units that were missing, lost or late |
+| `transmissionStatus` of a sender | whether its ticks are committed. A withheld tick and a failed write are errors: a withheld one reads `1 failed commit: 1 write_error`, or `flow flow_error` where it was the last before the judgement |
+| `externalSynchronizationStatus` | in a set, whether the engine's clock is verified; not used by a singleton. `synchronizationSourceId` is null in a set, whose source the engine does not know, and `internal` on a singleton |
+| `streamStatus` of a receiver, `essenceStatus` of a sender | what is wrong with the content: invalid, incomplete, of the wrong size or format |
+| `overallStatus` | the worst of them |
+
+A worse status is reported with the next judgement and counted as a
+transition; a better one is reported once it held for
+`statusReportingDelay`, 3 s until a controller sets it. The message says
+why a status is not healthy, and after the recovery what it was, after
+`Previously: `. The counter methods answer a receiver's lost and late
+units and a sender's transmission errors.
+
+```text
+            no flow configured,                 activation with a flow
+            or switched off over IS-05
+ +----------------------------------+        +---------------------------+
+ | Inactive: overall, connection or |------->| Healthy, and for          |
+ | transmission, stream or essence  |        | statusReportingDelay no   |
+ |                                  |<-------| worse; counters and       |
+ +----------------------------------+        | messages start over       |
+                                             +---------------------------+
+```
+
+An [activation](#connection-api) applies to the monitor from
+the tick it applies to the port. One that connects the port starts its
+counters, transitions and messages over, unless a controller set
+`autoResetCountersAndMessages` to false; one that switches it off leaves
+them. A restarted engine takes the activation in force from the log.
+
+The statuses, messages, transitions and counters are each engine's own
+and start over with its process. In a set a session reads those of the
+engine it reached: two engines can answer differently, and an engine that
+withholds its ticks reports its senders unhealthy while its peers write
+them. A counter reset, the reporting delay and
+`autoResetCountersAndMessages` go through the log and hold on every
+engine.
 
 ### IS-12 writes
 

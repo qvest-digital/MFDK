@@ -122,7 +122,7 @@ named by the word `/status` or the descriptor uses for what it checks.
 | step | passes when |
 |---|---|
 | `cpuBaseline` | the CPU has every feature of the BOM's baseline |
-| `domainRuntime` | libmxl loads, and its sha256 and the key of its domain runtime are the in-image BOM's |
+| `domainRuntime` | libmxl and libmxl-monitoring load, and libmxl's sha256 and the key of its domain runtime are the in-image BOM's |
 | `mfdkVersion` | the binary's MFDK version is the in-image BOM's |
 | `lock` | `/opt/mfdk/share/mfdk/lock.json`, or `MFDK_LOCK`, is the lock of the descriptor the binary builds |
 | `capabilities` | the binary's permitted file capabilities are CAP_SYS_NICE and CAP_IPC_LOCK where `rt.mode` is `capabilities`, and none otherwise |
