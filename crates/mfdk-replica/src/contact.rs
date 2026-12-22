@@ -887,12 +887,16 @@ impl Contact {
         std::iter::once((self.me, self.own)).chain(peers)
     }
 
-    /// E: the most advanced processed end of this voter and of each
-    /// counted engine whose clock is verified, each aged by the time since
-    /// its report arrived. A peer's processed end is a time on its own
-    /// clock, so one out of guard or fenced by a clock step does not count;
-    /// the leader's clock offset does not move E, since only this voter's
-    /// clock ages it.
+    /// E: the most advanced processed end of the counted engines whose
+    /// clock is verified and that no clock verdict judges out, this voter's
+    /// by the same rule, each aged by the time since its report arrived. A
+    /// processed end is a time on its engine's own clock, so one out of
+    /// guard, fenced by a clock step or judged out does not count: a leader
+    /// ahead of the others would raise the stamping floor for good. This
+    /// voter's own counts all the same while no other does, so that a
+    /// leader on its own still stamps, and, once it built its state, while
+    /// no other that built its own does, so that the leader stamps past what
+    /// the only full state processed while an engine joins.
     pub fn estimate(&self, now: u64) -> Option<u64> {
         let peers = self
             .peers
@@ -900,11 +904,12 @@ impl Contact {
             .filter(|p| !self.clock_out.contains(&p.id))
             .filter(|p| !self.silent(p.id, now))
             .filter_map(|p| Some((p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
-            .filter(|(own, _)| own.role == Role::Engine && own.clock_verified);
-        std::iter::once((self.own, 0))
-            .chain(peers)
-            .filter_map(|(own, age)| own.processed.map(|p| p.saturating_add(age)))
-            .max()
+            .filter(|(own, _)| own.role == Role::Engine && own.clock_verified)
+            .filter_map(|(own, age)| Some((own.processed?.saturating_add(age), own.built)));
+        let alone = peers.clone().all(|(_, built)| self.own.built && !built);
+        let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
+        let own = self.own.processed.filter(|_| counted || alone);
+        peers.map(|(end, _)| end).max().max(own)
     }
 
     /// Whether every counted engine, this voter included, processed past

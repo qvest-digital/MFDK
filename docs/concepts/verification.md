@@ -128,8 +128,10 @@ none, and enters one that did not commit again after another 1 s; until
 it commits, its voter counts as out for the majority above. While a
 voter is judged out its processed end does not count in another voter's
 E, and a naming the leader enters leaves it out. The leader's own
-processed end always counts in its own E. A verdict changes no vote and
-withholds no tick; the voter's own check of its clock does that.
+processed end counts in its E by the same two rules, or while no other
+engine's does, or, once it has built its state, while no other engine
+that has built its own counts. A verdict changes no vote and withholds
+no tick; the voter's own check of its clock does that.
 
 The leader logs each verdict it sees committed as `clock.verdict`, and
 `/replicas` gives the voters judged out as `clockOut`

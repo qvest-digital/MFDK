@@ -1896,6 +1896,47 @@ fn a_voter_judged_off_the_clocks_leaves_e() {
     assert!(cs[0].estimate(now).is_some());
 }
 
+// The leader's clock runs 20 ms ahead, so its processed end lies 20 ms past
+// the others'. E follows theirs while the leader is unverified or judged
+// out, and takes its own end while it is neither, while no other counts, or,
+// built, while no other that is built counts: a joiner's end says nothing of
+// what the only full state processed.
+#[test]
+fn the_leaders_own_end_counts_only_while_its_clock_does() {
+    let now = START + 5 * PERIOD;
+    let theirs = 104 * MS + PERIOD - 100_000;
+    let own = 124 * MS;
+    let with = |off: i64, built: bool| {
+        let mut cs = mesh(3);
+        cs[0].set_processed(Some(own), None);
+        cs[1].set_processed(Some(104 * MS), None);
+        cs[1].set_built(built, false);
+        skewed(&mut cs, &[off, 0, 0], START, now, 100_000);
+        cs
+    };
+    let ahead = now + OFF as u64;
+    let mut joining = with(OFF, false);
+    assert_eq!(joining[0].estimate(ahead), Some(theirs), "neither is built");
+    joining[0].set_built(true, false);
+    assert_eq!(joining[0].estimate(ahead), Some(own), "a joiner alone");
+    let mut cs = with(OFF, true);
+    cs[0].set_built(true, false);
+    assert!(!cs[0].clock_verified(ahead));
+    assert_eq!(cs[0].estimate(ahead), Some(theirs));
+    let alone = ahead + T.silence();
+    assert_eq!(cs[0].estimate(alone), Some(own), "no other counts");
+
+    cs = with(0, true);
+    cs[0].set_built(true, false);
+    assert_eq!(cs[0].estimate(now), Some(own));
+    cs[0].restore(&crate::observe::Observed {
+        clock_out: [1].into(),
+        ..Default::default()
+    });
+    assert!(cs[0].clock_verified(now));
+    assert_eq!(cs[0].estimate(now), Some(theirs));
+}
+
 // A timing entry held in time changes the timing from its apply point.
 #[test]
 fn a_timing_entry_changes_the_timing_from_its_apply_point() {
