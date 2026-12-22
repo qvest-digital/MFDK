@@ -933,7 +933,8 @@ impl<R: Route> Served<R> {
     }
 }
 
-/// The detail of a `not_applied` no leader took: it does not commit later.
+/// The detail of a `not_applied` no leader stamped. It does not commit
+/// later, unless the leader took it and was lost before it answered.
 pub(crate) const NO_LEADER: &str = "no leader stamped it";
 
 /// Waits for `hand_off`, the leader's stamp of `id`, and then for its

@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MAX_STATE, MS, SENDER, STUCK, Set, TIMING, all_commit, connect, decide,
-    decide_at, decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, SENDER, STUCK, Set, TIMING, all_commit, check_taken,
+    connect, decide, decide_at, decide_computed, decide_from, decide_hashed, fences,
+    fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -3758,7 +3759,8 @@ fn a_connection_patched_on_one_replica_is_every_replicas() {
 }
 
 // The leader is lost between the PATCH that schedules an activation and its
-// apply point: both replicas left apply it at the instant answered.
+// apply point: both replicas left apply it at the instant answered. Taken
+// out ahead of it, it can no longer be cancelled there.
 #[test]
 fn a_scheduled_connection_applies_though_its_leader_is_lost() {
     let mut set = Set::new(3, false);
@@ -3806,10 +3808,17 @@ fn a_scheduled_connection_applies_though_its_leader_is_lost() {
             c.state(&port).active.is_none(),
             "lost after the apply point"
         );
+        // Its reducer runs ahead of the clock and takes the activation out.
+        let at = c.state(&port).pending.expect("pending").1;
+        let mut commands = r.commands.timeline().lock().unwrap();
+        commands.advance(at, |_| false, |_| Vec::<u8>::new());
+        assert_eq!(commands.pending().count(), 0);
+        drop(commands);
+        check_taken(&c, &port, at);
+    }
+    for r in &replicas {
+        let (c, port) = connect(r.path.clone(), domain.path());
         let (params, _, at) = loop {
-            let mut commands = r.commands.timeline().lock().unwrap();
-            commands.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
-            drop(commands);
             if let Some(active) = c.state(&port).active {
                 break active;
             }

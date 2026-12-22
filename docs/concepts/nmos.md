@@ -96,9 +96,29 @@ Every PATCH that changed something, or still can, leaves one
 leaves an `nmos.write_refused` event instead, under the event rate limit,
 whose `count` is the refusals since the one before it. An engine takes 256
 connections at once, then 20 a second, and answers 503 past that; a cancel
-is not counted. So no client can fill the log.
+is not counted. So no client can fill the log. IS-12 writes are counted
+apart at the same rate, so an engine takes 40 writes a second over both,
+and each engine of a set counts its own.
+
+After a 503 or a 500 read `/staged` before sending again: a leader lost
+after it took the command may have committed it.
+
+A PATCH is merged with what is staged when it is received, and the log
+takes the whole result. Of two PATCHes of one port at the same time, the
+one committed later can therefore put back a field the other changed. If
+it activates, it can undo the activation of the other, though that was
+answered 200; if it only stages, the next activation can. A controller that
+shares a port with another reads `/staged` and `/active` afterwards.
+
+An activation is taken up to a second before its instant. It stays
+pending in `/staged` until then, but a cancel in that time answers 500,
+stages nothing, and the activation applies.
 
 A port starts with the flow configured for it, enabled when it has one.
+A release that configures another flow for an output, or another domain,
+changes those ids in `staged` and `active` as well. Another flow for an
+input is not read once the input was connected over IS-05: the connection
+in the log stands.
 The domain id is the `id` of the domain's `domain_def.json`, read again
 every 10 s while it cannot be. Until it is read the process is not ready
 and logs `nmos.domain_unread` once. The agent that manages a node's
@@ -109,7 +129,8 @@ pod's own `emptyDir`.
 PATCH staged
   -> no object, or no valid activation        400
   -> an activation pending on the port        423, but mode null cancels it,
-                                              200 whatever is staged
+                                              200 whatever is staged, or 500
+                                              once it is too late
   -> schema and constraints                   400
   -> receiver left enabled: a flow in the     400 (an absent flow passes)
      domain that its caps refuse, at a rate

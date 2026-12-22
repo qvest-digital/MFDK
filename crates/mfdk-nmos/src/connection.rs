@@ -8,7 +8,8 @@
 //! ```text
 //! PATCH /single/<senders|receivers>/<id>/staged
 //!   -> schema and constraints               400
-//!   -> mode null, an activation pending     cancel it, 200
+//!   -> mode null, an activation pending     cancel it, 200, or 500 once
+//!                                           it applies all the same
 //!   -> receiver flow known and refused      400
 //!   -> "auto" unresolved, activating        500
 //!   -> Backend::submit                      200 staged or immediate,
@@ -54,7 +55,7 @@ pub struct Port {
 }
 
 /// What the replicated state holds for a port: the staged parameters, the
-/// activation pending with its apply point, and the active parameters
+/// activation pending until its apply point, and the active parameters
 /// with the activation that made them and its apply point. `None` stands
 /// for the parameters the port starts with.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -87,7 +88,8 @@ pub trait Backend: Send + Sync {
     /// activation's apply point, or as [`Failed`].
     fn submit(&self, port: &Port, args: Value, received: u64)
     -> Result<(u16, Option<u64>), Failed>;
-    /// Cancels the activation pending on `port`.
+    /// Cancels the activation pending on `port`, or fails once it applies
+    /// all the same.
     fn cancel(&self, port: &Port) -> Result<(), Failed>;
     /// Told the status each PATCH of `port` is answered with, and whether
     /// it `wrote`: something of it applied, or still can.
@@ -124,6 +126,22 @@ impl Port {
             }
         }
         p
+    }
+
+    /// The stored `params` as this process has the port: a sender's flow and
+    /// the domain have one possible id each, which the start's configuration
+    /// gives and a release can change under the log.
+    fn current(&self, mut params: Value, domain: Option<&str>) -> Value {
+        let Some(leg) = params.pointer_mut("/transport_params/0") else {
+            return params;
+        };
+        let flow = self.flow.as_deref().filter(|_| self.role == Role::Sender);
+        for (key, id) in [("mxl_flow_id", flow), ("mxl_domain_id", domain)] {
+            if let Some(id) = id.filter(|_| leg[key].as_str().is_some_and(uuid)) {
+                leg[key] = id.into();
+            }
+        }
+        params
     }
 
     /// The constraints: a sender writes only its flow, both only in the
@@ -231,7 +249,10 @@ fn activation(requested: Option<&Value>, at: Option<u64>) -> Value {
 
 /// The `/staged` document of `port` in `state`.
 pub fn staged(port: &Port, state: &State, domain: Option<&str>) -> Value {
-    let mut doc = state.staged.clone().unwrap_or_else(|| port.initial(domain));
+    let mut doc = match &state.staged {
+        Some(params) => port.current(params.clone(), domain),
+        None => port.initial(domain),
+    };
     doc["activation"] = match &state.pending {
         Some((requested, at)) => activation(Some(requested), Some(*at)),
         None => activation(None, None),
@@ -243,7 +264,7 @@ pub fn staged(port: &Port, state: &State, domain: Option<&str>) -> Value {
 pub fn active(port: &Port, state: &State, domain: Option<&str>) -> Value {
     match &state.active {
         Some((params, requested, at)) => {
-            let mut doc = params.clone();
+            let mut doc = port.current(params.clone(), domain);
             doc["activation"] = activation(Some(requested), Some(*at));
             doc
         }
@@ -893,5 +914,46 @@ mod tests {
             Value::Null,
         );
         assert_eq!(ids, json!(["45971d3a-bd84-5754-8e3f-18b445360dce/"]));
+    }
+
+    // A release that gives an output another flow, or runs in another
+    // domain, keeps the log and what it stored of the port. The documents
+    // name what the port has now, and a plain switch-off is not refused for
+    // ids the client never sent. A null and an "auto" stay as they are, and
+    // so does the flow a receiver was routed to.
+    #[test]
+    fn stored_ids_follow_a_release_that_changes_them() {
+        let mut p = port(Role::Sender);
+        p.flow = Some(OTHER.into());
+        let params = |flow: Value| {
+            json!({"master_enable": true, "receiver_id": null, "transport_params":
+                [{"mxl_flow_id": flow, "mxl_domain_id": OTHER}]})
+        };
+        let old = params(json!(FLOW));
+        let state = State {
+            staged: Some(old.clone()),
+            pending: None,
+            active: Some((old, json!({"mode": "activate_immediate"}), 1)),
+        };
+        let leg = |doc: Value| doc["transport_params"][0].clone();
+        let now = json!({"mxl_flow_id": OTHER, "mxl_domain_id": DOMAIN});
+        assert_eq!(leg(staged(&p, &state, Some(DOMAIN))), now);
+        assert_eq!(leg(active(&p, &state, Some(DOMAIN))), now);
+        for kept in [Value::Null, json!("auto")] {
+            let doc = p.current(params(kept.clone()), Some(DOMAIN));
+            assert_eq!(leg(doc)["mxl_flow_id"], kept);
+        }
+        let fake = Fake::default();
+        *fake.state.lock().unwrap() = state;
+        let off = json!({"master_enable": false, "activation": {"mode": "activate_immediate"}});
+        let answer = patch(&p, &fake, &off, 1, &mut false);
+        assert!(answer.is_ok(), "{answer:?}");
+        let mut receiver = port(Role::Receiver);
+        receiver.flow = Some(OTHER.into());
+        let doc = receiver.current(params(json!(FLOW)), Some(DOMAIN));
+        assert_eq!(
+            leg(doc),
+            json!({"mxl_flow_id": FLOW, "mxl_domain_id": DOMAIN})
+        );
     }
 }

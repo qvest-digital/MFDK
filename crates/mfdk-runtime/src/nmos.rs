@@ -530,16 +530,18 @@ impl Ceiling {
     }
 }
 
-/// What `observed` holds staged and active on `port` at `now`.
+/// What `observed` holds staged and active on `port` at `now`, and as
+/// pending the first activation taken out ahead of its apply point.
 fn connected(observed: &Observed, port: &Port, now: u64) -> State {
     let parse = |s: &str| serde_json::from_str::<Value>(s).ok();
     let Some(c) = observed.connections.get(&port.command) else {
         return State::default();
     };
     let active = c.active_at(now);
+    let taken = c.active.iter().find(|(at, _)| *at > now);
     State {
         staged: c.staged.as_deref().and_then(parse),
-        pending: None,
+        pending: taken.and_then(|(at, (_, a))| Some((parse(a)?, *at))),
         active: active.and_then(|(at, (p, a))| Some((parse(p)?, parse(a)?, at))),
     }
 }
@@ -636,8 +638,8 @@ impl Connect {
         }
     }
 
-    /// The activation pending on `port`: its command, as requested, and
-    /// its apply point.
+    /// The activation on `port` not taken out yet: its command, as
+    /// requested, and its apply point.
     fn pending(&self, port: &Port) -> Option<(mfdk_replica::entry::CommandId, Value, u64)> {
         let commands = self.path.commands.get();
         let mut on = commands.pending().filter(|(_, e)| e.name == port.command);
@@ -654,6 +656,8 @@ impl Connect {
         let why = match p.code() {
             // IS-05 has no 422.
             "too_far_ahead" => (400, "the activation is over 24 h ahead".into()),
+            // 409 is another API version's here too.
+            "too_late" => (500, "it applies before the cancel: read /active".into()),
             // Until every engine enabled it; 409 is another API version's.
             "command_unavailable" => (503, "a replica does not take connections yet".into()),
             // It may still commit, so no 503: a client that sent it again
@@ -674,12 +678,11 @@ use mfdk_nmos::connection::{Failed, Port, Refusal, State};
 
 impl mfdk_nmos::connection::Backend for Connect {
     fn state(&self, port: &Port) -> State {
+        // First what is not taken out: one taken out since shows as taken.
         let pending = self.pending(port).map(|(_, a, at)| (a, at));
-        let commands = self.path.commands.get();
-        State {
-            pending,
-            ..connected(commands.observed(), port, tai_now())
-        }
+        let mut state = connected(self.path.commands.get().observed(), port, tai_now());
+        state.pending = state.pending.or(pending);
+        state
     }
 
     fn domain(&self) -> Option<String> {
@@ -800,10 +803,13 @@ impl mfdk_nmos::connection::Backend for Connect {
         }
     }
 
-    /// Under no rate of its own: it needs an activation that was.
+    /// Under no rate of its own: it needs an activation that was. One the
+    /// reducer took out applies whatever is sent.
     fn cancel(&self, port: &Port) -> Result<(), Failed> {
-        let Some((id, _, _)) = self.pending(port) else {
-            return Ok(());
+        let open = self.pending(port);
+        let state = connected(self.path.commands.get().observed(), port, tai_now());
+        let Some((id, _, _)) = open.filter(|_| state.pending.is_none()) else {
+            return Err(Connect::failed(mfdk_api::Problem::new("too_late")));
         };
         (self.path.cancel)(id, Connect::principal())
             .map(|_| ())
@@ -1028,6 +1034,7 @@ mod tests {
             ("too_far_ahead", 400, false),
             ("command_unavailable", 503, false),
             ("not_applied", 500, true),
+            ("too_late", 500, false),
         ] {
             let (c, port, _) = connect(move || Err(mfdk_api::Problem::new(code)));
             let ((s, _), can) = c.submit(&port, now(), 0).unwrap_err();

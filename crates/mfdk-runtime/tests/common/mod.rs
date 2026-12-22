@@ -770,6 +770,27 @@ pub const SENDER: &str = "mfdk.is05.sender.out";
 #[allow(dead_code)]
 pub const RECEIVER: &str = "mfdk.is05.receiver.in";
 
+/// Checks an activation of `port` the reducer took out ahead of `at`: it
+/// stays pending until then, so a PATCH that only stages is locked out,
+/// and a cancel, which would come too late, is no success.
+#[allow(dead_code)]
+pub fn check_taken(c: &Connect, port: &Port, at: u64) {
+    use mfdk_nmos::connection::Backend as _;
+    let sent = |body: Value| {
+        let mut wrote = false;
+        let answer = mfdk_nmos::connection::patch(port, c, &body, tai_now(), &mut wrote);
+        (answer.unwrap_err().0, wrote)
+    };
+    let pending = c.state(port).pending.map(|(_, at)| at);
+    let staged = sent(json!({"receiver_id": null}));
+    let cancelled = sent(json!({"activation": {"mode": null}}));
+    let both = sent(json!({"receiver_id": null, "activation": {"mode": null}}));
+    assert!(tai_now() < at, "checked after the apply point");
+    assert_eq!(pending, Some(at));
+    assert_eq!(staged, (423, false));
+    assert_eq!([cancelled, both], [(500, false); 2]);
+}
+
 /// The Connection API's backend on the command path `path` for the sender
 /// `out` and the video receiver `in` of a 50/1 domain, in the MXL domain
 /// `domain`, which gets an id, and the sender's port.

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{Config, Counter};
-use common::{RECEIVER, SENDER, STUCK, TIMING, connect, descriptor};
+use common::{RECEIVER, SENDER, STUCK, TIMING, check_taken, connect, descriptor};
 use mfdk_describe::describe::Domain;
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, Port, Role, patch, routes};
@@ -360,6 +360,25 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     again.end();
 }
 
+// A PATCH that only stages is in the journal, so a restart serves it, and
+// nothing of it is active.
+#[test]
+fn a_staged_connection_outlives_a_restart() {
+    let dir = memory();
+    let domain = tempfile::tempdir().unwrap();
+    let first = run(dir.path());
+    let (c, port) = connect(first.path.clone(), domain.path());
+    let (status, doc) = first.patched(&c, &port, json!({"master_enable": false}));
+    assert_eq!(status, 200, "{doc}");
+    first.end();
+    let again = run(dir.path());
+    let (c, port) = connect(again.path.clone(), domain.path());
+    let state = c.state(&port);
+    assert_eq!(state.staged.expect("staged")["master_enable"], false);
+    assert!(state.pending.is_none() && state.active.is_none());
+    again.end();
+}
+
 // An activation scheduled on a singleton that stops before its apply point
 // is pending on the start after it, and applies at the instant the PATCH
 // answered.
@@ -408,12 +427,19 @@ fn a_scheduled_connection_outlives_a_restart() {
     assert_eq!([tick - 1, tick].map(|k| again.out.at(k)), [true, false]);
 
     // The reducer is past the next activation a second before the clock is:
-    // until then the one in force is the active one.
+    // until then the one in force is the active one, and the next one is
+    // pending and can no longer be cancelled.
     let later = json!({"mode": "activate_scheduled_relative", "requested_time": "2:0"});
     let on = json!({"master_enable": true, "activation": later});
     let (status, doc) = again.patched(&c, &port, on);
     assert_eq!(status, 202, "{doc}");
     let next = c.state(&port).pending.expect("pending").1;
+    let taken = || again.live.timeline().lock().unwrap().pending().count() == 0;
+    while !taken() {
+        assert!(tai_now() < next, "not taken ahead");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    check_taken(&c, &port, next);
     while tai_now() < next + 200_000_000 {
         let before = tai_now();
         let active = c.state(&port).active.expect("active").2;
