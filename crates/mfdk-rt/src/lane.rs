@@ -15,9 +15,10 @@
 //! reducer hands over with the params ([`crate::params::Change`]). An
 //! input the set took down or whose flow it refused is not read: `process`
 //! gets its declared fill as content, or `Missing` for fill none, and the
-//! tick is not degraded. Once the set committed a flow for an input, a
-//! black fill renders that flow's definition, and a read of a flow with
-//! another digest fails; a read without a reader fails as any failed read
+//! tick is not degraded. A black fill renders the definition of the flow
+//! the set committed last for the input, never of one this replica opened,
+//! which its peers may not have. Once the set committed a flow, a read of
+//! a flow with another digest fails; a read without a reader fails as any failed read
 //! does. A read that cannot hand over what its peers do fails apart from
 //! other failed reads in the tick's digest, so the tick never commits
 //! through with peers that read the set's flow: a read of another flow, a
@@ -254,8 +255,9 @@ pub struct InputSpec {
     /// input's rate and at least 12 ms.
     pub floor: Option<u64>,
     /// What a failed read hands `process`. A repeat before the input's
-    /// first good grain, and black before its flow first opened, are an
-    /// empty grain; silence before then has no samples.
+    /// first good grain, and black before the set first committed a flow
+    /// for it, are an empty grain; silence before its flow first opened
+    /// has no samples.
     pub fill: Fill,
     /// A constant fill's content, the bytes the function gives at set-up;
     /// empty for any other fill.
@@ -425,8 +427,9 @@ pub(crate) struct Input<'d, 'l> {
     /// The view of an audio read, valid for the tick.
     samples: UnsafeCell<Option<SampleView<'static>>>,
     /// The last good grain of a discrete input with a repeat fill, in a
-    /// slot of the flow's grain size, the flow's black grain for a black
-    /// fill, empty while no flow was opened, or a constant fill's content.
+    /// slot of the flow's grain size, the committed flow's black grain for
+    /// a black fill, empty before the set committed one, or a constant
+    /// fill's content.
     held: UnsafeCell<Vec<u8>>,
     held_len: Cell<usize>,
     held_index: Cell<Option<u64>>,
@@ -572,14 +575,8 @@ impl<'d, 'l> Input<'d, 'l> {
     /// that goes back.
     fn take_slot(&mut self, slot: Vec<u8>) -> Vec<u8> {
         let held = self.held.get_mut();
-        // A black slot is the new flow's black grain, until the set
-        // commits a flow whose black it renders instead.
-        let black = self.spec.fill == Fill::Black;
-        let committed = self.flow != SetFlow::Open;
-        if black && committed {
-            slot
-        } else if black || slot.len() > held.len() {
-            self.held_len.set(if black { slot.len() } else { 0 });
+        if slot.len() > held.len() {
+            self.held_len.set(0);
             self.held_index.set(None);
             std::mem::replace(held, slot)
         } else {
@@ -858,8 +855,8 @@ pub(crate) struct Opened<'d, 'l> {
     reader: Reader<'d, 'l>,
     /// The inode of its data file.
     pub(crate) inode: u64,
-    /// The held slot the input's fill needs over it: room for one grain
-    /// for a repeat, its black grain for black, nothing for any other.
+    /// The held slot a repeat needs over it, room for one grain; nothing
+    /// for any other fill.
     held: Vec<u8>,
     /// A silence fill's zeros, room for the most samples of the flow's
     /// rate a tick holds; nothing for any other fill.
@@ -928,8 +925,6 @@ pub(crate) fn open<'d, 'l>(
     let (reader, at, def) = reader(domain, spec, rate, block)?;
     let mut held = match spec.fill {
         Fill::Repeat if spec.format.discrete() => vec![0; reader.slot() as usize],
-        // `reader` refused a flow black renders no grain of.
-        Fill::Black => black(&def).unwrap_or_default(),
         _ => Vec::new(),
     };
     let mut zeros = match spec.fill {
@@ -1933,7 +1928,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         // the two slots its next reader replaces.
         let (spent, spent_rx) = ring(12 * n);
         let (refused, refused_rx) = ring(n);
-        let unlocked = Arc::new(AtomicU64::new(0));
+        let unlocked = params.unlocked.clone();
         let opener = OpenerEnd {
             domain,
             inputs: lanes_inputs.iter().map(|i| i.spec.clone()).collect(),
@@ -3401,6 +3396,37 @@ mod tests {
         let detached = input(SetFlow::Digest(8));
         assert_eq!(detached.grain(), Read::Filled(&[0x10; 8][..]));
         assert_eq!(failed_digest(std::slice::from_ref(&detached)), plain);
+    }
+
+    // Two activations in quick succession, the first to a flow only one
+    // replica found: it opened that flow and the other only the next one.
+    // The set committed neither, so both hand over the same empty grain
+    // where the read fails, and not the black grain of the flow each opened.
+    #[test]
+    fn a_black_fill_renders_no_flow_only_this_replica_opened() {
+        let after = |before: Option<u8>, after: Option<u8>| {
+            let live = |_| InputState::Live;
+            let mut input = committed(Format::Video, false, Fill::Black, vec![], live);
+            if let Some(b) = before {
+                input.take_slot(vec![b; 8]);
+            }
+            input.take_change(Change {
+                from: 1,
+                input: 0,
+                state: InputState::Live,
+                flow: None,
+                route: Some(Route {
+                    at: 9,
+                    flow: Some("c".into()),
+                }),
+            });
+            if let Some(b) = after {
+                input.take_slot(vec![b; 16]);
+            }
+            assert_eq!(input.grain(), Read::Filled(&[][..]));
+            failed_digest(std::slice::from_ref(&input))
+        };
+        assert_eq!(after(Some(0x10), None), after(None, Some(0x20)));
     }
 
     // A repeat fill's held grain is a grain of the flow the input read.

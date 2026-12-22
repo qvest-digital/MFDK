@@ -211,6 +211,7 @@ pub struct Feeder<P> {
     changes: Producer<Change>,
     routes: Producer<(usize, Route)>,
     returns: Consumer<Box<P>>,
+    unlocked: Arc<std::sync::atomic::AtomicU64>,
     shared: Arc<Shared>,
 }
 
@@ -222,6 +223,9 @@ pub struct Taker<P> {
     /// The announced routes, until the lane hands them to its opener.
     pub(crate) routes: Option<Consumer<(usize, Route)>>,
     returns: Producer<Box<P>>,
+    /// The locks of a change's grain refused; the lane counts its own
+    /// buffers' here too.
+    pub(crate) unlocked: Arc<std::sync::atomic::AtomicU64>,
     shared: Arc<Shared>,
     next: Option<Slot<P>>,
     current: Option<Box<P>>,
@@ -241,11 +245,13 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
         margins: Steps::new(),
         enabled: OnceLock::new(),
     });
+    let unlocked = Arc::<std::sync::atomic::AtomicU64>::default();
     let feeder = Feeder {
         slots: slots_tx,
         changes: changes_tx,
         routes: routes_tx,
         returns: returns_rx,
+        unlocked: unlocked.clone(),
         shared: shared.clone(),
     };
     let taker = Taker {
@@ -254,6 +260,7 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
         next_change: None,
         routes: Some(routes_rx),
         returns: returns_tx,
+        unlocked,
         shared,
         next: None,
         current: None,
@@ -274,11 +281,18 @@ impl<P> Feeder<P> {
     }
 
     /// Pushes `change`, before the params cover its first tick. Changes
-    /// are pushed in tick order.
-    pub fn change(&mut self, change: Change) -> Result<(), Unpushed> {
+    /// are pushed in tick order. The grain it carries is written once and
+    /// locked, as the tick thread hands it to `process`; a lock refused is
+    /// counted.
+    pub fn change(&mut self, mut change: Change) -> Result<(), Unpushed> {
         // Only this end writes `covered`.
         if change.from < self.shared.covered.0.load(Ordering::Relaxed) {
             return Err(Unpushed::Covered(change));
+        }
+        if let Some(Flow::Judged { black, .. }) = &mut change.flow
+            && !crate::setup::prefault_and_lock(black)
+        {
+            self.unlocked.fetch_add(1, Ordering::Relaxed);
         }
         self.changes.push(change).map_err(Unpushed::Busy)
     }

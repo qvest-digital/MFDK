@@ -287,10 +287,11 @@ fn every(first: u64, n: usize) -> Vec<u64> {
 }
 
 // A black fill is the black picture of the port's flow: a failed read of
-// a video input hands `process` its flow's black grain, and a singleton
-// writes its output's black grain for a tick it withholds. A flow larger
-// than the input's frame cap is never opened, so the input has no flow
-// and its black fill stays an empty grain. The input's v210 grain and
+// a video input hands `process` its committed flow's black grain, and a
+// singleton writes its output's black grain for a tick it withholds. The
+// fill of an input whose flow the set has not committed stays an empty
+// grain, whether this replica opened the flow or, larger than the input's
+// frame cap, did not. The input's v210 grain and
 // the output's v210a grain, with its key plane, differ in length, and
 // libmxl's slot of each is the length of its black grain.
 #[test]
@@ -314,9 +315,10 @@ fn a_black_fill_is_the_black_picture_of_the_flow() {
     // Two lines of two v210 groups, then two key lines of 22 words.
     assert_eq!(out_black.len(), 2 * 256 + 2 * 88);
     assert_eq!(source_black.len(), 4 * 256);
-    for (name, cap, want) in [
-        ("black", None, source_black.clone()),
-        ("black-cap", Some((48, 4)), vec![]),
+    for (name, cap, entered, want) in [
+        ("black", None, true, source_black.clone()),
+        ("black-opened", None, false, vec![]),
+        ("black-cap", Some((48, 4)), false, vec![]),
     ] {
         let dir = domain_dir(&libmxl, name);
         let domain = Domain::open(&libmxl, &dir.0).unwrap();
@@ -326,11 +328,24 @@ fn a_black_fill_is_the_black_picture_of_the_flow() {
         let schedule = schedule(math);
         let start = math.now();
         let first = schedule.first_tick(start, 20 * MS).unwrap();
-        let (mut feeder, taker) = params(&schedule, first, first + 3, start);
+        let (mut feeder, taker) = params(&schedule, first, first, start);
         let spec = InputSpec {
             frame: cap,
             ..input(Fill::Black)
         };
+        if entered {
+            let def = domain.flow_def(INPUT).unwrap();
+            let judged = judge(&spec, digest(&def), Some(&def), None, &[], |_| Ok(()));
+            let change = Change {
+                from: first,
+                input: 0,
+                state: InputState::Live,
+                flow: Some(judged.flow),
+                route: None,
+            };
+            assert!(feeder.change(change).is_ok());
+        }
+        feeder.cover(first + 3);
         let out = OutputSpec {
             def: keyed.clone(),
             ..output(Fill::Black)

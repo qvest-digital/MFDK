@@ -206,8 +206,8 @@ judged when `process` reads it. A failed read hands `process` the
 input's fill: the last good grain, held in a slot of the flow's grain
 size, for `repeat`, an empty grain before the first; zeros for
 `silence`; an empty grain or envelope for `empty`; the black grain of
-the input's flow for `black`, an empty grain before its flow first
-opened; nothing for `none`. A singleton writes the same fills for a
+the input's committed flow for `black`, an empty grain before the set
+commits one; nothing for `none`. A singleton writes the same fills for a
 tick it withholds, `black` as the black grain of its output's flow.
 For `constant`, the function supplies bytes at set-up. See
 [fill rules](mxl-io.md#input-state-and-source) for the fills each kind of
