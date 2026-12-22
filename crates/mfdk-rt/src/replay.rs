@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mfdk_describe::family::Families;
 use mfdk_describe::tick::{InputState, Inputs, Outcome, Outputs, Tick};
 use mfdk_mxl::read::{Failure, input_range, settle};
-use mfdk_time::IndexMath;
+use mfdk_time::{IndexMath, Rate};
 
 use crate::clock::Clock;
 use crate::fault::{Armed, Id, Stage};
@@ -111,6 +111,10 @@ pub trait History {
     /// without reading the ring. Stateless histories need no preparation.
     fn fill(&mut self, _input: usize, _range: Range<u64>) {}
 
+    /// The rate input `input` is read at from here on, the flow a live one
+    /// reads being open: a change can route it to one of another rate.
+    fn rate(&mut self, input: usize) -> Rate;
+
     /// Reads the indices `range` of input `input`, as numbered in
     /// [`Attempt::inputs`], for the tick being replayed. While it reads no
     /// flow of the input, the read fails, as a read without a reader does
@@ -135,8 +139,8 @@ pub trait History {
 /// What one replay attempt runs on.
 pub struct Attempt<'a, M, L, H> {
     pub schedule: &'a Schedule<M>,
-    /// The domain's inputs: their rates and content offsets say which
-    /// indices a tick reads.
+    /// The domain's inputs, whose content offsets say with the rates of
+    /// [`History::rate`] which indices a tick reads.
     pub inputs: &'a [InputSpec],
     pub log: L,
     pub history: H,
@@ -328,6 +332,7 @@ impl<M: IndexMath, L: Log, H: History> Attempt<'_, M, L, H> {
             let Some(&(state, flow)) = reads.get(i) else {
                 continue;
             };
+            let rate = self.history.rate(i);
             if flow.apart(self.history.digest(i), state, spec.fill) {
                 apart = apart.or(Some(i));
                 continue;
@@ -336,7 +341,7 @@ impl<M: IndexMath, L: Log, H: History> Attempt<'_, M, L, H> {
                 self.schedule.math(),
                 self.schedule.rate(),
                 range.clone(),
-                spec.rate,
+                rate,
                 spec.format.discrete(),
                 spec.offset,
             );
@@ -409,7 +414,7 @@ mod tests {
     use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
     use mfdk_describe::tick::{InputState, Read, Samples, SamplesMut, Source};
     use mfdk_mxl::flow::Format;
-    use mfdk_time::{Harness, Rate};
+    use mfdk_time::Harness;
 
     use super::*;
     use crate::handoff::slot;
@@ -639,6 +644,10 @@ mod tests {
                 self.got.0 = read.ok().map(|()| index.to_le_bytes());
             }
             read
+        }
+
+        fn rate(&mut self, _: usize) -> Rate {
+            Rate::new(50, 1).unwrap()
         }
 
         fn digest(&self, _: usize) -> Option<u64> {

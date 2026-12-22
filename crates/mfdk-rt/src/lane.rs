@@ -1682,6 +1682,13 @@ impl crate::replay::History for Replayed<'_, '_, '_, '_> {
         read
     }
 
+    fn rate(&mut self, input: usize) -> Rate {
+        if self.inputs.0[input].state == InputState::Live {
+            self.open(input);
+        }
+        self.inputs.0[input].rate()
+    }
+
     fn digest(&self, input: usize) -> Option<u64> {
         self.inputs.0[input].own
     }

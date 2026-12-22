@@ -76,7 +76,6 @@ fn replay_processes_the_same_committed_fills_as_the_live_lane() {
         name: "sound".into(),
         flow: audio.id,
         format: Format::Audio,
-        rate: hz,
         channels: 2,
         fill: Fill::Silence,
         constant: vec![],

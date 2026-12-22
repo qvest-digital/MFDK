@@ -35,10 +35,10 @@ use mfdk_rt::lane::{
     Reports, Stop,
 };
 use mfdk_rt::params::{Change, Feeder, Flow, Margin, Route, Slot, feed};
-use mfdk_rt::replay::History;
+use mfdk_rt::replay::{Attempt, End, History, Log};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::setup;
-use mfdk_rt::{donor, handoff, hard, opener, pull};
+use mfdk_rt::{donor, handoff, hard, opener, pull, replay};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo, mxlInstance};
 
@@ -1599,6 +1599,135 @@ fn a_replay_reads_the_history_and_writes_no_flow() {
     // tick thread.
     assert!(history.read(0, first + 9..first + 10).is_err());
     assert!(matches!(history.views().0.grain("in"), Read::Missing));
+}
+
+/// The changes of one input, in tick order, as a replay's log.
+struct Changes(Vec<Change>);
+
+impl Log for Changes {
+    type Params = u8;
+    type Failed = ();
+    fn advance(&mut self, _: u64, _: u64, _: Option<&mut Armed<'_>>) -> Result<bool, ()> {
+        Ok(true)
+    }
+    fn params(&self) -> &u8 {
+        &1
+    }
+    fn applied(&self) -> (Option<Id>, &[Id]) {
+        (None, &[])
+    }
+    fn halts(&self) -> bool {
+        false
+    }
+    fn ran(&mut self) {}
+    fn change(&mut self, k: u64) -> Option<Change> {
+        (self.0.first()?.from <= k).then(|| self.0.remove(0))
+    }
+    fn keeps_pace(&self, _: u64, _: u64, _: u64) -> bool {
+        true
+    }
+}
+
+// A replay reads an input a change routes at tick 3 to a flow of another
+// sample rate, or to one from none, at that flow's rate from there on, as
+// the tick thread does: whole ticks of its samples, and neither silence
+// nor an end as too slow.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replay_reads_a_routed_input_at_its_new_flows_rate() {
+    const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b31";
+    let libmxl = libmxl();
+    for (before, after) in [(48_000, 96_000), (96_000, 48_000), (0, 48_000)] {
+        let dir = domain_dir(&libmxl, &format!("replay-rate-{before}-{after}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+        let own = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let mut writers = vec![];
+        for (id, hz, byte) in [(INPUT, before, 0xa0), (NEXT, after, 0xb0)] {
+            if hz == 0 {
+                continue;
+            }
+            let def = FlowDef {
+                id: id.into(),
+                ..audio_flow(Rate::new(hz, 1).unwrap())
+            };
+            let mut w = upstream.sample_writer(&def).unwrap();
+            let n = hz as u64 / 50;
+            for k in first..first + 7 {
+                let mut g = w.open(n * k..n * (k + 1)).unwrap();
+                (0..2).for_each(|c| g.channel(c).into_iter().for_each(|p| p.fill(byte)));
+                g.commit().unwrap();
+            }
+            writers.push(w);
+        }
+        let (_feeder, taker) = params(&schedule, first, first, start);
+        let inputs = vec![audio_input()];
+        let (lane, _reports, _opener) =
+            Lane::new(&domain, schedule, 1, first, taker, inputs, vec![], None).unwrap();
+        let mut replay = lane.replay();
+        let specs = replay.inputs().to_vec();
+        let routed = Change {
+            from: first + 3,
+            input: 0,
+            state: InputState::Live,
+            flow: None,
+            route: Some(Route {
+                at: 1,
+                flow: Some(NEXT.to_owned()),
+            }),
+        };
+        let mut attempt = Attempt {
+            schedule: &schedule,
+            inputs: &specs,
+            log: Changes(vec![routed]),
+            history: replay.history(&own),
+            started: start,
+            armed: None,
+        };
+        let (mut giver, _taker) = handoff::slot::<u8>();
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(schedule.times(first + 8).unwrap().due, |_| {});
+        let mut read = vec![];
+        assert!(mfdk_rt::fpenv::set());
+        let core = handoff::Offer {
+            at: first,
+            state: Box::new(0),
+        };
+        let process = |_: &mut u8, t: &mut Tick<'_>, _: &u8| {
+            read.push(match t.split().0.samples(In::<Audio>::new("in")) {
+                Read::Ready(v) => {
+                    let samples = v.channel(1).concat();
+                    (samples.len() / 4, samples.first().copied())
+                }
+                _ => (0, None),
+            });
+            stop.store(read.len() == 6, Ordering::Release);
+            Outcome::Write
+        };
+        let end = replay::run(
+            &mut attempt,
+            core,
+            process,
+            |_| {},
+            &mut giver,
+            &clock,
+            &stop,
+        );
+        assert!(
+            matches!(end, End::Stopped { .. }),
+            "{before} to {after}: {end:?}"
+        );
+        let old = match before {
+            0 => (0, None),
+            hz => (hz as usize / 50, Some(0xa0)),
+        };
+        let new = (after as usize / 50, Some(0xb0));
+        assert_eq!(read, [old, old, old, new, new, new], "{before} to {after}");
+    }
 }
 
 // A replay's history holds an index as long as the shortest of its input
