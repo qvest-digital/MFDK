@@ -9,12 +9,11 @@
 
 mod process;
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::net::TcpStream;
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,7 +34,7 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Engines, Set, lines, ops_code, ops_get, ops_read, wait, wait_for};
+use process::{Booking, Restarting, Set, lines, ops_code, ops_get, ops_read, wait, wait_for};
 
 /// The status and body of a GET of `path` at `addr`, `None` when
 /// nothing answers.
@@ -84,8 +83,6 @@ struct Reg {
     addr: String,
     /// What it saw, for the registry in the test only.
     seen: Option<Arc<Mutex<Seen>>>,
-    /// The engines started again after a stall.
-    restarts: Cell<u32>,
 }
 
 impl Reg {
@@ -226,7 +223,6 @@ fn fake() -> Reg {
     Reg {
         addr,
         seen: Some(seen),
-        restarts: Cell::new(0),
     }
 }
 
@@ -235,7 +231,6 @@ fn registry() -> Reg {
         addr: std::env::var("MFDK_TEST_NMOS_REGISTRY")
             .expect("MFDK_TEST_NMOS_REGISTRY names the registry"),
         seen: None,
-        restarts: Cell::new(0),
     }
 }
 
@@ -272,10 +267,12 @@ fn documents(addr: &str) -> Option<Vec<Value>> {
 }
 
 /// The Node id the Node API at `addr` answers, once it answers one: a
-/// set's engine serves nothing until its log names a registrar.
-fn self_id(addr: &str) -> String {
+/// set's engine serves nothing until its log names a registrar. Each poll
+/// calls `tend` first.
+fn self_id(addr: &str, mut tend: impl FnMut()) -> String {
     let mut id = None;
     within(30, "a Node id", || {
+        tend();
         id = node_id(get(addr, "/x-nmos/node/v1.3/self"));
         id.is_some()
     });
@@ -337,7 +334,7 @@ fn a_singleton_registers_and_heartbeats(reg: &Reg, name: &str) {
     let lines = lines(&mut child);
     wait_for(&lines, "mfdk: ready");
     let api = env(&b, "MFDK_NMOS_LISTEN");
-    let id = self_id(api);
+    let id = self_id(api, || ());
     let (_, senders) = get(api, "/x-nmos/node/v1.3/senders/").unwrap();
     let senders: Value = serde_json::from_str(&senders).unwrap();
     let sender = senders[0]["id"].as_str().unwrap();
@@ -375,49 +372,12 @@ fn a_singleton_registers_and_heartbeats(reg: &Reg, name: &str) {
     reg.none_deleted();
 }
 
-/// Each engine but `skip` that exited is started again; then the Node is
-/// registered.
-fn present(reg: &Reg, id: &str, set: &Set, engines: &mut Engines, skip: Option<usize>, poll: u32) {
-    for k in 0..engines.0.len() {
-        if Some(k) == skip {
-            continue;
-        }
-        let Some(status) = engines.0[k].0.try_wait().unwrap() else {
-            continue;
-        };
-        let said: Vec<String> = engines.0[k].1.iter().collect();
-        restart(reg, set, engines, k, status, &said);
-    }
+/// The Node is registered at `poll`.
+fn present(reg: &Reg, id: &str, poll: u32) {
     assert!(
         registered(reg, id).is_some(),
         "the Node gone at poll {poll}"
     );
-}
-
-/// Starts engine `k` again, as a StatefulSet does, after it exited past
-/// its catch-up budget, as a stalled host makes it. That happens once
-/// per case at most; any other exit fails the case.
-fn restart(
-    reg: &Reg,
-    set: &Set,
-    engines: &mut Engines,
-    k: usize,
-    status: ExitStatus,
-    said: &[String],
-) {
-    let last = said.last().map_or("", String::as_str);
-    let stalled = status.code() == Some(1) && last.contains("beyond the catch-up budget");
-    assert!(stalled, "engine {k} exited {status}: {said:#?}");
-    reg.restarts.set(reg.restarts.get() + 1);
-    assert_eq!(reg.restarts.get(), 1, "engine {k} stalled again: {last}");
-    eprintln!("engine {k} started again: {last}");
-    let mut again = set.engines[k]
-        .command()
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let said = lines(&mut again);
-    engines.0[k] = (again, said);
 }
 
 // Every engine serves the same documents, naming the registrar. The Node
@@ -439,20 +399,26 @@ fn a_set_keeps_its_node_through_a_roll_and_a_kill_and_deletes_it_on_a_stop(reg: 
     for roll in [true, false] {
         // The pods run revision tc-1 of tc-2: a SIGTERM is a roll.
         let set = set(format!("{name}-{roll}"), 3, "tc-2");
-        let (mut engines, _) = set.start();
+        let mut run = Restarting::new(&set);
         let apis: Vec<String> = set
             .engines
             .iter()
             .map(|b| env(b, "MFDK_NMOS_LISTEN").to_owned())
             .collect();
         within(30, "the same documents on every engine", || {
+            run.tend();
             let first = documents(&apis[0]);
             first.is_some() && apis[1..].iter().all(|a| documents(a) == first)
         });
-        let id = self_id(&apis[0]);
-        within(30, "the Node registered", || registered(reg, &id).is_some());
+        let id = self_id(&apis[0], || run.tend());
+        within(30, "the Node registered", || {
+            run.tend();
+            registered(reg, &id).is_some()
+        });
+        // An engine started again is back before the case goes on.
+        run.join_and_commit_alike(&[], 0);
         let first = registrar(reg, &id).unwrap();
-        let (child, _) = &mut engines.0[first];
+        let (child, _) = &mut run.engines.0[first];
         if roll {
             sigterm(child);
         } else {
@@ -460,21 +426,22 @@ fn a_set_keeps_its_node_through_a_roll_and_a_kill_and_deletes_it_on_a_stop(reg: 
         }
         let mut moved = None;
         for poll in 0..300 {
-            present(reg, &id, &set, &mut engines, Some(first), poll);
+            run.tend_but(first);
+            present(reg, &id, poll);
             moved = moved.or(registrar(reg, &id).filter(|&k| k != first));
-            if moved.is_some() && engines.0[first].0.try_wait().unwrap().is_some() {
+            if moved.is_some() && run.engines.0[first].0.try_wait().unwrap().is_some() {
                 break;
             }
             thread::sleep(Duration::from_secs(1));
         }
         assert!(moved.is_some(), "the registrar stayed engine {first}");
         if roll {
-            let left = engines.0[first].0.wait().unwrap();
-            assert_eq!(left.code(), Some(0), "engine {first} departed {left}");
+            run.ended(first, Duration::from_secs(1));
         }
         // Past the registry's expiry, the successor keeps it registered.
         for poll in 0..15 {
-            present(reg, &id, &set, &mut engines, Some(first), poll);
+            run.tend_but(first);
+            present(reg, &id, poll);
             thread::sleep(Duration::from_secs(1));
         }
         reg.steady(&id);
@@ -484,15 +451,15 @@ fn a_set_keeps_its_node_through_a_roll_and_a_kill_and_deletes_it_on_a_stop(reg: 
 
     // A stop of the whole set: the API reads zero replicas.
     let stopped = set(format!("{name}-stop"), 0, "tc-1");
-    let (mut engines, _) = stopped.start();
-    let id = self_id(env(&stopped.engines[0], "MFDK_NMOS_LISTEN"));
-    within(30, "the Node registered", || registered(reg, &id).is_some());
-    for (child, _) in &engines.0 {
-        sigterm(child);
-    }
-    for (child, _) in &mut engines.0 {
-        assert_eq!(wait(child, Duration::from_secs(300)), Some(0));
-    }
+    let mut run = Restarting::new(&stopped);
+    let id = self_id(env(&stopped.engines[0], "MFDK_NMOS_LISTEN"), || run.tend());
+    within(30, "the Node registered", || {
+        run.tend();
+        registered(reg, &id).is_some()
+    });
+    // An engine started again is back before the case goes on.
+    run.join_and_commit_alike(&[], 0);
+    run.end_within(Duration::from_secs(300));
     within(10, "the Node deleted", || gone(reg, &id));
     reg.deleted();
     // Nothing registers it again.
@@ -516,14 +483,20 @@ fn a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(reg: &Reg, name
         b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
     }
     let witness = set.witness(&runtime);
-    let (mut engines, _) = set.start();
-    let id = self_id(env(&set.engines[0], "MFDK_NMOS_LISTEN"));
-    within(30, "the Node registered", || registered(reg, &id).is_some());
+    let mut run = Restarting::new(&set);
+    let id = self_id(env(&set.engines[0], "MFDK_NMOS_LISTEN"), || run.tend());
+    within(30, "the Node registered", || {
+        run.tend();
+        registered(reg, &id).is_some()
+    });
+    // An engine started again is back before the case goes on.
+    run.join_and_commit_alike(&[], 0);
     let leads = || witness.raft.metrics().borrow().state == ServerState::Leader;
     // An election the witness calls fails while an engine holds an entry
     // it lacks; it calls one again until it leads.
     let mut led = false;
     for _ in 0..10 {
+        run.tend();
         runtime.block_on(witness.raft.trigger().elect()).unwrap();
         for _ in 0..100 {
             led |= leads();
@@ -547,13 +520,15 @@ fn a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(reg: &Reg, name
             back = true;
             break;
         }
-        present(reg, &id, &set, &mut engines, None, poll);
+        run.tend();
+        present(reg, &id, poll);
         thread::sleep(Duration::from_secs(1));
     }
     assert!(back, "the witness kept leading");
     // The engine keeps it registered past the registry's expiry.
     for poll in 0..40 {
-        present(reg, &id, &set, &mut engines, None, poll);
+        run.tend();
+        present(reg, &id, poll);
         thread::sleep(Duration::from_secs(1));
     }
     reg.steady(&id);
@@ -584,7 +559,9 @@ fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
         b.set("MFDK_API_LISTEN", "127.0.0.1:0");
         b.set("MFDK_AUTH_MODE", "off");
     }
-    let (mut engines, said) = set.start();
+    let mut run = Restarting::new(&set);
+    run.join_and_commit_alike(&[], 0);
+    let (mut engines, said) = (run.engines, run.said);
     let apis: Vec<String> = set
         .engines
         .iter()
@@ -651,6 +628,7 @@ fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
         assert_eq!(sender["subscription"]["active"], false, "engine {k}");
         let ops = said[k as usize]
             .lines()
+            .rev()
             .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
             .unwrap();
         let page: Value = serde_json::from_str(&ops_get(ops, "/delivering")).unwrap();
@@ -789,7 +767,8 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     let api = free.local_addr().unwrap().to_string();
     drop(free);
     set.engines[0].set("MFDK_API_LISTEN", &api);
-    let (_engines, said) = set.start();
+    let mut run = Restarting::new(&set);
+    run.join_and_commit_alike(&[], 0);
     let nmos = |k: usize| env(&set.engines[k], "MFDK_NMOS_LISTEN").to_owned();
     let (mut a, mut b) = (ncp(&nmos(0)), ncp(&nmos(1)));
     let members = |ws: &mut _| call(ws, 1, (2, 1), json!({"recurse": true}))["value"].clone();
@@ -842,10 +821,14 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     // The upgrade completes and the stream is refused on it.
     let _streams = [view("other"), view("held")];
     let sum = |series: &str| -> f64 {
-        let ops = said.iter().flat_map(|s| s.lines());
-        ops.filter_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        // An engine started again says it once more.
+        let ops = |s: &String| {
+            let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
+            s.lines().filter_map(line).next_back()
+        };
+        (run.said.iter().filter_map(ops))
             .map(|addr| {
-                let text = process::ops_get(addr, "/metrics");
+                let text = process::ops_get(&addr, "/metrics");
                 let line = text
                     .lines()
                     .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '));
