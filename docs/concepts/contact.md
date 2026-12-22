@@ -146,17 +146,20 @@ entry, or reach the `unlisted_min` of a voter not held silent.
 A change of w or g in the log applies from its apply point, once the
 voter stores it and holds it in time. Each entry is judged under the
 timing in force at its own apply point and index; an entry after a
-change, in apply point and then index, under the new values. The change
-itself is held in time only by the earlier of its deadlines under the
-values before it and after it, whichever way it moves them: judged under
-the later one, a voter learning it between the two could take it after
-reducing a tick at its apply point without it.
+change, in apply point and then index, under the new values. While a
+change is not settled, an entry is held in time only by the earlier of
+its deadlines before and after that change, and so is the change itself.
+Under the later one, a voter could hold an entry in time that its reducer
+had already read the tick without, or that a peer on the other values
+fenced the tick without.
 
 A change held unresolved stands once the leader decides it. The voter
 then takes it from its apply point on, so no voter keeps the old values
-while its peers run the new ones. It judges again the entries it held in
-time under the old values: one whose commit it knew too late under the
-new ones becomes unresolved.
+while its peers run the new ones. Where that lowers the guard, an entry
+whose old deadline had passed by then keeps it, since the reducer has
+read its tick. No entry is judged again: one logged after the change was
+held by the earlier deadline from the start, and every voter that took
+the change stores each one logged before it.
 
 ## Measured w
 

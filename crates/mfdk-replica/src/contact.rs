@@ -110,9 +110,6 @@ pub struct Known {
     pub stored: bool,
     /// The timing the entry changes to, from its apply point.
     pub raise: Option<Timing>,
-    /// When this replica's log committed it, on its own clock; its
-    /// slack was queued for the reports then.
-    pub committed_ns: Option<u64>,
     /// Whether it was restored at a restart with its apply point passed:
     /// it is awaited until its commit is known, past its deadline too.
     pub restored: bool,
@@ -261,6 +258,9 @@ pub struct Contact {
     own: Own,
     /// The timing in force from each (apply point, log index), in order.
     timings: Vec<((u64, u64), Timing)>,
+    /// The (apply point, log index) keys whose ticks the reducer may have
+    /// read before a lowering took effect there, and the guard until then.
+    lowered: Vec<(std::ops::Range<(u64, u64)>, u64)>,
     config: Config,
     learners: Ids,
     /// How the newest configuration names each addressee's slot, by the
@@ -410,6 +410,7 @@ impl Contact {
                 ..Own::default()
             },
             timings,
+            lowered: Vec::new(),
             config: Config::default(),
             learners: Ids::new(),
             names: Fixed::new(),
@@ -1611,17 +1612,30 @@ impl Contact {
         })
     }
 
-    /// An entry's apply deadline: its apply point less the guard in force
-    /// there. A change of timing is held only by the earlier of its
-    /// deadlines under the values before it and after it, whichever way it
-    /// moves them.
-    fn deadline(&self, k: &Known) -> u64 {
-        let key = (k.apply_ns, k.log_id.index);
-        let before = self.timings[self.timings.partition_point(|(t, _)| *t < key).max(1) - 1]
-            .1
-            .guard();
-        let guard = k.raise.map_or(before, |t| before.max(t.guard()));
+    /// The guard of an entry at `key` once every change of timing this
+    /// voter knows is settled: the one in force there, or the one before a
+    /// lowering that settled past the entry's deadline.
+    fn guard_at(&self, key: (u64, u64)) -> u64 {
+        let i = self.timings.partition_point(|(t, _)| *t < key).max(1) - 1;
+        let lowered = self.lowered.iter().filter(|(keys, _)| keys.contains(&key));
+        lowered.fold(self.timings[i].1.guard(), |g, (_, old)| g.max(*old))
+    }
+
+    /// The apply deadline of `k`: its apply point less its guard. While a
+    /// change of timing is not settled, an entry is held in time only by
+    /// the earlier of its deadlines before and after that change: this
+    /// voter reads the entry under one of the two, its peers may under the
+    /// other. `unsettled` is the largest guard of the unsettled changes
+    /// before `k`; a change is one itself.
+    fn deadline_under(&self, k: &Known, unsettled: u64) -> u64 {
+        let own = k.raise.map_or(0, |t| t.guard());
+        let guard = self.guard_at(place(k)).max(unsettled).max(own);
         k.apply_ns.saturating_sub(guard)
+    }
+
+    fn deadline(&self, k: &Known) -> u64 {
+        let before = self.known.iter().take_while(|c| place(c) < place(k));
+        self.deadline_under(k, before.fold(0, |g, c| g.max(unsettled(c))))
     }
 
     /// Every awaited entry whose apply deadline is not after `now` becomes
@@ -1630,13 +1644,15 @@ impl Contact {
     /// so knowledge taken at `now` never counts as taken before a deadline
     /// at or before `now`.
     fn expire(&mut self, now: u64) {
+        let mut before = 0;
         for i in 0..self.known.len() {
             let k = self.known[i];
             let awaited = k.held == Held::Awaited && !k.restored;
             let unbuilt = k.held == Held::InTime && self.building.contains(&k.log_id.index);
-            if (awaited || unbuilt) && now >= self.deadline(&k) {
+            if (awaited || unbuilt) && now >= self.deadline_under(&k, before) {
                 self.known[i].held = Held::Unresolved;
             }
+            before = before.max(unsettled(&k));
         }
     }
 
@@ -1658,7 +1674,6 @@ impl Contact {
             held: Held::Awaited,
             stored: false,
             raise: None,
-            committed_ns: None,
             restored: false,
         };
         if now >= self.deadline(&k) {
@@ -1672,12 +1687,13 @@ impl Contact {
         i
     }
 
-    /// The commit of known entry `i` is known at `now`. The first time, its
-    /// slack, the apply deadline less `now`, is queued for the reports. A
-    /// restored entry is held in time only while this voter has processed
-    /// no tick since the restart: a tick computed before its commit was
-    /// known lacks it.
+    /// This voter's log committed known entry `i` at `now`. Its slack, the
+    /// apply deadline less `now`, is queued for the reports. A restored
+    /// entry is held in time only while this voter has processed no tick
+    /// since the restart: a tick computed before its commit was known lacks
+    /// it.
     fn committed_at(&mut self, i: usize, now: u64) {
+        let deadline = self.deadline(&self.known[i]);
         let k = &mut self.known[i];
         if k.held == Held::Awaited {
             k.held = if k.restored && self.own.processed.is_some() {
@@ -1686,19 +1702,15 @@ impl Contact {
                 Held::InTime
             };
         }
-        if self.known[i].committed_ns.is_none() {
-            self.known[i].committed_ns = Some(now);
-            let k = self.known[i];
-            let slack = self.deadline(&k) as i128 - now as i128;
-            self.slack(Slack {
-                log_index: k.log_id.index,
-                slack_ns: slack.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
-                stamp_ns: k.apply_ns,
-            });
-        }
-        let id = self.known[i].log_id;
-        self.settle(id);
-        self.take_raise(id);
+        let k = *k;
+        let slack = i128::from(deadline) - i128::from(now);
+        self.slack(Slack {
+            log_index: k.log_id.index,
+            slack_ns: slack.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+            stamp_ns: k.apply_ns,
+        });
+        self.settle(k.log_id);
+        self.take_raise(k.log_id, now);
     }
 
     /// Drops every other entry known at the index of `id`, which commits
@@ -1709,43 +1721,47 @@ impl Contact {
     }
 
     /// A raise applies once this replica holds it in time and stores it.
-    fn take_raise(&mut self, id: LogId<NodeId>) {
+    fn take_raise(&mut self, id: LogId<NodeId>, now: u64) {
         let Some(k) = self.known.iter().find(|k| k.log_id == id) else {
             return;
         };
         if let (Held::InTime, true, Some(t)) = (k.held, k.stored, k.raise) {
-            self.insert_timing((k.apply_ns, id.index), t);
+            self.insert_timing((k.apply_ns, id.index), t, now);
         }
     }
 
-    fn insert_timing(&mut self, key: (u64, u64), t: Timing) {
+    /// The timing `t` settled at `now`, in force from `key` on. The reducer
+    /// has read every tick up to `now` plus the guard before it, so a
+    /// lower guard moves no deadline up to there.
+    fn insert_timing(&mut self, key: (u64, u64), t: Timing, now: u64) {
         let i = self.timings.partition_point(|(k, _)| *k < key);
-        if self.timings.get(i).is_none_or(|(k, _)| *k != key) {
-            self.timings.insert(i, (key, t));
+        if self.timings.get(i).is_some_and(|(k, _)| *k == key) {
+            return;
         }
+        let old = self.timing_at(key).guard();
+        let read = (now + old, u64::MAX);
+        let end = self
+            .timings
+            .get(i)
+            .map_or(read, |(next, _)| read.min(*next));
+        self.lowered.retain(|(keys, _)| keys.end.0 > now);
+        if t.guard() < old && key < end {
+            self.lowered.push((key..end, old));
+        }
+        self.timings.insert(i, (key, t));
     }
 
     /// The leader decided the entry at `index`. A change of timing always
     /// stands, so a voter that held it unresolved takes it now: with
     /// another w or g than its peers it could commit a tick without an
-    /// entry they hold in time, or with one they fenced it without. The
-    /// entries after it that this voter judged under the old values are
-    /// judged again: one whose commit it knew too late under the new ones
-    /// is unresolved.
-    fn take_decided(&mut self, index: u64) {
+    /// entry they hold in time, or with one they fenced it without. No
+    /// entry is judged again: one logged after the change was held by the
+    /// earlier deadline from the start, and every voter that took the
+    /// change stores each one logged before it.
+    fn take_decided(&mut self, index: u64, now: u64) {
         let decided = self.known.iter().find(|k| k.log_id.index == index);
-        let Some((key, t)) = decided.and_then(|k| Some(((k.apply_ns, index), k.raise?))) else {
-            return;
-        };
-        self.insert_timing(key, t);
-        self.known.append(&mut self.settled);
-        self.known.sort_unstable_by_key(place);
-        for i in 0..self.known.len() {
-            let k = self.known[i];
-            let late = k.committed_ns.is_some_and(|at| at >= self.deadline(&k));
-            if k.held == Held::InTime && !k.restored && late {
-                self.known[i].held = Held::Unresolved;
-            }
+        if let Some((k, t)) = decided.and_then(|k| Some((k, k.raise?))) {
+            self.insert_timing(place(k), t, now);
         }
     }
 
@@ -1762,7 +1778,7 @@ impl Contact {
         let i = self.learn(log_id, apply_ns, now);
         self.known[i].stored = true;
         self.known[i].raise = raise;
-        self.take_raise(log_id);
+        self.take_raise(log_id, now);
     }
 
     /// This voter's log committed an entry it stores.
@@ -1829,7 +1845,7 @@ impl Contact {
                 self.departure_in(entry.log_id, decoded.as_ref(), true);
                 match decoded.as_ref().map(|e| &e.body) {
                     Some(crate::entry::Body::Decide { index, .. }) => {
-                        self.take_decided(*index);
+                        self.take_decided(*index, now);
                         self.known.retain(|k| k.log_id.index != *index);
                         self.settled.retain(|k| k.log_id.index != *index);
                     }
@@ -2346,10 +2362,11 @@ impl Contact {
     /// unlisted; 0 when none does. Replicas that hold the same entries unresolved
     /// compute the same digest.
     pub fn unresolved_digest(&self, t: u64, now: u64) -> u64 {
-        let mut digest = 0;
+        let (mut digest, mut before) = (0, 0);
         for k in &self.known {
-            let late =
-                k.held == Held::Unresolved || k.held == Held::Awaited && now >= self.deadline(k);
+            let late = k.held == Held::Unresolved
+                || k.held == Held::Awaited && now >= self.deadline_under(k, before);
+            before = before.max(unsettled(k));
             if late && k.apply_ns <= t {
                 digest = mix(digest, k.log_id.index);
             }
@@ -3273,6 +3290,15 @@ impl Contact {
             send(to, out);
         }
         self.slack.clear();
+    }
+}
+
+/// The guard `k` changes to while it is a change of timing not settled,
+/// else 0.
+fn unsettled(k: &Known) -> u64 {
+    match k.raise {
+        Some(t) if k.held != Held::InTime => t.guard(),
+        _ => 0,
     }
 }
 

@@ -1094,25 +1094,20 @@ fn a_change_learned_late_takes_effect_once_its_decision_commits() {
     }
 }
 
-// Between the raise and its decision an entry after it is judged under
-// the old guard. One whose commit was known only after its deadline under
-// the new guard, 176 ms of 200, is unresolved once the raise stands; one
-// known before it stays in time, also when its tick was decided meanwhile.
+// Until the raise is decided, an entry logged after it is held in time only
+// by its deadline under the raise, 176 ms of 200. The decision changes
+// nothing for it, also when its tick was decided meanwhile.
 #[test]
-fn an_entry_after_a_change_learned_late_is_judged_again_under_it() {
+fn an_entry_after_a_change_learned_late_is_judged_by_the_earlier_deadline() {
     let raised = Timing { w: 12 * MS, ..T };
     for (known, held_as) in [(176 * MS - 1, Held::InTime), (176 * MS, Held::Unresolved)] {
-        for applied in [false, true] {
-            let mut c = mesh(2).remove(0);
-            c.committed(id(1, 7), A, Some(raised), 90 * MS);
-            c.committed(id(1, 8), 2 * A, None, known);
-            assert_eq!(held(&c, id(1, 8)), Some(Held::InTime));
-            if applied {
-                c.forget_through(2 * A, 2 * A);
-            }
-            c.follow(Change::Committed(&decided(9, 7)), 2 * A);
-            assert_eq!(held(&c, id(1, 8)), Some(held_as), "{known} {applied}");
-        }
+        let mut c = mesh(2).remove(0);
+        c.committed(id(1, 7), A, Some(raised), 90 * MS);
+        c.committed(id(1, 8), 2 * A, None, known);
+        assert_eq!(held(&c, id(1, 8)), Some(held_as), "{known}");
+        c.follow(Change::Committed(&decided(9, 7)), 2 * A);
+        assert_eq!(held(&c, id(1, 8)), Some(held_as), "{known}");
+        assert!(!c.diverged());
     }
 }
 
@@ -1209,6 +1204,64 @@ fn a_voter_that_learned_a_change_late_never_commits_other_content() {
             1 => assert_eq!(without, Some(Decision::Committed)),
             _ => assert_eq!(with, Some(Decision::Committed)),
         }
+    }
+}
+
+// 2 learned the raise at 1100 ms late, so it holds entry 9, at 1200 ms, by
+// its deadline under the raise, as 1 does: unresolved on both, applied by
+// neither. 3 is silent. Both commit the tick through without 9, whenever
+// the decision on the raise commits, and neither diverges.
+#[test]
+fn an_entry_after_an_undecided_change_is_applied_by_no_voter_that_knew_it_late() {
+    use crate::withhold::{Computed, Decision, step};
+    let raised = Timing { w: 12 * MS, ..T };
+    let (change, at) = (START + A, START + 2 * A);
+    let nine = id(1, 9);
+    for decided_at in [at - 20 * MS, at - 20 * MS - 1] {
+        let mut cs = mesh(3);
+        for (i, c) in cs.iter_mut().enumerate() {
+            let known = if i == 1 { change } else { START };
+            c.committed(id(1, 7), change, Some(raised), known);
+        }
+        let apart = [(3, 1), (3, 2)];
+        rounds(&mut cs, at - 80 * MS, at - 22 * MS, &apart);
+        cs[0].committed(nine, at, None, at - 22 * MS);
+        cs[1].committed(nine, at, None, at - 22 * MS);
+        assert_eq!(held(&cs[0], nine), Some(Held::Unresolved));
+        assert_eq!(held(&cs[1], nine), Some(Held::Unresolved));
+        cs[1].follow(Change::Committed(&decided(10, 7)), decided_at);
+        assert_eq!(held(&cs[1], nine), Some(Held::Unresolved));
+        assert!(!cs[1].diverged(), "{decided_at}");
+        let tick = Tick {
+            output: 0,
+            index: 0,
+            start: at,
+            end: at + 20 * MS,
+            due: at + 30 * MS,
+        };
+        let mut done = [None, None];
+        for now in (at - 18 * MS..at + 60 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &apart);
+            for (c, done) in cs.iter_mut().zip(&mut done) {
+                let computed = Computed {
+                    tick,
+                    k: 0,
+                    digest: 0,
+                    may_commit_through: true,
+                    rank: 0,
+                    halted: false,
+                    diverged: false,
+                    clock_verified: true,
+                    unit: None,
+                    boundary: at,
+                };
+                if done.is_none() {
+                    *done = step(c, &computed, now);
+                }
+            }
+        }
+        let through = |d: &Option<Decision>| matches!(d, Some(Decision::Through(_)));
+        assert!(done.iter().all(through), "{done:?}");
     }
 }
 
@@ -3399,3 +3452,5 @@ fn a_witness_forgets_what_every_voter_committed() {
     wake(&mut cs[0], A + 2 * MS);
     assert_eq!((cs[0].known().len(), cs[0].settled.len()), (0, 0));
 }
+
+mod late_change;
