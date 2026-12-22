@@ -34,7 +34,7 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Restarting, Set, lines, ops_code, ops_get, ops_read, wait, wait_for};
+use process::{Booking, Restarting, Set, lines, ops_code, ops_read, wait, wait_for};
 
 /// The status and body of a GET of `path` at `addr`, `None` when
 /// nothing answers.
@@ -549,19 +549,35 @@ fn activated(doc: &Value, mxl: &Mxl<'_>) -> u64 {
 // first. The Node says so, the engines stay ready, the killed one turns
 // ready again with nothing written, and all write from the tick the
 // activation names once it is switched on again.
+//
+// With one engine killed, both survivors make the majority. One that a
+// stalled host ends past its catch-up budget takes the other's majority
+// with it: its own Node API is gone, and the other withholds its ticks and
+// turns unready after T_unready, as it has to. Such an attempt proves
+// nothing of the deactivation, so the case starts over on a new set, three
+// attempts at most; with both survivors running every check stands.
 #[test]
 #[ignore = "needs the domain runtime"]
 fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
+    let attempts = 3;
+    assert!(
+        (0..attempts).any(deactivated_at_one_tick),
+        "a survivor ended past its catch-up budget in each of {attempts} attempts"
+    );
+}
+
+/// One attempt of the case above on a set of its own: `false` once a
+/// survivor ended past its catch-up budget, and a panic on any other exit
+/// and on each check that fails.
+fn deactivated_at_one_tick(attempt: usize) -> bool {
     let reg = fake();
-    let mut set = Set::new("nmos-is05", 3, false);
+    let mut set = Set::new(&format!("nmos-is05-{attempt}"), 3, false);
     for b in &mut set.engines {
         b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
         b.set("MFDK_API_LISTEN", "127.0.0.1:0");
         b.set("MFDK_AUTH_MODE", "off");
     }
-    let mut run = Restarting::new(&set);
-    run.join_and_commit_alike(&[], 0);
-    let (mut engines, said) = (run.engines, run.said);
+    let mut run = Restarting::new(&set).resyncs();
     let apis: Vec<String> = set
         .engines
         .iter()
@@ -576,8 +592,11 @@ fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
             .filter(|s| s[0]["id"].is_string())
     };
     within(30, "a sender on every engine", || {
+        run.tend();
         apis.iter().all(|a| senders(a).is_some())
     });
+    // An engine started again is back before the case goes on.
+    run.join_and_commit_alike(&[], 0);
     let sender = senders(&apis[0]).unwrap()[0].clone();
     assert_eq!(sender["subscription"]["active"], true, "{sender}");
     let id = sender["id"].as_str().unwrap();
@@ -592,24 +611,61 @@ fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
         r#"{"master_enable":false,"activation":{"mode":"activate_scheduled_relative","requested_time":"15:0"}}"#,
     );
     assert_eq!(status, 202, "{off}");
-    engines.0[1].0.kill().unwrap();
-    engines.0[1].0.wait().unwrap();
+    run.engines.0[1].0.kill().unwrap();
+    run.engines.0[1].0.wait().unwrap();
+    let before = run.exits.len();
+    // Whether a survivor ended since engine 1 was killed, which only its
+    // catch-up budget may do: none diverges.
+    let spoiled = |run: &Restarting<'_>| {
+        let mut survivors = run.exits[before..].iter().filter(|&&(k, _)| k != 1);
+        let ended = survivors.clone().next().is_some();
+        assert!(
+            survivors.all(|&(_, code)| code == Some(1)),
+            "a survivor left to resync: {:?}",
+            run.exits
+        );
+        if ended {
+            eprintln!(
+                "attempt {attempt} spoiled by a stall: exits {:?}",
+                run.exits
+            );
+        }
+        ended
+    };
 
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
     let (mxl, rate) = (Mxl::new(&libmxl), Rate::new(50, 1).unwrap());
     let survivors = [0, 2];
-    let readers = survivors.map(|k| {
-        let member = member_flow_id(FLOW, k);
-        domain.reader(&member, Format::Data, rate).unwrap()
+    // A survivor that ended took its member flow with it.
+    let mut opened = None;
+    within(10, "a member flow of each survivor", || {
+        run.tend_but(1);
+        if spoiled(&run) {
+            return true;
+        }
+        let reader = |k| domain.reader(&member_flow_id(FLOW, k), Format::Data, rate);
+        opened = reader(survivors[0]).ok().zip(reader(survivors[1]).ok());
+        opened.is_some()
     });
+    let Some((first, second)) = opened else {
+        return false;
+    };
+    let readers = [first, second];
     // The ticks each survivor committed, read well within the 280 ms the
     // ring holds, until `done`.
     let mut wrote = survivors.map(|_| BTreeSet::new());
-    let mut watch = |done: &dyn Fn(&[BTreeSet<u64>; 2]) -> bool| {
+    // `false` once a survivor ended.
+    let mut watch = |run: &mut Restarting<'_>,
+                     tend: fn(&mut Restarting<'_>),
+                     done: &dyn Fn(&[BTreeSet<u64>; 2]) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !done(&wrote) {
+            tend(run);
+            if spoiled(run) {
+                return false;
+            }
             assert!(Instant::now() < deadline, "committed {wrote:?}");
             for (r, wrote) in readers.iter().zip(&mut wrote) {
                 let head = r.head().unwrap();
@@ -617,49 +673,52 @@ fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
             }
             thread::sleep(Duration::from_millis(10));
         }
+        true
     };
     let from = activated(&off, &mxl);
     let past = |ticks: u64| mxl.first_index_from(rate, mxl.now()) >= from + ticks;
     assert!(!past(0), "the activation passed before the ring was read");
-    watch(&|_| past(100));
+    if !watch(&mut run, |r| r.tend_but(1), &|_| past(100)) {
+        return false;
+    }
 
-    for k in survivors {
-        let sender = &senders(&apis[k as usize]).unwrap()[0];
+    let listener = |said: &str| -> Option<String> {
+        let addr = |l: &str| Some(l.strip_prefix("mfdk: ops listener on ")?.to_owned());
+        said.lines().rev().find_map(addr)
+    };
+    let answers = survivors.map(|k| {
+        let ops = listener(&run.said[k as usize]).unwrap();
+        let page = ops_read(&ops, "/delivering");
+        (senders(&apis[k as usize]), page, ops_code(&ops, "/readyz"))
+    });
+    // Read before the answers are judged: one that ended gave none.
+    run.tend_but(1);
+    if spoiled(&run) {
+        return false;
+    }
+    for (k, (sender, page, ready)) in survivors.iter().zip(answers) {
+        let sender = &sender.unwrap()[0];
         assert_eq!(sender["subscription"]["active"], false, "engine {k}");
-        let ops = said[k as usize]
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
-            .unwrap();
-        let page: Value = serde_json::from_str(&ops_get(ops, "/delivering")).unwrap();
+        let page: Value = serde_json::from_str(&page.unwrap()).unwrap();
         assert_eq!(page["outputs"][0]["disabled"], true, "{page}");
-        assert_eq!(ops_code(ops, "/readyz"), Some(200), "engine {k}");
+        assert_eq!(ready, Some(200), "engine {k}");
     }
     // Started again until it is ready: a stalled host can end a start past
-    // its catch-up budget.
+    // its catch-up budget, and an engine that decides ticks before its log
+    // holds the leader's decision on the deactivation diverges and resyncs.
+    let mut child = (set.engines[1].command().stdout(Stdio::piped()))
+        .spawn()
+        .unwrap();
+    let out = lines(&mut child);
+    run.engines.0[1] = (child, out);
+    run.said[1].clear();
     let ready_by = Instant::now() + Duration::from_secs(120);
-    'start: loop {
-        let mut child = set.engines[1]
-            .command()
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let said = lines(&mut child);
-        engines.0[1] = (child, said);
-        let mut ops = None;
-        while engines.0[1].0.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < ready_by, "engine 1 not ready while off");
-            for line in engines.0[1].1.try_iter() {
-                let addr = line.strip_prefix("mfdk: ops listener on ");
-                ops = addr.map(str::to_owned).or(ops);
-            }
-            if ops
-                .as_ref()
-                .is_some_and(|a| ops_code(a, "/readyz") == Some(200))
-            {
-                break 'start;
-            }
-            thread::sleep(Duration::from_millis(100));
+    while listener(&run.said[1]).is_none_or(|a| ops_code(&a, "/readyz") != Some(200)) {
+        assert!(Instant::now() < ready_by, "engine 1 not ready while off");
+        thread::sleep(Duration::from_millis(100));
+        run.tend();
+        if spoiled(&run) {
+            return false;
         }
     }
     let (status, on) = patch(
@@ -668,7 +727,10 @@ fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
     );
     assert_eq!(status, 200, "{on}");
     let to = activated(&on, &mxl);
-    watch(&|wrote| wrote.iter().all(|w| w.range(to..).count() >= 25));
+    let on_air = |wrote: &[BTreeSet<u64>; 2]| wrote.iter().all(|w| w.range(to..).count() >= 25);
+    if !watch(&mut run, |r| r.tend(), &on_air) {
+        return false;
+    }
     for (k, wrote) in survivors.iter().zip(&wrote) {
         // A stalled host withholds ticks, but not a quarter second of them.
         assert!(wrote.range(from - 12..from).count() > 0, "engine {k}");
@@ -677,12 +739,14 @@ fn a_scheduled_deactivation_silences_every_engine_at_one_tick() {
         assert!(wrote.range(to..to + 12).count() > 0, "engine {k}");
     }
     within(30, "engine 1 writing again", || {
+        run.tend();
         let r = domain.reader(&member_flow_id(FLOW, 1), Format::Data, rate);
         r.is_ok_and(|r| {
             let head = r.head().unwrap();
             head >= to && (head.saturating_sub(5)..=head).any(|k| r.grain(k).is_ok())
         })
     });
+    true
 }
 
 // A connection names the domain's id: without it the engine writes and
