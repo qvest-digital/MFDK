@@ -243,6 +243,9 @@ fn random(seed: u64) -> Case {
         case.cuts
             .push(cut(from, to, r.range(200, 900), r.range(4, 120)));
     }
+    // In half the runs the state shows in the output only late, as that of a
+    // function whose output does not depend on all of it.
+    case.hidden_ms = 3_500 * (seed >> 2 & 1);
     for of in 0..6 {
         let at = 200 + of as u64 * 120 + r.range(0, 60);
         let apply = at + r.range(30, 90);
@@ -336,6 +339,53 @@ fn randoms(seeds: std::ops::Range<u64>, most: usize) {
     let runs = contradicted.len();
     assert!(runs <= most, "{runs} > {most}: seeds {contradicted:?}");
     assert!(decisions > 0 && later > 0 && diverged > 0 && witness > 0);
+}
+
+// A leader holds commands back past their apply point, and its snapshot is
+// installed before it decides them: they stand, since another engine applied
+// them. The installed voter lacks them as the leader does and withholds;
+// what it lacks shows in its output only late.
+#[test]
+fn a_snapshot_of_a_leader_that_holds_a_command_back_splits_no_tick() {
+    let mut case = random(10_173);
+    case.hidden_ms = 3_500;
+    safe(&case);
+}
+
+// One command commits late on every engine, and the decision that restamps
+// it commits past the new apply point on the leader and on 2. 2 installs
+// the leader's snapshot within 2 ms of that commit, while commands
+// for later ticks are pending; what it lacks shows in its output only late.
+#[test]
+fn a_snapshot_taken_right_after_a_late_restamp_splits_no_tick() {
+    let mut decisions = 0;
+    for from in [1_994, 2_003] {
+        for (end, after) in [(2_170, 0), (2_170, 1), (2_210, 1), (2_210, 2)] {
+            for seed in 0..2 {
+                let mut case = quiet(seed, (50, 1));
+                case.stamps = vec![
+                    (1_900, 2_180),
+                    (1_902, 2_200),
+                    (1_904, 2_220),
+                    (1_906, 2_240),
+                    (1_990, 2_000),
+                ];
+                case.stalls = vec![
+                    stall(0, Part::Commit, from, end - from),
+                    stall(2, Part::Commit, from, end + 40 - from),
+                ];
+                case.install = Some(Install {
+                    voter: 2,
+                    at_ms: end + after,
+                    len: 0,
+                });
+                case.hidden_ms = 3_500;
+                case.run_ms = 4_500;
+                decisions += safe(&case).decisions;
+            }
+        }
+    }
+    assert!(decisions > 0);
 }
 
 #[test]

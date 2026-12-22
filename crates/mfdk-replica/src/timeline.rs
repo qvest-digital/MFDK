@@ -153,6 +153,13 @@ pub struct Commands {
     kept: Vec<Kept>,
     /// The fault that awaits the leader's verdict.
     fault: Option<Halt>,
+    /// The pending entries decided to stand: none is held back again, also
+    /// while the contact core has yet to hear of the decision.
+    stands: BTreeSet<u64>,
+    /// The entries the replica of the snapshot installed held back: each
+    /// stays so until the leader decides it, as one that stands or by
+    /// taking it off its slot.
+    taken_over: BTreeSet<u64>,
     /// The commands `reduce` faulted on, held back until a verdict.
     held: BTreeSet<Slot>,
     /// Processing halts from the first tick boundary, and retries from the
@@ -641,6 +648,8 @@ impl Commands {
             kept: Vec::new(),
             fault: None,
             held: BTreeSet::new(),
+            stands: BTreeSet::new(),
+            taken_over: BTreeSet::new(),
             halt: None,
             hold: None,
             processed: 0,
@@ -709,6 +718,8 @@ impl Commands {
         unresolved: impl Fn(u64) -> bool,
     ) -> Vec<(Slot, Envelope)> {
         self.cancel();
+        let unresolved =
+            |i: u64| !self.stands.contains(&i) && (unresolved(i) || self.taken_over.contains(&i));
         let through = match &self.hold {
             Some(h) if h.from <= through && through < h.until => through.min(self.through),
             _ => through,
@@ -732,8 +743,13 @@ impl Commands {
             .collect();
         let later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
         let (mut due, mut expired) = (Vec::new(), Vec::new());
+        let mut held_back = BTreeMap::new();
         for (slot, envelope) in std::mem::replace(&mut self.pending, later) {
-            if unresolved(slot.1) || self.held.contains(&slot) || claimed.contains(&envelope.id) {
+            let late = unresolved(slot.1);
+            if late {
+                held_back.entry(slot.1).or_insert(slot.0);
+            }
+            if late || self.held.contains(&slot) || claimed.contains(&envelope.id) {
                 self.pending.insert(slot, envelope);
             } else if envelope.expires.is_some_and(|x| slot.0 > x) {
                 expired.push((slot, envelope));
@@ -741,6 +757,9 @@ impl Commands {
                 due.push((slot, envelope));
             }
         }
+        self.observed.held_back = held_back;
+        let pending: BTreeSet<u64> = self.pending.keys().map(|s| s.1).collect();
+        self.stands.retain(|i| pending.contains(i));
         // A cancel removes its target if that applies after it, else it is
         // too late.
         let mut cancels = Vec::new();
@@ -1242,6 +1261,7 @@ impl Commands {
             }
             return;
         }
+        self.observed.held_back.remove(&of);
         let slots: Vec<Slot> = self.pending_of(of).map(|(s, _)| *s).collect();
         let taken = verdicts.iter().enumerate().any(|(position, v)| {
             *v != Verdict::Stands && !slots.iter().any(|s| s.2 as usize == position)
@@ -1261,6 +1281,7 @@ impl Commands {
                         None => self.claimed(&slot, envelope.id),
                     };
                     self.diverge(slot.0 <= self.reached() && !sound);
+                    self.stands.insert(of);
                     continue;
                 }
                 Verdict::Restamp { apply_ns, count } => {
@@ -1288,9 +1309,21 @@ impl Commands {
                 self.diverge(missing);
             }
             if let Some(to) = to {
-                self.pending.insert(to, envelope);
+                self.place(to, envelope);
             }
         }
+    }
+
+    /// Puts a command on the timeline at the slot an entry gives it. Where
+    /// that entry committed past the slot's apply point, the command is
+    /// held back from now on, not only from the next take: a snapshot can
+    /// come first.
+    fn place(&mut self, slot: Slot, envelope: Envelope) {
+        if slot.0 <= self.reached() {
+            let back = &mut self.observed.held_back;
+            back.entry(slot.1).or_insert(slot.0);
+        }
+        self.pending.insert(slot, envelope);
     }
 
     /// Whether a pending cancel applying before `slot` takes out the
@@ -1686,7 +1719,7 @@ impl State for Commands {
                                 Err(code) => admitted = Admitted::Refused(code),
                             }
                         } else {
-                            self.pending.insert(slot, envelope);
+                            self.place(slot, envelope);
                         }
                     }
                     self.outcome((index, id, admitted));
@@ -1787,6 +1820,8 @@ impl State for Commands {
         self.kept.clear();
         self.fault = None;
         self.held.clear();
+        self.stands.clear();
+        self.taken_over = self.observed.held_back.keys().copied().collect();
         self.halt = None;
         self.hold = None;
         self.flight = None;
@@ -2437,6 +2472,98 @@ pub(crate) mod tests {
             c.apply(at(4), Some(&stands(3))).unwrap();
             assert!(c.diverged());
         }
+    }
+
+    // A snapshot holds a command its replica held back past its apply point.
+    // One that installs it holds the command back until the decision too: let
+    // stand, it diverges both, and dropped, neither.
+    #[test]
+    fn an_installed_snapshot_holds_back_what_its_replica_held_back() {
+        for (verdict, diverges) in [(Verdict::Stands, true), (Verdict::Void(Void::Late), false)] {
+            let mut donor = enabled();
+            let late = body(Body::Commands(vec![command(1, None, 2 * S)]));
+            donor.apply(at(2), Some(&late)).unwrap();
+            donor.advance(3 * S, |i| i == 2, |_| vec![1]);
+            let mut joined = enabled();
+            joined.install(&donor.encode(), None).unwrap();
+            assert_eq!(joined.observed().held_back, [(2, 2 * S)].into());
+            let due = joined.advance(4 * S, |_| false, |_| vec![1]);
+            assert!(due.is_empty(), "{due:?}");
+            let decide = body(Body::Decide {
+                index: 2,
+                verdicts: vec![verdict],
+            });
+            for c in [&mut donor, &mut joined] {
+                c.apply(at(3), Some(&decide)).unwrap();
+                assert_eq!(c.diverged(), diverges);
+                c.advance(5 * S, |_| false, |_| vec![1]);
+                assert!(c.pending.is_empty() && c.observed().held_back.is_empty());
+            }
+        }
+    }
+
+    // A command commits after its apply point, and the snapshot is taken
+    // before the next take.
+    #[test]
+    fn a_snapshot_names_a_command_committed_past_its_apply_point() {
+        let mut donor = enabled();
+        donor.advance(3 * S, |_| false, |_| vec![1]);
+        let late = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        donor.apply(at(2), Some(&late)).unwrap();
+        let mut joined = enabled();
+        joined.install(&donor.encode(), None).unwrap();
+        assert!(joined.advance(4 * S, |_| false, |_| vec![1]).is_empty());
+        joined.apply(at(3), Some(&stands(2))).unwrap();
+        assert!(joined.diverged());
+    }
+
+    // The decision that restamps a late command commits past the new apply
+    // point, and the snapshot is taken before the next take. Whoever
+    // installs it, or a snapshot of its own, goes the donor's way.
+    #[test]
+    fn a_snapshot_names_a_command_restamped_past_its_new_apply_point() {
+        let decide = |index, verdict| {
+            let verdicts = vec![verdict];
+            body(Body::Decide { index, verdicts })
+        };
+        for (verdict, diverges) in [(Verdict::Stands, true), (Verdict::Void(Void::Late), false)] {
+            let mut donor = enabled();
+            let late = body(Body::Commands(vec![command(1, None, 2 * S)]));
+            donor.apply(at(2), Some(&late)).unwrap();
+            donor.advance(5 * S, |i| i == 2, |_| vec![1]);
+            let restamp = Verdict::Restamp {
+                apply_ns: 4 * S,
+                count: 1,
+            };
+            donor.apply(at(3), Some(&decide(2, restamp))).unwrap();
+            let mut joined = enabled();
+            joined.install(&donor.encode(), None).unwrap();
+            assert!(joined.advance(6 * S, |_| false, |_| vec![1]).is_empty());
+            let mut second = enabled();
+            second.install(&joined.encode(), None).unwrap();
+            assert!(second.advance(7 * S, |_| false, |_| vec![1]).is_empty());
+            for c in [&mut donor, &mut joined, &mut second] {
+                c.apply(at(4), Some(&decide(3, verdict))).unwrap();
+                assert_eq!(c.diverged(), diverges);
+            }
+        }
+    }
+
+    // A late cancel that stands is no longer held back, also while the
+    // contact core still names it unresolved: a snapshot taken then would
+    // have its receiver wait for a decision that lies below it.
+    #[test]
+    fn a_decided_entry_is_held_back_no_longer() {
+        let mut c = enabled();
+        let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        c.apply(at(2), Some(&target)).unwrap();
+        c.apply(at(3), Some(&cancel_of_one(2, 3 * S))).unwrap();
+        c.advance(4 * S, |i| i == 3, |_| vec![1]);
+        c.apply(at(4), Some(&stands(3))).unwrap();
+        assert!(c.observed().held_back.is_empty());
+        c.advance(6 * S, |i| i == 3, |_| vec![1]);
+        assert!(c.pending.is_empty() && c.observed().held_back.is_empty());
+        assert!(c.stands.is_empty());
     }
 
     // What the reducer made of each command is settled in order; a

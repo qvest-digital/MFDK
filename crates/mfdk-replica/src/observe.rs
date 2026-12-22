@@ -664,6 +664,12 @@ pub struct Observed {
     /// its latest stamp, kept while its flow is: a decision on a late one
     /// moves or drops that flow.
     pub entered: BTreeMap<u64, (u16, u64, u64, u8)>,
+    /// The apply points of the command entries this replica held back past
+    /// them, unresolved, by log index: as of its last tick read, and those
+    /// an entry has put behind that tick since. The function state lacks
+    /// them: a replica that takes this snapshot holds them back too, until
+    /// the leader decides each.
+    pub held_back: BTreeMap<u64, u64>,
     /// The NMOS registrar's ordinal and pod address, and the TAI stamp
     /// of the entry that named it, later than every earlier one's.
     pub registrar: Option<(u32, String, u64)>,

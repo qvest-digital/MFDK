@@ -133,6 +133,38 @@ fn a_tick_read_before_an_install_is_withheld() {
     }
 }
 
+// The replica whose snapshot 2 installs held entry 7 back. 2 holds it
+// unresolved too, so the ticks from its apply point on are degraded, until
+// the leader decides it. Its digest equals no other voter's.
+#[test]
+fn an_entry_a_snapshot_held_back_is_unresolved_until_decided() {
+    let (at, now) = (START + A, START + A + 10 * MS);
+    // Read after the install.
+    let later = now + 100 * MS;
+    let mut digests = vec![];
+    for me in [2, 3] {
+        let mut c = Contact::new(me, Role::Engine, T);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+        c.follow(Change::Installed(id(1, 8)), now);
+        let observed = crate::observe::Observed {
+            held_back: [(7, at)].into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            c.restore(&observed);
+            assert_eq!(c.unresolved_here().collect::<Vec<_>>(), [7]);
+        }
+        digests.push(c.unresolved_digest(at, now));
+        assert_eq!(c.unresolved_digest(at - 1, now), 0);
+        assert!(!c.outdated(later) && !c.read_whole(later, now));
+        c.follow(Change::Committed(&decided(9, 7)), now);
+        assert_eq!(c.unresolved_here().count(), 0);
+        assert_eq!(c.unresolved_digest(at, now), 0);
+        assert!(c.read_whole(later, now));
+    }
+    assert!(digests[0] != 0 && digests[1] != 0 && digests[0] != digests[1]);
+}
+
 // w falls from 12 to 8 ms, and the change is learned only after it applies:
 // the reducer has read under the old guard, 24 ms ahead. An install right
 // after withholds those ticks too, not only the 20 ms the new guard reads.

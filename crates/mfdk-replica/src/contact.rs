@@ -2076,6 +2076,9 @@ impl Contact {
     /// cover the entry that cleared one. The state applies a verdict before
     /// this voter follows its commit, so `observed`, read once the snapshot
     /// is in place, lacks none this voter saw.
+    ///
+    /// The commands the snapshot's replica held back past their apply point
+    /// are unresolved here too, until the leader decides them.
     pub fn restore(&mut self, observed: &crate::observe::Observed) {
         if let Some((_, _, start)) = observed.restarted {
             self.raise_floor(start);
@@ -2105,15 +2108,34 @@ impl Contact {
             }
             let _ = self.baselines.insert(i, order);
         }
+        for (&index, &apply_ns) in &observed.held_back {
+            if self.known.iter().any(|k| k.log_id.index == index) {
+                continue;
+            }
+            // The leader that wrote it is not known here, and its digest
+            // equals no other voter's.
+            let k = Known {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(0, 0), index),
+                apply_ns,
+                held: Held::Unresolved,
+                stored: false,
+                raise: None,
+                restored: false,
+                cancels: true,
+            };
+            let i = self.known.partition_point(|c| place(c) < place(&k));
+            self.known.insert(i, k);
+        }
     }
 
     /// This voter installed a leader's snapshot through `last`. Every
     /// entry at or below it is settled: applied in the snapshot's state,
-    /// or overwritten. None stays awaited or unresolved, so none degrades
-    /// a tick from then on; what still applies is the snapshot's pending
-    /// set. This voter never stored some of them, so it lists none: it
-    /// tells a voter that has not reported them committed up to where entries
-    /// are left out, and that voter withholds until its log holds them. The ticks its reducer read
+    /// or overwritten. None stays awaited or unresolved, but for those the
+    /// snapshot's replica held back, which [`Contact::restore`] brings; what
+    /// still applies is the snapshot's pending set. This voter never stored
+    /// some of them, so it lists none: it tells a voter that has not
+    /// reported them committed up to where entries are left out, and that
+    /// voter withholds until its log holds them. The ticks its reducer read
     /// before, up to the apply guard past `now`, lack what the snapshot
     /// brought, and nothing unresolved is left to say so: it withholds
     /// them all ([`Contact::outdated`]). The snapshot replaces the function

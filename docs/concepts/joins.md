@@ -400,8 +400,9 @@ diverged | observations | changed | unapplied
 - **Observations.** The timings from each apply point, the timing the
   set started with, input liveness, history and flow, the clock verdicts
   and the committed rank orders, and the values and counter resets
-  written through [IS-12](nmos.md#is-12-device-model). The starting
-  timing is never dropped.
+  written through [IS-12](nmos.md#is-12-device-model), and the command
+  entries held back past their apply points. The starting timing is never
+  dropped.
   The rank order in force at the snapshot's boundary and every later one
   stay; older ones are dropped with the boundary.
 
@@ -439,7 +440,10 @@ unresolved. Entries at or below a snapshot never commit in the joiner's
 log, since the snapshot replaces them. On `Change::Installed(n)` the core
 drops every entry at or below `n`: none is listed, awaited or unresolved
 any more, and none degrades a later tick. What still applies is the
-snapshot's pending set. The snapshot replaces the function state, so a
+snapshot's pending set. The exception is an entry the snapshot's replica
+held back past its apply point: the function state lacks it, so the core
+holds it unresolved, and the ticks from its apply point on stay degraded,
+until the leader decides it. The snapshot replaces the function state, so a
 replica that diverged no longer is; it stays withdrawn until it resumes.
 Two things are the caller's. A snapshot carries no signal state, so a
 function that keeps one reports its state not built until that state
