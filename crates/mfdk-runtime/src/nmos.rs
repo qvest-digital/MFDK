@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::exit::Exit;
 use crate::replica::Replica;
+use crate::replica::api::NO_LEADER;
 
 /// How often the registrar heartbeats.
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -655,6 +656,11 @@ impl Connect {
             "too_far_ahead" => (400, "the activation is over 24 h ahead".into()),
             // Until every engine enabled it; 409 is another API version's.
             "command_unavailable" => (503, "a replica does not take connections yet".into()),
+            // It may still commit, so no 503: a client that sent it again
+            // would meet its own activation or make a second.
+            "not_applied" if p.detail.as_deref() != Some(NO_LEADER) => {
+                (500, "not known to be applied: read /staged".into())
+            }
             _ => {
                 let why = p.detail.clone().unwrap_or_else(|| p.code().into());
                 (p.status(), why)
@@ -776,6 +782,8 @@ impl mfdk_nmos::connection::Backend for Connect {
                 Err(((500, why.into()), true))
             }
             Scheduled => Ok((202, record.apply_at)),
+            // A slow answer can find it applied already.
+            Applied | Unchanged if !immediate && !stage_only => Ok((202, record.apply_at)),
             Applied | Unchanged => {
                 // The reducer runs ahead of the clock, a singleton's by a
                 // second: the answer says that the connection is in use.
@@ -996,10 +1004,18 @@ mod tests {
         let (c, port, asked) = connect(|| Ok(scheduled()));
         let relative = json!({"params": {}, "activation":
             {"mode": "activate_scheduled_relative", "requested_time": "2:0"}});
-        assert_eq!(c.submit(&port, relative, 7), Ok((202, Some(5))));
+        assert_eq!(c.submit(&port, relative.clone(), 7), Ok((202, Some(5))));
         let (requested, args) = asked.lock().unwrap()[0].clone();
         assert_eq!(args["input"], 1);
         assert_eq!(requested, Requested::Absolute(2_000_000_007));
+        // An answer so late that it is applied is still that of a schedule.
+        let applied = || {
+            let mut record = scheduled();
+            record.status = mfdk_api::Status::Applied;
+            Ok(record)
+        };
+        let (c, port, _) = connect(applied);
+        assert_eq!(c.submit(&port, relative, 7), Ok((202, Some(5))));
     }
 
     // Each refusal of the command path as IS-05 answers it, and whether the
@@ -1011,12 +1027,15 @@ mod tests {
         for (code, status, may) in [
             ("too_far_ahead", 400, false),
             ("command_unavailable", 503, false),
-            ("not_applied", 503, true),
+            ("not_applied", 500, true),
         ] {
             let (c, port, _) = connect(move || Err(mfdk_api::Problem::new(code)));
             let ((s, _), can) = c.submit(&port, now(), 0).unwrap_err();
             assert_eq!((s, can), (status, may), "{code}");
         }
+        let gone = || Err(mfdk_api::Problem::new("not_applied").detail(NO_LEADER));
+        let (c, port, _) = connect(gone);
+        assert_eq!(c.submit(&port, now(), 0).unwrap_err().0.0, 503);
         let (c, port, _) = connect(|| Ok(scheduled()));
         let ((status, _), can) = c.submit(&port, now(), 0).unwrap_err();
         assert_eq!((status, can), (500, true), "without a fate");

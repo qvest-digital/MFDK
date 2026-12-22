@@ -933,6 +933,9 @@ impl<R: Route> Served<R> {
     }
 }
 
+/// The detail of a `not_applied` no leader took: it does not commit later.
+pub(crate) const NO_LEADER: &str = "no leader stamped it";
+
 /// Waits for `hand_off`, the leader's stamp of `id`, and then for its
 /// admission, which `tracked` reads at each change `version` signals,
 /// both by `deadline`. Returns the id whose record answers it.
@@ -946,7 +949,9 @@ async fn admission(
     match tokio::time::timeout_at(deadline, hand_off).await {
         Ok(Ok(_)) => {}
         Ok(Err(Forward::Refused(r))) => return Err(refused(r)),
-        _ => return Err(not_applied("no leader stamped it")),
+        Ok(Err(Forward::NotLeading)) => return Err(not_applied(NO_LEADER)),
+        // The leader has it and may still commit it.
+        Err(_) => return Err(not_applied("not stamped in time")),
     }
     loop {
         if let Some(t) = tracked() {

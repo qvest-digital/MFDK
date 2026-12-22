@@ -115,9 +115,10 @@ PATCH staged
      domain that its caps refuse, at a rate
      it cannot read, or past margin_ceiling
   -> activation: "auto" resolved, or          500
-  -> the port's IS-05 command to the log      503 with no leader in 2 s,
+  -> the port's IS-05 command to the log      503 with no leader,
                                               before every engine takes it,
-                                              or past the write rate
+                                              or past the write rate;
+                                              500 while its commit is unknown
        no activation                          200, staged at commit
        immediate                              200 once its instant passed,
                                               500 while its fate is unknown

@@ -106,6 +106,12 @@ struct Running {
 /// a definition.
 const FLOOR: u64 = 60_000_000;
 
+/// A directory in memory: a disk's slow sync would hold the reducer up past
+/// the instants a test times.
+fn memory() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm").unwrap()
+}
+
 fn run(dir: &std::path::Path) -> Running {
     start(dir, [1; 32], |_| {}).unwrap_or_else(|e| panic!("{}", e.message))
 }
@@ -359,7 +365,7 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
 // answered.
 #[test]
 fn a_scheduled_connection_outlives_a_restart() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let domain = tempfile::tempdir().unwrap();
     let later = json!({"mode": "activate_scheduled_relative", "requested_time": "5:0"});
     let off = json!({"master_enable": false, "activation": later});
@@ -439,7 +445,7 @@ fn receiver() -> Port {
 // at most to its ceiling.
 #[test]
 fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let domain = tempfile::tempdir().unwrap();
     let run = run(dir.path());
     let (c, _) = connect(run.path.clone(), domain.path());
