@@ -59,7 +59,7 @@ use std::{env, fs, mem, ptr, thread};
 
 use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
-use mfdk_describe::descriptor::{compute_at, within_half_tick};
+use mfdk_describe::descriptor::{self, compute_at, within_half_tick};
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
@@ -1019,6 +1019,14 @@ where
         .iter()
         .map(|b| &component["outputs"][b.entry])
         .collect();
+    for (b, out) in booking.outputs.iter().zip(&declared) {
+        let (member, preference) = match &booking.replica {
+            Some(r) => (member_flow_id(&b.id, r.slot), descriptor::preference(out)),
+            None => (b.id.clone(), ""),
+        };
+        let identity = out["identity"].as_str().unwrap_or_default();
+        obs.output_writes(&b.name, (&member, &b.id), (identity, preference));
+    }
     let follows = |out: &Value, spec: &InputSpec| out["geometry"]["follow"] == spec.name.as_str();
     let followed: Vec<u16> = (0..)
         .zip(&inputs)
@@ -1085,6 +1093,15 @@ where
     // inputs and the definition of the flow it reads: a replica's from
     // its log, a singleton's from what it sees of its inputs.
     let single_seen = std::sync::Mutex::<Vec<arrivals::Seen>>::default();
+    let domain_id = nmos::domain_id(&booking.domain).unwrap_or_default();
+    let definition = |r: Option<&replica::Replica>, input: u16, now: u64| match r {
+        Some(r) => {
+            (r.commands.get().observed().flow_at(input, now)).and_then(|f| f.definition.clone())
+        }
+        None => (single_seen.lock().unwrap_or_else(|e| e.into_inner()))
+            .get(usize::from(input))
+            .and_then(|s| s.def.clone()),
+    };
     let floor_sources = |r: Option<&replica::Replica>, singleton: &[String]| {
         let default = match r {
             Some(r) => r.default_floor(),
@@ -1094,13 +1111,7 @@ where
         let sources: Vec<Option<&str>> = (0..)
             .zip(&inputs)
             .map(|(i, spec)| {
-                let def = match r {
-                    Some(r) => (r.commands.get().observed().flow_at(i, now))
-                        .and_then(|f| f.definition.clone()),
-                    None => (single_seen.lock().unwrap_or_else(|e| e.into_inner()))
-                        .get(usize::from(i))
-                        .and_then(|s| s.def.clone()),
-                };
+                let def = definition(r, i, now);
                 let absent = default.as_ref().is_some_and(|d| d.contains(&spec.name));
                 floor_source(absent, spec.floor.is_some(), def.as_deref())
             })
@@ -2454,6 +2465,15 @@ where
                 published = Some(Instant::now());
                 let rt = (threads.strict, threads.require_fifo);
                 floor_sources(replica.as_ref().map(|(r, _)| r), &singleton_default);
+                for (i, spec) in (0..).zip(&inputs) {
+                    let command = routes::command("receiver", &spec.name);
+                    let route = routes::route_at(logged.get().observed(), &command, now);
+                    let flow = route.map_or_else(|| Some(spec.flow.clone()), |r| r.flow);
+                    let def = definition(replica.as_ref().map(|(r, _)| r), i, now);
+                    let offset = content_offset(spec, def.as_deref(), (rate, block));
+                    let reads = flow.map(|flow| (flow, domain_id.clone()));
+                    obs.input_reads(usize::from(i), reads, offset);
+                }
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
                 let outputs: Vec<Value> = booking
                     .outputs
@@ -3134,6 +3154,16 @@ fn starting_margin(
             return (m, default.map(|(_, (spec, _))| spec.name.clone()).collect());
         }
     }
+}
+
+/// The content offset of `spec` in seconds, `None` while the definition
+/// `def` of a continuous input's flow, whose rate it counts in, is unknown.
+fn content_offset(spec: &InputSpec, def: Option<&str>, tick: (Rate, u64)) -> Option<f64> {
+    let rate = match spec.format.discrete() {
+        true => spec.rate,
+        false => mfdk_rt::lane::continuous_rate(def?, tick.0, tick.1).ok()?,
+    };
+    Some(spec.offset as f64 * rate.denominator() as f64 / rate.numerator() as f64)
 }
 
 /// An input's floor source: for one `absent` at the end of the set's
@@ -4340,6 +4370,46 @@ mod tests {
         assert_eq!(tags, (31_000_000, 10_000_000));
         assert_eq!(shifts, [("src".to_owned(), 3), ("mic-1".to_owned(), 0)]);
         assert_eq!(record(lateness, u64::MAX, &specs), None);
+    }
+
+    // A discrete input's offset counts in its grains, a continuous one's
+    // in the samples of its flow, so it has no length before the flow is
+    // known.
+    #[test]
+    fn a_content_offset_counts_in_the_rate_the_input_reads_at() {
+        let tick = (Rate::new(30_000, 1001).unwrap(), 1);
+        let spec = |format| InputSpec {
+            name: "in".into(),
+            flow: "in".into(),
+            format,
+            events: false,
+            rate: tick.0,
+            offset: 480,
+            floor: None,
+            fill: Fill::Repeat,
+            constant: vec![],
+            channels: 1,
+            frame: None,
+        };
+        assert_eq!(
+            content_offset(&spec(Format::Data), None, tick),
+            Some(16.016)
+        );
+        let sound = spec(Format::Audio);
+        assert_eq!(content_offset(&sound, None, tick), None);
+        let def = FlowDef {
+            id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+            label: "up".into(),
+            group_hint: "up:out".into(),
+            lateness: None,
+            its_shift: vec![],
+            rate: Rate::new(48_000, 1).unwrap(),
+            essence: Essence::Audio { channels: 1 },
+        };
+        assert_eq!(
+            content_offset(&sound, Some(&def.to_json()), tick),
+            Some(0.01)
+        );
     }
 
     // The first read takes each input's floor from its flow: it reads

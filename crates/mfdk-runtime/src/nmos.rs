@@ -556,6 +556,13 @@ pub fn is05_decl(name: &str) -> Decl {
 /// How long a domain definition that could not be read is not read again.
 const DOMAIN_RETRY: Duration = Duration::from_secs(10);
 
+/// The id the definition of the MXL domain at `dir` gives it.
+pub fn domain_id(dir: &std::path::Path) -> Option<String> {
+    let def = std::fs::read(dir.join("domain_def.json")).ok()?;
+    let def: Value = serde_json::from_slice(&def).ok()?;
+    def["id"].as_str().map(str::to_owned)
+}
+
 /// What bounds the margin a new sender may ask of an input.
 pub struct Ceiling {
     /// The timing the set starts with, and the raise allowance Y in ns.
@@ -821,11 +828,7 @@ impl mfdk_nmos::connection::Backend for Connect {
         if let Err(at) = *read
             && at.is_none_or(|at| at.elapsed() >= DOMAIN_RETRY)
         {
-            let def = std::fs::read(self.domain.join("domain_def.json")).ok();
-            let id = def.and_then(|d| serde_json::from_slice::<Value>(&d).ok());
-            *read = id
-                .and_then(|v| v["id"].as_str().map(str::to_owned))
-                .ok_or(Some(Instant::now()));
+            *read = domain_id(&self.domain).ok_or(Some(Instant::now()));
             if read.is_err() && at.is_none() {
                 let msg = "the domain's domain_def.json gives no id: not ready until it does";
                 log(events::NMOS_DOMAIN_UNREAD, msg, Value::Null);

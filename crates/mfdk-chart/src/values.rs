@@ -7,6 +7,7 @@
 
 use crate::{CONTRACT, Error};
 use mfdk_describe::describe::{Mode, Profile};
+use mfdk_describe::descriptor::preference;
 use mfdk_describe::vocab::{self, Type};
 use mfdk_describe::{metrics, timing};
 use serde_json::{Map, Value, json};
@@ -197,11 +198,10 @@ fn merge(
     if let Some(pattern) = out["namePattern"].as_str() {
         entry["pattern"] = pattern.into();
     }
+    entry["preference"] = preference(out).into();
     if l3 && kind != "audio" {
-        entry["preference"] = "FirstArrival".into();
         return Ok(entry);
     }
-    entry["preference"] = "Ordered".into();
     if !l3 {
         let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
         // The slowest rate holds a video grain longest.

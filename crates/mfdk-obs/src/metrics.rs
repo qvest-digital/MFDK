@@ -249,6 +249,22 @@ impl Registry {
         h
     }
 
+    /// Replaces the series of the gauge `name` whose label and value is
+    /// `of` by one of value 1 with `labels`, `of` among them, or by none:
+    /// no scrape sees both.
+    pub fn info(&self, name: &str, of: (&str, &str), labels: Option<&[(&str, &str)]>) {
+        let mut families = self.families.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = families.iter_mut().find(|f| f.name == name) {
+            f.series
+                .retain(|(l, _)| !l.iter().any(|(k, v)| (k.as_str(), v.as_str()) == of));
+        }
+        if let Some(labels) = labels {
+            let one = Gauge::default();
+            one.set(1.0);
+            Self::add_to(&mut families, name, Kind::Gauge, labels, Cell::Gauge(one));
+        }
+    }
+
     /// A gauge of value 1 for each value of the closed label `label` of
     /// `name`, all but the one [`OneOf::set`] names at 0.
     pub fn one_of(&self, name: &str, labels: &[(&str, &str)], label: &str) -> OneOf {
@@ -293,6 +309,17 @@ impl Registry {
     }
 
     fn add(&self, name: &str, kind: Kind, labels: &[(&str, &str)], cell: Cell) {
+        let mut families = self.families.lock().unwrap_or_else(|e| e.into_inner());
+        Self::add_to(&mut families, name, kind, labels, cell);
+    }
+
+    fn add_to(
+        families: &mut Vec<Family>,
+        name: &str,
+        kind: Kind,
+        labels: &[(&str, &str)],
+        cell: Cell,
+    ) {
         let spec = spec(name);
         assert_eq!(spec.kind, kind, "{name} is a {}", spec.kind.name());
         let mut names: Vec<&str> = labels.iter().map(|(n, _)| *n).collect();
@@ -314,7 +341,6 @@ impl Registry {
             .iter()
             .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
             .collect();
-        let mut families = self.families.lock().unwrap_or_else(|e| e.into_inner());
         let at = match families.iter().position(|f| f.name == name) {
             Some(at) => at,
             None => {
@@ -582,6 +608,35 @@ mod tests {
         assert!(text.contains("mfdk_replica_role{role=\"follower\"} 1\n"));
         assert!(text.contains("mfdk_replica_role{role=\"leader\"} 0\n"));
         assert_eq!(s.get(), Some("follower"));
+    }
+
+    // A port that reads another flow keeps one series, one that reads none
+    // has none, and the other ports keep theirs.
+    #[test]
+    fn an_info_replaces_the_series_of_its_port() {
+        let r = Registry::new();
+        let reads = |input: &str, flow: Option<&str>| {
+            let of = ("input", input);
+            let labels = flow.map(|flow| [of, ("flow_id", flow), ("domain", "d")]);
+            let labels = labels.as_ref().map(|l| l.as_slice());
+            r.info("mfdk_input_info", of, labels);
+            let page = r.render();
+            let lines = page.lines().filter(|l| !l.starts_with('#'));
+            lines.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let line = |input: &str, flow: &str| {
+            format!("mfdk_input_info{{input=\"{input}\",flow_id=\"{flow}\",domain=\"d\"}} 1")
+        };
+        reads("a", Some("one"));
+        assert_eq!(
+            reads("b", Some("one")),
+            [line("a", "one"), line("b", "one")]
+        );
+        assert_eq!(
+            reads("a", Some("two")),
+            [line("b", "one"), line("a", "two")]
+        );
+        assert_eq!(reads("a", None), [line("b", "one")]);
     }
 
     #[test]

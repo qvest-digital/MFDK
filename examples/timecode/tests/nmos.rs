@@ -34,28 +34,12 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Restarting, Set, lines, ops_code, ops_read, wait, wait_for};
+use process::{Booking, Restarting, Set, lines, ops_code, ops_read, request, wait, wait_for};
 
 /// The status and body of a GET of `path` at `addr`, `None` when
 /// nothing answers.
 fn get(addr: &str, path: &str) -> Option<(u16, String)> {
     request("GET", addr, path, "")
-}
-
-/// [`get`] with the method `method` and the JSON `body`.
-fn request(method: &str, addr: &str, path: &str, body: &str) -> Option<(u16, String)> {
-    let mut s = TcpStream::connect(addr).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let length = body.len();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
-    );
-    s.write_all(request.as_bytes()).ok()?;
-    let mut out = String::new();
-    s.read_to_string(&mut out).ok()?;
-    let (head, body) = out.split_once("\r\n\r\n")?;
-    Some((head.get(9..12)?.parse().ok()?, body.to_owned()))
 }
 
 /// The registry in the test's registration expiry: the garbage
@@ -734,11 +718,8 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     // The engine asked counts the activation; how late the scheduled one
     // was, each knows from the log.
     for (k, asked) in [(0, 0.0), (2, 1.0)] {
-        let lines = run.said[k].lines();
-        let ops = lines
-            .filter_map(|l| l.strip_prefix("mfdk: ops listener on "))
-            .next_back();
-        let read = |name: &str| process::series(ops.unwrap(), name);
+        let ops = listener(&run.said[k]).unwrap();
+        let read = |name: &str| process::series(&ops, name);
         let ok = "mfdk_nmos_activations_total{kind=\"immediate\",outcome=\"ok\"}";
         assert_eq!(read(ok), asked, "engine {k}");
         let late = "mfdk_nmos_activation_late_seconds{port=\"sender.timecode\"}";
@@ -948,6 +929,12 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         let peers: Vec<usize> = (0..3).filter(|&peer| sent(peer)).collect();
         let others: Vec<usize> = (0..3).filter(|&peer| peer != k).collect();
         assert_eq!(peers, others, "engine {k}");
+        let member = member_flow_id(FLOW, k as u32);
+        let info = format!(
+            "mfdk_output_info{{output=\"timecode\",member_flow_id=\"{member}\",\
+             output_flow_id=\"{FLOW}\",identity=\"L3\",preference=\"FirstArrival\"}} 1\n"
+        );
+        assert!(text.contains(&info), "{text}");
     }
 }
 

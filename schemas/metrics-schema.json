@@ -190,6 +190,36 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_input_offset_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "How far behind the tick the input's content is read, its content offset; NaN while its flow's rate is not known",
+      "labels": {"input": "input"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_input_info",
+      "type": "gauge",
+      "unit": "",
+      "help": "1, labelled with the flow the input reads and the id of its MXL domain; none while its connection is switched off",
+      "labels": {"input": "input", "flow_id": "info", "domain": "info"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_output_info",
+      "type": "gauge",
+      "unit": "",
+      "help": "1, labelled with the member flow the output writes, the output flow it is a member of, its identity and how the merge chooses among its members; a singleton writes the output flow itself and has no preference",
+      "labels": {"output": "output", "member_flow_id": "info", "output_flow_id": "info", "identity": "info", "preference": "info"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_input_lateness_ratio",
       "type": "histogram",
       "unit": "ratio",

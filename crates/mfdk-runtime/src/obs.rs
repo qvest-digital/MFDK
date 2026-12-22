@@ -169,6 +169,9 @@ struct Input {
     /// Its committed flow's readable history and the upstream's earliest
     /// commit, in ns, once committed.
     history: Mutex<(Option<u64>, Option<i64>)>,
+    offset: Gauge,
+    /// The flow and the domain its info names, `None` for none.
+    reads: Mutex<Option<(String, String)>>,
 }
 
 /// One counter per value of a closed label.
@@ -716,6 +719,41 @@ impl Obs {
         if let Some(i) = self.inputs.get(input) {
             *i.history.lock().unwrap_or_else(|e| e.into_inner()) = (history, earliest);
         }
+    }
+
+    /// Input `input` reads the flow `reads` names, by its id and its
+    /// domain's, or none, `offset` seconds behind the tick; `None` while
+    /// its flow's rate is not known.
+    pub fn input_reads(&self, input: usize, reads: Option<(String, String)>, offset: Option<f64>) {
+        let Some(i) = self.inputs.get(input) else {
+            return;
+        };
+        i.offset.set(offset.unwrap_or(f64::NAN));
+        let mut last = i.reads.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == reads {
+            return;
+        }
+        let of = ("input", i.name.as_str());
+        let labels = (reads.as_ref()).map(|(flow, domain)| {
+            let ids = [("flow_id", flow.as_str()), ("domain", domain.as_str())];
+            [of, ids[0], ids[1]]
+        });
+        let labels = labels.as_ref().map(|l| l.as_slice());
+        self.registry.info("mfdk_input_info", of, labels);
+        *last = reads;
+    }
+
+    /// Output `name` writes the member flow `member` of the output flow
+    /// `flow`, by the identity and the preference its merge takes.
+    pub fn output_writes(&self, name: &str, (member, flow): (&str, &str), merge: (&str, &str)) {
+        let labels = [
+            ("output", name),
+            ("member_flow_id", member),
+            ("output_flow_id", flow),
+            ("identity", merge.0),
+            ("preference", merge.1),
+        ];
+        (self.registry).info("mfdk_output_info", ("output", name), Some(&labels));
     }
 
     /// Input `input` is in `state` from tick `from` on, `closed` while its
@@ -1274,6 +1312,12 @@ impl Input {
             source: r.one_of("mfdk_input_floor_source", &[("input", name)], "source"),
             state,
             history: Mutex::default(),
+            offset: {
+                let offset = r.gauge("mfdk_input_offset_seconds", &[("input", name)]);
+                offset.set(f64::NAN);
+                offset
+            },
+            reads: Mutex::default(),
         }
     }
 }
@@ -1643,7 +1687,10 @@ mod tests {
     #[test]
     fn each_profile_exports_the_series_the_schema_gives_it() {
         for profile in ["singleton", "lockstep", "2w"] {
-            let text = obs(profile).registry.render();
+            let o = obs(profile);
+            o.input_reads(0, Some(("f".into(), "d".into())), None);
+            o.output_writes("out", ("m", "f"), ("L3", ""));
+            let text = o.registry.render();
             // The API that serves the ports registers a port's series.
             let of_port = |s: &&metrics::Spec| s.labels.contains_key("port");
             for spec in metrics::schema().series.iter().filter(|s| !of_port(s)) {
@@ -1681,28 +1728,44 @@ mod tests {
     // growth in series independent of the number of ports.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
-        let series = |profile: &str, inputs: usize, outputs: usize, histogram: bool| {
+        let series = |profile: &str, (inputs, outputs), (peers, commands), histogram: bool| {
             let names = |p: &str, n: usize| (0..n).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
             let (ins, outs) = (names("in", inputs), names("out", outputs));
-            let d = descriptor();
+            let mut d = descriptor();
+            d["components"][0]["commands"] = names("cut", commands)
+                .into_iter()
+                .map(|c| (c, json!({})))
+                .collect();
             let b = Booking {
                 descriptor: &d,
                 profile,
                 slot: 0,
                 key: String::new(),
                 config_hash: None,
-                peers: vec!["0".into(), "2".into()],
+                peers: (1..=peers).map(|n| n.to_string()).collect(),
                 inputs: ins.iter().map(String::as_str).collect(),
                 outputs: outs.iter().map(String::as_str).collect(),
                 input_histogram: histogram,
                 tick_ns: 20_000_000,
             };
-            let text = Obs::new(&b, Default::default()).registry.render();
+            let o = Obs::new(&b, Default::default());
+            for i in 0..inputs {
+                o.input_reads(i, Some(("f".into(), "d".into())), None);
+            }
+            for name in &outs {
+                o.output_writes(name, ("m", "f"), ("L3", ""));
+            }
+            let text = o.registry.render();
             text.lines().filter(|l| !l.starts_with('#')).count()
         };
         for profile in ["singleton", "lockstep", "2w"] {
+            let count_of = |ports, more| series(profile, ports, more, false);
+            let base = count_of((0, 0), (2, 1));
+            let per_peer = count_of((0, 0), (3, 1)) - base;
+            assert_eq!(per_peer, if profile == "singleton" { 0 } else { 6 });
+            assert_eq!(count_of((0, 0), (2, 2)) - base, 9, "per command");
             for (histogram, most) in [(false, 26), (true, 45)] {
-                let count = |i, o| series(profile, i, o, histogram);
+                let count = |i, o| series(profile, (i, o), (2, 1), histogram);
                 let base = count(0, 0);
                 let per_input = count(1, 0) - base;
                 let per_output = count(0, 1) - base;
@@ -1716,8 +1779,8 @@ mod tests {
                 }
                 // The histogram, 16 buckets, +Inf, sum and count, only
                 // where the parameters ask for it.
-                let without = series(profile, 1, 0, false) - series(profile, 0, 0, false);
-                assert_eq!(without, if profile == "singleton" { 11 } else { 24 });
+                let without = count_of((1, 0), (2, 1)) - count_of((0, 0), (2, 1));
+                assert_eq!(without, if profile == "singleton" { 13 } else { 26 });
                 assert_eq!(
                     per_input,
                     without + if histogram { 19 } else { 0 },
@@ -1757,6 +1820,29 @@ mod tests {
             let series = format!("mfdk_replica_resync_total{{outcome=\"{outcome}\"}}");
             assert_eq!(value(&o.registry.render(), &series), count);
         }
+    }
+
+    // An input names the flow it reads, none while its connection is off,
+    // and its offset once its flow's rate is known; an output names the
+    // flow it writes.
+    #[test]
+    fn a_port_names_its_flow_and_an_input_its_offset() {
+        let o = obs("lockstep");
+        let page = || o.registry.render();
+        let offset = |page: &str| value(page, "mfdk_input_offset_seconds{input=\"in\"}");
+        assert!(offset(&page()).is_nan());
+        o.input_reads(0, Some(("f".into(), "d".into())), None);
+        assert!(offset(&page()).is_nan());
+        let info = "mfdk_input_info{input=\"in\",flow_id=\"f\",domain=\"d\"}";
+        assert_eq!(value(&page(), info), 1.0);
+        o.input_reads(0, None, Some(0.04));
+        assert_eq!(offset(&page()), 0.04);
+        assert!(!page().contains("mfdk_input_info{"));
+
+        o.output_writes("out", ("m", "f"), ("L3", "FirstArrival"));
+        let info = "mfdk_output_info{output=\"out\",member_flow_id=\"m\",output_flow_id=\"f\",\
+                    identity=\"L3\",preference=\"FirstArrival\"}";
+        assert_eq!(value(&page(), info), 1.0);
     }
 
     // Each tick's fate counts once per output, under its outcome; a
