@@ -201,6 +201,20 @@ impl IndexMath for Mxl<'_> {
     }
 }
 
+/// The longest hold D, in ns.
+pub const MAX_HOLD_NS: u64 = 10_000_000;
+
+/// The hold D of a domain at tick period `tau` with contact window `w`, in
+/// ns: 10 ms for a continuous domain, audio, and `min(10 ms, tau - w)` for
+/// a discrete one, video and data.
+pub fn hold(tau: u64, w: u64, continuous: bool) -> u64 {
+    if continuous {
+        MAX_HOLD_NS
+    } else {
+        MAX_HOLD_NS.min(tau.saturating_sub(w))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Harness, IndexMath, Rate};

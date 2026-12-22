@@ -75,16 +75,17 @@ H - max(2 tau, 12 ms) - D - catch-up - x - 50 ms,   at least 0
 ```
 
 of a reference reader at the domain's tick period tau: D = `min(10 ms,
-tau - w)` with the table's w of 8 ms, x = `2g + J_w` with the clock
+tau - w)` for video and 10 ms for audio, with the table's w of 8 ms, x = `2g + J_w` with the clock
 guard g and the writer jitter J_w of 0.2 ms, and the catch-up budget.
 At 50p on libmxl's 200 ms ring (H = 180 ms) that is 47.8 ms with a
-6 ms guard. H comes from the ring the writer created or opened the flow
+6 ms guard, and 105.8 ms for audio at 1 ms blocks. H comes from the ring the writer created or opened the flow
 with, so it is known before the first write. Where X exceeds an
 output's bound, the process writes nothing: it stays `starting` with
 `mfdk_replica_start_held{reason="ring_short"}` at 1, logs
 `replica.start_held`, and exits cleanly when stopped. X is never
-lowered to fit. Every input is read as it is written: no read mode
-follows a writer ahead of the clock.
+lowered to fit. [`mfdk check`](../reference/check.md#history) prints the
+bound and the history each rate needs. Every input is read as it is
+written: no read mode follows a writer ahead of the clock.
 
 ## Threads and rings
 

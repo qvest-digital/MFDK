@@ -379,6 +379,7 @@ fn a_compute_that_admission_refuses_fails_the_budget() {
                 "rate": {"lit": [48000, 1]}, "block": 48, "execution": "soft-rt-pull",
                 "depth": 1, "computeUs": 600,
             }},
+            "outputs": [{"name": "out", "domain": "tick", "kind": "audio"}],
         })
     };
     let at = |values: Value| descriptor("soft-rt-pull", redundant(values));
@@ -404,6 +405,18 @@ fn a_compute_that_admission_refuses_fails_the_budget() {
     assert_eq!(
         result(&report, "budget", None),
         ("pass", "1 rate at blocks 48..=48")
+    );
+    // The history the output needs is a finding of the passing step.
+    let findings: Vec<&Value> = (report["findings"].as_array().unwrap().iter())
+        .filter(|f| f["step"] == "budget")
+        .collect();
+    assert_eq!(
+        findings,
+        [&json!({
+            "step": "budget",
+            "fix": "review",
+            "message": "at rate 48000/1 and block 48 the outputs need an MXL history (urn:x-mxl:option:history_duration/v1.0) of 95 ms",
+        })]
     );
 }
 

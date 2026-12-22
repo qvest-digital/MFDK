@@ -111,14 +111,14 @@ const MS: u64 = 1_000_000;
 /// The contact window w a set starts with, before measurements raise it.
 pub const W_NS: u64 = 8 * MS;
 /// The clock guard g a descriptor declares by default.
-pub const G_NS: u64 = 6 * MS;
+pub const G_NS: u64 = mfdk_describe::timing::GUARD_NS;
 /// How often the leader takes its turn, and the longest a turn waits on
 /// one write.
 const TURN: Duration = Duration::from_millis(100);
 /// The largest hold D, the writer jitter `J_w` and the default skew budget
 /// of a set's merged outputs, in ns.
 const D_MAX: u64 = 10 * MS;
-pub(crate) const J_W: u64 = MS / 5;
+pub(crate) const J_W: u64 = mfdk_describe::timing::WRITE_JITTER_NS;
 const SKEW: u64 = 40 * MS;
 /// The ticks, the answers and the shadow units in flight between a lane's
 /// fence and its decider.
@@ -177,13 +177,7 @@ pub fn input_floor(
     }
 }
 
-/// The clock guard g the descriptor declares, in ns, [`G_NS`] where it
-/// declares none.
-pub fn guard(descriptor: &Value) -> u64 {
-    descriptor["clock"]["guardMs"]
-        .as_u64()
-        .map_or(G_NS, |ms| ms * MS)
-}
+pub use mfdk_describe::timing::guard;
 
 /// The commands a replica runs: shared between the log, which applies
 /// committed entries to them, and the reducer thread, which takes them

@@ -19,11 +19,12 @@
 //! [`Latency`] derives a domain's command latency from its declaration,
 //! which the descriptor test prints.
 
+use mfdk_time::{Rate, hold};
 use serde_json::{Map, Value, json};
 
 use crate::codec;
 use crate::declare::Rational;
-use crate::descriptor::{CONTACT_WINDOW_NS, MAX_HOLD_NS};
+use crate::descriptor::CONTACT_WINDOW_NS;
 use crate::vocab::{Field, IntKind, Type};
 
 /// The group's name among a booking's parameters.
@@ -201,10 +202,6 @@ pub fn hashed(timing: &Value) -> Option<Value> {
 
 /// The leader's commit time c in the lead, in ns.
 const COMMIT_NS: u64 = 4_000_000;
-/// The clock guard g a descriptor declares by default, in ms.
-const GUARD_MS: u64 = 6;
-/// The writer jitter `J_w`, in ns.
-const WRITE_JITTER_NS: u64 = 200_000;
 /// What a margin floor keeps past an arrival, in ns.
 const ARRIVAL_NS: u64 = 2_000_000;
 /// The tolerance of an ordered merge at the default skew budget, in ns.
@@ -263,11 +260,8 @@ impl Latency {
     /// `W_U + 2g + J_w + 2 ms`, plus 20 ms for an `ordered` merge, where
     /// `W_U = Y + M_U + K + D + w`.
     pub fn upstream_margin(&self, ordered: bool) -> u64 {
-        let (window, hold) = (CONTACT_WINDOW_NS as u64, MAX_HOLD_NS as u64);
-        let hold = match self.discrete {
-            true => hold.min(self.periods(self.block).saturating_sub(window)),
-            false => hold,
-        };
+        let window = CONTACT_WINDOW_NS as u64;
+        let hold = hold(self.periods(self.block), window, !self.discrete);
         let raise = u64::from(RAISE_MS) * 1_000_000;
         let lateness = (raise + ARRIVAL_NS + hold + window).saturating_add(self.allowance());
         let tolerance = if ordered { ORDERED_NS } else { 0 };
@@ -309,7 +303,7 @@ pub(crate) fn press_to_commit(
     at: impl Iterator<Item = (Rational, u64, u64)>,
 ) -> Vec<String> {
     let component = &descriptor["components"][0];
-    let guard = descriptor["clock"]["guardMs"].as_u64().unwrap_or(GUARD_MS) * 1_000_000;
+    let guard = guard(descriptor);
     let depth = component["domains"][domain]["depth"].as_u64().unwrap_or(1) as u8;
     let modes = component["profile"]["values"].as_array();
     let offers = |singleton: bool| {
@@ -358,6 +352,154 @@ pub(crate) fn press_to_commit(
         }
     }
     lines
+}
+
+/// libmxl's history duration where a domain's options set none, in ns.
+pub const DEFAULT_HISTORY_NS: u64 = 200_000_000;
+/// The clock guard g a descriptor declares by default, in ns.
+pub const GUARD_NS: u64 = 6_000_000;
+/// The writer jitter `J_w`, in ns.
+pub const WRITE_JITTER_NS: u64 = 200_000;
+/// The least wall-clock time the catch-up budget covers, in ns.
+const CATCH_UP_FLOOR_NS: u64 = 10_000_000;
+
+/// The clock guard g the descriptor declares, in ns, [`GUARD_NS`] where it
+/// declares none.
+pub fn guard(descriptor: &Value) -> u64 {
+    descriptor["clock"]["guardMs"]
+        .as_u64()
+        .map_or(GUARD_NS, |ms| ms * 1_000_000)
+}
+
+/// The timing of the reference reader whose fit test bounds how far ahead
+/// a domain may write, in ns.
+#[derive(Debug, Clone, Copy)]
+pub struct Reader {
+    /// The tick period.
+    pub tau: u64,
+    /// The contact window w.
+    pub w: u64,
+    /// The clock guard g.
+    pub g: u64,
+    /// The writer jitter `J_w`.
+    pub jitter: u64,
+    /// The catch-up budget.
+    pub catch_up: u64,
+    /// The domain is continuous, audio.
+    pub continuous: bool,
+}
+
+/// The most a domain may write ahead of the clock on an output whose
+/// readable history is `history` ns: what the fit test of `reader` leaves,
+/// `H - max(2 tau, 12 ms) - D - catch-up - x - 50 ms`, at least 0, with D
+/// its [`hold`] and x `2g + jitter`.
+pub fn ring_bound(history: u64, reader: Reader) -> u64 {
+    history.saturating_sub(reader.need())
+}
+
+impl Reader {
+    /// The readable history the reader takes.
+    fn need(&self) -> u64 {
+        const MS: u64 = 1_000_000;
+        let d = hold(self.tau, self.w, self.continuous);
+        let x = self.g.saturating_mul(2).saturating_add(self.jitter);
+        [d, self.catch_up, x, 50 * MS]
+            .into_iter()
+            .fold(self.tau.saturating_mul(2).max(12 * MS), u64::saturating_add)
+    }
+}
+
+/// How many ticks a domain at `rate` with `block` indices per tick may run
+/// behind before it is beyond its catch-up budget: two for a continuous
+/// domain, audio, one for a discrete one, video and data, and either as
+/// many as cover 10 ms where that is more. `None` on overflow.
+pub fn catch_up_budget(rate: Rate, block: u64, continuous: bool) -> Option<u64> {
+    let ticks = CATCH_UP_FLOOR_NS.div_ceil(tick_ns(rate, block)?);
+    Some(ticks.max(if continuous { 2 } else { 1 }))
+}
+
+/// The period of a tick of `block` indices at `rate`, rounded up to a whole
+/// nanosecond.
+pub fn tick_ns(rate: Rate, block: u64) -> Option<u64> {
+    let n = u128::from(rate.numerator().unsigned_abs());
+    let ns = u128::from(block)
+        .checked_mul(1_000_000_000)?
+        .checked_mul(u128::from(rate.denominator().unsigned_abs()))?;
+    u64::try_from(ns.div_ceil(n)).ok()
+}
+
+/// The history the flows of a domain need at one rate and block.
+///
+/// ```
+/// use mfdk_describe::declare::Rational;
+/// use mfdk_describe::timing::{DEFAULT_HISTORY_NS, GUARD_NS, History};
+///
+/// // 25/1 video: libmxl's 200 ms are too short for a reader, and written
+/// // 40 ms ahead a flow needs 7 grains.
+/// let video = History::new(Rational::new(25, 1), 1, false, true, GUARD_NS).unwrap();
+/// assert_eq!(video.ahead(DEFAULT_HISTORY_NS), 0);
+/// assert_eq!(video.duration(0), 240_000_000);
+/// assert_eq!(video.duration(40_000_000), 280_000_000);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct History {
+    rate: Rate,
+    grains: bool,
+    /// The readable history a reference reader takes, in ns.
+    need: u64,
+}
+
+impl History {
+    /// For a domain at `rate` and `block` with clock guard `guard`:
+    /// `audio` where it has an audio output, `grains` where it has a video
+    /// or data output. `None` for a rate or block off the timeline.
+    pub fn new(
+        rate: Rational,
+        block: u64,
+        audio: bool,
+        grains: bool,
+        guard: u64,
+    ) -> Option<History> {
+        let rate = Rate::new(rate.numerator, rate.denominator)?;
+        let tau = tick_ns(rate, block)?;
+        let catch_up = catch_up_budget(rate, block, audio)?.checked_mul(tau)?;
+        let reader = Reader {
+            tau,
+            w: CONTACT_WINDOW_NS as u64,
+            g: guard,
+            jitter: WRITE_JITTER_NS,
+            catch_up,
+            continuous: audio,
+        };
+        let need = reader.need();
+        Some(History { rate, grains, need })
+    }
+
+    /// The most the domain may write ahead, in ns, where the MXL domain
+    /// keeps `duration` ns. libmxl rounds a ring down to whole indices; of
+    /// a ring of grains all but one are readable, of samples it allocates
+    /// twice the duration and half are.
+    pub fn ahead(&self, duration: u64) -> u64 {
+        let (n, d) = self.terms();
+        let count = u128::from(duration) * n / (1_000_000_000 * d);
+        let readable = count.saturating_sub(u128::from(self.grains));
+        let ns = u64::try_from(readable * 1_000_000_000 * d / n).unwrap_or(u64::MAX);
+        ns.saturating_sub(self.need)
+    }
+
+    /// The least history duration of the MXL domain, in ns, at which the
+    /// domain may write `ahead` ns ahead of the clock.
+    pub fn duration(&self, ahead: u64) -> u64 {
+        let (n, d) = self.terms();
+        let readable = u128::from(self.need) + u128::from(ahead);
+        let count = (readable * n).div_ceil(1_000_000_000 * d) + u128::from(self.grains);
+        u64::try_from((count * 1_000_000_000 * d).div_ceil(n)).unwrap_or(u64::MAX)
+    }
+
+    fn terms(&self) -> (u128, u128) {
+        let term = |v: i64| u128::from(v.unsigned_abs());
+        (term(self.rate.numerator()), term(self.rate.denominator()))
+    }
 }
 
 #[cfg(test)]
@@ -631,5 +773,83 @@ mod tests {
             report(Value::Null, json!(["singleton"]), json!([])),
             [line("singleton", "50.0 ms, no inputs")]
         );
+    }
+
+    const MS: u64 = 1_000_000;
+
+    fn video(numerator: i64, denominator: i64, guard: u64) -> History {
+        History::new(Rational::new(numerator, denominator), 1, false, true, guard).unwrap()
+    }
+
+    // On libmxl's 200 ms, 50p may write 47.8 ms ahead with the default
+    // guard and 57.8 ms with a 1 ms one; 25p and 29.97p not at all, and 30p
+    // 4.4 ms with the 1 ms one only.
+    // The fractional rates lose the part of a grain libmxl rounds away.
+    #[test]
+    fn the_default_history_bounds_the_write_ahead_of_each_rate() {
+        let us = |h: History, duration| h.ahead(duration) / 1000;
+        for guard in [6 * MS, MS] {
+            for (n, d) in [(25, 1), (30000, 1001)] {
+                assert_eq!(video(n, d, guard).ahead(DEFAULT_HISTORY_NS), 0, "{n}/{d}");
+            }
+        }
+        assert_eq!(video(30, 1, 6 * MS).ahead(DEFAULT_HISTORY_NS), 0);
+        assert_eq!(us(video(30, 1, MS), DEFAULT_HISTORY_NS), 4_466);
+        assert_eq!(us(video(50, 1, 6 * MS), DEFAULT_HISTORY_NS), 47_800);
+        assert_eq!(us(video(50, 1, MS), DEFAULT_HISTORY_NS), 57_800);
+        // 11 grains at 59.94p, 10 readable, 166.8 ms, of which a reader
+        // takes 120.9.
+        assert_eq!(us(video(60000, 1001, 6 * MS), DEFAULT_HISTORY_NS), 45_899);
+        // 280 ms serves the rates below 50p.
+        assert_eq!(us(video(25, 1, 6 * MS), 280 * MS), 47_800);
+        assert_eq!(us(video(25, 1, MS), 280 * MS), 57_800);
+        assert_eq!(us(video(30000, 1001, 6 * MS), 280 * MS), 61_266);
+        assert_eq!(us(video(30000, 1001, MS), 280 * MS), 71_266);
+        assert_eq!(us(video(30, 1, 6 * MS), 280 * MS), 61_133);
+        assert_eq!(us(video(30, 1, MS), 280 * MS), 71_133);
+    }
+
+    // Audio's bound follows from its block: 1 ms blocks take 94.2 ms of
+    // the 200 ms, 10 ms of them the hold, which a tick shorter than the
+    // contact window does not shorten, and blocks of 1024 samples two
+    // ticks of 21.3 ms twice.
+    #[test]
+    fn an_audio_bound_follows_the_block() {
+        let audio =
+            |block| History::new(Rational::new(48000, 1), block, true, false, 6 * MS).unwrap();
+        assert_eq!(audio(48).ahead(DEFAULT_HISTORY_NS), 105_800_000);
+        assert_eq!(audio(1024).ahead(DEFAULT_HISTORY_NS) / 1000, 42_466);
+        // 94.2 ms are 4521.6 samples: 4522.
+        assert_eq!(audio(48).duration(0), 94_208_334);
+    }
+
+    // The duration a rate is told holds the write-ahead it was asked for,
+    // and one nanosecond less does not: it is the least one.
+    #[test]
+    fn the_needed_duration_is_the_least_that_holds_the_write_ahead() {
+        let at = |x: u64| video(25, 1, 6 * MS).duration(x);
+        assert_eq!((at(0), at(47_800_000)), (240 * MS, 280 * MS));
+        assert_eq!(video(25, 1, MS).duration(57_800_000), 280 * MS);
+        assert_eq!(at(47_800_001), 320 * MS);
+        let rates = [
+            (24000, 1001, 1),
+            (25, 1, 1),
+            (30000, 1001, 1),
+            (50, 1, 1),
+            (60000, 1001, 1),
+            (48000, 1, 48),
+            (48000, 1, 1024),
+            (44100, 1, 441),
+        ];
+        for (n, d, block) in rates {
+            for grains in [true, false] {
+                let h = History::new(Rational::new(n, d), block, !grains, grains, 6 * MS).unwrap();
+                for x in [1, 20 * MS, 47_800_000, 300 * MS] {
+                    let least = h.duration(x);
+                    assert!(h.ahead(least) >= x, "{n}/{d} at {block}, {x}");
+                    assert!(h.ahead(least - 1) < x, "{n}/{d} at {block}, {x}");
+                }
+            }
+        }
     }
 }
