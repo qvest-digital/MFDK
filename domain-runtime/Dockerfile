@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 # The domain runtime: libmxl built unchanged from the revision bom/bom.yaml
 # pins, for the arch of the build host, at that arch's baseline. build.sh

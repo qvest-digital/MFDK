@@ -197,7 +197,9 @@ jobs:
             [[ $file != *.rows.json ]] || continue
             name=${file##*/}
             out=$(mktemp -d)
-            docker run --rm -v "$PWD/$file:/input/$name:ro" -v "$out:/out" "$image" \
+            # As the owner of $out: the image's own user cannot write there.
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -v "$PWD/$file:/input/$name:ro" -v "$out:/out" "$image" \
               --mfdk-golden "/input/$name" /out/result.json
             docker run --rm -v "$PWD/tests/golden:/history:ro" -v "$out:/out:ro" "$BUILDER" \
               mfdk-image-golden "${name%.json}" /out/result.json "/history/${name%.json}.rows.json"

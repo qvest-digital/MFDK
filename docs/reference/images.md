@@ -55,7 +55,10 @@ exports. It writes the in-image BOM, `/opt/mfdk/share/mfdk/bom.json`:
 `bom/bom.yaml` with `arch`, `mfdkVersion`, the `domainRuntime` key and
 `libmxlSha256`, the sha256 of the domain runtime's libmxl.
 The runtime image carries the label
-`org.qvest-digital.mfdk.domain-runtime` with that key.
+`org.qvest-digital.mfdk.domain-runtime` with that key. It and the
+witness image run as user and group 65532 unless the container names
+others; an image built on the runtime inherits that, one on the
+accelerator flavour has the user of its base.
 Every build into a shared `/target` cache mount touches its sources
 first: cargo judges a local crate fresh by its files' times, which
 `COPY` keeps from the context, so a checkout older than the cached

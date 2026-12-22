@@ -152,11 +152,14 @@ ARG DOMAIN_RUNTIME
 LABEL org.qvest-digital.mfdk.domain-runtime="${DOMAIN_RUNTIME}"
 COPY --from=assemble /out/runtime/ /
 COPY --from=sbom /sbom/runtime.cdx.json /opt/mfdk/share/mfdk/sbom.cdx.json
+# The user the chart runs engines as by default.
+USER 65532:65532
 
 
 FROM scratch AS witness
 COPY --from=build /out/witness/ /
 COPY --from=sbom /sbom/witness.cdx.json /opt/mfdk/share/mfdk/sbom.cdx.json
+USER 65532:65532
 ENTRYPOINT ["/mfdk-witness"]
 
 
