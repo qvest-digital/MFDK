@@ -1,9 +1,12 @@
 //! The witness binary as its pod runs it.
 
+#[path = "../../mfdk-replica/tests/common/port.rs"]
+mod port;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 use mfdk_replica::contact::{Contact, Timing};
@@ -30,10 +33,15 @@ fn get(addr: &str, path: &str) -> (u16, String) {
     (head[9..12].parse().unwrap(), body.to_owned())
 }
 
-/// An address nothing listens on.
-fn unused() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+/// A witness and its directory, both gone when the test ends or fails.
+struct Running(Child, PathBuf);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
 }
 
 /// An engine in slot 1 of instance `w` that reports to the witness at
@@ -95,7 +103,7 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     std::fs::write(dir.join("ca.key"), ca.key().serialize_pem()).unwrap();
     let file = |name: &str| dir.join(name).display().to_string();
     let contact = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (one, witness) = (contact.local_addr().unwrap(), unused());
+    let (one, witness) = (contact.local_addr().unwrap(), port::free());
     let mut child = Command::new(env!("CARGO_BIN_EXE_mfdk-witness"))
         .env_clear()
         .env("MFDK_CLUSTER_ID", "w")
@@ -104,7 +112,12 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
         .env("MFDK_CONTACT_LISTEN", &witness)
         .env(
             "MFDK_PEERS",
-            format!("1={}/{one},2={}/{}", unused(), unused(), unused()),
+            format!(
+                "1={}/{one},2={}/{}",
+                port::free(),
+                port::free(),
+                port::free()
+            ),
         )
         .env("MFDK_PEER_CA", file(""))
         .env("MFDK_PEER_HOST", "127.0.0.1")
@@ -112,7 +125,9 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let stdout = child.stdout.take().unwrap();
+    let _running = Running(child, dir.clone());
+    let mut lines = BufReader::new(stdout).lines();
     let addr = loop {
         let line = lines.next().expect("the witness exited").unwrap();
         let record: Value = serde_json::from_str(&line).unwrap();
@@ -168,19 +183,16 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
         line.expect(&series).parse().unwrap()
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while age("1").is_nan() {
+    while !(0.0..1.0).contains(&age("1")) {
         assert!(
             std::time::Instant::now() < deadline,
-            "no age of slot 1's reports"
+            "slot 1's reports are {} s old",
+            age("1")
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!((0.0..1.0).contains(&age("1")), "{}", age("1"));
     assert!(age("2").is_nan());
     drop(engine);
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // The witness never runs unseated: an empty cluster id refuses its
@@ -212,7 +224,7 @@ fn the_witness_binary_runs_the_roll_gate() {
             .output()
             .unwrap()
     };
-    let none = unused();
+    let none = port::free();
     let out = gate(&[
         "--rolling=witness",
         &format!("--engines={none},{none}"),

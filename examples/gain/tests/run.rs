@@ -100,7 +100,10 @@ impl Sources {
             while !stopped.load(Ordering::Relaxed) {
                 let ahead = mxl.index_at(rate(), mxl.now()) + 480;
                 for (writer, value) in &mut writers {
-                    let mut samples = writer.open(next..ahead).unwrap();
+                    // After a stall of the host only what one write holds;
+                    // the outputs are checked at a recent block.
+                    let from = next.max(ahead - writer.longest());
+                    let mut samples = writer.open(from..ahead).unwrap();
                     for part in samples.channel(0) {
                         part.as_chunks_mut::<4>().0.fill(*value);
                     }

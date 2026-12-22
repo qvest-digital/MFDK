@@ -1362,14 +1362,9 @@ mod tests {
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            let mut head = Vec::new();
-            let mut b = [0; 1];
-            while !head.ends_with(b"\r\n\r\n") {
-                std::io::Read::read_exact(&mut s, &mut b).unwrap();
-                head.push(b[0]);
-            }
-            assert!(take("/x-nmos/node/v1.3/", &head).is_none());
-            take(PATH, &head).unwrap()(s);
+            let head = read_head(&mut s);
+            assert!(take("/x-nmos/node/v1.3/", head.as_bytes()).is_none());
+            take(PATH, head.as_bytes()).unwrap()(s);
         });
         let (mut ws, _) = tungstenite::connect(format!("ws://{addr}{PATH}")).unwrap();
         let mut send = |m: Value| {

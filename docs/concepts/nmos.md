@@ -100,6 +100,8 @@ stateDiagram-v2
     held --> registered: heartbeat 404, POST all
     registered --> registered: heartbeat every 5 s, POST what changed
     registered --> registered: heartbeat 404, POST all
+    registered --> registered: a resource refused, held back until it changes
+    registered --> registered: stopped part way, heartbeat, then what is left
     registered --> registered: no answer, heartbeat at next registry, POST all
 ```
 
@@ -141,8 +143,9 @@ then 10 seconds.
 ### Changing registries
 
 A timeout or server error moves registration to the next endpoint
-after a delay that doubles from 1 to 10 seconds. DNS refresh preserves
-the delay and the pending endpoint while it remains listed.
+after a delay that doubles from 1 to 10 seconds, and starts again at 1
+when the failed step registered or removed something. DNS refresh
+preserves the delay and the pending endpoint while it remains listed.
 
 The registrar remembers child IDs for up to 64 withdrawn addresses
 for 10 minutes, dropping the oldest first. After eviction, the registrar
@@ -152,12 +155,46 @@ After each switch the registrar heartbeats first. A 200 confirms the
 Node exists.
 The registrar removes obsolete children known from either registry and
 reposts all current resources without deleting the Node. A 404 starts
-a full registration. A 401 or 403 is asked again after the
-backoff, a heartbeat first. A 409, a Node registered under another API
-version, holds the registration: each step after the backoff only
-heartbeats, until the answer is no longer 409. Any other 4xx refuses
-the documents, which are not sent again until they change; the
-registrar stays, as a successor would send the same documents.
+a full registration.
+
+A step that stops part way, at a timeout, a server error, a 401, 403,
+408 or 429, keeps what the registry accepted, and the next step at that
+registry sends only what is left. So a registry that takes fewer
+resources in a row than the instance has still gets all of them, as do
+two registries that fail in turn: each is asked again before it drops
+the Node, about 12 s after a heartbeat.
+
+One document that is always answered with a server error, a timeout, 408
+or 429 holds back those after it. With several registries a server error
+or timeout also changes registry each time, so the Node itself then
+comes and goes at each of them.
+
+The registrar keeps what a registry accepted for each address until a
+registration completes at another one, or one answers a heartbeat with
+404 or the Node with 201: they may share their records, so everything is
+then posted again after a switch. Every step but the first of a new
+registration starts with a heartbeat, and a registry that answers no
+request beyond that one gets no further.
+
+### Refused requests
+
+| answer | what the registrar does |
+|---|---|
+| 401, 403, 408, 429 | asks again after the backoff, a heartbeat first. It does not read `Retry-After` |
+| 409 to a heartbeat or the Node, which is registered under another API version | only heartbeats, one after each backoff, until the answer is no longer 409 |
+| any other 4xx to a heartbeat | heartbeats again after the backoff |
+| any other 4xx to a POST or DELETE of a resource, and a 409 to any but the Node | holds that resource back and goes on with the others and the heartbeats |
+
+A resource held back is sent again when it changes, when the registry
+answers a heartbeat with 404, or at another registry. A registry takes
+a Device only while it holds the Node, and any other resource only while
+it holds the Device. So while the registry has no version of a refused
+parent, the resources under it wait too; with an earlier version there,
+they go on. A 201 to a changed Node or Device says that the registry had
+lost it, so the resources under it are all sent again. A refused Node of
+which the registry has no version ends the requests until the Node
+changes. The registrar stays, as a successor would send the same
+documents.
 
 An engine that stops leading stops heartbeating without a DELETE.
 When the set stops (`stop` or `all departing`), it attempts a DELETE
@@ -269,7 +306,7 @@ These writes take no room from the
 |---|---|
 | `MFDK_NMOS_INSTANCE` | without it IS-04 stays off and `nmos.unregistered` says so |
 | `MFDK_NMOS_SEED`, `MFDK_NAMESPACE`, `MFDK_POD_IP` | with `MFDK_NMOS_INSTANCE`; missing, the start is refused with exit 78. The seed is needed without a registry too, so no id changes when one is added |
-| `MFDK_NMOS_REGISTRY` | comma-separated HTTP URLs, empty for [DNS-SD](#finding-a-registry). Any other scheme refuses the start |
+| `MFDK_NMOS_REGISTRY` | comma-separated HTTP URLs, port 80 unless given, empty for [DNS-SD](#finding-a-registry). Any other scheme refuses the start |
 | `MFDK_NMOS_LISTEN`, `MFDK_NMOS_NODE_LABEL`, `MFDK_NMOS_CONTROL` | optional, as above |
 
 ## Port groups and receiver capabilities
