@@ -5288,17 +5288,43 @@ fn an_output_ring_depth_is_known_once_its_lane_is_built() {
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn inputs_sharing_a_flow_read_it_after_it_was_created_again() {
     for audio in [false, true] {
-        for pending in [false, true] {
-            let name = format!("shared-{audio}-{pending}");
-            let end = [Some(0xc0), Some(0xc0)];
-            assert_eq!(shared_flow(&name, audio, pending), end, "{name}");
+        for pending in [
+            Pending::No,
+            Pending::Once,
+            Pending::Postponed,
+            Pending::AsCreated,
+        ] {
+            let name = format!("shared-{audio}-{pending:?}");
+            let own = match pending {
+                Pending::No | Pending::AsCreated => 0xc0,
+                _ => 0xa0,
+            };
+            let read = [[Some(own), Some(0xc0)], [Some(0xc0); 2]];
+            assert_eq!(shared_flow(&name, audio, pending), read, "{name}");
         }
     }
 }
 
-/// What two inputs read at the end of a shared flow created again at tick
-/// 10. With `pending`, the first reads its own flow until tick 230.
-fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
+/// Whether the first input reads the shared flow from the start, or by a
+/// switch: one, one scheduled first for earlier and then cancelled under
+/// the next, or one right after the flow was created again, which takes
+/// the reader of the old one and so lets go of it later than the other
+/// input asks for the new one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pending {
+    No,
+    Once,
+    Postponed,
+    AsCreated,
+}
+
+/// What two inputs read at tick 160 and at the end of a shared flow created
+/// again at tick 10, for which they ask from the 100 ticks of the stall
+/// time on. An input told to let go, or that another holds the old flow
+/// still, asks again at the next tick and not a stall time later, so both
+/// read by tick 160. With `pending`, the first reads its own flow until
+/// tick 230, or 11 for the switch right after.
+fn shared_flow(name: &str, audio: bool, pending: Pending) -> [[Option<u8>; 2]; 2] {
     const SHARED: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b21";
     let libmxl = libmxl();
     let dir = domain_dir(&libmxl, name);
@@ -5343,8 +5369,9 @@ fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
             input(Fill::Empty)
         }
     };
+    let switched = pending != Pending::No;
     let inputs = vec![
-        spec("in", if pending { INPUT } else { SHARED }),
+        spec("in", if switched { INPUT } else { SHARED }),
         spec("in2", SHARED),
     ];
     let (mut feeder, taker) = params(&schedule, first, first, start);
@@ -5359,14 +5386,23 @@ fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
         None,
     )
     .unwrap();
-    if pending {
-        let route = Route {
-            at: 1,
-            flow: Some(SHARED.to_owned()),
-        };
+    let to_shared = |at| Route {
+        at,
+        flow: Some(SHARED.to_owned()),
+    };
+    if switched {
+        let mut route = to_shared(1);
         assert!(feeder.announce(0, route.clone()));
+        if pending == Pending::Postponed {
+            route = to_shared(2);
+        }
         let change = Change {
-            from: first + 230,
+            from: first
+                + if pending == Pending::AsCreated {
+                    11
+                } else {
+                    230
+                },
             input: 0,
             state: InputState::Live,
             flow: None,
@@ -5379,6 +5415,7 @@ fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
     let stop = AtomicBool::new(false);
     let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
     let mut last = [None; 2];
+    let mut soon = last;
     thread::scope(|s| {
         s.spawn(|| opener::run(opener, &stop));
         hard::run(
@@ -5400,6 +5437,18 @@ fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
                     }
                 });
                 outs.get_mut(OUT).fill(1);
+                if tick == 160 {
+                    soon = last;
+                }
+                if tick == 5 && pending == Pending::Postponed {
+                    // The route in force takes the first one back.
+                    let own = Route {
+                        at: 0,
+                        flow: Some(INPUT.to_owned()),
+                    };
+                    assert!(feeder.announce(0, own));
+                    assert!(feeder.announce(0, to_shared(2)));
+                }
                 if tick == 10 {
                     drop(shared.take());
                     shared = Some(source(SHARED));
@@ -5407,7 +5456,12 @@ fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
                 own(tick + 1, 0xa0);
                 shared.as_mut().unwrap()(tick + 1, if tick < 10 { 0xb0 } else { 0xc0 });
                 // The clock is virtual; the opener needs real time.
-                let ms = if tick == 0 || tick == 10 { 500 } else { 15 };
+                let ms = match tick {
+                    // Before the opener finds the flow created again.
+                    10 if pending == Pending::AsCreated => 0,
+                    0 | 5 | 10 => 500,
+                    _ => 15,
+                };
                 thread::sleep(Duration::from_millis(ms));
                 Outcome::Write
             },
@@ -5415,7 +5469,7 @@ fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
             &stop,
         );
     });
-    last
+    [soon, last]
 }
 
 // The silence of the first committed flow has the samples of its rate at

@@ -1932,7 +1932,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let n = lanes_inputs.len().max(1);
         let (requests, requests_rx) = ring(n);
         let (answers_tx, answers) = ring(n);
-        let (aheads_tx, aheads) = ring(n);
+        // One announcement hands back and opens at once.
+        let (aheads_tx, aheads) = ring(2 * n);
         let routes = params.routes.take().unwrap_or_else(|| ring(1).1);
         // Between two turns of the opener an input hands back at most a
         // reader, a held slot and a silence per answer, two flows opened

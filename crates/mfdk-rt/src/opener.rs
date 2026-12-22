@@ -68,6 +68,9 @@ struct Routes {
     handed: Option<(u64, u64)>,
     /// The same once it was taken back, until its reader is released.
     back: Option<(u64, u64)>,
+    /// The earliest apply point announced since the tick thread was last
+    /// told to hand back what it holds from one on.
+    drop: Option<u64>,
 }
 
 impl Routes {
@@ -80,16 +83,26 @@ impl Routes {
             due: None,
             handed: None,
             back: None,
+            drop: None,
         }
     }
 
-    /// Takes an announced route, which replaces every one not yet in
-    /// force it knows from the same apply point on. A route announced
-    /// without a flow has nothing to open.
+    /// Takes an announced route, which replaces every one it knows from
+    /// the same apply point on: what the tick thread holds for those goes
+    /// back, also while the route's own flow is not there. A route
+    /// announced without a flow has nothing to open, and one announced
+    /// again, the one in force as a later one was cancelled, is open or
+    /// asked for already: only what was opened for later ones goes back.
     fn announced(&mut self, route: Route) {
-        (self.due, self.handed, self.back) = (Some(route.at), None, None);
-        self.known.retain(|r| r.at != route.at);
-        self.known.push(route);
+        let again = self.known.contains(&route);
+        let from = route.at + u64::from(again);
+        self.drop = Some(self.drop.map_or(from, |at| at.min(from)));
+        self.due = (!again).then_some(route.at);
+        (self.handed, self.back) = (None, None);
+        self.known.retain(|r| r.at < from);
+        if !again {
+            self.known.push(route);
+        }
         if self.known.len() > KNOWN {
             self.known.remove(0);
         }
@@ -205,6 +218,14 @@ pub fn run(mut end: OpenerEnd<'_, '_>, stop: &AtomicBool) {
 /// refused, is tried again at the next look.
 fn open_ahead(end: &mut OpenerEnd<'_, '_>, routes: &mut [Routes]) {
     for (input, r) in routes.iter_mut().enumerate() {
+        // Before anything is opened: a cancelled route's reader of a flow
+        // created again since keeps every input from opening it.
+        if let Some(at) = r.drop {
+            if end.aheads.push((input, at, None)).is_err() {
+                continue;
+            }
+            r.drop = None;
+        }
         if let Some((at, _)) = r.handed {
             let flow = r.known.iter().find(|k| k.at == at);
             let flow = flow.and_then(|k| k.flow.as_deref()).unwrap_or_default();
@@ -279,7 +300,8 @@ mod tests {
 
     // A request names its route by the apply point, so it opens that
     // route's flow while a later one is announced. A cancel announces the
-    // route in force again, which supersedes the one cancelled.
+    // route in force again, which hands back what was opened for the one
+    // cancelled and nothing else.
     #[test]
     fn a_request_opens_the_flow_of_the_route_it_names() {
         let route = |at, flow: Option<&str>| Route {
@@ -291,12 +313,14 @@ mod tests {
             due: None,
             handed: None,
             back: None,
+            drop: None,
         };
         r.announced(route(100, Some("b")));
         assert_eq!(r.due, Some(100));
         assert_eq!(r.flow(0).as_deref(), Some("a"));
         r.announced(route(0, Some("a")));
-        assert_eq!(r.due, Some(0));
+        assert_eq!((r.due, r.drop), (None, Some(1)));
+        assert_eq!(r.known, [route(0, Some("a"))]);
         r.announced(route(200, None));
         assert_eq!(r.flow(200), None);
         assert_eq!(r.known, [route(200, None)]);

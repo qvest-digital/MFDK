@@ -118,10 +118,10 @@ pub struct InputChanges {
     short: Vec<bool>,
     pending: VecDeque<Change>,
     /// Per input, its IS-05 command, what it reads at the last tick, and
-    /// what the opener was told last.
+    /// what the opener knows: the route in force, then those pending.
     commands: Vec<String>,
     routes: Vec<Route>,
-    announced: Vec<Route>,
+    announced: Vec<Vec<Route>>,
     announcements: VecDeque<(usize, Route)>,
 }
 
@@ -145,7 +145,7 @@ impl InputChanges {
             followed: vec![Vec::new(); specs.len()],
             short: vec![false; specs.len()],
             commands: specs.iter().map(command).collect(),
-            announced: routes.clone(),
+            announced: routes.iter().map(|r| vec![r.clone()]).collect(),
             routes,
             announcements: VecDeque::new(),
             specs,
@@ -169,7 +169,7 @@ impl InputChanges {
             if let Some(route) = routes::route_at(observed, &self.commands[i], start) {
                 spec.flow = route.flow.clone().unwrap_or_default();
                 self.routes[i].flow = route.flow;
-                self.announced[i] = self.routes[i].clone();
+                self.announced[i] = vec![self.routes[i].clone()];
             }
         }
         specs
@@ -177,24 +177,31 @@ impl InputChanges {
 
     /// Queues for the opener the flow of each activation `pending`, the
     /// commands committed and not applied as `(apply point, name, arguments)`, so it is
-    /// open at its tick. An activation cancelled since is superseded by the
-    /// route in force.
+    /// open at its tick. Once one was cancelled, the route in force goes
+    /// first, which takes back every flow opened for a later one, then those
+    /// still pending.
     pub fn announce<'e>(&mut self, pending: impl Iterator<Item = (u64, &'e str, &'e [u8])>) {
-        let mut wanted = self.routes.clone();
+        let mut wanted: Vec<_> = self.routes.iter().map(|r| vec![r.clone()]).collect();
         for (at, name, args) in pending {
             let input = self.commands.iter().position(|c| c == name);
             if let Some(i) = input
                 && let Some(route) = routes::activates(at, args)
                 && route.flow != self.routes[i].flow
             {
-                wanted[i] = route;
+                wanted[i].push(route);
             }
         }
-        for (i, route) in wanted.into_iter().enumerate() {
-            if route != self.announced[i] {
-                self.announcements.push_back((i, route.clone()));
-                self.announced[i] = route;
-            }
+        for (i, wanted) in wanted.into_iter().enumerate() {
+            let told = &mut self.announced[i];
+            // Routes left by the ones in force since.
+            told.retain(|r| r.at >= wanted[0].at);
+            let known = match wanted.starts_with(told) {
+                true => told.len(),
+                false => 0,
+            };
+            let news = wanted[known..].iter().map(|r| (i, r.clone()));
+            self.announcements.extend(news);
+            *told = wanted;
         }
     }
 
@@ -715,6 +722,29 @@ mod tests {
         assert_eq!(told(Some(&next)), None);
         assert_eq!(told(None), Some(to(0, spec("in").flow)));
         assert_eq!(told(None), None);
+    }
+
+    // An activation cancelled while the next one is pending already, with
+    // no tick in between, is taken back before the next one is announced.
+    // One that applied is not: its successor alone is news.
+    #[test]
+    fn an_activation_cancelled_under_a_later_one_is_taken_back() {
+        let rx = "mfdk.is05.receiver.in";
+        let next = args(true, "b");
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
+        let told = |inputs: &mut InputChanges, pending: &[u64]| {
+            inputs.announce(pending.iter().map(|at| (*at, rx, &next[..])));
+            let told: Vec<u64> = inputs.announcements.drain(..).map(|(_, r)| r.at).collect();
+            told
+        };
+        assert_eq!(told(&mut inputs, &[900]), [900]);
+        assert_eq!(told(&mut inputs, &[900, 1000]), [1000]);
+        assert_eq!(told(&mut inputs, &[1000]), [0, 1000]);
+        assert_eq!(told(&mut inputs, &[1000]), [0u64; 0]);
+        let mut observed = Observed::default();
+        observed.activate(rx, &next, 1000);
+        inputs.at(&observed, (1, 1000), &[None], takes, Fit::default());
+        assert_eq!(told(&mut inputs, &[]), [0u64; 0]);
     }
 
     // A committed flow is judged once on the definition the entry carries
