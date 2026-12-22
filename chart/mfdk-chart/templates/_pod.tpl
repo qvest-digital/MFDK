@@ -217,6 +217,9 @@ spec:
         - {name: secret-{{ $i }}, mountPath: {{ printf "/etc/mfdk/secrets/%s" $name | quote }}, readOnly: true}
         {{- end }}
         - {name: mxl, mountPath: /run/mxl}
+        {{- if include "mfdk.domainDef" . }}
+        - {name: config, mountPath: /run/mxl/domain_def.json, subPath: domain_def.json, readOnly: true}
+        {{- end }}
   volumes:
     {{- if and (not $replicated) .Values.mfdk.profile.persistent }}
     - name: store

@@ -123,9 +123,9 @@ fn node_exposes_the_planned_limits_and_current_timing() {
     let member = flow(Essence::Audio { channels: 2 });
     assert!(r.caps.accepts(&member));
     node.receivers.push(r);
-    let routes =
-        mfdk_nmos::node::routes(move || node.instance("127.0.0.1", 1, (80, 30, 2)).resources());
-    let response = routes("GET", "/x-nmos/node/v1.3/receivers/");
+    let resources = move || node.instance("127.0.0.1", 1, (80, 30, 2)).resources();
+    let routes = mfdk_nmos::node::routes(resources, None);
+    let response = routes("GET", "/x-nmos/node/v1.3/receivers/", b"");
     assert_eq!(response.status, 200);
     let receivers: Value = serde_json::from_slice(&response.body).unwrap();
     let r = &receivers[0];

@@ -9,15 +9,18 @@ use std::time::{Duration, Instant};
 
 use mfdk_nmos::discovery::Discovery;
 use mfdk_nmos::register::{self, Error, Fenced, Held, Http, Registration};
-use mfdk_nmos::{Ids, Instance, Kind, Receiver, Sender};
+use mfdk_nmos::{Ids, Instance, Kind, Receiver, Sender, Subscription};
 use mfdk_obs::log::{events, log};
 use mfdk_replica::contact::Timing;
-use mfdk_replica::entry::Body;
+use mfdk_replica::entry::{Body, Decl};
 use mfdk_replica::exchange::tai_now;
+use mfdk_replica::observe::Observed;
+use mfdk_time::Rate;
 use serde_json::{Value, json};
 
 use crate::exit::Exit;
 use crate::replica::Replica;
+use crate::replica::api::NO_LEADER;
 
 /// How often the registrar heartbeats.
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -74,16 +77,18 @@ pub type Served = Mutex<Vec<(Kind, Value)>>;
 pub(crate) fn listen(
     addr: &str,
     served: Arc<Served>,
+    connection: Option<Arc<mfdk_obs::ops::AnyRoutes>>,
     upgrade: Option<Arc<mfdk_obs::ops::Upgrade>>,
 ) -> Result<std::net::SocketAddr, Exit> {
     let listener = mfdk_obs::ops::bind(Some(addr))
         .map_err(|e| Exit::refused(format!("MFDK_NMOS_LISTEN {addr}: {e}")))?;
-    let routes = mfdk_nmos::node::routes(move || {
+    let resources = move || {
         served
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    });
+    };
+    let routes = mfdk_nmos::node::routes(resources, connection);
     mfdk_obs::ops::serve_any_origin(listener, routes, upgrade)
         .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))
 }
@@ -100,6 +105,8 @@ pub struct Nmos {
     /// The command API's base URL, from `MFDK_NMOS_CONTROL`, and whether
     /// it requires a token: any `MFDK_AUTH_MODE` but `off`.
     pub control: Option<(String, bool)>,
+    /// The Connection API's backend, while it is served.
+    pub connection: Option<Arc<Connect>>,
     /// The IS-12 device model, with IS-12 on.
     pub device: Option<Arc<mfdk_nmos::device::Device>>,
     /// When the process started, TAI ns: the version of a singleton's
@@ -178,6 +185,7 @@ impl Nmos {
             control: var("MFDK_NMOS_CONTROL")
                 .filter(|v| !v.is_empty())
                 .map(|href| (href, var("MFDK_AUTH_MODE").as_deref() != Some("off"))),
+            connection: None,
             device: None,
             started,
             raise: 0,
@@ -221,10 +229,18 @@ impl Nmos {
                 })
                 .collect(),
             control: self.control.clone(),
+            connection: self.connection.is_some(),
             ncp: self.device.is_some(),
             ports_at: registrar_at.max(at),
             registrar_at,
         }
+    }
+
+    /// Whether the MXL domain's id, which the Connection API names, was
+    /// read; true while the API is not served.
+    pub fn domain_read(&self) -> bool {
+        use mfdk_nmos::connection::Backend;
+        (self.connection.as_ref()).is_none_or(|c| c.domain().is_some())
     }
 
     /// The resources at its start: a singleton's as its own, a set's as
@@ -251,7 +267,12 @@ impl Nmos {
             return Vec::new();
         };
         let moved = moved(&self.base, &v.timing, now);
-        self.instance(host, *at, moved).resources()
+        let mut instance = self.instance(host, *at, moved);
+        if let Some(c) = &self.connection {
+            let commands = c.path.commands.get();
+            subscribe(&mut instance, commands.observed(), &c.ports, now);
+        }
+        instance.resources()
     }
 
     /// Keeps `served`, what the Node API answers, at the resources in
@@ -434,6 +455,394 @@ impl Nmos {
     }
 }
 
+/// The IS-05 command of each configured port that `descriptor` marks
+/// as a sender or a receiver, by its role and name, with IS-04 and
+/// IS-05 on; none with either off. `outputs` and `inputs` give each
+/// configured port's name and its declared entry.
+pub fn is05_commands<'a>(
+    descriptor: &Value,
+    outputs: impl Iterator<Item = (&'a str, usize)>,
+    inputs: impl Iterator<Item = (&'a str, usize)>,
+) -> Vec<String> {
+    if descriptor["nmos"]["is04"] != true || descriptor["nmos"]["is05"] != true {
+        return Vec::new();
+    }
+    let ports = &descriptor["components"][0];
+    let marked = |role: &'static str, list: &'static str| {
+        move |(name, entry): (&str, usize)| {
+            (ports[list][entry]["nmos"] == role).then(|| crate::routes::command(role, name))
+        }
+    };
+    let senders = outputs.filter_map(marked("sender", "outputs"));
+    senders
+        .chain(inputs.filter_map(marked("receiver", "inputs")))
+        .collect()
+}
+
+/// The declaration every IS-05 command `name` is admitted under: it sets
+/// its port, and a scheduled one locks the port until it applies, up to
+/// 24 h ahead.
+pub fn is05_decl(name: &str) -> Decl {
+    Decl {
+        keys: vec![name.to_owned()],
+        set: true,
+        lock: true,
+        max_ahead: 24 * 3600 * 1_000_000_000,
+    }
+}
+
+/// How long a domain definition that could not be read is not read again.
+const DOMAIN_RETRY: Duration = Duration::from_secs(10);
+
+/// What bounds the margin a new sender may ask of an input.
+pub struct Ceiling {
+    /// The timing the set starts with, and the raise allowance Y in ns.
+    pub base: Timing,
+    pub raise: u64,
+    /// The write lateness `W_0 + Y` the outputs publish, in ns.
+    pub published: i64,
+    /// The margin input `input` needs reading a flow of a definition.
+    pub floor: crate::replica::InputFloor,
+}
+
+impl Ceiling {
+    /// Refuses, naming `margin_ceiling`, the flow of definition `def` for
+    /// input `input` when the write lateness it publishes needs a margin
+    /// the set cannot raise to from the timing `now` in force. One without
+    /// a published write lateness passes.
+    fn admits(&self, input: u16, def: &str, now: &Timing) -> Result<(), Refusal> {
+        let floor = (self.floor)(input, Some(def));
+        let most = [self.base.m, self.base.d, self.base.w, self.raise];
+        let most = most.into_iter().fold(0, u64::saturating_add);
+        let needs = floor.m.saturating_add(now.d).saturating_add(now.w);
+        if !floor.tagged || needs <= most {
+            return Ok(());
+        }
+        Err((
+            400,
+            format!(
+                "margin_ceiling: the flow needs a margin of {} us, past what the write \
+                 lateness of {} us the outputs publish allows",
+                floor.m / 1000,
+                self.published / 1000
+            ),
+        ))
+    }
+}
+
+/// What `observed` holds staged and active on `port` at `now`, and as
+/// pending the first activation taken out ahead of its apply point.
+fn connected(observed: &Observed, port: &Port, now: u64) -> State {
+    let parse = |s: &str| serde_json::from_str::<Value>(s).ok();
+    let Some(c) = observed.connections.get(&port.command) else {
+        return State::default();
+    };
+    let active = c.active_at(now);
+    let taken = c.active.iter().find(|(at, _)| *at > now);
+    State {
+        staged: c.staged.as_deref().and_then(parse),
+        pending: taken.and_then(|(at, (_, a))| Some((parse(a)?, *at))),
+        active: active.and_then(|(at, (p, a))| Some((parse(p)?, parse(a)?, at))),
+    }
+}
+
+/// Sets on the resources of `instance` what the connections active at `now`
+/// say of `ports`, their version raised to the last one's apply point.
+fn subscribe(instance: &mut Instance, observed: &Observed, ports: &[Port], now: u64) {
+    let mut last = 0;
+    let mut of = |role: &str, name: &str| {
+        let command = crate::routes::command(role, name);
+        let Some(port) = ports.iter().find(|p| p.command == command) else {
+            return Subscription::default();
+        };
+        let state = connected(observed, port, now);
+        last = last.max(state.active.as_ref().map_or(0, |(.., at)| *at));
+        let active = mfdk_nmos::connection::active(port, &state, None);
+        // IS-04 names the peer of an active Receiver alone, or of a Sender
+        // that pushes to one unicast Receiver, which none does over MXL.
+        let on = active["master_enable"] == true;
+        let peer = active["sender_id"].as_str().filter(|_| on);
+        Subscription {
+            active: on,
+            peer: peer.map(str::to_owned),
+        }
+    };
+    for s in &mut instance.senders {
+        s.subscription = of("sender", &s.name);
+    }
+    for r in &mut instance.receivers {
+        r.subscription = of("receiver", &r.name);
+    }
+    instance.ports_at = instance.ports_at.max(last);
+}
+
+/// The IS-05 Connection API's backend on a replica's command path.
+pub struct Connect {
+    pub path: crate::replica::api::Path,
+    /// The MXL domain's directory.
+    pub domain: std::path::PathBuf,
+    /// The caps of each receiver, by its IS-05 command.
+    pub caps: std::collections::BTreeMap<String, mfdk_nmos::caps::Constraints>,
+    /// The IS-05 command of each input, in the lane's order.
+    pub inputs: Vec<String>,
+    /// The domain's rate and its tick in indices.
+    pub rate: (Rate, u64),
+    pub ceiling: Ceiling,
+    /// The ports, as the API serves them.
+    pub ports: Vec<Port>,
+    /// The domain's id once read, or when a read last failed.
+    read: Mutex<Result<String, Option<Instant>>>,
+    /// The commands it may still send the log now.
+    writes: mfdk_nmos::Writes,
+}
+
+/// Refuses the flow of definition `def` whose rate an input of a domain at
+/// `rate` with ticks of `block` indices cannot read, as opening it would.
+fn check_rate(def: &str, discrete: bool, (rate, block): (Rate, u64)) -> Result<(), String> {
+    let why = |m: mfdk_mxl::flow::Mismatch| m.to_string();
+    if discrete {
+        return mfdk_mxl::flow::check_grain_rate(def, rate).map_err(why);
+    }
+    (mfdk_rt::lane::continuous_rate(def, rate, block).map(|_| ())).map_err(why)
+}
+
+impl Connect {
+    pub fn new(
+        path: crate::replica::api::Path,
+        domain: std::path::PathBuf,
+        caps: std::collections::BTreeMap<String, mfdk_nmos::caps::Constraints>,
+        inputs: Vec<String>,
+        rate: (Rate, u64),
+        ceiling: Ceiling,
+        ports: Vec<Port>,
+    ) -> Connect {
+        let read = Mutex::new(Err(None));
+        Connect {
+            path,
+            domain,
+            caps,
+            inputs,
+            rate,
+            ceiling,
+            ports,
+            read,
+            writes: Default::default(),
+        }
+    }
+
+    fn principal() -> mfdk_replica::entry::Principal {
+        mfdk_replica::entry::Principal {
+            sub: "anonymous".into(),
+            via: mfdk_replica::entry::Via::NmosIs05,
+            ..Default::default()
+        }
+    }
+
+    /// The activation on `port` not taken out yet: its command, as
+    /// requested, and its apply point.
+    fn pending(&self, port: &Port) -> Option<(mfdk_replica::entry::CommandId, Value, u64)> {
+        let commands = self.path.commands.get();
+        let mut on = commands.pending().filter(|(_, e)| e.name == port.command);
+        on.find_map(|(slot, e)| {
+            let args: Value = serde_json::from_slice(&e.args).ok()?;
+            let a = &args["activation"];
+            a.is_object().then(|| (e.id, a.clone(), slot.0))
+        })
+    }
+
+    /// The answer to a write the command path refused with `p`, and whether
+    /// it can still apply.
+    fn failed(p: mfdk_api::Problem) -> Failed {
+        let why = match p.code() {
+            // IS-05 has no 422.
+            "too_far_ahead" => (400, "the activation is over 24 h ahead".into()),
+            // 409 is another API version's here too.
+            "too_late" => (500, "it applies before the cancel: read /active".into()),
+            // Until every engine enabled it; 409 is another API version's.
+            "command_unavailable" => (503, "a replica does not take connections yet".into()),
+            // It may still commit, so no 503: a client that sent it again
+            // would meet its own activation or make a second.
+            "not_applied" if p.detail.as_deref() != Some(NO_LEADER) => {
+                (500, "not known to be applied: read /staged".into())
+            }
+            _ => {
+                let why = p.detail.clone().unwrap_or_else(|| p.code().into());
+                (p.status(), why)
+            }
+        };
+        (why, p.code() == "not_applied")
+    }
+}
+
+use mfdk_nmos::connection::{Failed, Port, Refusal, State};
+
+impl mfdk_nmos::connection::Backend for Connect {
+    fn state(&self, port: &Port) -> State {
+        // First what is not taken out: one taken out since shows as taken.
+        let pending = self.pending(port).map(|(_, a, at)| (a, at));
+        let mut state = connected(self.path.commands.get().observed(), port, tai_now());
+        state.pending = state.pending.or(pending);
+        state
+    }
+
+    fn domain(&self) -> Option<String> {
+        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(at) = *read
+            && at.is_none_or(|at| at.elapsed() >= DOMAIN_RETRY)
+        {
+            let def = std::fs::read(self.domain.join("domain_def.json")).ok();
+            let id = def.and_then(|d| serde_json::from_slice::<Value>(&d).ok());
+            *read = id
+                .and_then(|v| v["id"].as_str().map(str::to_owned))
+                .ok_or(Some(Instant::now()));
+            if read.is_err() && at.is_none() {
+                let msg = "the domain's domain_def.json gives no id: not ready until it does";
+                log(events::NMOS_DOMAIN_UNREAD, msg, Value::Null);
+            }
+        }
+        read.as_ref().ok().cloned()
+    }
+
+    fn check(&self, port: &Port, flow: &str) -> Result<(), Refusal> {
+        let def = self
+            .domain
+            .join(format!("{flow}.mxl-flow"))
+            .join("flow_def.json");
+        let Ok(def) = std::fs::read_to_string(def) else {
+            return Ok(());
+        };
+        let Ok(parsed) = serde_json::from_str(&def) else {
+            return Ok(());
+        };
+        let caps = self.caps.get(&port.command);
+        if caps.is_some_and(|caps| !caps.accepts(&parsed)) {
+            return Err((400, format!("flow {flow} is outside the receiver's caps")));
+        }
+        let discrete = parsed["format"] != "urn:x-nmos:format:audio";
+        check_rate(&def, discrete, self.rate)
+            .map_err(|why| (400, format!("flow {flow}: {why}")))?;
+        let input = self.inputs.iter().position(|c| *c == port.command);
+        let Some(input) = input.and_then(|i| i.try_into().ok()) else {
+            return Ok(());
+        };
+        let timing = (self.path.commands.get().observed()).timing_at(tai_now());
+        self.ceiling
+            .admits(input, &def, &timing.unwrap_or(self.ceiling.base))
+    }
+
+    fn now(&self) -> u64 {
+        tai_now()
+    }
+
+    fn submit(
+        &self,
+        port: &Port,
+        mut args: Value,
+        received: u64,
+    ) -> Result<(u16, Option<u64>), Failed> {
+        if !self.writes.take() {
+            return Err(((503, "too many connections asked for".into()), false));
+        }
+        use mfdk_api::activation::parse_time;
+        use mfdk_replica::entry::{Late, Request, Requested};
+        if let Some(input) = self.inputs.iter().position(|c| *c == port.command) {
+            args["input"] = json!(input);
+        }
+        let a = &args["activation"];
+        let time = || {
+            a["requested_time"]
+                .as_str()
+                .and_then(parse_time)
+                .unwrap_or(0)
+        };
+        let requested = match a["mode"].as_str() {
+            Some("activate_scheduled_absolute") => Requested::Absolute(time()),
+            // From the one receipt, whichever ports of a bulk it activates.
+            Some("activate_scheduled_relative") => {
+                Requested::Absolute(received.saturating_add(time()))
+            }
+            _ => Requested::Immediate,
+        };
+        let stage_only = a.is_null();
+        let immediate = requested == Requested::Immediate && !stage_only;
+        let request = Request {
+            key: None,
+            principal: Connect::principal(),
+            name: port.command.clone(),
+            digest: mfdk_replica::entry::is05_digest(&port.command),
+            args: args.to_string().into_bytes(),
+            requested,
+            late: Late::Earliest,
+            expires: None,
+            preempt: false,
+        };
+        let record = (self.path.submit)(request, stage_only).map_err(Connect::failed)?;
+        use mfdk_api::Status::*;
+        match record.status {
+            Scheduled if stage_only => Ok((200, None)),
+            Scheduled if immediate => {
+                let why = "the activation is not applied yet: read /active";
+                Err(((500, why.into()), true))
+            }
+            Scheduled => Ok((202, record.apply_at)),
+            // A slow answer can find it applied already.
+            Applied | Unchanged if !immediate && !stage_only => Ok((202, record.apply_at)),
+            Applied | Unchanged => {
+                // The reducer runs ahead of the clock, a singleton's by a
+                // second: the answer says that the connection is in use.
+                let left = |at: u64| at.saturating_sub(tai_now());
+                if immediate && let Some(left) = record.apply_at.map(left) {
+                    thread::sleep(Duration::from_nanos(left));
+                }
+                Ok((200, record.apply_at))
+            }
+            _ => {
+                let why = record.reason.unwrap_or_else(|| "not applied".into());
+                Err(((500, why), false))
+            }
+        }
+    }
+
+    /// Under no rate of its own: it needs an activation that was. One the
+    /// reducer took out applies whatever is sent.
+    fn cancel(&self, port: &Port) -> Result<(), Failed> {
+        let open = self.pending(port);
+        let state = connected(self.path.commands.get().observed(), port, tai_now());
+        let Some((id, _, _)) = open.filter(|_| state.pending.is_none()) else {
+            return Err(Connect::failed(mfdk_api::Problem::new("too_late")));
+        };
+        (self.path.cancel)(id, Connect::principal())
+            .map(|_| ())
+            .map_err(Connect::failed)
+    }
+
+    /// One that wrote leaves an audit record. The API names no client, so a
+    /// refused one is an event under the rate limit: no client can fill the
+    /// log with refusals.
+    fn answered(&self, port: &Port, status: u16, wrote: bool) {
+        static HELD: AtomicU64 = AtomicU64::new(0);
+        if !wrote {
+            if status >= 400 {
+                mfdk_obs::log::log_counted(
+                    events::NMOS_WRITE_REFUSED,
+                    "connection PATCH refused",
+                    json!({"object": port.command, "status": status}),
+                    &HELD,
+                );
+            }
+            return;
+        }
+        let outcome = match status {
+            200 => "accepted",
+            202 => "scheduled",
+            _ => "not_applied",
+        };
+        let write = |r| mfdk_obs::log::audit("command", r);
+        mfdk_api::Audit::begin(&port.command, &Connect::principal(), write)
+            .answered(status, &json!({"status": outcome}));
+    }
+}
+
 /// Resolve one marked input after planning, before applying timing.
 pub fn receiver(name: &str, port: &Value, planned: Option<&Value>) -> Option<Receiver> {
     if port["nmos"] != "receiver" {
@@ -445,6 +854,7 @@ pub fn receiver(name: &str, port: &Value, planned: Option<&Value>) -> Option<Rec
         group_hint: mfdk_nmos::caps::hint(port, name)?,
         read_lateness_ns: 0,
         offset: 0,
+        subscription: Subscription::default(),
     })
 }
 
@@ -498,7 +908,7 @@ fn view(r: &Replica) -> View {
     projection(r.commands.get().observed())
 }
 
-fn projection(o: &mfdk_replica::observe::Observed) -> View {
+fn projection(o: &Observed) -> View {
     View {
         registrar: o.registrar.clone(),
         registered: o.registered.clone(),
@@ -535,6 +945,160 @@ mod tests {
     use super::*;
     use mfdk_mxl::flow::{Essence, FlowDef};
 
+    /// What a write asks of the command path.
+    type Asked = (mfdk_replica::entry::Requested, Value);
+
+    /// A backend with the inputs `cam-a` and `cam-b` whose command path
+    /// answers `answer` and keeps what it was asked.
+    fn connect(
+        answer: impl Fn() -> Result<mfdk_api::Record, mfdk_api::Problem> + Send + Sync + 'static,
+    ) -> (Connect, Port, Arc<Mutex<Vec<Asked>>>) {
+        let known = mfdk_replica::timeline::Commands::new([].into(), [0; 32], [].into());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let into = asked.clone();
+        let path = crate::replica::api::Path {
+            submit: Arc::new(move |r, _| {
+                let args = serde_json::from_slice(&r.args).unwrap();
+                into.lock().unwrap().push((r.requested, args));
+                answer()
+            }),
+            cancel: Arc::new(|_, _| unreachable!()),
+            commands: crate::replica::Live::new(known),
+        };
+        let ceiling = Ceiling {
+            base: timing(100),
+            raise: 0,
+            published: 0,
+            floor: Box::new(|_, _| Default::default()),
+        };
+        let command = |name| crate::routes::command("receiver", name);
+        let port = Port {
+            role: mfdk_nmos::connection::Role::Receiver,
+            id: "r".into(),
+            command: command("cam-b"),
+            flow: None,
+        };
+        let inputs = vec![command("cam-a"), command("cam-b")];
+        let rate = (Rate::new(50, 1).unwrap(), 1);
+        let c = Connect::new(path, "/".into(), [].into(), inputs, rate, ceiling, vec![]);
+        (c, port, asked)
+    }
+
+    fn scheduled() -> mfdk_api::Record {
+        mfdk_api::Record {
+            id: mfdk_replica::entry::CommandId([1; 16]),
+            name: String::new(),
+            status: mfdk_api::Status::Scheduled,
+            requested: mfdk_replica::entry::Requested::Immediate,
+            apply_at: Some(5),
+            late_by: 0,
+            restamps: 0,
+            reason: None,
+            idem: None,
+            revision: None,
+            cancellable_until: None,
+        }
+    }
+
+    // A receiver's command names its input by the lane's order, by which an
+    // activation brings the input up, and a relative time counts from the
+    // PATCH's receipt, one for all ports of a bulk, not from the submit.
+    #[test]
+    fn a_connections_command_names_its_input_and_counts_from_the_receipt() {
+        use mfdk_nmos::connection::Backend as _;
+        use mfdk_replica::entry::Requested;
+        let (c, port, asked) = connect(|| Ok(scheduled()));
+        let relative = json!({"params": {}, "activation":
+            {"mode": "activate_scheduled_relative", "requested_time": "2:0"}});
+        assert_eq!(c.submit(&port, relative.clone(), 7), Ok((202, Some(5))));
+        let (requested, args) = asked.lock().unwrap()[0].clone();
+        assert_eq!(args["input"], 1);
+        assert_eq!(requested, Requested::Absolute(2_000_000_007));
+        // An answer so late that it is applied is still that of a schedule.
+        let applied = || {
+            let mut record = scheduled();
+            record.status = mfdk_api::Status::Applied;
+            Ok(record)
+        };
+        let (c, port, _) = connect(applied);
+        assert_eq!(c.submit(&port, relative, 7), Ok((202, Some(5))));
+    }
+
+    // Each refusal of the command path as IS-05 answers it, and whether the
+    // write can still apply: only one whose fate nobody knows.
+    #[test]
+    fn a_refused_connection_says_whether_it_can_still_apply() {
+        use mfdk_nmos::connection::Backend as _;
+        let now = || json!({"params": {}, "activation": {"mode": "activate_immediate"}});
+        for (code, status, may) in [
+            ("too_far_ahead", 400, false),
+            ("command_unavailable", 503, false),
+            ("not_applied", 500, true),
+            ("too_late", 500, false),
+        ] {
+            let (c, port, _) = connect(move || Err(mfdk_api::Problem::new(code)));
+            let ((s, _), can) = c.submit(&port, now(), 0).unwrap_err();
+            assert_eq!((s, can), (status, may), "{code}");
+        }
+        let gone = || Err(mfdk_api::Problem::new("not_applied").detail(NO_LEADER));
+        let (c, port, _) = connect(gone);
+        assert_eq!(c.submit(&port, now(), 0).unwrap_err().0.0, 503);
+        let (c, port, _) = connect(|| Ok(scheduled()));
+        let ((status, _), can) = c.submit(&port, now(), 0).unwrap_err();
+        assert_eq!((status, can), (500, true), "without a fate");
+    }
+
+    // One client cannot keep the log busy: a write past the rate is
+    // refused and never handed on, and a later one is taken again.
+    #[test]
+    fn connections_past_the_rate_are_refused() {
+        use mfdk_nmos::connection::Backend as _;
+        let (c, port, asked) = connect(|| Ok(scheduled()));
+        let stage = || c.submit(&port, json!({"params": {}, "activation": null}), 0);
+        let taken = (0..10_000).take_while(|_| stage().is_ok()).count();
+        assert!((256..10_000).contains(&taken), "{taken}");
+        assert_eq!(asked.lock().unwrap().len(), taken);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(stage().is_ok());
+    }
+
+    // A PATCH that wrote leaves one audit record with its outcome. A
+    // refused one is an event that names the port, and however many come,
+    // few are written. Run in a process of its own, whose standard output
+    // holds the records.
+    #[test]
+    fn a_write_is_audited_and_refusals_leave_few_records() {
+        use mfdk_nmos::connection::Backend as _;
+        const CHILD: &str = "MFDK_IS05_REFUSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (c, port, _) = connect(|| Ok(scheduled()));
+            c.answered(&port, 200, true);
+            c.answered(&port, 202, true);
+            c.answered(&port, 503, true);
+            c.answered(&port, 200, false);
+            (0..1000).for_each(|_| c.answered(&port, 423, false));
+            return;
+        }
+        let name = "nmos::tests::a_write_is_audited_and_refusals_leave_few_records";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
+        let records = records.filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let (audits, events): (Vec<_>, Vec<_>) = records.partition(|r| r["kind"] == "audit");
+        let outcomes: Vec<_> = audits.iter().map(|r| r["outcome"].clone()).collect();
+        assert_eq!(outcomes, ["accepted", "scheduled", "not_applied"], "{out}");
+        assert!((1..100).contains(&events.len()), "{out}");
+        for r in &events {
+            assert_eq!(r["event"], "nmos.write_refused");
+            assert_eq!(r["object"], "mfdk.is05.receiver.cam-b");
+            assert_eq!(r["status"], 423);
+        }
+    }
+
     fn env(unset: &str) -> impl Fn(&str) -> Option<String> {
         let unset = unset.to_owned();
         move |name: &str| {
@@ -548,6 +1112,27 @@ mod tests {
             };
             (name != unset).then(|| v.to_owned())
         }
+    }
+
+    // Only marked ports get an IS-05 command, and only with IS-04 and
+    // IS-05 both declared, so a descriptor without IS-05 enables none.
+    #[test]
+    fn the_is05_flag_and_port_roles_select_the_commands() {
+        let mut d = json!({"nmos": {"is04": true, "is05": true}, "components": [{
+            "outputs": [{"nmos": "sender"}, {}],
+            "inputs": [{"nmos": "receiver"}],
+        }]});
+        let outputs = || [("program", 0), ("preview", 1)].into_iter();
+        let inputs = || [("cam-a", 0)].into_iter();
+        assert_eq!(
+            is05_commands(&d, outputs(), inputs()),
+            ["mfdk.is05.sender.program", "mfdk.is05.receiver.cam-a"]
+        );
+        d["nmos"]["is05"] = json!(false);
+        assert!(is05_commands(&d, outputs(), inputs()).is_empty());
+        let decl = is05_decl("mfdk.is05.receiver.cam-a");
+        assert!(decl.lock && decl.set);
+        assert_eq!(decl.max_ahead, 24 * 3600 * 1_000_000_000);
     }
 
     #[test]
@@ -843,8 +1428,92 @@ mod tests {
                 rate: mfdk_time::Rate::new(48_000, 1).unwrap(),
                 essence: Essence::Audio { channels: 2 },
             },
+            subscription: Subscription::default(),
         });
         n
+    }
+
+    // A port's IS-04 subscription is what its active connection says, and
+    // its version that activation's apply point: as started before it, and
+    // from it on enabled or not. A Receiver names its peer while active
+    // only, and a Sender none. A pending one shows nothing yet.
+    #[test]
+    fn the_subscription_and_version_follow_the_active_connection() {
+        let n = Nmos::from_env(&json!({"nmos": {"is04": true}}), env(""), 7);
+        let n = sending(n.unwrap().unwrap());
+        let ports = [Port {
+            role: mfdk_nmos::connection::Role::Sender,
+            id: "s".into(),
+            command: "mfdk.is05.sender.out".into(),
+            flow: Some("f".into()),
+        }];
+        let mut o = Observed::default();
+        let peer = "5fbec3b1-1b0f-417d-9059-8b94a47197ed";
+        let args = json!({"activation": {"mode": "activate_immediate"},
+            "params": {"master_enable": false, "receiver_id": peer}});
+        o.activate(&ports[0].command, args.to_string().as_bytes(), 900);
+        let sender = |now| {
+            let mut i = n.instance("h", 5, (0, 0, 6));
+            subscribe(&mut i, &o, &ports, now);
+            let all = i.resources();
+            let (_, s) = all.into_iter().find(|(k, _)| *k == Kind::Sender).unwrap();
+            (s["subscription"].clone(), s["version"].clone())
+        };
+        let before = json!({"receiver_id": null, "active": true});
+        assert_eq!(sender(899), (before, json!("0:6")));
+        let after = json!({"receiver_id": null, "active": false});
+        assert_eq!(sender(900), (after, json!("0:900")));
+
+        let mut n = n;
+        let input = json!({"kind": "video", "nmos": "receiver", "formats": ["video/v210"],
+            "caps": {"formats": ["video/v210"]}});
+        n.receivers.push(receiver("in", &input, None).unwrap());
+        let ports = [Port {
+            role: mfdk_nmos::connection::Role::Receiver,
+            command: "mfdk.is05.receiver.in".into(),
+            ..ports[0].clone()
+        }];
+        for (at, on) in [(1000, true), (2000, false)] {
+            let args = json!({"activation": {"mode": "activate_immediate"},
+                "params": {"master_enable": on, "sender_id": peer}});
+            o.activate(&ports[0].command, args.to_string().as_bytes(), at);
+        }
+        let receiver = |now| {
+            let mut i = n.instance("h", 5, (0, 0, 6));
+            subscribe(&mut i, &o, &ports, now);
+            let all = i.resources();
+            let (_, r) = all.into_iter().find(|(k, _)| *k == Kind::Receiver).unwrap();
+            r["subscription"].clone()
+        };
+        assert_eq!(receiver(1000), json!({"sender_id": peer, "active": true}));
+        assert_eq!(receiver(2000), json!({"sender_id": null, "active": false}));
+    }
+
+    // A set that starts at M 100, D 0 and w 8 with Y 1000 reads a new
+    // flow that needs up to 1100, less what D and w grew since. One past it
+    // is refused by name; a floor no write lateness published is not.
+    #[test]
+    fn a_flow_that_needs_more_than_the_ceiling_is_refused_by_name() {
+        let ceiling = |tagged| Ceiling {
+            base: timing(100),
+            raise: 1_000,
+            published: 5_000_000,
+            floor: Box::new(move |_, def| mfdk_replica::observe::Floor {
+                m: def.unwrap().parse().unwrap(),
+                tagged,
+            }),
+        };
+        let now = timing(700);
+        assert_eq!(ceiling(true).admits(0, "1100", &now), Ok(()));
+        let (status, why) = ceiling(true).admits(0, "1101", &now).unwrap_err();
+        assert_eq!(status, 400);
+        assert!(
+            why.starts_with("margin_ceiling: ") && why.contains("5000 us"),
+            "{why}"
+        );
+        assert_eq!(ceiling(false).admits(0, "9000", &now), Ok(()));
+        let grown = Timing { w: 18, ..now };
+        assert!(ceiling(true).admits(0, "1091", &grown).is_err());
     }
 
     fn flow(r: Vec<(Kind, Value)>) -> Value {
@@ -984,7 +1653,7 @@ mod tests {
             AtomicBool::new(false),
             AtomicU64::new(100),
         );
-        let addr = listen("127.0.0.1:0", Arc::clone(&served), None).unwrap();
+        let addr = listen("127.0.0.1:0", Arc::clone(&served), None, None).unwrap();
         let now = || {
             use std::io::{Read, Write};
             let mut socket = std::net::TcpStream::connect(addr).unwrap();

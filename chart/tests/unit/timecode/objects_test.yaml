@@ -77,6 +77,26 @@ tests:
       - equal:
           path: spec.template.spec.volumes[4]
           value: {name: mxl, csi: {driver: mxl.qvest-digital.com, volumeAttributes: {domain: d1, access: write}}}
+  - it: gives a domain the pod makes itself the id its connections name
+    set: {mxl: {csi: {enabled: false}, volume: {emptyDir: {medium: Memory}}}}
+    asserts:
+      - documentSelector: *engine
+        contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: config, mountPath: /run/mxl/domain_def.json, subPath: domain_def.json, readOnly: true}
+      - documentSelector: {path: metadata.name, value: r-config}
+        matchRegex:
+          path: data["domain_def.json"]
+          pattern: '"id":"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"'
+  - it: leaves the id of a domain from elsewhere to its owner
+    set: {mxl: {csi: {enabled: false}, volume: {hostPath: {path: /run/mxl/domain}}}}
+    asserts:
+      - documentSelector: *engine
+        notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: config, mountPath: /run/mxl/domain_def.json, subPath: domain_def.json, readOnly: true}
+      - documentSelector: {path: metadata.name, value: r-config}
+        notExists: {path: 'data["domain_def.json"]'}
   - it: gives a soft-rt engine Burstable resources with memory request equal to limit
     documentSelector: *engine
     asserts:

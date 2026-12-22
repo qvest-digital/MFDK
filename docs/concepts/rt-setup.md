@@ -71,8 +71,9 @@ when first written. An input flow's mapping is prefaulted, not locked: a
 lock would count the upstream's ring into this process's locked memory.
 Where an input opens, at `Lane::open_inputs` or later on the opener
 thread, its readable history is read once through `Reader::history`,
-and its held slot and silence, allocated after the lock, are written and
-locked by `setup::prefault_and_lock`; `Reports::unlocked` counts a lock
+and its held slot, allocated after the lock, is written and locked by
+`setup::prefault_and_lock`, as `Feeder::change` does for a committed
+flow's black grain or silence; `Reports::unlocked` counts a lock
 refused. The tick thread's first lap over that history then takes no
 page fault. libmxl maps a flow's files unpopulated and hands out a slot
 only through a read or a write, so the grain slot past the head at the

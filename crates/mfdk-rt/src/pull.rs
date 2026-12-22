@@ -112,6 +112,7 @@ where
         log: lane.params.margins(),
         start: (schedule.profile() == Profile::Replicated).then(|| schedule.timing().margin),
         lane: Arc::clone(&lane.margin),
+        raised: Arc::clone(&lane.raised),
     };
     let outputs = Arc::clone(&lane.outputs);
     let start = Arc::clone(&lane.start);
@@ -168,16 +169,21 @@ impl Drop for Done<'_> {
 
 /// The margin a clock thread times tick k at: the one the params carry
 /// for k, from the tick its timing entry applies to; before the first, a
-/// replica's M at the start and a singleton's own, which it raises.
+/// replica's M at the start and a singleton's own. Never below the one an
+/// opened input raised a singleton to, as the lane computes no tick
+/// earlier.
 struct MarginAt {
     log: Margins,
     start: Option<u64>,
     lane: Arc<AtomicU64>,
+    raised: Arc<AtomicU64>,
 }
 
 impl MarginAt {
     fn at(&self, k: u64) -> u64 {
-        (self.log.at(k).or(self.start)).unwrap_or_else(|| self.lane.load(Ordering::Acquire))
+        (self.log.at(k).or(self.start))
+            .unwrap_or_else(|| self.lane.load(Ordering::Acquire))
+            .max(self.raised.load(Ordering::Acquire))
     }
 }
 
@@ -723,5 +729,32 @@ fn withheld<M: IndexMath>(schedule: &Schedule<M>, reason: Reason, fenced: bool) 
     match schedule.profile() {
         Profile::Singleton => Fate::Filled(reason),
         Profile::Replicated => Fate::Withheld(lane::clocked(reason, fenced)),
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::params::{Margin, feed};
+
+    // An input that opened raised a singleton's margin past the one its
+    // log holds from tick 3: timed at the log's, the clock thread would
+    // withhold every tick before the lane computes it.
+    #[test]
+    fn the_clock_thread_times_no_tick_below_the_raised_margin() {
+        let (mut feeder, taker) = feed::<u8>();
+        let logged = |from, margin| Margin { from, margin };
+        assert!(feeder.margin(logged(3, 60)).is_ok());
+        assert!(feeder.margin(logged(5, 120)).is_ok());
+        feeder.cover(10);
+        let margin = MarginAt {
+            log: taker.margins(),
+            start: None,
+            lane: Arc::new(AtomicU64::new(110)),
+            raised: Arc::new(AtomicU64::new(110)),
+        };
+        assert_eq!([2, 3, 4, 5].map(|k| margin.at(k)), [110, 110, 110, 120]);
+        margin.raised.store(0, Ordering::Release);
+        assert_eq!([2, 3].map(|k| margin.at(k)), [110, 60]);
     }
 }

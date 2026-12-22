@@ -5,6 +5,8 @@
 //!
 //! ```text
 //! observed at T(k), per input:
+//!   IS-05 activation in force routes it ------------> Change { route }
+//!   routed to no flow -------------------------------> Filled(fill)
 //!   InputFlow in force -> judge(digest, carried, own) -> refused: Absent
 //!   InputHistory in force below the reader's need ----> Absent
 //!   InputLiveness down ------------------------------> Filled(fill)
@@ -21,13 +23,14 @@ use mfdk_obs::log::{self, events};
 use mfdk_replica::observe::{Observed, RESYNC_NS};
 use mfdk_rt::accept::{Judged, Refusal, judge};
 use mfdk_rt::lane::InputSpec;
-use mfdk_rt::params::{Change, Flow};
+use mfdk_rt::params::{Change, Flow, Route};
 use mfdk_rt::schedule::Schedule;
-use mfdk_time::IndexMath;
+use mfdk_time::{IndexMath, Rate};
 use serde_json::json;
 
 use crate::arrivals::{Seen, span_ns};
 use crate::exit::Exit;
+use crate::routes;
 
 /// What a reader of an input needs of its flow's readable history
 /// besides the input's own terms: the margin M in force, the declared
@@ -103,6 +106,8 @@ pub fn history_short(
 pub struct InputChanges {
     replaying: bool,
     specs: Vec<InputSpec>,
+    /// The domain's rate and the indices a tick holds.
+    tick: (Rate, u64),
     last: Vec<(InputState, Option<Flow>)>,
     /// Per input, the committed digest and this replica's judgment of it,
     /// kept once judged: the definition of a digest does not change.
@@ -112,29 +117,103 @@ pub struct InputChanges {
     /// Per input, whether its history in force was below its need.
     short: Vec<bool>,
     pending: VecDeque<Change>,
+    /// Per input, its IS-05 command, what it reads at the last tick, and
+    /// what the opener knows: the route in force, then those pending.
+    commands: Vec<String>,
+    routes: Vec<Route>,
+    announced: Vec<Vec<Route>>,
+    announcements: VecDeque<(usize, Route)>,
 }
 
 impl InputChanges {
     /// Inputs `specs`, in the lane's order, each live with no committed
-    /// flow, as the lane starts them.
-    pub fn new(specs: Vec<InputSpec>) -> Self {
+    /// flow, as the lane starts them, of a domain whose `tick` is its rate
+    /// and the indices a tick holds.
+    pub fn new(specs: Vec<InputSpec>, tick: (Rate, u64)) -> Self {
         let last = vec![(InputState::Live, None); specs.len()];
+        let command = |s: &InputSpec| routes::command("receiver", &s.name);
+        let configured = |s: &InputSpec| Route {
+            at: 0,
+            flow: Some(s.flow.clone()),
+        };
+        let routes: Vec<Route> = specs.iter().map(configured).collect();
         InputChanges {
             replaying: false,
+            tick,
             last,
             judged: vec![None; specs.len()],
             followed: vec![Vec::new(); specs.len()],
             short: vec![false; specs.len()],
+            commands: specs.iter().map(command).collect(),
+            announced: routes.iter().map(|r| vec![r.clone()]).collect(),
+            routes,
+            announcements: VecDeque::new(),
             specs,
             pending: VecDeque::new(),
         }
     }
 
     pub(crate) fn replay(&self) -> Self {
-        let mut copy = Self::new(self.specs.clone());
+        let mut copy = Self::new(self.specs.clone(), self.tick);
         copy.follow(self.followed.clone());
+        copy.routes = self.routes.clone();
         copy.replaying = true;
         copy
+    }
+
+    /// The inputs as the lane starts them at `start`: each on the flow the
+    /// activation in force there routes it to, an empty id for none.
+    pub fn start(&mut self, observed: &Observed, start: u64) -> Vec<InputSpec> {
+        let mut specs = self.specs.clone();
+        for (i, spec) in specs.iter_mut().enumerate() {
+            if let Some(route) = routes::route_at(observed, &self.commands[i], start) {
+                spec.flow = route.flow.clone().unwrap_or_default();
+                self.routes[i].flow = route.flow;
+                self.announced[i] = vec![self.routes[i].clone()];
+            }
+        }
+        specs
+    }
+
+    /// Queues for the opener the flow of each activation `pending`, the
+    /// commands committed and not applied as `(apply point, name, arguments)`, so it is
+    /// open at its tick. Once one was cancelled, the route in force goes
+    /// first, which takes back every flow opened for a later one, then those
+    /// still pending.
+    pub fn announce<'e>(&mut self, pending: impl Iterator<Item = (u64, &'e str, &'e [u8])>) {
+        let mut wanted: Vec<_> = self.routes.iter().map(|r| vec![r.clone()]).collect();
+        for (at, name, args) in pending {
+            let input = self.commands.iter().position(|c| c == name);
+            if let Some(i) = input
+                && let Some(route) = routes::activates(at, args)
+                && route.flow != self.routes[i].flow
+            {
+                wanted[i].push(route);
+            }
+        }
+        for (i, wanted) in wanted.into_iter().enumerate() {
+            let told = &mut self.announced[i];
+            // Routes left by the ones in force since.
+            told.retain(|r| r.at >= wanted[0].at);
+            let known = match wanted.starts_with(told) {
+                true => told.len(),
+                false => 0,
+            };
+            let news = wanted[known..].iter().map(|r| (i, r.clone()));
+            self.announcements.extend(news);
+            *told = wanted;
+        }
+    }
+
+    /// The route to announce next, taken by
+    /// [`InputChanges::announced`].
+    pub fn announcement(&self) -> Option<&(usize, Route)> {
+        self.announcements.front()
+    }
+
+    /// The route [`InputChanges::announcement`] gave is announced.
+    pub fn announced(&mut self) {
+        self.announcements.pop_front();
     }
 
     pub(crate) fn pop(&mut self) -> Option<Change> {
@@ -180,7 +259,9 @@ impl InputChanges {
     /// digest is committed. An input whose history in force is below what
     /// its reader needs at `fit` is refused too, alike on every replica
     /// from the committed history and flow, and logged once each time it
-    /// becomes so. Returns the refusals of the judgments made.
+    /// becomes so. An activation that routes an input to another flow, or to
+    /// none, changes it at the first tick from its apply point on. Returns
+    /// the refusals of the judgments made.
     pub fn at(
         &mut self,
         observed: &Observed,
@@ -192,6 +273,17 @@ impl InputChanges {
         let mut refusals = Vec::new();
         for (i, spec) in self.specs.iter().enumerate() {
             let Ok(input) = u16::try_from(i) else { break };
+            let route = routes::route_at(observed, &self.commands[i], start);
+            let route = route.unwrap_or_else(|| Route {
+                at: start,
+                flow: Some(spec.flow.clone()),
+            });
+            // One to the flow it reads already changes nothing.
+            let route = (route.flow != self.routes[i].flow).then(|| {
+                self.routes[i] = route.clone();
+                route
+            });
+            let closed = self.routes[i].flow.is_none();
             let committed = observed.flow_at(input, start);
             let kept = |(d, j): &(u64, Judged)| {
                 committed.is_some_and(|f| f.digest == *d) && j.flow != Flow::Unjudged
@@ -201,7 +293,7 @@ impl InputChanges {
                     let own = own.get(i).and_then(Option::as_deref);
                     let followed = &self.followed[i];
                     let carried = f.definition.as_deref();
-                    let judged = judge(spec, f.digest, carried, own, followed, |def| {
+                    let judged = judge(spec, self.tick, f.digest, carried, own, followed, |def| {
                         accept(spec, def)
                     });
                     if let Some(r) = &judged.refused {
@@ -229,28 +321,30 @@ impl InputChanges {
             }
             self.short[i] = short.is_some();
             let state = match (
+                closed,
                 judged.is_some_and(|j| j.refused.is_some()) || short.is_some(),
                 observed.live_at(input, start),
             ) {
-                (true, _) => InputState::Absent,
-                (false, false) => InputState::Filled(spec.fill),
-                (false, true) => InputState::Live,
+                (true, ..) | (_, false, false) => InputState::Filled(spec.fill),
+                (_, true, _) => InputState::Absent,
+                (_, false, true) => InputState::Live,
             };
             let flow = judged.map(|j| j.flow.clone());
             let (last_state, last_flow) = &mut self.last[i];
-            if state == *last_state && flow == *last_flow {
+            if state == *last_state && flow == *last_flow && route.is_none() {
                 continue;
             }
             if !self.replaying
                 && let Some(o) = crate::obs::get()
             {
-                o.input_change(i, state, k);
+                o.input_change(i, state, closed, k);
             }
             self.pending.push_back(Change {
                 from: k,
                 input: i,
                 state,
                 flow: flow.clone().filter(|f| last_flow.as_ref() != Some(f)),
+                route,
             });
             (*last_state, *last_flow) = (state, flow);
         }
@@ -363,7 +457,6 @@ mod tests {
     use mfdk_mxl::flow::{Format, digest};
 
     use mfdk_replica::entry::Body;
-    use mfdk_time::Rate;
 
     use super::*;
 
@@ -449,6 +542,10 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
+    fn tick() -> (Rate, u64) {
+        (Rate::new(50, 1).unwrap(), 1)
+    }
+
     fn takes(_: &InputSpec, _: &FlowDef) -> Result<(), Refuse> {
         Ok(())
     }
@@ -476,7 +573,7 @@ mod tests {
         };
         observed.apply(&liveness(false, 100));
         observed.apply(&liveness(true, 300));
-        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
         let mut at = |k, start| {
             let refusals = inputs.at(&observed, (k, start), &[None], takes, Fit::default());
             assert_eq!(refusals, []);
@@ -488,11 +585,166 @@ mod tests {
             input: 0,
             state,
             flow: None,
+            route: None,
         };
         assert_eq!(at(2, 100), [change(2, InputState::Filled(Fill::Black))]);
         assert_eq!(at(3, 200), []);
         assert_eq!(at(4, 300), [change(4, InputState::Live)]);
         assert_eq!(at(5, 400), []);
+    }
+
+    /// The arguments that activate an input's `enable` and flow `id`.
+    fn args(enable: bool, id: &str) -> Vec<u8> {
+        let params = json!({"master_enable": enable, "transport_params": [{"mxl_flow_id": id}]});
+        let activation = json!({"mode": "activate_immediate"});
+        let args = json!({"params": params, "activation": activation, "input": 0});
+        args.to_string().into()
+    }
+
+    // An activation routes its input at the first tick from its apply
+    // point on, one that names the flow in use changes nothing, and one
+    // that disables the input closes it to its fill. Enabled again it is
+    // live at that activation's tick, though the set saw the input down
+    // while it was closed.
+    #[test]
+    fn an_activation_routes_its_input_at_its_tick() {
+        let rx = "mfdk.is05.receiver.in";
+        let configured = spec("in").flow;
+        let mut observed = Observed::default();
+        observed.activate(rx, &args(true, &configured), 100);
+        observed.activate(rx, &args(true, "b"), 200);
+        observed.activate(rx, &args(false, "b"), 300);
+        observed.apply(&Body::InputLiveness {
+            input: 0,
+            live: false,
+            apply_ns: 350,
+        });
+        observed.activate(rx, &args(true, "b"), 500);
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
+        let mut at = |k, start| {
+            inputs.at(&observed, (k, start), &[None], takes, Fit::default());
+            let change = changes(&mut inputs);
+            change.into_iter().map(|c| (c.state, c.route)).next()
+        };
+        let to = |at, flow: Option<&str>| {
+            let flow = flow.map(str::to_owned);
+            Some(Route { at, flow })
+        };
+        assert_eq!(at(1, 100), None, "the flow in use");
+        assert_eq!(at(2, 199), None);
+        assert_eq!(at(3, 210), Some((InputState::Live, to(200, Some("b")))));
+        let fill = InputState::Filled(Fill::Black);
+        assert_eq!(at(4, 300), Some((fill, to(300, None))));
+        assert_eq!(at(5, 400), None);
+        assert_eq!(at(6, 500), Some((InputState::Live, to(500, Some("b")))));
+        // A process that starts later starts on the flow then in force.
+        let mut late = InputChanges::new(vec![spec("in")], tick());
+        assert_eq!(late.start(&observed, 250)[0].flow, "b");
+        late.at(&observed, (1, 250), &[None], takes, Fit::default());
+        assert_eq!(changes(&mut late), []);
+        assert_eq!(late.start(&observed, 310)[0].flow, "");
+    }
+
+    // A replica that starts while an audio input is closed opens no flow
+    // for it, and takes the silence of the flow the set committed last with
+    // its first tick, as the others hold it. An entry without the
+    // definition leaves it unable to judge that flow, so it reads apart.
+    #[test]
+    fn a_replica_started_on_a_closed_input_takes_the_sets_silence() {
+        let rx = "mfdk.is05.receiver.in";
+        let def = json!({"format": "urn:x-nmos:format:audio", "channel_count": 2,
+            "sample_rate": {"numerator": 48_000}})
+        .to_string();
+        let audio = InputSpec {
+            format: Format::Audio,
+            fill: Fill::Silence,
+            channels: 2,
+            ..spec("in")
+        };
+        let judged = Flow::Judged {
+            digest: digest(&def),
+            rate: Rate::new(48_000, 1),
+            fill: vec![0; 961 * 4],
+        };
+        for (definition, want) in [(Some(def.clone()), judged), (None, Flow::Unjudged)] {
+            let mut observed = Observed::default();
+            observed.apply(&Body::InputFlow {
+                input: 0,
+                digest: digest(&def),
+                definition,
+                apply_ns: 100,
+            });
+            observed.activate(rx, &args(false, "flow"), 200);
+            let mut late = InputChanges::new(vec![audio.clone()], tick());
+            assert_eq!(late.start(&observed, 300)[0].flow, "");
+            late.at(&observed, (9, 300), &[None], takes, Fit::default());
+            let change = Change {
+                from: 9,
+                input: 0,
+                state: InputState::Filled(Fill::Silence),
+                flow: Some(want),
+                route: None,
+            };
+            assert_eq!(changes(&mut late), [change]);
+        }
+    }
+
+    // The opener is told the flow of a pending activation once, before it
+    // applies; a cancel takes it back with the route in force, and one
+    // that only stages, or keeps the flow, is not told.
+    #[test]
+    fn a_pending_activation_is_announced_and_a_cancelled_one_taken_back() {
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
+        let mut told = |pending: Option<&[u8]>| {
+            inputs.announce(
+                pending
+                    .map(|a| (900, "mfdk.is05.receiver.in", a))
+                    .into_iter(),
+            );
+            let told = inputs.announcement().cloned();
+            inputs.announced();
+            told
+        };
+        let to = |at, flow: String| {
+            (
+                0,
+                Route {
+                    at,
+                    flow: Some(flow),
+                },
+            )
+        };
+        let staged = br#"{"params": {}, "activation": null}"#;
+        assert_eq!(told(Some(staged)), None);
+        assert_eq!(told(Some(&args(true, &spec("in").flow))), None);
+        let next = args(true, "b");
+        assert_eq!(told(Some(&next)), Some(to(900, "b".into())));
+        assert_eq!(told(Some(&next)), None);
+        assert_eq!(told(None), Some(to(0, spec("in").flow)));
+        assert_eq!(told(None), None);
+    }
+
+    // An activation cancelled while the next one is pending already, with
+    // no tick in between, is taken back before the next one is announced.
+    // One that applied is not: its successor alone is news.
+    #[test]
+    fn an_activation_cancelled_under_a_later_one_is_taken_back() {
+        let rx = "mfdk.is05.receiver.in";
+        let next = args(true, "b");
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
+        let told = |inputs: &mut InputChanges, pending: &[u64]| {
+            inputs.announce(pending.iter().map(|at| (*at, rx, &next[..])));
+            let told: Vec<u64> = inputs.announcements.drain(..).map(|(_, r)| r.at).collect();
+            told
+        };
+        assert_eq!(told(&mut inputs, &[900]), [900]);
+        assert_eq!(told(&mut inputs, &[900, 1000]), [1000]);
+        assert_eq!(told(&mut inputs, &[1000]), [0, 1000]);
+        assert_eq!(told(&mut inputs, &[1000]), [0u64; 0]);
+        let mut observed = Observed::default();
+        observed.activate(rx, &next, 1000);
+        inputs.at(&observed, (1, 1000), &[None], takes, Fit::default());
+        assert_eq!(told(&mut inputs, &[]), [0u64; 0]);
     }
 
     // A committed flow is judged once on the definition the entry carries
@@ -516,7 +768,7 @@ mod tests {
             "picky" => Err(Refuse::new("odd_frame_width")),
             _ => Ok(()),
         };
-        let mut inputs = InputChanges::new(specs.clone());
+        let mut inputs = InputChanges::new(specs.clone(), tick());
         let refusals = inputs.at(
             &observed,
             (2, 100),
@@ -524,7 +776,9 @@ mod tests {
             accept,
             Fit::default(),
         );
-        let judged = judge(&specs[0], digest(&d), Some(&d), None, &[], |_| Ok(()));
+        let judged = judge(&specs[0], tick(), digest(&d), Some(&d), None, &[], |_| {
+            Ok(())
+        });
         let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
         assert_eq!(refusals, [(1, refused)]);
         let change = |input, state, flow| Change {
@@ -532,6 +786,7 @@ mod tests {
             input,
             state,
             flow: Some(flow),
+            route: None,
         };
         assert_eq!(
             changes(&mut inputs),
@@ -553,7 +808,7 @@ mod tests {
         );
         assert_eq!(changes(&mut inputs), []);
         // The replica's own flow of the committed digest judges it.
-        let mut inputs = InputChanges::new(specs);
+        let mut inputs = InputChanges::new(specs, tick());
         let own = [None, None, Some(d.clone())];
         inputs.at(&observed, (2, 100), &own, accept, Fit::default());
         assert_eq!(changes(&mut inputs)[2].flow, Some(judged.flow));
@@ -577,7 +832,7 @@ mod tests {
         observed.apply(&flow(&d96, Some(d96.clone()), 500));
         let refuse = |_: &InputSpec, _: &FlowDef| Err(Refuse::new("odd_frame_width"));
         let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
-        let mut inputs = InputChanges::new(vec![spec("picky")]);
+        let mut inputs = InputChanges::new(vec![spec("picky")], tick());
         let mut at = |k, own: Option<&String>| {
             let refusals = inputs.at(
                 &observed,
@@ -588,12 +843,23 @@ mod tests {
             );
             (refusals, changes(&mut inputs))
         };
-        let judged = |d: &str| judge(&spec("picky"), digest(d), Some(d), None, &[], |_| Ok(()));
+        let judged = |d: &str| {
+            judge(
+                &spec("picky"),
+                tick(),
+                digest(d),
+                Some(d),
+                None,
+                &[],
+                |_| Ok(()),
+            )
+        };
         let absent = |from, d: &str| Change {
             from,
             input: 0,
             state: InputState::Absent,
             flow: Some(judged(d).flow),
+            route: None,
         };
         assert_eq!(
             at(1, Some(&d48)),
@@ -728,7 +994,7 @@ mod tests {
                 apply_ns,
             });
         }
-        let mut inputs = InputChanges::new(vec![spec("in")]).replay();
+        let mut inputs = InputChanges::new(vec![spec("in")], tick()).replay();
         let fit = Fit {
             m: 10 * MS,
             ..Fit::default()
@@ -770,7 +1036,7 @@ mod tests {
                 apply_ns,
             });
         }
-        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
         let mut at = |k, start, m| {
             let fit = Fit {
                 m,
@@ -781,12 +1047,15 @@ mod tests {
             assert_eq!(refusals, []);
             changes(&mut inputs)
         };
-        let judged = judge(&spec("in"), digest(&d), Some(&d), None, &[], |_| Ok(()));
+        let judged = judge(&spec("in"), tick(), digest(&d), Some(&d), None, &[], |_| {
+            Ok(())
+        });
         let change = |from, state, flow| Change {
             from,
             input: 0,
             state,
             flow,
+            route: None,
         };
         // 69 ms needed at M = 20 ms, 59 ms at M = 10 ms.
         let live = InputState::Live;

@@ -133,6 +133,7 @@ pub mod events {
     pub const AUTH_OFF: Event = event("auth.off", Warn);
     pub const AUTH_SESSION_KEYS_FAILED: Event = event("auth.session_keys_failed", Warn);
     pub const AUTH_REFUSED: Event = event("auth.refused", Info);
+    pub const NMOS_DOMAIN_UNREAD: Event = event("nmos.domain_unread", Warn);
     pub const NMOS_UNREGISTERED: Event = event("nmos.unregistered", Warn);
     pub const NMOS_REGISTERED: Event = event("nmos.registered", Info);
     pub const NMOS_REGISTRY_FAILED: Event = event("nmos.registry_failed", Warn);
@@ -213,6 +214,7 @@ pub mod events {
         AUTH_OFF,
         AUTH_SESSION_KEYS_FAILED,
         AUTH_REFUSED,
+        NMOS_DOMAIN_UNREAD,
         NMOS_UNREGISTERED,
         NMOS_REGISTERED,
         NMOS_REGISTRY_FAILED,

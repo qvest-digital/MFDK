@@ -36,7 +36,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/startupz` | 200 once the supervisor runs, else 503 |
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
-| `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
+| `/delivering` | JSON: per output, the newest tick written, null while disabled, whether the process is at the clock and whether an NMOS connection `disabled` it, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
 | `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, whether a [clock verdict](../concepts/verification.md#clock-verdicts) judges it out, `clockOut`, and what it last heard from it; a replica only; its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
@@ -52,7 +52,8 @@ unbuilt or the lane builds the start hold, `startHold`, its reason
 `inputs_pending`, `lane_building` or, for an engine whose build failed
 after the lane started on the others,
 `opening`. Each entry in `inputs` gives `name`, `floorSource` and `state`
-(`live`, `filled`, `refused` or `unconfigured`). Where available,
+(`live`, `filled`, `disabled` while its NMOS receiver is switched off,
+`refused` or `unconfigured`). Where available,
 `historyNs` gives the readable history and `earliestCommitNs` the
 upstream's earliest commit. The witness's page
 carries its role, indices, timing in force, log bytes
@@ -114,15 +115,15 @@ series it does not list, a label it does not give the series, or a value
 outside a label's closed set. A label whose schema entry is a source,
 such as `output`, takes the instance's port names.
 
-Each input adds 10 series on a singleton and 23 on a replica. The
+Each input adds 11 series on a singleton and 24 on a replica. The
 replica's `mfdk_input_lateness_ratio` adds 11 buckets, a sum and a
-count. With the optional commit lateness histogram the totals are 29
-and 42. Two inputs therefore add 46 series to a replica, or 84 with
+count. With the optional commit lateness histogram the totals are 30
+and 43. Two inputs therefore add 48 series to a replica, or 86 with
 the histogram, on top of its base and output series.
 
 The runtime test checks the total for 64 inputs with 4 outputs and
-24 inputs with 9 outputs against `242 + 66 * outputs + 20 * inputs`
-(39 per input with the histogram). The extra three series per replica
+24 inputs with 9 outputs against `242 + 66 * outputs + 21 * inputs`
+(40 per input with the histogram). The extra three series per replica
 input use spare room in the combined base and output allowance. The
 test imposes no separate limit on each input.
 
@@ -298,15 +299,16 @@ runtime leaves it as the environment gives it.
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
 | `command_api.accept_failed` | warn | the command API could not accept a connection; it retries after 100 ms |
 | `command_api.full` | warn | the command API refused a connection or a view stream because it serves its most; at most once per 10 s for each; `limit`, `connections` or `streams`, and `max` |
-| `audit` | info | a request to the command API or a write applied over IS-12, its principal and outcome; `kind` is `audit` and no rate limit applies |
+| `audit` | info | a request to the command API, a connection PATCH that wrote or a write applied over IS-12, its principal and outcome; `kind` is `audit` and no rate limit applies |
 | `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
 | `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
 | `auth.refused` | info | a command request without a valid identity; `method` and `target` |
+| `nmos.domain_unread` | warn | the MXL domain's `domain_def.json` gives no id, which the Connection API names: the process is not ready until it does |
 | `nmos.unregistered` | warn | Discovery found no compatible registry and retries while the Node API runs, or `MFDK_NMOS_INSTANCE` is missing and the Node API is off |
 | `nmos.registered` | info | the registrar registered resources anew; `registry` |
 | `nmos.registry_failed` | warn | a registry did not answer or refused a resource; `registry` |
-| `nmos.write_refused` | info | a change asked for over IS-12 was refused; `object`, `property`, `status`, `code`, and `count`, the refusals since the last such record |
+| `nmos.write_refused` | info | a connection PATCH or a change asked for over IS-12 was refused; `object`, the port or the role path, `status`, and `count`, the refusals since the last such record; over IS-12 also `property` and `code` |
 
 ### A function's log records
 
@@ -375,7 +377,7 @@ only the namespace of their PrometheusRule.
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
-| `MfdkInputLost` | warning | an input has read its fill for 1 min: `mfdk_input_state{state="filled"}`, its flow absent or not advancing. Not while the start is held for its inputs (`inputs_pending`), which `MfdkStartHeld` covers |
+| `MfdkInputLost` | warning | an input has read its fill for 1 min: `mfdk_input_state{state="filled"}`, its flow absent or not advancing. Not for a receiver switched off, which is `disabled`, nor while the start is held for its inputs (`inputs_pending`), which `MfdkStartHeld` covers |
 | `MfdkMarginCeiling` | warning | for 1 min the margin or contact window an instance requires has been above its raise allowance: `mfdk_replica_raise_capped` of a set's leader or of a singleton. In a set it clears once the requirement fits, and is silent while the witness leads; a singleton's stays until it restarts |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, the lane has been building for 1 min, or a class-3 joiner has been too slow to join for 1 min |
 | `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |

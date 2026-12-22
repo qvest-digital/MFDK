@@ -40,6 +40,7 @@ pub mod nmos;
 pub mod obs;
 pub mod reducer;
 pub mod replica;
+pub mod routes;
 pub mod secrets;
 pub mod selfcheck;
 pub mod single;
@@ -875,6 +876,25 @@ where
 {
     let started = Instant::now();
     let booking = start::check::<F>(|n| env::var(n).ok(), |p| fs::read(p))?;
+    let ports = start::port_names(&booking.inputs, &booking.outputs);
+    supervise_booked(execution, host, signals, started, booking)
+        .map(|e| start::name_ports(e, &ports))
+        .map_err(|e| start::name_ports(e, &ports))
+}
+
+fn supervise_booked<F>(
+    execution: &str,
+    host: Box<Host<'_, F>>,
+    signals: &libc::sigset_t,
+    started: Instant,
+    booking: start::Booking<F>,
+) -> Result<Exit, Exit>
+where
+    F: Entry + EntryPoints + Default + Send,
+    F::Config: Sync,
+    F::State: Clone + PartialEq + Send,
+    F::Params: Send,
+{
     let key = match &booking.replica {
         Some(r) => r.key,
         None => start::identity(&booking.descriptor, &booking.values, &booking.pins)?.0,
@@ -1055,7 +1075,8 @@ where
     };
     // Each input's floor source in `/status`, from the default-floor
     // inputs and the definition of the flow it reads: a replica's from
-    // its log, a singleton's from the domain.
+    // its log, a singleton's from what it sees of its inputs.
+    let single_seen = std::sync::Mutex::<Vec<arrivals::Seen>>::default();
     let floor_sources = |r: Option<&replica::Replica>, singleton: &[String]| {
         let default = match r {
             Some(r) => r.default_floor(),
@@ -1068,13 +1089,25 @@ where
                 let def = match r {
                     Some(r) => (r.commands.get().observed().flow_at(i, now))
                         .and_then(|f| f.definition.clone()),
-                    None => domain.flow_def(&spec.flow).ok(),
+                    None => (single_seen.lock().unwrap_or_else(|e| e.into_inner()))
+                        .get(usize::from(i))
+                        .and_then(|s| s.def.clone()),
                 };
                 let absent = default.as_ref().is_some_and(|d| d.contains(&spec.name));
                 floor_source(absent, spec.floor.is_some(), def.as_deref())
             })
             .collect();
         obs.set_floor_sources(&sources);
+    };
+    // The margin each input needs reading a flow of a definition.
+    let input_floors = || -> replica::InputFloor {
+        let (specs, g) = (inputs.clone(), replica::guard(&booking.descriptor));
+        Box::new(move |input, def| {
+            let spec = specs.get(usize::from(input));
+            spec.map_or_else(Default::default, |spec| {
+                replica::input_floor(spec, def, (rate, block), g)
+            })
+        })
     };
     // The booking's raise allowance Y.
     let raise = booking.timing["raiseMs"].as_u64().unwrap_or(0) * 1_000_000;
@@ -1111,6 +1144,7 @@ where
                 first_read: Box::new(starting_values),
                 ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
+                is05: is05_commands(&booking),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 ui: ui.clone(),
                 fixed: fixed(&booking),
@@ -1121,15 +1155,7 @@ where
                         mfdk_replica::observe::Timings::new(floor, tau, video, budget, raise)
                     })
                 },
-                floor: {
-                    let (specs, g) = (inputs.clone(), timing.g);
-                    Box::new(move |input, def| {
-                        let spec = specs.get(usize::from(input));
-                        spec.map_or_else(Default::default, |spec| {
-                            replica::input_floor(spec, def, (rate, block), g)
-                        })
-                    })
-                },
+                floor: input_floors(),
             };
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
             obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
@@ -1229,7 +1255,6 @@ where
     // The leader's copy, which gives each tick's instants: set up as the
     // lane's is, its margin moved to each entry's.
     let led = schedule;
-    let single_seen = std::sync::Mutex::default();
     let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
     // A singleton's log of one: its journal, replayed here, and the command
     // API served from it.
@@ -1252,6 +1277,7 @@ where
                 tau,
                 config_hash: booking.config_hash,
                 followed: followed.clone(),
+                is05: is05_commands(&booking),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 ui,
                 fixed: fixed(&booking),
@@ -1261,6 +1287,10 @@ where
             Some(single::Single::start(start, |n| env::var(n).ok())?)
         }
     };
+    let logged = (replica.as_ref().map(|(r, _)| &r.commands))
+        .or(single.as_ref().map(|s| &s.commands))
+        .cloned()
+        .ok_or_else(|| Exit::error("no log of one"))?;
     // A singleton's journal that failed in the build loop, its exit.
     let mut journal_failed: Option<Exit> = None;
     // A lane whose outputs follow inputs builds where the entry applies
@@ -1285,7 +1315,7 @@ where
                 Ok(_) => None,
             }
         };
-        let judged = judge(spec, digest, Some(def), None, &[], accept);
+        let judged = judge(spec, (rate, block), digest, Some(def), None, &[], accept);
         let refused = judged.refused.map(|r| r.reason().to_owned());
         refused.or_else(|| {
             declared
@@ -1359,9 +1389,9 @@ where
             let built = thread::scope(|s| {
                 let (path, watched, libmxl, wait) =
                     (booking.domain.as_path(), &watched, &libmxl, &wait);
-                let r = replica.as_ref();
+                let (r, logged) = (replica.as_ref(), &logged);
                 s.spawn(move || {
-                    let r = r.map(|(r, _)| r);
+                    let r = (r.map(|(r, _)| r), logged);
                     observe(
                         libmxl,
                         path,
@@ -1578,7 +1608,7 @@ where
         // its state derived, before the start tick is chosen, a state that
         // takes long to construct or derive delays the start rather than
         // making the ticks then due late.
-        let reducer = {
+        let mut reducer = {
             let (commands, record, recorded) = match (&replica, &single) {
                 (Some((r, _)), _) => (r.commands.get(), r.record, r.recorded.as_ref()),
                 (None, Some(s)) => (s.commands.get(), s.record, s.recorded.as_ref()),
@@ -1592,13 +1622,18 @@ where
                 &math,
                 ring,
             )?;
-            reducer.inputs = inputs::InputChanges::new(watched.clone());
+            reducer.inputs = inputs::InputChanges::new(watched.clone(), (rate, block));
             reducer.inputs.follow(essences);
             reducer
         };
         let now = math.now();
         let minimum = built.as_ref().map(|(at, _)| start(*at));
         let first = select_first(engine, &mut schedule, now, minimum.unwrap_or(0))?;
+        reducer.outputs(outputs.iter().map(|o| o.name.as_str()));
+        let routed = {
+            let start = schedule.times(first).map_or(now, |t| t.start);
+            reducer.inputs.start(logged.get().observed(), start)
+        };
         if let Some(i) = minimum {
             log(
                 events::OUTPUT_BUILT,
@@ -1611,8 +1646,10 @@ where
             Some((r, _)) => {
                 let hashed = verified.iter().map(|o| o.hashed).collect();
                 let shadow = verifier::Shadow::new(hashed, seed, rate);
-                let (fence, decider, catch) =
+                let (fence, mut decider, catch) =
                     replica::fence(r, splices.clone(), discrete.clone(), block, applied, shadow);
+                let senders = outputs.iter().map(|o| routes::command("sender", &o.name));
+                decider.senders(senders.collect());
                 (
                     Some(Box::new(fence) as Box<dyn Fence + Send>),
                     Some(decider),
@@ -1642,7 +1679,7 @@ where
             schedule,
             (depth, first, block),
             taker,
-            inputs.clone(),
+            routed,
             (outputs, &booking.outputs),
             fence,
         );
@@ -1721,6 +1758,8 @@ where
         },
         |(_, t)| *t,
     );
+    let path = (replica.as_ref().and_then(|(r, _)| r.path.clone()))
+        .or_else(|| single.as_ref().and_then(|s| s.path.clone()));
     let link = match (&replica, &single) {
         (Some((r, _)), _) => Some((r.commands.clone(), r.is12.clone())),
         (None, Some(s)) => Some((s.commands.clone(), s.is12.clone())),
@@ -1730,7 +1769,8 @@ where
         &booking,
         &sent,
         (raise, base),
-        replica.as_ref().map(|(r, _)| r),
+        (rate, block),
+        (replica.as_ref().map(|(r, _)| r), path, input_floors()),
         link,
     )?;
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
@@ -1891,6 +1931,7 @@ where
             let replica = replica.as_ref().map(|(r, _)| r);
             let seen = seen_store;
             let margin = &*margin_in_force;
+            let (floor, most) = (input_floors(), base.m.saturating_add(raise));
             let spawned = control.spawn(s, "reducer", move || {
                 let t = Thread {
                     denormal: true,
@@ -1905,7 +1946,8 @@ where
                     (Some(r), _) => reducer::run(reducer, r, &ticks, first, stop),
                     (None, Some(log)) => {
                         let ticks = (&ticks, first, margin);
-                        reducer::run_single(reducer, log, seen, ticks, || math.now(), stop)
+                        let floors = (&floor, most);
+                        reducer::run_single(reducer, log, seen, ticks, floors, || math.now(), stop)
                     }
                     (None, None) => Ok(()),
                 };
@@ -1984,7 +2026,8 @@ where
         }
         {
             let (stop, libmxl, watched) = (&stop, &libmxl, &watched);
-            let (path, r) = (booking.domain.as_path(), replica.as_ref().map(|(r, _)| r));
+            let path = booking.domain.as_path();
+            let r = (replica.as_ref().map(|(r, _)| r), &logged);
             let spawned = control.spawn(s, ARRIVALS, move || {
                 observe(
                     libmxl,
@@ -2368,7 +2411,11 @@ where
                 building = false;
                 obs.hold_start(None);
             }
-            let is_ready = !unready && threads.fifo() && ready(&schedule, settled.newest, now);
+            // Its connections name the domain, so a port serves none before
+            // the domain's id is read.
+            let connects = (nmos.as_ref()).is_none_or(|(n, _)| n.domain_read());
+            let is_ready =
+                !unready && connects && threads.fifo() && ready(&schedule, settled.newest, now);
             let (majority, booked) = (replica.as_ref()).map_or((true, true), |(r, _)| {
                 r.exchange
                     .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
@@ -2398,7 +2445,12 @@ where
                 let outputs: Vec<Value> = booking
                     .outputs
                     .iter()
-                    .map(|o| json!({"name": o.name, "newestWritten": settled.newest, "atClock": is_ready}))
+                    .map(|o| {
+                        let command = routes::command("sender", &o.name);
+                        let on = routes::written_at(logged.get().observed(), &command, now);
+                        json!({"name": o.name, "newestWritten": settled.newest.filter(|_| on),
+                               "atClock": is_ready, "disabled": !on})
+                    })
                     .collect();
                 obs.health
                     .publish("/delivering", json!({ "outputs": outputs }));
@@ -2466,11 +2518,19 @@ fn observe(
     path: &std::path::Path,
     watched: &[InputSpec],
     (rate, block, tau): (Rate, u64, u64),
-    replica: Option<&replica::Replica>,
+    (replica, logged): (Option<&replica::Replica>, &replica::Live),
     obs: &obs::Obs,
     seen: &std::sync::Mutex<Vec<arrivals::Seen>>,
     stop: &AtomicBool,
 ) {
+    let names: Vec<String> = (watched.iter())
+        .map(|spec| routes::command("receiver", &spec.name))
+        .collect();
+    let routes = |now| {
+        let commands = logged.get();
+        let route = |name: &String| routes::route_at(commands.observed(), name, now);
+        names.iter().map(route).collect()
+    };
     let arrival = |input: u16, end, late: i64| {
         obs.input_committed(usize::from(input), end, late);
         if let Some(r) = replica {
@@ -2495,7 +2555,15 @@ fn observe(
         }
         *seen.lock().unwrap_or_else(|e| e.into_inner()) = now.to_vec();
     };
-    let observed = arrivals::observe(libmxl, path, watched, (rate, block), stop, arrival, report);
+    let observed = arrivals::observe(
+        libmxl,
+        path,
+        (watched, routes),
+        (rate, block),
+        stop,
+        arrival,
+        report,
+    );
     if let Err(e) = observed {
         log(
             events::ARRIVALS_FAILED,
@@ -2584,7 +2652,12 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
     instance: &start::Booking<F>,
     outputs: &[(String, mfdk_mxl::flow::FlowDef)],
     (raise, base): (u64, mfdk_replica::contact::Timing),
-    replica: Option<&replica::Replica>,
+    rate: (Rate, u64),
+    (replica, path, floor): (
+        Option<&replica::Replica>,
+        Option<replica::api::Path>,
+        replica::InputFloor,
+    ),
     link: Option<(replica::Live, Option<replica::api::Is12Submit>)>,
 ) -> Result<Option<(nmos::Nmos, Arc<nmos::Served>)>, Exit> {
     let started = mfdk_replica::exchange::tai_now();
@@ -2603,6 +2676,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
             n.senders.push(mfdk_nmos::Sender {
                 name: b.name.clone(),
                 flow: o.1.clone(),
+                subscription: Default::default(),
             });
         }
     }
@@ -2625,6 +2699,33 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
             n.receivers.push(receiver);
         }
     }
+    let connection = path
+        .filter(|_| instance.descriptor["nmos"]["is05"] == true)
+        .map(|path| {
+            let (ports, caps) = connection_ports(&n, instance);
+            let published = (n.senders.first()).and_then(|s| Some(s.flow.lateness?.0));
+            let ceiling = nmos::Ceiling {
+                base,
+                raise,
+                published: published.unwrap_or_default(),
+                floor,
+            };
+            let inputs = (instance.inputs.iter())
+                .map(|b| routes::command("receiver", &b.name))
+                .collect();
+            let connect = nmos::Connect::new(
+                path,
+                instance.domain.clone(),
+                caps,
+                inputs,
+                rate,
+                ceiling,
+                ports,
+            );
+            Arc::new(connect)
+        });
+    n.connection = connection.clone();
+    let connection = connection.map(|c| mfdk_nmos::connection::routes(c.ports.clone(), c));
     let d = &instance.descriptor;
     let mut upgrade = None;
     if let (true, Some((commands, submit))) = (d["nmos"]["is12"] == true, link) {
@@ -2651,8 +2752,55 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
     }
     let served = Arc::new(Mutex::new(n.resources(replica)));
     let listen = env::var("MFDK_NMOS_LISTEN").unwrap_or_else(|_| format!("0.0.0.0:{}", nmos::PORT));
-    nmos::listen(&listen, Arc::clone(&served), upgrade)?;
+    nmos::listen(&listen, Arc::clone(&served), connection, upgrade)?;
     Ok(Some((n, served)))
+}
+
+/// The IS-05 commands of the instance's NMOS ports, none while IS-04 is
+/// off for want of an instance name.
+fn is05_commands<F: mfdk_describe::describe::Component>(
+    booking: &start::Booking<F>,
+) -> Vec<String> {
+    fn ports(b: &[Booked]) -> Vec<(&str, usize)> {
+        b.iter().map(|b| (b.name.as_str(), b.entry)).collect()
+    }
+    if env::var("MFDK_NMOS_INSTANCE").is_ok_and(|v| !v.is_empty()) {
+        let (outputs, inputs) = (ports(&booking.outputs), ports(&booking.inputs));
+        return nmos::is05_commands(&booking.descriptor, outputs.into_iter(), inputs.into_iter());
+    }
+    Vec::new()
+}
+
+/// The IS-05 ports of `n`, each with the flow configured for it, and
+/// each receiver's caps, by its IS-05 command.
+type Caps = std::collections::BTreeMap<String, mfdk_nmos::caps::Constraints>;
+fn connection_ports<F: mfdk_describe::describe::Component>(
+    n: &nmos::Nmos,
+    instance: &start::Booking<F>,
+) -> (Vec<mfdk_nmos::connection::Port>, Caps) {
+    use mfdk_nmos::connection::{Port, Role};
+    let flow = |b: &[Booked], name: &str| {
+        let id = b.iter().find(|b| b.name == name).map(|b| b.id.clone());
+        id.filter(|id| !id.is_empty())
+    };
+    use routes::command;
+    let senders = n.senders.iter().map(|s| Port {
+        role: Role::Sender,
+        id: n.ids.id(&["sender", "mxl", &s.name]),
+        command: command("sender", &s.name),
+        flow: flow(&instance.outputs, &s.name),
+    });
+    let receivers = n.receivers.iter().map(|r| Port {
+        role: Role::Receiver,
+        id: n.ids.id(&["receiver", "mxl", &r.name]),
+        command: command("receiver", &r.name),
+        flow: flow(&instance.inputs, &r.name),
+    });
+    let caps = n
+        .receivers
+        .iter()
+        .map(|r| (command("receiver", &r.name), r.caps.clone()));
+    (senders.chain(receivers).collect(), caps.collect())
 }
 
 fn class_name(class: Class) -> &'static str {
@@ -2861,6 +3009,7 @@ fn outputs<'c>(
 fn not_opened(absent: &Absent) -> String {
     match absent {
         Absent::NotFound => "its flow is gone".into(),
+        Absent::Replaced => "its flow was created again".into(),
         Absent::Mismatch(m) => format!("its flow is not opened: {m}"),
         Absent::Mxl { call, status } => format!("its flow is not opened: {call}: status {status}"),
     }

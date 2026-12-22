@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mfdk_nmos::connection::{Port, Role};
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::kube::{Marker, Memory};
@@ -28,6 +29,8 @@ use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::schedule::Times;
+use mfdk_runtime::nmos::{Ceiling, Connect};
+use mfdk_runtime::replica;
 use mfdk_runtime::replica::{
     ContactFence, Decider, InputFloor, Observer, Replica, Setup, input_floor,
 };
@@ -128,6 +131,8 @@ pub struct Set {
     pub local: fn(u32) -> Timing,
     /// The `MFDK_CLUSTER_ID` its engines start with.
     pub cluster: &'static str,
+    /// The IS-05 commands of its ports.
+    pub is05: Vec<String>,
     /// The function serves IS-12, so its engines announce IS-12 writes.
     pub is12: bool,
 }
@@ -182,6 +187,7 @@ impl Set {
             marker: Memory::default(),
             raise: None,
             cluster: CLUSTER,
+            is05: Vec::new(),
             starting: TIMING,
             default_floor: Vec::new(),
             local: |_| TIMING,
@@ -310,6 +316,7 @@ impl Set {
                 mfdk_describe::describe::Ui::embedded(&[("index.html", b"the page")]),
                 None,
             )),
+            is05: self.is05.clone(),
             fixed: mfdk_runtime::replica::api::Fixed {
                 config: serde_json::json!({"level": 3}),
                 inputs: vec![("in".into(), serde_json::json!("silence"))],
@@ -753,4 +760,76 @@ pub fn all_commit(lanes: &mut [Lane], mut tick: u64) -> u64 {
             return tick;
         }
     }
+}
+
+/// The IS-05 command of the sender `out`.
+#[allow(dead_code)]
+pub const SENDER: &str = "mfdk.is05.sender.out";
+
+/// The IS-05 command of the receiver `in`.
+#[allow(dead_code)]
+pub const RECEIVER: &str = "mfdk.is05.receiver.in";
+
+/// Checks an activation of `port` the reducer took out ahead of `at`: it
+/// stays pending until then, so a PATCH that only stages is locked out,
+/// and a cancel, which would come too late, is no success.
+#[allow(dead_code)]
+pub fn check_taken(c: &Connect, port: &Port, at: u64) {
+    use mfdk_nmos::connection::Backend as _;
+    let sent = |body: Value| {
+        let mut wrote = false;
+        let answer = mfdk_nmos::connection::patch(port, c, &body, tai_now(), &mut wrote);
+        (answer.unwrap_err().0, wrote)
+    };
+    let pending = c.state(port).pending.map(|(_, at)| at);
+    let staged = sent(json!({"receiver_id": null}));
+    let cancelled = sent(json!({"activation": {"mode": null}}));
+    let both = sent(json!({"receiver_id": null, "activation": {"mode": null}}));
+    assert!(tai_now() < at, "checked after the apply point");
+    assert_eq!(pending, Some(at));
+    assert_eq!(staged, (423, false));
+    assert_eq!([cancelled, both], [(500, false); 2]);
+}
+
+/// The Connection API's backend on the command path `path` for the sender
+/// `out` and the video receiver `in` of a 50/1 domain, in the MXL domain
+/// `domain`, which gets an id, and the sender's port.
+#[allow(dead_code)]
+pub fn connect(path: Option<replica::api::Path>, domain: &Path) -> (Connect, Port) {
+    let def = r#"{"id": "5f0e6a4e-0c4e-4c3e-9a3b-0d5c7a1b2c3d"}"#;
+    std::fs::write(domain.join("domain_def.json"), def).unwrap();
+    let port = Port {
+        role: Role::Sender,
+        id: "db3dd688-81d2-5503-9247-ac8c75580665".into(),
+        command: SENDER.into(),
+        flow: Some("3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b".into()),
+    };
+    let ceiling = Ceiling {
+        base: TIMING,
+        raise: 0,
+        published: 0,
+        // A flow with a `late` tag needs more than any margin.
+        floor: Box::new(|_, def| {
+            let late = def.is_some_and(|d| d.contains(r#""late""#));
+            mfdk_replica::observe::Floor {
+                m: u64::from(late) * (u64::MAX / 2),
+                tagged: late,
+            }
+        }),
+    };
+    let ports = vec![port.clone()];
+    let input =
+        json!({"kind": "video", "formats": ["video/v210"], "caps": {"formats": ["video/v210"]}});
+    let caps = mfdk_nmos::caps::Constraints::resolve(&input, None).unwrap();
+    let caps = [(RECEIVER.to_owned(), caps)].into();
+    let c = Connect::new(
+        path.unwrap(),
+        domain.into(),
+        caps,
+        vec![RECEIVER.into()],
+        (mfdk_time::Rate::new(50, 1).unwrap(), 1),
+        ceiling,
+        ports,
+    );
+    (c, port)
 }

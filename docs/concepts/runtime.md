@@ -200,9 +200,9 @@ reads at the domain's rate. An audio input reads at its flow's sample
 rate, which the lane reads from the flow each time it opens it, at start
 or when the flow appears or is created again, so a 48 kHz input on a
 50/1 domain reads 960 samples a tick. A rate at which a tick can hold no
-sample is refused. The opener sizes the input's silence for the rate,
-and the silence of an input that never opened a flow has no samples. An
-open the opener refuses is logged once per input and cause, as the
+sample is refused. The input's silence is sized for the sample rate of
+the flow the set committed last, whatever this replica opened, and has
+no samples before the set committed one. An open the opener refuses is logged once per input and cause, as the
 `input.unopened` event `input <port>: its flow is not opened: <field>
 is <found>, expected <expected>`, and the input stays filled. A constant fill, of
 an input or an output, is the content `Component::constant` gives the
@@ -231,9 +231,11 @@ input's floor at its flow's rate off the tick thread, and the lane
 raises M to it, never lowers it, from the tick after the open on,
 logged as the `input.margin` event. The
 outputs' W stays at the M of the first start, which a later start
-takes from the bootstrap marker. The singleton does not measure
-its inputs' arrival or raise M from it, so an input that arrives later
-than M is filled on every tick.
+takes from the bootstrap marker. A flow committed for an input later, as
+after an [IS-05 activation](nmos.md#connection-api), raises M to its
+floor too, at the tick it applies and by at most the raise allowance. The
+singleton does not measure its inputs' arrival or raise M from it, so an
+input that arrives later than M is filled on every tick.
 
 ### Geometry from an input
 

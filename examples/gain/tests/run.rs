@@ -6,19 +6,22 @@
 #[path = "../../timecode/tests/process/mod.rs"]
 mod process;
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mfdk::{ApplyCtx, Component, Describe, Outcome, Read, Reject, Tick};
+use mfdk_example_gain::{AUDIO_IN, Gain};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format};
 use mfdk_mxl::member_flow_id;
-use mfdk_time::{IndexMath, Mxl, Rate};
+use mfdk_time::{IndexMath, Mxl, Rate, W_ARM_NS};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
-use process::{Booking, Engines, Restarting, Set, lines, wait_for};
+use process::{Booking, Engines, Restarting, Set, lines, ops_read, wait_for};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_mfdk-example-gain")
@@ -228,4 +231,121 @@ fn two_engines_and_a_witness_put_each_member_on_the_channel_of_its_place() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _witness = set.witness(&runtime);
     set_puts_each_member_on_the_channel_of_its_place(set, true);
+}
+
+/// The gain, which also says on stderr, each tick, the start of one its
+/// first member is read at or the samples of the silence in its place.
+#[mfdk::function(name = "gain", compute_version = 1)]
+#[derive(Default)]
+struct Listening {
+    gain: Gain,
+}
+
+impl Component for Listening {
+    type Config = <Gain as Component>::Config;
+    type Command = <Gain as Component>::Command;
+    type State = <Gain as Component>::State;
+    type Params = <Gain as Component>::Params;
+
+    fn describe(d: &mut Describe) {
+        Gain::describe(d);
+    }
+
+    fn reduce(
+        s: &mut Self::State,
+        cmd: &Self::Command,
+        ctx: &ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), Reject> {
+        Gain::reduce(s, cmd, ctx)
+    }
+
+    fn derive(s: &Self::State, config: &Self::Config) -> Self::Params {
+        Gain::derive(s, config)
+    }
+
+    fn process(&mut self, t: &mut Tick<'_>, p: &Self::Params) -> Outcome {
+        let start = t.time();
+        match t.split().0.samples(AUDIO_IN.at(0)) {
+            Read::Ready(_) => eprintln!("member read at {start}"),
+            Read::Filled(x) => {
+                let samples: usize = x.channel(0).iter().map(|part| part.len() / 4).sum();
+                eprintln!("silence of {samples} samples");
+            }
+            Read::Missing => eprintln!("silence of no view"),
+        }
+        self.gain.process(t, p)
+    }
+}
+
+// The process of the test below, run by it alone.
+#[test]
+#[ignore = "a child process"]
+fn listening() {
+    if std::env::var_os("MFDK_DESCRIPTOR_DIGEST").is_some() {
+        let _ = mfdk::run::<Listening>();
+    }
+}
+
+// The silence of a member whose source stopped has the samples of a whole
+// block, as a read has, once the member's flow is committed. A member is
+// read before that too, so the source runs until a tick under the flow.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_silence_is_as_long_as_the_block() {
+    let mut b = Booking::new("silence");
+    book(&mut b, r#"{"enabled":false,"witness":false}"#);
+    let ops = process::free();
+    b.set("MFDK_OPS_LISTEN", &ops);
+    let sources = Sources::start(&b.dir.join("mxl"));
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .env_clear()
+        .envs(b.command().get_envs().filter_map(|(k, v)| Some((k, v?))));
+    child.args(["listening", "--exact", "--ignored", "--nocapture"]);
+    let mut child = child
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = BufReader::new(child.stderr.take().unwrap()).lines();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || said.map_while(Result::ok).try_for_each(|l| tx.send(l)));
+    let mut all = Vec::new();
+    let mut heard = |want: &str| loop {
+        let line = rx
+            .recv_timeout(STUCK)
+            .unwrap_or_else(|e| panic!("{e}: {all:?}"));
+        all.push(line.clone());
+        if line.contains(want) {
+            return line;
+        }
+    };
+    heard("member read at ");
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let page = ops_read(&ops, "/status").unwrap_or_default();
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap_or_default();
+        // An input's history is committed with its flow.
+        let committed = |i: &serde_json::Value| i["historyNs"].is_u64();
+        if (page["inputs"].as_array()).is_some_and(|inputs| inputs.iter().all(committed)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not committed: {page}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    // The reducer commits for a tick that starts at most this far ahead.
+    let applied = Mxl::new(&libmxl).now() + W_ARM_NS;
+    loop {
+        let read = heard("member read at ");
+        if read.rsplit(' ').next().unwrap().parse::<u64>().unwrap() >= applied {
+            break;
+        }
+    }
+    drop(sources);
+    let silence = heard("silence of ");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(silence.ends_with("silence of 960 samples"), "{silence}");
 }

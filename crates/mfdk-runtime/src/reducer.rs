@@ -85,6 +85,7 @@ use crate::catch::Applied;
 use crate::exit::Exit;
 use crate::inputs::InputChanges;
 use crate::replica::Replica;
+use crate::routes;
 
 /// The longest the reducer sleeps before it looks at the stop again.
 const POLL: Duration = Duration::from_millis(5);
@@ -114,6 +115,10 @@ pub struct Reduction<'a, F: Component> {
 /// `Default` state it gives, built and touched off RT.
 pub type Plans<F> = (Giver<F>, fn() -> Box<F>);
 
+/// An output's IS-05 command, whether it is written at the last tick, and
+/// the change to push: the output, the tick it starts at and its value.
+type Output = (String, bool, Option<(usize, u64, bool)>);
+
 /// The live state of a function and what reduces it.
 pub struct Reducer<'a, F: Component> {
     reduction: Reduction<'a, F>,
@@ -140,6 +145,9 @@ pub struct Reducer<'a, F: Component> {
     fingerprint: u64,
     /// The input changes for the tick thread; none until set.
     pub inputs: InputChanges,
+    /// Per output of the lane, its IS-05 command, whether it is written at
+    /// the last tick, and the change to push.
+    outputs: Vec<Output>,
     /// The margin queued last, and its change while not pushed.
     margin: (Option<u64>, Option<Margin>),
     /// On a class-3 replica, its reset plans; none until set.
@@ -233,6 +241,12 @@ where
         let mut reduced = Reduced::default();
         let mut changed = false;
         for (i, ((apply_at, _, _), envelope)) in due.iter().enumerate() {
+            // An IS-05 command changes the port's connection, which the
+            // timeline records, and never the function's state.
+            if envelope.name.starts_with(mfdk_replica::entry::IS05) {
+                reduced.unchanged.push(i);
+                continue;
+            }
             // Every replica holds the same bytes, so a command whose
             // arguments do not decode fails alike on each.
             let Some(cmd) = self.command(envelope) else {
@@ -295,6 +309,7 @@ where
         math: &'a (dyn IndexMath + Sync),
         (feeder, applied): (Feeder<F::Params>, Producer<Applied>),
     ) -> Result<Self, Exit> {
+        let tick = (at.2, at.3);
         let mut reducer = Reducer {
             reduction: Reduction::new(config, at, math),
             resets: 0,
@@ -307,7 +322,8 @@ where
             applied,
             told: None,
             fingerprint: 0,
-            inputs: InputChanges::new(Vec::new()),
+            inputs: InputChanges::new(Vec::new(), tick),
+            outputs: Vec::new(),
             margin: (None, None),
             plans: None,
         };
@@ -484,11 +500,34 @@ where
         Ok(())
     }
 
+    /// The outputs `names`, in the lane's order, each written as the lane
+    /// starts it until [`Reducer::connect`] says otherwise.
+    pub fn outputs<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
+        let output = |name| (routes::command("sender", name), true, None);
+        self.outputs = names.map(output).collect();
+    }
+
     /// Queues the set's margin `m` in force at tick `k`, when it is not
     /// the one queued last.
     pub fn margin(&mut self, k: u64, m: u64) {
         if self.margin.0 != Some(m) {
             self.margin = (Some(m), Some(Margin { from: k, margin: m }));
+        }
+    }
+
+    /// Announces the routes the commands pending on the timeline give the
+    /// inputs, and queues each output's writing at tick `k`, which starts at
+    /// `start`, where the activation in force changes it.
+    pub fn connect(&mut self, commands: &Commands, k: u64, start: u64) {
+        let pending = commands
+            .pending()
+            .map(|(slot, e)| (slot.0, e.name.as_str(), e.args.as_slice()));
+        self.inputs.announce(pending);
+        for (o, (command, last, change)) in self.outputs.iter_mut().enumerate() {
+            let on = routes::written_at(commands.observed(), command, start);
+            if on != *last {
+                (*last, *change) = (on, Some((o, k, on)));
+            }
         }
     }
 
@@ -510,6 +549,18 @@ where
                 Refused::Busy(s) | Refused::NotArmed(s) => s,
             });
             return false;
+        }
+        while let Some((input, route)) = self.inputs.announcement() {
+            if !self.feeder.announce(*input, route.clone()) {
+                return false;
+            }
+            self.inputs.announced();
+        }
+        for (_, _, change) in &mut self.outputs {
+            // Refused only once covered, which this tick is not yet.
+            if let Some((o, k, on)) = change.take() {
+                self.feeder.enable(o, k, on);
+            }
         }
         while let Some(change) = self.inputs.next() {
             if self.feeder.change(change.clone()).is_err() {
@@ -749,6 +800,8 @@ where
             crate::inputs::Fit::new(schedule, m),
         );
         crate::inputs::log_refusals(refusals);
+        reducer.connect(&commands, k, start);
+        drop(commands);
         reducer.margin(k, margin);
         while !reducer.push(k, start, tai_now()) {
             if stop.load(Ordering::Acquire) {
@@ -764,7 +817,9 @@ where
 /// is within [`W_ARM_NS`] of its start by `clock`, the log of one takes
 /// what `seen` holds of the inputs and the commands that arrived, the
 /// state is reduced through `k` and its params and input changes pushed.
-/// The lane's margin in force is `margin`.
+/// The lane's margin in force is `margin`; the floors of the committed
+/// flows raise it, up to the starting one and the raise allowance as the
+/// ceiling allows, and nothing lowers it.
 ///
 /// The thread arms a slot of the log's fault record and enters each
 /// `reduce` and `derive` call on it. A singleton that started with a fault record halts
@@ -775,6 +830,7 @@ pub fn run_single<F, M>(
     mut log: crate::single::Single,
     seen: &Mutex<Vec<crate::arrivals::Seen>>,
     (schedule, first, margin): (&Schedule<M>, u64, &AtomicU64),
+    (floor, most): (&crate::replica::InputFloor, u64),
     clock: impl Fn() -> u64,
     stop: &AtomicBool,
 ) -> Result<(), Exit>
@@ -809,15 +865,23 @@ where
         reducer.step(timeline, k, start, |_| false, Some(&mut armed))?;
         let own: Vec<Option<String>> = seen.iter().map(|s| s.def.clone()).collect();
         let config = reducer.reduction.config;
-        let fit = crate::inputs::Fit::new(schedule, margin.load(Ordering::Acquire));
+        let observed = log.observed();
+        let floors = observed.floors(start, floor);
+        let held = margin.load(Ordering::Acquire);
+        let m = floors.tagged.max(floors.untagged).min(most).max(held);
+        if m > held {
+            reducer.margin(k, m);
+        }
+        let fit = crate::inputs::Fit::new(schedule, m);
         let refusals = reducer.inputs.at(
-            &log.observed(),
+            &observed,
             (k, start),
             &own,
             |spec, def| F::accept(&spec.name, def, config),
             fit,
         );
         crate::inputs::log_refusals(refusals);
+        reducer.connect(&log.commands.get(), k, start);
         while !reducer.push(k, start, clock()) {
             if stop.load(Ordering::Acquire) {
                 return Ok(());

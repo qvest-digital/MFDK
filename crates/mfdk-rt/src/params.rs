@@ -13,12 +13,18 @@
 //! pushes a [`Change`] from the first tick it applies to before it covers
 //! that tick, so a covered tick finds every change in force at it. So
 //! does a replicated set's margin M, as a [`Margin`] from the first tick
-//! a timing entry applies to, on a log any thread reads ([`Margins`]).
+//! a timing entry applies to, on a log any thread reads ([`Margins`]),
+//! and whether each output is written, on a log of its own ([`Enabled`]).
+//!
+//! A change can carry the flow the input reads from its tick on, a
+//! [`Route`]. The reducer announces the route to the opener as soon as it
+//! knows it, so the flow's reader is open when the tick thread swaps it in.
 
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use mfdk_describe::tick::InputState;
+use mfdk_time::Rate;
 
 use crate::ring::{Consumer, Producer, ring};
 use crate::sync::{AtomicU64, Ordering, Padded};
@@ -27,8 +33,8 @@ pub use mfdk_time::W_ARM_NS;
 
 /// The slots the RT side holds pending.
 pub const PENDING: usize = 256;
-/// The margin changes the log keeps.
-const MARGINS: usize = 16;
+/// The changes a [`Steps`] log keeps.
+const STEPS: usize = 16;
 
 /// A change of the params from tick `from` on; `None` halts processing
 /// from there.
@@ -58,6 +64,20 @@ pub struct Change {
     /// The input's committed flow from `from` on, as this replica judged
     /// it ([`crate::accept::judge`]); `None` keeps the one before.
     pub flow: Option<Flow>,
+    /// The flow the input reads from `from` on; `None` keeps the one
+    /// before.
+    pub route: Option<Route>,
+}
+
+/// The flow an input reads from an instant on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// The apply point of the activation that routed it, TAI ns, the same
+    /// on every replica; above 0, which stands for the flow the lane
+    /// starts with.
+    pub at: u64,
+    /// The flow id; `None` closes the input, which then reads nothing.
+    pub flow: Option<String>,
 }
 
 /// The set's margin M in force from tick `from` on, in ns.
@@ -72,9 +92,16 @@ pub struct Margin {
 pub enum Flow {
     /// This replica holds a definition of the committed digest: its own
     /// flow's, or the one the entry carries. A read of a flow of another
-    /// digest is not the set's. `black` is the black grain a black fill
-    /// renders from that definition, empty for any other fill.
-    Judged { digest: u64, black: Vec<u8> },
+    /// digest is not the set's.
+    Judged {
+        digest: u64,
+        /// The definition's sample rate, for an audio input.
+        rate: Option<Rate>,
+        /// The black grain a black fill renders from the definition, or a
+        /// channel's zeros for the longest tick at its rate for a silence;
+        /// empty for any other fill.
+        fill: Vec<u8>,
+    },
     /// This replica holds no definition of the committed digest, so it
     /// cannot tell the input's state: no read of the input is the set's.
     Unjudged,
@@ -98,40 +125,79 @@ pub enum Unpushed<C = Change> {
     Covered(C),
 }
 
+/// A log of the last [`STEPS`] changes of a value, change j at
+/// `j % STEPS` as `(from, value)`: one thread writes it, any reads it.
+struct Steps {
+    entries: [(AtomicU64, AtomicU64); STEPS],
+    /// The changes the writer began to write, then wrote.
+    begun: Padded,
+    pushed: Padded,
+}
+
+impl Steps {
+    fn new() -> Self {
+        Steps {
+            entries: std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0))),
+            begun: Padded(AtomicU64::new(0)),
+            pushed: Padded(AtomicU64::new(0)),
+        }
+    }
+
+    /// The value of the last change from `k` or earlier, `None` without
+    /// one in the log.
+    fn at(&self, k: u64) -> Option<u64> {
+        let pushed = self.pushed.0.load(Ordering::Acquire);
+        for j in (pushed.saturating_sub(STEPS as u64)..pushed).rev() {
+            let (from, value) = &self.entries[j as usize % STEPS];
+            let (from, value) = (from.load(Ordering::Acquire), value.load(Ordering::Acquire));
+            // Read after both, it tells whether the reducer began to
+            // overwrite them meanwhile. Reaching that takes STEPS newer
+            // changes, each past the tick asked for; the reader then goes
+            // by the value the lane started with.
+            if self.begun.0.load(Ordering::Acquire) > j + STEPS as u64 {
+                return None;
+            }
+            if from <= k {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Writes the next change, overwriting the oldest.
+    fn push(&self, from: u64, value: u64) {
+        let j = self.pushed.0.load(Ordering::Relaxed);
+        self.begun.0.store(j + 1, Ordering::Relaxed);
+        let entry = &self.entries[j as usize % STEPS];
+        entry.0.store(from, Ordering::Release);
+        entry.1.store(value, Ordering::Release);
+        self.pushed.0.store(j + 1, Ordering::Release);
+    }
+}
+
 /// What both ends share, each value on a line of its own.
 struct Shared {
     /// Every tick below it is covered; the reducer writes it.
     covered: Padded,
     /// Params the RT side leaked; the RT side writes it.
     leaked: Padded,
-    /// The last [`MARGINS`] margin changes, change j at `j % MARGINS`,
-    /// as `(from, margin)`; the reducer writes them.
-    margins: [(AtomicU64, AtomicU64); MARGINS],
-    /// The margin changes the reducer began to write, then wrote.
-    begun: Padded,
-    pushed: Padded,
+    /// The margin changes, which the reducer writes.
+    margins: Steps,
+    /// Per output, whether it is written, which the reducer writes; set
+    /// once by the lane.
+    enabled: OnceLock<Vec<Steps>>,
 }
 
-impl Shared {
-    /// The margin of the last change from `k` or earlier, `None` without
-    /// one in the log.
-    fn margin_at(&self, k: u64) -> Option<u64> {
-        let pushed = self.pushed.0.load(Ordering::Acquire);
-        for j in (pushed.saturating_sub(MARGINS as u64)..pushed).rev() {
-            let (from, margin) = &self.margins[j as usize % MARGINS];
-            let (from, margin) = (from.load(Ordering::Acquire), margin.load(Ordering::Acquire));
-            // Read after both, it tells whether the reducer began to
-            // overwrite them meanwhile. Then the clock thread times the
-            // tick at the replica's starting M; reaching that takes
-            // MARGINS newer changes, each past the tick timed.
-            if self.begun.0.load(Ordering::Acquire) > j + MARGINS as u64 {
-                return None;
-            }
-            if from <= k {
-                return Some(margin);
-            }
-        }
-        None
+/// Whether an output is written, tick by tick, for any thread that writes
+/// it.
+pub struct Enabled(Arc<Shared>, usize);
+
+impl Enabled {
+    /// Whether tick `k` is written: as the last change from `k` or earlier
+    /// says, and with none, true.
+    pub fn at(&self, k: u64) -> bool {
+        let steps = self.0.enabled.get().and_then(|e| e.get(self.1));
+        steps.and_then(|s| s.at(k)) != Some(0)
     }
 }
 
@@ -143,7 +209,7 @@ impl Margins {
     /// The margin from the last change from tick `k` or earlier, covered
     /// or not; `None` without one.
     pub fn at(&self, k: u64) -> Option<u64> {
-        self.0.margin_at(k)
+        self.0.margins.at(k)
     }
 }
 
@@ -151,7 +217,9 @@ impl Margins {
 pub struct Feeder<P> {
     slots: Producer<Slot<P>>,
     changes: Producer<Change>,
+    routes: Producer<(usize, Route)>,
     returns: Consumer<Box<P>>,
+    unlocked: Arc<std::sync::atomic::AtomicU64>,
     shared: Arc<Shared>,
 }
 
@@ -160,7 +228,12 @@ pub struct Taker<P> {
     slots: Consumer<Slot<P>>,
     changes: Consumer<Change>,
     next_change: Option<Change>,
+    /// The announced routes, until the lane hands them to its opener.
+    pub(crate) routes: Option<Consumer<(usize, Route)>>,
     returns: Producer<Box<P>>,
+    /// The locks of a change's fill refused; the lane counts its own
+    /// buffers' here too.
+    pub(crate) unlocked: Arc<std::sync::atomic::AtomicU64>,
     shared: Arc<Shared>,
     next: Option<Slot<P>>,
     current: Option<Box<P>>,
@@ -173,24 +246,29 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
     let (slots_tx, slots_rx) = ring(PENDING);
     let (returns_tx, returns_rx) = ring(PENDING);
     let (changes_tx, changes_rx) = ring(PENDING);
+    let (routes_tx, routes_rx) = ring(PENDING);
     let shared = Arc::new(Shared {
         covered: Padded(AtomicU64::new(0)),
         leaked: Padded(AtomicU64::new(0)),
-        margins: std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0))),
-        begun: Padded(AtomicU64::new(0)),
-        pushed: Padded(AtomicU64::new(0)),
+        margins: Steps::new(),
+        enabled: OnceLock::new(),
     });
+    let unlocked = Arc::<std::sync::atomic::AtomicU64>::default();
     let feeder = Feeder {
         slots: slots_tx,
         changes: changes_tx,
+        routes: routes_tx,
         returns: returns_rx,
+        unlocked: unlocked.clone(),
         shared: shared.clone(),
     };
     let taker = Taker {
         slots: slots_rx,
         changes: changes_rx,
         next_change: None,
+        routes: Some(routes_rx),
         returns: returns_tx,
+        unlocked,
         shared,
         next: None,
         current: None,
@@ -211,11 +289,18 @@ impl<P> Feeder<P> {
     }
 
     /// Pushes `change`, before the params cover its first tick. Changes
-    /// are pushed in tick order.
-    pub fn change(&mut self, change: Change) -> Result<(), Unpushed> {
+    /// are pushed in tick order. The fill it carries is written once and
+    /// locked, as the tick thread hands it to `process`; a lock refused is
+    /// counted.
+    pub fn change(&mut self, mut change: Change) -> Result<(), Unpushed> {
         // Only this end writes `covered`.
         if change.from < self.shared.covered.0.load(Ordering::Relaxed) {
             return Err(Unpushed::Covered(change));
+        }
+        if let Some(Flow::Judged { fill, .. }) = &mut change.flow
+            && !crate::setup::prefault_and_lock(fill)
+        {
+            self.unlocked.fetch_add(1, Ordering::Relaxed);
         }
         self.changes.push(change).map_err(Unpushed::Busy)
     }
@@ -228,13 +313,31 @@ impl<P> Feeder<P> {
         if change.from < s.covered.0.load(Ordering::Relaxed) {
             return Err(Unpushed::Covered(change));
         }
-        let j = s.pushed.0.load(Ordering::Relaxed);
-        s.begun.0.store(j + 1, Ordering::Relaxed);
-        let (from, margin) = &s.margins[j as usize % MARGINS];
-        from.store(change.from, Ordering::Release);
-        margin.store(change.margin, Ordering::Release);
-        s.pushed.0.store(j + 1, Ordering::Release);
+        s.margins.push(change.from, change.margin);
         Ok(())
+    }
+
+    /// Tells the opener that input `input` is to read `route`, so it opens
+    /// the flow ahead of the [`Change`] that swaps it in; a route without
+    /// a flow drops what was opened ahead. Every route is announced before
+    /// its change is pushed. False while the ring is full.
+    pub fn announce(&mut self, input: usize, route: Route) -> bool {
+        self.routes.push((input, route)).is_ok()
+    }
+
+    /// Writes output `output` or not from tick `from` on, before the params
+    /// cover it. Only a change is pushed. False when they cover it already
+    /// or no lane runs the feed yet.
+    pub fn enable(&mut self, output: usize, from: u64, on: bool) -> bool {
+        // Only this end writes `covered` and the log.
+        if from < self.shared.covered.0.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(steps) = self.shared.enabled.get().and_then(|e| e.get(output)) else {
+            return false;
+        };
+        steps.push(from, u64::from(on));
+        true
     }
 
     /// Declares the params of every tick below `tick` final: every slot
@@ -312,7 +415,14 @@ impl<P> Taker<P> {
         if self.shared.covered.0.load(Ordering::Acquire) <= k {
             return None;
         }
-        self.shared.margin_at(k)
+        self.shared.margins.at(k)
+    }
+
+    /// The logs of whether each of the lane's `n` outputs is written.
+    pub fn outputs(&self, n: usize) -> impl Iterator<Item = Enabled> + use<P> {
+        let shared = self.shared.clone();
+        let _ = shared.enabled.set((0..n).map(|_| Steps::new()).collect());
+        (0..n).map(move |i| Enabled(shared.clone(), i))
     }
 
     /// The margin changes, for a thread beside this one.
@@ -324,6 +434,65 @@ impl<P> Taker<P> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    // Whether an output is written is asked for the tick written, which
+    // any thread may do behind or ahead of the changes: a tick before a
+    // change keeps what held then. An output without a change is written,
+    // and a change the params already cover is refused.
+    #[test]
+    fn an_output_is_written_as_the_last_change_before_the_tick_says() {
+        let (mut feeder, taker) = feed::<()>();
+        assert!(!feeder.enable(0, 1, false), "no lane runs the feed");
+        let on: Vec<Enabled> = taker.outputs(2).collect();
+        assert!(feeder.enable(0, 5, false));
+        assert!(feeder.enable(0, 8, true));
+        let at = |o: usize| [4, 5, 7, 8].map(|k| on[o].at(k));
+        assert_eq!(at(0), [true, false, false, true]);
+        assert_eq!(at(1), [true; 4]);
+        feeder.cover(9);
+        assert!(!feeder.enable(1, 8, false));
+        assert!(!feeder.enable(2, 9, false), "no such output");
+    }
+
+    // The tick thread reads a fill that came with a change, so its pages
+    // are mapped before the change is pushed, not at that tick.
+    #[test]
+    fn a_changes_fill_is_in_memory_before_its_tick() {
+        const LEN: usize = 8 << 20;
+        let resident = |fill: &[u8]| {
+            // SAFETY: sysconf takes a name and touches no memory.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let from = fill.as_ptr().addr().next_multiple_of(page) - fill.as_ptr().addr();
+            let len = (fill.len() - from) / page * page;
+            let mut pages = vec![0u8; len / page];
+            let start = fill[from..].as_ptr().cast_mut().cast();
+            // SAFETY: the range is mapped, as `fill`'s, and `pages` has a
+            // byte for each of its pages.
+            let r = unsafe { libc::mincore(start, len, pages.as_mut_ptr().cast()) };
+            assert_eq!(r, 0);
+            pages.iter().filter(|p| **p & 1 == 1).count() * 100 / pages.len()
+        };
+        let fill = vec![0; LEN];
+        assert!(resident(&fill) < 100, "mapped by its allocation");
+        let (mut tx, mut rx) = feed::<u32>();
+        let change = Change {
+            from: 1,
+            input: 0,
+            state: InputState::Live,
+            flow: Some(Flow::Judged {
+                digest: 1,
+                rate: None,
+                fill,
+            }),
+            route: None,
+        };
+        assert!(tx.change(change).is_ok());
+        tx.cover(2);
+        let Some(Flow::Judged { fill, .. }) = rx.change(1).unwrap().flow else {
+            panic!("the change carries its flow");
+        };
+        assert_eq!(resident(&fill), 100);
+    }
 
     fn slot(from: u64, value: u32) -> Slot<u32> {
         Slot {
@@ -381,6 +550,7 @@ mod tests {
             input: 1,
             state,
             flow: None,
+            route: None,
         };
         let down = change(5, InputState::Filled(mfdk_describe::describe::Fill::Black));
         let refused = change(7, InputState::Absent);
@@ -435,7 +605,7 @@ mod tests {
     #[test]
     fn the_margin_log_keeps_its_last_changes() {
         let (mut tx, rx) = feed::<u32>();
-        for from in 1..=MARGINS as u64 + 1 {
+        for from in 1..=STEPS as u64 + 1 {
             assert!(
                 tx.margin(Margin {
                     from,
@@ -557,6 +727,7 @@ mod loom_tests {
                 input: 0,
                 state: InputState::Absent,
                 flow: None,
+                route: None,
             };
             let pushed = absent.clone();
             let reducer = loom::thread::spawn(move || {

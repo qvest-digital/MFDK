@@ -30,7 +30,7 @@ const DOMAIN_VERSION: &str = "1.1.0-rc.68";
 type Case = fn(&Run) -> Outcome;
 
 /// The cases that install the function, in the order they run.
-const INSTALLED: [(&str, Case); 7] = [
+const INSTALLED: [(&str, Case); 8] = [
     ("MFDK-RED-009", cases::red_009),
     ("MFDK-CFG-004", cases::cfg_004),
     ("MFDK-RED-001", cases::red_001),
@@ -38,6 +38,7 @@ const INSTALLED: [(&str, Case); 7] = [
     ("MFDK-CFG-003", cases::cfg_003),
     ("MFDK-CFG-005", cases::cfg_005),
     ("MFDK-NMS-001", cases::nms_001),
+    ("MFDK-NMS-002", cases::nms_002),
 ];
 
 #[derive(Default)]

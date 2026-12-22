@@ -308,8 +308,9 @@ pub fn mode(descriptor: &Value, redundancy: &Value) -> &'static str {
 }
 
 /// The config hash of a booking: its `breaking` values from `config`, the
-/// mode its mode keys `redundancy` select, the member names of each
-/// family of either direction, in member order, and what of its resolved
+/// mode its mode keys `redundancy` select, the names of the ports of
+/// `descriptor` in order, the member names of each family of either
+/// direction, in member order, and what of its resolved
 /// timing keys `timing` the hash takes ([`crate::timing::hashed`]). A
 /// replica of another config hash takes no snapshot of the set.
 ///
@@ -341,11 +342,19 @@ pub fn config_hash(
     timing: &Value,
     families: &Families,
 ) -> String {
+    // The log, the state and the reports name a port by its index, so
+    // replicas that number their ports differently cannot share them. A
+    // family stands at its place, its members being in name order.
+    let names = |direction: &str| -> Vec<&Value> {
+        let ports = descriptor["components"][0][direction].as_array();
+        (ports.into_iter().flatten().map(|p| &p["name"])).collect()
+    };
     let mut hashed = json!({
         "breaking": of_class(descriptor, config, "breaking"),
         "mode": mode(descriptor, redundancy),
         "inputs": families.inputs,
         "outputs": families.outputs,
+        "ports": {"inputs": names("inputs"), "outputs": names("outputs")},
     });
     if let Some(timing) = crate::timing::hashed(timing) {
         hashed["timing"] = timing;
@@ -644,11 +653,13 @@ mod tests {
         };
         let enabled = json!({"enabled": true});
         let config = json!({"gain": 0, "channels": 2, "label": "a"});
+        let none: [&str; 0] = [];
         let before = digest(&json!({
             "breaking": of_class(&descriptor(), &config, "breaking"),
             "mode": mode(&descriptor(), &enabled),
             "inputs": families.inputs,
             "outputs": families.outputs,
+            "ports": {"inputs": none, "outputs": none},
         }));
         for timing in [
             Value::Null,
@@ -680,12 +691,53 @@ mod tests {
                 &Families::default(),
             )
         };
-        let shallow = hash(1, true);
-        assert_eq!(shallow, hash(1, false));
-        assert_ne!(hash(2, true), shallow);
+        assert_ne!(hash(2, true), hash(1, true));
         assert_ne!(hash(3, true), hash(2, true));
-        assert_eq!(hash(2, false), shallow);
-        assert_eq!(hash(3, false), shallow);
+        assert_eq!(hash(2, false), hash(1, false));
+        assert_eq!(hash(3, false), hash(1, false));
+    }
+
+    // Replicated entries and reports name a port by its index: a release
+    // that moves, adds, drops or renames one shares nothing with a set of
+    // the one before. An unchanged release keeps its hash whatever order
+    // the values are written in.
+    #[test]
+    fn the_ports_in_order_enter_the_config_hash() {
+        let release = |inputs: &[&str], outputs: &[&str]| {
+            let ports = |names: &[&str]| -> Vec<Value> {
+                names.iter().map(|n| json!({"name": n})).collect()
+            };
+            let mut d = descriptor();
+            d["components"][0]["inputs"] = ports(inputs).into();
+            d["components"][0]["outputs"] = ports(outputs).into();
+            d
+        };
+        let hash = |d: &Value, config: &str| {
+            let config = serde_json::from_str(config).unwrap();
+            config_hash(d, &config, &json!({}), &Value::Null, &Families::default())
+        };
+        let old = release(&["a", "b"], &["x", "y"]);
+        let values = r#"{"channels": 2, "gain": 0}"#;
+        let same = release(&["a", "b"], &["x", "y"]);
+        assert_eq!(
+            hash(&old, values),
+            hash(&same, r#"{"gain": 0, "channels": 2}"#)
+        );
+        for (inputs, outputs) in [
+            (&["b", "a"][..], &["x", "y"][..]),
+            (&["a", "b"], &["y", "x"]),
+            (&["a", "b", "c"], &["x", "y"]),
+            (&["a"], &["x", "y"]),
+            (&["a", "c"], &["x", "y"]),
+        ] {
+            let new = release(inputs, outputs);
+            assert_ne!(
+                hash(&new, values),
+                hash(&old, values),
+                "{inputs:?} {outputs:?}"
+            );
+            assert_eq!(release_change(&old, &new), Change::Breaking);
+        }
     }
 
     #[test]

@@ -40,10 +40,13 @@ use super::{DIR, FLOW, NAME, PORT, bin};
 
 /// Creates the MXL domain at `dir` with a flow history of 280 ms: at
 /// libmxl's default 200 ms, a 25p reader's start exits 78 `history_short`.
+/// Its id is what the Connection API names.
 fn domain(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let options = r#"{"urn:x-mxl:option:history_duration/v1.0":280000000}"#;
     fs::write(dir.join("options.json"), options).unwrap();
+    let def = r#"{"id":"5f0e6a4e-0c4e-4c3e-9a3b-0d5c7a1b2c3d"}"#;
+    fs::write(dir.join("domain_def.json"), def).unwrap();
 }
 
 /// An instance as the chart hands it over, in a directory of its own.

@@ -95,8 +95,8 @@ pub enum InputState {
     Live,
     /// The set took the input down. It is not read: its declared fill is
     /// its content, read as [`Read::Ready`], or [`Read::Missing`] for fill
-    /// none, and the tick is not degraded. A black fill on a replica that
-    /// never opened the flow cannot be rendered: that read fails and
+    /// none, and the tick is not degraded. A black fill cannot be rendered
+    /// before the set commits a flow for the input: that read fails and
     /// degrades the tick.
     Filled(Fill),
     /// The set refused the input's flow: the input reads as under

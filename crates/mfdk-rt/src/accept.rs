@@ -19,10 +19,11 @@
 //! ```
 
 use mfdk_describe::describe::{Fill, FlowDef, Refuse};
-use mfdk_mxl::flow::{Essence, Mismatch, black, check_frame, digest, geometry, media};
+use mfdk_mxl::flow::{Essence, Mismatch, black, check_frame, digest, geometry, media, sample_rate};
+use mfdk_time::Rate;
 use serde_json::{Value, json};
 
-use crate::lane::InputSpec;
+use crate::lane::{InputSpec, zeros};
 use crate::params::Flow;
 
 /// Why an input does not take its committed flow: it reads `Absent`.
@@ -60,7 +61,8 @@ pub struct Judged {
 
 /// Judges input `spec`'s committed flow of digest `committed`, whose
 /// definition the entry carries as `carried`, on a replica whose own flow
-/// of the input has the definition `own`. `followed` are the flows' video
+/// of the input has the definition `own`. `tick` is the domain's rate and
+/// the indices a tick holds, which size a silence. `followed` are the flows' video
 /// essences of the outputs created following the input, and `accept` the
 /// function's `accept` for the input and the booking's configuration. A
 /// definition of another digest is not judged, and every check, `accept`
@@ -68,6 +70,7 @@ pub struct Judged {
 /// differ in their other fields.
 pub fn judge(
     spec: &InputSpec,
+    tick: (Rate, u64),
     committed: u64,
     carried: Option<&str>,
     own: Option<&str>,
@@ -82,10 +85,16 @@ pub fn judge(
         };
     };
     let def = media(def);
+    let rate = match spec.format.discrete() {
+        true => None,
+        false => sample_rate(&def),
+    };
     let flow = Flow::Judged {
         digest: committed,
-        black: match spec.fill {
-            Fill::Black => black(&def).unwrap_or_default(),
+        rate,
+        fill: match (spec.fill, rate) {
+            (Fill::Black, _) => black(&def).unwrap_or_default(),
+            (Fill::Silence, Some(rate)) => zeros(tick, rate),
             _ => Vec::new(),
         },
     };
@@ -161,6 +170,11 @@ mod tests {
         }
     }
 
+    /// A tick of one frame at the domain's 50 Hz.
+    fn tick() -> (Rate, u64) {
+        (Rate::new(50, 1).unwrap(), 1)
+    }
+
     fn takes(_: &FlowDef) -> Result<(), Refuse> {
         Ok(())
     }
@@ -173,10 +187,11 @@ mod tests {
         let (d48, d96) = (def(48), def(96));
         let black = |d: &str| Flow::Judged {
             digest: digest(&d48),
-            black: mfdk_mxl::flow::black(d).unwrap(),
+            rate: None,
+            fill: mfdk_mxl::flow::black(d).unwrap(),
         };
         let s = spec(Fill::Black, None);
-        let judged = |carried, own| judge(&s, digest(&d48), carried, own, &[], takes).flow;
+        let judged = |carried, own| judge(&s, tick(), digest(&d48), carried, own, &[], takes).flow;
         assert_eq!(judged(Some(&d48), None), black(&d48));
         assert_eq!(judged(Some(&d48), Some(&d96)), black(&d48));
         assert_eq!(judged(None, Some(&d48)), black(&d48));
@@ -185,10 +200,19 @@ mod tests {
         assert_eq!(judged(None, Some(&d96)), Flow::Unjudged);
         assert_eq!(judged(None, None), Flow::Unjudged);
         let d = digest(&d48);
-        let constant = judge(&spec(Fill::Empty, None), d, Some(&d48), None, &[], takes);
+        let constant = judge(
+            &spec(Fill::Empty, None),
+            tick(),
+            d,
+            Some(&d48),
+            None,
+            &[],
+            takes,
+        );
         let empty = Flow::Judged {
             digest: d,
-            black: vec![],
+            rate: None,
+            fill: vec![],
         };
         assert_eq!(
             constant,
@@ -199,6 +223,29 @@ mod tests {
         );
     }
 
+    // A silence fill takes the committed definition's sample rate, and
+    // zeros for the longest tick at it: 1601 or 1602 samples of 48 kHz at
+    // 30000/1001, one more than the least.
+    #[test]
+    fn a_silence_is_sized_by_the_committed_definition() {
+        let def = json!({"format": "urn:x-nmos:format:audio", "channel_count": 2,
+            "sample_rate": {"numerator": 48_000}})
+        .to_string();
+        let audio = InputSpec {
+            format: Format::Audio,
+            channels: 2,
+            ..spec(Fill::Silence, None)
+        };
+        let tick = (Rate::new(30_000, 1001).unwrap(), 1);
+        let judged = judge(&audio, tick, digest(&def), Some(&def), None, &[], takes);
+        let want = Flow::Judged {
+            digest: digest(&def),
+            rate: Rate::new(48_000, 1),
+            fill: vec![0; 1602 * 4],
+        };
+        assert_eq!(judged.flow, want);
+    }
+
     // The frame cap refuses first, then a change of a followed output's
     // geometry, then the function's accept, which sees the definition.
     #[test]
@@ -207,6 +254,7 @@ mod tests {
         let refused = |frame, followed: &[Essence], accept: fn(&FlowDef) -> Result<(), Refuse>| {
             judge(
                 &spec(Fill::None, frame),
+                tick(),
                 digest(&d96),
                 Some(&d96),
                 None,
@@ -256,6 +304,7 @@ mod tests {
         let judged = |own: &str| {
             judge(
                 &spec(Fill::Black, None),
+                tick(),
                 digest(&a),
                 None,
                 Some(own),

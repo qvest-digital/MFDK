@@ -258,7 +258,7 @@ pub struct Obs {
     inputs: Vec<Input>,
     /// Input changes not yet in force, in the order queued: input, state
     /// and the tick they apply from.
-    changes: Mutex<VecDeque<(usize, InputState, u64)>>,
+    changes: Mutex<VecDeque<(usize, &'static str, u64)>>,
     committed: Vec<CommitWindow>,
     /// What an output's commit margin is taken above, in ns: the earliest
     /// commit in force less one tick period.
@@ -677,10 +677,18 @@ impl Obs {
         }
     }
 
-    /// Input `input` is in `state` from tick `from` on: its state moves
+    /// Input `input` is in `state` from tick `from` on, `closed` while its
+    /// receiver is switched off, whose fill is no loss: its state moves
     /// once a tick from `from` on is reported, so a dropped report delays
     /// it to the next.
-    pub fn input_change(&self, input: usize, state: InputState, from: u64) {
+    pub fn input_change(&self, input: usize, state: InputState, closed: bool, from: u64) {
+        let state = match state {
+            _ if closed => "disabled",
+            InputState::Live => "live",
+            InputState::Filled(_) => "filled",
+            InputState::Absent => "refused",
+            InputState::Unbooked => "unconfigured",
+        };
         let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         changes.push_back((input, state, from));
     }
@@ -693,12 +701,7 @@ impl Obs {
                 while let Some(&(input, state, _)) = changes.front().filter(|c| c.2 <= tick) {
                     changes.pop_front();
                     if let Some(i) = self.inputs.get(input) {
-                        i.state.set(match state {
-                            InputState::Live => "live",
-                            InputState::Filled(_) => "filled",
-                            InputState::Absent => "refused",
-                            InputState::Unbooked => "unconfigured",
-                        });
+                        i.state.set(state);
                     }
                 }
                 drop(changes);
@@ -1604,7 +1607,7 @@ mod tests {
             text.lines().filter(|l| !l.starts_with('#')).count()
         };
         for profile in ["singleton", "lockstep", "2w"] {
-            for (histogram, most) in [(false, 20), (true, 39)] {
+            for (histogram, most) in [(false, 21), (true, 40)] {
                 let count = |i, o| series(profile, i, o, histogram);
                 let base = count(0, 0);
                 let per_input = count(1, 0) - base;
@@ -1620,7 +1623,7 @@ mod tests {
                 // The histogram, 16 buckets, +Inf, sum and count, only
                 // where the parameters ask for it.
                 let without = series(profile, 1, 0, false) - series(profile, 0, 0, false);
-                assert_eq!(without, if profile == "singleton" { 10 } else { 23 });
+                assert_eq!(without, if profile == "singleton" { 11 } else { 24 });
                 assert_eq!(
                     per_input,
                     without + if histogram { 19 } else { 0 },
@@ -1968,7 +1971,13 @@ mod tests {
                 digest: 0,
                 written: 0,
             };
-            o.input_change(0, InputState::Absent, 5);
+            // Switched off, its fill is not a loss.
+            let filled = InputState::Filled(mfdk_describe::describe::Fill::Black);
+            o.input_change(0, filled, true, 2);
+            o.report(&at(3));
+            assert_eq!(o.inputs[0].state.get(), Some("disabled"));
+            o.input_change(0, InputState::Live, false, 4);
+            o.input_change(0, InputState::Absent, false, 5);
             o.report(&at(4));
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();

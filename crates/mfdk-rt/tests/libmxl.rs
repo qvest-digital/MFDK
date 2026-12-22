@@ -34,11 +34,11 @@ use mfdk_rt::lane::{
     Content, Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report,
     Reports, Stop,
 };
-use mfdk_rt::params::{Change, Feeder, Margin, Slot, feed};
-use mfdk_rt::replay::History;
+use mfdk_rt::params::{Change, Feeder, Flow, Margin, Route, Slot, feed};
+use mfdk_rt::replay::{Attempt, End, History, Log};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::setup;
-use mfdk_rt::{donor, handoff, hard, opener, pull};
+use mfdk_rt::{donor, handoff, hard, opener, pull, replay};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo, mxlInstance};
 
@@ -287,10 +287,11 @@ fn every(first: u64, n: usize) -> Vec<u64> {
 }
 
 // A black fill is the black picture of the port's flow: a failed read of
-// a video input hands `process` its flow's black grain, and a singleton
-// writes its output's black grain for a tick it withholds. A flow larger
-// than the input's frame cap is never opened, so the input has no flow
-// and its black fill stays an empty grain. The input's v210 grain and
+// a video input hands `process` its committed flow's black grain, and a
+// singleton writes its output's black grain for a tick it withholds. The
+// fill of an input whose flow the set has not committed stays an empty
+// grain, whether this replica opened the flow or, larger than the input's
+// frame cap, did not. The input's v210 grain and
 // the output's v210a grain, with its key plane, differ in length, and
 // libmxl's slot of each is the length of its black grain.
 #[test]
@@ -314,9 +315,10 @@ fn a_black_fill_is_the_black_picture_of_the_flow() {
     // Two lines of two v210 groups, then two key lines of 22 words.
     assert_eq!(out_black.len(), 2 * 256 + 2 * 88);
     assert_eq!(source_black.len(), 4 * 256);
-    for (name, cap, want) in [
-        ("black", None, source_black.clone()),
-        ("black-cap", Some((48, 4)), vec![]),
+    for (name, cap, entered, want) in [
+        ("black", None, true, source_black.clone()),
+        ("black-opened", None, false, vec![]),
+        ("black-cap", Some((48, 4)), false, vec![]),
     ] {
         let dir = domain_dir(&libmxl, name);
         let domain = Domain::open(&libmxl, &dir.0).unwrap();
@@ -326,11 +328,32 @@ fn a_black_fill_is_the_black_picture_of_the_flow() {
         let schedule = schedule(math);
         let start = math.now();
         let first = schedule.first_tick(start, 20 * MS).unwrap();
-        let (mut feeder, taker) = params(&schedule, first, first + 3, start);
+        let (mut feeder, taker) = params(&schedule, first, first, start);
         let spec = InputSpec {
             frame: cap,
             ..input(Fill::Black)
         };
+        if entered {
+            let def = domain.flow_def(INPUT).unwrap();
+            let judged = judge(
+                &spec,
+                (rate(), 1),
+                digest(&def),
+                Some(&def),
+                None,
+                &[],
+                |_| Ok(()),
+            );
+            let change = Change {
+                from: first,
+                input: 0,
+                state: InputState::Live,
+                flow: Some(judged.flow),
+                route: None,
+            };
+            assert!(feeder.change(change).is_ok());
+        }
+        feeder.cover(first + 3);
         let out = OutputSpec {
             def: keyed.clone(),
             ..output(Fill::Black)
@@ -444,6 +467,7 @@ fn two_replicas_read_one_input_alike() {
                 input: 0,
                 state,
                 flow: None,
+                route: None,
             };
             assert!(feeder.change(change).is_ok());
         }
@@ -559,6 +583,358 @@ fn two_replicas_read_one_input_alike() {
     assert_eq!(degraded, [8], "only the failed read degrades: {digests:?}");
 }
 
+// An input is routed to another flow of the same format, whose reader the
+// opener opens ahead beside the one in use: the tick the route starts at
+// reads the new flow and none is missed or repeated. The route that names no
+// flow closes the input from its tick on, and the next one opens it again,
+// its first tick read. That route was announced for another flow before, and
+// its flow is created again once opened: what is read is the newest flow
+// announced, as it is then. An output disabled for two ticks has nothing
+// written of them, while they are still computed, and the tick it is enabled
+// again from is written.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_input_and_an_output_switch_at_their_tick() {
+    let ntsc = Rate::new(60000, 1001).unwrap();
+    switches("route-50p", rate(), Scan::Progressive);
+    switches("route-5994p", ntsc, Scan::Progressive);
+    // Interlaced, the input and the output run at the field rate, two
+    // indices a frame.
+    switches("route-50i", rate(), Scan::Tff);
+}
+
+fn switches(name: &str, rate: Rate, scan: Scan) {
+    const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b11";
+    const WRONG: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b12";
+    const LAST: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b13";
+    let flow = |id: &str| {
+        let mut def = video(id.into(), 64, 4);
+        def.rate = rate;
+        let Essence::Video { scan: s, .. } = &mut def.essence else {
+            unreachable!()
+        };
+        *s = scan;
+        def
+    };
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, name);
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    // A source is a process of its own, with an instance of its own.
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = Schedule::new(math, rate, 1, 1, false, Profile::Singleton, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let source = |id: &str, byte: u8| {
+        let mut w = upstream.grain_writer(&flow(id)).unwrap();
+        for i in 0..9 {
+            let mut g = w.open(first + i).unwrap();
+            g.payload().fill(byte + i as u8);
+            g.commit().unwrap();
+        }
+        w
+    };
+    let _writers = [(INPUT, 0xa0), (NEXT, 0xb0), (WRONG, 0xd0)].map(|(id, b)| source(id, b));
+    let mut last = Some(source(LAST, 0xc0));
+    let (mut feeder, taker) = params(&schedule, first, first, start);
+    let input = InputSpec {
+        rate,
+        ..input(Fill::Empty)
+    };
+    let out = OutputSpec {
+        def: flow(&member_flow_id(OUTPUT, 0)),
+        ..output(Fill::None)
+    };
+    let (mut lane, mut reports, opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input],
+        vec![out],
+        None,
+    )
+    .unwrap();
+    let route = |at, flow: Option<&str>| Route {
+        at,
+        flow: flow.map(str::to_owned),
+    };
+    assert!(feeder.announce(0, route(1, Some(NEXT))));
+    for (from, route) in [
+        (2, route(1, Some(NEXT))),
+        (5, route(2, None)),
+        (7, route(3, Some(LAST))),
+    ] {
+        let change = Change {
+            from: first + from,
+            input: 0,
+            state: InputState::Live,
+            flow: None,
+            route: Some(route),
+        };
+        assert!(feeder.change(change).is_ok());
+    }
+    assert!(feeder.enable(0, first + 3, false));
+    assert!(feeder.enable(0, first + 5, true));
+    feeder.cover(u64::MAX);
+    let end = schedule.times(first + 9).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    // The clock is virtual, so this gives the opener time and makes no tick
+    // late.
+    let opened = || std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut seen = vec![];
+    std::thread::scope(|s| {
+        s.spawn(|| opener::run(opener, &stop));
+        let stopped = hard::run(
+            &mut lane,
+            |_, t, _| {
+                let tick = t.index() - first;
+                match tick {
+                    0 => opened(),
+                    1 => {
+                        assert!(feeder.announce(0, route(3, Some(WRONG))));
+                        opened();
+                    }
+                    2 => {
+                        assert!(feeder.announce(0, route(3, Some(LAST))));
+                        opened();
+                    }
+                    3 => {
+                        last = None;
+                        last = Some(source(LAST, 0xe0));
+                        opened();
+                    }
+                    // The lane gives the old reader back between ticks.
+                    4 => opened(),
+                    _ => {}
+                }
+                let (ins, mut outs) = t.split();
+                let read = match ins.get(IN) {
+                    Read::Ready(bytes) => bytes.first().copied(),
+                    _ => None,
+                };
+                outs.get_mut(OUT).fill(tick as u8 + 1);
+                if tick < 9 {
+                    seen.push(read);
+                }
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(stopped, Stop::Stopped);
+    });
+    assert_eq!(
+        seen[..5],
+        [0xa0, 0xa1, 0xb2, 0xb3, 0xb4].map(Some),
+        "{name}"
+    );
+    assert_eq!(seen[5..7], [None; 2], "{name}: closed");
+    assert_eq!(seen[7..], [0xe7, 0xe8].map(Some), "{name}: open again");
+    let mut fates = vec![];
+    while let Some(report) = reports.pop() {
+        match report {
+            Report::Tick { tick, fate, .. } if tick < first + 9 => fates.push(fate),
+            Report::WriteFailed { .. } => panic!("{report:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(fates, [Fate::Committed; 9]);
+    let r = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate)
+        .unwrap();
+    let written = |i: u64| r.grain(first + i).ok().map(|g| g.payload[0]);
+    let written: Vec<_> = (0..9).map(written).collect();
+    let on = |i: u8| Some(i + 1);
+    let expected = [on(0), on(1), on(2), None, None, on(5), on(6), on(7), on(8)];
+    assert_eq!(written, expected, "{name}");
+}
+
+// An input without a flow asks for it and is routed to another before the
+// opener answers: the flow opened for the route it left is handed back, and
+// the input reads the one it is routed to.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_answer_for_the_route_an_input_left_is_not_taken() {
+    const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b16";
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "route-left");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let schedule = schedule(Mxl::new(&libmxl));
+    let start = Mxl::new(&libmxl).now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let source = |id: &str, byte: u8| {
+        let mut w = upstream.grain_writer(&video(id.into(), 64, 4)).unwrap();
+        for i in 0..6 {
+            let mut g = w.open(first + i).unwrap();
+            g.payload().fill(byte);
+            g.commit().unwrap();
+        }
+        w
+    };
+    let (mut feeder, taker) = params(&schedule, first, first, start);
+    let (ins, outs) = (vec![input(Fill::Empty)], vec![output(Fill::None)]);
+    let (mut lane, _reports, opener) =
+        Lane::new(&domain, schedule, 1, first, taker, ins, outs, None).unwrap();
+    let route = Route {
+        at: 1,
+        flow: Some(NEXT.to_owned()),
+    };
+    assert!(feeder.announce(0, route.clone()));
+    let change = Change {
+        from: first + 2,
+        input: 0,
+        state: InputState::Live,
+        flow: None,
+        route: Some(route),
+    };
+    assert!(feeder.change(change).is_ok());
+    feeder.cover(u64::MAX);
+    let end = schedule.times(first + 6).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let serve = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let mut writers = vec![];
+    let mut seen = vec![];
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !serve.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            opener::run(opener, &stop)
+        });
+        hard::run(
+            &mut lane,
+            |_, t, _| {
+                let tick = t.index() - first;
+                if tick == 2 {
+                    // Both flows are there once the opener reads the request
+                    // made before the route.
+                    writers.extend([source(INPUT, 0xa0), source(NEXT, 0xb0)]);
+                    serve.store(true, Ordering::Release);
+                }
+                if tick < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                let (ins, mut outs) = t.split();
+                if let (Read::Ready(bytes), true) = (ins.get(IN), tick < 6) {
+                    seen.push(bytes[0]);
+                }
+                outs.get_mut(OUT).fill(1);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+    });
+    assert_eq!(seen, [0xb0; 3]);
+}
+
+// A route to a flow of another rate or another format than the input's opens
+// no reader: from its tick on every read fails and the reason is reported,
+// while every tick is still computed and written. The route back is read
+// from its first tick.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_route_to_a_flow_the_input_cannot_read_fails_its_reads_alone() {
+    const OTHER: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b14";
+    const BACK: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b15";
+    let libmxl = libmxl();
+    for name in ["route-rate", "route-format"] {
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule = schedule(Mxl::new(&libmxl));
+        let start = Mxl::new(&libmxl).now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let _writers = [INPUT, BACK].map(|id| {
+            let mut w = upstream.grain_writer(&video(id.into(), 64, 4)).unwrap();
+            for i in 0..9 {
+                w.open(first + i).unwrap().commit().unwrap();
+            }
+            w
+        });
+        let audio = FlowDef {
+            id: OTHER.into(),
+            ..audio_flow(Rate::new(48000, 1).unwrap())
+        };
+        let slow = FlowDef {
+            rate: Rate::new(25, 1).unwrap(),
+            ..video(OTHER.into(), 64, 4)
+        };
+        let _other = match name {
+            "route-rate" => (Some(upstream.grain_writer(&slow).unwrap()), None),
+            _ => (None, Some(upstream.sample_writer(&audio).unwrap())),
+        };
+        let (mut feeder, taker) = params(&schedule, first, first, start);
+        let (ins, outs) = (vec![input(Fill::Empty)], vec![output(Fill::None)]);
+        let (mut lane, mut reports, opener) =
+            Lane::new(&domain, schedule, 1, first, taker, ins, outs, None).unwrap();
+        let route = |at, flow: &str| Route {
+            at,
+            flow: Some(flow.to_owned()),
+        };
+        assert!(feeder.announce(0, route(1, OTHER)));
+        for (from, route) in [(2, route(1, OTHER)), (6, route(2, BACK))] {
+            let change = Change {
+                from: first + from,
+                input: 0,
+                state: InputState::Live,
+                flow: None,
+                route: Some(route),
+            };
+            assert!(feeder.change(change).is_ok());
+        }
+        feeder.cover(u64::MAX);
+        let end = schedule.times(first + 9).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let mut seen = vec![];
+        std::thread::scope(|s| {
+            s.spawn(|| opener::run(opener, &stop));
+            let stopped = hard::run(
+                &mut lane,
+                |_, t, _| {
+                    let tick = t.index() - first;
+                    if tick == 3 {
+                        assert!(feeder.announce(0, route(2, BACK)));
+                    }
+                    if tick < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                    let (ins, mut outs) = t.split();
+                    if tick < 9 {
+                        seen.push(matches!(ins.get(IN), Read::Ready(_)));
+                    }
+                    outs.get_mut(OUT).fill(1);
+                    Outcome::Write
+                },
+                &clock,
+                &stop,
+            );
+            assert_eq!(stopped, Stop::Stopped);
+        });
+        let read = [true, true, false, false, false, false, true, true, true];
+        assert_eq!(seen, read, "{name}");
+        let mut fates = vec![];
+        let mut refused = false;
+        while let Some(report) = reports.pop() {
+            match report {
+                Report::Tick { tick, fate, .. } if tick < first + 9 => fates.push(fate),
+                _ => {}
+            }
+        }
+        while let Some((input, _)) = reports.refused() {
+            refused |= input == 0;
+        }
+        assert!(refused, "{name}: no reason reported");
+        assert_eq!(fates, [Fate::Committed; 9], "{name}");
+    }
+}
+
 // Three replicas judge the flow the set committed for their input, whose
 // definition the entry carries, and `accept` refuses it from tick 3. One
 // replica reads that flow, one never opened any flow, and one reads a flow
@@ -615,6 +991,7 @@ fn replicas_refuse_one_flow_alike_and_read_it_absent() {
         let own = domain.flow_def(INPUT).ok();
         let judged = judge(
             &spec,
+            (rate(), 1),
             digest(&committed),
             Some(&committed),
             own.as_deref(),
@@ -630,6 +1007,7 @@ fn replicas_refuse_one_flow_alike_and_read_it_absent() {
             input: 0,
             state: InputState::Absent,
             flow: Some(judged.flow),
+            route: None,
         };
         assert!(feeder.change(change).is_ok());
         feeder.cover(u64::MAX);
@@ -768,6 +1146,7 @@ fn replicas_on_the_old_reader_and_on_none_fail_alike() {
         let own = domain.flow_def(INPUT).ok();
         let judged = judge(
             &spec,
+            (rate(), 1),
             digest(&committed),
             Some(&committed),
             own.as_deref(),
@@ -779,6 +1158,7 @@ fn replicas_on_the_old_reader_and_on_none_fail_alike() {
             input: 0,
             state: InputState::Live,
             flow: Some(judged.flow),
+            route: None,
         };
         assert!(feeder.change(change).is_ok());
         feeder.cover(u64::MAX);
@@ -1219,6 +1599,135 @@ fn a_replay_reads_the_history_and_writes_no_flow() {
     // tick thread.
     assert!(history.read(0, first + 9..first + 10).is_err());
     assert!(matches!(history.views().0.grain("in"), Read::Missing));
+}
+
+/// The changes of one input, in tick order, as a replay's log.
+struct Changes(Vec<Change>);
+
+impl Log for Changes {
+    type Params = u8;
+    type Failed = ();
+    fn advance(&mut self, _: u64, _: u64, _: Option<&mut Armed<'_>>) -> Result<bool, ()> {
+        Ok(true)
+    }
+    fn params(&self) -> &u8 {
+        &1
+    }
+    fn applied(&self) -> (Option<Id>, &[Id]) {
+        (None, &[])
+    }
+    fn halts(&self) -> bool {
+        false
+    }
+    fn ran(&mut self) {}
+    fn change(&mut self, k: u64) -> Option<Change> {
+        (self.0.first()?.from <= k).then(|| self.0.remove(0))
+    }
+    fn keeps_pace(&self, _: u64, _: u64, _: u64) -> bool {
+        true
+    }
+}
+
+// A replay reads an input a change routes at tick 3 to a flow of another
+// sample rate, or to one from none, at that flow's rate from there on, as
+// the tick thread does: whole ticks of its samples, and neither silence
+// nor an end as too slow.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replay_reads_a_routed_input_at_its_new_flows_rate() {
+    const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b31";
+    let libmxl = libmxl();
+    for (before, after) in [(48_000, 96_000), (96_000, 48_000), (0, 48_000)] {
+        let dir = domain_dir(&libmxl, &format!("replay-rate-{before}-{after}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+        let own = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let mut writers = vec![];
+        for (id, hz, byte) in [(INPUT, before, 0xa0), (NEXT, after, 0xb0)] {
+            if hz == 0 {
+                continue;
+            }
+            let def = FlowDef {
+                id: id.into(),
+                ..audio_flow(Rate::new(hz, 1).unwrap())
+            };
+            let mut w = upstream.sample_writer(&def).unwrap();
+            let n = hz as u64 / 50;
+            for k in first..first + 7 {
+                let mut g = w.open(n * k..n * (k + 1)).unwrap();
+                (0..2).for_each(|c| g.channel(c).into_iter().for_each(|p| p.fill(byte)));
+                g.commit().unwrap();
+            }
+            writers.push(w);
+        }
+        let (_feeder, taker) = params(&schedule, first, first, start);
+        let inputs = vec![audio_input()];
+        let (lane, _reports, _opener) =
+            Lane::new(&domain, schedule, 1, first, taker, inputs, vec![], None).unwrap();
+        let mut replay = lane.replay();
+        let specs = replay.inputs().to_vec();
+        let routed = Change {
+            from: first + 3,
+            input: 0,
+            state: InputState::Live,
+            flow: None,
+            route: Some(Route {
+                at: 1,
+                flow: Some(NEXT.to_owned()),
+            }),
+        };
+        let mut attempt = Attempt {
+            schedule: &schedule,
+            inputs: &specs,
+            log: Changes(vec![routed]),
+            history: replay.history(&own),
+            started: start,
+            armed: None,
+        };
+        let (mut giver, _taker) = handoff::slot::<u8>();
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(schedule.times(first + 8).unwrap().due, |_| {});
+        let mut read = vec![];
+        assert!(mfdk_rt::fpenv::set());
+        let core = handoff::Offer {
+            at: first,
+            state: Box::new(0),
+        };
+        let process = |_: &mut u8, t: &mut Tick<'_>, _: &u8| {
+            read.push(match t.split().0.samples(In::<Audio>::new("in")) {
+                Read::Ready(v) => {
+                    let samples = v.channel(1).concat();
+                    (samples.len() / 4, samples.first().copied())
+                }
+                _ => (0, None),
+            });
+            stop.store(read.len() == 6, Ordering::Release);
+            Outcome::Write
+        };
+        let end = replay::run(
+            &mut attempt,
+            core,
+            process,
+            |_| {},
+            &mut giver,
+            &clock,
+            &stop,
+        );
+        assert!(
+            matches!(end, End::Stopped { .. }),
+            "{before} to {after}: {end:?}"
+        );
+        let old = match before {
+            0 => (0, None),
+            hz => (hz as usize / 50, Some(0xa0)),
+        };
+        let new = (after as usize / 50, Some(0xb0));
+        assert_eq!(read, [old, old, old, new, new, new], "{before} to {after}");
+    }
 }
 
 // A replay's history holds an index as long as the shortest of its input
@@ -3001,6 +3510,7 @@ fn a_pull_singleton_takes_input_states_and_writes_its_constant() {
         input: 0,
         state: down,
         flow: None,
+        route: None,
     };
     assert!(feeder.change(change).is_ok());
     feeder.cover(u64::MAX);
@@ -3213,7 +3723,12 @@ fn open_absent_audio(name: &str, raise: Option<u64>) -> (Vec<Report>, u64) {
     }
     let start = math.now();
     let first = schedule.first_tick(start, 20 * MS).unwrap();
-    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    // The log's own margin, in force late, takes no raise back.
+    let logged = Margin {
+        from: first + 7,
+        margin: schedule.timing().margin,
+    };
+    let (_feeder, taker) = margined(&schedule, first, start, &[logged]);
     let (mut lane, mut reports, end) = Lane::new(
         &domain,
         schedule,
@@ -4762,5 +5277,255 @@ fn an_output_ring_depth_is_known_once_its_lane_is_built() {
         let reader = probe.reader(&id, format, rate).unwrap();
         assert_eq!(lane.depths(), vec![reader.depth().unwrap()], "{name}");
         assert!(lane.depths()[0] > 0, "{name}");
+    }
+}
+
+// Two inputs reading one flow, video or audio at 50 ticks a second, both
+// from the start or one by a switch pending while the flow is created
+// again, read the new flow after it. The instance shares one reader per
+// flow, so one still held must not be handed out for the new flow.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn inputs_sharing_a_flow_read_it_after_it_was_created_again() {
+    for audio in [false, true] {
+        for pending in [
+            Pending::No,
+            Pending::Once,
+            Pending::Postponed,
+            Pending::AsCreated,
+        ] {
+            let name = format!("shared-{audio}-{pending:?}");
+            let own = match pending {
+                Pending::No | Pending::AsCreated => 0xc0,
+                _ => 0xa0,
+            };
+            let read = [[Some(own), Some(0xc0)], [Some(0xc0); 2]];
+            assert_eq!(shared_flow(&name, audio, pending), read, "{name}");
+        }
+    }
+}
+
+/// Whether the first input reads the shared flow from the start, or by a
+/// switch: one, one scheduled first for earlier and then cancelled under
+/// the next, or one right after the flow was created again, which takes
+/// the reader of the old one and so lets go of it later than the other
+/// input asks for the new one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pending {
+    No,
+    Once,
+    Postponed,
+    AsCreated,
+}
+
+/// What two inputs read at tick 160 and at the end of a shared flow created
+/// again at tick 10, for which they ask from the 100 ticks of the stall
+/// time on. An input told to let go, or that another holds the old flow
+/// still, asks again at the next tick and not a stall time later, so both
+/// read by tick 160. With `pending`, the first reads its own flow until
+/// tick 230, or 11 for the switch right after.
+fn shared_flow(name: &str, audio: bool, pending: Pending) -> [[Option<u8>; 2]; 2] {
+    const SHARED: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b21";
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, name);
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let schedule = schedule(Mxl::new(&libmxl));
+    let start = Mxl::new(&libmxl).now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    // Creates flow `id` and returns what fills tick `i` of it with a byte.
+    let source = |id: &str| -> Box<dyn FnMut(u64, u8) + '_> {
+        if audio {
+            let def = FlowDef {
+                id: id.into(),
+                ..audio_flow(Rate::new(48_000, 1).unwrap())
+            };
+            let mut w = upstream.sample_writer(&def).unwrap();
+            Box::new(move |i, byte| {
+                let from = 960 * (first + i);
+                let mut g = w.open(from..from + 960).unwrap();
+                (0..2).for_each(|c| g.channel(c).into_iter().for_each(|p| p.fill(byte)));
+                g.commit().unwrap();
+            })
+        } else {
+            let mut w = upstream.grain_writer(&video(id.into(), 64, 4)).unwrap();
+            Box::new(move |i, byte| {
+                let mut g = w.open(first + i).unwrap();
+                g.payload().fill(byte);
+                g.commit().unwrap();
+            })
+        }
+    };
+    let mut own = source(INPUT);
+    let mut shared = Some(source(SHARED));
+    own(0, 0xa0);
+    shared.as_mut().unwrap()(0, 0xb0);
+    let spec = |name: &str, flow: &str| InputSpec {
+        name: name.into(),
+        flow: flow.into(),
+        ..if audio {
+            audio_input()
+        } else {
+            input(Fill::Empty)
+        }
+    };
+    let switched = pending != Pending::No;
+    let inputs = vec![
+        spec("in", if switched { INPUT } else { SHARED }),
+        spec("in2", SHARED),
+    ];
+    let (mut feeder, taker) = params(&schedule, first, first, start);
+    let (mut lane, _reports, opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        inputs,
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let to_shared = |at| Route {
+        at,
+        flow: Some(SHARED.to_owned()),
+    };
+    if switched {
+        let mut route = to_shared(1);
+        assert!(feeder.announce(0, route.clone()));
+        if pending == Pending::Postponed {
+            route = to_shared(2);
+        }
+        let change = Change {
+            from: first
+                + if pending == Pending::AsCreated {
+                    11
+                } else {
+                    230
+                },
+            input: 0,
+            state: InputState::Live,
+            flow: None,
+            route: Some(route),
+        };
+        assert!(feeder.change(change).is_ok());
+    }
+    feeder.cover(u64::MAX);
+    let end = schedule.times(first + 300).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let mut last = [None; 2];
+    let mut soon = last;
+    thread::scope(|s| {
+        s.spawn(|| opener::run(opener, &stop));
+        hard::run(
+            &mut lane,
+            |_, t, _| {
+                let tick = t.index() - first;
+                let (ins, mut outs) = t.split();
+                last = ["in", "in2"].map(|name| {
+                    if audio {
+                        match ins.samples(In::<Audio>::new(name)) {
+                            Read::Ready(v) => v.channel(1).iter().find_map(|p| p.last().copied()),
+                            _ => None,
+                        }
+                    } else {
+                        match ins.get(In::<Video>::new(name)) {
+                            Read::Ready(b) => b.first().copied(),
+                            _ => None,
+                        }
+                    }
+                });
+                outs.get_mut(OUT).fill(1);
+                if tick == 160 {
+                    soon = last;
+                }
+                if tick == 5 && pending == Pending::Postponed {
+                    // The route in force takes the first one back.
+                    let own = Route {
+                        at: 0,
+                        flow: Some(INPUT.to_owned()),
+                    };
+                    assert!(feeder.announce(0, own));
+                    assert!(feeder.announce(0, to_shared(2)));
+                }
+                if tick == 10 {
+                    drop(shared.take());
+                    shared = Some(source(SHARED));
+                }
+                own(tick + 1, 0xa0);
+                shared.as_mut().unwrap()(tick + 1, if tick < 10 { 0xb0 } else { 0xc0 });
+                // The clock is virtual; the opener needs real time.
+                let ms = match tick {
+                    // Before the opener finds the flow created again.
+                    10 if pending == Pending::AsCreated => 0,
+                    0 | 5 | 10 => 500,
+                    _ => 15,
+                };
+                thread::sleep(Duration::from_millis(ms));
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+    });
+    [soon, last]
+}
+
+// The silence of the first committed flow has the samples of its rate at
+// the tick it applies, on an engine that has a flow open and on one that
+// has none, whose input was polled at the domain's rate.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_silence_takes_its_flows_rate_at_the_tick_it_applies() {
+    let libmxl = libmxl();
+    for open in [false, true] {
+        let dir = domain_dir(&libmxl, &format!("silencerate-{open}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let flow = audio_flow(Rate::new(48_000, 1).unwrap());
+        let _writer = open.then(|| domain.sample_writer(&flow).unwrap());
+        let math = Mxl::new(&libmxl);
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (mut feeder, taker) = params(&schedule, first, first, start);
+        let change = Change {
+            from: first + 1,
+            input: 0,
+            state: InputState::Filled(Fill::Silence),
+            flow: Some(Flow::Judged {
+                digest: 1,
+                rate: Some(flow.rate),
+                fill: vec![0; 961 * 4],
+            }),
+            route: None,
+        };
+        assert!(feeder.change(change).is_ok());
+        feeder.cover(u64::MAX);
+        let (inputs, outputs) = (vec![audio_input()], vec![output(Fill::None)]);
+        let (mut lane, _reports, _end) =
+            Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None).unwrap();
+        lane.open_inputs(&domain);
+        let stop = AtomicBool::new(false);
+        let until = schedule.times(first + 2).unwrap().due;
+        let clock = Virtual::new(start, |now| stop.store(now >= until, Ordering::Release));
+        let mut samples = Vec::new();
+        hard::run(
+            &mut lane,
+            |_, t, _| {
+                let (ins, mut outs) = t.split();
+                samples.push(match ins.samples(In::<Audio>::new("in")) {
+                    Read::Ready(v) | Read::Filled(v) => {
+                        v.channel(0).iter().map(|p| p.len()).sum::<usize>() / 4
+                    }
+                    Read::Missing => panic!("a silence has a view"),
+                });
+                outs.get_mut(OUT).fill(1);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(samples.get(..2), Some(&[0, 960][..]), "open {open}");
     }
 }

@@ -673,10 +673,16 @@ principal's `issuer`, `subject` and `roles` when it has one. A `POST`
 refused for its body, its schema or the in-flight limit leaves
 neither.
 
+A connection PATCH through the
+[Connection API](../concepts/nmos.md#connection-api) leaves an `audit`
+record for each port it changed or still can: `target` is the port's
+`mfdk.is05.<sender|receiver>.<port>`, and the outcome `accepted`,
+`scheduled` or `not_applied`.
+
 A write applied over [IS-12](../concepts/nmos.md#is-12-writes), or
 answered `not_applied`, leaves an `audit` record too, with the target
 `mfdk.is12`, the subject `anonymous`, the `object` and the `property`. A
-refused one is an `nmos.write_refused` event instead.
+refused write or PATCH is an `nmos.write_refused` event instead.
 
 ## Records
 

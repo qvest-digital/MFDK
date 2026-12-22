@@ -27,8 +27,8 @@ use crate::baseline::{Current, Naming, Splice};
 use crate::contact::Contact;
 use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
 use crate::entry::{
-    Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS12, Late, Stamp,
-    Verdict, Void, When,
+    Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS05, IS12, Late,
+    Stamp, Verdict, Void, When,
 };
 use crate::observe::{ClockJudge, Liveness, Observed};
 use crate::stamp::Lead;
@@ -302,9 +302,12 @@ impl Leader {
                 continue;
             }
             let requested = envelope.requested;
-            let stamp = self
-                .lead
-                .stamp(math, floor, self.build, requested, false, term);
+            // A connection needs its flow opened by then on every replica.
+            let build = match envelope.name.starts_with(IS05) {
+                true => self.build.max(BUILD_NS),
+                false => self.build,
+            };
+            let stamp = self.lead.stamp(math, floor, build, requested, false, term);
             let max_ahead = self.decl(&envelope.name).max_ahead;
             if let Some(why) = refusal(&envelope, &stamp, floor, max_ahead) {
                 turn.refused.push((envelope.id, why));
@@ -1877,6 +1880,36 @@ mod tests {
             ]
         );
         assert_eq!(Refused::TooSoon { earliest: 0 }.code(), "too_soon");
+    }
+
+    // An immediate activation applies a build lead after the floor, where
+    // every replica has its flow open; a command that opens none applies at
+    // the floor.
+    #[test]
+    fn a_connection_is_stamped_a_build_lead_past_its_floor() {
+        let name = format!("{IS05}receiver.in");
+        let mut l = leader();
+        let mut c = contact();
+        let all = vec![("cut".to_string(), [1; 32]), (name.clone(), [1; 32])];
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(all.clone()),
+        };
+        let mut a = Admission::default();
+        a.admit(1, &enable, &Decls::new()).unwrap();
+        l.receive(envelope(1, None, NOW, 0)).unwrap();
+        let mut connect = envelope(2, None, NOW, 0);
+        connect.name = name;
+        connect.args = br#"{"params":{},"activation":{"mode":"activate_immediate"}}"#.to_vec();
+        l.receive(connect).unwrap();
+        let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 5, NOW);
+        let Body::Commands(stamped) = &turn.entries[0].body else {
+            panic!("{:?}", turn.entries[0]);
+        };
+        let floor = turn.entries[0].floor_ns;
+        assert_eq!(stamped[0].1.apply_at, floor);
+        assert!(stamped[1].1.apply_at >= floor + BUILD_NS, "{stamped:?}");
     }
 
     #[test]

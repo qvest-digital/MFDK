@@ -72,19 +72,18 @@ flowchart LR
 ```
 
 A black fill renders the black grain of the flow the set committed for
-the input, or before any is committed, of the flow this replica opened.
-One with neither cannot render the picture its peers hand over, so its
-read fails and the tick is degraded rather than computed from other
-bytes. `source` names the flow id and content offset the input reads,
+the input, and never of a flow only this replica opened. Before the set
+commits one there is nothing to render: the read fails with an empty
+grain, on every replica alike, and the tick is degraded. `source` names the flow id and content offset the input reads,
 never which member or node served the bytes.
 
 | fill | failed read | content of a down or refused input |
 |---|---|---|
 | repeat | the last good grain, empty before the first | the same |
-| black | the committed flow's black grain, else the opened flow's | the same; a failed read with nothing to render |
+| black | the committed flow's black grain, empty before the set commits one | the same; a failed read with nothing to render |
 | constant | the function's bytes | the same |
 | empty | an empty grain or envelope | the same |
-| silence | zeros on every channel | the same |
+| silence | zeros on every channel for the samples a tick of the committed flow holds, none before the set commits one | the same |
 | none | `Missing` | `Missing` |
 
 A port declares the fills of its kind. Any other pair is refused in the
@@ -137,13 +136,14 @@ out `accept`'s answer alike on every replica and decides nothing about
 the content of a refused input beyond its declared fill.
 
 Once a flow is committed, a live input reads only a flow of digest D,
-and a black fill renders D's definition. An input without a reader,
+a black fill renders D's definition and a silence has the length of a
+tick at its sample rate. An input without a reader,
 before its flow opens or once the opener detached it, reads no other
 flow: its read fails as its peers' failed reads do, and a repeat fill
 holds no grain of the detached flow. A read that cannot hand over what
 the set's other replicas do fails apart from other failed reads in the
-tick's digest, and its repeat or black fill is an empty grain, so equal
-digests mean equal fills and the tick never commits through with a
+tick's digest, and its repeat or black fill is an empty grain and its
+silence has no samples, so equal digests mean equal fills and the tick never commits through with a
 replica that reads the set's flow:
 
 - a read of a flow of another digest, and with a repeat fill any read of

@@ -1,10 +1,10 @@
 //! A process's handle on its MXL domain: the libmxl instance, stale-flow
 //! collection, and the flows it creates or opens.
 
-use std::collections::BTreeSet;
-use std::ffi::{CString, c_char};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CString, OsStr, c_char};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::{fmt, fs, ptr};
 
 use mxl_sys::{
@@ -99,6 +99,9 @@ impl std::error::Error for Error {}
 pub enum Absent {
     /// The domain holds no such flow.
     NotFound,
+    /// The flow was created again, and a reader of what it was before still
+    /// lives on this [`Domain`].
+    Replaced,
     /// The flow cannot serve the input.
     Mismatch(Mismatch),
     /// A libmxl call failed.
@@ -134,6 +137,8 @@ pub struct Domain<'l> {
     pub(crate) libmxl: &'l Libmxl,
     pub(crate) instance: mxlInstance,
     path: PathBuf,
+    /// The data file and the count of the live readers of each flow.
+    readers: Mutex<BTreeMap<String, (u64, usize)>>,
 }
 
 // SAFETY: a libmxl instance guards its reader and writer maps with its own
@@ -161,6 +166,7 @@ impl<'l> Domain<'l> {
             libmxl,
             instance,
             path,
+            readers: Mutex::default(),
         })
     }
 
@@ -339,9 +345,49 @@ impl<'l> Domain<'l> {
         })
     }
 
+    /// The inode of flow `id`'s data file, 0 when there is none: a flow
+    /// deleted and created again has another. Each name is taken from a
+    /// directory listing, never looked up, so an absent flow costs no lookup
+    /// a mount may hold until the name appears.
+    pub fn data_inode(&self, id: &str) -> u64 {
+        use std::os::unix::fs::DirEntryExt;
+        let listed = |dir: &Path, name: &OsStr| {
+            std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .find(|entry| entry.file_name() == name)
+        };
+        let flow = self.flow_path(id);
+        let (Some(dir), Some(name)) = (flow.parent(), flow.file_name()) else {
+            return 0;
+        };
+        listed(dir, name)
+            .and_then(|_| listed(&flow, OsStr::new("data")))
+            .map_or(0, |data| data.ino())
+    }
+
+    /// Releases `raw`, a reader of the flow `id`.
+    pub(crate) fn reader_released(&self, id: &str, raw: mxlFlowReader) {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `raw` came from mxlCreateFlowReader on this instance and
+        // is released once.
+        unsafe { self.libmxl.mxlReleaseFlowReader(self.instance, raw) };
+        if let Some((_, live)) = readers.get_mut(id) {
+            *live -= 1;
+            if *live == 0 {
+                readers.remove(id);
+            }
+        }
+    }
+
     /// Opens a reader on the flow `id` for an input of `format` read at
     /// `rate`, the domain's for a discrete input and the input's own sample
     /// rate for a continuous one, and checks the flow against the input.
+    ///
+    /// The instance holds one reader per flow id and returns it again for as
+    /// long as one lives, also once the flow was created again. So with a
+    /// reader of the flow's old data file alive none is opened:
+    /// [`Absent::Replaced`], until each of them is dropped.
     pub fn reader(
         &self,
         id: &str,
@@ -350,6 +396,14 @@ impl<'l> Domain<'l> {
     ) -> Result<Reader<'_, 'l>, Absent> {
         let c = CString::new(id).map_err(|_| Absent::NotFound)?;
         let mut raw: mxlFlowReader = ptr::null_mut();
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let inode = self.data_inode(id);
+        if inode == 0 {
+            return Err(Absent::NotFound);
+        }
+        if readers.get(id).is_some_and(|(held, _)| *held != inode) {
+            return Err(Absent::Replaced);
+        }
         // SAFETY: the instance is live, `c` is NUL-terminated and outlives
         // the call, and `raw` is a valid out-pointer.
         let status = unsafe {
@@ -366,7 +420,13 @@ impl<'l> Domain<'l> {
                 });
             }
         }
-        let mut reader = Reader::new(self, raw, format);
+        readers.entry(id.into()).or_insert((inode, 0)).1 += 1;
+        drop(readers);
+        let mut reader = Reader::new(self, raw, format, id.into());
+        // Created again while it opened, it may be of either data file.
+        if self.data_inode(id) != inode {
+            return Err(Absent::Replaced);
+        }
         let config = reader.config().map_err(|status| Absent::Mxl {
             call: "mxlFlowReaderGetConfigInfo",
             status,

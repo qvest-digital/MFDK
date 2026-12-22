@@ -41,12 +41,16 @@ use mfdk_mxl::read::{Failure, Reader};
 use mfdk_replica::observe::LIVENESS_HOLD_NS;
 use mfdk_replica::report::InputRecord;
 use mfdk_rt::lane::{InputSpec, data_inode, reader};
+use mfdk_rt::params::Route;
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::Libmxl;
 
 /// How long an input waits for the next listing of its flow, in ns: one
 /// whose flow is not open, or whose head stayed still since the last.
 const LIST_NS: u64 = 100_000_000;
+
+/// How often the observer asks which flow each input reads, in ns.
+const ROUTE_NS: u64 = 10_000_000;
 
 /// The sleep between two polls.
 const POLL: Duration = Duration::from_millis(1);
@@ -55,11 +59,12 @@ const POLL: Duration = Duration::from_millis(1);
 /// `block`, on a libmxl instance of its own on the domain directory
 /// `path`, until `stop`, and hands `record` each arrival as
 /// `Arrivals::poll` does, and `seen` what it sees of the inputs
-/// ([`Seen`]) each time that changed.
+/// ([`Seen`]) each time that changed. `routes` gives what each input reads
+/// at an instant, where an activation routed it.
 pub fn observe(
     libmxl: &Libmxl,
     path: &Path,
-    inputs: &[InputSpec],
+    (inputs, routes): (&[InputSpec], impl Fn(u64) -> Vec<Option<Route>>),
     (rate, block): (Rate, u64),
     stop: &AtomicBool,
     mut record: impl FnMut(u16, u64, i64),
@@ -69,7 +74,13 @@ pub fn observe(
     let math = Mxl::new(libmxl);
     let mut arrivals = Arrivals::new(&domain, inputs, math, (rate, block));
     let mut last = Vec::new();
+    let mut ask_at = 0;
     while !stop.load(Ordering::Acquire) {
+        let now = math.now();
+        if now >= ask_at {
+            arrivals.route(routes(now));
+            ask_at = now.saturating_add(ROUTE_NS);
+        }
         arrivals.poll(|| math.now(), &mut record);
         let now = arrivals.seen(math.now());
         if now != last {
@@ -83,6 +94,8 @@ pub fn observe(
 
 struct Watched<'d, 'l> {
     spec: InputSpec,
+    /// The flow configured for it, which it reads without an activation.
+    configured: String,
     open: Option<Open<'d, 'l>>,
     /// Why the listed flow did not open, if it does not fit the input.
     mismatch: Option<String>,
@@ -90,6 +103,11 @@ struct Watched<'d, 'l> {
     list_at: u64,
     /// The head at the last listing.
     listed: Option<u64>,
+    /// The apply point of the activation that routed it to its flow, 0
+    /// without one.
+    since: u64,
+    /// The apply point of the activation in force, 0 without one.
+    route: u64,
 }
 
 struct Open<'d, 'l> {
@@ -124,6 +142,9 @@ pub struct Seen {
     /// Why the input's flow is there and not read, with what was found
     /// and expected, such as its rate.
     pub mismatch: Option<String>,
+    /// The apply point of the route it was seen under ([`Route::at`]), 0
+    /// without an activation.
+    pub route: u64,
 }
 
 /// The heads of a replica's inputs, on one domain.
@@ -146,10 +167,13 @@ impl<'d, 'l> Arrivals<'d, 'l> {
             .iter()
             .map(|spec| Watched {
                 spec: spec.clone(),
+                configured: spec.flow.clone(),
                 open: None,
                 mismatch: None,
                 list_at: 0,
                 listed: None,
+                since: 0,
+                route: 0,
             })
             .collect();
         Arrivals {
@@ -158,6 +182,23 @@ impl<'d, 'l> Arrivals<'d, 'l> {
             rate,
             block,
             inputs,
+        }
+    }
+
+    /// Watches the flow each of `routes` names, none for a closed input, and
+    /// the configured one without an activation, as once the first was
+    /// voided.
+    fn route(&mut self, routes: Vec<Option<Route>>) {
+        for (w, route) in self.inputs.iter_mut().zip(routes) {
+            let (at, flow, since) = match route {
+                Some(Route { at, flow }) => (at, flow.unwrap_or_default(), at),
+                None => (0, w.configured.clone(), self.math.now()),
+            };
+            w.route = at;
+            if flow != w.spec.flow {
+                w.spec.flow = flow;
+                (w.open, w.list_at, w.listed, w.since) = (None, 0, None, since);
+            }
         }
     }
 
@@ -216,12 +257,16 @@ impl Arrivals<'_, '_> {
                     Seen {
                         def: Some(o.def.clone()),
                         history_ns: o.reader.depth().map_or(0, |d| span_ns(d, o.rate)),
-                        readable: o.last.is_some_and(|t| now.saturating_sub(t) < window),
+                        // Routed there within the window, it had no time to
+                        // show an arrival.
+                        readable: now.saturating_sub(o.last.unwrap_or(w.since)) < window,
                         mismatch: None,
+                        route: w.route,
                     }
                 }
                 None => Seen {
                     mismatch: w.mismatch.clone(),
+                    route: w.route,
                     ..Seen::default()
                 },
             })
@@ -262,12 +307,15 @@ impl<'d, 'l> Watched<'d, 'l> {
     /// Opens the flow a listing names, and opens it again once its data
     /// file changed.
     fn list(&mut self, domain: &'d Domain<'l>, rate: Rate, block: u64) {
-        let inode = data_inode(domain, &self.spec.flow);
+        let inode = match self.spec.flow.as_str() {
+            "" => 0,
+            flow => data_inode(domain, flow),
+        };
         if self.open.as_ref().is_some_and(|o| o.inode == inode) {
             return;
         }
-        // The old reader goes first: the instance would return it for
-        // the reopen.
+        // The old reader goes first: none is opened while one of the old
+        // data file lives, also of another input, which goes at its listing.
         self.open = None;
         self.mismatch = None;
         if inode == 0 {
@@ -650,6 +698,7 @@ mod tests {
             history_ns: depth * 100 * MS,
             readable: true,
             mismatch: None,
+            route: 0,
         };
         assert_eq!(arrivals.seen(last), [seen.clone(), Seen::default()]);
         let held = last + 200 * MS - 1;
@@ -840,6 +889,110 @@ mod tests {
         }
     }
 
+    // Two inputs on one flow, video-rate grains or audio, are both seen to
+    // receive it again after it was created again.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn inputs_sharing_a_flow_are_seen_after_it_was_created_again() {
+        let libmxl = libmxl();
+        let math = Mxl::new(&libmxl);
+        let rate = Rate::new(50, 1).unwrap();
+        for audio in [false, true] {
+            let dir = Dir::new("arrivals", if audio { "shared-a" } else { "shared-v" });
+            let (flow, format) = if audio {
+                let samples = Rate::new(48_000, 1).unwrap();
+                let essence = Essence::Audio { channels: 1 };
+                (def(0, samples, essence), Format::Audio)
+            } else {
+                (def(0, rate, Essence::Data { max_bytes: 16 }), Format::Data)
+            };
+            let writers = Domain::open(&libmxl, &dir.0).unwrap();
+            let source = || -> Box<dyn FnMut(u64) + '_> {
+                if audio {
+                    let mut w = writers.sample_writer(&flow).unwrap();
+                    Box::new(move |k| w.open(960 * k..960 * (k + 1)).unwrap().commit().unwrap())
+                } else {
+                    let mut w = writers.grain_writer(&flow).unwrap();
+                    Box::new(move |k| w.open(k).unwrap().commit().unwrap())
+                }
+            };
+            let domain = Domain::open(&libmxl, &dir.0).unwrap();
+            let inputs = vec![spec(&flow, format); 2];
+            let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+            let mut write = Some(source());
+            let mut last = 0;
+            for i in 0..100 {
+                if i == 20 {
+                    drop(write.take());
+                    write = Some(source());
+                }
+                let k = math.first_index_from(rate, math.now());
+                if k > last {
+                    write.as_mut().unwrap()(k);
+                    last = k;
+                }
+                for _ in 0..4 {
+                    poll(&mut arrivals, math);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if i == 19 || i == 99 {
+                    let seen = arrivals.seen(math.now());
+                    let readable: Vec<_> = seen.iter().map(|s| s.readable).collect();
+                    assert_eq!(readable, [true, true], "audio {audio}, period {i}");
+                }
+            }
+        }
+    }
+
+    // A routed input is timed and seen on the flow it was routed to from
+    // the first poll after, and counts as readable for the window before
+    // an arrival of it can show; one closed is seen without a flow.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn the_observer_follows_an_input_to_its_routed_flow() {
+        let libmxl = libmxl();
+        let dir = Dir::new("arrivals", "routed");
+        let rate = Rate::new(50, 1).unwrap();
+        let flows = [0, 1].map(|n| def(n, rate, Essence::Data { max_bytes: 16 }));
+        let writers = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let k = math.first_index_from(rate, math.now());
+        let _writers = [0, 1].map(|n| {
+            let mut w = writers.grain_writer(&flows[n]).unwrap();
+            w.open(k).unwrap().commit().unwrap();
+            w
+        });
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let input = [spec(&flows[0], Format::Data)];
+        let mut arrivals = Arrivals::new(&domain, &input, math, (rate, 1));
+        let mut seen = |route: Option<Route>, now: u64| {
+            arrivals.route(vec![route]);
+            poll(&mut arrivals, math);
+            let seen = arrivals.seen(now).remove(0);
+            let id = seen
+                .def
+                .map(|d| serde_json::from_str::<serde_json::Value>(&d).unwrap());
+            (id.map(|d| d["id"].clone()), seen.readable)
+        };
+        let id = |n: usize| Some(serde_json::json!(flows[n].id));
+        assert_eq!(seen(None, 1_000_000_000), (id(0), false));
+        let to = |at, n: Option<usize>| {
+            let flow = n.map(|n| flows[n].id.clone());
+            Some(Route { at, flow })
+        };
+        assert_eq!(
+            seen(to(1_000_000_000, Some(1)), 1_010_000_000),
+            (id(1), true)
+        );
+        assert_eq!(
+            seen(to(1_000_000_000, Some(1)), 1_060_000_000),
+            (id(1), false)
+        );
+        // Without one again, as once its first was voided.
+        assert_eq!(seen(None, 1_500_000_000).0, id(0));
+        assert_eq!(seen(to(2_000_000_000, None), 2_000_000_000), (None, false));
+    }
+
     // The observer reads on an instance of its own, so the lane reopens an
     // input whose flow was deleted and created again, as its opener does:
     // on the lane's instance, a reader the observer held would be handed
@@ -872,7 +1025,15 @@ mod tests {
                 let record = |_, _, late| {
                     let _ = tx.send(late);
                 };
-                observe(&libmxl, &dir.0, inputs, (rate, 1), &stop, record, |_| {})
+                observe(
+                    &libmxl,
+                    &dir.0,
+                    (inputs, |_: u64| vec![None]),
+                    (rate, 1),
+                    &stop,
+                    record,
+                    |_| {},
+                )
             });
             // A grain is timed once the observer has the flow open.
             let mut i = now + 1000;

@@ -6,6 +6,9 @@
 {{- with .Values.metrics }}{{ $_ := set $parameters "metrics" . }}{{ end -}}
 parameters.json: {{ toJson $parameters | quote }}
 io.json: {{ toJson .Values.mfdk.io | quote }}
+{{- with include "mfdk.domainDef" . }}
+domain_def.json: {{ . | quote }}
+{{- end }}
 {{- end -}}
 
 {{/* .Values.mfdk.outputs entry a configured output port belongs to: its name, else the first matching family. */}}
