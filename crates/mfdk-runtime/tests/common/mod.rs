@@ -136,6 +136,21 @@ impl Set {
         Set::of("stateless", engines, witness)
     }
 
+    /// A set of three engines for a test that takes no leader's turn. An
+    /// engine that learns the commit of the first timing entry past its
+    /// apply deadline, as a loaded host can make it, holds the entry
+    /// unresolved and withholds from its apply point on until the leader
+    /// decides it. No turn decides it here, so the entry applies ten
+    /// minutes ahead, past the end of any test.
+    pub fn unled() -> Set {
+        let mut set = Set::new(3, false);
+        set.local = |_| Timing {
+            cap: 600_000 * MS,
+            ..TIMING
+        };
+        set
+    }
+
     /// A set of a component of state class `class`.
     pub fn of(class: &'static str, engines: u32, witness: bool) -> Set {
         let dir = TempDir::new().unwrap();
@@ -719,7 +734,11 @@ pub fn decide_computed(
 pub fn all_commit(lanes: &mut [Lane], mut tick: u64) -> u64 {
     let deadline = Instant::now() + STUCK;
     loop {
-        assert!(Instant::now() < deadline, "the engines never all committed");
+        assert!(
+            Instant::now() < deadline,
+            "the engines never all committed: {:?}",
+            lanes.iter().map(|l| l.1.branch(0)).collect::<Vec<_>>()
+        );
         let committed = decide(lanes, tick, [0; 3]).0;
         tick += 1;
         let withdrawn = lanes

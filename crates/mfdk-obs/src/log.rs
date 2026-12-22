@@ -103,6 +103,7 @@ pub mod events {
     pub const JOURNAL_REPLAYED: Event = event("replica.journal_replayed", Info);
     pub const REPLICA_RESTAMPED: Event = event("replica.restamped", Warn);
     pub const REPLICA_RESTART_TURN: Event = event("replica.restart_turn", Debug);
+    pub const REPLICA_NOT_LEADING: Event = event("replica.not_leading", Info);
     pub const REPLICA_BUILD_RESTAMPED: Event = event("replica.build_restamped", Warn);
     pub const REPLICA_START_MOVED: Event = event("replica.start_moved", Warn);
     pub const REPLICA_START_HELD: Event = event("replica.start_held", Warn);
@@ -182,6 +183,7 @@ pub mod events {
         JOURNAL_REPLAYED,
         REPLICA_RESTAMPED,
         REPLICA_RESTART_TURN,
+        REPLICA_NOT_LEADING,
         REPLICA_BUILD_RESTAMPED,
         REPLICA_START_MOVED,
         REPLICA_START_HELD,

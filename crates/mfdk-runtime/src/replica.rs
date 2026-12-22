@@ -1059,13 +1059,15 @@ impl Replica {
             let own_term = self
                 .exchange
                 .with(|c, _| c.last_committed().is_some_and(|l| l.leader_id.term == term));
-            if m.state != ServerState::Leader
-                || !self.exchange.may_lead()
-                || !timing_known
-                || !own_term
-            {
+            let gated = [
+                (m.state != ServerState::Leader, "not_leader"),
+                (!self.exchange.may_lead(), "no_quorum"),
+                (!timing_known, "no_timing"),
+                (!own_term, "no_entry_of_term"),
+            ];
+            if let Some((_, cause)) = gated.into_iter().find(|(gated, _)| *gated) {
                 let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
-                self.intake.gate(leader.as_mut().map(|(_, l)| l));
+                self.intake.gate(leader.as_mut().map(|(_, l)| l), cause);
                 continue;
             }
             let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());

@@ -16,13 +16,14 @@ use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
 use mfdk_replica::contact::PERIOD;
 use mfdk_replica::depart::{Api, Class, Step};
-use mfdk_replica::entry::{Body, Entry};
+use mfdk_replica::entry::{Body, Entry, Envelope};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::{Found, Marker, Memory};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::{Ballot, Names};
 use mfdk_replica::restart::Cause;
 use mfdk_replica::store::{Store, store_bound};
+use mfdk_replica::timeline::Slot;
 use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
@@ -1574,7 +1575,7 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
 // for the tick behind it waits for the lane to ask about that one.
 #[test]
 fn a_turn_decides_every_tick_due_by_it() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     // Grain ticks resume an engine withdrawn on a withheld one.
@@ -1932,6 +1933,23 @@ fn committing(fences: &mut [Lane], tick: &mut u64) {
         "no tick committed on every lane by tick {tick}: {}",
         lanes.join(", ")
     );
+}
+
+/// Takes `r`'s timeline up to now as its reducer would, holding back what
+/// the contact core holds unresolved and what it does not know committed:
+/// a command taken before the leader's decision on it diverges the replica
+/// once the decision moves it.
+fn reduce_to_now(r: &Replica, reduce: impl FnOnce(&[(Slot, Envelope)]) -> Vec<u8>) {
+    let now = tai_now();
+    let (committed, unresolved) = r.exchange.with(|c, _| {
+        (
+            c.last_committed().map_or(0, |l| l.index),
+            c.unresolved_here().collect::<Vec<_>>(),
+        )
+    });
+    let held = |index: u64| index > committed || unresolved.contains(&index);
+    let mut c = r.commands.timeline().lock().unwrap();
+    c.advance(now, held, reduce);
 }
 
 /// Drives the departure of replica `k` of `replicas`, which have each a
@@ -3053,7 +3071,7 @@ fn named_first(lane: &Lane, id: NodeId) -> bool {
 // and it commits again. Without that hash nothing would resume it.
 #[test]
 fn a_shadow_voter_resumes_on_the_units_it_computed() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut lanes = fences(&replicas);
@@ -3090,7 +3108,7 @@ fn a_shadow_voter_resumes_on_the_units_it_computed() {
 // a tick clean.
 #[test]
 fn a_shadow_voter_hashes_no_tick_it_computed_degraded() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut lanes = fences(&replicas);
@@ -3122,7 +3140,7 @@ fn a_shadow_voter_hashes_no_tick_it_computed_degraded() {
 // on hashed lanes, where a withdrawn voter resumes on its units.
 #[test]
 fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let tick = all_commit(&mut fences(&replicas), 0);
@@ -3150,7 +3168,7 @@ fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
 // whole unit computed after its state was established.
 #[test]
 fn a_withdrawn_voter_with_no_output_hashed_resumes() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let tick = all_commit(&mut fences(&replicas), 0);
@@ -3166,11 +3184,59 @@ fn a_withdrawn_voter_with_no_output_hashed_resumes() {
     assert!(resumed.is_some(), "still withdrawn after 50 ticks");
 }
 
+// An engine that learns the commit of the set's first timing entry past
+// its apply deadline holds it unresolved, and withholds each tick from its
+// apply point on, since its peers commit them with the entry applied. No
+// tick settles that: the leader's decision on the entry does, and the
+// engine commits again. The deadline is the apply point less the guard, so
+// a guard past the lead of the entry makes engine 1 late on any host.
+#[test]
+fn an_engine_late_on_the_first_timing_entry_commits_once_the_leader_decided_it() {
+    let mut set = Set::new(3, false);
+    set.local = |k| match k {
+        1 => mfdk_replica::contact::Timing {
+            w: TIMING.cap,
+            ..TIMING
+        },
+        _ => TIMING,
+    };
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    // Whether engine 1 holds the entry unresolved, past its apply point.
+    let late = |lane: &Lane| {
+        lane.2.with(|c, now| {
+            c.unresolved_here().next().is_some() && c.unresolved_digest(now, now) != 0
+        })
+    };
+    let deadline = Instant::now() + STUCK;
+    while !late(&lanes[1]) {
+        assert!(Instant::now() < deadline, "engine 1 holds no entry late");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // On a loaded host engine 0 can be late too: both then hold each tick
+    // with one digest and commit it through.
+    for tick in 0..10 {
+        let committed = decide(&mut lanes, tick, [0; 3]).0;
+        let beside = committed[0] && !late(&lanes[0]);
+        assert!(!(committed[1] && beside), "tick {tick}");
+    }
+    let (mut tick, deadline) = (10, Instant::now() + STUCK);
+    leading(&replicas, || {
+        while late(&lanes[1]) {
+            assert!(Instant::now() < deadline, "the entry was never decided");
+            decide(&mut lanes, tick, [0; 3]);
+            tick += 1;
+        }
+        all_commit(&mut lanes, tick);
+    });
+}
+
 // A withdrawn voter with an output hashed resumes on its hash: it does not
 // go into shadow, as one with no output hashed does.
 #[test]
 fn a_withdrawn_voter_with_an_output_hashed_stays_out_of_shadow() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let tick = all_commit(&mut fences(&replicas), 0);
@@ -3186,7 +3252,7 @@ fn a_withdrawn_voter_with_an_output_hashed_stays_out_of_shadow() {
 
 #[test]
 fn unverified_recovery_excludes_divergence_and_a_different_key() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
@@ -3215,7 +3281,7 @@ fn unverified_recovery_excludes_divergence_and_a_different_key() {
 
 #[test]
 fn a_withdrawn_nonmember_waits_for_addition_before_unverified_recovery() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let tick = all_commit(&mut fences(&replicas), 0);
@@ -3263,7 +3329,7 @@ fn audio_recovery(skip: bool) {
     use mfdk_replica::baseline::{PAGE, Splice};
     use mfdk_time::{Harness, IndexMath};
 
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     all_commit(&mut fences(&replicas), 0);
@@ -3451,6 +3517,22 @@ fn an_is12_write_applies_on_every_engine_once_every_engine_announced_it() {
     }
 }
 
+/// What `send` answers once that is no retryable problem, as a client sends
+/// the same payload again under its key: a leader or its quorum can lapse
+/// for a moment on a loaded host. `between` runs before each resend. A set
+/// that never answers fails.
+fn settled(mut send: impl FnMut() -> (u16, Value), mut between: impl FnMut()) -> (u16, Value) {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let (status, body) = send();
+        if body["retryable"] != true {
+            return (status, body);
+        }
+        assert!(Instant::now() < deadline, "{status} {body}");
+        between();
+    }
+}
+
 // A command sent to a follower's API reaches the leader over the wire,
 // which stamps it once every engine announced its digest; the follower
 // answers with the record once the entry is committed and admitted. The
@@ -3475,15 +3557,12 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
         // Until every engine's digests are enabled, the command is
         // unavailable; a deadline only ends a stuck test.
         let deadline = Instant::now() + STUCK;
-        let (status, record) = loop {
-            let (status, body) =
-                keyed(api, "POST", "/api/v1/commands/set", in_a_minute, Some("k1"));
-            if status != 409 && status != 503 {
-                break (status, body);
-            }
-            assert!(Instant::now() < deadline, "{status} {body}");
-            committing(&mut fences, &mut tick);
+        let set = |at, body: &'static str, key| {
+            move || keyed(at, "POST", "/api/v1/commands/set", body, Some(key))
         };
+        let (status, record) = settled(set(api, in_a_minute, "k1"), || {
+            committing(&mut fences, &mut tick)
+        });
         assert_eq!(status, 202, "{record}");
         assert_eq!(record["status"], "scheduled");
         assert!(record["activation"]["activation_time"].is_string());
@@ -3508,28 +3587,18 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
             "{there}"
         );
         assert_eq!(there["revision"], got["revision"]);
-        let (status, resent) = loop {
-            let r = keyed(
-                other,
-                "POST",
-                "/api/v1/commands/set",
-                in_a_minute,
-                Some("k1"),
-            );
-            if r.0 != 503 {
-                break r;
-            }
-            assert!(Instant::now() < deadline, "{r:?}");
-            committing(&mut fences, &mut tick);
-        };
+        let (status, resent) = settled(set(other, in_a_minute, "k1"), || {
+            committing(&mut fences, &mut tick)
+        });
         assert_eq!((status, &resent["id"]), (202, &record["id"]), "{resent}");
         assert_eq!(resent["activation"], record["activation"]);
 
         let far = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "400:0"}}"#;
-        let (status, problem) = http(api, "POST", "/api/v1/commands/set", far);
+        let (status, problem) = settled(set(api, far, "k2"), || committing(&mut fences, &mut tick));
         assert_eq!((status, &problem["code"]), (422, &json!("too_far_ahead")));
         let past = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_absolute", "requested_time": "1:0"}, "late": "reject"}"#;
-        let (status, problem) = http(api, "POST", "/api/v1/commands/set", past);
+        let (status, problem) =
+            settled(set(api, past, "k3"), || committing(&mut fences, &mut tick));
         assert_eq!((status, &problem["code"]), (422, &json!("too_soon")));
         assert!(problem["earliest"].is_string());
 
@@ -3543,14 +3612,13 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
             while !sent.is_finished() {
                 committing(&mut fences, &mut tick);
                 for r in &replicas {
-                    let mut c = r.commands.timeline().lock().unwrap();
-                    c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
+                    reduce_to_now(r, |_| Vec::new());
                 }
             }
             sent.join().unwrap()
         };
         for at in [api, other] {
-            let (status, cancelled) = cancel(at);
+            let (status, cancelled) = settled(|| cancel(at), || ());
             let answer = (status, &cancelled["status"]);
             assert_eq!(answer, (200, &json!("cancelled")), "{cancelled}");
         }
@@ -3690,17 +3758,12 @@ fn check_view_cursor(restamp: bool) {
                 assert!(Instant::now() < deadline, "the command never came due");
                 committing(&mut fences, &mut tick);
                 for (r, s) in replicas.iter().zip(&mut state) {
-                    let mut c = r.commands.timeline().lock().unwrap();
-                    c.advance(
-                        tai_now(),
-                        |_| false,
-                        |due| {
-                            if !due.is_empty() {
-                                *s = changed.clone();
-                            }
-                            s.clone()
-                        },
-                    );
+                    reduce_to_now(r, |due| {
+                        if !due.is_empty() {
+                            *s = changed.clone();
+                        }
+                        s.clone()
+                    });
                 }
             }
             let at = tai_now();
@@ -3998,15 +4061,10 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
                 assert!(Instant::now() < deadline, "the command never came due");
                 committing(&mut fences, &mut tick);
                 for (r, d) in replicas.iter().zip(&mut due) {
-                    let mut c = r.commands.timeline().lock().unwrap();
-                    c.advance(
-                        tai_now(),
-                        |_| false,
-                        |taken| {
-                            *d |= !taken.is_empty();
-                            if *d { after.to_vec() } else { before.to_vec() }
-                        },
-                    );
+                    reduce_to_now(r, |taken| {
+                        *d |= !taken.is_empty();
+                        if *d { after.to_vec() } else { before.to_vec() }
+                    });
                 }
             }
             // A leader that learns the commit late restamps the command,

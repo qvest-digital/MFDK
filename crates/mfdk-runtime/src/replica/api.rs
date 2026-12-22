@@ -24,6 +24,7 @@ use mfdk_api::activation::format_time;
 use mfdk_api::{Backend, Cursor, Delta, Problem, Record, Status};
 use mfdk_describe::codec;
 use mfdk_describe::vocab::{Type, from_vocabulary};
+use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::Admitted;
 use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::covers;
@@ -180,8 +181,18 @@ impl Intake {
 
     /// A turn of a replica that does not lead: what arrived and every
     /// parked command are answered not leading, and `leader`, this
-    /// replica's from a term it led, stamps none of what it queued.
-    pub fn gate(&self, leader: Option<&mut Leader>) {
+    /// replica's from a term it led, stamps none of what it queued. The
+    /// log names the `cause` when it answers any.
+    pub fn gate(&self, leader: Option<&mut Leader>, cause: &str) {
+        let arrived = lock(&self.arrived).len() + lock(&self.calls).len();
+        let commands = arrived + lock(&self.parked).len();
+        if commands > 0 {
+            log::log(
+                events::REPLICA_NOT_LEADING,
+                &format!("{commands} commands answered not leading: {cause}"),
+                json!({"cause": cause, "commands": commands}),
+            );
+        }
         self.queue(None);
         if let Some(leader) = leader {
             leader.unqueue(u64::MAX);
@@ -1291,7 +1302,7 @@ mod tests {
         let mut parked = arrive(&intake, 1, S);
         intake.queue(Some(&mut leader));
         let mut arrived = arrive(&intake, 2, S);
-        intake.gate(Some(&mut leader));
+        intake.gate(Some(&mut leader), "not_leader");
         assert!(!leader.queued());
         for rx in [&mut parked, &mut arrived] {
             assert_eq!(rx.try_recv().unwrap(), Err(Forward::NotLeading));
