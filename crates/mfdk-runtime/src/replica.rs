@@ -592,7 +592,8 @@ pub struct Replica {
     /// withholding every tick unless it is added, for restart empty.
     pub emptied: bool,
     /// Its place in the set for a departure: an engine, at 2 + W or not,
-    /// the grace of its pod and the set's skew budget.
+    /// the grace of its pod and the set's skew budget. Its drain is the
+    /// longest; the lane's outputs give their own.
     pub departure: Set,
     /// Ticks the contact core committed after the lane withheld them, so
     /// their member flows hold INVALID: the fence took each answer once it

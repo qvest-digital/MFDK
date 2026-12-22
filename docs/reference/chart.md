@@ -182,7 +182,7 @@ flowchart TB
 | engine `ready-min` | 1 | floor(N/2) + 1 | 1 |
 | witness `spec.replicas`, `ready-min` | - | - | 1, 0 |
 | PDB `minAvailable` | - | floor(N/2) + 1 | 2 |
-| `terminationGracePeriodSeconds` | 30 | 150 | 690 |
+| `terminationGracePeriodSeconds` | 30 | 196 | 736 |
 | engine store | disk emptyDir, or the claim when persistent | Memory emptyDir | Memory emptyDir |
 
 `replicaCount: 0` renders 0 replicas in every set and keeps each set's

@@ -73,7 +73,7 @@ use mfdk_mxl::member_flow_id;
 use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
-use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
+use mfdk_replica::depart::{Class, Drain, MARGIN, SWITCH_MAX, Step, Unfinished};
 use mfdk_replica::kube::Starting;
 use mfdk_replica::leader::{Passes, building_lead};
 use mfdk_replica::observe::{Observed, Timings};
@@ -108,9 +108,9 @@ use crate::verifier::{Hashed, Verifier};
 
 /// The argument that prints the descriptor and exits.
 pub const DESCRIBE: &str = "--mfdk-describe";
-/// How long a SIGTERM may take before the process exits without the steps
-/// left.
-pub const T_DRAIN: Duration = Duration::from_nanos(mfdk_replica::depart::T_DRAIN);
+/// How long a singleton's SIGTERM may take before the process exits
+/// without the steps left, and an extension's drain in any mode.
+pub const T_DRAIN: Duration = Duration::from_secs(20);
 /// How far ahead of now the first tick is due, so the lane is built
 /// before it.
 const LEAD_NS: u64 = mfdk_replica::leader::BUILD_NS;
@@ -1326,7 +1326,8 @@ where
     let ahead = ahead_ns(&booking.timing);
     let mut schedule = clock.schedule(math, continuous, profile, timing, raise, ahead)?;
     obs.write_ahead(ahead);
-    let (tick_rate, discrete, splices) = output_timing(name, rate, block, &declared)?;
+    let (tick_rate, discrete, splices) =
+        output_timing(name, rate, block, &declared, replica.is_some())?;
     // The leader's copy, which gives each tick's instants: set up as the
     // lane's is, its margin moved to each entry's.
     let led = schedule;
@@ -3458,6 +3459,7 @@ fn output_timing(
     rate: Rate,
     block: u64,
     declared: &[&Value],
+    replicated: bool,
 ) -> Result<(Rate, Vec<bool>, Vec<Splice>), Exit> {
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
@@ -3474,6 +3476,24 @@ fn output_timing(
         .collect();
     let ticks = splices.iter().map(|s| s.ticks).max().unwrap_or(1);
     splices.iter_mut().for_each(|s| s.ticks = ticks);
+    // Of audio in blocks of `b` samples, from one switch point to the next.
+    let spacing = |b: u64| tick_ns(rate, b * Splice::new(0, rate, b, true).ticks);
+    if replicated && tick_ns(tick_rate, ticks) > SWITCH_MAX {
+        let works = |b: &u64| spacing(*b) <= SWITCH_MAX;
+        let below = (1..block).rev().find(works);
+        let above = (block + 1..=block.next_multiple_of(PAGE)).find(works);
+        let nearest: Vec<String> = (below.iter().chain(&above))
+            .map(|b| format!("{b} samples, every {} ms", spacing(*b) / 1_000_000))
+            .collect();
+        return Err(Exit::refused(format!(
+            "domain {name}: a block of {block} samples lets a replica take the output over only \
+             every {} ms, where one starts on a page of {PAGE}; at most {} ms. The nearest \
+             sizes that do: {}",
+            spacing(block) / 1_000_000,
+            SWITCH_MAX / 1_000_000,
+            nearest.join("; ")
+        )));
+    }
     Ok((tick_rate, discrete, splices))
 }
 
@@ -3747,16 +3767,16 @@ mod tests {
 
     // The release after a departure's Leave has MARGIN, cut short so it
     // ends a second before the grace: a departure that ran to its
-    // bounds, 140 s at a 150 s grace, exits by 149 s, before the
+    // bounds, 186 s at a 196 s grace, exits by 195 s, before the
     // kubelet's SIGKILL.
     #[test]
     fn a_departures_release_ends_before_the_grace() {
         let s = Duration::from_secs;
         let at = Instant::now();
-        let grace = 150_000_000_000;
+        let grace = mfdk_replica::depart::grace(false);
         assert_eq!(release(grace, at, at + s(5)), s(10));
-        assert_eq!(release(grace, at, at + s(140)), s(9));
-        assert_eq!(release(grace, at, at + s(150)), Duration::ZERO);
+        assert_eq!(release(grace, at, at + s(186)), s(9));
+        assert_eq!(release(grace, at, at + s(196)), Duration::ZERO);
     }
 
     // A release past its bound names the step of the departure a
@@ -4974,11 +4994,39 @@ mod tests {
         let grain = json!({"geometry": {}});
         let ticks = |declared: &[&Value]| {
             let rate = Rate::new(48000, 1).unwrap();
-            let (.., splices) = output_timing("d", rate, 960, declared).unwrap();
+            let (.., splices) = output_timing("d", rate, 960, declared, true).unwrap();
             splices.iter().map(|s| s.ticks).collect::<Vec<_>>()
         };
         assert_eq!(ticks(&[&grain, &audio]), [16, 16]);
         assert_eq!(ticks(&[&grain]), [1]);
+    }
+
+    // An odd block starts on a page every 1024 ticks: of 2813 samples at
+    // 48 kHz every 60.01 s, longer than the grace lets a departing replica
+    // wait for it. The blocks of a film or video frame at 48 and 44.1 kHz
+    // start one sooner. A singleton hands nothing over.
+    #[test]
+    fn a_replica_refuses_blocks_that_rarely_start_a_page() {
+        let audio = json!({"geometry": {"channels": 2}});
+        let grain = json!({"geometry": {}});
+        let refused = |hz, block, declared: &Value, replicated| {
+            let rate = Rate::new(hz, 1).unwrap();
+            output_timing("d", rate, block, &[declared], replicated).err()
+        };
+        let text = refused(48000, 2813, &audio, true).unwrap().message;
+        for part in [
+            "a block of 2813 samples",
+            "every 60010 ms",
+            "at most 60000 ms",
+            "2812 samples, every 14997 ms; 2814 samples, every 30016 ms",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        for (hz, block) in [(48000, 1001), (48000, 2002), (44100, 735), (44100, 1470)] {
+            assert!(refused(hz, block, &audio, true).is_none(), "{block}");
+        }
+        assert!(refused(48000, 2813, &audio, false).is_none());
+        assert!(refused(48000, 2813, &grain, true).is_none());
     }
 
     // At 50/1 a tick is 20 ms: an unbounded component computing more than

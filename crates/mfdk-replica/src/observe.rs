@@ -780,10 +780,11 @@ pub(crate) fn retimed(a: &str, b: &str) -> bool {
     a != b && read(a) != read(b)
 }
 
-/// How many keys the namings a snapshot keeps go back: more than can pass
-/// between two switch points of an output, as each follows the replacement
-/// or the departure of an engine.
-pub(crate) const KEYS: usize = 4;
+/// How many changes of key the namings a snapshot keeps go back. A tick is
+/// of the key at a switch point up to [`crate::depart::SWITCH_MAX`] before
+/// it, and each change since then took an engine's start and readiness, its
+/// departure, or [`crate::baseline::DEPARTED`] without one of its key.
+pub(crate) const KEYS: usize = 16;
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
     let i = schedule.partition_point(|(a, _)| *a <= at);
@@ -2282,8 +2283,10 @@ mod tests {
         };
         let keys = [(10, 1), (20, 1), (50, 2), (60, 2), (90, 2), (120, 2)];
         assert_eq!(of(&keys), [10, 50, 90, 120]);
-        let keys = [(10, 1), (20, 2), (30, 3), (40, 4), (50, 5), (120, 6)];
-        assert_eq!(of(&keys), [20, 30, 40, 50, 120]);
+        let mut keys: Vec<_> = (1..=KEYS as u8 + 1).map(|k| (u64::from(k), k)).collect();
+        keys.push((120, 1));
+        let kept: Vec<_> = (2..=KEYS as u64 + 1).chain([120]).collect();
+        assert_eq!(of(&keys), kept);
     }
 
     // The set's starting timing is the first one entered: a raise and the

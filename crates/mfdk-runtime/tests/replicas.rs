@@ -2352,8 +2352,8 @@ fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -
     };
     let mut drain = r.depart(|_| None, set);
     let mut steps: Vec<Step> = Vec::new();
-    // The Drain bounds the departure: it leaves by T_gate and T_drain,
-    // together 140 s, longer than STUCK. The deadline, about twice that,
+    // The Drain bounds the departure: it leaves by T_gate and its drain,
+    // together 185 s, longer than STUCK. The deadline, about twice that,
     // only ends a departure that never leaves.
     let deadline = Instant::now() + Duration::from_secs(300);
     let a = loop {

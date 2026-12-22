@@ -10,7 +10,7 @@ tests:
       - equal: {path: spec.podManagementPolicy, value: Parallel}
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "1"}
       - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/mode"]', value: 2w}
-      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 690}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 736}
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: MFDK_WITNESS_STATEFULSET, value: r-tcgen-w}
@@ -29,7 +29,7 @@ tests:
       - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/qvest-digital/mfdk-witness:0.0.0"}
       - equal: {path: 'spec.template.spec.containers[0].resources', value: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 64Mi}}}
       - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {medium: Memory, sizeLimit: 32Mi}}}
-      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 690}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 736}
       - contains:
           path: spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution
           content:
@@ -57,7 +57,7 @@ tests:
     asserts:
       - equal: &witnessTemplate
           path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
-          value: 95c8d5a867bb8bce47d7c1220da283cda7a4ce3a141838d01d9a1b7311edd60d
+          value: 2ae76049f8b2d127eb8c32135c9c1c40e5550fa8bc86d5b7aa79bac976a7dc4f
   - it: keeps the witness pod template across an image and a config change
     set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
     documentSelector: *witness

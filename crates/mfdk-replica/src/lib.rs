@@ -129,6 +129,9 @@ openraft::declare_raft_types!(
 /// One voter's handle on the log.
 pub type Raft = openraft::Raft<TypeConfig>;
 
+/// The longest a follower waits without a leader before it campaigns, in ms.
+const ELECTION_MAX_MS: u64 = 600;
+
 /// openraft's configuration with the MFDK's defaults: heartbeat every
 /// 100 ms, an election after 300 to 600 ms without a leader, a snapshot
 /// only when asked for with `Raft::trigger().snapshot()`, as
@@ -146,7 +149,7 @@ pub fn config() -> openraft::Config {
         cluster_name: "mfdk".into(),
         heartbeat_interval: 100,
         election_timeout_min: 300,
-        election_timeout_max: 600,
+        election_timeout_max: ELECTION_MAX_MS,
         snapshot_policy: openraft::SnapshotPolicy::Never,
         snapshot_max_chunk_size: wire::SNAPSHOT_CHUNK as u64,
         max_in_snapshot_log_to_keep: store::RETAINED,

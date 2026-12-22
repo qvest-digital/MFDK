@@ -401,6 +401,18 @@ does after a replica that alone commits is lost without a `Departure`,
 or its drain ends before one applies. The leader names another key once
 no live voter carried the baseline's key and versions for 3 s.
 
+### Where a key can switch
+
+- Of an interlaced output a tick is one field, so the key can change
+  between the two fields of a frame.
+- With audio in the domain, blocks of B samples start on a page every
+  `1024 / gcd(1024, B)` ticks. At 48 kHz that is every 64 ms for 48
+  samples, 320 ms for 480, 960 and 1920, 9.4 s for 441, and 21.4 s for
+  1001 and 2002. A departing replica that alone commits waits that long,
+  and its [time to leave](departures.md) follows from it. A replicated
+  instance with more than 60 s between two switch points
+  (`depart::SWITCH_MAX`) is refused [at start](runtime.md).
+
 ### Ready while withholding
 
 A replica of another key than the baseline's is

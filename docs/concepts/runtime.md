@@ -81,6 +81,7 @@ Each check refuses the start with exit 78 and names its cause:
 | `compute_exceeds_hold` | n and 2w at depth 1: C(B) leaves less than 2.25 ms of the [hold](#compute-and-guard-checks) the set starts with, so its ticks would be withheld as late. Names the largest `computeUs` that fits: 7750 at 25 and 50 a second and for audio blocks of 10 ms and up, 6433 at 59.94 |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
 | libmxl-monitoring | the engine serves [IS-12](nmos.md#status-monitors) and the library does not load, or lacks a function or the snapshot layout MFDK is built for |
+| the switch points | n and 2w: an audio output's blocks start on a [page](verification.md#unit-hashes) less than once every 60 s, so a departing engine could not [hand the output over](commit-and-withhold.md#where-a-key-can-switch) in time |
 | the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
 
 The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,
@@ -752,7 +753,7 @@ hard-rt loop returns at its next wake, and the pull thread's next
 `next_tick` returns `Stop::Stopped`. Ticks computed and not committed
 are not written. Once the thread has ended, the writers are released and
 libmxl deletes the member flows. If the thread has not ended or the
-writers are not released `T_drain`, 20 s, after the signal, the process
+writers are not released `T_drain`, 20 s, after the signal, a singleton
 ends at once with `_exit(0)`, running no exit handlers, and a
 termination message naming the step; its flows stay until a later start
 collects them.

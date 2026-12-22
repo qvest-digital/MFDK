@@ -1369,6 +1369,7 @@ impl Sim<'_> {
                 role: self.voter_role(d.voter),
                 two_plus_w: self.case.witness,
                 grace: 690_000 * MS,
+                drain: mfdk_replica::depart::DRAIN_MAX,
                 skew: 40 * MS,
             };
             let voter = &mut self.voters[d.voter];
