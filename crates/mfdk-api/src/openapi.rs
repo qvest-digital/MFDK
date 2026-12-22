@@ -361,8 +361,14 @@ pub fn document(
 }
 
 /// The `describe` document: the API version, the descriptor digest
-/// `digest`, and each command's entry with its argument schema.
-pub fn describe(component: &Value, digest: &str, schemas: &Map<String, Value>) -> Value {
+/// `digest`, each command's entry with its argument schema, and the
+/// telemetry topics.
+pub fn describe(
+    component: &Value,
+    digest: &str,
+    schemas: &Map<String, Value>,
+    telemetry: &Map<String, Value>,
+) -> Value {
     let commands: Map<String, Value> = component["commands"]
         .as_object()
         .into_iter()
@@ -373,5 +379,8 @@ pub fn describe(component: &Value, digest: &str, schemas: &Map<String, Value>) -
             (name.clone(), entry)
         })
         .collect();
-    json!({"api": "mfdk-control/1", "descriptor": digest, "commands": commands})
+    json!({
+        "api": "mfdk-control/1", "descriptor": digest, "commands": commands,
+        "telemetry": telemetry,
+    })
 }

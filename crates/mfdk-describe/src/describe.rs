@@ -20,6 +20,7 @@ use crate::codec::escape_pointer;
 use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, Role, State};
 use crate::ext::Hooks;
 use crate::family::Families;
+use crate::telemetry::{Telemetry, TelemetryType, Topic};
 use crate::vocab::{Change, Field, RESERVED_PARAMETER, Type};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -2293,48 +2294,6 @@ pub const RESERVED_LOG_FIELDS: [&str; 9] = [
     "index",
 ];
 
-/// A fixed-size scalar a telemetry value is made of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scalar {
-    Bool,
-    U8,
-    U16,
-    U32,
-    U64,
-    I8,
-    I16,
-    I32,
-    I64,
-    F32,
-    F64,
-}
-
-impl Scalar {
-    fn name(self) -> &'static str {
-        match self {
-            Scalar::Bool => "bool",
-            Scalar::U8 => "u8",
-            Scalar::U16 => "u16",
-            Scalar::U32 => "u32",
-            Scalar::U64 => "u64",
-            Scalar::I8 => "i8",
-            Scalar::I16 => "i16",
-            Scalar::I32 => "i32",
-            Scalar::I64 => "i64",
-            Scalar::F32 => "f32",
-            Scalar::F64 => "f64",
-        }
-    }
-}
-
-/// A telemetry topic's value type: a scalar, or a fixed array of one,
-/// written `f32` and `f32[2]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TelemetryType {
-    Scalar(Scalar),
-    Array(Scalar, u32),
-}
-
 /// A telemetry topic's highest rate unless given, in hertz.
 pub const DEFAULT_TELEMETRY_HZ: u32 = 25;
 /// The highest rate a telemetry topic can declare, in hertz.
@@ -2358,23 +2317,19 @@ impl TelemetryDecl {
 
     /// The entry at `at`.
     fn render(&self, at: &str) -> Result<Value, DescribeError> {
-        let ty = match self.ty {
-            TelemetryType::Scalar(s) => s.name().to_owned(),
-            TelemetryType::Array(_, 0) => {
-                return Err(DescribeError::new(
-                    format!("{at}/type"),
-                    "an array of no items",
-                ));
-            }
-            TelemetryType::Array(s, len) => format!("{}[{len}]", s.name()),
-        };
+        if self.ty.words() == 0 {
+            return Err(DescribeError::new(
+                format!("{at}/type"),
+                "an array of no items",
+            ));
+        }
         if !(1..=MAX_TELEMETRY_HZ).contains(&self.max_hz) {
             return Err(DescribeError::new(
                 format!("{at}/maxHz"),
                 "a telemetry rate is 1 to 60 Hz",
             ));
         }
-        Ok(json!({"type": ty, "maxHz": self.max_hz}))
+        Ok(json!({"type": self.ty.to_string(), "maxHz": self.max_hz}))
     }
 }
 
@@ -2577,11 +2532,12 @@ impl Describe {
         self.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))
     }
 
-    /// A telemetry topic and its value type.
-    pub fn telemetry(&mut self, topic: &str, ty: TelemetryType) -> &mut TelemetryDecl {
+    /// A telemetry topic, which `process` publishes with
+    /// [`Tick::telemetry`](crate::tick::Tick::telemetry).
+    pub fn telemetry<T: Telemetry>(&mut self, topic: Topic<T>) -> &mut TelemetryDecl {
         self.telemetry.push(TelemetryDecl {
-            topic: topic.to_owned(),
-            ty,
+            topic: topic.name().to_owned(),
+            ty: T::TYPE,
             max_hz: DEFAULT_TELEMETRY_HZ,
         });
         self.telemetry.last_mut().expect("pushed")
@@ -3685,9 +3641,8 @@ mod tests {
                     digest: "sha256:00".into(),
                 }),
             );
-        d.telemetry("level", TelemetryType::Array(Scalar::F32, 2))
-            .max_hz(60);
-        d.telemetry("peak", TelemetryType::Scalar(Scalar::I16));
+        d.telemetry(Topic::<[f32; 2]>::new("level")).max_hz(60);
+        d.telemetry(Topic::<i16>::new("peak"));
         let keys = Value::Object(d.function_keys().unwrap());
         assert_eq!(keys["auth"], json!({"roles": ["operator", "admin"]}));
         assert_eq!(
@@ -3920,27 +3875,26 @@ mod tests {
             ),
             (
                 |d| {
-                    d.telemetry("", TelemetryType::Scalar(Scalar::F32));
+                    d.telemetry(Topic::<f32>::new(""));
                 },
                 "/telemetry/",
             ),
             (
                 |d| {
-                    d.telemetry("t", TelemetryType::Scalar(Scalar::F32));
-                    d.telemetry("t", TelemetryType::Scalar(Scalar::F64));
+                    d.telemetry(Topic::<f32>::new("t"));
+                    d.telemetry(Topic::<f64>::new("t"));
                 },
                 "/telemetry/t",
             ),
             (
                 |d| {
-                    d.telemetry("t", TelemetryType::Array(Scalar::F32, 0));
+                    d.telemetry(Topic::<[f32; 0]>::new("t"));
                 },
                 "/telemetry/t/type",
             ),
             (
                 |d| {
-                    d.telemetry("t", TelemetryType::Scalar(Scalar::F32))
-                        .max_hz(61);
+                    d.telemetry(Topic::<f32>::new("t")).max_hz(61);
                 },
                 "/telemetry/t/maxHz",
             ),
@@ -3976,8 +3930,7 @@ mod tests {
             assert_eq!(d.function_keys().unwrap_err().at, at);
         }
         let mut d = Describe::default();
-        d.telemetry("t", TelemetryType::Scalar(Scalar::F32))
-            .max_hz(0);
+        d.telemetry(Topic::<f32>::new("t")).max_hz(0);
         assert_eq!(d.function_keys().unwrap_err().at, "/telemetry/t/maxHz");
         for (device, at) in [
             (Device::new("", 1), "/components/0/devices/0/resource"),

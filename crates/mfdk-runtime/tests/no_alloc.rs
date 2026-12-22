@@ -133,11 +133,12 @@ fn the_tick_thread_takes_the_reducers_params_without_allocating() {
     assert_eq!(r.leaked(), 0, "the reducer frees what comes back");
 }
 
-// The function's metric writes and log records run on its tick thread:
-// each is taken without allocating, the record onto a ring the supervisor
-// drains.
+// The function's metric writes, telemetry and log records run on its tick
+// thread: each is taken without allocating, the values and records onto
+// rings the supervisor drains, more than they hold.
 #[test]
 fn the_functions_records_take_no_allocation() {
+    use mfdk_describe::telemetry::Telemetry as _;
     use mfdk_rt::gate::rt;
     use mfdk_runtime::obs::{Booking, Obs};
     use serde_json::json;
@@ -150,6 +151,7 @@ fn the_functions_records_take_no_allocation() {
             {"name": "spread", "kind": "histogram"},
         ],
         "logEvents": [{"name": "seen", "fields": ["a"]}],
+        "telemetry": {"meters": {"type": "f32[16]", "maxHz": 25}},
     });
     let b = Booking {
         descriptor: &d,
@@ -171,8 +173,13 @@ fn the_functions_records_take_no_allocation() {
             records.set("level", 0.5);
             records.observe("spread", k);
             records.log("seen", k, &[k]);
+            let peaks = [k as f32; 16];
+            records.publish("meters", k, <[f32; 16]>::TYPE, &|i| peaks.word(i));
         }
     });
+    obs.sample(Default::default());
+    let last = obs.telemetry()["meters"].borrow().clone().unwrap();
+    assert_eq!(last.at, 2 * mfdk_runtime::obs::RECORDS as u64 - 1);
     assert_eq!(n, 0);
     let text = obs.registry.render();
     assert!(text.contains("\nf_n_total 2048\n"), "{text}");

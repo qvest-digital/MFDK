@@ -18,6 +18,7 @@
 //! - [`reduce`]: how a committed command changes a function's state.
 //! - [`signal`]: the raw copy of a function's signal state, the core a
 //!   class-3 donor hands a joiner.
+//! - [`telemetry`]: the topics `process` publishes to the view stream.
 //! - [`tick`]: what `process` reads and returns for one tick.
 //!
 //! The crate links nothing native, so the declaration and its encodings are
@@ -35,6 +36,7 @@ pub mod key;
 pub mod metrics;
 pub mod reduce;
 pub mod signal;
+pub mod telemetry;
 pub mod tick;
 pub mod timing;
 pub mod vocab;

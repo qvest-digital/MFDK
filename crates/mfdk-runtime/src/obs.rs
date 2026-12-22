@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use mfdk_api::telemetry::{Latest, Published};
+use mfdk_describe::telemetry::TelemetryType;
 use mfdk_describe::tick::{InputState, Records};
 use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
@@ -25,10 +27,12 @@ use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::series::{Timeline, Transport};
 use mfdk_rt::lane::{Fate, Reason, Report};
+use mfdk_rt::latest::{Reader, Writer, latest};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
 use mfdk_time::ClockStatus;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::secrets::Secrets;
 
@@ -304,6 +308,9 @@ pub struct Obs {
     events: Vec<(String, Vec<String>)>,
     records: Mutex<Option<Consumer<Record>>>,
     records_dropped: Arc<AtomicU64>,
+    topics: Vec<Topic>,
+    /// The telemetry values the tick thread overwrote before a turn.
+    topics_dropped: AtomicU64,
     told_dropped: AtomicU64,
     /// The function's writes and records that named nothing it declared.
     function_dropped: Arc<AtomicU64>,
@@ -494,6 +501,8 @@ impl Obs {
             events,
             records: Mutex::default(),
             records_dropped,
+            topics: Topic::declared(b.descriptor),
+            topics_dropped: AtomicU64::new(0),
             told_dropped: AtomicU64::new(0),
             function_dropped,
             told_function: AtomicBool::new(false),
@@ -517,8 +526,8 @@ impl Obs {
     }
 
     /// The function's records for its lane: its declared metrics, as
-    /// `<function>_<name>`, and the ring its log records go to, which
-    /// [`Obs::sample`] drains.
+    /// `<function>_<name>`, and the rings its log records and telemetry go
+    /// to, which [`Obs::sample`] drains.
     pub fn records(&self, descriptor: &Value) -> Result<Box<dyn Records + Send>, String> {
         let mut metrics = Vec::new();
         for m in descriptor["metrics"].as_array().into_iter().flatten() {
@@ -536,13 +545,27 @@ impl Obs {
         }
         let (producer, consumer) = ring(RECORDS);
         *self.records.lock().unwrap_or_else(|e| e.into_inner()) = Some(consumer);
+        let topics = self.topics.iter().map(|t| {
+            let (writer, reader) = latest(VALUES, t.ty.words());
+            *t.ring.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
+            (t.name.clone(), t.ty, RefCell::new(writer))
+        });
         Ok(Box::new(RtRecords {
+            topics: topics.collect(),
             metrics,
             events: self.events.iter().map(|(n, _)| n.clone()).collect(),
             ring: RefCell::new(producer),
             dropped: self.records_dropped.clone(),
             unknown: self.function_dropped.clone(),
         }))
+    }
+
+    /// The telemetry topics as [`Obs::sample`] took them last.
+    pub fn telemetry(&self) -> Latest {
+        let topics = self.topics.iter();
+        topics
+            .map(|t| (t.name.clone(), t.latest.subscribe()))
+            .collect()
     }
 
     /// Publishes `/status`, as `schemas/mfdk-status-v1.schema.json` gives
@@ -887,14 +910,16 @@ impl Obs {
     }
 
     /// One turn of the supervisor: its heartbeat, the counts kept
-    /// elsewhere, the cgroup once a second and the tick thread's log
-    /// records.
+    /// elsewhere, the cgroup once a second and the tick thread's telemetry
+    /// and log records.
     pub fn sample(&self, s: Sample) {
         self.supervisor_beat.inc();
         self.health.beat(Beat::Supervisor);
         self.head_offset(tai_now());
         self.steps.raise(s.steps);
-        self.telemetry_dropped.raise(s.dropped);
+        let dropped = self.topics.iter().map(Topic::turn).sum();
+        let before = self.topics_dropped.fetch_add(dropped, Ordering::Relaxed);
+        self.telemetry_dropped.raise(s.dropped + before + dropped);
         self.unlocked.raise(s.unlocked);
         self.leaked.raise(s.leaked);
         if let Some(tai) = s.kernel_tai {
@@ -923,8 +948,8 @@ impl Obs {
         {
             log::log(
                 events::FUNCTION_RECORDS_DROPPED,
-                "a metric write or log record of the function names nothing it declared; \
-                 mfdk_function_records_dropped_total counts each",
+                "a metric write, telemetry value or log record of the function names nothing it \
+                 declared; mfdk_function_records_dropped_total counts each",
                 Value::Null,
             );
         }
@@ -1178,12 +1203,57 @@ fn reason_name(r: Reason) -> &'static str {
     }
 }
 
+/// The values of one telemetry topic a turn may come late for, 128 ms of
+/// them at a thousand ticks per second.
+const VALUES: usize = 128;
+
+/// A telemetry topic the function declares.
+struct Topic {
+    name: String,
+    ty: TelemetryType,
+    /// The end of the ring the lane's `process` publishes into.
+    ring: Mutex<Option<Reader>>,
+    latest: watch::Sender<Option<Published>>,
+}
+
+impl Topic {
+    /// The topics of `descriptor`.
+    fn declared(descriptor: &Value) -> Vec<Topic> {
+        let topics = descriptor["telemetry"].as_object().into_iter().flatten();
+        let topic = |(name, decl): (&String, &Value)| {
+            Some(Topic {
+                name: name.clone(),
+                ty: TelemetryType::parse(decl["type"].as_str()?)?,
+                ring: Mutex::default(),
+                latest: watch::channel(None).0,
+            })
+        };
+        topics.filter_map(topic).collect()
+    }
+
+    /// Takes the newest value off the ring, and answers how many the ring
+    /// dropped since the last turn.
+    fn turn(&self) -> u64 {
+        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ring) = ring.as_mut() else {
+            return 0;
+        };
+        let lost = ring.lost();
+        if let Some((at, words)) = ring.take() {
+            let value = self.ty.json(&words);
+            self.latest.send_replace(Some(Published { at, value }));
+        }
+        ring.lost() - lost
+    }
+}
+
 /// The function's records on the tick thread: atomics for its metrics,
-/// and a wait-free ring for its log records.
+/// and wait-free rings for its log records and each telemetry topic.
 struct RtRecords {
     metrics: Vec<(String, Function)>,
     events: Vec<String>,
     ring: RefCell<Producer<Record>>,
+    topics: Vec<(String, TelemetryType, RefCell<Writer>)>,
     dropped: Arc<AtomicU64>,
     /// Writes and records naming nothing the function declared.
     unknown: Arc<AtomicU64>,
@@ -1247,6 +1317,18 @@ impl Records for RtRecords {
             && ring.push(r).is_err()
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn publish(&self, topic: &str, time: u64, ty: TelemetryType, word: &dyn Fn(usize) -> u64) {
+        let declared = self.topics.iter().find(|(n, t, _)| n == topic && *t == ty);
+        let Some((_, _, ring)) = declared else {
+            self.unknown.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        // Never reentered, as in `log`.
+        if let Ok(mut ring) = ring.try_borrow_mut() {
+            ring.write(time, word);
         }
     }
 }
@@ -1386,11 +1468,13 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mfdk_describe::telemetry::Telemetry;
 
     fn descriptor() -> Value {
         json!({
             "function": {"name": "tc-gen", "computeVersion": 3},
             "metrics": [{"name": "frames_total", "kind": "counter"}],
+            "telemetry": {"level": {"type": "f32[2]", "maxHz": 25}},
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
             "secrets": [{"name": "license", "keys": ["key"]}],
             "nmos": {"is04": true, "is05": true},
@@ -2376,5 +2460,42 @@ mod tests {
             (0, 25, 5, [1, 2, 3, 4, 5])
         );
         assert!(ring.as_mut().unwrap().pop().is_none());
+    }
+
+    // A turn hands the newest value of a topic to the streams and counts
+    // the values its ring dropped beside the lane's reports. A topic the
+    // function did not declare, or declared as another type, is counted
+    // as its other records are.
+    #[test]
+    fn a_turn_hands_on_the_newest_telemetry_and_counts_the_dropped() {
+        const LEVEL: TelemetryType = <[f32; 2]>::TYPE;
+        let o = obs("singleton");
+        let mut level = o.telemetry().remove("level").unwrap();
+        let r = o.records(&descriptor()).unwrap();
+        let at = |k: u64| r.publish("level", k, LEVEL, &|i| [k as f32, 0.5][i].to_bits().into());
+        let taken = |value: Value, at| Some(Published { at, value });
+        at(1);
+        at(2);
+        o.sample(Sample::default());
+        assert_eq!(*level.borrow_and_update(), taken(json!([2.0, 0.5]), 2));
+        o.sample(Sample::default());
+        assert!(!level.has_changed().unwrap(), "handed on once");
+        (1..=VALUES as u64 + 3).for_each(at);
+        let sample = Sample {
+            dropped: 5,
+            ..Sample::default()
+        };
+        o.sample(sample);
+        o.sample(sample);
+        let newest = VALUES as u64 + 3;
+        assert_eq!(
+            *level.borrow_and_update(),
+            taken(json!([newest as f32, 0.5]), newest)
+        );
+        r.publish("other", 0, LEVEL, &|_| 0);
+        r.publish("level", 0, f32::TYPE, &|_| 0);
+        let text = o.registry.render();
+        assert_eq!(value(&text, "mfdk_telemetry_dropped_total"), 8.0);
+        assert_eq!(value(&text, "mfdk_function_records_dropped_total"), 2.0);
     }
 }

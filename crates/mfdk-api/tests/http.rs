@@ -17,6 +17,7 @@ use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mfdk_api::stream::{MAX_MESSAGE, PING};
+use mfdk_api::telemetry::Published;
 use mfdk_api::{
     Admission, Api, Backend, CONNECTIONS, Cursor, Delta, IN_FLIGHT, Pending, Problem, Record,
     STREAMS, Status, TIMEOUT, serve,
@@ -70,11 +71,17 @@ fn view() -> Value {
     })
 }
 
+/// The timecode example's descriptor with a telemetry topic declared.
+fn descriptor() -> Value {
+    let mut descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    descriptor["telemetry"]["meters"] = json!({"type": "f32[2]", "maxHz": 50});
+    descriptor
+}
+
 /// The messages `side`, `client` or `replica`, sends by the AsyncAPI
-/// document the API serves for the timecode example.
+/// document the API serves for [`descriptor`].
 fn messages(side: &str) -> jsonschema::Validator {
-    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
-    let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(mfdk_api::Off)).unwrap();
+    let api = Api::new(&descriptor(), "tcgen", "sha256:00", Arc::new(mfdk_api::Off)).unwrap();
     let document = api.asyncapi();
     let all = document["components"]["messages"].as_object().unwrap();
     let of = all.iter().filter(|(k, _)| k.starts_with(side));
@@ -233,8 +240,7 @@ async fn start(fake: Fake) -> (String, Arc<Fake>) {
 }
 
 async fn start_as(fake: Fake, authenticate: mfdk_api::Authenticate) -> (String, Arc<Fake>) {
-    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
-    let api = Api::new(&descriptor, "tcgen", "sha256:00", authenticate).unwrap();
+    let api = Api::new(&descriptor(), "tcgen", "sha256:00", authenticate).unwrap();
     start_api(fake, api).await
 }
 
@@ -874,6 +880,8 @@ fn the_document_describes_what_a_client_sends() {
         json!({"type": "cancel", "id": "k", "target": id}),
         json!({"type": "ping", "t": "any"}),
         json!({"type": "pong", "t": 3}),
+        json!({"type": "hello", "v": 1, "topics": ["telemetry:meters"]}),
+        json!({"type": "credit", "topic": "telemetry:meters", "n": 8}),
     ] {
         documented("client", &message);
     }
@@ -885,6 +893,8 @@ fn the_document_describes_what_a_client_sends() {
         json!({"type": "command", "id": "k", "name": "jam", "args": {}}),
         json!({"type": "command", "name": "jam", "args": {"tc_frames": 1}}),
         json!({"type": "cancel", "id": "", "target": id}),
+        json!({"type": "credit", "topic": "telemetry:other", "n": 1}),
+        json!({"type": "credit", "topic": "telemetry:meters", "n": 0}),
         json!({"type": "other"}),
     ] {
         assert!(!client.is_valid(&message), "{message}");
@@ -1523,6 +1533,81 @@ async fn a_stream_refuses_a_command_past_the_unanswered_bound() {
     gate.add_permits(IN_FLIGHT);
     for _ in 0..IN_FLIGHT {
         assert_eq!(next(&mut ws).await["type"], "ack");
+    }
+}
+
+// A stream sends a declared telemetry topic's newest value, the one from
+// before it opened first, once per credit and never without. A cursor the
+// replica no longer holds takes the credit back with its snapshot. A
+// credit for a topic the hello did not name, or of none, closes 4004.
+#[tokio::test]
+async fn a_stream_sends_telemetry_against_credit() {
+    // `next` answers pings for as long as nothing else comes.
+    let soon = async |ws: &mut Ws| {
+        let message = tokio::time::timeout(DEADLINE, next(ws)).await;
+        message.expect("a message")
+    };
+    let published = |at, value| Some(Published { at, value });
+    let (tx, rx) = tokio::sync::watch::channel(published(1, json!([0.5, null])));
+    let operator = |_: &hyper::HeaderMap| {
+        Some(Principal {
+            roles: vec!["operator".into()],
+            ..Principal::default()
+        })
+    };
+    let api = Api::new(&descriptor(), "tcgen", "sha256:00", Arc::new(operator)).unwrap();
+    let api = api.publishing(2, [("meters".to_owned(), rx)].into());
+    let (addr, fake) = start_api(Fake::default(), api).await;
+    let topic = "telemetry:meters";
+    let hello = json!({"type": "hello", "v": 1, "topics": ["view", topic, topic]});
+    let mut ws = stream(&addr, hello).await;
+    assert_eq!(soon(&mut ws).await["type"], "welcome");
+    assert_eq!(soon(&mut ws).await["type"], "snapshot");
+    let credit = |topic: &str, n: u64| {
+        Message::text(json!({"type": "credit", "topic": topic, "n": n}).to_string())
+    };
+    let sent = |t: &str, value: Value| json!({"type": "telemetry", "topic": topic, "slot": 2, "t": t, "value": value});
+    // A pong is the next message, so nothing came without credit.
+    let quiet = async |ws: &mut Ws| {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ping = json!({"type": "ping", "t": "quiet"});
+        ws.send(Message::text(ping.to_string())).await.unwrap();
+        assert_eq!(soon(ws).await, json!({"type": "pong", "t": "quiet"}));
+    };
+    quiet(&mut ws).await;
+    ws.send(credit(topic, 2)).await.unwrap();
+    assert_eq!(soon(&mut ws).await, sent("0:1", json!([0.5, null])));
+    tx.send(published(2, json!([1.0, 2.0]))).unwrap();
+    assert_eq!(soon(&mut ws).await, sent("0:2", json!([1.0, 2.0])));
+    tx.send(published(3, json!([3.0, 3.0]))).unwrap();
+    quiet(&mut ws).await;
+    ws.send(credit(topic, 3)).await.unwrap();
+    assert_eq!(soon(&mut ws).await, sent("0:3", json!([3.0, 3.0])));
+    // The view moves to a change the ring then drops.
+    let mut moved = Cursor::parse(CURSOR).unwrap();
+    moved.at += 1;
+    let ops = vec![json!({"op": "replace", "path": "/state/mode", "value": 1})];
+    let delta = Delta {
+        cursor: moved,
+        ops,
+        entries: vec![],
+    };
+    fake.deltas.lock().unwrap().push(delta);
+    fake.steps.send_modify(|s| *s += 1);
+    assert_eq!(soon(&mut ws).await["type"], "delta");
+    fake.deltas.lock().unwrap().clear();
+    fake.steps.send_modify(|s| *s += 1);
+    assert_eq!(soon(&mut ws).await["type"], "snapshot");
+    tx.send(published(4, json!([4.0, 4.0]))).unwrap();
+    quiet(&mut ws).await;
+    ws.send(credit(topic, 1)).await.unwrap();
+    assert_eq!(soon(&mut ws).await, sent("0:4", json!([4.0, 4.0])));
+    for (topic, n) in [("telemetry:other", 1), (topic, 0)] {
+        let hello = json!({"type": "hello", "v": 1, "topics": ["telemetry:meters"]});
+        let mut ws = stream(&addr, hello).await;
+        assert_eq!(soon(&mut ws).await["type"], "welcome");
+        ws.send(credit(topic, n)).await.unwrap();
+        assert_eq!(soon(&mut ws).await, json!({"close": 4004}));
     }
 }
 

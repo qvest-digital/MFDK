@@ -8,7 +8,7 @@ use mfdk::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
     Extension, Fill, FlowDef, Function, Geometry, Identity, In, InFamily, InputFlows, Margin,
     MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Rational, Refuse, Role,
-    Scalar, State, StateClass, TelemetryType, Ui, Video,
+    State, StateClass, Topic, Ui, Video,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1233,7 +1233,7 @@ component!(
             .geometry(
                 Geometry::video(Expr::lit(1920), Expr::lit(1080)).colorimetry("BT2020", "PQ"),
             );
-        d.telemetry("level", TelemetryType::Array(Scalar::F32, 2));
+        d.telemetry(Topic::<[f32; 2]>::new("level"));
         d.nmos(Nmos::on())
             .roles(&[Role::Operator])
             .secret("license", &["key"])

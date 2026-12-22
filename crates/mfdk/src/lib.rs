@@ -27,12 +27,13 @@ pub use mfdk_describe::describe::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
     Extension, FamilyRef, Fill, FlowDef, Geometry, Identity, In, InFamily, InputFlows, Interlace,
     Margin, Member, MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Port, Profile, Rate,
-    Refuse, Scalar, StateClass, TelemetryType, Ui, Verify, Video,
+    Refuse, StateClass, Ui, Verify, Video,
 };
 pub use mfdk_describe::envelope::{Envelope, EnvelopeError, EnvelopeWriter};
 pub use mfdk_describe::ext;
 pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, Reject, apply, derive};
 pub use mfdk_describe::signal::{self, Snapshot};
+pub use mfdk_describe::telemetry::{Telemetry, Topic};
 use mfdk_describe::tick::Entry;
 pub use mfdk_describe::tick::{
     Counter, Gauge, Histogram, InputRef, InputState, Inputs, Ins, LogEvent, Metric, Outcome,
@@ -95,6 +96,11 @@ where
     }
     mfdk_runtime::run_pull::<F, B>(args, body)
 }
+
+// Compiles the page's example.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/concepts/telemetry.md")]
+struct TelemetryPage;
 
 #[doc(hidden)]
 pub mod __private {

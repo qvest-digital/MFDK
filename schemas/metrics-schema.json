@@ -886,7 +886,7 @@
       "name": "mfdk_telemetry_dropped_total",
       "type": "counter",
       "unit": "",
-      "help": "Reports of the tick thread lost because their ring was full",
+      "help": "Reports and telemetry values of the tick thread lost because their ring was full",
       "labels": {},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",

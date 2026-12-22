@@ -267,7 +267,9 @@ impl Single {
         let name = component["name"].as_str().unwrap_or_default();
         let api = mfdk_api::Api::new(descriptor, name, &digest, start.authenticate.clone())
             .map(|api| match crate::obs::get() {
-                Some(obs) => api.reporting(obs.streams.clone(), obs.commands.clone()),
+                Some(obs) => api
+                    .reporting(obs.streams.clone(), obs.commands.clone())
+                    .publishing(0, obs.telemetry()),
                 None => api,
             })
             .and_then(|api| api.with_ui(start.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))

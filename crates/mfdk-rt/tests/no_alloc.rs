@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{env, fs, process};
 
 use mfdk_describe::signal::{Snapshot, restore};
+use mfdk_describe::telemetry::TelemetryType;
 use mfdk_describe::tick::InputState;
 use mfdk_rt::donor::{Copier, donor};
 use mfdk_rt::fault::{Record, Stage};
@@ -437,6 +438,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         fn log(&self, _: &str, _: u64, fields: &[u64]) {
             self.0.1.fetch_add(fields[0], Ordering::Relaxed);
         }
+        fn publish(&self, _: &str, _: u64, _: TelemetryType, _: &dyn Fn(usize) -> u64) {}
     }
     const FRAMES: Metric<Counter> = Metric::new("frames_total");
     const SEEN: LogEvent = LogEvent::new("seen");

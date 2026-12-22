@@ -10,11 +10,16 @@
 //!                                       | resume {from}, delta ...           a cursor held
 //!                                       | behind {}, close 4002              one not reached
 //!                                   <-  delta {cursor, applyAt, ops, entries}  each change
+//!   credit {topic, n}               ->
+//!                                   <-  telemetry {topic, slot, t, value}  at its rate
 //!   ping {t}                        ->
 //!                                   <-  pong {t}
 //!                                   <-  ping {t}                         every PING
 //!   pong {t}                        ->
 //! ```
+//!
+//! A telemetry topic is sent only against credit, which a snapshot sent
+//! for a cursor the ring dropped takes back.
 //!
 //! A connection reads the replica's ring of view changes at its own pace:
 //! one whose cursor the ring no longer holds takes a snapshot, and one
@@ -24,7 +29,7 @@
 //! than [`MAX_MESSAGE`] 1009. One past [`STREAMS`](crate::STREAMS) is
 //! closed 1013 at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +50,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::activation::format_time;
+use crate::telemetry::{self, Feed};
 use crate::{
     Admission, Api, Audit, Backend, Cursor, IN_FLIGHT, Limit, MAX_KEY, Pending, Problem, Record,
     Status, VIEWER_ROLE, authorised, id_string, parse_id, problem,
@@ -60,7 +66,8 @@ pub const MAX_MESSAGE: usize = MAX_ENVELOPE + 1024;
 /// The stream protocol's version.
 pub const VERSION: u64 = 1;
 
-/// The topics a stream offers; it takes the first two when a `hello`
+/// The topics every stream offers, beside `telemetry:<name>` for each
+/// telemetry topic the function declares; it takes the first two when a `hello`
 /// names none.
 pub const TOPICS: [&str; 3] = ["view", "status", "pending"];
 
@@ -241,12 +248,13 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             .and_then(|t| t.iter().map(Value::as_str).collect())
             .ok_or(End::Close(4004))?,
     };
-    if hello["type"] != "hello"
-        || hello["v"] != VERSION
-        || topics.iter().any(|t| !TOPICS.contains(t))
-    {
+    if hello["type"] != "hello" || hello["v"] != VERSION {
         return Err(End::Close(4004));
     }
+    let asked: BTreeSet<&str> = topics.iter().copied().collect();
+    let feeds = asked.into_iter().filter(|t| !TOPICS.contains(t));
+    let feeds = feeds.map(|t| Feed::new(api, t).ok_or(End::Close(4004)));
+    let feeds: Vec<Feed> = feeds.collect::<Result<_, _>>()?;
     let mut welcome = backend.welcome();
     welcome["type"] = json!("welcome");
     welcome["v"] = json!(VERSION);
@@ -266,6 +274,7 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
         at: None,
         enabled: BTreeMap::new(),
         pending: topics.contains(&"pending").then(BTreeMap::new),
+        feeds,
     };
     if view {
         let resume = hello.get("resume").and_then(Value::as_str);
@@ -289,6 +298,12 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
                     Some("ping") => send(ws, json!({"type": "pong", "t": message["t"]})).await?,
                     Some("pong") if message["t"] == pinged => unanswered = false,
                     Some("pong") => {}
+                    Some("credit") => {
+                        let n = message["n"].as_u64().filter(|n| *n > 0);
+                        let feed = sent.feeds.iter_mut().find(|f| message["topic"] == *f.topic);
+                        let (feed, n) = feed.zip(n).ok_or(End::Close(4004))?;
+                        feed.grant(n);
+                    }
                     Some("command" | "cancel") if calls.len() >= IN_FLIGHT => {
                         let p = Problem::new("too_many_in_flight");
                         send(ws, json!({"type": "problem", "id": message["id"], "problem": p.body()})).await?;
@@ -336,6 +351,13 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
                 unanswered = true;
                 send(ws, json!({"type": "ping", "t": pinged})).await?;
             }
+            Some((topic, last)) = telemetry::next(&mut sent.feeds) => {
+                let message = json!({
+                    "type": "telemetry", "topic": topic, "slot": api.slot,
+                    "t": format_time(last.at), "value": last.value,
+                });
+                send(ws, message).await?;
+            }
         }
     }
 }
@@ -347,6 +369,8 @@ struct Sent {
     enabled: BTreeMap<String, bool>,
     /// On the `pending` topic, the apply point of each pending command.
     pending: Option<BTreeMap<CommandId, u64>>,
+    /// The telemetry topics it asked for.
+    feeds: Vec<Feed>,
 }
 
 /// Sends what changed since `sent`: the view's deltas, or a snapshot
@@ -367,6 +391,7 @@ async fn follow<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             Some(deltas) => sent.at = Some(deltas_after(ws, from, deltas).await?),
             None => {
                 api.streams.ring.inc();
+                sent.feeds.iter_mut().for_each(Feed::reset);
                 return snapshot(ws, backend, api, sent).await.map(|()| true);
             }
         }
