@@ -3639,7 +3639,7 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
 // activation answers 202 and locks the port everywhere until another
 // replica cancels it. An immediate one answers 200 once it applied, and
 // each replica then shows it active from the same instant. With a majority
-// gone no replica leads, and a PATCH answers 503.
+// gone the leader left answers a PATCH with 503.
 #[test]
 fn a_connection_patched_on_one_replica_is_every_replicas() {
     let mut set = Set::new(3, false);
@@ -3736,31 +3736,39 @@ fn a_connection_patched_on_one_replica_is_every_replicas() {
         fences[s].2.with(|c, _| c.withdrawn().is_none())
     });
     assert!(resumed, "still withdrawn after 50 ticks");
-    let last = replicas.pop().unwrap();
+    // The leader is the one left: no quorum acknowledges it any more.
+    let last = replicas.remove(leader(&replicas));
     for r in replicas {
         r.stop();
     }
-    let (c, port) = connect(last.path.clone(), domain.path());
-    let deadline = Instant::now() + STUCK;
-    loop {
-        let answer = patch(
-            &port,
-            &c,
-            &json!({"master_enable": true}),
-            tai_now(),
-            &mut false,
-        );
-        if matches!(answer, Err((503, _))) {
-            break;
+    refuses_alone(last, domain.path());
+}
+
+/// Checks that `last`, the one replica left of three, takes no PATCH, and
+/// answers 503 once it knows of no leader. Its leader's turn runs, as in an
+/// engine: openraft keeps a leader without a quorum, and that turn is what
+/// answers the commands handed to it.
+fn refuses_alone(last: Replica, domain: &std::path::Path) {
+    let (c, port) = connect(last.path.clone(), domain);
+    leading(std::slice::from_ref(&last), || {
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let on = json!({"master_enable": true});
+            let (status, why) = patch(&port, &c, &on, tai_now(), &mut false).unwrap_err();
+            // Not the 503 of the rate limit.
+            if status == 503 && why == "no leader stamped it" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{status} {why}");
         }
-        assert!(Instant::now() < deadline, "{answer:?}");
-    }
+    });
     last.stop();
 }
 
 // The leader is lost between the PATCH that schedules an activation and its
 // apply point: both replicas left apply it at the instant answered. Taken
-// out ahead of it, it can no longer be cancelled there.
+// out ahead of it, it can no longer be cancelled there. With the next leader
+// gone too, the follower left answers a PATCH with 503.
 #[test]
 fn a_scheduled_connection_applies_though_its_leader_is_lost() {
     let mut set = Set::new(3, false);
@@ -3831,11 +3839,9 @@ fn a_scheduled_connection_applies_though_its_leader_is_lost() {
             (&json!(false), Some(&*from))
         );
     }
-    // The two elect a leader.
-    leader(&replicas);
-    for r in replicas {
-        r.stop();
-    }
+    // The two elect a leader; the follower is the one left.
+    replicas.remove(leader(&replicas)).stop();
+    refuses_alone(replicas.pop().unwrap(), domain.path());
 }
 
 // Every replica of a set at one tick boundary answers one view under one
