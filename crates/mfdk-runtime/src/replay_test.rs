@@ -96,6 +96,16 @@ fn replay_processes_the_same_committed_fills_as_the_live_lane() {
             .unwrap();
     };
     commit(1, first, 1);
+    // The flow whose rate sizes the silence.
+    let definition = domain.flow_def(&specs[1].flow).unwrap();
+    let flow = Body::InputFlow {
+        input: 1,
+        digest: mfdk_mxl::flow::digest(&definition),
+        definition: Some(definition),
+        apply_ns: start(first),
+    };
+    rt.block_on(r.raft.client_write(entry(0, flow).encode().unwrap()))
+        .unwrap();
     for i in 0..4 {
         let mut g = w.open(first + i).unwrap();
         g.payload().fill(i as u8 + 1);
@@ -113,7 +123,7 @@ fn replay_processes_the_same_committed_fills_as_the_live_lane() {
         (feed, ring::ring(8).0),
     )
     .unwrap();
-    reducer.inputs = InputChanges::new(specs.clone());
+    reducer.inputs = InputChanges::new(specs.clone(), (rate, 1));
     let fit = Fit::new(&schedule, timing.margin);
     for k in first..first + 4 {
         reducer

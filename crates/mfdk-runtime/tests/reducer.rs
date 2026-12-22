@@ -646,7 +646,7 @@ fn reading<'s>(
         (feeder, mfdk_rt::ring::ring(1).0),
     )
     .unwrap();
-    r.inputs = InputChanges::new(specs);
+    r.inputs = InputChanges::new(specs, (at.2, at.3));
     let schedule = schedule();
     s.spawn(move || reducer::run(r, replica, &schedule, first, stop).unwrap());
     taker

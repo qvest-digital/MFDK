@@ -22,8 +22,8 @@
 //!   reader handed back ------------->
 //!   no reader -- (input, 0, free) --->   takes it, releases the reader,
 //!                                        opens the flow at its rate,
-//!                                        sizes the slot and the silence
-//!            <- reader, slot, silence -
+//!                                        sizes the slot
+//!            <- reader, slot ---------
 //!   swaps them in, hands back the old ones
 //! ```
 //!

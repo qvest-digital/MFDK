@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MAX_STATE, MS, SENDER, STUCK, Set, TIMING, all_commit, check_taken,
-    connect, decide, decide_at, decide_computed, decide_from, decide_hashed, fences,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, all_commit,
+    check_taken, connect, decide, decide_at, decide_computed, decide_from, decide_hashed, fences,
     fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
@@ -4659,4 +4659,158 @@ fn a_replica_with_no_history_names_epoch_0() {
     };
     assert_eq!(read(&format!("?min_cursor={other}")), (200, view));
     lone.stop();
+}
+
+/// What engine `r` computes tick `k` under while its input is closed: 0
+/// where it has the fill of the set's flow, and a digest of its own where
+/// it cannot judge that flow, so its reads fail apart.
+fn closed_input_digest(r: &Replica) -> u64 {
+    use mfdk_rt::params::Flow;
+    let spec = mfdk_rt::lane::InputSpec {
+        fill: mfdk_describe::describe::Fill::Black,
+        format: mfdk_mxl::flow::Format::Video,
+        ..common::data_input()
+    };
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let mut inputs = mfdk_runtime::inputs::InputChanges::new(vec![spec], (rate, 1));
+    let commands = r.commands.timeline().lock().unwrap();
+    let (observed, now) = (commands.observed(), tai_now());
+    assert_eq!(inputs.start(observed, now)[0].flow, "", "not closed");
+    inputs.at(
+        observed,
+        (1, now),
+        &[None],
+        |_, _| Ok(()),
+        Default::default(),
+    );
+    match inputs.next().and_then(|c| c.flow.clone()) {
+        Some(Flow::Judged { fill, .. }) if !fill.is_empty() => 0,
+        _ => 7,
+    }
+}
+
+// The leader opens an input's new flow after the majority did, so the set
+// commits its digest alone, and the definition once the leader has it. The
+// receiver is then switched off and an engine starts again, which opens
+// no flow: it takes the fill from the log, computes as the others and
+// commits.
+#[test]
+fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
+    let mut set = Set::new(3, false);
+    set.is05 = vec![RECEIVER.into()];
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let domain = tempfile::TempDir::new().unwrap();
+    let mut lanes = fences(&replicas);
+    let mut tick = 0;
+    let def = json!({"id": "b", "format": "urn:x-nmos:format:video", "media_type": "video/v210",
+        "frame_width": 48, "frame_height": 2, "interlace_mode": "progressive",
+        "colorspace": "BT709", "grain_rate": {"numerator": 50, "denominator": 1}})
+    .to_string();
+    let seen = |def: Option<&String>| {
+        vec![mfdk_runtime::arrivals::Seen {
+            def: def.cloned(),
+            history_ns: 200 * MS,
+            readable: def.is_some(),
+            ..Default::default()
+        }]
+    };
+    let report = |def: Option<&String>| {
+        let records = mfdk_runtime::arrivals::records(&seen(def));
+        for r in &replicas {
+            r.exchange.with(|c, _| {
+                c.set_inputs(&records);
+                c.set_readable(def.is_some().into());
+            });
+        }
+    };
+    let reduce = |r: &Replica| {
+        let mut c = r.commands.timeline().lock().unwrap();
+        c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
+    };
+    let mut led = 0;
+    leading(&replicas, || {
+        committing(&mut lanes, &mut tick);
+        // Whether each replica holds the flow, and with its definition.
+        let mut entered = |with: bool| {
+            let deadline = Instant::now() + STUCK;
+            let holds = |r: &Replica| {
+                let commands = r.commands.timeline().lock().unwrap();
+                let flow = commands.observed().flow_at(0, tai_now());
+                flow.is_some_and(|f| f.definition.is_some() == with)
+            };
+            while !replicas.iter().all(holds) {
+                assert!(Instant::now() < deadline, "never entered: {with}");
+                committing(&mut lanes, &mut tick);
+            }
+        };
+        // Whichever replica leads has not opened the flow it hears of.
+        for r in &replicas {
+            *r.seen.lock().unwrap() = seen(None);
+        }
+        report(Some(&def));
+        entered(false);
+        for r in &replicas {
+            *r.seen.lock().unwrap() = seen(Some(&def));
+        }
+        entered(true);
+
+        led = leader(&replicas);
+        let off = json!({"master_enable": false, "activation": {"mode": "activate_immediate"}});
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let (c, mut port) = connect(replicas[led].path.clone(), domain.path());
+            port.role = mfdk_nmos::connection::Role::Receiver;
+            port.command = RECEIVER.into();
+            let off = off.clone();
+            let sent = std::thread::spawn(move || patch(&port, &c, &off, tai_now(), &mut false));
+            while !sent.is_finished() {
+                committing(&mut lanes, &mut tick);
+                replicas.iter().for_each(reduce);
+            }
+            match sent.join().unwrap() {
+                Err((409 | 503, why)) => assert!(Instant::now() < deadline, "{why}"),
+                answer => {
+                    assert_eq!(answer.unwrap().0, 200);
+                    break;
+                }
+            }
+        }
+        for r in &replicas {
+            *r.seen.lock().unwrap() = seen(None);
+        }
+        report(None);
+        committing(&mut lanes, &mut tick);
+    });
+
+    let k = (led + 1) % 3;
+    drop(lanes.remove(k));
+    replicas.remove(k).stop();
+    replicas.insert(k, again(&set, k as u32));
+    lanes.insert(k, fences(&replicas[k..=k]).remove(0));
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let closed = |r: &Replica| {
+            reduce(r);
+            let commands = r.commands.timeline().lock().unwrap();
+            let port = commands.observed().connections.get(RECEIVER);
+            port.is_some_and(|c| c.active_at(tai_now()).is_some())
+        };
+        while !closed(&replicas[k]) {
+            assert!(Instant::now() < deadline, "the log never reached it");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut digests = [0; 3];
+        digests[k] = closed_input_digest(&replicas[k]);
+        loop {
+            tick += 1;
+            if decide(&mut lanes, tick, digests).0[k] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never commits under {digests:?}");
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
 }

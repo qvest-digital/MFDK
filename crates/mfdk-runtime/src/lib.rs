@@ -1315,7 +1315,7 @@ where
                 Ok(_) => None,
             }
         };
-        let judged = judge(spec, digest, Some(def), None, &[], accept);
+        let judged = judge(spec, (rate, block), digest, Some(def), None, &[], accept);
         let refused = judged.refused.map(|r| r.reason().to_owned());
         refused.or_else(|| {
             declared
@@ -1622,7 +1622,7 @@ where
                 &math,
                 ring,
             )?;
-            reducer.inputs = inputs::InputChanges::new(watched.clone());
+            reducer.inputs = inputs::InputChanges::new(watched.clone(), (rate, block));
             reducer.inputs.follow(essences);
             reducer
         };

@@ -1181,7 +1181,8 @@ mod tests {
                 live,
                 Some(Flow::Judged {
                     digest: 1,
-                    black: vec![],
+                    rate: None,
+                    fill: vec![],
                 }),
             ),
         ];
@@ -1278,7 +1279,8 @@ mod tests {
                 state,
                 flow: Some(Flow::Judged {
                     digest: 8,
-                    black: vec![],
+                    rate: None,
+                    fill: vec![],
                 }),
                 route: None,
             };

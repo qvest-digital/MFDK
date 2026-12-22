@@ -34,7 +34,7 @@ use mfdk_rt::lane::{
     Content, Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report,
     Reports, Stop,
 };
-use mfdk_rt::params::{Change, Feeder, Margin, Route, Slot, feed};
+use mfdk_rt::params::{Change, Feeder, Flow, Margin, Route, Slot, feed};
 use mfdk_rt::replay::History;
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::setup;
@@ -335,7 +335,15 @@ fn a_black_fill_is_the_black_picture_of_the_flow() {
         };
         if entered {
             let def = domain.flow_def(INPUT).unwrap();
-            let judged = judge(&spec, digest(&def), Some(&def), None, &[], |_| Ok(()));
+            let judged = judge(
+                &spec,
+                (rate(), 1),
+                digest(&def),
+                Some(&def),
+                None,
+                &[],
+                |_| Ok(()),
+            );
             let change = Change {
                 from: first,
                 input: 0,
@@ -983,6 +991,7 @@ fn replicas_refuse_one_flow_alike_and_read_it_absent() {
         let own = domain.flow_def(INPUT).ok();
         let judged = judge(
             &spec,
+            (rate(), 1),
             digest(&committed),
             Some(&committed),
             own.as_deref(),
@@ -1137,6 +1146,7 @@ fn replicas_on_the_old_reader_and_on_none_fail_alike() {
         let own = domain.flow_def(INPUT).ok();
         let judged = judge(
             &spec,
+            (rate(), 1),
             digest(&committed),
             Some(&committed),
             own.as_deref(),
@@ -5277,4 +5287,62 @@ fn shared_flow(name: &str, audio: bool, pending: bool) -> [Option<u8>; 2] {
         );
     });
     last
+}
+
+// The silence of the first committed flow has the samples of its rate at
+// the tick it applies, on an engine that has a flow open and on one that
+// has none, whose input was polled at the domain's rate.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_silence_takes_its_flows_rate_at_the_tick_it_applies() {
+    let libmxl = libmxl();
+    for open in [false, true] {
+        let dir = domain_dir(&libmxl, &format!("silencerate-{open}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let flow = audio_flow(Rate::new(48_000, 1).unwrap());
+        let _writer = open.then(|| domain.sample_writer(&flow).unwrap());
+        let math = Mxl::new(&libmxl);
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (mut feeder, taker) = params(&schedule, first, first, start);
+        let change = Change {
+            from: first + 1,
+            input: 0,
+            state: InputState::Filled(Fill::Silence),
+            flow: Some(Flow::Judged {
+                digest: 1,
+                rate: Some(flow.rate),
+                fill: vec![0; 961 * 4],
+            }),
+            route: None,
+        };
+        assert!(feeder.change(change).is_ok());
+        feeder.cover(u64::MAX);
+        let (inputs, outputs) = (vec![audio_input()], vec![output(Fill::None)]);
+        let (mut lane, _reports, _end) =
+            Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None).unwrap();
+        lane.open_inputs(&domain);
+        let stop = AtomicBool::new(false);
+        let until = schedule.times(first + 2).unwrap().due;
+        let clock = Virtual::new(start, |now| stop.store(now >= until, Ordering::Release));
+        let mut samples = Vec::new();
+        hard::run(
+            &mut lane,
+            |_, t, _| {
+                let (ins, mut outs) = t.split();
+                samples.push(match ins.samples(In::<Audio>::new("in")) {
+                    Read::Ready(v) | Read::Filled(v) => {
+                        v.channel(0).iter().map(|p| p.len()).sum::<usize>() / 4
+                    }
+                    Read::Missing => panic!("a silence has a view"),
+                });
+                outs.get_mut(OUT).fill(1);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(samples.get(..2), Some(&[0, 960][..]), "open {open}");
+    }
 }

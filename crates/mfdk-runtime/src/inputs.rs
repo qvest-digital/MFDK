@@ -25,7 +25,7 @@ use mfdk_rt::accept::{Judged, Refusal, judge};
 use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Change, Flow, Route};
 use mfdk_rt::schedule::Schedule;
-use mfdk_time::IndexMath;
+use mfdk_time::{IndexMath, Rate};
 use serde_json::json;
 
 use crate::arrivals::{Seen, span_ns};
@@ -106,6 +106,8 @@ pub fn history_short(
 pub struct InputChanges {
     replaying: bool,
     specs: Vec<InputSpec>,
+    /// The domain's rate and the indices a tick holds.
+    tick: (Rate, u64),
     last: Vec<(InputState, Option<Flow>)>,
     /// Per input, the committed digest and this replica's judgment of it,
     /// kept once judged: the definition of a digest does not change.
@@ -125,8 +127,9 @@ pub struct InputChanges {
 
 impl InputChanges {
     /// Inputs `specs`, in the lane's order, each live with no committed
-    /// flow, as the lane starts them.
-    pub fn new(specs: Vec<InputSpec>) -> Self {
+    /// flow, as the lane starts them, of a domain whose `tick` is its rate
+    /// and the indices a tick holds.
+    pub fn new(specs: Vec<InputSpec>, tick: (Rate, u64)) -> Self {
         let last = vec![(InputState::Live, None); specs.len()];
         let command = |s: &InputSpec| routes::command("receiver", &s.name);
         let configured = |s: &InputSpec| Route {
@@ -136,6 +139,7 @@ impl InputChanges {
         let routes: Vec<Route> = specs.iter().map(configured).collect();
         InputChanges {
             replaying: false,
+            tick,
             last,
             judged: vec![None; specs.len()],
             followed: vec![Vec::new(); specs.len()],
@@ -150,7 +154,7 @@ impl InputChanges {
     }
 
     pub(crate) fn replay(&self) -> Self {
-        let mut copy = Self::new(self.specs.clone());
+        let mut copy = Self::new(self.specs.clone(), self.tick);
         copy.follow(self.followed.clone());
         copy.routes = self.routes.clone();
         copy.replaying = true;
@@ -282,7 +286,7 @@ impl InputChanges {
                     let own = own.get(i).and_then(Option::as_deref);
                     let followed = &self.followed[i];
                     let carried = f.definition.as_deref();
-                    let judged = judge(spec, f.digest, carried, own, followed, |def| {
+                    let judged = judge(spec, self.tick, f.digest, carried, own, followed, |def| {
                         accept(spec, def)
                     });
                     if let Some(r) = &judged.refused {
@@ -446,7 +450,6 @@ mod tests {
     use mfdk_mxl::flow::{Format, digest};
 
     use mfdk_replica::entry::Body;
-    use mfdk_time::Rate;
 
     use super::*;
 
@@ -532,6 +535,10 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
+    fn tick() -> (Rate, u64) {
+        (Rate::new(50, 1).unwrap(), 1)
+    }
+
     fn takes(_: &InputSpec, _: &FlowDef) -> Result<(), Refuse> {
         Ok(())
     }
@@ -559,7 +566,7 @@ mod tests {
         };
         observed.apply(&liveness(false, 100));
         observed.apply(&liveness(true, 300));
-        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
         let mut at = |k, start| {
             let refusals = inputs.at(&observed, (k, start), &[None], takes, Fit::default());
             assert_eq!(refusals, []);
@@ -606,7 +613,7 @@ mod tests {
             apply_ns: 350,
         });
         observed.activate(rx, &args(true, "b"), 500);
-        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
         let mut at = |k, start| {
             inputs.at(&observed, (k, start), &[None], takes, Fit::default());
             let change = changes(&mut inputs);
@@ -624,11 +631,55 @@ mod tests {
         assert_eq!(at(5, 400), None);
         assert_eq!(at(6, 500), Some((InputState::Live, to(500, Some("b")))));
         // A process that starts later starts on the flow then in force.
-        let mut late = InputChanges::new(vec![spec("in")]);
+        let mut late = InputChanges::new(vec![spec("in")], tick());
         assert_eq!(late.start(&observed, 250)[0].flow, "b");
         late.at(&observed, (1, 250), &[None], takes, Fit::default());
         assert_eq!(changes(&mut late), []);
         assert_eq!(late.start(&observed, 310)[0].flow, "");
+    }
+
+    // A replica that starts while an audio input is closed opens no flow
+    // for it, and takes the silence of the flow the set committed last with
+    // its first tick, as the others hold it. An entry without the
+    // definition leaves it unable to judge that flow, so it reads apart.
+    #[test]
+    fn a_replica_started_on_a_closed_input_takes_the_sets_silence() {
+        let rx = "mfdk.is05.receiver.in";
+        let def = json!({"format": "urn:x-nmos:format:audio", "channel_count": 2,
+            "sample_rate": {"numerator": 48_000}})
+        .to_string();
+        let audio = InputSpec {
+            format: Format::Audio,
+            fill: Fill::Silence,
+            channels: 2,
+            ..spec("in")
+        };
+        let judged = Flow::Judged {
+            digest: digest(&def),
+            rate: Rate::new(48_000, 1),
+            fill: vec![0; 961 * 4],
+        };
+        for (definition, want) in [(Some(def.clone()), judged), (None, Flow::Unjudged)] {
+            let mut observed = Observed::default();
+            observed.apply(&Body::InputFlow {
+                input: 0,
+                digest: digest(&def),
+                definition,
+                apply_ns: 100,
+            });
+            observed.activate(rx, &args(false, "flow"), 200);
+            let mut late = InputChanges::new(vec![audio.clone()], tick());
+            assert_eq!(late.start(&observed, 300)[0].flow, "");
+            late.at(&observed, (9, 300), &[None], takes, Fit::default());
+            let change = Change {
+                from: 9,
+                input: 0,
+                state: InputState::Filled(Fill::Silence),
+                flow: Some(want),
+                route: None,
+            };
+            assert_eq!(changes(&mut late), [change]);
+        }
     }
 
     // The opener is told the flow of a pending activation once, before it
@@ -636,7 +687,7 @@ mod tests {
     // that only stages, or keeps the flow, is not told.
     #[test]
     fn a_pending_activation_is_announced_and_a_cancelled_one_taken_back() {
-        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
         let mut told = |pending: Option<&[u8]>| {
             inputs.announce(
                 pending
@@ -687,7 +738,7 @@ mod tests {
             "picky" => Err(Refuse::new("odd_frame_width")),
             _ => Ok(()),
         };
-        let mut inputs = InputChanges::new(specs.clone());
+        let mut inputs = InputChanges::new(specs.clone(), tick());
         let refusals = inputs.at(
             &observed,
             (2, 100),
@@ -695,7 +746,9 @@ mod tests {
             accept,
             Fit::default(),
         );
-        let judged = judge(&specs[0], digest(&d), Some(&d), None, &[], |_| Ok(()));
+        let judged = judge(&specs[0], tick(), digest(&d), Some(&d), None, &[], |_| {
+            Ok(())
+        });
         let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
         assert_eq!(refusals, [(1, refused)]);
         let change = |input, state, flow| Change {
@@ -725,7 +778,7 @@ mod tests {
         );
         assert_eq!(changes(&mut inputs), []);
         // The replica's own flow of the committed digest judges it.
-        let mut inputs = InputChanges::new(specs);
+        let mut inputs = InputChanges::new(specs, tick());
         let own = [None, None, Some(d.clone())];
         inputs.at(&observed, (2, 100), &own, accept, Fit::default());
         assert_eq!(changes(&mut inputs)[2].flow, Some(judged.flow));
@@ -749,7 +802,7 @@ mod tests {
         observed.apply(&flow(&d96, Some(d96.clone()), 500));
         let refuse = |_: &InputSpec, _: &FlowDef| Err(Refuse::new("odd_frame_width"));
         let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
-        let mut inputs = InputChanges::new(vec![spec("picky")]);
+        let mut inputs = InputChanges::new(vec![spec("picky")], tick());
         let mut at = |k, own: Option<&String>| {
             let refusals = inputs.at(
                 &observed,
@@ -760,7 +813,17 @@ mod tests {
             );
             (refusals, changes(&mut inputs))
         };
-        let judged = |d: &str| judge(&spec("picky"), digest(d), Some(d), None, &[], |_| Ok(()));
+        let judged = |d: &str| {
+            judge(
+                &spec("picky"),
+                tick(),
+                digest(d),
+                Some(d),
+                None,
+                &[],
+                |_| Ok(()),
+            )
+        };
         let absent = |from, d: &str| Change {
             from,
             input: 0,
@@ -901,7 +964,7 @@ mod tests {
                 apply_ns,
             });
         }
-        let mut inputs = InputChanges::new(vec![spec("in")]).replay();
+        let mut inputs = InputChanges::new(vec![spec("in")], tick()).replay();
         let fit = Fit {
             m: 10 * MS,
             ..Fit::default()
@@ -943,7 +1006,7 @@ mod tests {
                 apply_ns,
             });
         }
-        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
         let mut at = |k, start, m| {
             let fit = Fit {
                 m,
@@ -954,7 +1017,9 @@ mod tests {
             assert_eq!(refusals, []);
             changes(&mut inputs)
         };
-        let judged = judge(&spec("in"), digest(&d), Some(&d), None, &[], |_| Ok(()));
+        let judged = judge(&spec("in"), tick(), digest(&d), Some(&d), None, &[], |_| {
+            Ok(())
+        });
         let change = |from, state, flow| Change {
             from,
             input: 0,

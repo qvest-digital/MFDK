@@ -200,9 +200,9 @@ reads at the domain's rate. An audio input reads at its flow's sample
 rate, which the lane reads from the flow each time it opens it, at start
 or when the flow appears or is created again, so a 48 kHz input on a
 50/1 domain reads 960 samples a tick. A rate at which a tick can hold no
-sample is refused. The opener sizes the input's silence for the rate,
-and the silence of an input that never opened a flow has no samples. An
-open the opener refuses is logged once per input and cause, as the
+sample is refused. The input's silence is sized for the sample rate of
+the flow the set committed last, whatever this replica opened, and has
+no samples before the set committed one. An open the opener refuses is logged once per input and cause, as the
 `input.unopened` event `input <port>: its flow is not opened: <field>
 is <found>, expected <expected>`, and the input stays filled. A constant fill, of
 an input or an output, is the content `Component::constant` gives the

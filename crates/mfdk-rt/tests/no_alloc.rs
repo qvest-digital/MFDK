@@ -86,7 +86,8 @@ fn taking_params_frees_nothing() {
         state: InputState::Absent,
         flow: Some(Flow::Judged {
             digest: 1,
-            black: vec![0; 8],
+            rate: None,
+            fill: vec![0; 8],
         }),
         route: None,
     };

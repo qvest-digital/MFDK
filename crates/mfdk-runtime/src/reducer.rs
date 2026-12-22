@@ -309,6 +309,7 @@ where
         math: &'a (dyn IndexMath + Sync),
         (feeder, applied): (Feeder<F::Params>, Producer<Applied>),
     ) -> Result<Self, Exit> {
+        let tick = (at.2, at.3);
         let mut reducer = Reducer {
             reduction: Reduction::new(config, at, math),
             resets: 0,
@@ -321,7 +322,7 @@ where
             applied,
             told: None,
             fingerprint: 0,
-            inputs: InputChanges::new(Vec::new()),
+            inputs: InputChanges::new(Vec::new(), tick),
             outputs: Vec::new(),
             margin: (None, None),
             plans: None,

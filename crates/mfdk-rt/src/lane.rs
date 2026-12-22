@@ -13,18 +13,20 @@
 //!
 //! Each input also has the state the set committed for it, which the
 //! reducer hands over with the params ([`crate::params::Change`]). An
-//! input the set took down or whose flow it refused is not read: `process`
-//! gets its declared fill as content, or `Missing` for fill none, and the
-//! tick is not degraded. A black fill renders the definition of the flow
-//! the set committed last for the input, never of one this replica opened,
-//! which its peers may not have. Once the set committed a flow, a read of
-//! a flow with another digest fails; a read without a reader fails as any failed read
+//! input the set took down or whose flow it refused is not read:
+//! `process` gets its declared fill as content, or `Missing` for fill
+//! none, and the tick is not degraded. A black fill renders the
+//! definition of the flow the set committed last for the input, never of
+//! one this replica opened, which its peers may not have, and a silence
+//! has the samples a tick of that flow holds, none before the set
+//! committed one. Once the set committed a flow, a read of a flow with
+//! another digest fails; a read without a reader fails as any failed read
 //! does. A read that cannot hand over what its peers do fails apart from
 //! other failed reads in the tick's digest, so the tick never commits
 //! through with peers that read the set's flow: a read of another flow, a
 //! repeat of one in any state, any read of a flow this replica cannot
-//! judge, and a black fill with nothing to render. Such a read's repeat or
-//! black fill is an empty grain on every replica.
+//! judge, and a black fill with nothing to render. Such a read's repeat
+//! or black fill is an empty grain on every replica.
 //!
 //! A change can also route an input to another flow ([`Route`]): from its
 //! tick on the input reads that flow, with the reader the opener opened
@@ -256,8 +258,7 @@ pub struct InputSpec {
     pub floor: Option<u64>,
     /// What a failed read hands `process`. A repeat before the input's
     /// first good grain, and black before the set first committed a flow
-    /// for it, are an empty grain; silence before its flow first opened
-    /// has no samples.
+    /// for it, are an empty grain; silence before then has no samples.
     pub fill: Fill,
     /// A constant fill's content, the bytes the function gives at set-up;
     /// empty for any other fill.
@@ -291,6 +292,14 @@ fn samples_a_tick(domain: Rate, block: u64, rate: Rate) -> u64 {
     let n = u128::from(block) * wide(rate.numerator()) * wide(domain.denominator());
     let d = wide(rate.denominator()) * wide(domain.numerator());
     u64::try_from(n / d).unwrap_or(u64::MAX)
+}
+
+/// The zeros of a channel's silence: the most samples of `rate` a tick of
+/// `block` indices at `domain` holds.
+pub(crate) fn zeros((domain, block): (Rate, u64), rate: Rate) -> Vec<u8> {
+    let most = samples_a_tick(domain, block, rate).saturating_add(1);
+    let samples = usize::try_from(most).unwrap_or(usize::MAX);
+    vec![0; samples.saturating_mul(SAMPLE_BYTES)]
 }
 
 /// The rate a continuous input reads the flow of definition `def` at: its
@@ -361,8 +370,8 @@ enum Got {
     /// Failed apart from the set's other replicas: a read of another flow
     /// than the set's, a repeat of one whatever the input's state, any
     /// read of a flow this replica cannot judge, or a black fill with
-    /// nothing to render. A repeat or black fill hands an empty grain,
-    /// whatever grain the replica holds.
+    /// nothing to render. A repeat or black fill hands an empty grain and
+    /// a silence no samples, whatever the replica holds.
     Alien,
     /// Not read: the set took the input down or refused its flow.
     Committed,
@@ -399,6 +408,8 @@ impl SetFlow {
 
 /// A fill view of an audio input: zeros on every channel.
 struct Silence {
+    /// Room for the most samples of the committed flow a tick holds; empty
+    /// before the set committed one.
     zeros: Vec<u8>,
     channels: usize,
     bytes: Cell<usize>,
@@ -446,6 +457,8 @@ pub(crate) struct Input<'d, 'l> {
     own: Option<u64>,
     /// The flow the set committed.
     flow: SetFlow,
+    /// The sample rate of an audio input's committed flow.
+    committed_rate: Option<Rate>,
     /// A request to the opener is unanswered.
     asked: bool,
     /// No request goes to the opener before this instant.
@@ -456,8 +469,9 @@ pub(crate) struct Input<'d, 'l> {
     /// on, oldest first: one can be waiting for its tick while the next
     /// is announced, so [`AHEAD`] at most.
     ahead: VecDeque<(u64, Opened<'d, 'l>)>,
-    /// A change routed the input at the tick being computed.
-    routed: bool,
+    /// A change at the tick being computed routed the input or gave it
+    /// another sample rate, so its head is polled again.
+    repoll: bool,
 }
 
 // SAFETY: the cells are touched only by the thread that runs the lane's
@@ -501,12 +515,21 @@ impl<'d, 'l> Input<'d, 'l> {
             state: InputState::Live,
             own: None,
             flow: SetFlow::Open,
+            committed_rate: None,
             asked: false,
             next_ask: 0,
             at: 0,
             ahead: VecDeque::with_capacity(AHEAD),
-            routed: false,
+            repoll: false,
         }
+    }
+
+    /// The rate a tick's indices of the input are taken at: that of the
+    /// committed flow, which sizes the silence alike on every replica, else
+    /// of the flow this replica opened. An input that opened a flow of
+    /// another rate than the committed one does not read it.
+    fn rate(&self) -> Rate {
+        self.committed_rate.unwrap_or(self.spec.rate)
     }
 
     fn prepare_view(&mut self, range: Range<u64>) {
@@ -545,14 +568,12 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 
     /// Takes the flow `opened` at `now`, read at its rate with the held
-    /// slot and silence its fill needs, and returns the slot and the
-    /// silence that go back.
-    fn attach(&mut self, opened: Opened<'d, 'l>, now: u64) -> [Vec<u8>; 2] {
+    /// slot its fill needs, and returns the slot that goes back.
+    fn attach(&mut self, opened: Opened<'d, 'l>, now: u64) -> Vec<u8> {
         let Opened {
             reader,
             inode,
             held: slot,
-            zeros,
             own,
             rate,
             ..
@@ -563,12 +584,7 @@ impl<'d, 'l> Input<'d, 'l> {
         self.own = Some(own);
         self.spec.rate = rate;
         self.watch = (u64::MAX, now);
-        let zeros = if self.spec.fill == Fill::Silence {
-            std::mem::replace(&mut self.silence.zeros, zeros)
-        } else {
-            zeros
-        };
-        [self.take_slot(slot), zeros]
+        self.take_slot(slot)
     }
 
     /// Takes the held slot of a flow just opened, and returns the slot
@@ -642,6 +658,9 @@ impl<'d, 'l> Input<'d, 'l> {
         };
         if matches!(got, Got::Failed | Got::Committed) && self.spec.fill == Fill::Repeat {
             self.hold();
+        }
+        if matches!(got, Got::Alien) {
+            self.silence.bytes.set(0);
         }
         self.got.set(got);
         got
@@ -723,7 +742,8 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 
     /// Takes the input's committed state and flow from `change`. A
-    /// committed flow's black grain replaces a black fill's held slot; a
+    /// committed flow's fill replaces a black fill's held slot or the
+    /// silence; a
     /// route replaces the flow id and takes the old flow's reader out.
     /// Returns what goes back: a grain no input renders, the reader and the
     /// flow id.
@@ -732,7 +752,7 @@ impl<'d, 'l> Input<'d, 'l> {
         let (reader, flow) = match change.route {
             None => (None, None),
             Some(Route { at, flow }) => {
-                (self.at, self.routed, self.next_ask) = (at, true, 0);
+                (self.at, self.repoll, self.next_ask) = (at, true, 0);
                 let old = std::mem::replace(&mut self.spec.flow, flow.unwrap_or_default());
                 (self.detach().map(Spent::Reader), Some(Spent::Flow(old)))
             }
@@ -740,17 +760,20 @@ impl<'d, 'l> Input<'d, 'l> {
         let grain = match change.flow {
             None => Vec::new(),
             Some(Flow::Unjudged) => {
-                self.flow = SetFlow::Unjudged;
+                (self.flow, self.committed_rate) = (SetFlow::Unjudged, None);
                 Vec::new()
             }
-            Some(Flow::Judged { digest, black }) => {
-                self.flow = SetFlow::Digest(digest);
-                if self.spec.fill == Fill::Black {
-                    self.held_len.set(black.len());
-                    self.held_index.set(None);
-                    std::mem::replace(self.held.get_mut(), black)
-                } else {
-                    black
+            Some(Flow::Judged { digest, rate, fill }) => {
+                self.repoll |= rate != self.committed_rate;
+                (self.flow, self.committed_rate) = (SetFlow::Digest(digest), rate);
+                match self.spec.fill {
+                    Fill::Black => {
+                        self.held_len.set(fill.len());
+                        self.held_index.set(None);
+                        std::mem::replace(self.held.get_mut(), fill)
+                    }
+                    Fill::Silence => std::mem::replace(&mut self.silence.zeros, fill),
+                    _ => fill,
                 }
             }
         };
@@ -769,13 +792,14 @@ impl<'d, 'l> Input<'d, 'l> {
         rate: Rate,
         range: Range<u64>,
     ) -> Option<Result<u64, Failure>> {
+        let read_at = self.rate();
         let spec = &self.spec;
         let discrete = spec.format.discrete();
         self.prepare_view(input_range(
             math,
             rate,
             range,
-            spec.rate,
+            read_at,
             discrete,
             spec.offset,
         ));
@@ -797,7 +821,7 @@ impl<'d, 'l> Input<'d, 'l> {
 
 /// Takes the input changes in force at tick `k` from `params`, once they
 /// cover it. A committed flow's black grain replaces a black fill's held
-/// slot, and a route its flow id and reader; what they replace, a grain no
+/// slot and its zeros the silence, and a route its flow id and reader; what they replace, a grain no
 /// input renders, and what a change for an input the lane does not have
 /// holds, go back to the opener.
 fn take_changes<'d, 'l, P>(
@@ -811,7 +835,7 @@ fn take_changes<'d, 'l, P>(
             Some(input) => input.take_change(change),
             None => {
                 let grain = match change.flow {
-                    Some(Flow::Judged { black, .. }) => Some(Spent::Slot(black)),
+                    Some(Flow::Judged { fill, .. }) => Some(Spent::Slot(fill)),
                     _ => None,
                 };
                 let flow = change.route.and_then(|r| r.flow).map(Spent::Flow);
@@ -858,9 +882,6 @@ pub(crate) struct Opened<'d, 'l> {
     /// The held slot a repeat needs over it, room for one grain; nothing
     /// for any other fill.
     held: Vec<u8>,
-    /// A silence fill's zeros, room for the most samples of the flow's
-    /// rate a tick holds; nothing for any other fill.
-    zeros: Vec<u8>,
     /// The digest of its definition.
     own: u64,
     /// The rate the input reads it at.
@@ -910,9 +931,8 @@ pub fn reader<'d, 'l>(
 
 /// Opens `spec`'s flow, whose data file has `inode`, off RT, for a domain
 /// at `rate` with ticks of `block` indices, refusing what [`reader`]
-/// refuses. The held slot and the silence are written once and locked,
-/// being allocated after the memory lock; a lock refused is counted in
-/// `unlocked`.
+/// refuses. The held slot is written once and locked, being allocated
+/// after the memory lock; a lock refused is counted in `unlocked`.
 #[expect(clippy::disallowed_methods, reason = "a reader is opened off RT")]
 pub(crate) fn open<'d, 'l>(
     domain: &'d Domain<'l>,
@@ -927,22 +947,8 @@ pub(crate) fn open<'d, 'l>(
         Fill::Repeat if spec.format.discrete() => vec![0; reader.slot() as usize],
         _ => Vec::new(),
     };
-    let mut zeros = match spec.fill {
-        Fill::Silence => {
-            let most = samples_a_tick(rate, block, at).saturating_add(1);
-            vec![
-                0;
-                usize::try_from(most)
-                    .unwrap_or(usize::MAX)
-                    .saturating_mul(SAMPLE_BYTES)
-            ]
-        }
-        _ => Vec::new(),
-    };
-    for buf in [&mut held, &mut zeros] {
-        if !crate::setup::prefault_and_lock(buf) {
-            unlocked.fetch_add(1, Ordering::Relaxed);
-        }
+    if !crate::setup::prefault_and_lock(&mut held) {
+        unlocked.fetch_add(1, Ordering::Relaxed);
     }
     let page = crate::fault::page_size();
     reader.history(|bytes| {
@@ -954,7 +960,6 @@ pub(crate) fn open<'d, 'l>(
         reader,
         inode,
         held,
-        zeros,
         own: digest(&def),
         rate: at,
         margin: spec.margin(at),
@@ -1693,7 +1698,7 @@ impl crate::replay::History for Replayed<'_, '_, '_, '_> {
         let i = change.input;
         if let Some(input) = self.inputs.0.get_mut(i) {
             input.take_change(change);
-            if std::mem::take(&mut input.routed) {
+            if std::mem::take(&mut input.repoll) {
                 // Its digest is known before the tick's reads.
                 self.open(i);
             }
@@ -2123,10 +2128,9 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     fn attach(&mut self, i: usize, opened: Opened<'d, 'l>, now: u64) {
         let need = opened.margin;
         let continuous = !self.inputs[i].spec.format.discrete();
-        for spent in self.inputs[i].attach(opened, now) {
-            if spent.capacity() > 0 {
-                self.links.hand_back(Spent::Slot(spent));
-            }
+        let spent = self.inputs[i].attach(opened, now);
+        if spent.capacity() > 0 {
+            self.links.hand_back(Spent::Slot(spent));
         }
         let singleton = continuous && self.schedule.profile() == Profile::Singleton;
         if singleton && need > self.schedule.margin_ceiling() {
@@ -2223,13 +2227,12 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// before the memory lock, so their first use on the tick thread takes
     /// no page fault: each input's constant, each output's scratch slots,
     /// fill grain and audio hold ring, and the slots of the ticks the
-    /// runtime withholds. `open` writes the held slot and silence of an
-    /// input it opens, and maps its readable history.
+    /// runtime withholds. `open` writes the held slot of an input it
+    /// opens, and maps its readable history.
     pub fn prefault(&mut self) {
         use crate::setup::prefault;
         for input in &mut self.inputs {
             prefault(input.held.get_mut());
-            prefault(&mut input.silence.zeros);
         }
         for output in self.outputs.iter() {
             // SAFETY: no thread runs the lane yet: `&mut self` is its only
@@ -2288,13 +2291,14 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
 
     /// Takes the input states and flows in force at tick `k`, once its
     /// params cover it. An input routed there takes the reader opened ahead
-    /// for the route, and its head is polled again, as [`Lane::prepare`]
-    /// polled the flow before.
+    /// for the route. Its head is polled again, as [`Lane::prepare`] polled
+    /// the flow before, and so is that of one whose committed flow has
+    /// another sample rate, whose silence is of that rate from this tick on.
     pub(crate) fn commit_inputs(&mut self, k: u64) {
         take_changes(&mut self.params, &mut self.inputs, &mut self.links, k);
         for i in 0..self.inputs.len() {
             let input = &mut self.inputs[i];
-            if !std::mem::take(&mut input.routed) {
+            if !std::mem::take(&mut input.repoll) {
                 continue;
             }
             while input.ahead.front().is_some_and(|(at, _)| *at < input.at) {
@@ -3429,6 +3433,58 @@ mod tests {
         assert_eq!(after(Some(0x10), None), after(None, Some(0x20)));
     }
 
+    // Two replicas hand `process` one silence under one digest, whether
+    // each opened a flow of the input, of whichever rate, or none, as one
+    // that started while the input was closed. It has the samples of the
+    // committed flow, and none before the set committed one, or where the
+    // read fails apart.
+    #[test]
+    fn a_silence_has_the_length_of_the_committed_flow() {
+        let hz = |n| Rate::new(n, 1).unwrap();
+        let samples = |opened: Option<i64>, flow: Option<Flow>, state| {
+            let mut input = committed(Format::Audio, false, Fill::Silence, vec![], |_| {
+                InputState::Live
+            });
+            input.silence.zeros = vec![];
+            input.spec.rate = opened.map_or(hz(50), hz);
+            input.own = opened.map(|n| n as u64);
+            input.take_change(Change {
+                from: 1,
+                input: 0,
+                state,
+                flow,
+                route: None,
+            });
+            input.poll(&mfdk_time::Harness, hz(50), 100..101);
+            let samples = match input.samples() {
+                Read::Ready(v) | Read::Filled(v) => v.channel(1)[0].len() / SAMPLE_BYTES,
+                Read::Missing => panic!("a silence has a view"),
+            };
+            (samples, failed_digest(std::slice::from_ref(&input)))
+        };
+        let judged = |n: i64| {
+            Some(Flow::Judged {
+                digest: n as u64,
+                rate: Some(hz(n)),
+                fill: zeros((hz(50), 1), hz(n)),
+            })
+        };
+        let (live, filled) = (InputState::Live, InputState::Filled(Fill::Silence));
+        for opened in [None, Some(48_000), Some(96_000)] {
+            assert_eq!(samples(opened, judged(48_000), filled), (960, 0));
+            assert_eq!(samples(opened, None, filled), (0, 0));
+            assert_eq!(samples(opened, None, live).0, 0);
+            assert_eq!(samples(opened, Some(Flow::Unjudged), filled).0, 0);
+        }
+        let failed = samples(None, judged(48_000), live);
+        assert_eq!(failed.0, 960);
+        assert_eq!(samples(Some(48_000), judged(48_000), live), failed);
+        let apart = samples(Some(96_000), judged(48_000), live);
+        assert_eq!(apart.0, 0);
+        assert_ne!(apart.1, failed.1);
+        assert_eq!(samples(None, Some(Flow::Unjudged), live), apart);
+    }
+
     // A repeat fill's held grain is a grain of the flow the input read.
     // Once the opener detached that flow, the peers hold the set's flow's
     // grain, so the detach forgets the held one: the read fails as theirs
@@ -3474,7 +3530,13 @@ mod tests {
             committed(Format::Video, false, Fill::Empty, vec![], live),
         ];
         let (mut feeder, mut taker) = crate::params::feed::<()>();
-        let judged = |black| Some(Flow::Judged { digest: 5, black });
+        let judged = |fill| {
+            Some(Flow::Judged {
+                digest: 5,
+                rate: None,
+                fill,
+            })
+        };
         for (from, input, flow) in [
             (1, 0, judged(vec![0x20; 16])),
             (1, 1, judged(vec![])),

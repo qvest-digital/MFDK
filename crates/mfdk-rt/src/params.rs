@@ -24,6 +24,7 @@ use std::mem;
 use std::sync::{Arc, OnceLock};
 
 use mfdk_describe::tick::InputState;
+use mfdk_time::Rate;
 
 use crate::ring::{Consumer, Producer, ring};
 use crate::sync::{AtomicU64, Ordering, Padded};
@@ -91,9 +92,16 @@ pub struct Margin {
 pub enum Flow {
     /// This replica holds a definition of the committed digest: its own
     /// flow's, or the one the entry carries. A read of a flow of another
-    /// digest is not the set's. `black` is the black grain a black fill
-    /// renders from that definition, empty for any other fill.
-    Judged { digest: u64, black: Vec<u8> },
+    /// digest is not the set's.
+    Judged {
+        digest: u64,
+        /// The definition's sample rate, for an audio input.
+        rate: Option<Rate>,
+        /// The black grain a black fill renders from the definition, or a
+        /// channel's zeros for the longest tick at its rate for a silence;
+        /// empty for any other fill.
+        fill: Vec<u8>,
+    },
     /// This replica holds no definition of the committed digest, so it
     /// cannot tell the input's state: no read of the input is the set's.
     Unjudged,
@@ -223,7 +231,7 @@ pub struct Taker<P> {
     /// The announced routes, until the lane hands them to its opener.
     pub(crate) routes: Option<Consumer<(usize, Route)>>,
     returns: Producer<Box<P>>,
-    /// The locks of a change's grain refused; the lane counts its own
+    /// The locks of a change's fill refused; the lane counts its own
     /// buffers' here too.
     pub(crate) unlocked: Arc<std::sync::atomic::AtomicU64>,
     shared: Arc<Shared>,
@@ -281,7 +289,7 @@ impl<P> Feeder<P> {
     }
 
     /// Pushes `change`, before the params cover its first tick. Changes
-    /// are pushed in tick order. The grain it carries is written once and
+    /// are pushed in tick order. The fill it carries is written once and
     /// locked, as the tick thread hands it to `process`; a lock refused is
     /// counted.
     pub fn change(&mut self, mut change: Change) -> Result<(), Unpushed> {
@@ -289,8 +297,8 @@ impl<P> Feeder<P> {
         if change.from < self.shared.covered.0.load(Ordering::Relaxed) {
             return Err(Unpushed::Covered(change));
         }
-        if let Some(Flow::Judged { black, .. }) = &mut change.flow
-            && !crate::setup::prefault_and_lock(black)
+        if let Some(Flow::Judged { fill, .. }) = &mut change.flow
+            && !crate::setup::prefault_and_lock(fill)
         {
             self.unlocked.fetch_add(1, Ordering::Relaxed);
         }
@@ -444,6 +452,46 @@ mod tests {
         feeder.cover(9);
         assert!(!feeder.enable(1, 8, false));
         assert!(!feeder.enable(2, 9, false), "no such output");
+    }
+
+    // The tick thread reads a fill that came with a change, so its pages
+    // are mapped before the change is pushed, not at that tick.
+    #[test]
+    fn a_changes_fill_is_in_memory_before_its_tick() {
+        const LEN: usize = 8 << 20;
+        let resident = |fill: &[u8]| {
+            // SAFETY: sysconf takes a name and touches no memory.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let from = fill.as_ptr().addr().next_multiple_of(page) - fill.as_ptr().addr();
+            let len = (fill.len() - from) / page * page;
+            let mut pages = vec![0u8; len / page];
+            let start = fill[from..].as_ptr().cast_mut().cast();
+            // SAFETY: the range is mapped, as `fill`'s, and `pages` has a
+            // byte for each of its pages.
+            let r = unsafe { libc::mincore(start, len, pages.as_mut_ptr().cast()) };
+            assert_eq!(r, 0);
+            pages.iter().filter(|p| **p & 1 == 1).count() * 100 / pages.len()
+        };
+        let fill = vec![0; LEN];
+        assert!(resident(&fill) < 100, "mapped by its allocation");
+        let (mut tx, mut rx) = feed::<u32>();
+        let change = Change {
+            from: 1,
+            input: 0,
+            state: InputState::Live,
+            flow: Some(Flow::Judged {
+                digest: 1,
+                rate: None,
+                fill,
+            }),
+            route: None,
+        };
+        assert!(tx.change(change).is_ok());
+        tx.cover(2);
+        let Some(Flow::Judged { fill, .. }) = rx.change(1).unwrap().flow else {
+            panic!("the change carries its flow");
+        };
+        assert_eq!(resident(&fill), 100);
     }
 
     fn slot(from: u64, value: u32) -> Slot<u32> {

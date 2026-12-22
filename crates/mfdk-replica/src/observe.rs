@@ -1015,7 +1015,9 @@ impl Observed {
     ///   leader's definition of an input when its own flow has the digest
     ///   asked for; without it the entry carries the digest alone. A flow
     ///   of the same digest is entered again when `own` gives one of
-    ///   another id than the one in force, whose write lateness can differ.
+    ///   another id than the one in force, whose write lateness can differ,
+    ///   or the one in force has none: a replica that starts while the
+    ///   input is closed has the fill from the entry alone.
     ///
     /// Each engine votes once per input: records of one engine that name
     /// two flows count for neither. A value scheduled past `apply_ns` is
@@ -1060,8 +1062,8 @@ impl Observed {
             let changed = |d: &u64| {
                 last.is_none_or(|f| {
                     f.digest != *d
-                        || (f.definition.as_deref()).is_some_and(|old| {
-                            own(input, *d).is_some_and(|new| other_id(old, &new))
+                        || own(input, *d).is_some_and(|new| {
+                            (f.definition.as_deref()).is_none_or(|old| other_id(old, &new))
                         })
                 })
             };
@@ -2010,7 +2012,8 @@ mod tests {
 
     // The leader reading another flow than the majority's enters the
     // majority's digest alone. Once committed, the same values enter
-    // nothing; a new majority flow enters again.
+    // nothing until the leader has the flow's definition, which enters
+    // once; a new majority flow enters again.
     #[test]
     fn an_input_observation_enters_only_a_change() {
         let records = [(1, record(1, 140 * MS, 7)), (2, record(1, 140 * MS, 7))];
@@ -2021,9 +2024,14 @@ mod tests {
             o.apply(e);
         }
         assert!(o.input_entries(&records, 3, |_, _| None, 10).is_empty());
+        let own = |_, _| Some("seven".to_owned());
+        let entries = o.input_entries(&records, 3, own, 10);
+        assert_eq!(entries, [flow(1, 7, Some("seven"), 10)]);
+        o.apply(&entries[0]);
+        assert!(o.input_entries(&records, 3, own, 11).is_empty());
         let moved = [(1, record(1, 140 * MS, 8)), (2, record(1, 140 * MS, 8))];
-        let entries = o.input_entries(&moved, 3, |_, _| None, 10);
-        assert_eq!(entries, [flow(1, 8, None, 10)]);
+        let entries = o.input_entries(&moved, 3, |_, _| None, 11);
+        assert_eq!(entries, [flow(1, 8, None, 11)]);
     }
 
     // One engine votes once per input: two records of flow 7 from engine
