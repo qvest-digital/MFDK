@@ -274,6 +274,9 @@ pub struct Contact {
     /// The (apply point, log index) keys whose ticks the reducer may have
     /// read before a lowering took effect there, and the guard until then.
     lowered: Vec<(std::ops::Range<(u64, u64)>, u64)>,
+    /// The latest start of a tick the reducer may have read before this
+    /// voter installed a snapshot.
+    read_before_install: Option<u64>,
     config: Config,
     learners: Ids,
     /// How the newest configuration names each addressee's slot, by the
@@ -432,6 +435,7 @@ impl Contact {
             },
             timings,
             lowered: Vec::new(),
+            read_before_install: None,
             config: Config::default(),
             learners: Ids::new(),
             names: Fixed::new(),
@@ -1842,7 +1846,7 @@ impl Contact {
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
         match change {
             Change::Truncated(from) => self.truncated(from),
-            Change::Installed(last) => self.installed(last),
+            Change::Installed(last) => self.installed(last, now),
             Change::Saved(last) => {
                 self.snapshot_index = Some(last.index);
                 // The snapshot a restart begins on: its entries are
@@ -2108,10 +2112,13 @@ impl Contact {
     /// or overwritten. None stays awaited or unresolved, so none degrades
     /// a tick from then on; what still applies is the snapshot's pending
     /// set. This voter never stored some of them, so it lists none: it
-    /// tells a voter that has not reported them committed up to where
-    /// entries are left out, and that voter withholds until its log holds
-    /// them. The snapshot replaces the function state, so a voter that
-    /// diverged no longer is; it stays withdrawn until it resumes.
+    /// tells a voter that has not reported them committed up to where entries
+    /// are left out, and that voter withholds until its log holds them. The ticks its reducer read
+    /// before, up to the apply guard past `now`, lack what the snapshot
+    /// brought, and nothing unresolved is left to say so: it withholds
+    /// them all ([`Contact::outdated`]). The snapshot replaces the function
+    /// state, so a voter that diverged no longer is; it stays withdrawn
+    /// until it resumes.
     ///
     /// Three things this relies on the caller for:
     /// - a snapshot carries no signal state, so a function that keeps one
@@ -2122,10 +2129,14 @@ impl Contact {
     ///   under the old state, and its hash would diverge the voter again;
     ///   the shadow bound may still lie before the install, so the caller
     ///   records no such unit ([`Contact::record_unit`]);
-    /// - the caller puts the voter in shadow ([`Contact::set_shadow`]): a
-    ///   naming the snapshot carries reaches the core through
-    ///   [`Contact::restore`], which sets none.
-    pub fn installed(&mut self, last: LogId<NodeId>) {
+    /// - a caller whose voter computed nothing yet puts it in shadow
+    ///   ([`Contact::set_shadow`]): a naming the snapshot carries reaches
+    ///   the core through [`Contact::restore`], which sets none. A voter
+    ///   that runs on needs none: the ticks withheld here withdraw it.
+    pub fn installed(&mut self, last: LogId<NodeId>, now: u64) {
+        let guard = self.largest_from(now).guard();
+        let lowered = self.lowered.iter().map(|(keys, _)| keys.end.0);
+        self.read_before_install = lowered.chain([now.saturating_add(guard)]).max();
         self.known.retain(|k| k.log_id.index > last.index);
         self.settled.retain(|k| k.log_id.index > last.index);
         self.unlisted_through = self.unlisted_through.max(Some(last));
@@ -2133,6 +2144,19 @@ impl Contact {
             .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.note_commit(last);
         self.undiverge();
+    }
+
+    /// Whether the reducer may have read a tick that starts at `start`
+    /// before this voter installed its last snapshot.
+    pub fn outdated(&self, start: u64) -> bool {
+        self.read_before_install.is_some_and(|r| start <= r)
+    }
+
+    /// Whether a tick that starts at `start` was read with every entry the
+    /// log gives it, as far as is known at `now`: after the last install,
+    /// and with none unresolved.
+    pub fn read_whole(&self, start: u64, now: u64) -> bool {
+        !self.outdated(start) && self.unresolved_digest(start, now) == 0
     }
 
     /// This engine took a signal state replayed to the set's state and

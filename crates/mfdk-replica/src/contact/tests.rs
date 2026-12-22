@@ -2615,7 +2615,7 @@ fn every_way_out_of_shadow_drops_the_awaited_units() {
     let exits: [fn(&mut Contact); 4] = [
         Contact::resume,
         Contact::diverge,
-        |c| c.installed(id(1, 9)),
+        |c| c.installed(id(1, 9), 0),
         |c| c.set_shadow(false),
     ];
     for (exit, name) in exits
@@ -3044,7 +3044,7 @@ fn a_restore_after_a_late_commit_keeps_the_order_late() {
 fn installing_a_snapshot_ends_a_divergence() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.diverge();
-    c.installed(id(1, 9));
+    c.installed(id(1, 9), 0);
     assert!(!c.diverged());
     assert_eq!(c.withdrawn(), Some(0));
     c.resume();

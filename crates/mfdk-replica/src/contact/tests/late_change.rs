@@ -1,6 +1,5 @@
-//! A change of timing some voters learn late, against a model of what each
-//! voter's reducer reads. No two voters may commit a tick with different
-//! content.
+//! A change of timing some voters learn late, and a snapshot a voter
+//! installs late. No two voters may commit a tick with different content.
 
 use std::vec::Vec;
 
@@ -76,6 +75,78 @@ fn a_lowering_decided_past_an_entrys_old_deadline_leaves_it_there() {
         }
     }
     assert_eq!([0, 1, 2].map(|i| commits(&done[i])), [true, false, true]);
+}
+
+// 2 runs on and installs a snapshot after its reducer read the tick,
+// without entry 9. The snapshot covers 9, or it brings w down from 12 to 8
+// ms, which puts the deadline of 9 after the read, and 9 commits in between.
+// Either way nothing unresolved is left on 2, and 1 and 3 commit the tick
+// with 9: 2 withholds it. It read no tick from the next on.
+#[test]
+fn a_tick_read_before_an_install_is_withheld() {
+    for lowers in [false, true] {
+        let at = START + 2 * A;
+        let nine = id(1, 9);
+        let mut cs = mesh(3);
+        if lowers {
+            cs[1] = Contact::new(2, Role::Engine, w(12));
+            cs[1].set_config(config(&[&[1, 2, 3]]), &[]);
+        }
+        rounds(&mut cs, at - 90 * MS, at - 26 * MS, &[]);
+        let commit = |c: &mut Contact| c.committed(nine, at, None, at - 21 * MS);
+        if lowers {
+            cs[1].follow(Change::Installed(id(1, 8)), at - 23 * MS);
+            cs[1].restore(&crate::observe::Observed {
+                timing: vec![(START, T)],
+                ..Default::default()
+            });
+            cs.iter_mut().for_each(commit);
+            assert_eq!(held(&cs[1], nine), Some(Held::InTime));
+        } else {
+            commit(&mut cs[0]);
+            commit(&mut cs[2]);
+            rounds(&mut cs, at - 20 * MS, at - 14 * MS, &[]);
+            assert_eq!(held(&cs[1], nine), Some(Held::Unresolved));
+            cs[1].follow(Change::Installed(nine), at - 13 * MS);
+        }
+        assert_eq!(cs[1].unresolved_digest(at, at), 0);
+        assert!(cs[1].outdated(at) && !cs[1].outdated(at + 20 * MS));
+        assert!(!cs[1].read_whole(at, at) && cs[1].read_whole(at + 20 * MS, at));
+        let tick = Tick {
+            output: 0,
+            index: 0,
+            start: at,
+            end: at + 20 * MS,
+            due: at + 30 * MS,
+        };
+        let mut done = [None, None, None];
+        for now in (at - 12 * MS..at + 60 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+            for (c, d) in cs.iter_mut().zip(&mut done) {
+                if d.is_none() {
+                    let computed = computed(c, tick, now);
+                    *d = step(c, &computed, now);
+                }
+            }
+        }
+        assert_eq!([0, 1, 2].map(|i| commits(&done[i])), [true, false, true]);
+    }
+}
+
+// w falls from 12 to 8 ms, and the change is learned only after it applies:
+// the reducer has read under the old guard, 24 ms ahead. An install right
+// after withholds those ticks too, not only the 20 ms the new guard reads.
+#[test]
+fn an_install_after_a_lowering_withholds_what_the_old_guard_read() {
+    let mut c = Contact::new(2, Role::Engine, w(12));
+    c.set_config(config(&[&[1, 2, 3]]), &[]);
+    let (change, learned) = (START + A, START + A + MS);
+    c.committed(id(1, 7), change, Some(w(8)), learned);
+    c.follow(Change::Committed(&decided(8, 7)), learned);
+    assert_eq!(c.timing(learned + MS), w(8));
+    c.follow(Change::Installed(id(1, 8)), learned + MS);
+    assert!(c.outdated(learned + 24 * MS));
+    assert!(!c.outdated(learned + 24 * MS + 1));
 }
 
 // w rises from 8 to 20 ms, 1 ms ticks, 2 slow by 5.5 ms and late to learn

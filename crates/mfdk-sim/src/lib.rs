@@ -495,6 +495,7 @@ impl Sim<'_> {
             .collect();
         let (state, folded, next_tick) = (leader.state, leader.folded.clone(), leader.next_tick);
         let voter = &mut self.voters[v];
+        let now = voter.local(self.t);
         voter.log.retain(|&k, _| k > last.index);
         voter.log.extend(log);
         voter.committed = voter.committed.max(last.index);
@@ -507,7 +508,7 @@ impl Sim<'_> {
         voter.starting = false;
         voter.installing = self.t + len;
         voter.grain = None;
-        voter.contact.installed(last);
+        voter.contact.installed(last, now);
         voter.contact.set_shadow(true);
         if self.case.class3.is_some() {
             voter.signal = 0;

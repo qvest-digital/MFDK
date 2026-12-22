@@ -3164,6 +3164,39 @@ fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
     );
 }
 
+// As above, but the voter installs a snapshot first: the ticks its reducer
+// may have read before that lack what the snapshot brought, so none takes
+// it out of shadow. The first one read after does.
+#[test]
+fn an_unverified_shadow_voter_leaves_on_no_tick_read_before_an_install() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut tick = all_commit(&mut fences(&replicas), 0);
+    let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
+    let s = 2;
+    lanes[s].2.with(|c, now| {
+        c.set_shadow(true);
+        let last = c.last_committed().unwrap();
+        c.installed(last, now);
+    });
+    let grain = [0; DATA_BYTES];
+    let deadline = Instant::now() + STUCK;
+    let mut outdated = 0;
+    while lanes[s].2.with(|c, _| c.shadow()) {
+        assert!(Instant::now() < deadline, "the shadow voter never left");
+        // The tick starts within a second.
+        let before = (lanes[s].2).with(|c, now| c.outdated(now + 1_000_000_000));
+        assert!(!decide_computed(&mut lanes, tick, &grain, [0; 3]).0[s]);
+        if before {
+            outdated += 1;
+            assert!(lanes[s].2.with(|c, _| c.shadow()), "left on tick {tick}");
+        }
+        tick += 1;
+    }
+    assert!(outdated > 0, "no tick read before the install");
+}
+
 // A voter whose outputs are all L2 that withdrew outside shadow, as a
 // restarted engine does, has no hash to resume on either, and a naming
 // puts a ready peer first. It resumes once a tick it withheld completes a

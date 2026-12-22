@@ -168,6 +168,11 @@ The sender stops naming the entry once the addressee reports a commit index
 at or past it. The digest of a tick degraded so counts the addressee's own
 commit index, since two voters told so may lack different entries.
 
+A voter that installs a snapshot while it runs withholds every tick its
+reducer may have read before: those that start up to the old `w + 2g` past
+the install. What they lack is settled by the snapshot, so nothing
+unresolved would degrade them.
+
 A change of w or g in the log applies from its apply point, once the
 voter stores it and holds it in time. Each entry is judged under the
 timing in force at its own apply point and index; an entry after a
