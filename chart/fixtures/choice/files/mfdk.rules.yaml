@@ -179,9 +179,16 @@ groups:
         expr: max by (namespace, release, input) (mfdk_input_state{state="refused"}) == 1
         for: 1m
         labels: {severity: warning}
-      # An input whose flow is not read: it reads its fill.
+      # An input whose flow is not read: it reads its fill. While a start is
+      # held for its inputs, no tick runs; MfdkStartHeld covers a hold that
+      # lasts.
       - alert: MfdkInputLost
-        expr: max by (namespace, release, input) (mfdk_input_state{state="filled"}) == 1
+        expr: |
+          max by (namespace, release, input) (
+            mfdk_input_state{state="filled"} == 1
+            unless on (namespace, release, pod)
+            mfdk_replica_start_held{reason="inputs_pending"} == 1
+          )
         for: 1m
         labels: {severity: warning}
       # Only a set's leader updates the gauge, so a former leader's last
