@@ -296,13 +296,15 @@ entry keeps or builds it again as below. The leader logs each restamp,
 
 While the lane waits the start is held: `/status` carries `startHold`,
 naming each followed input still pending and why, `absent` with no
-flow read on this replica, `refused` with the reason, or `unentered`,
+flow on this replica, `refused` with the reason, or `unentered`,
 read here and passing but not entered, as when the leader cannot read
 it; `/delivering` reports each output `pending`; and
 `mfdk_replica_start_held{reason="inputs_pending"}` is 1. A refused flow
-is logged once as `input.refused`. A flow the reader refuses on open,
-above the frame cap or at another rate, is not read, so it shows as
-`absent`. The lifecycle reads `held`. A held process has started:
+is logged once as `input.refused`. One the reader refuses on open is
+among them, above the frame cap or at another rate, its reason the value
+found and the one expected. An input's `state` in `/status` and in
+`mfdk_input_state` is `refused` for a refused flow and `filled` for an
+absent one. The lifecycle reads `held`. A held process has started:
 `/startupz` answers 200, and `/livez` follows the supervisor's
 heartbeat, as no tick runs yet. It turns ready, so that an install
 completes while the lane waits, once the first start's 120 s have

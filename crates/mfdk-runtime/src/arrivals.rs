@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use mfdk_mxl::domain::{Domain, Error};
+use mfdk_mxl::domain::{Absent, Domain, Error};
 use mfdk_mxl::flow::digest;
 use mfdk_mxl::read::{Failure, Reader};
 use mfdk_replica::observe::LIVENESS_HOLD_NS;
@@ -84,6 +84,8 @@ pub fn observe(
 struct Watched<'d, 'l> {
     spec: InputSpec,
     open: Option<Open<'d, 'l>>,
+    /// Why the listed flow did not open, if it does not fit the input.
+    mismatch: Option<String>,
     /// When the flow is listed next.
     list_at: u64,
     /// The head at the last listing.
@@ -119,6 +121,9 @@ pub struct Seen {
     pub def: Option<String>,
     pub history_ns: u64,
     pub readable: bool,
+    /// Why the input's flow is there and not read, with what was found
+    /// and expected, such as its rate.
+    pub mismatch: Option<String>,
 }
 
 /// The heads of a replica's inputs, on one domain.
@@ -142,6 +147,7 @@ impl<'d, 'l> Arrivals<'d, 'l> {
             .map(|spec| Watched {
                 spec: spec.clone(),
                 open: None,
+                mismatch: None,
                 list_at: 0,
                 listed: None,
             })
@@ -211,9 +217,13 @@ impl Arrivals<'_, '_> {
                         def: Some(o.def.clone()),
                         history_ns: o.reader.depth().map_or(0, |d| span_ns(d, o.rate)),
                         readable: o.last.is_some_and(|t| now.saturating_sub(t) < window),
+                        mismatch: None,
                     }
                 }
-                None => Seen::default(),
+                None => Seen {
+                    mismatch: w.mismatch.clone(),
+                    ..Seen::default()
+                },
             })
             .collect()
     }
@@ -259,10 +269,16 @@ impl<'d, 'l> Watched<'d, 'l> {
         // The old reader goes first: the instance would return it for
         // the reopen.
         self.open = None;
+        self.mismatch = None;
         if inode == 0 {
             return;
         }
         self.open = reader(domain, &self.spec, rate, block)
+            .map_err(|absent| {
+                if let Absent::Mismatch(m) = absent {
+                    self.mismatch = Some(m.to_string());
+                }
+            })
             .ok()
             .map(|(reader, rate, def)| Open {
                 reader,
@@ -633,6 +649,7 @@ mod tests {
             def: Some(domain.flow_def(&flow.id).unwrap()),
             history_ns: depth * 100 * MS,
             readable: true,
+            mismatch: None,
         };
         assert_eq!(arrivals.seen(last), [seen.clone(), Seen::default()]);
         let held = last + 200 * MS - 1;
@@ -643,6 +660,33 @@ mod tests {
         };
         let after = last + 200 * MS;
         assert_eq!(arrivals.seen(after), [lapsed, Seen::default()]);
+    }
+
+    // A flow at another rate than its input is not read, and what the
+    // observer sees of it names both rates; once the flow is gone there is
+    // none to name.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_flow_at_another_rate_is_seen_with_both_rates() {
+        let libmxl = libmxl();
+        let dir = Dir::new("arrivals", "rates");
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let flow = def(0, Rate::new(25, 1).unwrap(), video());
+        let w = domain.grain_writer(&flow).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
+        let inputs = [spec(&flow, Format::Video)];
+        let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+        poll(&mut arrivals, math);
+        let seen = Seen {
+            mismatch: Some("grain_rate is 25/1, expected 50/1".into()),
+            ..Seen::default()
+        };
+        assert_eq!(arrivals.seen(math.now()), [seen]);
+        drop(w);
+        arrivals.inputs[0].list_at = 0;
+        poll(&mut arrivals, math);
+        assert_eq!(arrivals.seen(math.now()), [Seen::default()]);
     }
 
     // A partial head grain is read again only after a write. libmxl sets

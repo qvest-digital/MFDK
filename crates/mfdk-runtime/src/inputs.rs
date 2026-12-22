@@ -313,8 +313,8 @@ pub fn build_at<'o>(
 
 /// The followed inputs that hold the lane unbuilt, by the committed
 /// observations `observed`, each with why from what this replica `seen`:
-/// no flow read here, `absent`; its flow refused, `refused` with the
-/// `refusal` reason, logged once per input and flow in `told`; or read here
+/// no flow here, `absent`; its flow refused, `refused` with why it was not
+/// opened or the `refusal` reason, logged once per input and flow in `told`; or read here
 /// and taken, yet not committed with its definition, `unentered`, as when
 /// the leader cannot read it.
 pub fn pending(
@@ -330,11 +330,18 @@ pub fn pending(
     };
     let why = |&input: &u16| {
         let name = &inputs[usize::from(input)].name;
-        let Some(def) = seen.get(usize::from(input)).and_then(|s| s.def.as_deref()) else {
+        let seen = seen.get(usize::from(input));
+        let def = seen.and_then(|s| s.def.as_deref());
+        let mismatch = seen.and_then(|s| s.mismatch.as_deref());
+        let Some(told_of) = def.or(mismatch) else {
             return json!({"name": name, "cause": "absent"});
         };
-        let digest = mfdk_mxl::flow::digest(def);
-        let Some(reason) = refusal(input, digest, def) else {
+        let digest = mfdk_mxl::flow::digest(told_of);
+        let reason = match def {
+            Some(def) => refusal(input, digest, def),
+            None => mismatch.map(str::to_owned),
+        };
+        let Some(reason) = reason else {
             return json!({"name": name, "cause": "unentered"});
         };
         if !told.contains(&(input, digest)) {
@@ -362,11 +369,13 @@ mod tests {
 
     // A followed input holds the lane while it has no committed flow with
     // its definition, and the hold says why from what this replica reads:
-    // no flow, a refused one, logged once, or one the set has not entered.
+    // no flow, a refused one, logged once, one the set has not entered, or
+    // one not opened, with both rates.
     #[test]
     fn a_pending_followed_input_says_why_it_holds_the_lane() {
         use mfdk_replica::observe::Flow as Entered;
-        let inputs = ["in", "wide", "gone", "unread"].map(spec);
+        const RATES: &str = "grain_rate is 50/1, expected 25/1";
+        let inputs = ["in", "wide", "gone", "unread", "slow"].map(spec);
         let entered = |definition: Option<&str>| {
             let definition = definition.map(Into::into);
             vec![(
@@ -389,13 +398,17 @@ mod tests {
             seen(Some("wide")),
             seen(None),
             seen(Some("b")),
+            Seen {
+                mismatch: Some(RATES.into()),
+                ..Seen::default()
+            },
         ];
         let refusal = |_, _, d: &str| (d == "wide").then(|| "width".to_owned());
         let mut told = Vec::new();
         for _ in 0..2 {
             let held = pending(
                 &observed,
-                (&inputs, &[0, 1, 2, 3]),
+                (&inputs, &[0, 1, 2, 3, 4]),
                 &seen,
                 refusal,
                 &mut told,
@@ -404,10 +417,12 @@ mod tests {
                 json!({"name": "wide", "cause": "refused", "reason": "width"}),
                 json!({"name": "gone", "cause": "absent"}),
                 json!({"name": "unread", "cause": "unentered"}),
+                json!({"name": "slow", "cause": "refused", "reason": RATES}),
             ];
             assert_eq!(held, want);
         }
-        assert_eq!(told, [(1, digest("wide"))], "logged once");
+        let logged = [(1, digest("wide")), (4, digest(RATES))];
+        assert_eq!(told, logged, "logged once");
     }
 
     fn spec(name: &str) -> InputSpec {
