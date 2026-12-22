@@ -243,18 +243,20 @@ bound.
 
 ## The simulation
 
-`crates/mfdk-sim` runs the real contact core of each voter on one seeded
-clock and network, so every schedule replays exactly. Voter 0 leads the
-log, stamping entries at or above a floor that only grows, until a case
-scripts a leader change. By default a voter's clock counts as within g
-while its offset from true time is, so the cases cover clock offsets up
-to 2g between voters; a case can take the contact core's own clock
-verification instead, under which a voter off by more than g
-withholds. The cases also cover stalls
-of the contact, the log, the commit path or the whole process from below
-w to 2 s, a follower cut off from both the reports and the log while it
-still decides ticks, a new term that overwrites an entry on the old
-leader, raises of w and g at the floor, a witness, and a cut of one
-report link. Each voter decides its ticks with `withhold::step`, so the
-cases cover commit through as well. Each asserts that no two voters
-commit one tick with different content.
+`crates/mfdk-sim` runs the real contact core and command timeline of
+each voter, and the leader's real decisions, on one seeded clock and
+network, so every schedule replays exactly. Each engine reads a tick's
+content `w + 2g` before its start, as the runtime's reducer does. Voter
+0 leads the log, stamping entries at or above a floor that only grows,
+until a case scripts a leader change. By default a voter's clock counts
+as within g while its offset from true time is, so the cases cover clock
+offsets up to 2g between voters; a case can take the contact core's own
+clock verification instead, under which a voter off by more than g
+withholds. The cases also cover stalls of the contact, the log, the
+commit path or the whole process from below w to 2 s, a follower cut off
+from both the reports and the log while it still decides ticks, a new
+term that overwrites an entry on the old leader, raises of w and g at
+the floor, a witness, and a cut of one report link. Each voter decides
+its ticks with `withhold::step`, so the cases cover commit through as
+well. Each asserts that no two voters commit one tick with different
+content.
