@@ -6,6 +6,8 @@
 //! - [`accept`]: what a replica makes of an input's committed flow.
 //! - [`token`]: which thread writes an output's grain for a tick.
 //! - [`ring`]: the wait-free rings between control and RT threads.
+//! - [`latest`]: the ring a tick thread overwrites the oldest record of,
+//!   for values of which only the newest counts.
 //! - [`host`]: the signal state a step runs on, and the tick threads'
 //!   scheduling class.
 //! - [`setup`]: the process and thread steps for RT, each degrading
@@ -46,6 +48,7 @@ pub mod handoff;
 pub mod hard;
 pub mod host;
 pub mod lane;
+pub mod latest;
 #[cfg(mfdk_lint_probe)]
 pub mod lint_probe;
 pub mod opener;
