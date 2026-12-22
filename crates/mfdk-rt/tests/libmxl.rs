@@ -791,6 +791,25 @@ fn replicas_that_repeat_other_grains_differ_in_their_digests() {
     }
 }
 
+// A valid grain that holds no envelope fails its read, and the repeat still
+// hands the events of the last grain that held one.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_grain_without_an_envelope_leaves_the_repeated_events() {
+    let libmxl = libmxl();
+    let spec = InputSpec {
+        format: Format::Data,
+        events: true,
+        ..input(Fill::Repeat)
+    };
+    let grains = [(0, Some(1)), (1, Some(2)), (2, None), (8, Some(9))];
+    let start = Mxl::new(&libmxl).now();
+    let seen = over_an_outage(&libmxl, "no-envelope", start, &spec, &grains);
+    for (tick, want) in [(1, 2), (2, 2), (3, 2), (7, 2), (8, 9)] {
+        assert_eq!(seen[tick].1, Some(vec![want; 8]), "tick {tick}");
+    }
+}
+
 // An input is routed to another flow of the same format, whose reader the
 // opener opens ahead beside the one in use: the tick the route starts at
 // reads the new flow and none is missed or repeated. The route that names no

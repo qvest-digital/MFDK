@@ -639,15 +639,15 @@ impl<'d, 'l> Input<'d, 'l> {
                 // until `clear`, and references to them borrow `self`.
                 Ok(view) => {
                     let bytes: &'static [u8] = unsafe { std::mem::transmute(view.payload) };
-                    self.last_good.set(Some(self.range.start));
-                    if self.spec.events {
-                        match Envelope::read(bytes) {
-                            Ok(envelope) => Got::Events(envelope),
-                            Err(_) => Got::Failed,
-                        }
+                    let got = if self.spec.events {
+                        Envelope::read(bytes).map_or(Got::Failed, Got::Events)
                     } else {
                         Got::Grain(bytes)
+                    };
+                    if !matches!(got, Got::Failed) {
+                        self.last_good.set(Some(self.range.start));
                     }
+                    got
                 }
                 Err(_) => Got::Failed,
             },

@@ -204,14 +204,15 @@ after its due time. An input whose head has not reached the tick's index then ha
 it, whatever arrives later, and the slices of a discrete grain are
 judged when `process` reads it. A failed read hands `process` the
 input's fill: the last good grain, held in a slot of the flow's grain
-size, for `repeat`, an empty grain before the first; zeros for
-`silence`, as many as a tick of the committed flow holds; an empty grain or envelope for `empty`; the black grain of
-the input's committed flow for `black`, an empty grain before the set
-commits one; nothing for `none`. A singleton writes the same fills for a
-tick it withholds, `black` as the black grain of its output's flow.
-For `constant`, the function supplies bytes at set-up. See
-[fill rules](mxl-io.md#input-state-and-source) for the fills each kind of
-port takes and the content checks.
+size, for `repeat`, an empty grain before the first (an event grain
+without a valid envelope is not held); zeros for `silence`, as many as a
+tick of the committed flow holds; an empty grain or envelope for
+`empty`; the black grain of the input's committed flow for `black`, an
+empty grain before the set commits one; nothing for `none`. A singleton
+writes the same fills for a tick it withholds, `black` as the black
+grain of its output's flow. For `constant`, the function supplies bytes
+at set-up. See [fill rules](mxl-io.md#input-state-and-source) for the
+fills each kind of port takes and the content checks.
 
 A tick whose params do not cover it at its due time is queued
 withheld, and computed into scratch slots once they do, before any
