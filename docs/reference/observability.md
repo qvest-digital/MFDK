@@ -130,7 +130,7 @@ test imposes no separate limit on each input.
 | group | series |
 |---|---|
 | build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while the first read waits for an input's flow or a followed input holds the lane unbuilt (`inputs_pending`), from the recorded build until every output wrote its first tick (`lane_building`), while an output's ring bound is below the write-ahead (`ring_short`), or while a class-3 joiner is too slow to replay (`replay_too_slow`) |
-| process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
+| process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second; `mfdk_process_ring_shortfall_bytes`, what the output flows' files, their rings above all, need above the container's memory limit, taken once the lane is built: above 0 the process is killed for memory as it fills them; 0 where they fit or there is no limit. The chart sizes the limit [from the rings](chart.md) |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state, `mfdk_input_floor_source` by source; `mfdk_output_head_offset_ratio`, the clock less the end of the newest committed tick, in tick periods: it grows while the output withholds, is below 0 for one written ahead, and is NaN before the first commit and once another writer took the flow |
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
@@ -345,7 +345,7 @@ itself, so the scrape renames none.
 
 | file | content |
 |---|---|
-| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, a replica's store, the NMOS registration |
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, a replica's store, the NMOS registration, ring memory |
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 

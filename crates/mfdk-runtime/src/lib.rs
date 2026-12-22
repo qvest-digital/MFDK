@@ -1767,6 +1767,8 @@ where
         (None, Some(s)) => Some((s.commands.clone(), s.is12.clone())),
         (None, None) => None,
     };
+    let rings = sent.iter().map(|(_, def)| domain.flow_bytes(&def.id));
+    obs.rings(rings.sum(), mfdk_obs::cgroup::ROOT);
     let nmos = nmos_node(
         &booking,
         &sent,

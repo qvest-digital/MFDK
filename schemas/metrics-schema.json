@@ -70,6 +70,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_process_ring_shortfall_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "Bytes the files of the output flows, their rings above all, need above the container's memory limit, taken once the lane is built; 0 where they fit or there is no limit",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_rt_setup",
       "type": "gauge",
       "unit": "",

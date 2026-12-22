@@ -424,6 +424,28 @@
           "legendFormat": "posts {{outcome}}"
         }
       ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Ring memory above the limit",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 64
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_process_ring_shortfall_bytes{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
     }
   ]
 }

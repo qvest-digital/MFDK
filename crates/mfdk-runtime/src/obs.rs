@@ -289,6 +289,7 @@ pub struct Obs {
     setup_series: BTreeMap<String, OneOf>,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
+    ring_shortfall: Gauge,
     read_cgroup: Mutex<Option<Instant>>,
     function: String,
     events: Vec<(String, Vec<String>)>,
@@ -452,6 +453,7 @@ impl Obs {
             setup_series,
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
+            ring_shortfall: r.gauge("mfdk_process_ring_shortfall_bytes", &[]),
             read_cgroup: Mutex::default(),
             build: {
                 let mut build = json!({
@@ -980,6 +982,14 @@ impl Obs {
     /// write-ahead, so the lane does not start writing.
     pub fn ring_short(&self) {
         self.ring_short.set(1.0);
+    }
+
+    /// The outputs' rings hold `bytes`, charged to the cgroup at `root` as
+    /// they are written: what they need above its memory limit, 0 without
+    /// one.
+    pub fn rings(&self, bytes: u64, root: &str) {
+        let limit = cgroup::memory_max(root).unwrap_or(u64::MAX);
+        self.ring_shortfall.set(bytes.saturating_sub(limit) as f64);
     }
 
     /// X in force: how far ahead of the clock the domain writes, in ns.
@@ -1919,6 +1929,38 @@ mod tests {
         let [after, _] = read();
         let log = std::fs::metadata(dir.path().join("log")).unwrap().len();
         assert!(after > before && after == log as f64, "{after}, {log}");
+    }
+
+    // The rings of a flow libmxl made fall short of a memory limit below
+    // them, and of none that holds them.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn the_ring_shortfall_is_what_the_rings_need_above_the_limit() {
+        use crate::test_support::{Dir, libmxl};
+        use mfdk_mxl::domain::Domain;
+        use mfdk_mxl::flow::Essence;
+        let (libmxl, dir) = (libmxl(), Dir::new("obs", "rings"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let rate = mfdk_time::Rate::new(48_000, 1).unwrap();
+        let def = crate::verifier::tests::def(0, rate, Essence::Audio { channels: 2 });
+        assert_eq!(domain.flow_bytes(&def.id), 0);
+        let _writer = domain.sample_writer(&def).unwrap();
+        let ring = std::fs::metadata(domain.flow_path(&def.id).join("channels")).unwrap();
+        let bytes = domain.flow_bytes(&def.id);
+        assert!(ring.len() > 4096 && bytes >= ring.len(), "{bytes}");
+        let cgroup = tempfile::tempdir().unwrap();
+        let o = obs("singleton");
+        let shortfall = |limit: Option<&str>| {
+            if let Some(limit) = limit {
+                std::fs::write(cgroup.path().join("memory.max"), limit).unwrap();
+            }
+            o.rings(bytes, cgroup.path().to_str().unwrap());
+            value(&o.registry.render(), "mfdk_process_ring_shortfall_bytes")
+        };
+        assert_eq!(shortfall(None), 0.0);
+        assert_eq!(shortfall(Some("max\n")), 0.0);
+        assert_eq!(shortfall(Some("4096\n")), (bytes - 4096) as f64);
+        assert_eq!(shortfall(Some(&bytes.to_string())), 0.0);
     }
 
     // Every set-up step mfdk-rt reports is a value of mfdk_rt_setup's step
