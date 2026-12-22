@@ -6,9 +6,9 @@ use std::ffi::CStr;
 use std::sync::{Mutex, MutexGuard};
 
 use mfdk::test::{Harness, Synth};
-use mfdk::{Data, Envelope, Event, In, Out, Outcome};
+use mfdk::{AsValue, Component, Data, Envelope, Event, In, Out, Outcome, Port};
 use mfdk_c::bindings::{MFDK_APPLY_RELATIVE, MFDK_ERR_DESCRIBE, mfdk_command_desc, mfdk_function};
-use mfdk_c::function::CFn;
+use mfdk_c::function::{CConfig, CFn};
 
 #[link(name = "mfdk_c_fixture", kind = "static")]
 unsafe extern "C" {
@@ -19,6 +19,7 @@ unsafe extern "C" {
     static fx_wait_hard: mfdk_function;
     static fx_wait_old: mfdk_function;
     static fx_commands: mfdk_function;
+    static fx_constant: mfdk_function;
 }
 
 /// One function is declared per process at a time: each test holds this
@@ -296,4 +297,37 @@ fn a_c_command_keeps_the_rules_of_a_rust_one() {
         let why = refusal(&[command]).unwrap_or_else(|| panic!("accepted: {at}"));
         assert!(why.contains(at), "{at}: {why}");
     }
+}
+
+// Inputs and outputs are numbered apart, so the function is told which of
+// the two a port is; "in" is input 1 and "out" output 0.
+#[test]
+fn a_c_function_gives_the_content_of_its_constant_fills() {
+    let _one = one();
+    // SAFETY: the fixture's table is a static the C code initialises.
+    mfdk_c::hold(unsafe { fx_constant }).expect("fx_constant declares");
+    let config = CConfig::from_value(&serde_json::json!({"level": 9})).unwrap();
+    assert_eq!(CFn::constant(Port::Input("in"), &config), b"none yet");
+    assert_eq!(CFn::constant(Port::Output("out"), &config), [9; 4096]);
+    // The C function writes a part for its other input and then refuses it:
+    // the part is not its content.
+    assert!(CFn::constant(Port::Input("first"), &config).is_empty());
+}
+
+// A table without the callback is refused as it is declared, not as an instance starts.
+#[test]
+fn a_constant_fill_without_a_callback_for_its_content_is_refused() {
+    let _one = one();
+    // SAFETY: the fixture's table is a static the C code initialises.
+    let table = unsafe { fx_constant };
+    let without = mfdk_function {
+        constant: None,
+        ..table
+    };
+    let (status, why) = mfdk_c::hold(without).unwrap_err();
+    assert_eq!(status, MFDK_ERR_DESCRIBE);
+    assert!(
+        why.contains("input in fills with MFDK_FILL_CONSTANT"),
+        "{why}"
+    );
 }

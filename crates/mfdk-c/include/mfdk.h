@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 9
+#define MFDK_ABI_MINOR 10
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -206,7 +206,7 @@ typedef uint32_t mfdk_fill;
 #define MFDK_FILL_BLACK 3
 #define MFDK_FILL_EMPTY 4
 #define MFDK_FILL_SILENCE 5
-#define MFDK_FILL_CONSTANT 6
+#define MFDK_FILL_CONSTANT 6 /* video and data; needs constant of mfdk_function */
 
 typedef struct mfdk_input_desc {
     uint32_t struct_size;
@@ -382,6 +382,21 @@ typedef struct mfdk_function {
      * such as for a device. Refused on a function with any other
      * domain. */
     mfdk_outcome (*process_pull)(void* user, mfdk_tick* t, const void* params);
+    /* [main] From minor 10: the content of a port's constant fill, written
+     * into content: a whole grain for a video output, max_bytes bytes, or
+     * 4096 where that is 0, for a data output, and what process reads for
+     * an input. output says whose port is, as the two are numbered apart.
+     * MFDK_FILL_CONSTANT needs it. Pure: the same bytes on every replica.
+     * mfdk_runtime_run or mfdk_runtime_run_pull calls it for each such
+     * port before the first tick, once the extensions started, so other
+     * threads may exist; for an output again each time the lane is built
+     * again. Another status than MFDK_OK discards the content and is
+     * logged as c_abi.refused. Without content, or with another length for
+     * an output, the lane is refused: the process exits, or, where an
+     * output follows an input's geometry, holds its start and builds the
+     * lane again. */
+    mfdk_status (*constant)(void* user, mfdk_port port, bool output, const void* config,
+                            mfdk_buf* content);
 } mfdk_function;
 
 /* [any] The descriptor of fn, canonical JSON, the bytes a Rust function

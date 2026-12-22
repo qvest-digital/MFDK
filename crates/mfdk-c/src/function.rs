@@ -10,7 +10,7 @@ use mfdk::signal::{Reader, Undecodable, Writer};
 use mfdk::{
     ApplyCtx, AsValue, Audio, Commands, Component, Data, Describe, EntryPoints, Envelope,
     EnvelopeError, EnvelopeWriter, Event, Function, In, InputFlows, Out, Outcome, Parameters, Plan,
-    Refuse, Reject, Snapshot, State, Tick, Vocabulary,
+    Port, Refuse, Reject, Snapshot, State, Tick, Vocabulary,
 };
 use mfdk_describe::codec::Error;
 use mfdk_describe::declare::Command;
@@ -255,6 +255,37 @@ impl Component for CFn {
             return Ok(Plan::default());
         }
         Err(Refuse::new(String::from_utf8_lossy(&reason.0)))
+    }
+
+    fn constant(port: Port<'_>, config: &CConfig) -> Vec<u8> {
+        let decl = decl::current();
+        let (names, name, output) = match port {
+            Port::Input(name) => (&decl.inputs, name, false),
+            Port::Output(name) => (&decl.outputs, name, true),
+        };
+        let index = names.iter().position(|n| *n == name);
+        let (Some(constant), Some(index)) = (decl.table.0.constant, index) else {
+            return Vec::new();
+        };
+        let mut content = Buf::default();
+        // SAFETY: the C constant takes its user pointer, a port, the
+        // configuration's struct and a buffer, all valid for the call.
+        let status = unsafe {
+            constant(
+                decl::user(&decl),
+                index as mfdk_port,
+                output,
+                config.0.ptr().cast(),
+                (&raw mut content).cast::<mfdk_buf>(),
+            )
+        };
+        if status != MFDK_OK as mfdk_status {
+            let side = if output { "output" } else { "input" };
+            crate::refused("constant", &format!("{side} {name}: status {status}"));
+            // The lane refuses a constant fill without content.
+            return Vec::new();
+        }
+        content.0
     }
 
     fn reduce(s: &mut CState, cmd: &CCommand, ctx: &ApplyCtx<'_, CConfig>) -> Result<(), Reject> {
