@@ -92,19 +92,21 @@ A gated `Departure` is outstanding while the configuration still names
 its voter and the leader's log holds it, the leader stamped it in this
 term, or the voter reports it committed. A rolled voter leaves the
 configuration only once its replacement is swapped in, so the next roll
-waits for the replacement. Phase 1 of a Parallel StatefulSet roll
-deletes every old-revision pod that is not available; the gate keeps
-those deletes from taking two voters at once. The chart's roll gate
-holds an upgrade until the engines not yet available, ready for less
-than their `minReadySeconds`, leave a majority of the voters up when
-they go at once, with the witness when it rolls too. The gate sees an
-engine ready only from its own first poll, so every upgrade that rolls
-engines waits at least `minReadySeconds` and one poll, and one begun
-right after an install or a whole-set restart waits for the set to
-settle. When every voter rolls,
-the leader has no successor: it leads on, passes the others' rolls first
-and keeps the log going for their replacements, and the first
-replacement to join takes the leadership over.
+waits for the replacement, unless the voter itself
+[starts again on its store](#a-start-on-the-store-it-departed-with).
+
+Phase 1 of a Parallel StatefulSet roll deletes every old-revision pod
+that is not available; the gate keeps those deletes from taking two
+voters at once. The chart's roll gate holds an upgrade until the engines
+not yet available, ready for less than their `minReadySeconds`, leave a
+majority of the voters up when they go at once, with the witness when it
+rolls too. The gate sees an engine ready only from its own first poll,
+so every upgrade that rolls engines waits at least `minReadySeconds` and
+one poll, and one begun right after an install or a whole-set restart
+waits for the set to settle. When every voter rolls, the leader has no
+successor: it leads on, passes the others' rolls first and keeps the log
+going for their replacements, and the first replacement to join takes
+the leadership over.
 
 | bound | value | applies to |
 |---|---|---|
@@ -113,8 +115,31 @@ replacement to join takes the leadership over.
 | `T_DRAIN` | 20 s | everything after the gate, or after SIGTERM without one |
 
 Past its gate bound a voter reports its departure ungated, which the
-leader stamps at once, and `Drain::timed_out` reports
-`departure_gate_timeout`.
+leader stamps at once, but for a voter that is
+[back unheard](#a-start-on-the-store-it-departed-with), and
+`Drain::timed_out` reports `departure_gate_timeout`.
+
+## A start on the store it departed with
+
+A departure ends with the process that asked for it. A container
+restarted in place starts on a store whose log holds its own committed
+`Departure`. The new process does not depart, so it drops the entry and
+runs as after a kill: it replays its log and commits the ticks after. The
+others never stopped counting it for the `Departure`: they stop on its
+silence and count it again once they hear it.
+
+The `Departure` stops being outstanding, and the voter can be granted
+another, once a voter hears the new process report a commit index at or
+past the entry and either no departure of its own, only a resync, which a
+process asks for on its own, or a departure whose `Departure` has not
+committed: the new process got a SIGTERM before that voter heard it
+back. A report of the process that departed does not read so: before its
+commit index reaches the entry it lies below it, and from then on it
+reports its `Departure` committed. One whose log passed the entry by a
+snapshot never learned of it: it still writes and asks, and can be
+granted another as well. A leader that stamped the entry in its current
+term grants another only once it heard a report of the voter with no
+departure or only a resync.
 
 ## The hand-over by silence
 

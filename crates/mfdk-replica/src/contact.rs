@@ -662,7 +662,8 @@ impl Contact {
         });
     }
 
-    /// This voter's log holds `departure` at `log_id`, committed or not.
+    /// This voter's log holds `departure` at `log_id`, committed or not. Its
+    /// own is dropped once committed if a former process asked for it.
     pub fn note_departure(&mut self, log_id: LogId<NodeId>, departure: Departure, committed: bool) {
         match self.departures.iter_mut().find(|(id, ..)| *id == log_id) {
             Some(held) => held.2 |= committed,
@@ -673,16 +674,28 @@ impl Contact {
                 let _ = self.departures.push((log_id, departure, committed));
             }
         }
-        if let (true, true, Some(d)) = (
-            committed,
-            departure.voter == self.me,
-            self.departing.as_mut(),
-        ) {
+        let own = departure.voter == self.me;
+        let ended = departure.ended(self.departing);
+        if let (true, true, Some(d)) = (committed, own && !ended, self.departing.as_mut()) {
             d.committed = true;
         }
         if committed && departure.class == Class::ScaleIn {
             self.scale_in(departure.voter);
         }
+        if own && ended {
+            self.departures.retain(|(id, _, c)| *id != log_id || !*c);
+        }
+    }
+
+    /// Whether `voter`, granted a departure of `class`, last reported
+    /// itself back from it ([`Departure::ended`]).
+    pub fn back(&self, voter: NodeId, class: Class) -> bool {
+        let departure = Departure {
+            voter,
+            class,
+            apply_ns: 0,
+        };
+        departure.ended(self.departing_of(voter).map(|(d, _)| d))
     }
 
     /// The voters whose `unknown` `Departure` committed and that did not
@@ -2452,6 +2465,13 @@ impl Contact {
         last.echo = last.echo.filter(|_| sent_at.is_some());
         peer.last = Some(last);
         self.note_timed(report, received_at);
+        let through = report.committed.map_or(0, |c| c.index);
+        // One that departs again names no `Departure` committed: the process
+        // that departed learns its entry and that it committed at once.
+        let again = report.departing.is_some_and(|d| !d.committed);
+        self.departures.retain(|(id, d, _)| {
+            d.voter != report.from || id.index > through || !(again || d.ended(report.departing))
+        });
         if !report.own.built || report.own.diverged {
             self.verified.retain(|v| *v != report.from);
         }

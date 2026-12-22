@@ -1114,6 +1114,23 @@ fn a_killed_lockstep_engine_rejoins_in_any_slot() {
     }
 }
 
+// An engine rolled by SIGTERM whose process starts again on its store, as
+// a container restarted in place does, finds its own Departure in the log
+// and is ready and commits all the same, and the next one then passes the
+// gate: in a set of three, and in one of two and a witness.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_departed_engine_starts_again_on_its_store() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for witness in [false, true] {
+        let (name, engines) = if witness { ("back2w", 2) } else { ("back", 3) };
+        let mut set = Set::new(name, engines, witness);
+        set.api(&runtime, "tc-2");
+        let _witness = witness.then(|| set.witness(&runtime));
+        process::depart_each(&set);
+    }
+}
+
 // An engine of two and a witness rejoins the same way.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]

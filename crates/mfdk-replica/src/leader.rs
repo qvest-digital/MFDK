@@ -805,7 +805,7 @@ impl Leader {
         now: u64,
     ) -> Vec<Entry> {
         self.enter(term);
-        self.granted.retain(|&(v, _)| contact.member(v));
+        (self.granted).retain(|&(v, class)| contact.member(v) && !contact.back(v, class));
         let grants = contact.grant(now, &self.granted);
         let Some(e) = contact.estimate(now).filter(|_| !grants.is_empty()) else {
             return Vec::new();
@@ -3001,6 +3001,31 @@ mod tests {
         assert_eq!(entry.body, Body::Departure(departure));
         assert!(entry.floor_ns > entry.e_ns);
         assert!(l.depart(&Harness, &mut cs[0], 1, at).is_empty());
+        // 2 started again and reports no departure: it holds the gate for
+        // no other, and its next departure is stamped in the same term.
+        cs[1] = three_hashes([7; 32]).remove(1);
+        let mut now = at;
+        let mut rounds = |cs: &mut Vec<Contact>| {
+            for _ in 0..10 {
+                now += crate::contact::PERIOD;
+                crate::contact::departures::exchange(cs, now, &[]);
+            }
+            now
+        };
+        let voter = |entries: &[Entry]| match entries {
+            [
+                Entry {
+                    body: Body::Departure(d),
+                    ..
+                },
+            ] => d.voter,
+            _ => panic!("{entries:?}"),
+        };
+        let now = rounds(&mut cs);
+        assert_eq!(voter(&l.depart(&Harness, &mut cs[0], 1, now)), 3);
+        cs[1].depart(Some(Class::Eviction), false);
+        let now = rounds(&mut cs);
+        assert_eq!(voter(&l.depart(&Harness, &mut cs[0], 1, now)), 2);
     }
 
     // Engines that read input 0's flow but report it unreadable: the

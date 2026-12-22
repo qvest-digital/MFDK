@@ -253,6 +253,102 @@ fn two_diverged_engines_resync_one_at_a_time() {
     assert_eq!(cs[0].grant(100 * MS, &[]), [(3, Class::Resync)]);
 }
 
+// A voter starts again on the store it departed with, as a container
+// restarted in place does: its log commits the Departure its former
+// process asked for. It is back at once and withholds nothing for it. Each
+// peer takes it as back from its first report that knows the entry
+// committed and names no departure, not from one sent before it departed:
+// the next roll passes, and so does its own next departure. A diverged one
+// that asks for a resync first is back as well.
+#[test]
+fn a_departed_voter_is_back_once_it_starts_again_on_its_store() {
+    for resyncs in [false, true] {
+        let mut cs = mesh(None);
+        built(&mut cs);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        cs[1].depart(Some(Class::Roll), true);
+        let config = cs[1].config.clone();
+        let commit = |c: &mut Contact| {
+            c.note_departure(id(4), departure(2, Class::Roll), true);
+            c.note_commit(id(4));
+        };
+        commit(&mut cs[0]);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[2]);
+        assert_eq!(
+            cs[0].departures.len(),
+            1,
+            "a report from before it departed"
+        );
+        commit(&mut cs[1]);
+        commit(&mut cs[2]);
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        cs[2].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 62 * MS, 80 * MS, &[]);
+        assert_eq!(cs[1].departure(), Some((0, true)), "it leaves");
+        assert_eq!(cs[0].grant(80 * MS, &[]), [], "2 is out");
+
+        cs[1] = Contact::new(2, Role::Engine, T);
+        cs[1].set_config(config, &[]);
+        built(&mut cs);
+        rounds(&mut cs, 82 * MS, 100 * MS, &[]);
+        assert_eq!(cs[0].grant(100 * MS, &[]), [], "2 lacks the entry");
+        if resyncs {
+            cs[1].depart(Some(Class::Resync), true);
+        }
+        commit(&mut cs[1]);
+        assert_eq!(cs[1].departure(), None);
+        rounds(&mut cs, 102 * MS, 120 * MS, &[]);
+        assert!(cs.iter().all(|c| c.departures.is_empty()));
+        assert_eq!(cs[0].grant(120 * MS, &[]), [(3, Class::Roll)]);
+        cs[1].depart(Some(Class::Eviction), false);
+        rounds(&mut cs, 122 * MS, 140 * MS, &[]);
+        assert!(cs[0].grant(140 * MS, &[]).contains(&(2, Class::Eviction)));
+    }
+}
+
+// A voter back on the store it departed with departs again before a peer
+// heard it back: its reports know the old entry committed and their own
+// departure not, so the old entry is over and the new request is stamped,
+// at the gate and past its bound.
+#[test]
+fn a_second_departure_passes_where_the_return_was_not_heard() {
+    let mut cs = mesh(None);
+    built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[1].depart(Some(Class::Roll), true);
+    let commit = |c: &mut Contact| {
+        c.note_departure(id(4), departure(2, Class::Roll), true);
+        c.note_commit(id(4));
+    };
+    cs.iter_mut().for_each(commit);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert_eq!(cs[0].departures.len(), 1, "it leaves by the entry");
+
+    let config = cs[1].config.clone();
+    cs[1] = Contact::new(2, Role::Engine, T);
+    cs[1].set_config(config, &[]);
+    commit(&mut cs[1]);
+    cs[1].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Roll)]);
+    cs[1].depart(Some(Class::Roll), false);
+    rounds(&mut cs, 62 * MS, 80 * MS, &[]);
+    assert_eq!(cs[0].grant(80 * MS, &[]), [(2, Class::Roll)]);
+}
+
+// A leader whose log holds its own former process's Departure, not known
+// committed yet, stamps itself no second one: it leaves by that entry.
+#[test]
+fn a_leader_back_before_its_departure_committed_is_stamped_no_second_one() {
+    let mut cs = mesh(None);
+    cs[0].note_departure(id(4), departure(1, Class::Roll), false);
+    cs[0].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[0].grant(20 * MS, &[]), []);
+    cs[0].note_departure(id(4), departure(1, Class::Roll), true);
+    assert_eq!(cs[0].departure(), Some((0, true)));
+}
+
 // Two roll departures at once: the lower id passes, the other waits
 // behind it while the leader's grant, its log or the departing voter's
 // report holds it outstanding. An eviction takes no gate.
