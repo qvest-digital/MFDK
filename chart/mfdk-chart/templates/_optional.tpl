@@ -20,7 +20,9 @@ spec:
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
-{{- if and .Values.mfdk.nmos (not $np.nmosFrom) }}{{ fail "mfdk: networkPolicy.nmosFrom is empty while NMOS is on" }}{{ end }}
+{{- if and .Values.mfdk.nmos (not $np.nmosFrom) }}{{ fail "mfdk: networkPolicy.nmosFrom is empty while NMOS is on; list the namespaces that may reach the port, also those a NetworkPolicy of your own admits" }}{{ end }}
+{{- if and .Values.ingress.httproute.enabled (not $np.apiFrom) }}{{ fail "mfdk: networkPolicy.apiFrom is empty while the route is on; list the namespaces that may reach the port, also those a NetworkPolicy of your own admits" }}{{ end }}
+{{- if and .Values.monitoring.serviceMonitor.enabled (not $np.opsFrom) }}{{ fail "mfdk: networkPolicy.opsFrom is empty while the ServiceMonitor is on; list the namespaces that may reach the port, also those a NetworkPolicy of your own admits" }}{{ end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

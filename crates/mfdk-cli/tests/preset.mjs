@@ -144,3 +144,28 @@ for (const [path, content] of Object.entries(writes)) {
     assert.ok(content.includes(sha) && content.includes("# v1.2.3"));
   }
 }
+
+// The scaffold pins every action by commit; an update moves the commit
+// and the version beside it.
+memory.init();
+const actionTags = getDatasourceFor("github-tags");
+actionTags.getReleases = async () => ({ releases: [{ version: "v99.0.0", newDigest: sha }] });
+actionTags.getDigest = async () => sha;
+const workflows = { "github-actions": [] };
+const { extractPackageFile: extractActions } = await load("modules/manager/github-actions/index");
+for (const path of Object.keys(files).filter(p => p.startsWith(".github/workflows/"))) {
+  const file = await extractActions(files[path], path, {});
+  const deps = file.deps.filter(d => d.depType === "action" && !d.depName.startsWith("qvest-digital/"));
+  for (const dep of deps) dep.packageName ??= dep.depName;
+  if (deps.length) workflows["github-actions"].push({ ...file, deps, packageFile: path });
+}
+const pinned = workflows["github-actions"].flatMap(f => f.deps);
+assert.ok(pinned.length);
+for (const dep of pinned) assert.match(dep.currentDigest ?? "", /^[0-9a-f]{40}$/, dep.depName);
+await fetchUpdates(settings, workflows);
+const updated = (await branchifyUpgrades(settings, workflows)).branches.flatMap(b => b.upgrades);
+assert.equal(new Set(updated.map(u => u.depName)).size, new Set(pinned.map(d => d.depName)).size);
+for (const update of updated) {
+  const text = await doAutoReplace(update, files[update.packageFile], false);
+  assert.ok(text.includes(`${update.depName}@${sha} # ${update.newValue}`), update.depName);
+}

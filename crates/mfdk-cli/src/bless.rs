@@ -593,13 +593,14 @@ impl Function {
             .to_owned();
         let listed = git(&[
             "ls-tree",
+            "-z",
             "--name-only",
             "--full-name",
             &merge_base,
             "tests/golden/",
         ])?;
         let mut all = Table::default();
-        for path in String::from_utf8_lossy(&listed.stdout).lines() {
+        for path in std::str::from_utf8(&listed.stdout)?.split_terminator('\0') {
             if !path.ends_with(".rows.json") {
                 continue;
             }
@@ -790,6 +791,24 @@ mod tests {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    // git quotes a non-ASCII path unless it separates names by NUL.
+    #[test]
+    fn base_rows_are_read_under_a_non_ascii_name() {
+        let (_tmp, f) = workspace();
+        let mut table = Table::default();
+        let key = mfdk_golden::Key::new("s", Platform::host().triple, [1, 1, 1]);
+        table.insert(mfdk_golden::Row::new(key, [("out", "h")], "0"));
+        let name = "tests/golden/\u{fc}.rows.json";
+        put(&f.root, name, table.to_text().as_bytes());
+        for args in [&["add", "."][..], &["commit", "-q", "-m", "rows"]] {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(&f.root);
+            git.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+            run_ok(git.args(args)).unwrap();
+        }
+        assert_eq!(f.base_rows("HEAD").unwrap().rows().count(), 1);
     }
 
     #[test]

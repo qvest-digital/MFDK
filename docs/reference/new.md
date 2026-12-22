@@ -66,7 +66,9 @@ The generated `renovate.json` extends the public
 [`github>qvest-digital/MFDK:mfdk`](../../mfdk.json) preset. Enable
 Renovate on the function repository to receive one `deps(mfdk)` pull
 request per [upgrade](../guides/upgrade.md#release-updates). A path
-dependency stays local.
+dependency stays local. The generated workflows pin every action by
+commit, with its version in a comment; Renovate updates both. Without
+Renovate they stay as generated.
 
 ### A builder for CI
 

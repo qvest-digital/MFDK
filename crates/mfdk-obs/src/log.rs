@@ -124,6 +124,8 @@ pub mod events {
     pub const C_ABI_REFUSED: Event = event("c_abi.refused", Error);
     pub const EXTENSION_HOOK_DRAIN_FAILED: Event = event("extension_hook.drain_failed", Error);
     pub const EXTENSION_HOOK_STOP_FAILED: Event = event("extension_hook.stop_failed", Error);
+    pub const COMMAND_API_ACCEPT_FAILED: Event = event("command_api.accept_failed", Warn);
+    pub const COMMAND_API_FULL: Event = event("command_api.full", Warn);
     pub const AUDIT: Event = event("audit", Info);
     pub const AUTH_ISSUER_FAILED: Event = event("auth.issuer_failed", Warn);
     pub const AUTH_OFF: Event = event("auth.off", Warn);
@@ -199,6 +201,8 @@ pub mod events {
         C_ABI_REFUSED,
         EXTENSION_HOOK_DRAIN_FAILED,
         EXTENSION_HOOK_STOP_FAILED,
+        COMMAND_API_ACCEPT_FAILED,
+        COMMAND_API_FULL,
         AUDIT,
         AUTH_ISSUER_FAILED,
         AUTH_OFF,

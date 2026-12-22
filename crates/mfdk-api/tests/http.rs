@@ -13,9 +13,10 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use mfdk_api::stream::MAX_MESSAGE;
+use mfdk_api::stream::{MAX_MESSAGE, PING};
 use mfdk_api::{
-    Admission, Api, Backend, Cursor, Delta, IN_FLIGHT, Pending, Problem, Record, Status, serve,
+    Admission, Api, Backend, CONNECTIONS, Cursor, Delta, IN_FLIGHT, Pending, Problem, Record,
+    STREAMS, Status, TIMEOUT, serve,
 };
 use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Request, Requested};
 use serde_json::{Value, json};
@@ -390,6 +391,19 @@ async fn records_cancels_and_reads_have_their_routes() {
         let r = call(&addr, "GET", &path, &[], "").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
     }
+    // A value that does not decode is refused, not taken as absent.
+    for query in [
+        "state?min_cursor=%+1",
+        "commands?status=%zz",
+        "commands?status=scheduled&key=%2",
+    ] {
+        let r = call(&addr, "GET", &format!("/api/v1/{query}"), &[], "").await;
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (StatusCode::BAD_REQUEST, &json!("malformed")),
+            "{query}"
+        );
+    }
     for (path, field) in [
         ("/api/v1/time", "tai"),
         ("/api/v1/replicas", "leader"),
@@ -521,6 +535,184 @@ async fn every_answer_names_sign_in_off() {
     let (addr, _) = start(Fake::default()).await;
     let r = call(&addr, "GET", "/api/v1/state", &[], "").await;
     assert!(r.headers.get(mfdk_api::AUTH_HEADER).is_none());
+}
+
+/// Whether the server closes `tcp`, sent `bytes`, without an answer.
+async fn closes(mut tcp: TcpStream, bytes: &[u8]) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tcp.write_all(bytes).await.unwrap();
+    let mut got = Vec::new();
+    // Longer than TIMEOUT and the close after it, on the paused clock.
+    let end = tokio::time::timeout(3 * TIMEOUT, tcp.read_to_end(&mut got));
+    end.await.is_ok() && !got.starts_with(b"HTTP/1.1 2")
+}
+
+// A client that sends no whole request holds its connection for a
+// bounded time, whichever part it stops at.
+#[tokio::test(start_paused = true)]
+async fn a_connection_without_a_request_is_closed() {
+    let (addr, _) = start(Fake::default()).await;
+    let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    for sent in [&b""[..], b"GET /api/v1/time HTTP/1.1\r\nhost:", preface] {
+        let tcp = TcpStream::connect(&addr).await.unwrap();
+        let text = String::from_utf8_lossy(sent).into_owned();
+        assert!(closes(tcp, sent).await, "{text:?}");
+    }
+    let stream = TcpStream::connect(&addr).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let conn = tokio::spawn(conn);
+    let get = HttpRequest::get("/api/v1/time")
+        .header("host", "api")
+        .body(Full::<Bytes>::default())
+        .unwrap();
+    let response = send.send_request(get).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    let closed = tokio::time::timeout(3 * TIMEOUT, conn).await;
+    assert!(closed.is_ok(), "idle after an answer");
+}
+
+// A body that stops arriving is refused rather than waited for.
+#[tokio::test(start_paused = true)]
+async fn a_body_that_stops_is_malformed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (addr, _) = start(Fake::default()).await;
+    let mut tcp = TcpStream::connect(&addr).await.unwrap();
+    let head = b"POST /api/v1/commands/jam HTTP/1.1\r\nhost: api\r\ncontent-length: 9\r\n\r\n{";
+    tcp.write_all(head).await.unwrap();
+    let mut got = [0; 12];
+    let read = tokio::time::timeout(3 * TIMEOUT, tcp.read_exact(&mut got));
+    read.await.expect("an answer").unwrap();
+    assert_eq!(&got, b"HTTP/1.1 400");
+}
+
+/// Until dropped, the paused clock moves only by `advance`: it does not
+/// move on its own while a blocking task runs.
+fn still() -> std::sync::mpsc::Sender<()> {
+    let (hold, held) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || held.recv());
+    hold
+}
+
+// The idle limit is for connections that serve no request: one that
+// waits longer than it for its command is answered.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_request_outlives_the_idle_limit() {
+    let _still = still();
+    let gate = Arc::new(Semaphore::new(0));
+    let (addr, fake) = start(Fake {
+        gate: Some(gate.clone()),
+        ..Fake::default()
+    })
+    .await;
+    let tcp = TcpStream::connect(&addr).await.unwrap();
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let answer = tokio::spawn(post(&mut send));
+    while fake.arrived.load(Ordering::Acquire) == 0 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..3 {
+        tokio::time::advance(TIMEOUT).await;
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(1);
+    let status = answer.await.unwrap().unwrap().status();
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+// A stream outlives the idle limit of the connection it was upgraded
+// from, as long as its client answers its pings.
+#[tokio::test(start_paused = true)]
+async fn a_stream_outlives_the_idle_limit() {
+    let _still = still();
+    let (addr, _) = start(Fake::default()).await;
+    let hello = json!({"type": "hello", "v": 1, "topics": ["status"]});
+    let mut ws = stream(&addr, hello).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    assert_eq!(next(&mut ws).await["type"], "status");
+    for t in 1..=3 * TIMEOUT.as_secs() / PING.as_secs() {
+        tokio::time::advance(PING).await;
+        // Its answer to a ping says the pong before it was read.
+        let ping = json!({"type": "ping", "t": t});
+        assert_eq!(received(&mut ws).await["type"], "ping");
+        let pong = json!({"type": "pong", "t": t});
+        for m in [pong, ping] {
+            ws.send(Message::text(m.to_string())).await.unwrap();
+        }
+        let got = next(&mut ws).await;
+        assert_eq!(got, json!({"type": "pong", "t": t}));
+    }
+}
+
+// The cap counts streams beside plain connections; a connection past it
+// is closed unanswered, and one that ends makes room.
+#[tokio::test]
+async fn a_connection_past_the_cap_is_closed() {
+    let (addr, _) = start(Fake::default()).await;
+    let hello = json!({"type": "hello", "v": 1, "topics": ["status"]});
+    let mut ws = stream(&addr, hello).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    let mut held = Vec::new();
+    for _ in 1..CONNECTIONS {
+        held.push(TcpStream::connect(&addr).await.unwrap());
+    }
+    let refused = TcpStream::connect(&addr).await.unwrap();
+    let mut byte = [0];
+    let read = tokio::time::timeout(DEADLINE, refused.readable()).await;
+    read.expect("closed").unwrap();
+    assert_eq!(refused.try_read(&mut byte).unwrap(), 0);
+    held.pop();
+    let request = b"GET /api/v1/time HTTP/1.1\r\nhost: api\r\nconnection: close\r\n\r\n";
+    tokio::time::timeout(DEADLINE, async {
+        // The server releases the ended connection in its own time.
+        while closes(TcpStream::connect(&addr).await.unwrap(), request).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("room for another");
+}
+
+// Streams leave room for other requests: one past their share closes
+// 1013 while a read and a command are answered, and one that ends makes
+// room.
+#[tokio::test]
+async fn a_stream_past_the_share_of_streams_closes_1013() {
+    let (addr, _) = start(Fake::default()).await;
+    let hello = json!({"type": "hello", "v": 1, "topics": ["status"]});
+    let mut held = Vec::new();
+    for _ in 0..STREAMS {
+        let mut ws = stream(&addr, hello.clone()).await;
+        assert_eq!(received(&mut ws).await["type"], "welcome");
+        held.push(ws);
+    }
+    let mut refused = upgraded(&addr).await;
+    assert_eq!(received(&mut refused).await, json!({"close": 1013}));
+    let r = call(&addr, "GET", "/api/v1/state", &[], "").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&addr, "POST", "/api/v1/commands/jam", &[], SCHEDULED).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    held.pop();
+    tokio::time::timeout(DEADLINE, async {
+        // The server notices the ended stream in its own time. A refused
+        // one may be closed before it takes the hello.
+        loop {
+            let mut ws = upgraded(&addr).await;
+            let _ = ws.send(Message::text(hello.to_string())).await;
+            if let Some(Ok(Message::Text(_))) = ws.next().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("room for another");
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<TcpStream>;

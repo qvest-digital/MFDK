@@ -64,6 +64,10 @@ pub const RENEW_LEEWAY: u64 = 60;
 /// cannot be renewed.
 pub const MAX_COOKIE: usize = 3800;
 
+/// The longest return path sign-in takes: its login cookie, which
+/// carries it sealed, stays below the 4096 bytes a browser keeps.
+pub const MAX_RETURN: usize = 2048;
+
 /// The sessions signed out on a replica that it remembers.
 pub const MAX_REVOKED: usize = 65_536;
 
@@ -158,10 +162,14 @@ fn ordinal(kid: &str) -> Vec<(bool, usize, &str)> {
 /// Whether `path`, decoded, is a path on this origin: one leading `/`
 /// and only characters a browser keeps as they stand. A browser drops a
 /// tab or a line break while it parses a URL, so `/\t/host` would reach
-/// `//host`.
+/// `//host`. A path longer than [`MAX_RETURN`] is none, since a browser
+/// would drop the login cookie that carries it.
 fn own_path(path: &str) -> bool {
     let kept = |b: u8| b.is_ascii_alphanumeric() || b"._~!$&'()*+,;=:@/%?#-".contains(&b);
-    path.starts_with('/') && !path.starts_with("//") && path.bytes().all(kept)
+    path.len() <= MAX_RETURN
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && path.bytes().all(kept)
 }
 
 fn random() -> Option<String> {
@@ -188,16 +196,15 @@ fn escape(s: &str) -> String {
         .collect()
 }
 
-fn unescape(s: &str) -> Option<String> {
+/// `s` percent-decoded, with `+` as a space.
+pub(crate) fn unescape(s: &str) -> Option<String> {
     let mut out = Vec::new();
     let mut bytes = s.bytes();
+    let hex = |b: Option<u8>| char::from(b?).to_digit(16);
     while let Some(b) = bytes.next() {
         out.push(match b {
             b'+' => b' ',
-            b'%' => {
-                let hex = [bytes.next()?, bytes.next()?];
-                u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
-            }
+            b'%' => (hex(bytes.next())? << 4 | hex(bytes.next())?) as u8,
             b => b,
         });
     }
@@ -537,6 +544,9 @@ impl SignIn {
                     };
                     cookies.push(c);
                 }
+                // Another tab may have spent the refresh token and hold the
+                // renewed cookie, which clearing would end too.
+                Err(Exchange::Refused(_)) if now < inner_exp => {}
                 Err(Exchange::Refused(e) | Exchange::Unreachable(e)) => {
                     return refused(&format!("the session was not renewed: {e}"), &clear);
                 }
@@ -718,6 +728,9 @@ mod tests {
         let uri: Uri = format!("/x?v={}&w=1", escape(v)).parse().unwrap();
         let q = query(&uri);
         assert_eq!((q["v"].as_str(), q["w"].as_str()), (v, "1"));
+        for bad in ["%+1", "%-1", "%1", "%", "%zz"] {
+            assert_eq!(unescape(bad), None, "{bad}");
+        }
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
     }
 }

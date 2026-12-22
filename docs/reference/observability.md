@@ -294,6 +294,8 @@ runtime leaves it as the environment gives it.
 | `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
 | `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
+| `command_api.accept_failed` | warn | the command API could not accept a connection; it retries after 100 ms |
+| `command_api.full` | warn | the command API refused a connection or a view stream because it serves its most; at most once per 10 s for each; `limit`, `connections` or `streams`, and `max` |
 | `audit` | info | a request to the command API, its principal and outcome; `kind` is `audit` and no rate limit applies |
 | `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |

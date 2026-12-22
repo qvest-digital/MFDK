@@ -238,6 +238,8 @@ release "$t/first" v1.0.0 '"hold":{}'
 grep -q "No previous release" "$t/log" || fail "the first release: $(cat "$t/log")"
 echo "ok: the first release compares with nothing"
 
+# The candidate lacks the command too, so only v1.0.0 shows the drop.
+release "$t/minor" v1.0.0-rc.1 '"reset":{}'
 release "$t/minor" v1.0.0 '"hold":{},"reset":{}'
 release "$t/minor" v1.1.0 '"reset":{}'
 (cd "$t/minor" && refuses "a dropped command without a major version" "1.1.0: the command hold was removed since 1.0.0" "$change" \

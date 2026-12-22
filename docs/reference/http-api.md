@@ -17,6 +17,17 @@ after a 202 retries the read, or reads from the replica that answered
 the 202. `MFDK_AUTH_MODE` says who may use it ([Identity and
 roles](#identity-and-roles)).
 
+A replica serves at most 256 connections at once and closes another
+unanswered. View streams take at most 192 of them, so 64 stay for
+commands, sign-in and reads; another stream is closed with
+[1013](#the-view-stream) and can be tried again. Either limit, once
+reached, is logged as `command_api.full`.
+
+It closes a connection that served no request for 30 s, which a view
+stream is not subject to. An answer counts as served once it is ready,
+so one a client takes longer than that to read can be cut off. A
+request body not received within 30 s is `malformed`.
+
 ## Routes
 
 | Method and path | Answer |
@@ -32,7 +43,9 @@ roles](#identity-and-roles)).
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema |
 | `GET /api/v1/openapi.json` | the OpenAPI 3.1 document |
 
-A command id is 32 lowercase hex digits.
+A command id is 32 lowercase hex digits. A query value with a percent
+escape that is not two hex digits, or that is not UTF-8 once decoded, is
+`malformed`.
 
 ## The view
 
@@ -343,6 +356,7 @@ The extra space covers the stream fields.
 | --- | --- |
 | 1001 | the replica stopped or departs |
 | 1009 | a client message longer than 65 KiB: a command body's 64 KiB and 1 KiB for the stream's members |
+| 1013 | the replica serves its most streams, 192; try again after a pause |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
 | 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked; by session cookie, also an upgrade from another origin |
 | 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command` or `cancel` |
@@ -463,7 +477,6 @@ for the others.
 | `internal` | 500 | no | the code the server failed to find |
 | `not_applied` | 503 | yes | |
 | `not_serving` | 503 | yes | |
-| `not_commitable` | 503 | yes | |
 | `issuer_unreachable` | 503 | yes | sign-in only |
 
 ## OpenAPI
@@ -555,19 +568,23 @@ keys, so every replica holding the keys serves every step.
 | `GET /auth/session` | `{sub, name, role, ends, renewBy}`; 401 signed out |
 | `POST /auth/logout` | own origin only, else 403; the session revoked on this replica; 302 to the issuer's end of session |
 
-The return path is taken only when it starts with one `/` and holds
-nothing but letters, digits and `._~!$&'()*+,;=:@/%?#-`, decoded.
+The return path is taken only when it starts with one `/`, has at most
+2048 bytes and holds nothing but letters, digits and
+`._~!$&'()*+,;=:@/%?#-`, decoded.
 
 The role comes from the access token. A session serves requests until
 its ID token expires. `renewBy` lies 60 s before that, when the session
 holds a refresh token; from then `GET /auth/session` renews it with the
-refresh token and the role the issuer holds now. While the issuer
-cannot be reached, it answers 200 and the session serves requests for
-15 minutes past the expiry. A session ends by the issuer's refresh
-lifetime, else 12 h, and at most 7 days after sign-in; a cookie above
-3800 bytes drops its refresh token and lasts 8 h. A replica remembers
-65536 sessions signed out on it; another replica stops a signed-out
-session at its next renewal.
+refresh token and the role the issuer holds now. While the issuer cannot
+be reached, it answers 200 and the session serves requests for 15
+minutes past the expiry. A renewal the issuer refuses, as when another
+tab already used the refresh token, answers 200 with the session as it
+stands before the expiry, and ends the session after it. A session ends
+by the issuer's refresh lifetime, else 12 h, and at most 7 days after
+sign-in; a cookie above 3800 bytes drops its refresh token and lasts 8
+h. A replica remembers 65536 sessions signed out on it; another replica
+stops a signed-out session once its renewal fails and its ID token
+expired.
 
 A request by cookie that changes state needs an `Origin` equal to the
 public origin, or `Sec-Fetch-Site: same-origin`.

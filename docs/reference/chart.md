@@ -467,7 +467,11 @@ A render fails, naming the cause, when
 - an output port matches no output, or names another MXL domain;
 - the route host label is longer than 63 characters, or the route has
   neither `ingress.hostname` nor `ingress.clusterDomain`;
-- `networkPolicy.nmosFrom` is empty while NMOS is on;
+- with `networkPolicy.enabled`, `networkPolicy.nmosFrom` is empty while
+  NMOS is on, `networkPolicy.apiFrom` while the route is on, or
+  `networkPolicy.opsFrom` while the ServiceMonitor is on. The chart
+  does not see other NetworkPolicies, so the namespaces of peers that
+  one of the user's own admits are listed here too;
 - `auth.mode` is `oidc` without `oidc.issuer` or `oidc.clientId`, or
   with the route and without `oidc.clientSecret`;
 - `auth.mode` is `off` with the route.

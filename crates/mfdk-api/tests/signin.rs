@@ -11,7 +11,9 @@ use hyper::body::Bytes;
 use hyper::{HeaderMap, Method, Response, Uri, header};
 use mfdk_api::Authenticator;
 use mfdk_api::issuer::Issuer;
-use mfdk_api::signin::{Keyring, LOGIN_COOKIE, RENEW_LEEWAY, SESSION_COOKIE, Session, SignIn};
+use mfdk_api::signin::{
+    Keyring, LOGIN_COOKIE, MAX_RETURN, RENEW_LEEWAY, SESSION_COOKIE, Session, SignIn,
+};
 use mfdk_api::token::{Beside, StaticToken};
 use mfdk_replica::entry::Principal;
 use serde_json::Value;
@@ -198,6 +200,16 @@ async fn the_return_path_stays_on_this_origin() {
     let (login, callback) = start(&ti, &a, "/ok/a-b_c.d~e").await;
     let done = get(&a, &callback, &[&login]).await;
     assert_eq!(location(&done), "/ok/a-b_c.d~e");
+    // A browser drops a cookie over 4096 bytes, so the login cookie of the
+    // longest path taken stays below it, and a longer path is not taken.
+    let longest = format!("/{}", "a".repeat(MAX_RETURN - 1));
+    let (login, callback) = start(&ti, &a, &longest).await;
+    assert!(login.len() < 4000, "{}", login.len());
+    let done = get(&a, &callback, &[&login]).await;
+    assert_eq!(location(&done), longest);
+    let (login, callback) = start(&ti, &a, &format!("{longest}a")).await;
+    let done = get(&a, &callback, &[&login]).await;
+    assert_eq!(location(&done), "/");
 }
 
 // A state change by cookie comes from the function's own origin; any
@@ -343,6 +355,22 @@ async fn a_session_past_renew_by_is_renewed_with_the_role_held_now() {
     let again = get(&a, "/auth/session", &[&stale]).await;
     assert_eq!(again.status(), 401);
     assert!(set(&again)[SESSION_COOKIE].1.contains("Max-Age=0"));
+}
+
+// Two tabs renew one session with the same refresh token. The issuer
+// refuses the second, which must not clear the cookie the first renewed.
+#[tokio::test]
+async fn a_refused_renewal_keeps_a_session_that_has_not_expired() {
+    let ti = TestIssuer::start().await;
+    let a = replica(&ti);
+    ti.set_lifetime(30);
+    let session = sign_in(&ti, &a).await;
+    let first = get(&a, "/auth/session", &[&session]).await;
+    assert!(set(&first).contains_key(SESSION_COOKIE), "renewed");
+    let second = get(&a, "/auth/session", &[&session]).await;
+    assert_eq!(second.status(), 200);
+    assert!(!set(&second).contains_key(SESSION_COOKIE));
+    assert_eq!(body(second).await["sub"], "u1");
 }
 
 // A session reports renewBy a minute before its ID token expires and

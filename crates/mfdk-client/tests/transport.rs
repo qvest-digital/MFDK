@@ -66,7 +66,7 @@ async fn transport_loss_does_not_spend_auth_renewal() {
 
 #[tokio::test]
 async fn permanent_closes_surface_and_transient_ones_reconnect() {
-    let mut c = scripted(vec![4002, 4005, 4004]).await;
+    let mut c = scripted(vec![4002, 4005, 1013, 4004]).await;
     assert!(
         event(&mut c)
             .await

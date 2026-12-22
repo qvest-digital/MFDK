@@ -206,11 +206,11 @@ fn ids_and_query_parameters_read_as_written() {
     assert_eq!(parse_id("AB"), None);
     assert_eq!(parse_id(&"AB".repeat(16)), None);
     assert_eq!(
-        param("status=scheduled&key=%2Fprogram", "key").as_deref(),
-        Some("/program")
+        param("status=scheduled&key=%2Fprogram", "key"),
+        Ok(Some("/program".into()))
     );
-    assert_eq!(param("status=scheduled", "key"), None);
-    assert_eq!(param("key=%2", "key"), None);
+    assert_eq!(param("status=scheduled", "key"), Ok(None));
+    assert_eq!(param("key=%2", "key"), Err(malformed("key")));
 }
 
 // The 65th unanswered command on a connection finds no slot; a slot
@@ -319,9 +319,7 @@ fn audit(target: &str) -> Audit {
         roles: vec!["operator".into()],
         ..Principal::default()
     };
-    let mut audit = Audit::begin(target, &p);
-    audit.write = |r| AUDITED.lock().unwrap().push(r);
-    audit
+    Audit::begin(target, &p, |r| AUDITED.lock().unwrap().push(r))
 }
 
 // An audit record names who sent a write and what it was answered; a
@@ -397,4 +395,13 @@ fn only_a_request_past_its_role_checks_is_audited() {
         (&json!("u2"), &json!(["viewer"]))
     );
     assert_eq!(refusal(&Method::POST, "jam", Some(&viewer), 422), None);
+}
+
+// A full limit logs its first refusal, then one every FULL_EVERY.
+#[test]
+fn a_full_limit_is_logged_once_an_interval() {
+    let limit = Limit::new("streams", 0);
+    let first = Instant::now();
+    let due = [0, 1, 9, 10, 11, 20].map(|s| limit.due(first + Duration::from_secs(s)));
+    assert_eq!(due, [true, false, false, true, false, true]);
 }

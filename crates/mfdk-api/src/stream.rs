@@ -21,7 +21,8 @@
 //! that takes longer than [`SEND`] to take a message is dropped. A client
 //! that sends no `hello` within [`SEND`] is closed 4004, one whose ping
 //! is still unanswered when the next is due 4002, and a message longer
-//! than [`MAX_MESSAGE`] 1009.
+//! than [`MAX_MESSAGE`] 1009. One past [`STREAMS`](crate::STREAMS) is
+//! closed 1013 at once.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use hyper_util::rt::TokioIo;
 use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Via};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -44,18 +46,18 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::activation::format_time;
 use crate::{
-    Admission, Api, Audit, Backend, Cursor, IN_FLIGHT, MAX_KEY, Pending, Problem, Record, Status,
-    VIEWER_ROLE, authorised, id_string, parse_id, problem,
+    Admission, Api, Audit, Backend, Cursor, IN_FLIGHT, Limit, MAX_KEY, Pending, Problem, Record,
+    Status, VIEWER_ROLE, authorised, id_string, parse_id, problem,
 };
 use mfdk_describe::codec;
 use std::future::Future;
 use std::pin::Pin;
 
-/// The stream protocol's version.
 /// The longest client message: a command request's largest body,
 /// [`MAX_ENVELOPE`], with room for the members a stream `command` adds.
 pub const MAX_MESSAGE: usize = MAX_ENVELOPE + 1024;
 
+/// The stream protocol's version.
 pub const VERSION: u64 = 1;
 
 /// The topics a stream offers; it takes the first two when a `hello`
@@ -97,11 +99,14 @@ fn has(headers: &header::HeaderMap, name: header::HeaderName, token: &str) -> bo
 /// Answers a WebSocket upgrade of `/api/v1/ws` and serves the stream on
 /// it; anything else is malformed. A refusal decided after the upgrade
 /// is read completes it and closes with its code at once, which a
-/// browser can read: 4003 without the viewer role.
+/// browser can read: 4003 without the viewer role, 1013 when `streams`
+/// is full. The stream holds `permit`, its connection's, until it ends.
 pub(crate) fn upgrade<B: Backend>(
     api: Arc<Api>,
     backend: Arc<B>,
     mut req: HttpRequest<Incoming>,
+    permit: Arc<OwnedSemaphorePermit>,
+    streams: Arc<Limit>,
 ) -> Response<Full<Bytes>> {
     let headers = req.headers();
     let upgrades = req.method() == Method::GET
@@ -118,6 +123,7 @@ pub(crate) fn upgrade<B: Backend>(
     let (method, headers) = (req.method().clone(), headers.clone());
     let on = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
+        let _permit = permit;
         let Ok(upgraded) = on.await else {
             return;
         };
@@ -128,7 +134,10 @@ pub(crate) fn upgrade<B: Backend>(
         let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         let who = (method, headers);
         let end = match sender(&api, &who).await {
-            Ok(_) => run(&mut ws, &api, &*backend, &who).await,
+            Ok(_) => match streams.take() {
+                Some(_stream) => run(&mut ws, &api, &*backend, &who).await,
+                None => End::Close(1013),
+            },
             Err(end) => end,
         };
         if let End::Close(code) = end {
@@ -136,7 +145,14 @@ pub(crate) fn upgrade<B: Backend>(
                 code: CloseCode::from(code),
                 reason: "".into(),
             };
-            let _ = tokio::time::timeout(SEND, ws.close(Some(frame))).await;
+            // Reading on until the client closes too keeps an unread
+            // message from resetting the connection before it reads the
+            // code.
+            let _ = tokio::time::timeout(SEND, async {
+                let _ = ws.close(Some(frame)).await;
+                while let Some(Ok(_)) = ws.next().await {}
+            })
+            .await;
         }
     });
     let mut response = Response::new(Full::new(Bytes::new()));

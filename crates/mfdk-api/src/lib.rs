@@ -34,8 +34,9 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -49,7 +50,8 @@ use mfdk_replica::entry::{
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, timeout};
 
 pub use hyper::header::{self, HeaderMap};
 pub use hyper::{Method, Uri};
@@ -57,6 +59,24 @@ pub use problem::Problem;
 
 /// The most commands one connection may have unanswered.
 pub const IN_FLIGHT: usize = 64;
+
+/// The connections served at once, streams included; another is closed
+/// unanswered.
+pub const CONNECTIONS: usize = 256;
+
+/// The most of [`CONNECTIONS`] that streams may hold, so that commands,
+/// sign-in and reads still get one.
+pub const STREAMS: usize = CONNECTIONS / 4 * 3;
+
+/// The shortest time between two log lines about one full [`Limit`].
+const FULL_EVERY: Duration = Duration::from_secs(10);
+
+/// How long a connection may go without a request being served, and how
+/// long a request may take to send its body.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a connection past [`TIMEOUT`] may take to close.
+const CLOSE: Duration = Duration::from_secs(5);
 
 /// The longest `Idempotency-Key`.
 pub const MAX_KEY: usize = 256;
@@ -489,12 +509,13 @@ impl Api {
             "time" => get(is_get, backend.time()),
             "replicas" => get(is_get, backend.replicas()),
             "state" if is_get => {
-                let min_cursor = match param(&query, "min_cursor").map(|c| Cursor::parse(&c)) {
-                    Some(Some(c)) => Some(c),
-                    Some(None) => {
-                        return problem(&Problem::new("malformed").detail("min_cursor"));
-                    }
-                    None => None,
+                let min_cursor = match param(&query, "min_cursor") {
+                    Ok(None) => None,
+                    Ok(Some(c)) => match Cursor::parse(&c) {
+                        Some(c) => Some(c),
+                        None => return problem(&malformed("min_cursor")),
+                    },
+                    Err(p) => return problem(&p),
                 };
                 match backend.state(min_cursor).await {
                     Ok(state) => json_response(200, &state),
@@ -503,8 +524,10 @@ impl Api {
             }
             "state" => not_allowed("GET"),
             "commands" if is_get => {
-                let status = param(&query, "status");
-                let key = param(&query, "key");
+                let (status, key) = match (param(&query, "status"), param(&query, "key")) {
+                    (Ok(status), Ok(key)) => (status, key),
+                    (Err(p), _) | (_, Err(p)) => return problem(&p),
+                };
                 let records: Vec<Value> = backend
                     .records(status.as_deref(), key.as_deref())
                     .iter()
@@ -567,8 +590,7 @@ impl Api {
             return Err(Problem::new("too_large"));
         }
         let request = self.request(name, body, key, principal)?;
-        let mut audit = Audit::begin(name, &request.principal);
-        audit.write = self.audit;
+        let audit = Audit::begin(name, &request.principal, self.audit);
         Ok((request, audit))
     }
 
@@ -580,8 +602,7 @@ impl Api {
         principal: Option<Principal>,
     ) -> Result<(Principal, Audit), Problem> {
         let principal = authorised(principal, CANCEL_ROLE)?;
-        let mut audit = Audit::begin(target, &principal);
-        audit.write = self.audit;
+        let audit = Audit::begin(target, &principal, self.audit);
         Ok((principal, audit))
     }
 
@@ -641,12 +662,14 @@ impl Api {
         let Some(_slot) = Slot::take(in_flight) else {
             return problem(&Problem::new("too_many_in_flight"));
         };
-        let body = match Limited::new(req.into_body(), MAX_ENVELOPE).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+        let body = Limited::new(req.into_body(), MAX_ENVELOPE).collect();
+        let body = match timeout(TIMEOUT, body).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
                 return problem(&Problem::new("too_large"));
             }
-            Err(e) => return problem(&Problem::new("malformed").detail(e.to_string())),
+            Ok(Err(e)) => return problem(&Problem::new("malformed").detail(e.to_string())),
+            Err(_) => return problem(&Problem::new("malformed").detail("the body took too long")),
         };
         let request = match self.submission(target, &body, key, principal) {
             Ok((request, begun)) => {
@@ -725,8 +748,9 @@ pub struct Audit {
 }
 
 impl Audit {
-    /// Starts the record of a submission to `target` by `principal`.
-    pub fn begin(target: &str, principal: &Principal) -> Audit {
+    /// Starts the record of a submission to `target` by `principal`,
+    /// which `write` writes.
+    pub fn begin(target: &str, principal: &Principal, write: fn(Value)) -> Audit {
         Audit {
             record: Some(json!({
                 "target": target,
@@ -735,7 +759,7 @@ impl Audit {
                 "client": principal.client_id,
                 "roles": principal.roles,
             })),
-            write: |r| mfdk_obs::log::audit("command", r),
+            write,
         }
     }
 
@@ -869,26 +893,18 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// The value of the query parameter `name`, percent-decoded.
-fn param(query: &str, name: &str) -> Option<String> {
-    let raw = query
-        .split('&')
-        .filter_map(|p| p.split_once('='))
-        .find(|(k, _)| *k == name)?
-        .1;
-    let mut out = Vec::with_capacity(raw.len());
-    let mut bytes = raw.bytes();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'%' => {
-                let hex = [bytes.next()?, bytes.next()?];
-                out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-            }
-            b'+' => out.push(b' '),
-            b => out.push(b),
-        }
-    }
-    String::from_utf8(out).ok()
+fn malformed(detail: &str) -> Problem {
+    Problem::new("malformed").detail(detail)
+}
+
+/// The value of the query parameter `name`, percent-decoded, if the query
+/// has it; one that does not decode is malformed.
+fn param(query: &str, name: &str) -> Result<Option<String>, Problem> {
+    let mut pairs = query.split('&').filter_map(|p| p.split_once('='));
+    pairs
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| signin::unescape(v).ok_or_else(|| malformed(name)))
+        .transpose()
 }
 
 fn json_response(status: u16, body: &Value) -> Response<Full<Bytes>> {
@@ -925,23 +941,124 @@ fn respond(status: u16, content_type: &'static str, body: &Value) -> Response<Fu
     response
 }
 
+/// How many of `what` are served at once.
+pub(crate) struct Limit {
+    what: &'static str,
+    max: usize,
+    free: Arc<Semaphore>,
+    /// When it was last logged as full.
+    logged: Mutex<Option<Instant>>,
+}
+
+impl Limit {
+    fn new(what: &'static str, max: usize) -> Limit {
+        Limit {
+            what,
+            max,
+            free: Arc::new(Semaphore::new(max)),
+            logged: Mutex::new(None),
+        }
+    }
+
+    /// Room for one more until dropped; `None`, and a log line, when full.
+    pub(crate) fn take(&self) -> Option<OwnedSemaphorePermit> {
+        let permit = self.free.clone().try_acquire_owned().ok();
+        if permit.is_none() && self.due(Instant::now()) {
+            mfdk_obs::log::log(
+                mfdk_obs::log::events::COMMAND_API_FULL,
+                "the command API refuses more until one ends",
+                json!({"limit": self.what, "max": self.max}),
+            );
+        }
+        permit
+    }
+
+    /// Whether a refusal at `now` is logged: the first, then one every
+    /// [`FULL_EVERY`].
+    fn due(&self, now: Instant) -> bool {
+        let mut logged = self.logged.lock().unwrap_or_else(|e| e.into_inner());
+        let due = logged.is_none_or(|at| now.duration_since(at) >= FULL_EVERY);
+        if due {
+            *logged = Some(now);
+        }
+        due
+    }
+}
+
+/// A request being served, counted until dropped.
+struct Serving(Arc<watch::Sender<usize>>);
+
+impl Serving {
+    fn begin(serving: &Arc<watch::Sender<usize>>) -> Serving {
+        serving.send_modify(|n| *n += 1);
+        Serving(serving.clone())
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Returns once no request was served for [`TIMEOUT`].
+async fn idle(mut serving: watch::Receiver<usize>) {
+    loop {
+        let none = *serving.borrow_and_update() == 0;
+        let change = serving.changed();
+        if !none {
+            let _ = change.await;
+        } else if timeout(TIMEOUT, change).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Answers the API on every connection `listener` accepts, HTTP/1.1 or
-/// HTTP/2, until accepting fails.
+/// HTTP/2, up to [`CONNECTIONS`] at once, [`STREAMS`] of them streams. A
+/// failed accept, such as one out of file descriptors, is logged and
+/// retried after [`BACKOFF`]. A connection that serves no request for
+/// [`TIMEOUT`] is closed; one upgraded to a stream is kept by the
+/// stream's own pings instead.
+///
+/// [`BACKOFF`]: mfdk_obs::ops::BACKOFF
 pub async fn serve<B: Backend>(
     listener: TcpListener,
     api: Arc<Api>,
     backend: Arc<B>,
 ) -> std::io::Result<()> {
+    let connections = Limit::new("connections", CONNECTIONS);
+    let streams = Arc::new(Limit::new("streams", STREAMS));
     loop {
-        let (stream, _) = listener.accept().await?;
-        let (api, backend) = (api.clone(), backend.clone());
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                mfdk_obs::log::log(
+                    mfdk_obs::log::events::COMMAND_API_ACCEPT_FAILED,
+                    &format!("command API: accept: {e}"),
+                    Value::Null,
+                );
+                tokio::time::sleep(mfdk_obs::ops::BACKOFF).await;
+                continue;
+            }
+        };
+        let Some(permit) = connections.take() else {
+            continue;
+        };
+        let permit = Arc::new(permit);
+        let (api, backend, streams) = (api.clone(), backend.clone(), streams.clone());
         let in_flight = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
+            let serving = Arc::new(watch::channel(0).0);
+            let idle = idle(serving.subscribe());
             let service = hyper::service::service_fn(move |req: HttpRequest<Incoming>| {
                 let (api, backend, in_flight) = (api.clone(), backend.clone(), in_flight.clone());
+                let (permit, streams) = (permit.clone(), streams.clone());
+                let served = Serving::begin(&serving);
                 async move {
+                    let _served = served;
                     let mut response = if req.uri().path() == "/api/v1/ws" {
-                        stream::upgrade(api.clone(), backend, req)
+                        stream::upgrade(api.clone(), backend, req, permit, streams)
                     } else {
                         api.handle(&*backend, &in_flight, req).await
                     };
@@ -953,9 +1070,13 @@ pub async fn serve<B: Backend>(
                 }
             });
             let builder = auto::Builder::new(TokioExecutor::new());
-            let _ = builder
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .await;
+            let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                () = idle => connection.as_mut().graceful_shutdown(),
+            }
+            let _ = timeout(CLOSE, connection).await;
         });
     }
 }
