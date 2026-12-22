@@ -1,4 +1,4 @@
-//! The series sign-in reports to; the default ones are exported nowhere.
+//! The series sign-in and the view streams report to; the default ones are exported nowhere.
 
 use mfdk_obs::metrics::{Counter, Gauge, Registry};
 
@@ -55,5 +55,40 @@ impl Auth {
             refresh_failed: refresh("failed"),
             grace: r.counter("mfdk_auth_grace_requests_total", &[]),
         }
+    }
+}
+
+/// What the view streams report.
+#[derive(Clone, Debug, Default)]
+pub struct Streams {
+    pub(crate) open: Gauge,
+    pub(crate) resumed: Counter,
+    pub(crate) ring: Counter,
+    pub(crate) send: Counter,
+}
+
+impl Streams {
+    pub fn register(r: &Registry) -> Streams {
+        let reset = |cause| r.counter("mfdk_ui_stream_resets_total", &[("cause", cause)]);
+        Streams {
+            open: r.gauge("mfdk_ui_connections", &[]),
+            resumed: r.counter("mfdk_ui_resumes_total", &[]),
+            ring: reset("ring"),
+            send: reset("send"),
+        }
+    }
+
+    /// A stream opened, until dropped.
+    pub(crate) fn opened(&self) -> Open {
+        self.open.add(1.0);
+        Open(self.open.clone())
+    }
+}
+
+pub(crate) struct Open(Gauge);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.add(-1.0);
     }
 }

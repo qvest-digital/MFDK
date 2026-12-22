@@ -5,7 +5,7 @@
 mod common;
 mod metrics;
 
-use metrics::checks;
+use metrics::{checks, series};
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -225,7 +225,12 @@ async fn start(fake: Fake) -> (String, Arc<Fake>) {
 
 async fn start_as(fake: Fake, authenticate: mfdk_api::Authenticate) -> (String, Arc<Fake>) {
     let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
-    let api = Arc::new(Api::new(&descriptor, "tcgen", "sha256:00", authenticate).unwrap());
+    let api = Api::new(&descriptor, "tcgen", "sha256:00", authenticate).unwrap();
+    start_api(fake, api).await
+}
+
+async fn start_api(fake: Fake, api: Api) -> (String, Arc<Fake>) {
+    let api = Arc::new(api);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let fake = Arc::new(fake);
@@ -1691,4 +1696,72 @@ async fn each_request_counts_its_credential_once() {
         sent += 1.0;
         assert_eq!(checks(&r, "token"), (sent, sent), "{method} {path}");
     }
+}
+
+// The streams open now, those resumed, and those reset: once for a
+// cursor the replica no longer holds, at the start and while it serves,
+// and once for a client that stops reading.
+#[tokio::test]
+async fn the_series_follow_the_streams() {
+    let r = mfdk_obs::metrics::Registry::new();
+    let viewer = |_: &hyper::HeaderMap| {
+        Some(Principal {
+            roles: vec!["viewer".into()],
+            ..Principal::default()
+        })
+    };
+    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(viewer)).unwrap();
+    let api = api.reporting(mfdk_api::series::Streams::register(&r));
+    let (addr, fake) = start_api(Fake::default(), api).await;
+    let read = || {
+        let reset = |c| series(&r, &format!("mfdk_ui_stream_resets_total{{cause=\"{c}\"}}"));
+        let resumed = series(&r, "mfdk_ui_resumes_total");
+        (
+            series(&r, "mfdk_ui_connections"),
+            resumed,
+            reset("ring"),
+            reset("send"),
+        )
+    };
+    assert_eq!(read(), (0.0, 0.0, 0.0, 0.0));
+    let hello =
+        |resume: String| json!({"type": "hello", "v": 1, "topics": ["view"], "resume": resume});
+    let mut resumed = stream(&addr, hello(CURSOR.into())).await;
+    assert_eq!(next(&mut resumed).await["type"], "welcome");
+    assert_eq!(next(&mut resumed).await["type"], "resume");
+    assert_eq!(read(), (1.0, 1.0, 0.0, 0.0));
+    let step = |deltas| {
+        *fake.deltas.lock().unwrap() = deltas;
+        fake.steps.send_modify(|s| *s += 1);
+    };
+    let op = json!([{"op": "add", "path": "/state/w", "value": 1}]);
+    step(vec![delta(101, op)]);
+    assert_eq!(next(&mut resumed).await["type"], "delta");
+    step(vec![]);
+    assert_eq!(next(&mut resumed).await["type"], "snapshot");
+    assert_eq!(read(), (1.0, 1.0, 1.0, 0.0));
+    let gone = Cursor {
+        at: 5,
+        ..Cursor::parse(CURSOR).unwrap()
+    };
+    let mut reset = stream(&addr, hello(gone.to_string())).await;
+    assert_eq!(next(&mut reset).await["type"], "welcome");
+    assert_eq!(next(&mut reset).await["type"], "snapshot");
+    assert_eq!(read(), (2.0, 1.0, 2.0, 0.0));
+    drop((resumed, reset));
+    let mut deaf = stream(&addr, hello(CURSOR.into())).await;
+    assert_eq!(next(&mut deaf).await["type"], "welcome");
+    assert_eq!(next(&mut deaf).await["type"], "resume");
+    // More than the socket buffers hold, which the client never reads.
+    let large = json!([{"op": "add", "path": "/state/w", "value": "x".repeat(32 << 20)}]);
+    step(vec![delta(101, large)]);
+    let dropped = async {
+        while read() != (0.0, 2.0, 2.0, 1.0) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let ended = tokio::time::timeout(2 * mfdk_api::stream::SEND, dropped).await;
+    assert!(ended.is_ok(), "{:?}", read());
+    drop(deaf);
 }

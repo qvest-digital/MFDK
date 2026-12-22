@@ -266,6 +266,10 @@ impl Single {
         let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
         let name = component["name"].as_str().unwrap_or_default();
         let api = mfdk_api::Api::new(descriptor, name, &digest, start.authenticate.clone())
+            .map(|api| match crate::obs::get() {
+                Some(obs) => api.reporting(obs.streams.clone()),
+                None => api,
+            })
             .and_then(|api| api.with_ui(start.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
             .map_err(Exit::refused)?;
         let types = descriptor["types"].as_object().cloned().unwrap_or_default();

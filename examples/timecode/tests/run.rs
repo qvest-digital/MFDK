@@ -244,6 +244,17 @@ fn a_producing_singleton_serves_its_metrics() {
         let one = format!("mfdk_auth_requests_total{labels} 1\n");
         assert!(checked.contains(&one), "{checked}");
     }
+    // So do its view streams.
+    let url = format!("ws://{api}/api/v1/ws").parse().unwrap();
+    let request =
+        tungstenite::ClientRequestBuilder::new(url).with_header("Authorization", "Bearer held");
+    let stream = std::net::TcpStream::connect(&api).unwrap();
+    let _view = tungstenite::client(request, stream).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !get("/metrics").1.contains("mfdk_ui_connections 1\n") {
+        assert!(Instant::now() < deadline, "the view stream is not counted");
+        thread::sleep(Duration::from_millis(50));
+    }
     let schema = mfdk_obs::metrics::schema();
     let exported: BTreeSet<&str> = text
         .lines()

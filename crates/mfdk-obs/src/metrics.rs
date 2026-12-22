@@ -121,9 +121,20 @@ impl Gauge {
         self.0.store(v.to_bits(), Ordering::Relaxed);
     }
 
+    pub fn add(&self, v: f64) {
+        add(&self.0, v);
+    }
+
     pub fn get(&self) -> f64 {
         f64::from_bits(self.0.load(Ordering::Relaxed))
     }
+}
+
+/// Adds `v` to the float whose bits `to` holds.
+fn add(to: &AtomicU64, v: f64) {
+    let _ = to.try_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+        Some((f64::from_bits(s) + v).to_bits())
+    });
 }
 
 /// A histogram over at most [`MAX_BOUNDS`] bounds.
@@ -160,9 +171,7 @@ impl Histogram {
             .position(|&le| v <= le)
             .unwrap_or(b.bounds.len());
         b.counts[at].fetch_add(1, Ordering::Relaxed);
-        let _ = b.sum.try_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
-            Some((f64::from_bits(s) + v).to_bits())
-        });
+        add(&b.sum, v);
     }
 
     /// The observations so far.

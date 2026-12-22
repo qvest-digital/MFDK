@@ -350,6 +350,7 @@ pub struct Api {
     commands: BTreeMap<String, Declared>,
     authenticate: Authenticate,
     ui: Option<ui::Site>,
+    streams: series::Streams,
     /// Where audit records go.
     audit: fn(Value),
 }
@@ -416,8 +417,15 @@ impl Api {
             commands,
             authenticate,
             ui: None,
+            streams: series::Streams::default(),
             audit: |r| mfdk_obs::log::audit("command", r),
         })
+    }
+
+    /// Reports the view streams to `series`.
+    pub fn reporting(mut self, series: series::Streams) -> Api {
+        self.streams = series;
+        self
     }
 
     /// Serves the UI of `declared`, if any, at `/`. A directory that is

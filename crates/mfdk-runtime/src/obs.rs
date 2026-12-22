@@ -299,6 +299,8 @@ pub struct Obs {
     pub secrets: Secrets,
     /// What sign-in reports to.
     pub auth: mfdk_api::series::Auth,
+    /// What the command API's view streams report to.
+    pub streams: mfdk_api::series::Streams,
 }
 
 impl Obs {
@@ -474,6 +476,7 @@ impl Obs {
             told_function: AtomicBool::new(false),
             secrets: Secrets::new(b.descriptor, &r),
             auth: mfdk_api::series::Auth::register(&r),
+            streams: mfdk_api::series::Streams::register(&r),
             health: Arc::new(Health::exported(&r)),
             registry: r,
         }

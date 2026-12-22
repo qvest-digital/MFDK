@@ -348,6 +348,33 @@
           "legendFormat": "{{pod}} issuer up"
         }
       ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "View streams",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (mfdk_ui_connections{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} open"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (cause) (increase(mfdk_ui_stream_resets_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "resets {{cause}}"
+        }
+      ]
     }
   ]
 }

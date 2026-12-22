@@ -626,6 +626,36 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_ui_connections",
+      "type": "gauge",
+      "unit": "",
+      "help": "Open view streams of the command API",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_ui_resumes_total",
+      "type": "counter",
+      "unit": "",
+      "help": "View streams resumed from the cursor their client held",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_ui_stream_resets_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Interruptions of a view stream: ring, a snapshot because the replica no longer held the client's cursor; send, a stream dropped because its client took longer than 5 s to take a message",
+      "labels": {"cause": ["ring", "send"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_audit_records_dropped_total",
       "type": "counter",
       "unit": "",
