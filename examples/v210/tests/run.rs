@@ -279,17 +279,13 @@ fn written(run: &mut Restarting<'_>, dir: &Path, index: u64) {
 
 /// Every unit verdict in the log of engine `k` that names a replica: the
 /// unit, the replicas named and the leader's stamp E, TAI ns.
+/// Read once the engine ended.
 fn verdicts(set: &Set, k: usize) -> Vec<(u64, Vec<u64>, u64)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    // The engine may be writing its log: a read that fails reads none.
-    let Ok(mut store) = Store::open(&set.dir.join(k.to_string()), store_bound(1 << 20)) else {
-        return Vec::new();
-    };
-    let log = runtime
-        .block_on(store.try_get_log_entries(0..))
-        .unwrap_or_default();
+    let mut store = Store::open(&set.dir.join(k.to_string()), store_bound(1 << 20)).unwrap();
+    let log = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
     log.iter()
         .filter_map(|e| match &e.payload {
             EntryPayload::Normal(body) => Entry::decode(body).ok(),
@@ -1510,12 +1506,14 @@ fn built(said: &str) -> Option<u64> {
 // Beside two engines that commit, engine 2 then leaves to resync, and on
 // its input restored once it diverged a fresh incarnation joins and stays
 // in the set. The leader judges a unit only while no engine is withdrawn,
-// and a stall of the host delays every engine's ticks, so an attempt
-// proves nothing when a stall shows on its own in the detection window:
-// engine 0 or 1 withdrew, ended, or counted a late or overrun tick, or
-// the test's own clock saw a gap above the bound. The test then tries
-// again on a new set, three attempts at most; with no such stall the
-// bound stands.
+// and a stall of the host delays every engine's ticks, so a stall before
+// engine 2 diverged excuses a missing verdict or a late one, and that
+// alone: engine 0 or 1 withdrew, ended, or counted a late or overrun tick,
+// engine 2 stopped committing before it diverged, or the test's own clock
+// saw a gap above the bound. The test then tries again on a new set, three
+// attempts at most. A verdict within the bound stands whatever stalled,
+// and what stalls once engine 2 diverged excuses nothing: each engine is
+// back in the set in the end.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
@@ -1564,75 +1562,55 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
         // ring holds it, until engine 2 leaves: its next incarnation writes
         // the flow anew. Its input is restored once it says it diverged,
         // so that incarnation, which computes from its join on, reads no
-        // grain that differs. A change of another engine's state is a
-        // stall.
+        // grain that differs.
         let mut grains = BTreeMap::new();
-        let changed = |run: &Restarting<'_>| {
-            run.exits[exits..].iter().any(|&(k, _)| k != 2)
-                || (0..2).any(|k| run.said[k][marks[k]..].lines().any(|l| STATES.contains(&l)))
+        let left = |run: &Restarting<'_>| {
+            let mut exits = run.exits[exits..].iter();
+            exits.find(|&&(k, _)| k == 2).map(|&(_, code)| code)
         };
-        while run.exits[exits..].iter().all(|&(k, _)| k != 2) && !changed(&run) {
+        // Whether a stall showed, read once: when engine 2 diverged, or
+        // when it did not within twice the bound.
+        let mut stalled = None;
+        while left(&run).is_none() {
             assert!(Instant::now() < deadline, "engine 2 never left");
             member_grains(&set.dir, 2, from..=now_index() + 1, &mut grains);
             thread::sleep(Duration::from_millis(20));
             run.tend();
-            if withholds(&run.said[2][marks[2]..]).is_some() {
+            let said_2 = &run.said[2][marks[2]..];
+            let diverged = withholds(said_2).is_some();
+            if diverged {
                 sources.converge();
             }
+            let given_up = !diverged && now_index() > from + 2 * SECOND;
+            if stalled.is_none() && (diverged || given_up) {
+                watching.store(false, Ordering::Relaxed);
+                let exited = run.exits[exits..].iter().any(|&(k, _)| k != 2);
+                let withdrew =
+                    (0..2).any(|k| run.said[k][marks[k]..].lines().any(|l| STATES.contains(&l)));
+                stalled = Some(exited || withdrew || held_up(said_2) || counted(&ops) > before);
+            }
+            if given_up {
+                break;
+            }
         }
-        if run.exits[exits..].iter().any(|&(k, _)| k == 2) {
-            // The grains engine 2 wrote since the last read, up to its exit.
-            member_grains(&set.dir, 2, from..=now_index() + 1, &mut grains);
-        }
+        // The grains engine 2 wrote since the last read, up to its exit.
+        member_grains(&set.dir, 2, from..=now_index() + 1, &mut grains);
         sources.converge();
-        written(&mut run, &set.dir, from + 2 * SECOND);
-        let found = verdicts(&set, 0);
         watching.store(false, Ordering::Relaxed);
         let gap = gap.join().unwrap();
-        run.tend();
-        // Engine 2 withdraws first once it diverges, then leaves, and its
-        // next incarnation joins; any change of another engine's state is
-        // a stall.
-        let said: Vec<Vec<&str>> = (run.said.iter().zip(&marks))
-            .map(|(s, &m)| s[m..].lines().filter(|l| STATES.contains(l)).collect())
-            .collect();
-        let exited = run.exits[exits..].iter().any(|&(k, _)| k != 2);
-        let late = if exited { 0 } else { counted(&ops) - before };
-        let stalled = exited
-            || !said[0].is_empty()
-            || !said[1].is_empty()
-            || said[2].first() != Some(&"mfdk: withdrawn")
-            || late > 0
-            || gap > bound();
-        if stalled {
-            let exits = &run.exits[exits..];
+        // Engine 2 ended by a stall before it left to resync.
+        let ended = left(&run).is_some_and(|code| code != Some(75));
+        let stalled = ended || stalled.unwrap_or(false) || gap > bound();
+        let Some(diverged) = withholds(&run.said[2][marks[2]..]).filter(|_| !ended) else {
+            assert!(stalled, "engine 2 did not diverge from {from} on");
             eprintln!(
-                "attempt {attempt} spoiled by a stall: exits {exits:?}, states {said:?}, \
-                 {late} late or overrun ticks, a gap of {gap:?}"
+                "attempt {attempt} spoiled by a stall: exits {:?}",
+                run.exits
             );
             run.end();
             continue;
-        }
-        // A verdict with a majority diverges engine 2 at its commit, and it
-        // logs the first tick it withholds diverged: one after the unit
-        // judged, a grain it committed, and one still undecided when the
-        // verdict stamped at E applied, so its last instant is not before
-        // E. From that tick until it leaves it withholds every tick, so
-        // each grain is INVALID.
-        let first = found
-            .first()
-            .unwrap_or_else(|| panic!("no verdict from {from} on"));
-        let diverged = withholds(&run.said[2][marks[2]..]).expect("engine 2 diverged");
-        assert!(
-            diverged > first.0,
-            "withholds from {diverged}, unit {}",
-            first.0
-        );
-        assert!(
-            hold_end(&set.dir, diverged) >= first.2,
-            "tick {diverged} ended its hold before the verdict's stamp {}",
-            first.2
-        );
+        };
+        written(&mut run, &set.dir, from + 2 * SECOND);
         let after: Vec<_> = grains.range(diverged..).collect();
         assert!(!after.is_empty(), "no grain of engine 2 from {diverged} on");
         let valid: Vec<_> = (after.iter()).filter(|(_, g)| **g).collect();
@@ -1651,7 +1629,17 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
             run.tend();
         }
         written(&mut run, &set.dir, now_index() + SECOND);
-        assert!(rejoined(&run.said[2]).is_some(), "engine 2 left again");
+        // A stall may withdraw it for a while, but it resyncs once.
+        while rejoined(&run.said[2]).is_none() {
+            assert!(Instant::now() < deadline, "engine 2 left again");
+            thread::sleep(Duration::from_millis(20));
+            run.tend();
+        }
+        assert_eq!(
+            run.said[2].matches(resync).count(),
+            1,
+            "engine 2 left again"
+        );
         // The resync exit counted in the restart record, which the fresh
         // incarnation exports from its start.
         assert_eq!(
@@ -1664,14 +1652,38 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
             said_2[..left].lines().any(|l| l == "mfdk: withdrawn"),
             "engine 2 left without withdrawing"
         );
+        let last_instant = hold_end(&set.dir, diverged);
         run.end();
-        let engine_2 = set.voters[2].0;
-        assert_eq!(first.1, [engine_2], "the first verdict {first:?}");
+        // Read once the engines ended: opening a store cuts off a record
+        // its engine is still writing.
+        let found = verdicts(&set, 0);
+        let within = |v: &(u64, Vec<u64>, u64)| (from..=from + SECOND).contains(&v.0);
+        if stalled && !found.first().is_some_and(within) {
+            eprintln!("attempt {attempt} spoiled by a stall: verdicts {found:?} from {from}");
+            continue;
+        }
+        // A verdict with a majority diverges engine 2 at its commit, and it
+        // logs the first tick it withholds diverged: one after the unit
+        // judged, a grain it committed, and one still undecided when the
+        // verdict stamped at E applied, so its last instant is not before
+        // E. From that tick until it leaves it withholds every tick, so
+        // each grain is INVALID.
+        let first = found
+            .first()
+            .unwrap_or_else(|| panic!("no verdict from {from} on"));
         assert!(
-            (from..=from + SECOND).contains(&first.0),
-            "unit {} from {from}",
+            diverged > first.0,
+            "withholds from {diverged}, unit {}",
             first.0
         );
+        assert!(
+            last_instant >= first.2,
+            "tick {diverged} ended its hold before the verdict's stamp {}",
+            first.2
+        );
+        let engine_2 = set.voters[2].0;
+        assert_eq!(first.1, [engine_2], "the first verdict {first:?}");
+        assert!(within(first), "unit {} from {from}", first.0);
         return;
     }
     panic!("three attempts in a row saw a stall");
@@ -1721,6 +1733,15 @@ const STATES: [&str; 4] = [
     "mfdk: withdrawn",
     "mfdk: resumed",
 ];
+
+/// Whether the engine that said `said` stopped committing for another
+/// reason before it diverged.
+fn held_up(said: &str) -> bool {
+    let mut branches = said.lines().filter(|l| l.starts_with("mfdk: output 0: "));
+    branches
+        .next()
+        .is_some_and(|l| l != "mfdk: output 0: diverged")
+}
 
 /// Whether the engine that said `said` is in the set at its end: its last
 /// readiness is ready and it is not withdrawn.

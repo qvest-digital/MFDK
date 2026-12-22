@@ -957,11 +957,19 @@ impl<'s> Restarting<'s> {
 
     /// Takes what each engine said, and starts again each that exited.
     pub fn tend(&mut self) {
-        self.tend_after_kill(false);
+        self.tend_engines(None, false);
     }
 
-    fn tend_after_kill(&mut self, empty_zero: bool) {
+    /// [`Restarting::tend`], leaving engine `left` be: one the test ended.
+    pub fn tend_but(&mut self, left: usize) {
+        self.tend_engines(Some(left), false);
+    }
+
+    fn tend_engines(&mut self, left: Option<usize>, empty_zero: bool) {
         for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
+            if Some(k) == left {
+                continue;
+            }
             let status = child.try_wait().unwrap();
             // An exited engine's stdout is at its end, so this returns.
             let ended = |l: &Receiver<String>| status.is_some().then(|| l.iter().collect());
@@ -1013,22 +1021,34 @@ impl<'s> Restarting<'s> {
 
     /// Ends each engine with a SIGTERM: each exits 0, or exited past its
     /// catch-up budget before the SIGTERM reached it.
-    pub fn end(mut self) {
+    pub fn end(self) {
+        self.end_within(Duration::from_secs(25));
+    }
+
+    /// [`Restarting::end`], waiting up to `within` for each exit.
+    pub fn end_within(mut self, within: Duration) {
         for (child, _) in &mut self.engines.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         }
-        for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
-            let code = wait(child, Duration::from_secs(25));
-            if code != Some(0) {
-                // The engine exited, so its stdout is at its end.
-                said.iter().for_each(|l| self.said[k] += &(l + "\n"));
-                assert!(
-                    past_budget(code, &self.said[k], self.rejoins, self.resyncs),
-                    "engine {k} ended {code:?}; it said:\n{}",
-                    self.said[k]
-                );
-            }
+        for k in 0..self.engines.0.len() {
+            self.ended(k, within);
+        }
+    }
+
+    /// Waits up to `within` for engine `k`, sent a SIGTERM, to exit: 0, or
+    /// past its catch-up budget.
+    pub fn ended(&mut self, k: usize, within: Duration) {
+        let (child, said) = &mut self.engines.0[k];
+        let code = wait(child, within);
+        if code != Some(0) {
+            // The engine exited, so its stdout is at its end.
+            said.iter().for_each(|l| self.said[k] += &(l + "\n"));
+            assert!(
+                past_budget(code, &self.said[k], self.rejoins, self.resyncs),
+                "engine {k} ended {code:?}; it said:\n{}",
+                self.said[k]
+            );
         }
     }
 
@@ -1104,7 +1124,7 @@ impl<'s> Restarting<'s> {
             }
             thread::sleep(Duration::from_millis(20));
             let before = self.exits.len();
-            self.tend_after_kill(recovery == Some((0, true)));
+            self.tend_engines(None, recovery == Some((0, true)));
             window.restarted(before, self.exits.len());
 
             if !joiners
