@@ -575,8 +575,8 @@ fn an_input_and_an_output_switch_at_their_tick() {
     let ntsc = Rate::new(60000, 1001).unwrap();
     switches("route-50p", rate(), Scan::Progressive);
     switches("route-5994p", ntsc, Scan::Progressive);
-    // Interlaced inputs: the flow runs at the field rate, two indices a
-    // frame.
+    // Interlaced, the input and the output run at the field rate, two
+    // indices a frame.
     switches("route-50i", rate(), Scan::Tff);
 }
 
@@ -619,10 +619,7 @@ fn switches(name: &str, rate: Rate, scan: Scan) {
         ..input(Fill::Empty)
     };
     let out = OutputSpec {
-        def: FlowDef {
-            rate,
-            ..video(member_flow_id(OUTPUT, 0), 64, 4)
-        },
+        def: flow(&member_flow_id(OUTPUT, 0)),
         ..output(Fill::None)
     };
     let (mut lane, mut reports, opener) = Lane::new(
