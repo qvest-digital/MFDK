@@ -41,9 +41,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
-use std::ffi::OsStr;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -75,6 +73,9 @@ pub const POLL_NS: u64 = 500_000;
 pub const REPORTS: usize = 1024;
 
 /// The readers an input holds opened ahead.
+/// shortcut: with three switches of one input within the second a singleton
+/// reduces ahead, the middle one opens its flow at its tick; raise it if
+/// such bursts are to lose no tick.
 const AHEAD: usize = 2;
 
 /// Why a tick was withheld.
@@ -2724,25 +2725,9 @@ pub(crate) fn ask(
 /// The bytes of an audio sample, 32-bit float.
 const SAMPLE_BYTES: usize = 4;
 
-/// The inode of flow `id`'s data file on `domain`, 0 when there is none:
-/// a flow deleted and created again has another. Each name is taken from
-/// a directory listing, never looked up, so an absent flow costs no lookup
-/// a mount may hold until the name appears.
+/// [`Domain::data_inode`] of flow `id` on `domain`.
 pub fn data_inode(domain: &Domain<'_>, id: &str) -> u64 {
-    use std::os::unix::fs::DirEntryExt;
-    let listed = |dir: &Path, name: &OsStr| {
-        std::fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .find(|entry| entry.file_name() == name)
-    };
-    let flow = domain.flow_path(id);
-    let (Some(dir), Some(name)) = (flow.parent(), flow.file_name()) else {
-        return 0;
-    };
-    listed(dir, name)
-        .and_then(|_| listed(&flow, OsStr::new("data")))
-        .map_or(0, |data| data.ino())
+    domain.data_inode(id)
 }
 
 /// The output `spec` describes, with its member flow created, and its

@@ -12,7 +12,8 @@
 //! reader goes first: the opener answers detach, the tick thread hands
 //! the reader back between two ticks and asks again, and the opener
 //! takes that request and then releases the reader, before it opens the
-//! new flow.
+//! new flow. Where several inputs read that flow, each is detached so, and
+//! it is opened once the last of them let go.
 //!
 //! ```text
 //! tick thread                         opener
@@ -39,6 +40,8 @@
 #![allow(clippy::disallowed_methods)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use mfdk_mxl::domain::Absent;
 
 use crate::lane::{Answer, InputSpec, OpenerEnd, Request, Spent, data_inode, open};
 use crate::params::Route;
@@ -175,6 +178,9 @@ pub fn run(mut end: OpenerEnd<'_, '_>, stop: &AtomicBool) {
                     reported[input] = None;
                     Answer::Opened(opened)
                 }
+                // Another input still holds the old one: asked again next
+                // tick, as after a detach, it opens once that is released.
+                Err(Absent::Replaced) => Answer::Detach,
                 Err(absent) => {
                     if reported[input].as_ref() != Some(&absent)
                         && end.refused.push((input, absent.clone())).is_ok()

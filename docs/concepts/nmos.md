@@ -174,8 +174,10 @@ live at A whatever was seen of the flow before. A process that starts
 later starts on the flows then active.
 
 Until the tick the opener looks at the new flow every 100 ms, so one
-created again meanwhile is opened anew and read as it is then. A flow of
-another kind or rate than the input reads, which the PATCH could not see
+created again meanwhile is opened anew and read as it is then. A flow
+created again while an input reads it is read again after the stall time,
+2 s or 50 ticks if that is longer, and once every input that read it let
+go of the old one. A flow of another kind or rate than the input reads, which the PATCH could not see
 yet, opens no reader: its reads fail and the reason is logged.
 
 `/delivering` says `disabled` of an output that is switched off, which

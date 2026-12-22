@@ -130,6 +130,7 @@ impl mfdk_describe::tick::Samples for SampleView<'_> {
 pub struct Reader<'d, 'l> {
     domain: &'d Domain<'l>,
     raw: mxlFlowReader,
+    id: String,
     format: Format,
     /// The payload bytes of each grain slot of a discrete flow, which
     /// [`Domain::reader`] checked every slot's mapped file holds.
@@ -144,10 +145,16 @@ pub struct Reader<'d, 'l> {
 unsafe impl Send for Reader<'_, '_> {}
 
 impl<'d, 'l> Reader<'d, 'l> {
-    pub(crate) fn new(domain: &'d Domain<'l>, raw: mxlFlowReader, format: Format) -> Self {
+    pub(crate) fn new(
+        domain: &'d Domain<'l>,
+        raw: mxlFlowReader,
+        format: Format,
+        id: String,
+    ) -> Self {
         Reader {
             domain,
             raw,
+            id,
             format,
             slot: 0,
             ring: 0,
@@ -348,13 +355,7 @@ fn failure(status: mxlStatus) -> Failure {
 
 impl Drop for Reader<'_, '_> {
     fn drop(&mut self) {
-        // SAFETY: `raw` came from mxlCreateFlowReader on this instance and
-        // is released once.
-        unsafe {
-            self.domain
-                .libmxl
-                .mxlReleaseFlowReader(self.domain.instance, self.raw)
-        };
+        self.domain.reader_released(&self.id, self.raw);
     }
 }
 

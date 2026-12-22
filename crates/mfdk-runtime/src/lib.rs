@@ -3009,6 +3009,7 @@ fn outputs<'c>(
 fn not_opened(absent: &Absent) -> String {
     match absent {
         Absent::NotFound => "its flow is gone".into(),
+        Absent::Replaced => "its flow was created again".into(),
         Absent::Mismatch(m) => format!("its flow is not opened: {m}"),
         Absent::Mxl { call, status } => format!("its flow is not opened: {call}: status {status}"),
     }

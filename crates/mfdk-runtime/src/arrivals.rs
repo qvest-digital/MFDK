@@ -309,8 +309,8 @@ impl<'d, 'l> Watched<'d, 'l> {
         if self.open.as_ref().is_some_and(|o| o.inode == inode) {
             return;
         }
-        // The old reader goes first: the instance would return it for
-        // the reopen.
+        // The old reader goes first: none is opened while one of the old
+        // data file lives, also of another input, which goes at its listing.
         self.open = None;
         self.mismatch = None;
         if inode == 0 {
@@ -881,6 +881,61 @@ mod tests {
                 *ns >= (at - math.time_of(samples, *e)) as i64,
                 "{late:?} {committed:?}"
             );
+        }
+    }
+
+    // Two inputs on one flow, video-rate grains or audio, are both seen to
+    // receive it again after it was created again.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn inputs_sharing_a_flow_are_seen_after_it_was_created_again() {
+        let libmxl = libmxl();
+        let math = Mxl::new(&libmxl);
+        let rate = Rate::new(50, 1).unwrap();
+        for audio in [false, true] {
+            let dir = Dir::new("arrivals", if audio { "shared-a" } else { "shared-v" });
+            let (flow, format) = if audio {
+                let samples = Rate::new(48_000, 1).unwrap();
+                let essence = Essence::Audio { channels: 1 };
+                (def(0, samples, essence), Format::Audio)
+            } else {
+                (def(0, rate, Essence::Data { max_bytes: 16 }), Format::Data)
+            };
+            let writers = Domain::open(&libmxl, &dir.0).unwrap();
+            let source = || -> Box<dyn FnMut(u64) + '_> {
+                if audio {
+                    let mut w = writers.sample_writer(&flow).unwrap();
+                    Box::new(move |k| w.open(960 * k..960 * (k + 1)).unwrap().commit().unwrap())
+                } else {
+                    let mut w = writers.grain_writer(&flow).unwrap();
+                    Box::new(move |k| w.open(k).unwrap().commit().unwrap())
+                }
+            };
+            let domain = Domain::open(&libmxl, &dir.0).unwrap();
+            let inputs = vec![spec(&flow, format); 2];
+            let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+            let mut write = Some(source());
+            let mut last = 0;
+            for i in 0..100 {
+                if i == 20 {
+                    drop(write.take());
+                    write = Some(source());
+                }
+                let k = math.first_index_from(rate, math.now());
+                if k > last {
+                    write.as_mut().unwrap()(k);
+                    last = k;
+                }
+                for _ in 0..4 {
+                    poll(&mut arrivals, math);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if i == 19 || i == 99 {
+                    let seen = arrivals.seen(math.now());
+                    let readable: Vec<_> = seen.iter().map(|s| s.readable).collect();
+                    assert_eq!(readable, [true, true], "audio {audio}, period {i}");
+                }
+            }
         }
     }
 
