@@ -41,7 +41,8 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/time` | the clock, the fence point, the stamping floor and the lead |
 | `GET /api/v1/replicas` | the set, its leader and each replica's slack |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema |
-| `GET /api/v1/openapi.json` | the OpenAPI 3.1 document |
+| `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
+| `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
 
 A command id is 32 lowercase hex digits. A query value with a percent
 escape that is not two hex digits, or that is not UTF-8 once decoded, is
@@ -496,6 +497,20 @@ extensions carry the declaration from the descriptor:
 | `x-mfdk-lock` | `none` or `scheduled` |
 | `x-mfdk-quantise` | how its apply point is quantised |
 | `x-mfdk-role` | the role it needs |
+
+Its `State` schema is the answer of `GET /api/v1/state` for this
+function: the state's fields without those declared `view = skip`, and
+the key- and breaking-class parameters.
+
+## AsyncAPI
+
+The document describes `GET /api/v1/ws` as one channel with a `ws`
+binding: the messages a client sends under `client.<type>`, and those the
+replica sends under `replica.<type>`. `client.command` has one schema per
+command, its request body with `type`, `id` and `name`, and
+`replica.snapshot` holds the view as the `State` schema does. A function
+without commands has no `client.command`. The close codes and the order
+of the messages are [above](#the-view-stream).
 
 ## Identity and roles
 

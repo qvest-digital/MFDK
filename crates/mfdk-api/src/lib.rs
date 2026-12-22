@@ -22,6 +22,7 @@
 //! each request and answers the GETs under `/auth/`.
 
 pub mod activation;
+pub mod asyncapi;
 pub mod issuer;
 pub mod oidc;
 pub mod openapi;
@@ -339,6 +340,7 @@ struct Declared {
 /// once from the descriptor.
 pub struct Api {
     openapi: Value,
+    asyncapi: Value,
     describe: Value,
     commands: BTreeMap<String, Declared>,
     authenticate: Authenticate,
@@ -373,6 +375,7 @@ impl Api {
             .find(|c| c["name"] == component)
             .ok_or_else(|| format!("no component {component}"))?;
         let (openapi, schemas) = openapi::document(descriptor, c)?;
+        let asyncapi = asyncapi::document(&openapi, &schemas);
         let types = descriptor["types"].as_object().cloned().unwrap_or_default();
         let mut commands = BTreeMap::new();
         for (name, entry) in c["commands"].as_object().into_iter().flatten() {
@@ -402,6 +405,7 @@ impl Api {
         let describe = openapi::describe(c, digest, &schemas);
         Ok(Api {
             openapi,
+            asyncapi,
             describe,
             commands,
             authenticate,
@@ -412,6 +416,11 @@ impl Api {
     /// The OpenAPI document.
     pub fn openapi(&self) -> &Value {
         &self.openapi
+    }
+
+    /// The AsyncAPI document.
+    pub fn asyncapi(&self) -> &Value {
+        &self.asyncapi
     }
 
     /// The request for the command `name` with JSON `body`, under the
@@ -505,6 +514,7 @@ impl Api {
         }
         match rest {
             "openapi.json" => get(is_get, self.openapi.clone()),
+            "asyncapi.json" => get(is_get, self.asyncapi.clone()),
             "describe" => get(is_get, self.describe.clone()),
             "time" => get(is_get, backend.time()),
             "replicas" => get(is_get, backend.replicas()),

@@ -635,6 +635,45 @@ impl Type {
         Ok(self.render_schema())
     }
 
+    /// The JSON Schema of a value of this type as a client reads it in the
+    /// view: every field is there but those declared `view = skip`.
+    pub fn view_schema(&self) -> Result<Value, VocabError> {
+        self.validate()?;
+        Ok(self.viewed().render_schema())
+    }
+
+    /// This type without its skipped fields and defaults.
+    fn viewed(&self) -> Type {
+        let of = |ty: &Type| Box::new(ty.viewed());
+        match self {
+            Type::Struct { fields } => {
+                let read = fields.iter().filter(|f| !f.view_skip).map(|f| Field {
+                    ty: f.ty.viewed(),
+                    default: None,
+                    ..f.clone()
+                });
+                Type::Struct {
+                    fields: read.collect(),
+                }
+            }
+            Type::List { item, max_len } => Type::List {
+                item: of(item),
+                max_len: *max_len,
+            },
+            Type::Set { item } => Type::Set { item: of(item) },
+            Type::Map { key, value } => Type::Map {
+                key: key.clone(),
+                value: of(value),
+            },
+            Type::Option { item } => Type::Option { item: of(item) },
+            Type::Named { name, ty } => Type::Named {
+                name: name.clone(),
+                ty: of(ty),
+            },
+            other => other.clone(),
+        }
+    }
+
     fn render_schema(&self) -> Value {
         match self {
             Type::Int { .. } | Type::Idx => {
@@ -1086,6 +1125,36 @@ mod tests {
         assert_eq!(
             ty.vocabulary(Docs::Omit).unwrap(),
             json!({"struct": {"cache": {"bool": {}, "default": false, "view": "skip"}}})
+        );
+    }
+
+    // The view holds every field but the skipped ones, at every depth, so
+    // its schema requires what the type's own schema defaults.
+    #[test]
+    fn the_view_schema_requires_every_field_it_holds() {
+        let inner = Type::Struct {
+            fields: vec![
+                Field::new("gain", Type::Bool).with_default(json!(false)),
+                Field::new("cache", Type::Bool)
+                    .with_default(json!(false))
+                    .with_view_skip(),
+            ],
+        };
+        let ty = Type::Struct {
+            fields: vec![Field::new("bus", inner).with_default(json!({}))],
+        };
+        assert!(ty.json_schema().unwrap().get("required").is_none());
+        let gain = json!({"type": "boolean"});
+        let bus = json!({
+            "type": "object", "properties": {"gain": gain},
+            "additionalProperties": false, "required": ["gain"],
+        });
+        assert_eq!(
+            ty.view_schema().unwrap(),
+            json!({
+                "type": "object", "properties": {"bus": bus},
+                "additionalProperties": false, "required": ["bus"],
+            })
         );
     }
 

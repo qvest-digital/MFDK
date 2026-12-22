@@ -3789,6 +3789,13 @@ fn check_view_cursor(restamp: bool) {
     let c = Cursor::parse(&cursor).expect("a cursor");
     assert_eq!(c.at, applied, "the command's apply point");
     assert_ne!(c.epoch, 0);
+    // The answer is what the served document says it is.
+    let (status, mut openapi) = http(replicas[0].api.unwrap(), "GET", "/api/v1/openapi.json", "");
+    assert_eq!(status, 200, "{openapi}");
+    let schema = openapi["components"]["schemas"]["State"].take();
+    let schema = jsonschema::draft202012::new(&schema).unwrap();
+    let errors: Vec<String> = schema.iter_errors(&view).map(|e| e.to_string()).collect();
+    assert_eq!(errors, Vec::<String>::new(), "{view}");
     let canonical = mfdk_describe::jcs::to_vec(&view["view"]).unwrap();
     assert_eq!(c.hash, xxhash_rust::xxh3::xxh3_64(&canonical));
     let plain = serde_json::to_vec(&view["view"]).unwrap();

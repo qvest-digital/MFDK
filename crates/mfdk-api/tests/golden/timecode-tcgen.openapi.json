@@ -97,6 +97,200 @@
           "activation"
         ],
         "type": "object"
+      },
+      "State": {
+        "additionalProperties": false,
+        "properties": {
+          "asOf": {
+            "pattern": "^[0-9]+:[0-9]+$",
+            "type": "string"
+          },
+          "cursor": {
+            "pattern": "^[0-9a-f]{48}$",
+            "type": "string"
+          },
+          "view": {
+            "additionalProperties": false,
+            "properties": {
+              "config": {
+                "additionalProperties": false,
+                "properties": {
+                  "drop_frame": {
+                    "description": "Drop-frame labels (29.97 and 59.94 only).",
+                    "type": "boolean"
+                  },
+                  "grain_rate": {
+                    "additionalProperties": false,
+                    "description": "Frame rate of the timecode grid.",
+                    "enum": [
+                      {
+                        "denominator": 1,
+                        "numerator": 25
+                      },
+                      {
+                        "denominator": 1001,
+                        "numerator": 30000
+                      },
+                      {
+                        "denominator": 1,
+                        "numerator": 30
+                      },
+                      {
+                        "denominator": 1,
+                        "numerator": 50
+                      },
+                      {
+                        "denominator": 1001,
+                        "numerator": 60000
+                      },
+                      {
+                        "denominator": 1,
+                        "numerator": 60
+                      }
+                    ],
+                    "properties": {
+                      "denominator": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "numerator": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "numerator",
+                      "denominator"
+                    ],
+                    "type": "object"
+                  },
+                  "tai_utc_s": {
+                    "description": "TAI minus UTC in seconds, for time-of-day mode.",
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
+                    "type": "integer"
+                  },
+                  "utc_offset_s": {
+                    "description": "Local offset from UTC in seconds, for time-of-day mode.",
+                    "maximum": 2147483647,
+                    "minimum": -2147483648,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "drop_frame",
+                  "grain_rate",
+                  "tai_utc_s",
+                  "utc_offset_s"
+                ],
+                "type": "object"
+              },
+              "io": {
+                "additionalProperties": false,
+                "properties": {
+                  "inputs": {
+                    "additionalProperties": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "fill": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "liveness": {
+                          "enum": [
+                            "live",
+                            "lost"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "fill",
+                        "liveness"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "object"
+                  },
+                  "outputs": {
+                    "additionalProperties": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "enabled"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "inputs",
+                  "outputs"
+                ],
+                "type": "object"
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "at": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "mode": {
+                        "maximum": 4294967295,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "tc_frames": {
+                        "maximum": 4294967295,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "user_bits": {
+                        "maximum": 4294967295,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "at",
+                      "mode",
+                      "tc_frames",
+                      "user_bits"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "config",
+              "io",
+              "state"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "asOf",
+          "cursor",
+          "view"
+        ],
+        "type": "object"
       }
     }
   },
@@ -106,6 +300,64 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/asyncapi.json": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The AsyncAPI document of the view stream"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "unauthenticated"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`unauthenticated`"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "forbidden"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`forbidden`"
+          }
+        }
+      }
+    },
     "/api/v1/commands": {
       "get": {
         "parameters": [
@@ -1744,7 +1996,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/State"
                 }
               }
             },

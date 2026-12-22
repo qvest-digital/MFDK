@@ -48,6 +48,44 @@ struct Fake {
     settled: Mutex<Vec<Record>>,
 }
 
+/// The view of the timecode example at its defaults, before a command.
+fn view() -> Value {
+    json!({
+        "state": {"at": 0, "mode": 0, "tc_frames": 0, "user_bits": 0},
+        "config": {
+            "drop_frame": false,
+            "grain_rate": {"numerator": 50, "denominator": 1},
+            "tai_utc_s": 37,
+            "utc_offset_s": 0,
+        },
+        "io": {"inputs": {}, "outputs": {"timecode": {"enabled": true}}},
+    })
+}
+
+/// The messages `side`, `client` or `replica`, sends by the AsyncAPI
+/// document the API serves for the timecode example.
+fn messages(side: &str) -> jsonschema::Validator {
+    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(mfdk_api::Off)).unwrap();
+    let document = api.asyncapi();
+    let all = document["components"]["messages"].as_object().unwrap();
+    let of = all.iter().filter(|(k, _)| k.starts_with(side));
+    let payloads: Vec<&Value> = of.map(|(_, m)| &m["payload"]).collect();
+    assert!(payloads.len() > 4);
+    let schema = json!({"oneOf": payloads, "components": document["components"]});
+    jsonschema::draft7::new(&schema).unwrap()
+}
+
+/// Fails unless `message` is one the document lets `side` send.
+fn documented(side: &str, message: &Value) {
+    static REPLICA: std::sync::LazyLock<jsonschema::Validator> =
+        std::sync::LazyLock::new(|| messages("replica"));
+    static CLIENT: std::sync::LazyLock<jsonschema::Validator> =
+        std::sync::LazyLock::new(|| messages("client"));
+    let of = if side == "client" { &CLIENT } else { &REPLICA };
+    assert!(of.is_valid(message), "{side}: undocumented {message}");
+}
+
 fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
     Record {
         id: CommandId([id; 16]),
@@ -120,7 +158,7 @@ impl Backend for Fake {
         if min_cursor.is_some_and(|c| c.at == u64::MAX) {
             return Err(Problem::new("not_applied"));
         }
-        Ok(json!({"cursor": CURSOR, "view": {}}))
+        Ok(json!({"cursor": CURSOR, "asOf": "1:0", "view": view()}))
     }
 
     fn since(&self, cursor: &Cursor) -> Option<Vec<Delta>> {
@@ -154,7 +192,10 @@ impl Backend for Fake {
 
     fn status(&self) -> Value {
         let leaving = self.leaving.load(Ordering::Relaxed);
-        json!({"replica": 1, "leader": true, "halted": false, "leaving": leaving})
+        json!({
+            "replica": 1, "contact": "ok", "leader": true, "halted": false,
+            "commands": "available", "leaving": leaving,
+        })
     }
 
     fn time(&self) -> Value {
@@ -409,6 +450,7 @@ async fn records_cancels_and_reads_have_their_routes() {
         ("/api/v1/replicas", "leader"),
         ("/api/v1/describe", "commands"),
         ("/api/v1/openapi.json", "paths"),
+        ("/api/v1/asyncapi.json", "channels"),
     ] {
         let r = call(&addr, "GET", path, &[], "").await;
         assert!(
@@ -751,7 +793,11 @@ async fn received(ws: &mut Ws) -> Value {
     loop {
         let message = tokio::time::timeout(DEADLINE, ws.next()).await.unwrap();
         match message {
-            Some(Ok(Message::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(Message::Text(t))) => {
+                let message = serde_json::from_str(&t).unwrap();
+                documented("replica", &message);
+                return message;
+            }
             Some(Ok(Message::Close(frame))) => {
                 let code = frame.map(|f| u16::from(f.code));
                 return json!({"close": code});
@@ -759,6 +805,37 @@ async fn received(ws: &mut Ws) -> Value {
             Some(Ok(_)) => {}
             other => panic!("the stream ended: {other:?}"),
         }
+    }
+}
+
+// The document takes the client messages the stream takes, and none it
+// closes or answers malformed: an unknown command, a second version, a
+// topic not offered, a call without its key.
+#[test]
+fn the_document_describes_what_a_client_sends() {
+    let id = "01".repeat(16);
+    for message in [
+        json!({"type": "hello", "v": 1}),
+        json!({"type": "hello", "v": 1, "resume": CURSOR, "topics": ["view", "pending"]}),
+        json!({"type": "command", "id": "k", "name": "jam", "args": {"tc_frames": 1}}),
+        json!({"type": "command", "id": "k", "name": "time_of_day", "args": {}, "late": "reject"}),
+        json!({"type": "cancel", "id": "k", "target": id}),
+        json!({"type": "ping", "t": "any"}),
+        json!({"type": "pong", "t": 3}),
+    ] {
+        documented("client", &message);
+    }
+    let client = messages("client");
+    for message in [
+        json!({"type": "hello", "v": 2}),
+        json!({"type": "hello", "v": 1, "topics": ["other"]}),
+        json!({"type": "command", "id": "k", "name": "other", "args": {}}),
+        json!({"type": "command", "id": "k", "name": "jam", "args": {}}),
+        json!({"type": "command", "name": "jam", "args": {"tc_frames": 1}}),
+        json!({"type": "cancel", "id": "", "target": id}),
+        json!({"type": "other"}),
+    ] {
+        assert!(!client.is_valid(&message), "{message}");
     }
 }
 
@@ -789,7 +866,7 @@ async fn a_stream_sends_a_snapshot_then_each_change() {
     assert_eq!(next(&mut ws).await["type"], "status");
     assert_eq!(
         next(&mut ws).await,
-        json!({"type": "snapshot", "cursor": CURSOR, "view": {}, "commands": {}})
+        json!({"type": "snapshot", "cursor": CURSOR, "asOf": "1:0", "view": view(), "commands": {}})
     );
     let op = json!([{"op": "replace", "path": "/state/v", "value": 2}]);
     *fake.deltas.lock().unwrap() = vec![delta(101, json!([])), delta(102, op.clone())];

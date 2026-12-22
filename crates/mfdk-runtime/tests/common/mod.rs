@@ -80,6 +80,7 @@ pub fn descriptor(class: &str) -> Value {
     });
     json!({
         "function": {"name": "test"},
+        "parameters": {"level": {"u32": {}, "change": "key"}},
         "components": [{
             "name": "test",
             "state": {"class": class, "maxBytes": MAX_STATE, "type": state_type()},
