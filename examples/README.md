@@ -21,7 +21,7 @@ the runtime withholds its result.
 | [v210](v210/) | video: an output whose geometry follows its input's flow, and replicas found computing other pictures by their hashes |
 | [stubdev](stubdev/) | a function on a device behind an extension: the extension hooks, a device fault that makes a tick `Suspect`, and a device absent at start |
 | [probe](probe/) | a function that computes nothing: an input family reading other writers' flows, whose commit windows its input metrics show |
-| [tally](tally/) | map cue IDs to tally IDs by command and write one ordered event envelope per tick, including empty ticks |
+| [tally](tally/) | map cue IDs to tally IDs by command and write one ordered event envelope per tick, including empty ticks; it serves a page of its own at `/` |
 
 The timecode generator also tests the C application binary interface (ABI):
 [tcgen.c](../crates/mfdk-c/tests/c/tcgen.c), whose descriptor equals the

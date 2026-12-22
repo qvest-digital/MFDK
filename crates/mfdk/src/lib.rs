@@ -27,7 +27,7 @@ pub use mfdk_describe::describe::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
     Extension, FamilyRef, Fill, FlowDef, Geometry, Identity, In, InFamily, InputFlows, Interlace,
     Margin, Member, MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Port, Profile, Rate,
-    Refuse, Scalar, StateClass, TelemetryType, UiBundle, Verify, Video,
+    Refuse, Scalar, StateClass, TelemetryType, Ui, Verify, Video,
 };
 pub use mfdk_describe::envelope::{Envelope, EnvelopeError, EnvelopeWriter};
 pub use mfdk_describe::ext;
@@ -38,7 +38,7 @@ pub use mfdk_describe::tick::{
     Counter, Gauge, Histogram, InputRef, InputState, Inputs, Ins, LogEvent, Metric, Outcome,
     OutputRef, Outputs, Outs, Read, Samples, SamplesMut, Source, Tick,
 };
-pub use mfdk_macros::{Commands, Parameters, Snapshot, State, function};
+pub use mfdk_macros::{Commands, Parameters, Snapshot, State, function, include_ui};
 pub use mfdk_rt::gate;
 pub use mfdk_rt::host::Signal;
 pub use mfdk_rt::lane::Stop;

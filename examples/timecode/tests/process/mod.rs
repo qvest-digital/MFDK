@@ -29,7 +29,7 @@ use mfdk_replica::{node_id, pki};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use openraft::{EntryPayload, RaftLogReader};
-use port::free;
+pub use port::free;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };

@@ -110,6 +110,10 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
     case 7: /* a domain written ahead */
         mfdk_d_domain_ahead_ms(d, "d", 40);
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 12: /* a UI directory under the default policy, and under its own */
+    case 13:
+        mfdk_d_ui(d, "/srv/ui", variant == 12 ? NULL : "default-src 'none'");
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
     case 8: /* ahead of a domain never declared */
         mfdk_d_domain_ahead_ms(d, "other", 40);
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
@@ -230,6 +234,13 @@ int main(void) {
     variant = 10;
     CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
     CHECK(strstr(text(buf), "a worker is declared while IS-04 or IS-12 is off") != NULL);
+
+    variant = 12;
+    CHECK(describe_json(&fn, buf) == MFDK_OK);
+    CHECK(strstr(text(buf), "\"ui\":{\"bundle\":\"dir\",\"dir\":\"/srv/ui\"}") != NULL);
+    variant = 13;
+    CHECK(describe_json(&fn, buf) == MFDK_OK);
+    CHECK(strstr(text(buf), "\"csp\":\"default-src 'none'\"") != NULL);
 
     variant = 5;
     CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);

@@ -306,6 +306,10 @@ impl Set {
             }),
             ahead_ns: 0,
             followed: Vec::new(),
+            ui: Some((
+                mfdk_describe::describe::Ui::embedded(&[("index.html", b"the page")]),
+                None,
+            )),
             fixed: mfdk_runtime::replica::api::Fixed {
                 config: serde_json::json!({"level": 3}),
                 inputs: vec![("in".into(), serde_json::json!("silence"))],

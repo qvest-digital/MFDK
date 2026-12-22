@@ -12,6 +12,8 @@ use process::{Restarting, Set, copied};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,28 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 fn rate() -> Rate {
     Rate::new(50, 1).unwrap()
+}
+
+/// Fails unless the engine serves its UI at `/` under the declared policy.
+fn page(addr: &str) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nhost: api\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    assert!(
+        reply.contains("content-security-policy: default-src 'none'; frame-"),
+        "{reply}"
+    );
+    assert!(
+        reply.ends_with(include_str!("../web/index.html")),
+        "{reply}"
+    );
 }
 
 fn map_cue(addr: &str) {
@@ -100,6 +124,82 @@ fn agree(dir: &Path, first: u64, mapped: bool) -> u64 {
     }
 }
 
+/// Writes the cue source in the domain at `path` until `stop` closes, and
+/// says when its flow exists.
+fn source(path: &Path, ready: Sender<()>, stop: Receiver<()>) {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&lib, path).unwrap();
+    let mut writer = domain
+        .grain_writer(&FlowDef {
+            id: SOURCE.into(),
+            label: "cues".into(),
+            group_hint: "source:cues".into(),
+            lateness: None,
+            its_shift: Vec::new(),
+            rate: rate(),
+            essence: Essence::Data { max_bytes: 4096 },
+        })
+        .unwrap();
+    let math = Mxl::new(&lib);
+    let mut next = math.index_at(rate(), math.now());
+    ready.send(()).unwrap();
+    while matches!(
+        stop.recv_timeout(Duration::from_millis(2)),
+        Err(RecvTimeoutError::Timeout)
+    ) {
+        let ahead = math.index_at(rate(), math.now()) + 1;
+        for i in next..ahead {
+            let mut grain = writer.open(i).unwrap();
+            let mut cues = EnvelopeWriter::start(grain.payload(), 2, 2);
+            cues.push(&[7, 1]).unwrap();
+            cues.push(&[7, 0]).unwrap();
+            grain.commit().unwrap();
+        }
+        next = ahead;
+    }
+}
+
+fn io() -> String {
+    serde_json::json!([
+        {"direction":"Input","port":"cues","type":"MxlFlow","id":SOURCE},
+        {"direction":"Output","port":PORT,"type":"MxlFlow","id":FLOW}
+    ])
+    .to_string()
+}
+
+// A singleton starts on a path of its own, which serves the UI too.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_serves_its_page() {
+    let mut b = process::Booking::new("page");
+    let addr = process::free();
+    b.write("io.json", &io());
+    b.set("MFDK_AUTH_MODE", "off");
+    b.set("MFDK_API_LISTEN", &addr);
+    let path = b.dir.join("mxl");
+    thread::scope(|scope| {
+        let (_stop, rx) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        scope.spawn(move || source(&path, ready, rx));
+        started.recv_timeout(LIMIT).unwrap();
+        let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+        let lines = process::lines(&mut child);
+        // Ends the process with the test, a failed one too.
+        let engine = process::Engines(vec![(child, lines)]);
+        let deadline = Instant::now() + LIMIT;
+        while TcpStream::connect(&addr).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "no API at {addr}: {:?}",
+                engine.0[0].1.try_iter().collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        page(&addr);
+    });
+}
+
 // Restarting already checks the cause of each exit against the log.
 // A stall can exhaust the replacement's catch-up budget. Only the one
 // map command can require a resync, and neither survivor may restart.
@@ -128,57 +228,22 @@ fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
         .local_addr()
         .unwrap()
         .to_string();
-    let io = serde_json::json!([
-        {"direction":"Input","port":"cues","type":"MxlFlow","id":SOURCE},
-        {"direction":"Output","port":PORT,"type":"MxlFlow","id":FLOW}
-    ]);
     for engine in &mut set.engines {
-        engine.write("io.json", &io.to_string());
+        engine.write("io.json", &io());
         engine.set("MFDK_AUTH_MODE", "off");
         engine.set("MFDK_API_LISTEN", "127.0.0.1:0");
     }
     set.engines[0].set("MFDK_API_LISTEN", &addr);
     let dir = set.dir.join("mxl");
     thread::scope(|scope| {
-        let (stop, rx) = std::sync::mpsc::channel::<()>();
-        let (ready, started) = std::sync::mpsc::channel();
+        let (stop, rx) = mpsc::channel::<()>();
+        let (ready, started) = mpsc::channel();
         let path = &dir;
-        scope.spawn(move || {
-            // SAFETY: the path holds the domain runtime's libmxl.
-            let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
-            let domain = Domain::open(&lib, path).unwrap();
-            let mut writer = domain
-                .grain_writer(&FlowDef {
-                    id: SOURCE.into(),
-                    label: "cues".into(),
-                    group_hint: "source:cues".into(),
-                    lateness: None,
-                    its_shift: Vec::new(),
-                    rate: rate(),
-                    essence: Essence::Data { max_bytes: 4096 },
-                })
-                .unwrap();
-            let math = Mxl::new(&lib);
-            let mut next = math.index_at(rate(), math.now());
-            ready.send(()).unwrap();
-            while matches!(
-                rx.recv_timeout(Duration::from_millis(2)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let ahead = math.index_at(rate(), math.now()) + 1;
-                for i in next..ahead {
-                    let mut grain = writer.open(i).unwrap();
-                    let mut cues = EnvelopeWriter::start(grain.payload(), 2, 2);
-                    cues.push(&[7, 1]).unwrap();
-                    cues.push(&[7, 0]).unwrap();
-                    grain.commit().unwrap();
-                }
-                next = ahead;
-            }
-        });
+        scope.spawn(move || source(path, ready, rx));
         started.recv_timeout(LIMIT).unwrap();
         let (engines, _) = set.start();
         let before = agree(&dir, 0, false);
+        page(&addr);
         map_cue(&addr);
         agree(&dir, before + 1, true);
         // A fresh voter can reduce past the map command while it is

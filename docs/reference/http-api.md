@@ -43,6 +43,7 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
+| `GET /` and every path not below `/api` or `/auth` | the function's [own UI](#a-functions-own-ui), where it declares one; `not_found` otherwise |
 
 A command id is 32 lowercase hex digits. A query value with a percent
 escape that is not two hex digits, or that is not UTF-8 once decoded, is
@@ -252,6 +253,54 @@ button.onclick = async () => {
   renewal, on close 4003 or after three abnormal closes without sync.
   A 401 or redirect takes the page to sign-in. Call `client.close()`
   to stop the worker and settle outstanding calls as unknown.
+
+## A function's own UI
+
+`describe` declares the files of a web UI, which the function serves on
+the API's origin:
+
+```rust,ignore
+d.ui(Ui::embedded(mfdk::include_ui!("web/dist")), None);
+d.ui(Ui::dir("/srv/ui"), Some(
+    "default-src 'self'; img-src 'self' data:; frame-ancestors 'self'; base-uri 'self'",
+));
+```
+
+`include_ui!` puts the files of a directory of the crate into the
+binary. The UI's own build fills that directory first: without it, or
+without an `index.html` in it, the function does not compile. `Ui::dir`
+reads a directory of the image once, as the function starts, and keeps
+its files in the engine's memory: a changed file is served after a
+restart. The function refuses to start without its `index.html`, or
+where the files hold more than 32 MiB together. C declares a directory
+with [`mfdk_d_ui`](c-abi.md). The [tally](../../examples/tally/) example
+serves a page.
+
+- A path that names no file answers `index.html`, so a page's own
+  routes load it. One that ends like an asset, `.js` or `.png`, is
+  `not_found` instead. Nothing outside the directory is served,
+  through a path or a symlink. Names with a leading dot, such as `.env`,
+  are left out, but `.well-known`.
+- The files need no sign-in: the page loads first, and its requests to
+  the API say whether to send the user to
+  [`/auth/login`](#browser-sign-in). Put nothing secret in them.
+- A file with a content hash in its name is cached for good: 8 letters
+  and digits with an upper-case letter and a digit, or 16 hex digits or
+  more, after the name's last `-` or `.`, as in `index-B4xRk2Qz.js`. Any
+  other is revalidated by its `ETag`.
+- The second argument is the Content-Security-Policy, by default
+  `default-src 'self'; frame-ancestors 'self'; base-uri 'self'`. It
+  allows the view stream, the [browser module](#browser-module) and its
+  worker, and the way to sign-in. It refuses inline scripts and styles,
+  and a page of another origin that frames this one to have its buttons
+  pressed. A declared policy replaces the default whole, so repeat
+  `frame-ancestors` in it.
+- A page's connections, up to six over HTTP/1.1, count among the 256 a
+  replica serves. A download that takes more than 35 s on a connection
+  with no other request is cut.
+- While a rolling update replaces the replicas, a page and its assets can
+  come from two builds, and an asset only the other build has is
+  `not_found`; loading the page again after the update mends it.
 
 ## The view stream
 

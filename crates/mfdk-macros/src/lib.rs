@@ -120,6 +120,7 @@
 
 mod attrs;
 mod expand;
+mod ui;
 
 use proc_macro::TokenStream;
 use syn::{DeriveInput, parse_macro_input};
@@ -206,6 +207,21 @@ pub fn derive_snapshot(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn function(args: TokenStream, item: TokenStream) -> TokenStream {
     into(expand::function(args.into(), item.into()))
+}
+
+/// The files of a directory, relative to the crate's own, as the table
+/// `Ui::embedded` takes: `include_ui!("web/dist")`. It fails the build
+/// without the directory or an `index.html` in it, and for a symlink that
+/// leaves it. A changed file rebuilds the crate; an added one alone does
+/// not, so a build script that prints
+/// `cargo::rerun-if-changed=web/dist` covers a file no other file names.
+///
+/// ```compile_fail
+/// let files = mfdk::include_ui!("web/none");
+/// ```
+#[proc_macro]
+pub fn include_ui(input: TokenStream) -> TokenStream {
+    into(ui::include(&parse_macro_input!(input as syn::LitStr)))
 }
 
 fn into(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {

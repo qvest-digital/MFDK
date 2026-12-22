@@ -3789,6 +3789,8 @@ fn check_view_cursor(restamp: bool) {
     let c = Cursor::parse(&cursor).expect("a cursor");
     assert_eq!(c.at, applied, "the command's apply point");
     assert_ne!(c.epoch, 0);
+    // The declared UI has `/` and takes no POST; without one it is a 404.
+    assert_eq!(http(replicas[0].api.unwrap(), "POST", "/", "").0, 405);
     // The answer is what the served document says it is.
     let (status, mut openapi) = http(replicas[0].api.unwrap(), "GET", "/api/v1/openapi.json", "");
     assert_eq!(status, 200, "{openapi}");

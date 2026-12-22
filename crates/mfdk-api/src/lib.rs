@@ -19,7 +19,8 @@
 //! [`Backend`] takes a checked request to the log and answers with its
 //! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener, and the
 //! view [`stream`] on a WebSocket. An [`Authenticator`] says who sent
-//! each request and answers the GETs under `/auth/`.
+//! each request and answers the GETs under `/auth/`. The function's own
+//! [`ui`], if it declares one, takes the paths left.
 
 pub mod activation;
 pub mod asyncapi;
@@ -30,6 +31,7 @@ pub mod problem;
 pub mod signin;
 pub mod stream;
 pub mod token;
+pub mod ui;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -40,11 +42,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::{Request as HttpRequest, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use mfdk_describe::codec;
+use mfdk_describe::describe::Ui;
 use mfdk_describe::vocab::{Type, from_vocabulary};
 use mfdk_replica::entry::{
     CommandDigest, CommandId, Late, MAX_ENVELOPE, Principal, Request, Requested, Via,
@@ -341,9 +344,11 @@ struct Declared {
 pub struct Api {
     openapi: Value,
     asyncapi: Value,
-    describe: Value,
+    /// The answers of openapi.json, asyncapi.json and describe.
+    documents: [Bytes; 3],
     commands: BTreeMap<String, Declared>,
     authenticate: Authenticate,
+    ui: Option<ui::Site>,
     /// Where audit records go.
     audit: fn(Value),
 }
@@ -404,13 +409,23 @@ impl Api {
         }
         let describe = openapi::describe(c, digest, &schemas);
         Ok(Api {
+            documents: [&openapi, &asyncapi, &describe].map(|d| Bytes::from(d.to_string())),
             openapi,
             asyncapi,
-            describe,
             commands,
             authenticate,
+            ui: None,
             audit: |r| mfdk_obs::log::audit("command", r),
         })
+    }
+
+    /// Serves the UI of `declared`, if any, at `/`. A directory that is
+    /// missing or a UI without an `index.html` is an error.
+    pub fn with_ui(mut self, declared: Option<(&Ui, Option<&str>)>) -> Result<Api, String> {
+        self.ui = declared
+            .map(|(ui, csp)| ui::Site::new(ui, csp))
+            .transpose()?;
+        Ok(self)
     }
 
     /// The OpenAPI document.
@@ -498,11 +513,27 @@ impl Api {
             return answer.await;
         }
         let Some(rest) = path.strip_prefix("/api/v1/") else {
-            return problem(&Problem::new("not_found"));
+            let Some(ui) = &self.ui else {
+                return problem(&Problem::new("not_found"));
+            };
+            // A `+` is itself in a path, unlike in a query.
+            let Some(path) = signin::unescape(&path.replace('+', "%2B")) else {
+                return problem(&malformed("the path"));
+            };
+            let path = path.trim_start_matches('/');
+            return match path.split('/').next() {
+                Some("api" | "auth") => problem(&Problem::new("not_found")),
+                _ => ui.answer(req.method(), path, req.headers()),
+            };
         };
         let method = req.method().clone();
         let get = |allowed: bool, value: Value| match allowed {
             true => json_response(200, &value),
+            false => not_allowed("GET"),
+        };
+        // Shared by every answer, so unread ones hold no copy.
+        let document = |body: &Bytes| match method == Method::GET {
+            true => response(200, "application/json", body.clone()),
             false => not_allowed("GET"),
         };
         let is_get = method == Method::GET;
@@ -513,9 +544,9 @@ impl Api {
             }
         }
         match rest {
-            "openapi.json" => get(is_get, self.openapi.clone()),
-            "asyncapi.json" => get(is_get, self.asyncapi.clone()),
-            "describe" => get(is_get, self.describe.clone()),
+            "openapi.json" => document(&self.documents[0]),
+            "asyncapi.json" => document(&self.documents[1]),
+            "describe" => document(&self.documents[2]),
             "time" => get(is_get, backend.time()),
             "replicas" => get(is_get, backend.replicas()),
             "state" if is_get => {
@@ -950,7 +981,21 @@ pub(crate) fn not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
 }
 
 fn respond(status: u16, content_type: &'static str, body: &Value) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+    response(status, content_type, body.to_string().into())
+}
+
+/// Leaves out the body of an answer to HEAD and keeps its length: hyper
+/// drops it on HTTP/1.1 alone, and an HTTP/2 client resets the stream.
+fn headers_only(response: &mut Response<Full<Bytes>>) {
+    let length = response.body().size_hint().exact().unwrap_or(0);
+    if length > 0 {
+        (response.headers_mut()).insert(header::CONTENT_LENGTH, length.into());
+        *response.body_mut() = Full::default();
+    }
+}
+
+fn response(status: u16, content_type: &'static str, body: Bytes) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body));
     *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or_default();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1075,11 +1120,15 @@ pub async fn serve<B: Backend>(
                 let served = Serving::begin(&serving);
                 async move {
                     let _served = served;
+                    let head = req.method() == Method::HEAD;
                     let mut response = if req.uri().path() == "/api/v1/ws" {
                         stream::upgrade(api.clone(), backend, req, permit, streams)
                     } else {
                         api.handle(&*backend, &in_flight, req).await
                     };
+                    if head {
+                        headers_only(&mut response);
+                    }
                     if api.authenticate.off() {
                         let off = header::HeaderValue::from_static("off");
                         response.headers_mut().insert(AUTH_HEADER, off);

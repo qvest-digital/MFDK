@@ -337,6 +337,8 @@ pub struct Setup<'a> {
     /// Who sends a request to the command API; with `MFDK_API_LISTEN`
     /// set, the API takes requests only from whom it establishes.
     pub authenticate: mfdk_api::Authenticate,
+    /// The function's own UI, with its policy.
+    pub ui: Option<(mfdk_describe::describe::Ui, Option<String>)>,
     /// What the API's view holds beside the state.
     pub fixed: api::Fixed,
     /// The leader's observer of raises from the set's starting
@@ -867,6 +869,7 @@ impl Replica {
             let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
             let name = component["name"].as_str().unwrap_or_default();
             let api = mfdk_api::Api::new(s.descriptor, name, &digest, s.authenticate.clone())
+                .and_then(|api| api.with_ui(s.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
                 .map_err(Exit::refused)?;
             let types = s.descriptor["types"]
                 .as_object()
