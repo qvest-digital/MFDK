@@ -54,7 +54,12 @@ impl Schedule {
         !endpoints.is_empty() && now >= self.due
     }
 
-    fn failed(&mut self, now: Instant) {
+    /// After a failed step of `reg`. One that progressed starts the backoff again:
+    /// registries that fail in turn are each due before their Nodes expire.
+    fn failed(&mut self, now: Instant, reg: &Registration) {
+        if reg.progressed() {
+            self.backoff = MIN_BACKOFF;
+        }
         self.due = now + self.backoff;
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
     }
@@ -405,7 +410,7 @@ impl Nmos {
                 ) => {
                     let msg = format!("NMOS registry {at}: {why}");
                     log(events::NMOS_REGISTRY_FAILED, &msg, json!({"registry": at}));
-                    schedule.failed(Instant::now());
+                    schedule.failed(Instant::now(), &reg);
                 }
             }
         }
@@ -557,10 +562,99 @@ mod tests {
             let n = 2 + (t % 2) as usize;
             if schedule.ready(now, &mut reg, Some(&urls[..5 - n]), &urls[..n]) {
                 attempts.push(t);
-                schedule.failed(now);
+                schedule.failed(now, &reg);
             }
         }
         assert_eq!(attempts, [0, 1, 3, 7, 15, 25, 35]);
+    }
+
+    /// A registry on a simulated clock: it drops a Node, and all under it,
+    /// 12 s after its last heartbeat, and answers `code`, 0 for not at
+    /// all, once it took `room` POSTs of resources.
+    #[derive(Default)]
+    struct Expiring {
+        held: std::collections::BTreeSet<String>,
+        now: u64,
+        beat: u64,
+        room: usize,
+        code: u16,
+    }
+
+    impl mfdk_nmos::register::Transport for Expiring {
+        fn send(&mut self, _: &str, path: &str, body: Option<&Value>) -> Result<u16, String> {
+            if self.now > self.beat + 12 {
+                self.held.clear();
+            }
+            let Some(body) = body else {
+                assert!(path.contains("/health/nodes/"), "{path}");
+                if !self.held.contains("n") {
+                    return Ok(404);
+                }
+                self.beat = self.now;
+                return Ok(200);
+            };
+            if self.room == 0 {
+                return match self.code {
+                    0 => Err("no answer".into()),
+                    code => Ok(code),
+                };
+            }
+            self.room -= 1;
+            let id = body["data"]["id"].as_str().unwrap();
+            if id == "n" {
+                self.beat = self.now;
+            }
+            Ok(if self.held.insert(id.into()) {
+                201
+            } else {
+                200
+            })
+        }
+    }
+
+    // Registries that fail in turn part way through ten resources get all
+    // of them within a minute, at one step a second at most: each is asked
+    // again before the Node there expires. Without progress the backoff
+    // still grows to 10 s.
+    #[test]
+    fn a_failed_step_that_progressed_starts_the_backoff_again() {
+        let doc = |k, id: String| (k, json!({"id": id, "version": "1:0"}));
+        let mut all = vec![doc(Kind::Node, "n".into()), doc(Kind::Device, "d".into())];
+        all.extend((0..8).map(|i| doc(Kind::Sender, format!("s{i}"))));
+        let run = |urls: usize, room: usize, code: u16| {
+            let mut registries: Vec<_> = (0..urls).map(|_| Expiring::default()).collect();
+            let mut reg = Registration::default();
+            let mut schedule = Schedule::new();
+            let start = schedule.due;
+            let mut waits = Vec::new();
+            loop {
+                let mut at = schedule.due;
+                let t = (at - start).as_secs();
+                if t > 60 {
+                    return Err(waits);
+                }
+                for r in &mut registries {
+                    (r.now, r.room, r.code) = (t, room, code);
+                }
+                if reg.step(&mut registries, &all, None).is_ok() {
+                    return Ok(registries[reg.current()].held.len());
+                }
+                // A request without an answer times out.
+                at += Duration::from_secs(if code == 0 { 2 } else { 0 });
+                schedule.failed(at, &reg);
+                waits.push((schedule.due - at).as_secs());
+                assert!(waits.last() >= Some(&1));
+            }
+        };
+        for urls in [1, 2] {
+            for code in [429, 503, 0] {
+                for room in 1..=4 {
+                    let what = format!("{urls} registries, {room} a step, then {code}");
+                    assert_eq!(run(urls, room, code), Ok(10), "{what}");
+                }
+            }
+        }
+        assert_eq!(run(2, 0, 503), Err(vec![1, 2, 4, 8, 10, 10, 10, 10, 10]));
     }
 
     #[test]
