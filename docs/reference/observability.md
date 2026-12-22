@@ -38,7 +38,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/startupz` | 200 once the supervisor runs, else 503 |
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
-| `/delivering` | JSON: per output, the newest tick written, null while disabled, whether the process is at the clock and whether an NMOS connection `disabled` it, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
+| `/delivering` | JSON: per output, the newest tick written, null while disabled, whether the process writes at the clock, which a ready replica that withholds for its key does not, and whether an NMOS connection `disabled` it, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
 | `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, whether a [clock verdict](../concepts/verification.md#clock-verdicts) judges it out, `clockOut`, and what it last heard from it; a replica only; its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
@@ -202,6 +202,10 @@ stateDiagram-v2
     starting --> draining: signal
 ```
 
+`producing` is a ready process: a replica that withholds only for its
+[compatibility key](../concepts/commit-and-withhold.md#ready-while-withholding)
+is in it too.
+
 The witness's is `starting` until it is ready, then `producing`, and
 `draining` from the signal on.
 
@@ -289,7 +293,7 @@ runtime leaves it as the environment gives it.
 | `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |
 | `build_info.incomplete` | warn | the libmxl hash or the domain runtime key could not be read |
 | `replica.withdrawal` | info | the replica withdrew or resumed |
-| `replica.withhold_branch` | info | the branch of the withhold step that decided an output's tick differs from the one last logged for it, `committed` and `through` counting as one: `departed`, `named` (committed through on its silence), `diverged`, `shadow`, `outdated` (read before a snapshot was installed), `unproven` (clock unverified, tick halted, or held before an earlier tick was found bad), `late` (past its commit bound), `committed`, `through` (on evidence), `evidence` (withheld on evidence), `expired` (no evidence by the hold end) or `mismatch` (key or version); `output` and `branch` |
+| `replica.withhold_branch` | info | the branch of the withhold step that decided an output's tick differs from the one last logged for it, `committed` and `through` counting as one: `departed`, `named` (committed through on its silence), `diverged`, `shadow`, `outdated` (read before a snapshot was installed), `unproven` (clock unverified, tick halted, or held before an earlier tick was found bad), `late` (past its commit bound), `committed`, `through` (on evidence), `evidence` (withheld on evidence), `expired` (no evidence by the hold end) or `mismatch` (key or version); `output`, `branch` and `tick`, the first tick so decided |
 | `replica.joined` | info | a class-3 replica joined from a replayed state |
 | `replica.join_wait` | warn | a class-3 join has no seed or retries a failure. Logged once per change of `cause` (no seed or failure kind) |
 | `replica.replay_too_slow` | warn | a class-3 join's `replay_too_slow` flag changed; `too_slow` |
@@ -317,6 +321,7 @@ runtime leaves it as the environment gives it.
 | `fault.reversal` | warn | commands voided after their ticks were on air |
 | `departure.class`, `departure.step`, `departure.api` | info, info, warn | a replica's departure |
 | `remedy.deleted`, `remedy.api` | info, warn | the leader's remedy at 2 + W |
+| `replica.target_unread` | warn | the leader could not read the revision a roll moves the set to, as the error changes |
 | `contact.thread_ended` | error | a contact exchange thread ended; the process aborts |
 | `replica.accept_failed` | warn | the log listener could not accept a peer's connection; it retries after 100 ms |
 | `replica.peer_ca_unread` | warn | the peer CA directory failed to read, so the last CA read stays; once as it starts failing; `dir` and `error` |

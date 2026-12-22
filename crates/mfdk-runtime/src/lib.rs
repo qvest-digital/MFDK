@@ -335,6 +335,13 @@ struct Settled {
 }
 
 impl Settled {
+    /// The newest tick this process did its part of: written by every
+    /// output, or, on a replica, withheld for its key alone, `keyed` being
+    /// one past the newest of those ([`replica::Replica::keyed`]).
+    fn healthy(&self, keyed: u64) -> Option<u64> {
+        self.newest.max(keyed.checked_sub(1))
+    }
+
     /// Takes one report, and returns the record it is due: the first
     /// failed write of a run of them, or ticks not computed.
     fn take(&mut self, report: Report, outputs: &[Booked]) -> Option<(Event, String)> {
@@ -2549,16 +2556,18 @@ where
                 leaked: reports.leaked(),
                 kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
             });
-            // A built lane starts once every output wrote its first tick.
-            if building && settled.newest.is_some() {
+            let keyed = (replica.as_ref()).map_or(0, |(r, _)| r.keyed.load(Ordering::Acquire));
+            let healthy = settled.healthy(keyed);
+            // A built lane starts once every output wrote its first tick,
+            // or withheld it for the replica's key alone.
+            if building && healthy.is_some() {
                 building = false;
                 obs.hold_start(None);
             }
             // Its connections name the domain, so a port serves none before
             // the domain's id is read.
             let connects = (nmos.as_ref()).is_none_or(|(n, _)| n.domain_read());
-            let is_ready =
-                !unready && connects && threads.fifo() && ready(&schedule, settled.newest, now);
+            let is_ready = !unready && connects && threads.fifo() && ready(&schedule, healthy, now);
             let (majority, booked) = (replica.as_ref()).map_or((true, true), |(r, _)| {
                 r.exchange
                     .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
@@ -2598,6 +2607,7 @@ where
                     obs.input_reads(usize::from(i), reads, offset);
                 }
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
+                let at_clock = is_ready && ready(&schedule, settled.newest, now);
                 let outputs: Vec<Value> = (0..)
                     .zip(&booking.outputs)
                     .map(|(i, o)| {
@@ -2605,7 +2615,7 @@ where
                         let on = routes::written_at(logged.get().observed(), &command, now);
                         obs.output_off(i, !on);
                         json!({"name": o.name, "newestWritten": settled.newest.filter(|_| on),
-                               "atClock": is_ready, "disabled": !on})
+                               "atClock": at_clock, "disabled": !on})
                     })
                     .collect();
                 obs.health
@@ -4946,6 +4956,12 @@ mod tests {
         settled.take(tick(4, Fate::Committed), &outputs);
         let withheld = Fate::Withheld(mfdk_rt::lane::Reason::Fence);
         settled.take(tick(5, withheld), &outputs);
+        assert_eq!(settled.newest, Some(4));
+        // Nor is one withheld for the replica's key alone, which keeps the
+        // replica ready all the same.
+        assert_eq!(settled.healthy(0), Some(4));
+        assert_eq!(settled.healthy(6), Some(5));
+        assert_eq!(settled.healthy(3), Some(4));
         assert_eq!(settled.newest, Some(4));
     }
 

@@ -247,6 +247,15 @@ there is no answer, and the class comes from contact.
 A `Leave` that a deadline cut short exits 0 with a termination message
 naming the step; a release past its bound names that step as well.
 
+While a ready engine of another compatibility key could follow it, the
+last ready engine of the key named last gets its `Departure` only once
+the log holds a naming of that other key. It waits up to 1 s
+(`leader::HOLD`) for one that is built and neither diverged nor departing
+but not ready, which it may be for a few ticks after a stall; one not
+heard for 0.5 s no longer counts. No `Departure` applies before
+the outputs switched to the key named last
+([Version mismatch](commit-and-withhold.md#version-mismatch)).
+
 ## The pod a revert left behind
 
 When a failed upgrade is reverted, the StatefulSet's current and update

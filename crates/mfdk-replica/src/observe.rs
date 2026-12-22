@@ -783,7 +783,7 @@ pub(crate) fn retimed(a: &str, b: &str) -> bool {
 /// How many keys the namings a snapshot keeps go back: more than can pass
 /// between two switch points of an output, as each follows the replacement
 /// or the departure of an engine.
-const KEYS: usize = 4;
+pub(crate) const KEYS: usize = 4;
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
     let i = schedule.partition_point(|(a, _)| *a <= at);

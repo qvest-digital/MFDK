@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use mfdk_time::{IndexMath, W_ARM_NS};
 
 use crate::admission::{Admission, to_enable, too_old};
-use crate::baseline::{Current, Naming, Splice};
+use crate::baseline::{Current, Naming, Splice, awaits_successor, successor};
 use crate::contact::Contact;
 use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
 use crate::entry::{
@@ -41,6 +41,15 @@ pub type Passes<'a> = &'a (dyn Fn(u16, u64, &str) -> bool + Sync);
 /// How long a lane takes to build at most where no engine reported its
 /// build time, before any lane ran: the build lead of a fresh start.
 pub const BUILD_NS: u64 = 50_000_000;
+
+/// How long the last engine of the key the log names last is kept from
+/// departing for one that could follow it but is not ready, in ns: that one
+/// turns ready again within a few ticks of what stalled it.
+pub const HOLD: u64 = 1_000_000_000;
+
+/// How long an engine out of contact counts as one that could follow, in
+/// ns: a stall ends sooner, and one that is gone holds nothing up longer.
+const LAPSE: u64 = 500_000_000;
 
 /// Why the leader refused a command.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +154,8 @@ pub struct Leader {
     /// The departures stamped in this term, of voters the configuration
     /// still names.
     granted: Vec<(crate::NodeId, crate::depart::Class)>,
+    /// Since when a departure waits for an engine that may follow it.
+    awaiting: Option<u64>,
     /// The liveness votes on the inputs, once [`Leader::inputs`] ran.
     liveness: Option<Liveness>,
     clocks: ClockJudge,
@@ -185,6 +196,7 @@ impl Leader {
             majority_base: false,
             naming: Naming::default(),
             granted: Vec::new(),
+            awaiting: None,
             liveness: None,
             clocks: ClockJudge::default(),
             restamped: None,
@@ -225,6 +237,7 @@ impl Leader {
             self.lead.new_term();
             self.term = term;
             self.granted.clear();
+            self.awaiting = None;
             self.restamped = None;
             self.followed_at = None;
             self.handed.clear();
@@ -777,6 +790,7 @@ impl Leader {
             named,
             silent: *silent,
             stalled: *stalled,
+            engines: contact.engines(),
         });
         let mut candidates = contact.candidates(now);
         off_base(&mut candidates, self.with_base.as_deref());
@@ -802,23 +816,56 @@ impl Leader {
 
     /// The `Departure` entries to append at `now` in term `term`: one for
     /// each departure the gate grants ([`Contact::grant`]), stamped at the
-    /// floor, which is its apply point A. Without an estimate E nothing is
+    /// floor. Its apply point A is the floor, or the point the outputs
+    /// switch to the key the log names last ([`Contact::switched`]) if
+    /// that is later, so a voter that alone commits the old key writes up
+    /// to the switch. The last ready engine of the key the log names last
+    /// waits while an engine of another key could follow it
+    /// ([`successor`]): the log holds that naming before the `Departure`.
+    /// While none could but one may again in a moment
+    /// ([`awaits_successor`]), it waits up to [`HOLD`].
+    /// Every departure waits while the log does not hold a naming of
+    /// another key this leader stamped. Without an estimate E nothing is
     /// stamped.
     pub fn depart(
         &mut self,
         math: &impl IndexMath,
         contact: &mut Contact,
+        splices: &[Splice],
         term: u64,
         now: u64,
     ) -> Vec<Entry> {
         self.enter(term);
         (self.granted).retain(|&(v, class)| contact.member(v) && !contact.back(v, class));
-        let grants = contact.grant(now, &self.granted);
+        let mut grants = contact.grant(now, &self.granted);
+        let switched = contact.switched(math, splices);
+        if let Some((key, _)) = switched {
+            let candidates = contact.candidates(now);
+            let of = |v| candidates.iter().any(|c| c.id == v && c.key == Some(key));
+            if !grants.iter().any(|g| of(g.0)) {
+                self.awaiting = None;
+            } else if successor(&candidates, key, contact.engines()).is_some()
+                || awaits_successor(&candidates, key, |v| contact.heard_within(v, LAPSE, now))
+                    && now < *self.awaiting.get_or_insert(now) + HOLD
+            {
+                grants.retain(|g| !of(g.0));
+            }
+        }
+        // A naming stamped but not in the log yet would precede the entry.
+        let logged = switched.map(|(key, _)| key);
+        if self
+            .naming
+            .in_flight(now)
+            .is_some_and(|k| Some(k) != logged)
+        {
+            grants.clear();
+        }
         let Some(e) = contact.estimate(now).filter(|_| !grants.is_empty()) else {
             return Vec::new();
         };
         let floor = self.floor(math, contact, e);
         contact.raise_floor(floor);
+        let apply_ns = switched.map_or(floor, |(_, at)| floor.max(at));
         self.granted.extend(&grants);
         grants
             .into_iter()
@@ -828,7 +875,7 @@ impl Leader {
                 body: Body::Departure(crate::depart::Departure {
                     voter,
                     class,
-                    apply_ns: floor,
+                    apply_ns,
                 }),
             })
             .collect()
@@ -3084,7 +3131,7 @@ mod tests {
             crate::contact::departures::exchange(&mut cs, now, &[]);
         }
         let mut l = leader();
-        let entries = l.depart(&Harness, &mut cs[0], 1, at);
+        let entries = l.depart(&Harness, &mut cs[0], &[], 1, at);
         let [entry] = &entries[..] else {
             panic!("{entries:?}");
         };
@@ -3095,7 +3142,7 @@ mod tests {
         };
         assert_eq!(entry.body, Body::Departure(departure));
         assert!(entry.floor_ns > entry.e_ns);
-        assert!(l.depart(&Harness, &mut cs[0], 1, at).is_empty());
+        assert!(l.depart(&Harness, &mut cs[0], &[], 1, at).is_empty());
         // 2 started again and reports no departure: it holds the gate for
         // no other, and its next departure is stamped in the same term.
         cs[1] = three_hashes([7; 32]).remove(1);
@@ -3117,10 +3164,130 @@ mod tests {
             _ => panic!("{entries:?}"),
         };
         let now = rounds(&mut cs);
-        assert_eq!(voter(&l.depart(&Harness, &mut cs[0], 1, now)), 3);
+        assert_eq!(voter(&l.depart(&Harness, &mut cs[0], &[], 1, now)), 3);
         cs[1].depart(Some(Class::Eviction), false);
         let now = rounds(&mut cs);
-        assert_eq!(voter(&l.depart(&Harness, &mut cs[0], 1, now)), 2);
+        assert_eq!(voter(&l.depart(&Harness, &mut cs[0], &[], 1, now)), 2);
+    }
+
+    // The leader hands the output over to engine 2, the first of its key,
+    // which departs before that naming is in the log. Its departure waits:
+    // granted at once, it would leave as the only one to commit.
+    #[test]
+    fn a_departure_waits_for_the_naming_in_flight() {
+        use crate::contact::tests::naming;
+        use crate::depart::Class;
+        use crate::store::Change;
+        let mut cs = three_hashes([7; 32]);
+        cs[1].set_identity([2; 32], Default::default(), [7; 32]);
+        cs[1].set_revision(2);
+        for c in &mut cs {
+            c.set_ready(true);
+            c.follow(Change::Committed(&naming(&[1], 1, NOW, 1)), NOW - 100 * MS);
+        }
+        let talk = |cs: &mut [Contact], from: u64, to: u64| {
+            for now in (from..=to).step_by(crate::contact::PERIOD as usize) {
+                crate::contact::departures::exchange(cs, now, &[]);
+            }
+        };
+        let (stamped, asked) = (NOW + 20 * MS, NOW + 30 * MS);
+        talk(&mut cs, NOW + 12 * MS, stamped);
+        let mut l = leader();
+        let named = l.name(&Harness, &mut cs[0], &[], Some(2), stamped).unwrap();
+        assert!(matches!(named.body, Body::Baseline { key, .. } if key == [2; 32]));
+        cs[1].depart(Some(Class::Eviction), false);
+        talk(&mut cs, stamped + 2 * MS, asked);
+        assert!(!cs[0].grant(asked, &[]).is_empty(), "it asks");
+        assert_eq!(l.depart(&Harness, &mut cs[0], &[], 1, asked), []);
+    }
+
+    // Engine 2 alone computes under the key the log names last, and asks to
+    // depart as engine 3, the only one that could follow, is not ready. One
+    // that may be again in a moment holds the departure up to HOLD, one out
+    // of contact up to LAPSE, and one that is not built, which cannot follow
+    // soon, not at all. A request it took back 300 ms before counts no time.
+    #[test]
+    fn a_departure_waits_a_bounded_time_for_an_engine_that_may_follow() {
+        use crate::contact::tests::naming;
+        use crate::depart::Class;
+        use crate::store::Change;
+        let (early, asked) = (NOW + 20 * MS, NOW + 320 * MS);
+        let step = 10 * MS;
+        for (what, built, cut, wait) in [
+            ("not ready", true, &[][..], HOLD),
+            ("silent", true, &[3][..], LAPSE),
+            ("not built", false, &[], 0),
+        ] {
+            let mut cs = three_hashes([7; 32]);
+            cs[1].set_identity([2; 32], Default::default(), [7; 32]);
+            for c in &mut cs {
+                c.follow(Change::Committed(&naming(&[2], 2, NOW, 1)), NOW - 100 * MS);
+            }
+            cs[0].set_built(false, false);
+            cs[2].set_built(built, false);
+            cs[2].set_ready(false);
+            let mut l = leader();
+            let mut granted = None;
+            for now in (NOW + 12 * MS..asked + 2 * HOLD).step_by(crate::contact::PERIOD as usize) {
+                let cut = if now > asked { cut } else { &[] };
+                let asks = now <= early || now + step > asked;
+                cs[1].depart(asks.then_some(Class::Eviction), false);
+                crate::contact::departures::exchange(&mut cs, now, cut);
+                if (now - NOW).is_multiple_of(step)
+                    && (built || now >= asked)
+                    && !l.depart(&Harness, &mut cs[0], &[], 1, now).is_empty()
+                {
+                    granted = now.checked_sub(asked);
+                    break;
+                }
+            }
+            let granted = granted.expect(what);
+            assert!((wait..=wait + step).contains(&granted), "{what}: {granted}");
+        }
+    }
+
+    // Engine 2 alone computes under the key the log names last, and departs:
+    // its departure waits until the log holds a naming of the others' key,
+    // and then applies where the outputs switch to it. A new leader, which
+    // stamped nothing itself, finds both in its log.
+    #[test]
+    fn the_last_engine_of_a_key_departs_once_the_log_names_another() {
+        use crate::contact::tests::naming;
+        use crate::depart::Class;
+        use crate::store::Change;
+        let mut cs = three_hashes([7; 32]);
+        cs[1].set_identity([2; 32], Default::default(), [7; 32]);
+        for c in &mut cs {
+            c.set_ready(true);
+            c.follow(Change::Committed(&naming(&[2], 2, NOW, 1)), NOW - 100 * MS);
+        }
+        cs[1].depart(Some(Class::Roll), true);
+        let at = NOW + 20 * MS;
+        for now in (NOW + 12 * MS..=at).step_by(crate::contact::PERIOD as usize) {
+            crate::contact::departures::exchange(&mut cs, now, &[]);
+        }
+        let audio = [Splice::new(0, Rate::new(50, 1).unwrap(), 960, true)];
+        let mut l = leader();
+        assert!(l.depart(&Harness, &mut cs[0], &audio, 1, at).is_empty());
+        let named = l.name(&Harness, &mut cs[0], &audio, None, at).unwrap();
+        let Body::Baseline { key, .. } = named.body else {
+            panic!("{named:?}");
+        };
+        assert_eq!(key, [1; 32]);
+        assert!(l.depart(&Harness, &mut cs[0], &audio, 1, at).is_empty());
+        let logged = openraft::Entry::<crate::TypeConfig> {
+            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 2),
+            payload: openraft::EntryPayload::Normal(named.encode().unwrap()),
+        };
+        cs[0].follow(Change::Stored(&logged), at);
+        let (_, switch) = cs[0].switched(&Harness, &audio).unwrap();
+        assert!(switch > named.floor_ns);
+        let entries = leader().depart(&Harness, &mut cs[0], &audio, 1, at);
+        let [Body::Departure(d)] = entries.iter().map(|e| e.body.clone()).collect::<Vec<_>>()[..]
+        else {
+            panic!("{entries:?}");
+        };
+        assert_eq!((d.voter, d.apply_ns), (2, switch));
     }
 
     // Engines that read input 0's flow but report it unreadable: the

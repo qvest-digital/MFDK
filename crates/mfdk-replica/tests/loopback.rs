@@ -2600,7 +2600,7 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     until("the departure is granted", || {
         contacts.of(new).with(|c, now| {
             c.set_processed(Some(now), None);
-            entries = leader.depart(&Harness, c, new_term, now);
+            entries = leader.depart(&Harness, c, &[], new_term, now);
         });
         !entries.is_empty()
     })

@@ -1345,6 +1345,123 @@ fn the_leader_ranks_a_ready_engine_before_one_that_is_not() {
     }
 }
 
+// Engines of two keys, as amid a roll. While the StatefulSet's update
+// revision is none of theirs the leader keeps the key it named first, and
+// the engines of the other key withhold, each tick for the key alone.
+// Once the update revision is the other key's, read through the API, the
+// leader names that key and its engines commit. When the one engine that
+// commits a key departs, the leader names the other key before it leaves,
+// not once the key was gone for 3 s.
+#[test]
+fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine() {
+    let mut set = Set::new(3, false);
+    set.key = |k| [if k == 2 { 2 } else { 1 }; 32];
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let update = std::sync::Arc::new(std::sync::Mutex::new("tc-0".to_owned()));
+    let read = update.clone();
+    let answer = move |line: &str| match line {
+        "GET /apis/apps/v1/namespaces/ns/statefulsets/tc" => {
+            let r = read.lock().unwrap();
+            let status = format!(r#""currentRevision":"tc-1","updateRevision":"{r}""#);
+            (
+                200,
+                format!(r#"{{"spec":{{"replicas":3}},"status":{{{status}}}}}"#),
+            )
+        }
+        _ => (404, String::new()),
+    };
+    let dir = set.path("");
+    let (var, _requests) = common::api(&dir, &runtime, answer);
+    let revision = |k: usize| if k == 2 { "tc-2" } else { "tc-1" };
+    let replicas: Vec<Replica> = (0..3)
+        .map(|k| {
+            let more = |n: &str| match n {
+                "MFDK_REVISION" => Some(revision(k as usize).to_owned()),
+                _ => var(n),
+            };
+            set.engine_with(k, [7; 32], tai_now, set.marker.clone(), more)
+                .unwrap()
+        })
+        .collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let named = || {
+        let first = replicas[0].exchange.with(|c, now| c.baseline(now))?;
+        let k = replicas.iter().position(|r| r.id == first)?;
+        Some((set.key)(k as u32))
+    };
+    let mut tick = 0;
+    let mut turn = || {
+        tick += 1;
+        let committed = decide(&mut lanes, tick, [0; 3]).0;
+        // As the supervisor tells the set's peers.
+        let alone: Vec<bool> = (replicas.iter())
+            .map(|r| r.keyed.load(Ordering::Acquire) == tick + 1)
+            .collect();
+        for (r, ready) in replicas.iter().zip(committed.iter().zip(&alone)) {
+            r.exchange.with(|c, _| c.set_ready(*ready.0 || *ready.1));
+        }
+        (committed, alone)
+    };
+    leading(&replicas, || {
+        let mut until = |what: &str, done: &dyn Fn(&[bool], &[bool]) -> bool| {
+            let deadline = Instant::now() + STUCK;
+            loop {
+                let (committed, alone) = turn();
+                if done(&committed, &alone) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{what}: {:?}", named());
+            }
+        };
+        until("no naming", &|_, _| named().is_some());
+        let first = named().unwrap();
+        let of = |key: [u8; 32]| (0..3).map(move |k| (set.key)(k) == key);
+        let split = |key: [u8; 32], committed: &[bool], alone: &[bool]| {
+            of(key).eq(committed.iter().copied()) && of(key).eq(alone.iter().map(|a| !a))
+        };
+        for _ in 0..20 {
+            until("the engines never split by key", &|c, a| split(first, c, a));
+            assert_eq!(named(), Some(first), "handed over without a target");
+        }
+        let other = (0..3).find(|&k| (set.key)(k) != first).unwrap();
+        *update.lock().unwrap() = revision(other as usize).to_owned();
+        let to = (set.key)(other);
+        until("no hand-over", &|c, a| {
+            named() == Some(to) && split(to, c, a)
+        });
+        *update.lock().unwrap() = revision(2).to_owned();
+        let alone = (set.key)(2);
+        until("no hand-over to one engine", &|c, a| {
+            named() == Some(alone) && split(alone, c, a)
+        });
+        // Engine 2, the only one of its key, departs, and the update
+        // revision stays its own. The naming puts one of the others first,
+        // which commits; the other stays in shadow, since `decide` records
+        // no unit it computed there.
+        let mut drain = replicas[2].depart(|_| None, replicas[2].departure);
+        let (mut last, mut gap) = (Instant::now(), Duration::ZERO);
+        let deadline = last + STUCK;
+        loop {
+            let left = matches!(replicas[2].drain(&mut drain), Step::Leave(_));
+            let committed = turn().0;
+            if committed.contains(&true) {
+                gap = gap.max(last.elapsed());
+                last = Instant::now();
+            }
+            if left && !committed[2] && committed.contains(&true) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no engine took over: {gap:?}");
+        }
+        let departed = Duration::from_nanos(mfdk_replica::baseline::DEPARTED);
+        assert!(gap < departed, "no engine committed for {gap:?}");
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
 // The leader judges each unit the baseline reports once every engine
 // reported it. The engines withdraw on the ticks they withhold at the
 // start, and each resumes once a naming puts it first or a unit it hashed

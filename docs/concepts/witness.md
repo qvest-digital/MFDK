@@ -101,7 +101,8 @@ its rules append is a [clock verdict](verification.md#clock-verdicts).
 Once an engine voter in contact matches its last log
 index it appends nothing and turns its heartbeats off, so that engine
 wins the next election; see [Departures](departures.md). At the
-departure gate a witness's roll passes before an engine's.
+departure gate a witness's roll passes before an engine's. A witness
+names no baseline.
 
 On SIGTERM it departs (`Witness::depart`): it classifies against its own
 StatefulSet, hands the leadership over if it leads, waits for its
