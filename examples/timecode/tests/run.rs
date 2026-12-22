@@ -239,6 +239,10 @@ fn a_producing_singleton_serves_its_metrics() {
         s.read_to_string(&mut String::new()).unwrap();
     }
     let checked = get("/metrics").1;
+    assert!(
+        checked.contains("mfdk_auth_mode{mode=\"token\"} 1\n"),
+        "{checked}"
+    );
     for outcome in ["ok", "refused"] {
         let labels = format!("{{method=\"token\",outcome=\"{outcome}\"}}");
         let one = format!("mfdk_auth_requests_total{labels} 1\n");

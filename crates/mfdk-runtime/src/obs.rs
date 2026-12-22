@@ -197,7 +197,6 @@ impl OneCounter {
 /// The replica's series.
 struct Replica {
     role: OneOf,
-    auth_mode: OneOf,
     term: Gauge,
     commit: Gauge,
     applied: Gauge,
@@ -300,6 +299,7 @@ pub struct Obs {
     function_dropped: Arc<AtomicU64>,
     told_function: AtomicBool,
     pub secrets: Secrets,
+    auth_mode: OneOf,
     /// What sign-in reports to.
     pub auth: mfdk_api::series::Auth,
     /// What the command API's view streams report to.
@@ -481,6 +481,11 @@ impl Obs {
             function_dropped,
             told_function: AtomicBool::new(false),
             secrets: Secrets::new(b.descriptor, &r),
+            auth_mode: {
+                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
+                mode.set("none");
+                mode
+            },
             auth: mfdk_api::series::Auth::register(&r),
             streams: mfdk_api::series::Streams::register(&r),
             nmos: (b.descriptor["nmos"]["is04"] == true).then(|| crate::nmos::Series::register(&r)),
@@ -589,18 +594,14 @@ impl Obs {
         if !hold.is_null() {
             m.insert("startHold".into(), hold.clone());
         }
-        if let Some(r) = &self.replica {
-            m.insert("auth".into(), json!({"mode": r.auth_mode.get()}));
-        }
+        m.insert("auth".into(), json!({"mode": self.auth_mode.get()}));
         m.insert("secrets".into(), self.secrets.status());
         m
     }
 
     /// Sets the command API's sign-in mode, `none` when it is unset.
     pub fn set_auth_mode(&self, mode: &str) {
-        if let Some(r) = &self.replica {
-            r.auth_mode.set(mode);
-        }
+        self.auth_mode.set(mode);
     }
 
     /// Takes the replica's newest configuration, as `/replicas` carries
@@ -1248,11 +1249,6 @@ impl Replica {
     fn register(r: &Registry, b: &Booking<'_>) -> Self {
         Replica {
             role: r.one_of("mfdk_replica_role", &[], "role"),
-            auth_mode: {
-                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
-                mode.set("none");
-                mode
-            },
             term: r.gauge("mfdk_replica_term", &[]),
             commit: r.gauge("mfdk_replica_commit_index", &[]),
             applied: r.gauge("mfdk_replica_applied_index", &[]),
@@ -2124,9 +2120,9 @@ mod tests {
             let mut other = status.clone();
             other["inputs"][0]["floorSource"] = "unknown".into();
             assert!(!schema.is_valid(&other));
-            // A replica names its sign-in mode, one the schema lists.
-            let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
-            assert_eq!(status.get("auth").cloned(), auth, "{status:#}");
+            // Every profile names its sign-in mode, one the schema lists.
+            assert_eq!(status["auth"], json!({"mode": "oidc"}));
+            assert_eq!(value(&text, "mfdk_auth_mode{mode=\"oidc\"}"), 1.0);
             let mut mode = status.clone();
             mode["auth"] = json!({"mode": "basic"});
             assert!(!schema.is_valid(&mode));
