@@ -659,6 +659,120 @@ fn an_engine_waiting_for_its_lane_takes_its_replicas_exit() {
     assert_eq!(status.code(), Some(75));
 }
 
+// A roll to a revision that declares a clock guard past the merge's
+// tolerance: the engine started on it commits with the others and stays
+// unready, to its peers too and its status naming the check, past the 5 s
+// an engine beside no other waits. The others stay ready. Once they run
+// that revision too, all turn ready and none names a hold.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_that_declares_too_large_a_guard_commits_unready() {
+    let set = set("guard", [SOURCE; 3]);
+    let _sources = Sources::start(&set.dir.join("mxl"));
+    let mut run = Guarded {
+        set: &set,
+        guards: [6; 3],
+        engines: Engines(Vec::new()),
+        ops: Vec::new(),
+    };
+    for k in 0..3 {
+        let engine = run.spawn(k);
+        run.engines.0.push(engine);
+    }
+    run.ops = run.engines.0.iter().map(|(_, l)| listening(l)).collect();
+    let ready = |s: &serde_json::Value| s["ready"] == true;
+    for k in 0..3 {
+        run.page(k, "/status", ready);
+    }
+    run.roll(&[2]);
+    run.page(2, "/status", |s| {
+        s["readyHold"]["check"] == "guard_tolerance" && s["readyHold"]["requiredNs"] == 40_200_000
+    });
+    let voters = |s: &serde_json::Value| s["voters"].as_array().cloned().unwrap_or_default();
+    let own = run.page(2, "/replicas", |s| !voters(s).is_empty());
+    let own = voters(&own).into_iter().find(|v| v["self"] == true);
+    let id = own.unwrap()["id"].clone();
+    for _ in 0..8 {
+        thread::sleep(Duration::from_secs(1));
+        run.page(2, "/delivering", |d| d["outputs"][0]["atClock"] == true);
+        let own = run.page(2, "/status", |s| s["ready"].is_boolean());
+        assert_eq!(own["ready"], false, "{own}");
+        let seen = run.page(0, "/replicas", |s| !voters(s).is_empty());
+        let told = |v: &serde_json::Value| v["id"] == id && v["heard"]["ready"] == true;
+        assert!(!voters(&seen).iter().any(told), "{seen}");
+    }
+    run.page(0, "/status", ready);
+    run.page(1, "/status", ready);
+    run.roll(&[0, 1]);
+    for k in 0..3 {
+        run.page(k, "/status", |s| ready(s) && s["readyHold"].is_null());
+        let metrics = ops_get(&run.ops[k], "/metrics");
+        let gauge = "mfdk_replica_start_held{reason=\"start_bound\"} 0";
+        assert!(metrics.contains(gauge), "{metrics}");
+    }
+    run.engines.end();
+}
+
+/// The engines of `set`, each declaring its clock guard in ms. One that a
+/// stall of the host ends past its catch-up budget starts again, as its
+/// pod does.
+struct Guarded<'s> {
+    set: &'s Set,
+    guards: [u64; 3],
+    engines: Engines,
+    ops: Vec<String>,
+}
+
+impl Guarded<'_> {
+    fn spawn(&self, k: usize) -> (Child, mpsc::Receiver<String>) {
+        spawn_fixture(&self.set.engines[k], ("GUARD_MS", self.guards[k]))
+    }
+
+    fn start(&mut self, k: usize) {
+        self.engines.0[k] = self.spawn(k);
+        self.ops[k] = listening(&self.engines.0[k].1);
+    }
+
+    /// Kills the engines `slots` and starts them on a guard of 20 ms.
+    fn roll(&mut self, slots: &[usize]) {
+        for &k in slots {
+            let child = &mut self.engines.0[k].0;
+            child.kill().unwrap();
+            child.wait().unwrap();
+            self.guards[k] = 20;
+        }
+        slots.iter().for_each(|&k| self.start(k));
+    }
+
+    /// Engine `k`'s page `path` once it is `ok`.
+    fn page(
+        &mut self,
+        k: usize,
+        path: &str,
+        ok: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + STUCK;
+        loop {
+            for j in 0..3 {
+                let (child, lines) = &mut self.engines.0[j];
+                if let Some(status) = child.try_wait().unwrap() {
+                    let said = lines.iter().collect::<Vec<_>>().join("\n");
+                    let stalled = process::past_budget(status.code(), &said, true, false);
+                    assert!(stalled, "engine {j} exited {status}:\n{said}");
+                    self.start(j);
+                }
+            }
+            let text = process::ops_read(&self.ops[k], path).unwrap_or_default();
+            let page = serde_json::from_str(&text).unwrap_or_default();
+            if ok(&page) {
+                return page;
+            }
+            assert!(Instant::now() < deadline, "{path}: {text}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// An engine of `b`, its records read on a thread of their own.
 fn spawn(b: &process::Booking) -> (std::process::Child, mpsc::Receiver<String>) {
     // Not `Set::spawn`, which waits for the member flows a held lane does
@@ -675,12 +789,22 @@ fn spawn(b: &process::Booking) -> (std::process::Child, mpsc::Receiver<String>) 
 /// Spawns engine `b` on the pass-through whose state takes `ms` to
 /// construct, as [`spawn`] does.
 fn spawn_slow(b: &process::Booking, ms: u64) -> (std::process::Child, mpsc::Receiver<String>) {
+    spawn_fixture(b, ("SLOW_BUILD_MS", ms))
+}
+
+/// Spawns engine `b` on the fixture pass-through with the variable `var`
+/// set.
+fn spawn_fixture(
+    b: &process::Booking,
+    (var, value): (&str, u64),
+) -> (std::process::Child, mpsc::Receiver<String>) {
     // The fixture's own descriptor and lock, as blessing writes them.
     let fixture = env!("CARGO_BIN_EXE_v210-slow-build");
     let path = b.dir.join("slow.lock.json");
     let out = std::process::Command::new(fixture)
         .arg("--lock")
         .arg(&path)
+        .env(var, value.to_string())
         .output()
         .unwrap();
     assert!(
@@ -693,7 +817,7 @@ fn spawn_slow(b: &process::Booking, ms: u64) -> (std::process::Child, mpsc::Rece
     command.env_clear().envs(b.env.iter().map(|(n, v)| (n, v)));
     command.env("MFDK_DESCRIPTOR_DIGEST", digest.trim());
     command.env("MFDK_LOCK", &path);
-    command.env("SLOW_BUILD_MS", ms.to_string());
+    command.env(var, value.to_string());
     command.env("MXL_LOG_LEVEL", "off");
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);

@@ -8,11 +8,10 @@
 //! checks the set started with, and lowers a value only after the
 //! requirement stayed below it for [`STABLE_NS`], never below the floor
 //! the descriptor gives, and M by at most the lanes' catch-up budget less
-//! one tick an entry. An engine requiring more than the checks allow
-//! cannot take part and is alarmed; the others' requirements are entered
-//! without it. Input liveness, an input's readable history and its flow
-//! are aggregates of the same reports. Each takes effect from its entry's
-//! apply point.
+//! one tick an entry. A value past what the checks allow is refused and
+//! alarmed; every other requirement is entered without it. Input liveness,
+//! an input's readable history and its flow are aggregates of the same
+//! reports. Each takes effect from its entry's apply point.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,6 +68,14 @@ impl Requirement {
         }
     }
 
+    fn min(self, o: Requirement) -> Requirement {
+        Requirement {
+            w: self.w.min(o.w),
+            g: self.g.min(o.g),
+            m: self.m.min(o.m),
+        }
+    }
+
     /// What it adds to the lead, `w + 2g + M`.
     fn lead(self) -> u64 {
         self.w
@@ -118,9 +125,9 @@ pub fn derive(r: Requirement, tau: u64, video: bool) -> Option<Timing> {
 pub struct Observation {
     /// The timing to enter, when it changes.
     pub to: Option<Timing>,
-    /// The engine voters whose requirement is alarmed: one that fails the
-    /// set's checks, or has no timing at all, which enters nothing, or one
-    /// of a w past [`longest_window`], which enters up to there.
+    /// The engine voters whose requirement is alarmed: one with a g or M
+    /// that fails the set's checks, or has no timing at all, which is not
+    /// entered, or with a w past the longest, which enters up to there.
     pub exceeds: Vec<NodeId>,
     /// The raise the requirements ask for moves the write lateness past
     /// the starting one plus the raise allowance: it enters up to there
@@ -160,6 +167,8 @@ pub struct Timings {
     ceiling: u64,
     /// The most one lowering takes off M, in ns.
     step: u64,
+    /// The longest w a requirement enters.
+    longest: u64,
     /// Since when the requirement has been below the timing in force, for
     /// w, g and M each.
     lower_since: [Option<u64>; 3],
@@ -185,8 +194,18 @@ impl Timings {
             // behind they stay within the budget at `budget - 1` whole
             // ticks; at a budget of one tick M is never lowered.
             step: budget.saturating_sub(1).saturating_mul(tau),
+            longest: longest_window(tau, !video),
             lower_since: [None; 3],
         }
+    }
+
+    /// Lets no raise of w leave less than `needed` ns of a video or data
+    /// tick beside it. A w in force that leaves less stands.
+    pub fn beside(mut self, needed: u64) -> Timings {
+        if self.video {
+            self.longest = self.longest.min(self.tau.saturating_sub(needed));
+        }
+        self
     }
 
     /// `M + D + w` of `r`, `None` without a timing.
@@ -246,13 +265,15 @@ impl Timings {
     /// the audio hold ring, the skew budget and `2g + J_w` within the
     /// merge tolerance.
     ///
-    /// A w past [`longest_window`] is taken as that one, and its engine
-    /// listed as exceeding: every tick keeps a hold it is decided in.
+    /// A w past the longest ([`Timings::beside`]) and the one in force is
+    /// taken as the larger of those, and its engine listed as exceeding:
+    /// every tick keeps a hold it is decided in.
     ///
     /// The requirements are taken in the order of what they add to the
-    /// lead, least first, and each one the checks still allow on top of
-    /// those taken counts. Every other engine is listed as exceeding: it
-    /// costs its own slot and holds back no raise the others need.
+    /// lead, least first, and each w, g and M the checks still allow on top
+    /// of those taken counts. An engine with one they do not is listed as
+    /// exceeding: that value alone is refused beyond the one in force, and
+    /// it holds back no raise the others need.
     pub fn observe(
         &mut self,
         current: Option<Timing>,
@@ -283,21 +304,31 @@ impl Timings {
         let mut counted = self.floor.max(m(floors.tagged));
         let mut target = counted.max(m(floors.untagged));
         let mut exceeds = Vec::new();
-        let longest = longest_window(self.tau, !self.video);
-        for (v, asked) in engines {
-            let r = Requirement {
-                w: asked.w.min(longest),
-                ..asked
-            };
-            let next = target.max(r);
-            if derive(held.max(next)).is_some_and(|t| fits(&t)) {
-                target = next;
-                counted = counted.max(r);
-                if r == asked {
-                    continue;
+        let longest = self.longest.max(held.w);
+        for (v, r) in engines {
+            let none = Requirement::default();
+            let mut past = r.w > longest;
+            for r in [
+                Requirement {
+                    w: r.w.min(longest),
+                    ..none
+                },
+                Requirement { g: r.g, ..none },
+                m(r.m),
+            ] {
+                let next = target.max(r);
+                if derive(held.max(next)).is_some_and(|t| fits(&t)) {
+                    target = next;
+                    counted = counted.max(r);
+                } else {
+                    // It still needs what is in force.
+                    target = target.max(r.min(held));
+                    past = true;
                 }
             }
-            exceeds.push(v);
+            if past {
+                exceeds.push(v);
+            }
         }
         exceeds.sort_unstable();
         let (raised, capped) = self.within(held, held.max(target));
@@ -1749,6 +1780,55 @@ mod tests {
         let seen = t.observe(Some(current), &required, Floors::default(), fits, 0);
         assert_eq!(seen.to.map(|t| t.w), Some(12 * MS));
         assert_eq!(seen.exceeds, [3]);
+    }
+
+    // At 50/1 12 ms needed beside w leave it 8 ms of the tick and 11 ms
+    // 9 ms. 1 ms leaves no more than the least hold does, and 13 ms, more
+    // than the starting w left, that starting w. A longer requirement enters
+    // up to there. A w in force past it stands while an engine requires it.
+    // An audio hold takes nothing from w.
+    #[test]
+    fn a_window_enters_up_to_what_is_needed_beside_it() {
+        let floor = Requirement { w: 8 * MS, ..FLOOR };
+        let raised = |(needed, video), from, w| {
+            let mut t = Timings::new(floor, TAU, video, 1, 50 * MS).beside(needed * MS);
+            let current = derive(Requirement { w: from, ..floor }, TAU, video).unwrap();
+            let high = [(1, Requirement { w, ..floor })];
+            let seen = t.observe(Some(current), &high, Floors::default(), |_| true, 0);
+            (seen.to.unwrap_or(current).w, seen.capped)
+        };
+        for (domain, longest) in [
+            ((12, true), 8 * MS),
+            ((11, true), 9 * MS),
+            ((1, true), TAU - mfdk_time::MIN_HOLD_NS),
+            ((13, true), 8 * MS),
+        ] {
+            for (w, capped) in [(longest, false), (longest + 1, true), (30 * MS, true)] {
+                assert_eq!(raised(domain, 8 * MS, w), (longest, capped), "{domain:?}");
+            }
+        }
+        assert_eq!(raised((11, true), 12 * MS, 12 * MS), (12 * MS, false));
+        assert_eq!(raised((11, true), 12 * MS, 13 * MS), (12 * MS, true));
+        assert_eq!(raised((11, false), 8 * MS, 30 * MS), (30 * MS, false));
+    }
+
+    // Every engine requires g = 12 ms, past the 10 ms a merge allows, and
+    // M = 10 ms for a late input: M rises, g does not.
+    #[test]
+    fn an_engine_past_a_check_keeps_the_margin_it_requires() {
+        let mut t = Timings::new(FLOOR, TAU, true, 1, 40 * MS);
+        let current = derive(FLOOR, TAU, true);
+        let fits = |t: &Timing| t.g <= 10 * MS;
+        let r = Requirement {
+            g: 12 * MS,
+            m: 10 * MS,
+            ..FLOOR
+        };
+        let required = [(1, r), (2, r), (3, r)];
+        let seen = t.observe(current, &required, Floors::default(), fits, 0);
+        let raised = seen.to.unwrap();
+        assert_eq!((raised.g, raised.m), (FLOOR.g, 10 * MS));
+        assert_eq!((seen.exceeds, seen.capped), (vec![1, 2, 3], true));
     }
 
     // At the floor M + D + w is 22 ms and the allowance lets it reach

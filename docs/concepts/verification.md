@@ -346,9 +346,11 @@ poll p --head passed tick end e--> clock after the head read - T(e)
 The leader enters the first timing from the floor, w from the table and
 g and M from the descriptor. It takes the requirements in the order of
 what they add to the lead, `w + 2g + M`, least first, and raises at once
-to every one the set's checks still allow on top of those taken. An
-engine whose requirement they do not allow cannot take part and is
-alarmed; the others' raises enter without it. A value is lowered only
+to every w, g and M the set's [compute and guard
+checks](runtime.md#compute-and-guard-checks) still allow on top of those
+taken. One they do not allow is cut short or refused and sets
+`mfdk_replica_raise_capped`; the engine runs on at the value in force
+and every other raise enters. A value is lowered only
 after the requirement stayed below it for 300 s, never below the
 floor, and M by at most the catch-up budget less one tick an entry,
 each step after its own 300 s ([Scheduler](scheduler.md)). While an

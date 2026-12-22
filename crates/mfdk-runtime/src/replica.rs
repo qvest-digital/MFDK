@@ -95,6 +95,7 @@ use tokio_rustls::rustls::crypto::ring;
 pub mod api;
 mod view;
 
+use crate::bounds::{self, Checks};
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::on_air::OnAir;
@@ -119,7 +120,7 @@ const TURN: Duration = Duration::from_millis(100);
 /// of a set's merged outputs, in ns.
 const D_MAX: u64 = 10 * MS;
 pub(crate) const J_W: u64 = mfdk_describe::timing::WRITE_JITTER_NS;
-const SKEW: u64 = 40 * MS;
+pub(crate) const SKEW: u64 = 40 * MS;
 /// The ticks, the answers and the shadow units in flight between a lane's
 /// fence and its decider.
 const IN_FLIGHT: usize = 64;
@@ -358,6 +359,9 @@ pub struct Setup<'a> {
     /// The leader's observer of raises from the set's starting
     /// requirement and the configured raise allowance.
     pub timings: Observer,
+    /// The checks the set started with, which bound every raise of w and
+    /// g and hold this engine's readiness ([`Replica::start_check`]).
+    pub checks: Checks,
     /// The margin an input's committed flow requires, from the flow's
     /// definition where the entry carried one: the leader raises M to it
     /// and lowers M no further.
@@ -572,6 +576,7 @@ pub struct Replica {
     /// start, and for slot 0 the bootstrap marker absent. Only a first
     /// start waits for its followed inputs before it is ready.
     pub(crate) first_start: bool,
+    checks: Checks,
     /// Slot 0 awaiting the first start on a fresh store.
     pub starts: bool,
     /// The set's starting values: from its first read, else the
@@ -866,6 +871,7 @@ impl Replica {
         let mut contact = Contact::new(id, Role::Engine, timing);
         contact.set_process(store.process());
         contact.set_booked(target);
+        contact.declare_guard(guard(s.descriptor));
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
@@ -996,6 +1002,7 @@ impl Replica {
             restamps: 0,
             first_heard: BTreeMap::new(),
             observer: s.timings,
+            checks: s.checks,
             timings: None,
             floor: s.floor,
             raise_refused: raise_refused.clone(),
@@ -1031,6 +1038,7 @@ impl Replica {
             commands,
             seen: Mutex::default(),
             built,
+            checks: s.checks,
             first_start: fresh && !emptied,
             starts,
             marked,
@@ -1372,6 +1380,29 @@ impl Replica {
         });
     }
 
+    /// Judges this engine by the guard it declares or the one in force,
+    /// whichever is larger: how it fails and whether another engine commits
+    /// beside which that holds this one unready
+    /// ([`Contact::start_held_beside`]), `Some(None)` once it passed, for
+    /// good. `None` until its log holds every commit a majority it hears
+    /// reports, the timing in force with it: a pass is final. Its reports
+    /// carry the verdict.
+    pub fn start_check(&self, starting: &Timing) -> Option<Option<(bounds::Failed, bool)>> {
+        self.exchange.with(|c, now| {
+            let own = *c.own();
+            if own.start_check == Some(true) {
+                return Some(None);
+            }
+            if !c.majority_contact(now) || c.last_committed() < c.known_commit() {
+                return None;
+            }
+            let g = c.largest_from(now).g.max(own.required_g.unwrap_or(0));
+            let failed = self.checks.guard_fails(starting, g);
+            c.set_start_check(failed.is_none());
+            Some(failed.map(|f| (f, c.start_held_beside(now))))
+        })
+    }
+
     /// The step of `drain` now, taken ([`depart::drive`]).
     pub fn drain(&self, drain: &mut Drain) -> Step {
         depart::drive(drain, &self.raft, &self.exchange)
@@ -1673,6 +1704,7 @@ struct Form<M> {
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
     observer: Observer,
+    checks: Checks,
     /// The observer of raises from the set's starting timing, made once
     /// the log holds it.
     timings: Option<(Timing, Timings)>,
@@ -2080,13 +2112,13 @@ impl<M: Marker + Send + Sync> Form<M> {
     }
 
     /// Enters the timing the engines' requirements and the committed
-    /// input flows' floors raise to, up to the allowance: the latest
-    /// timing entered is the one raised from, so a raise not yet in force
-    /// is not entered again. The set's start checks are not run again
-    /// here; the allowance bounds the write lateness. A lowering due while
-    /// an engine voter is not heard is dropped ([`Contact::may_enter`]) and
-    /// is due again after the same wait. The write shares the
-    /// turn's [`TURN`], cut off at `deadline`.
+    /// input flows' floors raise to, up to the allowance and within the
+    /// checks the set started with ([`Checks`]): the latest timing entered
+    /// is the one raised from, so a raise not yet in force is not entered
+    /// again. A requirement refused by either counts as capped. A lowering
+    /// due while an engine voter is not heard is dropped
+    /// ([`Contact::may_enter`]) and is due again after the same wait. The
+    /// write shares the turn's [`TURN`], cut off at `deadline`.
     async fn raise(&mut self, deadline: tokio::time::Instant) {
         let now = tai_now();
         let (latest, floors, starting) = {
@@ -2104,7 +2136,8 @@ impl<M: Marker + Send + Sync> Form<M> {
             slot => &mut slot.insert((starting, (self.observer)(starting.into()))).1,
         };
         let required = self.exchange.with(|c, now| c.requirements(now));
-        let seen = timings.observe(latest, &required, floors, |_| true, now);
+        let fits = |to: &Timing| latest.is_none_or(|from| self.checks.allow(&starting, &from, to));
+        let seen = timings.observe(latest, &required, floors, fits, now);
         if seen.capped != self.raise_capped.swap(seen.capped, Ordering::Relaxed) && seen.capped {
             self.raise_refused.fetch_add(1, Ordering::Relaxed);
         }

@@ -335,6 +335,71 @@ until every output has written its first tick: `startHold` names the
 reason and, after the MXL domain failed the build, its error, and
 `mfdk_replica_start_held{reason="lane_building"}` is 1.
 
+### Compute and guard checks
+
+An engine reports the contact window w its measurements require and the
+clock guard g its descriptor declares. The leader raises neither past
+the value at which a check the set started with fails:
+
+| check | fails when | the leader enters |
+|---|---|---|
+| hold | a video, data or event domain: w leaves less of a tick than the least hold, 2.25 ms | w up to there |
+| compute | a video, data or event domain: w leaves less of a tick than the compute declared, at the configured block, plus the least hold | w up to there, never below the starting w |
+| guard, `guard_tolerance` | an output merged in order: `2g + 0.2 ms` reaches the merge's tolerance, 20 ms for audio, half the skew budget at the starting timing for an L2 output | no raise of g |
+
+At depth 1 a tick computes within its hold and is decided in what the
+compute leaves of it, so w leaves the sum of the two. Above depth 1 the
+compute has a tick of its own before the hold, but the lane blocks on a
+tick until it is decided: the one behind a tick held to its last instant
+starts so late that it computes within its hold too.
+
+A guard check that the starting timing itself fails is none the set
+started with, and counts for nobody. Where the starting w already leaves
+less than the compute check asks, w does not rise at all. `mfdk check`
+refuses a compute that does not fit beside a window of 8 ms. The leader
+goes by its own compute and outputs. Where they fail at the values in
+force already, it still enters what the others require up to those
+values. A value refused or cut short sets `mfdk_replica_raise_capped` to
+1; the engine that requires it runs on at the value in force, which is
+then not lowered, and still gets the margin it requires.
+
+An engine that starts judges the guard check by the guard it declares or
+the one in force, whichever is larger. It judges once its log holds what
+the others committed, and reports the verdict to them. It votes, computes
+and commits whatever the verdict; a failed check only keeps it from
+ready:
+
+```text
+passes                     -> ready, for good in this start
+fails                      -> unready while another engine commits
+                              that reports no failure
+no such engine for 5 s     -> ready, for good in this start
+```
+
+Another engine counts while it is heard, does not depart, commits under
+the key in force and has its clock verified; one that still [replays its
+log](reducer.md#replaying-the-log-at-a-start) commits nothing and does
+not count. A roll to a revision that declares a guard past the check so
+stops at the first engine it replaces, which commits on. A set whose
+every engine fails, as after all were replaced at once, is ready after
+those 5 s: it is never locked out by its own check. A guard in force
+below the one declared makes no replica commit other content.
+
+The compute is not judged at the start: whether it fits depends on the w
+in force, which follows what the engines measure, so a noisy host could
+stop a roll.
+
+While the check alone keeps the engine from ready, `/status` gives
+`readyHold`, the check, the value required and the largest allowed,
+`mfdk_replica_start_held{reason="start_bound"}` is 1, and
+`replica.start_held` is logged once. The engine also reports itself
+unready to its peers, so the leader hands the output to no key of an
+engine the check holds while the key in force is still computed. Its
+departure, the others' departures and the leadership read contact, not
+readiness. To Kubernetes it is an unready pod: the PodDisruptionBudget
+admits no eviction of a ready engine that its `minAvailable` needs, and
+the readiness expression counts it as missing from `ready-min`.
+
 ### Which input definition the build uses
 
 The build is on each followed input's definition in force at the
@@ -658,6 +723,8 @@ While waiting for inputs, a [held start](#the-lane) can become ready
 after 120 s on first start or immediately on restart. A replica still
 needs majority contact. Check `startHold` in `/status` and each output
 in `/delivering`. A ready process can still show `pending`.
+A replica that starts beside others can also be kept from ready by a
+[guard check](#compute-and-guard-checks), named in `readyHold`.
 
 Once the lane runs, the process is ready while the tick after its newest written one has not
 passed its last instant, past which the lane writes its fill, and under

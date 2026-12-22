@@ -30,6 +30,7 @@
 
 pub mod arrivals;
 pub mod auth;
+pub mod bounds;
 pub mod catch;
 pub mod class3;
 pub mod exit;
@@ -75,7 +76,7 @@ use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::kube::Starting;
 use mfdk_replica::leader::{Passes, building_lead};
-use mfdk_replica::observe::Observed;
+use mfdk_replica::observe::{Observed, Timings};
 use mfdk_replica::report::UNITS;
 use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
@@ -516,6 +517,35 @@ fn held_ready(waits: Option<Instant>, now: Instant, contact: bool) -> bool {
     waits.is_none_or(|started| now.duration_since(started) >= INPUTS_WAIT) && contact
 }
 
+/// Whether the start check holds the readiness of `replica`'s engine, which
+/// is `ready` but for that: its status and metric then name the check, and
+/// its log, once.
+fn start_bound(
+    replica: Option<&(replica::Replica, mfdk_replica::contact::Timing)>,
+    hold: &mut bounds::Hold,
+    ready: bool,
+    obs: &obs::Obs,
+) -> bool {
+    let Some((r, starting)) = replica else {
+        return false;
+    };
+    let Some(check) = ready.then(|| r.start_check(starting)).flatten() else {
+        obs.hold_ready(None);
+        return !hold.over;
+    };
+    let held = hold.holds(check, Instant::now());
+    obs.hold_ready(held);
+    if let Some(f) = held
+        && !std::mem::replace(&mut hold.told, true)
+    {
+        let line = "guard_tolerance: unready until no other engine commits for 5 s";
+        let data = json!({"reason": "start_bound", "check": "guard_tolerance",
+                          "required_ns": f.required_ns, "limit_ns": f.limit_ns});
+        log(events::REPLICA_START_HELD, line, data);
+    }
+    held.is_some()
+}
+
 /// The record a replica's lane is handed over on, `live` its command
 /// state: `taken`, the one the build loop took the lane's start tick
 /// from, not the record as it stands by now. A decision applied since may
@@ -742,6 +772,16 @@ fn ahead_ns(timing: &Value) -> u64 {
         .as_u64()
         .unwrap_or(0)
         .saturating_mul(1_000_000)
+}
+
+/// The leader's observer of raises ([`Timings::new`]). Every raise of w
+/// leaves a tick its declared `compute` and the least hold to decide it in
+/// on top. At depth 1 every tick computes within its hold. Above it the
+/// compute has K, but a tick behind one held to its last instant,
+/// `due + K + D + w`, starts that late.
+fn observer(tau: u64, video: bool, budget: u64, raise: u64, compute: u64) -> replica::Observer {
+    let needed = compute.saturating_add(mfdk_time::MIN_HOLD_NS);
+    Box::new(move |floor| Timings::new(floor, tau, video, budget, raise).beside(needed))
 }
 
 /// Resolves the single clock domain and checks its execution mode against the entry point.
@@ -1177,11 +1217,12 @@ where
                 timings: {
                     // Schedule::new refuses the overflow.
                     let budget = catch_up_budget(rate, block, continuous).unwrap_or(1);
-                    Box::new(move |floor| {
-                        mfdk_replica::observe::Timings::new(floor, tau, video, budget, raise)
-                    })
+                    observer(tau, video, budget, raise, compute)
                 },
                 floor: input_floors(),
+                checks: bounds::Checks {
+                    merge: bounds::Merge::of(&declared),
+                },
             };
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
             obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
@@ -1381,6 +1422,7 @@ where
     // An established replica's probe stays ready through T_unready
     // unhealthy, from the hold on.
     let mut probe = Readiness::default();
+    let mut bound = bounds::Hold::default();
     // What the state is reduced at, and a joiner's replay copy of the
     // state, constructed before any start tick is chosen as the live
     // reducer's is.
@@ -1510,7 +1552,8 @@ where
                             .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
                     });
                     let held = !opening && held_ready(waits, Instant::now(), majority);
-                    let ready = probe.observe(held && booked, held, math.now());
+                    let bound = start_bound(r, &mut bound, held, obs);
+                    let ready = probe.observe(held && booked && !bound, held, math.now());
                     obs.set_lifecycle("held");
                     if ready != obs.health.ready() {
                         obs.health.set_ready(ready);
@@ -2155,8 +2198,8 @@ where
         // Ready past the first start's wait while the lane waited.
         let (mut was_ready, mut lane_ready) = (obs.health.ready(), obs.health.ready());
         // What /readyz answers is logged on a change; the lane's own
-        // readiness is told to the set's peers, whose order of baselines
-        // ranks a ready replica first.
+        // readiness, less the start check's hold, is told to the set's
+        // peers, whose order of baselines ranks a ready replica first.
         let mut report_ready = |ready: bool, is_ready: bool| {
             if ready != was_ready {
                 let msg = if ready { "ready" } else { "not ready" };
@@ -2509,11 +2552,14 @@ where
                 r.exchange
                     .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
             });
-            let probed = probed(&mut probe, is_ready, majority, booked, now);
+            // The start check holds the readiness the probe and the peers
+            // see, not the lane: it commits on.
+            let free = is_ready && !start_bound(replica.as_ref(), &mut bound, is_ready, obs);
+            let probed = probed(&mut probe, free, majority, booked, now);
             // Published before a change is logged: /readyz, unready while
             // draining, answers as the last readiness line says.
             obs.health.set_ready(probed);
-            report_ready(obs.health.ready(), is_ready);
+            report_ready(obs.health.ready(), free);
             let current = obs.lifecycle();
             let member = current == Some("restart_wait")
                 && replica
@@ -3516,10 +3562,39 @@ mod tests {
         assert_eq!(ahead_ns(&json!({"aheadMs": most})), most * 1_000_000);
     }
 
+    use mfdk_replica::observe::{Floors, Requirement, derive};
     use mfdk_rt::halt::{HaltView, Halts};
     use mfdk_rt::ring::ring;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    // At 25/1 an engine requires a w of a whole tick. It enters up to the
+    // compute and the least hold, 2.25 ms, short of the tick, so a tick that
+    // computes within its hold still has time to be decided.
+    #[test]
+    fn a_raised_window_leaves_the_compute_and_the_least_hold() {
+        const MS: u64 = 1_000_000;
+        let tau = 40 * MS;
+        let floor = Requirement {
+            w: 8 * MS,
+            g: 6 * MS,
+            m: 0,
+        };
+        let raised = |compute| {
+            let all = [(1, Requirement { w: tau, ..floor })];
+            let from = derive(floor, tau, true);
+            let seen = observer(tau, true, 1, 50 * MS, compute)(floor).observe(
+                from,
+                &all,
+                Floors::default(),
+                |_| true,
+                0,
+            );
+            tau - seen.to.unwrap().w
+        };
+        assert_eq!(raised(0), 2_250_000);
+        assert_eq!(raised(4 * MS), 6_250_000);
+    }
 
     // A control thread that could not be started ends the start with the
     // others already running: dropped, the control plane stops them.

@@ -912,12 +912,26 @@ impl Contact {
     /// Whether another engine voter not held silent commits and does not
     /// depart.
     pub fn peer_produces(&self, now: u64) -> bool {
+        self.produces(now, |_| true)
+    }
+
+    /// Whether another engine commits with a verified clock and reports no
+    /// failed start check of its own: beside it, one that fails its own is
+    /// held unready.
+    pub fn start_held_beside(&self, now: u64) -> bool {
+        self.produces(now, |peer| {
+            peer.clock_verified && peer.start_check != Some(false)
+        })
+    }
+
+    fn produces(&self, now: u64, of: impl Fn(&Own) -> bool) -> bool {
         self.peers.iter().any(|p| {
             p.last.as_ref().is_some_and(|r| {
                 r.own.role == Role::Engine
                     && r.departing.is_none()
                     && !self.silent(p.id, now)
                     && self.committing(&r.own, now)
+                    && of(&r.own)
             })
         })
     }
@@ -1058,6 +1072,16 @@ impl Contact {
 
     pub fn set_ready(&mut self, ready: bool) {
         self.own.ready = ready;
+    }
+
+    /// What this voter's reports say of itself.
+    pub fn own(&self) -> &Own {
+        &self.own
+    }
+
+    /// This engine's verdict on its own start check, for its reports.
+    pub fn set_start_check(&mut self, passes: bool) {
+        self.own.start_check = Some(passes);
     }
 
     /// How many voters the booking holds, this one included: engines and

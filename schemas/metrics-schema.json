@@ -639,8 +639,8 @@
       "name": "mfdk_replica_start_held",
       "type": "gauge",
       "unit": "",
-      "help": "1 while the start is held for the reason, 0 otherwise; ring_short: an output's ring bound is below the domain's write-ahead",
-      "labels": {"reason": ["inputs_pending", "lane_building", "ring_short", "replay_too_slow"]},
+      "help": "1 while the start is held for the reason, 0 otherwise; ring_short: an output's ring bound is below the domain's write-ahead; start_bound: the start is over, and the guard check holds the engine unready beside another that commits",
+      "labels": {"reason": ["inputs_pending", "lane_building", "ring_short", "replay_too_slow", "start_bound"]},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"

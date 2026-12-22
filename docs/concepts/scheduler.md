@@ -49,8 +49,9 @@ within it: a replica's leader raises w first, then M, and a singleton's
 margin rises at most Y past its floor. The rest is refused and counted
 in `mfdk_replica_raise_refused_total{field="margin_ceiling"}`;
 `mfdk_replica_raise_capped` is 1 while the requirement exceeds the
-allowance. The set runs on at the values in force, and an input that
-arrives later than they allow fills. The tags are not compared when a
+allowance or fails a [compute or guard
+check](runtime.md#compute-and-guard-checks). The set runs on at the
+values in force, and an input that arrives later than they allow fills. The tags are not compared when a
 writer finds its flow exists.
 
 ## Writing ahead
