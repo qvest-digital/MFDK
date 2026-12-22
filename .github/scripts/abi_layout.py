@@ -9,7 +9,6 @@ padding. MFDK_ABI_MINOR never falls, and rises whenever the layout
 grows: a struct, member, constant, type alias or function is added.
 
 Usage: abi_layout.py BASE NEW
-A BASE that does not exist means there is no layout yet to keep.
 """
 
 import re
@@ -102,9 +101,6 @@ def main() -> int:
         print(__doc__, file=sys.stderr)
         return 2
     base, new = Path(sys.argv[1]), Path(sys.argv[2])
-    if not base.exists():
-        print(f"abi_layout: no base layout at {base}, nothing to keep")
-        return 0
     found = breaks(base.read_text(), new.read_text())
     for line in found:
         print(f"abi_layout: {line}", file=sys.stderr)

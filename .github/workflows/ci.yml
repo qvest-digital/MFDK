@@ -156,13 +156,16 @@ jobs:
 
       # mfdk check's rt step on a fresh scaffold: every probe passes,
       # RealtimeSanitizer on the nightly above among them, and an
-      # allocation in process fails it.
+      # allocation in process fails it. --exact runs nothing, and passes,
+      # once the test has another name, so its own line is looked for.
       - name: Scaffold rt step
         run: |
           set -eu
           rustup toolchain install
-          cargo test --locked -p mfdk-cli --test new -- --ignored --exact \
-            a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process
+          test=a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process
+          cargo test --locked -p mfdk-cli --test new -- --ignored --exact "$test" |
+            tee "$RUNNER_TEMP/rt-step.log"
+          grep -Fx "test $test ... ok" "$RUNNER_TEMP/rt-step.log"
 
   repository:
     strategy:
@@ -196,8 +199,7 @@ jobs:
         run: |
           base=$(git cat-file -p HEAD | awk '/^parent/{print $2; exit}')
           git fetch --depth=1 origin "$base"
-          git show FETCH_HEAD:crates/mfdk-c/src/bindings.rs > "$RUNNER_TEMP/base.rs" ||
-            rm -f "$RUNNER_TEMP/base.rs"
+          git show FETCH_HEAD:crates/mfdk-c/src/bindings.rs > "$RUNNER_TEMP/base.rs"
           python3 .github/scripts/abi_layout.py "$RUNNER_TEMP/base.rs" crates/mfdk-c/src/bindings.rs
 
       - name: The BOM matches its schema
@@ -1046,6 +1048,7 @@ jobs:
     needs: [changes, builder]
     if: needs.changes.outputs.builder == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
