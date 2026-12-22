@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use mfdk_sim::{Case, Install, MS, Outage, Outcome, Part, Stall, run};
+use mfdk_sim::{Case, Install, MS, Outage, Outcome, Part, Rng, Stall, run};
 
 /// Three engines of 20 ms ticks over 2 s, whose input stops for ticks 25
 /// to 60; its last grain reaches the engines of `reached`.
@@ -52,11 +52,17 @@ fn the_engines_that_hold_one_grain_commit_through_an_outage() {
 }
 
 // The one engine that holds the last grain stops during the outage: the
-// other two, which hold the grain before, commit on in its place.
+// other two, which hold the grain before, commit on in its place. Their
+// clocks lie within g: further apart they cannot verify them by each other
+// and state no silence of the third.
 #[test]
 fn the_others_commit_on_once_the_holder_stops() {
     for seed in 0..8 {
         let mut case = stopped(seed, &[0]);
+        let mut rng = Rng::new(!seed);
+        let g = case.timing.g;
+        let clocks = (0..3).map(|_| rng.range(0, g) as i64 - g as i64 / 2);
+        case.offsets = clocks.collect();
         case.stalls = vec![Stall {
             voter: 0,
             part: Part::Process,

@@ -136,8 +136,9 @@ flowchart TD
   the input is read again or a naming puts it first, also where its output
   equals the committed one. If the engine that commits stops meanwhile, no
   tick is committed until a naming.
-- While ticks repeat, the loss of any engine costs the ticks until the
-  others hold it silent.
+- While ticks repeat, the loss of any engine costs the ticks due within
+  `w + M` of its last report that it did not report itself
+  ([Evidence](commit-and-withhold.md#evidence)).
 - An activation that routes the input to another flow drops the grain held
   of the flow before. One that names no flow closes the input: it holds no
   grain on any engine, and its repeat is an empty grain that degrades

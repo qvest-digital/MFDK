@@ -120,33 +120,43 @@ fn a_read_failed_on_one_engine_splits_under_the_rule_in_force() {
     }
 }
 
-// The rule in force: an engine commits a tick clean at its due time, and
-// nothing it sends arrives from just before. A majority holds it silent
-// before the hold of the engines that degraded that tick ends, and they
-// commit other content through on its silence.
+// An engine commits a tick clean at its due time, and nothing it sends
+// arrives from some instant around then. The engines that degraded that
+// tick never commit other content through on its silence.
 #[test]
-fn an_engine_cut_off_as_it_commits_is_counted_silent_under_the_rule_in_force() {
-    for witness in [false, true] {
+fn an_engine_cut_off_as_it_commits_is_never_counted_silent() {
+    for (voters, witness) in [(3, false), (3, true), (5, false)] {
         for (block, tau) in OUTPUTS {
             let tick = 800 / tau;
-            let mut split = vec![];
-            for at_ms in 800..840 {
-                let mut case = stateful(1, block, &[(1, tick), (2, tick)]);
-                case.offsets = vec![0; 3];
+            let (mut clean, mut silent) = (0, 0);
+            for at_ms in 780..840 {
+                let missed: Vec<_> = (1..voters).map(|v| (v, tick)).collect();
+                let mut case = stateful(1, block, &missed);
+                case.voters = voters;
+                case.offsets = vec![0; voters];
                 case.witness = witness;
-                case.cuts = [1, 2]
+                case.cuts = (1..voters)
                     .map(|to| Cut {
                         from: 0,
                         to,
                         at_ms,
                         len: 100 * MS,
                     })
-                    .to_vec();
+                    .collect();
                 let o = run(&case);
-                let first = o.conflicts.iter().map(|c| c.0).min();
-                split.extend((first == Some(tick)).then_some(at_ms));
+                let what = format!("{voters} voters, witness {witness}, {block:?}, cut at {at_ms}");
+                let split = o.conflicts.iter().any(|c| c.0 == tick);
+                assert!(!split, "{what}: {:?}", o.conflicts);
+                clean += usize::from(o.committers.get(&tick).is_some_and(|by| by == &[0]));
+                let others = 1..voters - usize::from(witness);
+                silent += usize::from(o.committers.get(&tick).is_some_and(|by| {
+                    by.len() == others.len() && by.iter().all(|v| others.contains(v))
+                }));
             }
-            assert!(!split.is_empty(), "witness {witness}, {block:?}");
+            // Cut before the fence point, it is counted silent, by the
+            // witness's word where one engine is left.
+            let what = format!("{voters} voters, witness {witness}, {block:?}");
+            assert!(clean > 0 && silent > 0, "{what}: {clean}, {silent}");
         }
     }
 }

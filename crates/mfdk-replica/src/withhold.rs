@@ -271,7 +271,10 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             Evidence::Wait
         };
         match evidence {
-            Evidence::Through(silence) => (Decision::Through(silence), Branch::Through),
+            Evidence::Through(silence) => {
+                contact.state_silence(&silence, now);
+                (Decision::Through(silence), Branch::Through)
+            }
             Evidence::Withhold => (Decision::Withheld, Branch::Evidence),
             Evidence::Wait if now >= hold_end => (Decision::Withheld, Branch::Expired),
             Evidence::Wait => {
@@ -548,6 +551,45 @@ mod tests {
             step(&mut cs[0], &computed(0), BOUND),
             Some(Decision::Withheld)
         );
+    }
+
+    // The reports of 1 stop reaching the others at any instant up to its
+    // commit. Either it passed the fence and commits, and then the others,
+    // which hold the tick degraded, never count it silent; or it did not,
+    // and they commit without it. The same where 3 lost them long before 2,
+    // so that 2 alone knows better than 3's word.
+    #[test]
+    fn a_replica_that_passed_the_fence_is_never_counted_silent() {
+        let from = (PERIOD..=TICK.due).step_by(PERIOD as usize);
+        for (lost_from, first_lost) in from.flat_map(|l| [(l, l), (l, PERIOD)]) {
+            let mut cs = mesh();
+            let mut decided = [None, None, None];
+            for now in (0..=HOLD_END).step_by(PERIOD as usize) {
+                let lost: &[_] = match (now >= first_lost, now >= lost_from) {
+                    (_, true) => &[(1, 2), (1, 3)],
+                    (true, false) => &[(1, 3)],
+                    (false, false) => &[],
+                };
+                for (i, c) in cs.iter_mut().enumerate() {
+                    let c_i = computed(if i == 0 { 0 } else { 7 });
+                    if decided[i].is_none() {
+                        decided[i] = step(c, &c_i, now);
+                    }
+                }
+                round(&mut cs, now, lost);
+            }
+            let passed = lost_from > TICK.end - T.w;
+            let silence = Fixed::from_slice(&[1]).unwrap();
+            let (first, others) = match passed {
+                true => (Decision::Committed, Decision::Withheld),
+                false => (Decision::Withheld, Decision::Through(silence)),
+            };
+            let expected = [first, others.clone(), others].map(Some);
+            assert_eq!(
+                decided, expected,
+                "lost from {lost_from}, by 3 from {first_lost}"
+            );
+        }
     }
 
     #[test]

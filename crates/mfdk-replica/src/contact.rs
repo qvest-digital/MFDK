@@ -20,7 +20,7 @@ use crate::depart::{Class, Departing, Departure};
 use crate::observe::{Requirement, required_margin};
 use crate::report::{
     Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Names, Own, RUNS, Report, Role,
-    Run, SLACK, Slack, Standing, UNITS, UnitRecord,
+    Run, SLACK, Silent, Slack, Standing, UNITS, UnitRecord,
 };
 use crate::store::Change;
 use crate::withhold::{Branch, Unit};
@@ -63,6 +63,19 @@ const EXCHANGES: usize = 64;
 /// The `Departure` entries held at once: one per voter of a joint
 /// configuration.
 const DEPARTURES: usize = 2 * crate::report::MEMBERS;
+
+/// How long after a change of timing applies another voter may still
+/// decide ticks under the values before it, in ns.
+const CHANGING: u64 = 10_000_000_000;
+
+/// Whether a report sent at `sent_at` that arrived at `received_at`, each
+/// on its own voter's clock, counts for the fence and against a silence.
+/// One sent by a clock over 1 s ahead counts for neither: else its sender,
+/// once lost, could not be counted silent until the others' clocks reach
+/// that time.
+fn plausible(sent_at: u64, received_at: u64) -> bool {
+    sent_at <= received_at.saturating_add(1_000_000_000)
+}
 
 /// The set's timing values, in ns: contact window w, clock guard g, hold
 /// D, margin M, and the lead cap.
@@ -118,6 +131,9 @@ pub struct Known {
     pub stored: bool,
     /// The timing the entry changes to, from its apply point.
     pub raise: Option<Timing>,
+    /// Whether a peer listed it as a change of timing: not stored here, it
+    /// has no `raise` yet.
+    pub retimes: bool,
     /// Whether it was restored at a restart with its apply point passed:
     /// it is awaited until its commit is known, past its deadline too.
     pub restored: bool,
@@ -173,6 +189,15 @@ struct Peer {
     /// The latest instant this replica held the peer silent, once it was
     /// heard again.
     silent_until: Option<u64>,
+    /// The highest `sent_at` of a report of the peer that arrived, on the
+    /// peer's clock. Of a peer not heard since this entry was made, the
+    /// first period this voter's clock was verified plus 2g: an earlier
+    /// process of this voter may have echoed a report up to there. `None`
+    /// until then, and the peer's silence is not stated.
+    heard_through: Option<u64>,
+    /// The latest instant this voter stated the peer's silence, in a report
+    /// or by committing a tick through on it. It never falls.
+    stated: Option<u64>,
     /// The highest echo counted as a round trip.
     echoed: u64,
     rtt: Window,
@@ -1701,6 +1726,7 @@ impl Contact {
             held: Held::Awaited,
             stored: false,
             raise: None,
+            retimes: false,
             restored: false,
             cancels: false,
         };
@@ -2120,6 +2146,7 @@ impl Contact {
                 held: Held::Unresolved,
                 stored: false,
                 raise: None,
+                retimes: false,
                 restored: false,
                 cancels: true,
             };
@@ -2292,6 +2319,9 @@ impl Contact {
         }
         peer.restart = None;
         peer.rx_at = received_at;
+        if plausible(report.sent_at, received_at) {
+            peer.heard_through = peer.heard_through.max(Some(report.sent_at));
+        }
         peer.last = Some(report.clone());
         if !report.own.built || report.own.diverged {
             self.verified.retain(|v| *v != report.from);
@@ -2307,7 +2337,8 @@ impl Contact {
             if !known && own.is_some_and(|c| l.log_id.index <= c) {
                 continue;
             }
-            self.learn(l.log_id, l.apply_ns, now);
+            let i = self.learn(l.log_id, l.apply_ns, now);
+            self.known[i].retimes = l.retimes;
         }
         self.compare_awaited();
     }
@@ -2334,6 +2365,8 @@ impl Contact {
                     last: None,
                     rx_at: 0,
                     silent_until: None,
+                    heard_through: None,
+                    stated: None,
                     echoed: 0,
                     rtt: Window::new(BUCKET, 0),
                     exchanges: Fixed::new(),
@@ -2384,8 +2417,35 @@ impl Contact {
         if p.restart.is_some() || !r.config.contains(voter) {
             return None;
         }
-        r.echo
-            .filter(|e| self.sent_at(e.seq).is_some_and(|s| s >= from))
+        r.echo.filter(|e| {
+            self.sent_at(e.seq)
+                .is_some_and(|s| s >= from && plausible(s, e.received_at))
+        })
+    }
+
+    /// The highest w and M another voter may decide a tick from `start`
+    /// under: those in force there within [`CHANGING`], and those of each
+    /// change up to there this voter has not settled. `None` while a peer
+    /// lists a change, or may have left out an entry, that this voter does
+    /// not store.
+    fn timing_high(&self, start: u64, now: u64) -> Option<(u64, u64)> {
+        let unread = |k: &Known| !k.stored && k.retimes;
+        let unsettled = self.known.iter().filter(|k| k.apply_ns <= start);
+        if self.left_out(start, now).is_some() || unsettled.clone().any(unread) {
+            return None;
+        }
+        let since = start.saturating_sub(CHANGING);
+        let first = self.timing(since);
+        let later = (self.timings.iter())
+            .filter(|((at, _), _)| (since..=start).contains(at))
+            .map(|(_, t)| t);
+        let high = |(w, m): (u64, u64), t: &Timing| (w.max(t.w), m.max(t.m));
+        let settled = later.fold((first.w, first.m), high);
+        Some(
+            unsettled
+                .filter_map(|k| k.raise.as_ref())
+                .fold(settled, high),
+        )
     }
 
     /// Whether the tick from `start` to `end`, due at `due`, passed the
@@ -2393,6 +2453,10 @@ impl Contact {
     /// voter included, echoed a report it sent at or after `end - w`. An
     /// echo from a voter that held this one silent at or after `due - g`
     /// does not count.
+    ///
+    /// A tick that passed is never committed otherwise: no majority can
+    /// count this voter silent for it ([`Contact::evidence`]), however late
+    /// the commit is written.
     pub fn passed(&self, start: u64, end: u64, due: u64, now: u64) -> bool {
         let t = self.timing(start);
         let from = end.saturating_sub(t.w);
@@ -2670,7 +2734,14 @@ impl Contact {
     /// - holds or committed it with an equal digest;
     /// - is silent: a majority of every set of this voter's configuration,
     ///   this voter included, held it silent in reports sent at or after
-    ///   the tick's due time.
+    ///   the tick's due time, and none of them ever received a report it
+    ///   sent at or after the tick's fence point `end - w`.
+    ///
+    /// The last holds only of a voter that did not pass the fence for the
+    /// tick: passing takes a majority that echoed such a report, and the
+    /// two majorities share a voter. If the report reached that one first,
+    /// it never states the silence; if it stated the silence first, its
+    /// echo says so and is void.
     ///
     /// A voter that committed the tick with another digest, or that
     /// committed it through on this voter's silence, makes it withhold.
@@ -2699,7 +2770,7 @@ impl Contact {
                 Some(run) if run.digest == digest || run.rank > rank => continue,
                 _ => {}
             }
-            if self.held_silent(v, tick.due, now) {
+            if self.held_silent(v, tick, now) {
                 let _ = silence.push(v);
                 continue;
             }
@@ -2710,20 +2781,40 @@ impl Contact {
 
     /// Whether a majority of every set of this voter's configuration, this
     /// voter included, held `voter` silent in reports sent at or after
-    /// `due`.
-    fn held_silent(&self, voter: NodeId, due: u64, now: u64) -> bool {
+    /// `tick`'s due time and had received none it sent at or after the
+    /// tick's fence point. While a change of w or M may not be settled on
+    /// every voter, the later due time and the earlier fence point count,
+    /// and none does while this voter cannot tell them.
+    fn held_silent(&self, voter: NodeId, tick: &Tick, now: u64) -> bool {
+        let Some((w, m)) = self.timing_high(tick.start, now) else {
+            return false;
+        };
+        let from = tick.end.saturating_sub(w);
+        let due = tick.due + (m - self.timing(tick.start).m);
         let holds = |v: NodeId| {
             if v == self.me {
-                return now >= due && self.silent(voter, now);
+                let through = self.peer(voter).and_then(|p| p.heard_through);
+                return now >= due && self.silent(voter, now) && through.is_some_and(|s| s < from);
             }
             let last = self.peer(v).and_then(|p| p.last.as_ref());
-            last.is_some_and(|r| r.sent_at >= due && r.silent.contains(&voter))
+            last.is_some_and(|r| {
+                let stated = |s: &Silent| s.voter == voter && s.heard_through < from;
+                r.sent_at >= due && r.silent.iter().any(stated)
+            })
         };
         !self.config.sets.is_empty()
             && self.config.sets.iter().all(|set| {
                 let yes = set.iter().filter(|&&v| v != voter && holds(v)).count();
                 2 * yes > set.len()
             })
+    }
+
+    /// This voter commits a tick through at `now` counting the silence of
+    /// `voters`: its later echoes to them say so.
+    pub(crate) fn state_silence(&mut self, voters: &[NodeId], now: u64) {
+        for p in self.peers.iter_mut().filter(|p| voters.contains(&p.id)) {
+            p.stated = p.stated.max(Some(now));
+        }
     }
 
     /// The log indices this voter holds unresolved: entries whose commit
@@ -3380,6 +3471,12 @@ impl Contact {
             w.advance(now);
         }
         self.own.clock_verified = self.clock_verified(now);
+        if self.own.clock_verified {
+            let unheard = now.saturating_add(2 * self.timing(now).g);
+            for p in &mut self.peers {
+                p.heard_through.get_or_insert(unheard);
+            }
+        }
         self.own.required_m = self
             .arrivals
             .iter()
@@ -3399,14 +3496,13 @@ impl Contact {
             };
             let names = self.names.iter().find(|(id, _)| *id == to);
             out.names = names.map_or(Names::Unnamed, |&(_, n)| n);
+            let silent = p.silent(now, silence);
+            let silent_at = if silent { Some(now) } else { p.silent_until };
             out.echo = p.last.as_ref().map(|r| Echo {
                 seq: r.seq,
                 received_at: p.rx_at,
-                silent_at: if p.silent(now, silence) {
-                    Some(now)
-                } else {
-                    p.silent_until
-                },
+                // A silence stated before the clock stepped back stands.
+                silent_at: silent_at.max(p.stated),
             });
             if fresh {
                 out.echo = p.restart.as_ref().map(|r| r.echo);
@@ -3433,6 +3529,7 @@ impl Contact {
                 let entry = Listed {
                     log_id: k.log_id,
                     apply_ns: k.apply_ns,
+                    retimes: k.raise.is_some(),
                 };
                 if out.listed.push(entry).is_err() {
                     out.unlisted_min = Some(k.apply_ns);
@@ -3573,9 +3670,17 @@ impl Contact {
         out.inputs.clone_from(&self.inputs);
         out.silent.clear();
         out.heard.clear();
-        for p in &self.peers {
+        for p in &mut self.peers {
             if p.silent(now, silence) {
-                let _ = out.silent.push(p.id);
+                // Stated on a verified clock alone: the echoes that repeat
+                // the instant fence the peer up to it.
+                if let (true, Some(heard_through)) = (self.own.clock_verified, p.heard_through) {
+                    p.stated = p.stated.max(Some(now));
+                    let _ = out.silent.push(Silent {
+                        voter: p.id,
+                        heard_through,
+                    });
+                }
             } else if let Some(r) = &p.last {
                 let _ = out.heard.push(Heard {
                     voter: p.id,

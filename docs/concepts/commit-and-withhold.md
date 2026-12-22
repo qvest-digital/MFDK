@@ -54,7 +54,7 @@ sequenceDiagram
   Note over R,Q: due + K: R and L passed the fence, entry e unresolved on both
   R->>L: report, status held, digest d
   L->>R: report, status held, digest d
-  Note over Q: stalled: no report for w + D
+  Note over Q: stalled: no report for w + D, the last sent before end - w
   R->>L: report: Q silent, sent at or after due
   L->>R: report: Q silent, sent at or after due
   Note over R: L holds with digest d, Q silent by a majority
@@ -73,7 +73,9 @@ of the configuration gave evidence. A voter gives evidence when it:
 - holds the tick at a lower rank;
 - holds or committed it with an equal digest;
 - is silent: a majority of every set, this voter included, held it
-  silent in reports sent at or after the tick's due time.
+  silent in reports sent at or after the tick's due time, and none of
+  them received a report it sent at or after the tick's fence point, the
+  tick's end less w.
 
 A voter that committed the tick with another digest, or committed it
 through counting this voter's silence, makes it withhold. A voter's own
@@ -81,6 +83,16 @@ view of a peer's silence is not enough: cut off from that peer alone, it
 would commit through content the peer committed differently. The
 simulation's cut-link case commits a conflict when silence counts on one
 view.
+
+A replica that passed [the fence](contact.md#the-fence) for a tick is
+therefore never counted silent for it: it may have committed the tick,
+though no report says so. When a replica is lost while the others hold
+their ticks degraded, they withhold those due within `w + M` of its last
+report that it did not report itself, M the margin in force. Around a
+change of w or M the later due time and the earlier fence point count,
+from the change's apply point until 10 s after it. A replica that has
+such a change only listed, or is told that entries are left out, counts
+no silence from there on.
 
 Each report carries the sender's recent statuses in runs per output, and
 the entries it holds unresolved; [Contact and the fence](contact.md) has

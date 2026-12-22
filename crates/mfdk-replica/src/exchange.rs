@@ -1122,6 +1122,7 @@ mod tests {
             .push(Listed {
                 log_id: id(24),
                 apply_ns: 100,
+                retimes: false,
             })
             .unwrap();
         for group in [None, Some(8)] {
