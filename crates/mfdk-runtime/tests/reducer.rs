@@ -1623,6 +1623,7 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
         fill: Fill::Black,
         constant: vec![],
         channels: 0,
+        formats: vec![],
         frame: None,
     };
     let need = |m| Fit::new(&schedule(), m).need(&spec, None);

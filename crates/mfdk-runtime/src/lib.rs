@@ -3237,6 +3237,9 @@ fn inputs(
                 fill,
                 constant,
                 channels,
+                formats: (caps["formats"].as_array().into_iter().flatten())
+                    .filter_map(|f| f.as_str().map(str::to_owned))
+                    .collect(),
                 frame: count(&caps["frame"]["width"]).zip(count(&caps["frame"]["height"])),
             })
         })
@@ -4413,6 +4416,7 @@ mod tests {
         );
         assert_eq!((src.fill, &src.constant[..]), (Fill::Constant, &b"src"[..]));
         assert_eq!((src.frame, src.rate), (Some((1920, 1080)), rate));
+        assert_eq!(src.formats, ["video/v210"]);
         assert_eq!(src.floor, Some(50_000_000));
         // The booked keys replace the declared offset and floor.
         let mut keys = resolved(&ported());
@@ -4600,6 +4604,7 @@ mod tests {
             fill: Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         assert_eq!(
@@ -4645,6 +4650,7 @@ mod tests {
             fill: Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         let def = |rate, w: i64| {

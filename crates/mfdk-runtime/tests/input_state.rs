@@ -41,6 +41,7 @@ fn an_input_switched_off_is_disabled_and_not_filled() {
         fill: Fill::Black,
         constant: vec![],
         channels: 0,
+        formats: vec![],
         frame: None,
     };
     let mut observed = Observed::default();

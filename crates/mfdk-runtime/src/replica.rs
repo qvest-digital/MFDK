@@ -3084,6 +3084,7 @@ mod tests {
             fill: mfdk_describe::describe::Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         let floor =
@@ -3181,6 +3182,7 @@ mod tests {
             fill: mfdk_describe::describe::Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         let mut observed = Observed::default();

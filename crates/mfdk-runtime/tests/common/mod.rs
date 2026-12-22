@@ -509,6 +509,7 @@ pub fn data_input() -> InputSpec {
         fill: mfdk_describe::describe::Fill::Repeat,
         constant: vec![],
         channels: 0,
+        formats: vec![],
         frame: None,
     }
 }

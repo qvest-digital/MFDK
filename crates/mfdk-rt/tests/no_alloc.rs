@@ -378,6 +378,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         fill: Fill::Repeat,
         constant: vec![],
         channels: 0,
+        formats: vec![],
         frame: None,
     };
     let output = OutputSpec {

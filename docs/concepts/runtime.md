@@ -247,7 +247,7 @@ committed flow, so its lane is built only once that flow is committed:
 start: the leader and the arrival observer run (a singleton: its log
        of one); no lane, no output
   -> every followed input has a committed flow whose definition passes
-     the frame cap, the followed geometry and `accept`?
+     the input's caps, the followed geometry and `accept`?
      no:  wait; a signal ends the process, exit 0
      yes: P = the apply point of the entry that gave the last of them
   -> build the lane, each followed geometry from its input's definition
@@ -261,7 +261,7 @@ flow's latest stamp, `W_arm`, 1 s, or a restamp's doubled lead, and
 only once an entry of its term has committed. So one input's flows
 apply in the order of the log, after the building flow, and every
 replica has built by P. While no build is recorded it enters one that
-the frame cap, the followed geometry or `accept` refuses without its
+the input's caps, the followed geometry or `accept` refuses without its
 definition, so the build waits for a flow that passes. Until the
 recorded build applies, while no engine has processed a tick to
 estimate from, it stamps from its clock. Once built it stamps them
@@ -305,8 +305,8 @@ read here and passing but not entered, as when the leader cannot read
 it; `/delivering` reports each output `pending`; and
 `mfdk_replica_start_held{reason="inputs_pending"}` is 1. A refused flow
 is logged once as `input.refused`. One the reader refuses on open is
-among them, above the frame cap or at another rate, its reason the value
-found and the one expected. An input's `state` in `/status` and in
+among them, outside the input's caps or at another rate, its reason the
+value found and the one expected. An input's `state` in `/status` and in
 `mfdk_input_state` is `refused` for a refused flow and `filled` for an
 absent one. The lifecycle reads `held`. A held process has started:
 `/startupz` answers 200, and `/livez` follows the supervisor's

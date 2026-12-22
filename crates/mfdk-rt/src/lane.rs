@@ -334,14 +334,44 @@ pub struct InputSpec {
     /// A constant fill's content, the bytes the function gives at set-up;
     /// empty for any other fill.
     pub constant: Vec<u8>,
-    /// The channels of an audio input's fill.
+    /// The channels of an audio input's fill, and of a flow it takes; 0 for
+    /// any.
     pub channels: usize,
+    /// The media types of a flow the input takes; empty for any.
+    pub formats: Vec<String>,
     /// A video input's static frame cap, the largest width and height: a
     /// flow with a larger frame is not opened, and the input stays absent.
     pub frame: Option<(u32, u32)>,
 }
 
 impl InputSpec {
+    /// Whether the input's caps, which its NMOS receiver announces, take a
+    /// flow of the definition `def`: its frame, media type and channels.
+    #[expect(clippy::disallowed_methods, reason = "a flow is judged off RT")]
+    pub fn takes(&self, def: &str) -> Result<(), Mismatch> {
+        if let Some(cap) = self.frame {
+            check_frame(def, cap)?;
+        }
+        let def: serde_json::Value = serde_json::from_str(def).unwrap_or_default();
+        let media = def["media_type"].as_str().unwrap_or_default();
+        if !self.formats.is_empty() && !self.formats.iter().any(|f| f == media) {
+            return Err(Mismatch {
+                field: "media_type",
+                expected: self.formats.join(" or "),
+                found: media.into(),
+            });
+        }
+        let channels = &def["channel_count"];
+        if self.channels > 0 && channels.as_u64() != Some(self.channels as u64) {
+            return Err(Mismatch {
+                field: "channel_count",
+                expected: self.channels.to_string(),
+                found: channels.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// The margin the input needs read at `rate`: its floor less its
     /// content offset, which its read already lies behind the tick by,
     /// both in periods of `rate`.
@@ -1145,8 +1175,8 @@ pub(crate) struct Opened<'d, 'l> {
 /// `block` indices, the rate the input reads the flow at, and the flow's
 /// definition. A discrete input reads the flow at the domain's rate and a
 /// continuous one at its own ([`continuous_rate`]); a flow of another
-/// rate, a video flow above the input's frame cap, or one a black fill
-/// cannot render, is refused. No black grain is rendered.
+/// rate, one outside the input's caps ([`InputSpec::takes`]), or one a
+/// black fill cannot render, is refused. No black grain is rendered.
 #[expect(clippy::disallowed_methods, reason = "a reader is opened off RT")]
 pub fn reader<'d, 'l>(
     domain: &'d Domain<'l>,
@@ -1167,9 +1197,7 @@ pub fn reader<'d, 'l>(
         continuous_rate(&def, rate, block).map_err(Absent::Mismatch)?
     };
     let reader = domain.reader(&spec.flow, spec.format, at)?;
-    if let Some(cap) = spec.frame {
-        check_frame(&def, cap).map_err(Absent::Mismatch)?;
-    }
+    spec.takes(&def).map_err(Absent::Mismatch)?;
     if spec.fill == Fill::Black && black_planes(&def).is_none() {
         return Err(Absent::Mismatch(Mismatch {
             field: "media_type",
@@ -3397,6 +3425,7 @@ mod tests {
             fill: Fill::Silence,
             constant: vec![],
             channels: 2,
+            formats: vec![],
             frame: None,
         };
         let (fifty, khz48) = (Rate::new(50, 1).unwrap(), Rate::new(48000, 1).unwrap());
@@ -3738,6 +3767,7 @@ mod tests {
                 vec![]
             },
             channels: 2,
+            formats: vec![],
             frame: None,
         };
         let mut input = Input::new(spec, held);
