@@ -28,8 +28,8 @@ use mfdk_replica::admission::Admitted;
 use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::covers;
 use mfdk_replica::entry::{
-    Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, Late, Principal, Receipt,
-    Request, Requested, Stamp, When,
+    Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS12, Is12, Late,
+    Principal, Receipt, Request, Requested, Stamp, When,
 };
 use mfdk_replica::exchange::Exchange;
 use mfdk_replica::leader::{Forward, Leader, Refused};
@@ -79,6 +79,41 @@ pub fn decls(component: &Value) -> Decls {
             (name.clone(), decl)
         })
         .collect()
+}
+
+/// What takes an IS-12 write to the log and waits for its apply, from a
+/// thread outside the API's runtime; the refusal's code otherwise.
+pub type Is12Submit = Arc<dyn Fn(Is12) -> Result<(), String> + Send + Sync>;
+
+/// Who an IS-12 write is from: the control protocol names nobody.
+fn is12_principal() -> Principal {
+    Principal {
+        sub: "anonymous".into(),
+        via: mfdk_replica::entry::Via::Is12,
+        ..Principal::default()
+    }
+}
+
+/// The property `id` as MS-05-02 writes it.
+fn is12_property(id: Option<(u16, u16)>) -> Value {
+    json!(id.map(|(level, index)| format!("{level}p{index}")))
+}
+
+/// Logs a change asked for over IS-12 and refused with `status`: a `Set`
+/// or a change of a sequence, of `property` of the object at role path
+/// `object`, or a counter reset, which names no property. The control
+/// protocol names no client, so as a request without a valid identity it
+/// is an event under the rate limit and no audit record: a client cannot
+/// flood the audit log.
+pub(crate) fn is12_refused(object: Value, property: Option<(u16, u16)>, status: u16, code: &str) {
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    mfdk_obs::log::log_counted(
+        mfdk_obs::log::events::NMOS_WRITE_REFUSED,
+        "IS-12 write refused",
+        json!({"object": object, "property": is12_property(property), "status": status,
+               "code": code}),
+        &HELD,
+    );
 }
 
 /// The commands queued for the leader's next turn, from this replica's
@@ -787,6 +822,74 @@ impl<R: Route> Served<R> {
         follow(|| self.known(id), done, version, start).await
     }
 
+    /// The submit of IS-12 writes through this backend on `runtime`.
+    pub fn is12_submit(self: &Arc<Self>, runtime: tokio::runtime::Handle) -> Is12Submit {
+        let served = self.clone();
+        Arc::new(move |w| runtime.block_on(served.is12(w)))
+    }
+
+    /// Takes the IS-12 write `w` to the log as an unauthenticated IS-12
+    /// command and follows it to its apply. One applied leaves an audit
+    /// record, as does one that can still apply after its answer; one
+    /// refused is [`is12_refused`], and its code returned.
+    async fn is12(&self, w: Is12) -> Result<(), String> {
+        let (object, property) = match &w {
+            Is12::Set { path, property, .. } => (json!(path), Some(*property)),
+            Is12::Reset { path } => (json!(path), None),
+        };
+        let audit = |status, answer| {
+            mfdk_api::Audit::begin(IS12, &is12_principal(), |r| {
+                mfdk_obs::log::audit("command", r)
+            })
+            .with("object", object.clone())
+            .with("property", is12_property(property))
+            .answered(status, &answer)
+        };
+        match self.is12_applied(&w).await {
+            Ok(answer) => {
+                audit(200, answer);
+                Ok(())
+            }
+            Err(code) => {
+                if code == "not_applied" {
+                    audit(500, json!({"code": code}));
+                } else {
+                    is12_refused(object.clone(), property, 500, &code);
+                }
+                Err(code)
+            }
+        }
+    }
+
+    /// The id and status of `w` once applied; the refusal's code
+    /// otherwise, `not_applied` where nothing says it was refused. One the
+    /// values held here leave no room for never reaches the log.
+    async fn is12_applied(&self, w: &Is12) -> Result<Value, String> {
+        let args = postcard::to_stdvec(w).expect("a write encodes");
+        let mut observed = self.commands.get().observed().clone();
+        observed.is12(&args, 0)?;
+        let request = Request {
+            key: None,
+            principal: is12_principal(),
+            name: IS12.into(),
+            digest: mfdk_replica::entry::is12_digest(),
+            args,
+            requested: Requested::Immediate,
+            late: Late::Earliest,
+            expires: None,
+            preempt: false,
+        };
+        let id = (self.admit(request, true).await).map_err(|p| p.code().to_owned())?;
+        let fate = self.follow(id, |r| r.fate.is_some()).await;
+        let status = match fate.and_then(|(r, _)| r.fate) {
+            Some(Fate::Applied) => "applied",
+            Some(Fate::Unchanged) => "unchanged",
+            Some(Fate::Refused(code)) => return Err(code),
+            _ => return Err("not_applied".into()),
+        };
+        Ok(json!({"id": mfdk_api::id_string(id), "status": status}))
+    }
+
     /// The `too_late` problem of a cancel of `target`, with its record.
     fn too_late(&self, target: CommandId) -> Problem {
         let record = self.record(target).map(|r| r.json());
@@ -910,7 +1013,7 @@ impl<R: Route> Backend for Served<R> {
 
     fn record(&self, id: CommandId) -> Option<Record> {
         let r = self.known(id)?;
-        (r.name != CANCEL).then(|| to_record(id, &r))
+        (![CANCEL, IS12].contains(&&*r.name)).then(|| to_record(id, &r))
     }
 
     fn records(&self, status: Option<&str>, key: Option<&str>) -> Vec<Record> {
@@ -921,7 +1024,7 @@ impl<R: Route> Backend for Served<R> {
         let c = self.commands.get();
         c.records()
             .into_iter()
-            .filter(|(_, r)| r.name != CANCEL)
+            .filter(|(_, r)| ![CANCEL, IS12].contains(&&*r.name))
             .map(|(id, r)| to_record(id, &r))
             .filter(|r| status.is_none_or(|s| r.status.name() == s))
             .filter(|r| key.is_none_or(|k| sets(&r.name, k)))
@@ -979,7 +1082,8 @@ impl<R: Route> Backend for Served<R> {
 
     fn admission(&self, pending: bool) -> mfdk_api::Admission {
         let read = |c: &Commands| {
-            let enabled = self.known.iter().map(|(name, digest)| {
+            let commands = self.known.iter().filter(|(name, _)| name != IS12);
+            let enabled = commands.map(|(name, digest)| {
                 let on = c.admission().is_enabled(name, digest);
                 (name.clone(), on)
             });
@@ -1037,6 +1141,92 @@ mod tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
+
+    // IS-12 writes are no command of the function: a client of the command
+    // API finds neither them nor whether they are enabled. One the bounds
+    // refuse is answered at once and never handed to the leader.
+    #[tokio::test]
+    async fn the_command_api_keeps_is12_writes_to_itself() {
+        use mfdk_replica::state::State;
+        use openraft::{CommittedLeaderId, LogId};
+        let known = [
+            ("cut".to_owned(), [1; 32]),
+            (IS12.to_owned(), mfdk_replica::entry::is12_digest()),
+        ];
+        let mut c = Commands::new(known.clone().into(), [0; 32], Decls::new());
+        let set = |value: String| Is12::Set {
+            path: vec!["root".into()],
+            property: (1, 6),
+            value,
+        };
+        let envelope = |id: u8, name: usize, args| {
+            let request = Request {
+                key: None,
+                principal: is12_principal(),
+                name: known[name].0.clone(),
+                digest: known[name].1,
+                args,
+                requested: Requested::Immediate,
+                late: Late::Earliest,
+                expires: None,
+                preempt: false,
+            };
+            let receipt = Receipt { replica: 1, tai: 1 };
+            Envelope::receive(request, CommandId([id; 16]), receipt).unwrap()
+        };
+        let stamp = Stamp {
+            apply_at: 2,
+            floor: 1,
+            lead: 0,
+            late_by: 0,
+            term: 1,
+        };
+        let write = postcard::to_stdvec(&set("1".into())).unwrap();
+        let commands = vec![
+            (envelope(1, 0, vec![]), stamp),
+            (envelope(2, 1, write), stamp),
+        ];
+        let bodies = [
+            Body::EnableCommands(known.to_vec()),
+            Body::Commands(commands),
+        ];
+        for (index, body) in (1..).zip(bodies) {
+            let entry = Entry {
+                e_ns: 1,
+                floor_ns: 1,
+                body,
+            };
+            let at = LogId::new(CommittedLeaderId::new(1, 1), index);
+            c.apply(at, Some(&entry.encode().unwrap())).unwrap();
+        }
+        assert_eq!(c.observed().properties.len(), 1);
+        let (own, mut handed) = mpsc::channel(1);
+        let route = Alone {
+            me: 1,
+            own,
+            applied: Arc::new(AtomicU64::new(0)),
+        };
+        let served = Served::new(
+            route,
+            Live::new(c),
+            (&json!({"u32": {}}), &serde_json::Map::new()),
+            (Decls::new(), known.to_vec()),
+            || 1,
+            Fixed::default(),
+        )
+        .unwrap();
+        let names: Vec<String> = (served.records(None, None).into_iter())
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["cut"]);
+        let found = |id| served.record(CommandId([id; 16])).is_some();
+        assert_eq!((found(1), found(2)), (true, false));
+        let enabled = served.admission(true).enabled;
+        assert_eq!(enabled, BTreeMap::from([("cut".to_owned(), true)]));
+        let long = set("1".repeat(mfdk_replica::observe::VALUE_BYTES + 1));
+        assert_eq!(served.is12(long).await, Err("too_large".into()));
+        assert!(handed.try_recv().is_err());
+    }
 
     fn intake() -> Intake {
         let hello = Hello {

@@ -75,7 +75,9 @@ takes the command out. The [command
 HTTP API](../reference/http-api.md) of any replica serves it once that
 replica applied the entry, answers a resend under the same key with it,
 and follows a command to its fate until its apply point, moved by each
-restamp, lies 2 s behind.
+restamp, lies 2 s behind. The records of
+[IS-12 writes](nmos.md#is-12-writes) are kept apart, the last 1024, and
+retire none of these.
 
 ## Stamping
 
@@ -154,7 +156,8 @@ alike.
   | dedup records | 384 KiB |
   | pending commands | 256 KiB |
   | commands E passed, not yet taken out | 256 KiB |
-  | enabled set, counters, framing | 128 KiB |
+  | [IS-12](nmos.md#is-12-writes) values and counter resets | 32 KiB |
+  | enabled set, counters, framing | 96 KiB |
 
   Each further lead of lag allows one more set. Past the store bound the
   store refuses the write with `store_full`, the replica exits 70 and

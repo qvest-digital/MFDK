@@ -89,8 +89,9 @@ tree the list lacks.
 each crate's name, version and licence, and the licence texts its
 published source holds. A crate that publishes none takes the texts in
 `images/licenses/<crate>-<version>/`, from its repository at its tag; a
-crate with neither fails the build. `images/crates_test.sh` tests it in
-the build.
+crate with neither fails the build. For a binary that links `mfdk-nmos`,
+the LICENSE and NOTICE of the AMWA models it embeds follow.
+`images/crates_test.sh` tests it in the build.
 
 ## CVE gate
 

@@ -763,6 +763,14 @@ impl Audit {
         }
     }
 
+    /// With the field `name`, beside those every record has.
+    pub fn with(mut self, name: &str, value: Value) -> Audit {
+        if let Some(r) = &mut self.record {
+            r[name] = value;
+        }
+        self
+    }
+
     /// Writes the record, answered `status` with `body`: a record's status
     /// or a problem's code is its outcome.
     pub fn answered(mut self, status: u16, body: &Value) {

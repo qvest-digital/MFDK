@@ -11,6 +11,7 @@ publish = false
 # sigtimedwait for SIGTERM, SIGINT and SIGHUP.
 libc = "0.2.191"
 mfdk-api = { path = "../mfdk-api" }
+postcard = { version = "1", features = ["use-std"] }
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-mxl = { path = "../mfdk-mxl" }
 mfdk-nmos = { path = "../mfdk-nmos" }

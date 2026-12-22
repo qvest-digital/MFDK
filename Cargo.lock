@@ -1570,6 +1570,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tungstenite",
 ]
 
 [[package]]
@@ -1668,6 +1669,7 @@ dependencies = [
  "mfdk-time",
  "resolv-conf",
  "serde_json",
+ "tungstenite",
 ]
 
 [[package]]
@@ -1737,6 +1739,7 @@ dependencies = [
  "mfdk-time",
  "mxl-sys",
  "openraft",
+ "postcard",
  "rcgen",
  "serde_json",
  "subtle",

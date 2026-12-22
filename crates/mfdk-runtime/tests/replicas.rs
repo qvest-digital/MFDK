@@ -3341,6 +3341,73 @@ fn keyed(
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+// An IS-12 write sent through a follower is unavailable until every
+// engine announced it, then answers once applied and every engine holds
+// the value. A build with IS-12 off announces no IS-12 write, so its set
+// never enables one while it enables the function's commands.
+#[test]
+fn an_is12_write_applies_on_every_engine_once_every_engine_announced_it() {
+    use mfdk_replica::entry::{IS12, Is12, is12_digest};
+    for is12 in [true, false] {
+        let mut set = Set::new(3, false);
+        set.is12 = is12;
+        let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+        formed(&replicas, &set.ids());
+        let mut fences = fences(&replicas);
+        let mut tick = 0;
+        leading(&replicas, || {
+            committing(&mut fences, &mut tick);
+            let submit = replicas[(leader(&replicas) + 1) % 3].is12.clone().unwrap();
+            let enabled = |name: &str, digest| {
+                let c = replicas[0].commands.timeline().lock().unwrap();
+                c.admission().is_enabled(name, &digest)
+            };
+            let deadline = Instant::now() + STUCK;
+            let answer = loop {
+                let write = Is12::Set {
+                    path: vec!["root".into()],
+                    property: (1, 6),
+                    value: r#""studio""#.into(),
+                };
+                let submit = submit.clone();
+                let sent = std::thread::spawn(move || submit(write));
+                while !sent.is_finished() {
+                    committing(&mut fences, &mut tick);
+                }
+                let answer = sent.join().unwrap();
+                let set_enabled = enabled("set", [9; 32]);
+                if answer != Err("command_unavailable".into()) || (!is12 && set_enabled) {
+                    break answer;
+                }
+                assert!(Instant::now() < deadline, "the write was never enabled");
+            };
+            if !is12 {
+                assert_eq!(answer, Err("command_unavailable".into()));
+                assert!(!enabled(IS12, is12_digest()));
+                return;
+            }
+            assert_eq!(answer, Ok(()));
+            let held = |r: &Replica| {
+                let c = r.commands.timeline().lock().unwrap();
+                c.observed()
+                    .properties
+                    .get(&(vec!["root".into()], 1, 6))
+                    .cloned()
+            };
+            while replicas.iter().any(|r| held(r).is_none()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "an engine never applied the write"
+                );
+                committing(&mut fences, &mut tick);
+            }
+            for r in &replicas {
+                assert_eq!(held(r).as_deref(), Some(r#""studio""#));
+            }
+        });
+    }
+}
+
 // A command sent to a follower's API reaches the leader over the wire,
 // which stamps it once every engine announced its digest; the follower
 // answers with the record once the entry is committed and admitted. The

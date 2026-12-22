@@ -660,6 +660,21 @@ pub unsafe extern "C" fn mfdk_d_nmos(d: *mut mfdk_describer, interfaces: u32) ->
 /// # Safety
 /// See `mfdk.h`.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_d_nmos_worker(
+    d: *mut mfdk_describer,
+    role: *const c_char,
+) -> mfdk_status {
+    describe_call!(d, |b| {
+        // SAFETY: NULL or the caller's string.
+        let role = unsafe { text(role, "the worker's role")? };
+        b.describe.nmos_worker(role);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mfdk_d_profile(
     d: *mut mfdk_describer,
     profile: *const mfdk_profile_desc,

@@ -58,6 +58,14 @@ pub type Routes = dyn Fn(&str) -> Option<Response> + Send + Sync;
 /// Routes that answer every request, by method and path.
 pub type AnyRoutes = dyn Fn(&str, &str) -> Response + Send + Sync;
 
+/// What takes over a connection: its request's head is read, and nothing
+/// was answered.
+pub type Takeover = Box<dyn FnOnce(TcpStream) + Send>;
+
+/// Takes over a connection by its path and request head, such as an
+/// upgrade to a WebSocket; `None` leaves it to the routes.
+pub type Upgrade = dyn Fn(&str, &[u8]) -> Option<Takeover> + Send + Sync;
+
 type Respond = dyn Fn(&[u8]) -> Response + Send + Sync;
 
 /// What a page of any origin may send, as an NMOS API allows.
@@ -75,28 +83,36 @@ pub fn bind(listen: Option<&str>) -> std::io::Result<TcpListener> {
 /// until the process ends. A failed accept, such as one out of file
 /// descriptors, is logged and retried after [`BACKOFF`].
 pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<SocketAddr> {
-    run(listener, Arc::new(move |head| respond(head, &*routes)), "")
+    run(
+        listener,
+        Arc::new(move |head| respond(head, &*routes)),
+        "",
+        None,
+    )
 }
 
 /// Serves `routes` as [`serve`] does, but with every method passed to
 /// them, and each response allowing a browser page of any origin to send
 /// it the methods and headers `ANY_ORIGIN` names (CORS), as the NMOS
-/// APIs require.
+/// APIs require. A connection `upgrade` takes over leaves the listener's
+/// count of connections at once.
 pub fn serve_any_origin(
     listener: TcpListener,
     routes: Arc<AnyRoutes>,
+    upgrade: Option<Arc<Upgrade>>,
 ) -> std::io::Result<SocketAddr> {
     let respond = move |head: &[u8]| {
         let (method, path) = request(head);
         routes(&method, &path)
     };
-    run(listener, Arc::new(respond), ANY_ORIGIN)
+    run(listener, Arc::new(respond), ANY_ORIGIN, upgrade)
 }
 
 fn run(
     listener: TcpListener,
     routes: Arc<Respond>,
     headers: &'static str,
+    upgrade: Option<Arc<Upgrade>>,
 ) -> std::io::Result<SocketAddr> {
     let addr = listener.local_addr()?;
     let open = Arc::new(AtomicUsize::new(0));
@@ -115,11 +131,11 @@ fn run(
                 open.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
-            let (held, routes) = (open.clone(), routes.clone());
+            let (held, routes, upgrade) = (open.clone(), routes.clone(), upgrade.clone());
             let spawned = thread::Builder::new()
                 .name("ops-conn".into())
                 .spawn(move || {
-                    let _ = answer(stream, &*routes, headers);
+                    let _ = answer(stream, &*routes, headers, upgrade.as_deref());
                     held.fetch_sub(1, Ordering::AcqRel);
                 });
             if spawned.is_err() {
@@ -131,7 +147,12 @@ fn run(
     Ok(addr)
 }
 
-fn answer(mut stream: TcpStream, respond: &Respond, headers: &str) -> std::io::Result<()> {
+fn answer(
+    mut stream: TcpStream,
+    respond: &Respond,
+    headers: &str,
+    upgrade: Option<&Upgrade>,
+) -> std::io::Result<()> {
     // One deadline for the whole exchange, not one per read or write.
     let deadline = Instant::now() + TIMEOUT;
     let mut head = Vec::new();
@@ -147,6 +168,11 @@ fn answer(mut stream: TcpStream, respond: &Respond, headers: &str) -> std::io::R
             return Ok(());
         }
         head.extend_from_slice(&buf[..n]);
+    }
+    if let Some(take) = upgrade.and_then(|u| u(&request(&head).1, &head)) {
+        stream.set_read_timeout(None)?;
+        take(stream);
+        return Ok(());
     }
     let response = respond(&head);
     let head_only = head.starts_with(b"HEAD ");
@@ -245,7 +271,7 @@ mod tests {
     fn only_a_server_for_any_origin_allows_one() {
         let any: Arc<AnyRoutes> = Arc::new(|method, _| Response::text(200, method));
         let cors = "Access-Control-Allow-Origin: *\r\n";
-        let open = serve_any_origin(bind(Some("127.0.0.1:0")).unwrap(), any).unwrap();
+        let open = serve_any_origin(bind(Some("127.0.0.1:0")).unwrap(), any, None).unwrap();
         assert!(get(open, "GET / HTTP/1.1\r\n\r\n").contains(cors));
         // A preflight reaches the routes and is told what may follow.
         let preflight = get(open, "OPTIONS / HTTP/1.1\r\n\r\n");
@@ -256,6 +282,34 @@ mod tests {
         let ops = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
         assert!(!get(ops, "GET / HTTP/1.1\r\n\r\n").contains(cors));
         assert!(get(ops, "OPTIONS / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+    }
+
+    // A connection the upgrade takes is no longer the listener's: it
+    // holds none of its connections, and the routes never answer it.
+    #[test]
+    fn an_upgrade_takes_the_connection_from_the_listener() {
+        let any: Arc<AnyRoutes> = Arc::new(|_, _| Response::text(200, "routes"));
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = held.clone();
+        let upgrade: Arc<Upgrade> = Arc::new(move |path, _| {
+            let keep = keep.clone();
+            (path == "/up").then(|| Box::new(move |s| keep.lock().unwrap().push(s)) as Takeover)
+        });
+        let addr =
+            serve_any_origin(bind(Some("127.0.0.1:0")).unwrap(), any, Some(upgrade)).unwrap();
+        let taken: Vec<_> = (0..CONNECTIONS + 1)
+            .map(|_| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(b"GET /up HTTP/1.1\r\n\r\n").unwrap();
+                s
+            })
+            .collect();
+        let deadline = Instant::now() + 2 * TIMEOUT;
+        while held.lock().unwrap().len() < taken.len() {
+            assert!(Instant::now() < deadline, "a connection was not taken");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(get(addr, "GET / HTTP/1.1\r\n\r\n").ends_with("routes"));
     }
 
     // A client that sends no request holds its connection only to the

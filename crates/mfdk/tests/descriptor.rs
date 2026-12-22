@@ -165,6 +165,17 @@ fn one_name_for_two_types_is_refused() {
     assert!(e.reason.contains("`Point`"), "{e}");
 }
 
+component!(BlockWorker, St, |d: &mut Describe| {
+    base(d);
+    d.nmos(Nmos::on()).nmos_worker("sender-monitors");
+});
+
+#[test]
+fn a_worker_named_as_a_block_is_refused() {
+    let e = descriptor::descriptor::<BlockWorker>().unwrap_err();
+    assert_eq!(e.at, "/nmos/workers");
+}
+
 /// A state type whose declared default is 0 while `Default` gives 1, as a
 /// hand-written vocabulary can drift from its type.
 #[derive(Clone, Copy)]

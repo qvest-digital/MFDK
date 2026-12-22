@@ -396,7 +396,9 @@ diverged | observations | changed
   ([Common-mode faults](faults.md)).
 - **Observations.** The timings from each apply point, the timing the
   set started with, input liveness, history and flow, the clock verdicts
-  and the committed rank orders. The starting timing is never dropped.
+  and the committed rank orders, and the values and counter resets
+  written through [IS-12](nmos.md#is-12-device-model). The starting
+  timing is never dropped.
   The rank order in force at the snapshot's boundary and every later one
   stay; older ones are dropped with the boundary.
 

@@ -8,7 +8,9 @@
 //! serves the same bytes.
 
 pub mod caps;
+pub mod device;
 pub mod discovery;
+pub mod models;
 pub mod node;
 pub mod register;
 
@@ -161,6 +163,9 @@ pub struct Instance {
     /// The command API's base URL and whether it requires a token, the
     /// Device's [`CONTROL`] entry; none without one.
     pub control: Option<(String, bool)>,
+    /// The Device names the IS-12 control protocol on the Node API's
+    /// listener.
+    pub ncp: bool,
     /// When the ports last changed and when the registrar did, TAI ns.
     pub ports_at: u64,
     pub registrar_at: u64,
@@ -202,9 +207,12 @@ impl Instance {
                     "type": "urn:x-nmos:device:generic", "node_id": node,
                     "senders": self.senders.iter().map(|s| sender_id(&s.name)).collect::<Vec<_>>(),
                     "receivers": self.receivers.iter().map(|r| receiver_id(&r.name)).collect::<Vec<_>>(),
-                    "controls": self.control.iter().map(|(href, authorization)| json!({
+                    "controls": self.ncp.then(|| json!({
+                        "type": device::CONTROL, "authorization": false,
+                        "href": format!("ws://{url_host}:{}{}", self.port, device::PATH),
+                    })).into_iter().chain(self.control.iter().map(|(href, authorization)| json!({
                         "type": CONTROL, "href": href, "authorization": authorization,
-                    })).collect::<Vec<_>>(),
+                    }))).collect::<Vec<_>>(),
                 }),
             ),
         ];
@@ -344,6 +352,7 @@ mod tests {
                 group_hint:"cam-a:Video".into(),read_lateness_ns:-50,offset:2,
             }],
             control: None,
+            ncp: false,
             ports_at: 1_798_761_600_000_000_007,
             registrar_at: 1_798_761_601_500_000_000,
         }
@@ -386,17 +395,22 @@ mod tests {
         assert_eq!(v6[0].1["api"]["endpoints"][0]["host"], "fd00::7");
     }
 
-    // A client finds the command API from the registry, through the
-    // Device's control of the IS-04 v1.3 schema.
+    // A client finds the IS-12 control protocol and the command API from
+    // the registry, through the Device's controls of the IS-04 v1.3 schema.
     #[test]
     fn the_device_names_the_command_api_as_its_control() {
         let mut i = instance("10.0.0.7");
         i.control = Some(("http://mixer.production-demo:8080/api/v1".into(), true));
+        i.ncp = true;
         let all = i.resources();
         let device = &all.iter().find(|(k, _)| *k == Kind::Device).unwrap().1;
         assert_eq!(
             device["controls"],
             json!([{
+                "type": "urn:x-nmos:control:ncp/v1.0",
+                "href": "ws://10.0.0.7:8081/x-nmos/ncp/v1.0",
+                "authorization": false,
+            }, {
                 "type": "urn:x-mfdk:control/v1",
                 "href": "http://mixer.production-demo:8080/api/v1",
                 "authorization": true,

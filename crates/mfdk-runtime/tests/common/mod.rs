@@ -127,6 +127,8 @@ pub struct Set {
     pub local: fn(u32) -> Timing,
     /// The `MFDK_CLUSTER_ID` its engines start with.
     pub cluster: &'static str,
+    /// The function serves IS-12, so its engines announce IS-12 writes.
+    pub is12: bool,
 }
 
 impl Set {
@@ -167,6 +169,7 @@ impl Set {
             starting: TIMING,
             default_floor: Vec::new(),
             local: |_| TIMING,
+            is12: false,
         }
     }
 
@@ -252,7 +255,10 @@ impl Set {
                 _ => return more(name),
             })
         };
-        let descriptor = descriptor(self.class);
+        let mut descriptor = descriptor(self.class);
+        if self.is12 {
+            descriptor["nmos"] = json!({"is04": true, "is05": false, "is12": true});
+        }
         // The observer keeps the floor the tests set, whatever the set
         // started with.
         let (timings, floor): (Observer, InputFloor) = match self.raise {

@@ -134,6 +134,7 @@ pub mod events {
     pub const NMOS_UNREGISTERED: Event = event("nmos.unregistered", Warn);
     pub const NMOS_REGISTERED: Event = event("nmos.registered", Info);
     pub const NMOS_REGISTRY_FAILED: Event = event("nmos.registry_failed", Warn);
+    pub const NMOS_WRITE_REFUSED: Event = event("nmos.write_refused", Info);
 
     /// Every event, in the order the documentation lists them.
     pub const ALL: &[Event] = &[
@@ -211,6 +212,7 @@ pub mod events {
         NMOS_UNREGISTERED,
         NMOS_REGISTERED,
         NMOS_REGISTRY_FAILED,
+        NMOS_WRITE_REFUSED,
     ];
 }
 
@@ -266,6 +268,26 @@ impl Logger {
     /// Writes `event` with `msg` and `fields`, unless over its rate limit.
     pub fn log(&self, event: Event, msg: &str, fields: Value) {
         self.write(event.id, event.level, msg, fields, Instant::now());
+    }
+
+    /// As [`Logger::log`], with a `count` of the times `event` came since
+    /// its last record, this one included. `held` counts those in between
+    /// and serves one event alone.
+    pub fn log_counted(&self, event: Event, msg: &str, mut fields: Value, held: &AtomicU64) {
+        held.fetch_add(1, Ordering::Relaxed);
+        if !self.admit(event.id, Instant::now()) {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        fields["count"] = held.swap(0, Ordering::Relaxed).into();
+        self.emit(&self.line(
+            event.id,
+            event.level,
+            "event",
+            msg,
+            fields,
+            SystemTime::now(),
+        ));
     }
 
     /// Writes a function's RT `record`, its event named `<function>.<name>`
@@ -383,6 +405,12 @@ pub fn log(event: Event, msg: &str, fields: Value) {
     logger().log(event, msg, fields);
 }
 
+/// As [`log`], with a `count` of the times `event` came since its last
+/// record, which `held` keeps.
+pub fn log_counted(event: Event, msg: &str, fields: Value, held: &AtomicU64) {
+    logger().log_counted(event, msg, fields, held);
+}
+
 /// Writes an audit record through the process's logger.
 pub fn audit(msg: &str, fields: Value) {
     logger().audit(msg, fields);
@@ -498,6 +526,25 @@ mod tests {
         );
         assert_eq!(lines.records().len(), 12);
         assert_eq!(l.suppressed().load(Ordering::Relaxed), 6);
+    }
+
+    // A record names how often its event came since the one before it, so
+    // what the rate limit withholds is counted in the next.
+    #[test]
+    fn a_counted_event_names_what_it_stands_for() {
+        let lines = Lines::default();
+        let l = Logger::new(Box::new(lines.clone()));
+        let held = AtomicU64::new(0);
+        let log = || l.log_counted(events::NMOS_WRITE_REFUSED, "m", json!({}), &held);
+        (0..500).for_each(|_| log());
+        std::thread::sleep(Duration::from_millis(1100));
+        log();
+        let records = lines.records();
+        assert!(records.len() < 20, "{}", records.len());
+        assert_eq!(records[0]["count"], 1);
+        assert!(records.last().unwrap()["count"].as_u64() > Some(1));
+        let counts = records.iter().map(|r| r["count"].as_u64().unwrap());
+        assert_eq!(counts.sum::<u64>(), 501);
     }
 
     // Every request an audit record covers has its record, however many

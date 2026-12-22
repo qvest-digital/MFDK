@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn bin() -> String {
     std::env::var("MFDK_TIMECODE_BIN")
@@ -333,7 +333,10 @@ fn a_singleton_registers_and_heartbeats(reg: &Reg, name: &str) {
     });
     let (_, devices) = get(api, "/x-nmos/node/v1.3/devices/").unwrap();
     let devices: Value = serde_json::from_str(&devices).unwrap();
-    let control = &devices[0]["controls"][0];
+    let ncp = &devices[0]["controls"][0];
+    assert_eq!(ncp["type"], "urn:x-nmos:control:ncp/v1.0");
+    assert_eq!(ncp["href"], format!("ws://{api}/x-nmos/ncp/v1.0"));
+    let control = &devices[0]["controls"][1];
     assert_eq!(control["type"], "urn:x-mfdk:control/v1");
     assert_eq!(control["href"], env(&b, "MFDK_NMOS_CONTROL"));
     assert_eq!(senders[0]["transport"], "urn:x-nmos:transport:mxl");
@@ -539,6 +542,103 @@ fn a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(reg: &Reg, name
         thread::sleep(Duration::from_secs(1));
     }
     reg.steady(&id);
+}
+
+/// An IS-12 control session with the engine whose Node API is `nmos`.
+fn ncp(nmos: &str) -> tungstenite::WebSocket<TcpStream> {
+    let stream = TcpStream::connect(nmos).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let url = format!("ws://{nmos}/x-nmos/ncp/v1.0");
+    tungstenite::client(url, stream).unwrap().0
+}
+
+/// The next message of `kind` on `ws`, passing over the others.
+fn next(ws: &mut tungstenite::WebSocket<TcpStream>, kind: u64) -> Value {
+    loop {
+        let m: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        if m["messageType"] == kind {
+            return m;
+        }
+    }
+}
+
+/// The result of method `(level, index)` on `oid` with `arguments`.
+fn call(
+    ws: &mut tungstenite::WebSocket<TcpStream>,
+    oid: u64,
+    method: (u16, u16),
+    arguments: Value,
+) -> Value {
+    let id = json!({"level": method.0, "index": method.1});
+    let c = json!({"handle": 1, "oid": oid, "methodId": id, "arguments": arguments});
+    let text = json!({"messageType": 0, "commands": [c]}).to_string();
+    ws.send(tungstenite::Message::text(text)).unwrap();
+    next(ws, 1)["responses"][0]["result"].clone()
+}
+
+// The device model browses alike on every engine. A Set through one
+// engine answers once it applied, and every engine then holds the value
+// and notifies its subscribers; a read-only property refuses a Set, and a
+// counter reset also answers once it applied.
+fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
+    let mut set = Set::new(name, 3, false);
+    for b in &mut set.engines {
+        b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
+        b.set("MFDK_AUTH_MODE", "off");
+        b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+    }
+    let (_engines, _) = set.start();
+    let nmos = |k: usize| env(&set.engines[k], "MFDK_NMOS_LISTEN").to_owned();
+    let (mut a, mut b) = (ncp(&nmos(0)), ncp(&nmos(1)));
+    let members = |ws: &mut _| call(ws, 1, (2, 1), json!({"recurse": true}))["value"].clone();
+    let model = members(&mut a);
+    assert_eq!(model, members(&mut b));
+    let roles: Vec<&str> = model
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles[..2], ["DeviceManager", "ClassManager"]);
+    assert!(roles.contains(&"sender-monitors"), "{roles:?}");
+    let label = json!({"id": {"level": 1, "index": 6}});
+    let read_only = json!({"id": {"level": 1, "index": 1}, "value": [1]});
+    assert_eq!(call(&mut a, 1, (1, 2), read_only)["status"], 405);
+    let subscribe = json!({"messageType": 3, "subscriptions": [1]}).to_string();
+    b.send(tungstenite::Message::text(subscribe)).unwrap();
+    next(&mut b, 4);
+    // Refused until every engine announced the write and the leader
+    // enabled it.
+    let set_label = json!({"id": {"level": 1, "index": 6}, "value": "studio"});
+    within(30, "a Set applied", || {
+        call(&mut a, 1, (1, 2), set_label.clone())["status"] == 200
+    });
+    let event = &next(&mut b, 2)["notifications"][0];
+    assert_eq!(
+        (&event["oid"], &event["eventData"]["value"]),
+        (&json!(1), &json!("studio"))
+    );
+    for k in 0..3 {
+        assert_eq!(
+            call(&mut ncp(&nmos(k)), 1, (1, 1), label.clone())["value"],
+            "studio"
+        );
+    }
+    let monitor = model
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["classId"] == json!([1, 2, 2, 2]));
+    let oid = monitor.unwrap()["oid"].as_u64().unwrap();
+    assert_eq!(call(&mut b, oid, (4, 2), json!({}))["status"], 200);
+}
+
+#[test]
+#[ignore = "needs the domain runtime"]
+fn is12_writes_apply_on_every_engine_with_a_fake_registry() {
+    is12_writes_apply_on_every_engine(&fake(), "nmos-is12");
 }
 
 #[test]

@@ -27,3 +27,5 @@ rcgen = "0.14"
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# An IS-12 control session.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

@@ -1,4 +1,4 @@
-# NMOS IS-04
+# NMOS IS-04 and IS-12
 
 A function with IS-04 on (`d.nmos(Nmos::on())`) appears in NMOS as one
 instance: every engine serves its resources on the IS-04 v1.3 Node API,
@@ -43,8 +43,9 @@ Senders and receivers take the transport
 `urn:x-nmos:transport:mxl`. The Node's and the Device's label is
 `MFDK_NMOS_NODE_LABEL`, `<instance> <namespace>` by default.
 
-With `MFDK_NMOS_CONTROL` set, the Device carries one control of type
+With `MFDK_NMOS_CONTROL` set, the Device carries a control of type
 `urn:x-mfdk:control/v1` whose `href` is that URL, the command API's base.
+With IS-12 on, [its control](#is-12-device-model) comes first.
 The chart sets it to `http://<release>.<namespace>:8080/api/v1`, the
 release's Service. Its `authorization` is true unless `MFDK_AUTH_MODE` is
 `off`.
@@ -163,7 +164,104 @@ When the set stops (`stop` or `all departing`), it attempts a DELETE
 at every current registry after the last step completes. A roll keeps
 the Node registered. A stopped singleton leaves its Node to expire.
 
-Snapshot format 9 requires a [fresh set](../guides/upgrade.md#a-running-set).
+Snapshot format 10 requires a [fresh set](../guides/upgrade.md#a-running-set).
+
+## IS-12 device model
+
+With IS-12 on as well (`Nmos::on()` sets IS-04, IS-05 and IS-12), the
+Node API's listener takes WebSocket upgrades on `/x-nmos/ncp/v1.0`,
+and the Device lists that endpoint as its first control,
+`urn:x-nmos:control:ncp/v1.0` at `ws://<MFDK_POD_IP>:<port>/x-nmos/ncp/v1.0`
+without authorization. A session speaks the IS-12 control protocol:
+commands, subscriptions and PropertyChanged notifications.
+
+Every engine serves the same model:
+
+```text
+oid 1  root                    NcBlock
+    2    DeviceManager         NcDeviceManager
+    3    ClassManager          NcClassManager
+    4    receiver-monitors     NcBlock
+           <input name>        NcReceiverMonitor, one per input with an NMOS role
+         sender-monitors       NcBlock
+           <output name>       NcSenderMonitor, one per output with an NMOS role
+         <worker role>         NcWorker, one per declared worker
+```
+
+oids follow this order, so a release that declares another port or
+worker moves the oids after it. Only 1 to 4 are served with
+`constantOid` true. An object's role path, such as
+`root/receiver-monitors/<input name>`, stays the same as long as its
+port or worker is declared under that name.
+
+Each monitor touches its IS-04 Receiver or Sender. The class manager
+answers from the MS-05-02 and monitoring feature set models embedded
+at build time. The device manager names the function as manufacturer
+and product, its compute version as revision. Monitors report inactive,
+all links up, zero counters and no messages. A counter reset is
+recorded in the log and changes nothing a controller reads.
+
+Workers are declared with `d.nmos_worker("<role>")`, or
+`mfdk_d_nmos_worker` in C, which needs IS-04 and IS-12, and appear in
+the descriptor as `nmos.workers`. A role is lower case letters, digits
+and `-`, unique, and not a block's. A worker's `enabled` property is
+stored, served and notified; it does not reach the function and has no
+effect on what the function does.
+
+### IS-12 writes
+
+A Set of a writable property and a counter reset travel through the
+command log as a command of the framework, applied at its commit:
+
+```text
+session --Set--> engine --command--> leader --entry--> every engine applies
+session <--200-- engine, once applied   subscribers on every engine notified
+```
+
+The session answers once the write applied, or 500 with the refusal's
+reason. A write needs the command API served (`MFDK_API_LISTEN`), and
+the leader enables it once every engine announces it, so a set with an
+older engine refuses it. The command API lists none of these writes.
+
+The log and its snapshots hold each value under the object's role path,
+so a value stays with its object across a rolling release. A value of an
+object the release no longer declares is kept, not served, and counts
+towards the bound below until the set starts fresh.
+
+| the change | status |
+|---|---|
+| of a read-only property, or of an item of a sequence | 405 |
+| of the wrong type, or a string over its `maxCharacters` | 417 |
+| without an `id` or a `value` | 400 |
+| past the bound on all values, or refused by the log | 500 |
+| past the writes an engine takes a second | 503 |
+
+Every applied write leaves one
+[audit record](../reference/http-api.md#audit), and so does one answered
+`not_applied`, which can still apply. A refused change leaves an
+`nmos.write_refused` event instead, under the event rate limit, whose
+`count` is the refusals since the one before it. The protocol names no
+client, so no client can fill the log with refusals.
+
+### IS-12 limits
+
+IS-12 and MS-05-02 set no sizes. Each object names the length of its
+strings in `runtimePropertyConstraints`, as MS-05-02 defines it.
+
+| limit | value | past it |
+|---|---|---|
+| a string value | 128 characters | 417 |
+| all values and resets held, with their role paths | 32 KiB | 500, `too_large`; what is held stays |
+| a message or frame from a controller | 64 KiB | the session ends |
+| commands in a message | 64 | an error message with status 413, and none runs |
+| an answer | 256 KiB and one value | each further value is answered 413; writes still run |
+| writes an engine takes, over all sessions | 256 at once, then 20 a second | 503, and the write never reaches the log |
+| sessions of an engine | 16 | HTTP 503 |
+| no frame from a controller, which is pinged every 7.5 s | 30 s | the session ends |
+
+Every engine applies the bound on the values held at the same log entry.
+These writes take no room from the
+[pending commands](commands.md#admission) of the function.
 
 ## Configuration
 

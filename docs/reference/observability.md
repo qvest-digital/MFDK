@@ -296,7 +296,7 @@ runtime leaves it as the environment gives it.
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
 | `command_api.accept_failed` | warn | the command API could not accept a connection; it retries after 100 ms |
 | `command_api.full` | warn | the command API refused a connection or a view stream because it serves its most; at most once per 10 s for each; `limit`, `connections` or `streams`, and `max` |
-| `audit` | info | a request to the command API, its principal and outcome; `kind` is `audit` and no rate limit applies |
+| `audit` | info | a request to the command API or a write applied over IS-12, its principal and outcome; `kind` is `audit` and no rate limit applies |
 | `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
 | `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
@@ -304,6 +304,7 @@ runtime leaves it as the environment gives it.
 | `nmos.unregistered` | warn | Discovery found no compatible registry and retries while the Node API runs, or `MFDK_NMOS_INSTANCE` is missing and the Node API is off |
 | `nmos.registered` | info | the registrar registered resources anew; `registry` |
 | `nmos.registry_failed` | warn | a registry did not answer or refused a resource; `registry` |
+| `nmos.write_refused` | info | a change asked for over IS-12 was refused; `object`, `property`, `status`, `code`, and `count`, the refusals since the last such record |
 
 ### A function's log records
 

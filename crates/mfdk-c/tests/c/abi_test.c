@@ -106,6 +106,15 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
     case 8: /* ahead of a domain never declared */
         mfdk_d_domain_ahead_ms(d, "other", 40);
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 9: /* IS-12 workers, in declaration order */
+        mfdk_d_nmos(d, MFDK_NMOS_IS04 | MFDK_NMOS_IS12);
+        mfdk_d_nmos_worker(d, "keyer");
+        mfdk_d_nmos_worker(d, "fader");
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 10: /* a worker without IS-12 */
+        mfdk_d_nmos(d, MFDK_NMOS_IS04);
+        mfdk_d_nmos_worker(d, "keyer");
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
     }
     return MFDK_ERR_ARG;
 }
@@ -191,6 +200,12 @@ int main(void) {
     variant = 8;
     CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
     CHECK(strstr(text(buf), "no domain other") != NULL);
+    variant = 9;
+    CHECK(describe_json(&fn, buf) == MFDK_OK);
+    CHECK(strstr(text(buf), "\"workers\":[\"keyer\",\"fader\"]") != NULL);
+    variant = 10;
+    CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
+    CHECK(strstr(text(buf), "a worker is declared while IS-04 or IS-12 is off") != NULL);
 
     variant = 5;
     CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);

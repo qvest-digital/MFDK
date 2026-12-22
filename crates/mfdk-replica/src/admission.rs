@@ -30,7 +30,10 @@
 //! timeline also holds the commands E passed until its own engine takes
 //! them out. While the engine lags E by at most one lead, those are at
 //! most one more pending set, since every command admitted since then
-//! applies at least a lead later. 384 + 2 x 256 KiB leaves 128 KiB of
+//! applies at least a lead later. An IS-12 write is never pending: the
+//! values written take at most 32 KiB of their own
+//! ([`PROPERTY_BYTES`]). 384 + 2 x 256 +
+//! 32 KiB leaves 96 KiB of
 //! [`MFDK_STATE_MAX`](crate::store::MFDK_STATE_MAX) for the enabled set,
 //! the counters and framing. Each further lead of lag allows one more
 //! set; past the store bound the store refuses the write with
@@ -43,8 +46,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::Error;
 use crate::decide::covers;
 use crate::entry::{
-    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, Stamp, When, size,
+    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, IS12, Stamp, When, size,
 };
+use crate::observe::{PROPERTY_BYTES, VALUE_BYTES};
 use crate::timeline::{CommandRecord, Fate, Slot};
 
 /// How long, in stamping-floor time, a dedup record is kept.
@@ -76,7 +80,9 @@ pub fn bounds() -> std::collections::BTreeMap<String, u64> {
         ("codeBytes", CODE_BYTES as u64),
         ("keyBytes", KEY_BYTES),
         ("pendingBytes", PENDING_BYTES),
+        ("propertyBytes", PROPERTY_BYTES as u64),
         ("retentionNs", RETENTION),
+        ("valueBytes", VALUE_BYTES as u64),
     ]
     .into_iter()
     .map(|(name, bound)| (name.to_owned(), bound))
@@ -476,7 +482,8 @@ impl Admission {
                 && matches!(envelope.requested, When::Absolute(_))
                 && stamp.apply_at >= self.floor)
                 .then(|| (envelope.id, keys.to_vec()));
-            if stamp.apply_at >= self.e {
+            // An IS-12 write applies at its commit and is never pending.
+            if stamp.apply_at >= self.e && envelope.name != IS12 {
                 let lock_bytes = lock.as_ref().map_or(0, |l| lock_size(&slot, l));
                 if !self.has_room_for(self.e, &slot, envelope, lock_bytes) {
                     out.push((envelope.id, Admitted::Refused("schedule_full")));
@@ -627,6 +634,15 @@ pub(crate) mod tests {
     use super::*;
     const NONE: Decls = Decls::new();
     use crate::entry::{Envelope, Idem, Late, Principal, Receipt, Stamp, When};
+
+    // Engines that refuse IS-12 writes at different sizes hold different
+    // values, so the bounds are among those a peer must share.
+    #[test]
+    fn the_is12_bounds_enter_the_compatibility_key() {
+        let bounds = bounds();
+        assert_eq!(bounds["propertyBytes"], PROPERTY_BYTES as u64);
+        assert_eq!(bounds["valueBytes"], VALUE_BYTES as u64);
+    }
 
     const S: u64 = 1_000_000_000;
 

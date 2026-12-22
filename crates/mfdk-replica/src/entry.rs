@@ -35,6 +35,33 @@ pub type CommandDigest = [u8; 32];
 /// target applies after it, and is refused `too_late` otherwise.
 pub const CANCEL: &str = "mfdk.cancel";
 
+/// The name of the framework command that writes the IS-12 device model,
+/// with an [`Is12`] in postcard as its arguments. It is admitted under
+/// [`is12_digest`], which a build announces only with IS-12 on, so a set
+/// enables it once every member reads it. It applies at its commit and
+/// never reaches the function.
+pub const IS12: &str = "mfdk.is12";
+
+/// The digest [`IS12`] is admitted under.
+pub fn is12_digest() -> CommandDigest {
+    Sha256::digest(b"mfdk.is12/1").into()
+}
+
+/// A write of the IS-12 device model.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Is12 {
+    /// Sets property `(level, index)` of the object at role path `path`,
+    /// from the root, to the JSON `value`. The path stays the object's
+    /// across releases; its oid does not.
+    Set {
+        path: Vec<String>,
+        property: (u16, u16),
+        value: String,
+    },
+    /// Resets the counters and messages of the monitor at `path`.
+    Reset { path: Vec<String> },
+}
+
 /// What every replica needs of a command's declaration to admit and
 /// decide it alike. Builds that enable one digest declare it alike, since
 /// the digest is over the declaration.
@@ -443,7 +470,11 @@ impl Body {
     /// The earliest apply point the body carries, if any.
     pub fn apply_min(&self) -> Option<u64> {
         match self {
-            Body::Commands(commands) => commands.iter().map(|(_, s)| s.apply_at).min(),
+            // An IS-12 write applies at its commit, at no tick.
+            Body::Commands(commands) => (commands.iter())
+                .filter(|(e, _)| e.name != IS12)
+                .map(|(_, s)| s.apply_at)
+                .min(),
             Body::EnableCommands(_) => None,
             Body::Decide { verdicts, .. } => verdicts
                 .iter()

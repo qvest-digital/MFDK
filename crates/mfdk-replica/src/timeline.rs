@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use crate::admission::{Admission, Admitted, KEY_BYTES, RETENTION, entry_lacking};
 use crate::decide::Stage;
 use crate::entry::{
-    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, Stamp, Verdict, When,
+    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, IS12, Stamp, Verdict, When,
 };
 use crate::report::Fault;
 use crate::state::State;
@@ -66,7 +66,11 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 9;
+pub const SNAPSHOT_FORMAT: u16 = 10;
+
+/// How many IS-12 writes a replica keeps the records of. A session reads
+/// its write's once it applied, and has one write under way.
+const IS12_RECORDS: usize = 1024;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -127,6 +131,8 @@ pub struct Commands {
     records: BTreeMap<CommandId, CommandRecord>,
     record_order: VecDeque<(u64, CommandId)>,
     record_bytes: u64,
+    /// The IS-12 writes whose records are kept, oldest first.
+    is12_order: VecDeque<CommandId>,
     /// What [`Commands::take`] handed out and [`Commands::record`] has not
     /// recorded yet.
     flight: Option<Flight>,
@@ -611,6 +617,7 @@ impl Commands {
             records: BTreeMap::new(),
             record_order: VecDeque::new(),
             record_bytes: 0,
+            is12_order: VecDeque::new(),
             kept: Vec::new(),
             fault: None,
             held: BTreeSet::new(),
@@ -1483,12 +1490,24 @@ impl Commands {
     /// Records the keyless command `envelope` admission took at log index
     /// `index`, and lets go of those older than [`RETENTION`] behind the
     /// floor or past [`KEY_BYTES`], as admission does with idempotency
-    /// keys. Admission keeps a keyed command's record.
+    /// keys. Of IS-12 writes it keeps the last [`IS12_RECORDS`].
+    /// Admission keeps a keyed command's record.
     fn remember(&mut self, index: u64, envelope: &Envelope, stamp: &Stamp) {
         if envelope.idem.is_some() {
             return;
         }
         let record = CommandRecord::new(index, envelope, stamp);
+        // Kept apart, so no number of IS-12 writes retires the record of
+        // a function's command.
+        if envelope.name == IS12 {
+            self.records.insert(envelope.id, record);
+            self.is12_order.push_back(envelope.id);
+            if self.is12_order.len() > IS12_RECORDS {
+                let old = self.is12_order.pop_front().expect("past the bound");
+                self.records.remove(&old);
+            }
+            return;
+        }
         self.record_bytes += record.bytes();
         let floor = self.admission.floor();
         self.record_order.push_back((floor, envelope.id));
@@ -1542,17 +1561,31 @@ impl State for Commands {
         let e_ns = entry.e_ns;
         match entry.body {
             Body::Commands(commands) => {
-                for (position, ((envelope, stamp), (id, admitted))) in
+                for (position, ((envelope, stamp), (id, mut admitted))) in
                     commands.into_iter().zip(outcomes).enumerate()
                 {
                     // A cancel waits at its own apply point, in timeline
                     // order, and is decided like any command when late.
+                    // An IS-12 write applies here, as IS-12 schedules
+                    // nothing, so no decision finds it pending.
+                    let mut is12 = None;
                     if let Admitted::Yes | Admitted::Cancels(_) = admitted {
                         let slot = (stamp.apply_at, index, position as u32);
                         self.remember(index, &envelope, &stamp);
-                        self.pending.insert(slot, envelope);
+                        if envelope.name == IS12 {
+                            match self.observed.is12(&envelope.args, e_ns) {
+                                Ok(true) => is12 = Some(Settled::Applied),
+                                Ok(false) => is12 = Some(Settled::Unchanged),
+                                Err(code) => admitted = Admitted::Refused(code),
+                            }
+                        } else {
+                            self.pending.insert(slot, envelope);
+                        }
                     }
                     self.outcome((index, id, admitted));
+                    if let Some(settled) = is12 {
+                        self.settle((id, settled));
+                    }
                 }
             }
             Body::Decide { .. } => {}
@@ -2422,6 +2455,115 @@ pub(crate) mod tests {
         restored.decode(&c.encode()).unwrap();
         assert!(!restored.observed().live_at(1, 9 * S));
         assert_eq!(restored.observed(), c.observed());
+    }
+
+    // An IS-12 write applies at its commit and never reaches the
+    // function: the take holds the function's command alone, the write's
+    // record is final at once, an entry of writes alone holds no tick, and
+    // a joiner's snapshot carries what was written.
+    #[test]
+    fn an_is12_write_applies_at_its_commit() {
+        use crate::entry::{IS12, Is12, is12_digest};
+        let digests = [
+            ("cut".to_owned(), [1; 32]),
+            (IS12.to_owned(), is12_digest()),
+        ];
+        let fresh = || Commands::new(BTreeMap::from(digests.clone()), [0; 32], Decls::new());
+        let mut c = fresh();
+        c.apply(at(1), Some(&body(Body::EnableCommands(digests.to_vec()))))
+            .unwrap();
+        let write = |id: u8, w: &Is12| {
+            let (mut e, s) = command(id, None, 5 * S);
+            (e.name, e.digest) = (IS12.into(), is12_digest());
+            e.args = postcard::to_stdvec(w).unwrap();
+            (e, s)
+        };
+        let path = |role: &str| vec!["root".to_owned(), role.to_owned()];
+        let set = Is12::Set {
+            path: path("keyer"),
+            property: (2, 1),
+            value: "false".into(),
+        };
+        let reset = Is12::Reset {
+            path: path("program"),
+        };
+        assert_eq!(Body::Commands(vec![write(9, &reset)]).apply_min(), None);
+        let entry = body(Body::Commands(vec![
+            command(1, None, 5 * S),
+            write(2, &set),
+            write(3, &set),
+            write(4, &reset),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        let held = BTreeMap::from([((path("keyer"), 2, 1), "false".to_owned())]);
+        assert_eq!(c.observed().properties, held);
+        assert_eq!(c.observed().resets, BTreeMap::from([(path("program"), S)]));
+        let fate = |c: &Commands, id: u8| c.record_of(CommandId([id; 16])).unwrap().fate;
+        assert_eq!(fate(&c, 1), None);
+        assert_eq!(
+            (fate(&c, 2), fate(&c, 3), fate(&c, 4)),
+            (
+                Some(Fate::Applied),
+                Some(Fate::Unchanged),
+                Some(Fate::Applied)
+            )
+        );
+        let taken = c.take(10 * S, |_| false);
+        let names: Vec<&str> = taken.iter().map(|(_, e)| e.name.as_str()).collect();
+        assert_eq!(names, ["cut"]);
+        let mut restored = fresh();
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(restored.observed(), c.observed());
+        // One past the bounds is refused at its commit, on every engine
+        // alike, and takes nothing from what is held.
+        let long = Is12::Set {
+            path: path("keyer"),
+            property: (1, 6),
+            value: "1".repeat(crate::observe::VALUE_BYTES + 1),
+        };
+        let entry = body(Body::Commands(vec![write(5, &long)]));
+        let before = c.observed().clone();
+        c.apply(at(3), Some(&entry)).unwrap();
+        assert_eq!(fate(&c, 5), Some(Fate::Refused("too_large".into())));
+        assert_eq!(*c.observed(), before);
+    }
+
+    // IS-12 writes take none of the pending commands' room, and however
+    // many come, a function's keyless command keeps its record.
+    #[test]
+    fn is12_writes_leave_a_functions_commands_their_room() {
+        use crate::entry::{IS12, Is12, is12_digest};
+        let digests = [
+            ("cut".to_owned(), [1; 32]),
+            (IS12.to_owned(), is12_digest()),
+        ];
+        let mut c = Commands::new(BTreeMap::from(digests.clone()), [0; 32], Decls::new());
+        c.apply(at(1), Some(&body(Body::EnableCommands(digests.to_vec()))))
+            .unwrap();
+        let one = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        let value = "1".repeat(crate::observe::VALUE_BYTES);
+        let set = Is12::Set {
+            path: vec!["root".into()],
+            property: (1, 6),
+            value,
+        };
+        let args = postcard::to_stdvec(&set).unwrap();
+        for i in 0..6000_u32 {
+            let (mut e, s) = command(0, None, 5 * S);
+            (e.name, e.digest, e.args) = (IS12.into(), is12_digest(), args.clone());
+            e.id.0[..4].copy_from_slice(&(i + 1).to_be_bytes());
+            let entry = body(Body::Commands(vec![(e, s)]));
+            c.apply(at(3 + u64::from(i)), Some(&entry)).unwrap();
+        }
+        assert_eq!(c.admission().pending().count(), 1);
+        assert!(c.record_of(CommandId([1; 16])).is_some());
+        assert_eq!(c.records().len(), 1 + IS12_RECORDS);
+        assert!(
+            c.take_outcomes()
+                .iter()
+                .all(|(_, _, a)| *a == Admitted::Yes)
+        );
     }
 
     // The NMOS registrar and what it registered are in the snapshot a
@@ -3421,12 +3563,14 @@ pub(crate) mod tests {
     // up to one lead. A full dedup set, a full pending set E has passed
     // but the engine has not taken out, a full pending set at the floor
     // and an hour ahead, and a fault Void still to take effect for every
-    // command of one full set encode to at most 1 MiB for every envelope
+    // command of one full set, with the IS-12 values at their bound,
+    // encode to at most 1 MiB for every envelope
     // size. The smallest envelopes fill the most slots; larger ones the
     // most bytes.
     #[test]
     fn a_snapshot_a_lead_behind_with_both_caps_full_fits_the_mfdk_state_bound() {
         use crate::admission::{KEY_BYTES, PENDING_BYTES};
+        use crate::observe::PROPERTY_BYTES;
         let lead = 40_000_000;
         let mut largest = 0;
         for args in (0..=256).step_by(8) {
@@ -3449,6 +3593,23 @@ pub(crate) mod tests {
             let counted = fill(&mut c, &mut index, (e, e + lead), args, ahead);
             assert!(passed > 0 && counted > 0);
             assert_eq!(c.pending.len(), passed + counted);
+            // The IS-12 values at their bound.
+            for i in 0_u16..1000 {
+                let path = vec!["root".to_owned(), format!("worker-{i:05}")];
+                let property = (1, 6);
+                let value = "1".repeat(100);
+                let set = crate::entry::Is12::Set {
+                    path,
+                    property,
+                    value,
+                };
+                if c.observed
+                    .is12(&postcard::to_stdvec(&set).unwrap(), S)
+                    .is_err()
+                {
+                    break;
+                }
+            }
             // Each Void at its largest encoding.
             for i in 0..passed as u64 {
                 c.voids.insert(u64::MAX - i, (u64::MAX, u8::MAX));
@@ -3461,7 +3622,7 @@ pub(crate) mod tests {
             largest = largest.max(bytes);
         }
         assert!(
-            largest > KEY_BYTES + 2 * PENDING_BYTES - (16 << 10),
+            largest > KEY_BYTES + 2 * PENDING_BYTES + PROPERTY_BYTES as u64 - (16 << 10),
             "{largest}"
         );
         let mut c = enabled();

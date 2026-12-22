@@ -66,7 +66,11 @@ pub const PORT: u16 = 8081;
 /// The resources the Node API answers with.
 pub type Served = Mutex<Vec<(Kind, Value)>>;
 
-pub(crate) fn listen(addr: &str, served: Arc<Served>) -> Result<std::net::SocketAddr, Exit> {
+pub(crate) fn listen(
+    addr: &str,
+    served: Arc<Served>,
+    upgrade: Option<Arc<mfdk_obs::ops::Upgrade>>,
+) -> Result<std::net::SocketAddr, Exit> {
     let listener = mfdk_obs::ops::bind(Some(addr))
         .map_err(|e| Exit::refused(format!("MFDK_NMOS_LISTEN {addr}: {e}")))?;
     let routes = mfdk_nmos::node::routes(move || {
@@ -75,7 +79,7 @@ pub(crate) fn listen(addr: &str, served: Arc<Served>) -> Result<std::net::Socket
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     });
-    mfdk_obs::ops::serve_any_origin(listener, routes)
+    mfdk_obs::ops::serve_any_origin(listener, routes, upgrade)
         .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))
 }
 
@@ -91,6 +95,8 @@ pub struct Nmos {
     /// The command API's base URL, from `MFDK_NMOS_CONTROL`, and whether
     /// it requires a token: any `MFDK_AUTH_MODE` but `off`.
     pub control: Option<(String, bool)>,
+    /// The IS-12 device model, with IS-12 on.
+    pub device: Option<Arc<mfdk_nmos::device::Device>>,
     /// When the process started, TAI ns: the version of a singleton's
     /// documents, which no log entry changes.
     pub started: u64,
@@ -167,6 +173,7 @@ impl Nmos {
             control: var("MFDK_NMOS_CONTROL")
                 .filter(|v| !v.is_empty())
                 .map(|href| (href, var("MFDK_AUTH_MODE").as_deref() != Some("off"))),
+            device: None,
             started,
             raise: 0,
             base: Timing {
@@ -209,6 +216,7 @@ impl Nmos {
                 })
                 .collect(),
             control: self.control.clone(),
+            ncp: self.device.is_some(),
             ports_at: registrar_at.max(at),
             registrar_at,
         }
@@ -882,7 +890,7 @@ mod tests {
             AtomicBool::new(false),
             AtomicU64::new(100),
         );
-        let addr = listen("127.0.0.1:0", Arc::clone(&served)).unwrap();
+        let addr = listen("127.0.0.1:0", Arc::clone(&served), None).unwrap();
         let now = || {
             use std::io::{Read, Write};
             let mut socket = std::net::TcpStream::connect(addr).unwrap();

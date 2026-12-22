@@ -35,6 +35,7 @@ pub mod class3;
 pub mod exit;
 pub mod ext;
 pub mod inputs;
+mod is12;
 pub mod nmos;
 pub mod obs;
 pub mod reducer;
@@ -1721,11 +1722,17 @@ where
         },
         |(_, t)| *t,
     );
+    let link = match (&replica, &single) {
+        (Some((r, _)), _) => Some((r.commands.clone(), r.is12.clone())),
+        (None, Some(s)) => Some((s.commands.clone(), s.is12.clone())),
+        (None, None) => None,
+    };
     let nmos = nmos_node(
         &booking,
         &sent,
         (raise, base),
         replica.as_ref().map(|(r, _)| r),
+        link,
     )?;
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
     let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
@@ -2578,6 +2585,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
     outputs: &[(String, mfdk_mxl::flow::FlowDef)],
     (raise, base): (u64, mfdk_replica::contact::Timing),
     replica: Option<&replica::Replica>,
+    link: Option<(replica::Live, Option<replica::api::Is12Submit>)>,
 ) -> Result<Option<(nmos::Nmos, Arc<nmos::Served>)>, Exit> {
     let started = mfdk_replica::exchange::tai_now();
     let Some(mut n) = nmos::Nmos::from_env(&instance.descriptor, |v| env::var(v).ok(), started)?
@@ -2617,9 +2625,33 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
             n.receivers.push(receiver);
         }
     }
+    let d = &instance.descriptor;
+    let mut upgrade = None;
+    if let (true, Some((commands, submit))) = (d["nmos"]["is12"] == true, link) {
+        let receivers: Vec<_> = n.receivers.iter().map(|r| r.name.clone()).collect();
+        let senders: Vec<_> = n.senders.iter().map(|s| s.name.clone()).collect();
+        let workers: Vec<String> =
+            serde_json::from_value(d["nmos"]["workers"].clone()).unwrap_or_default();
+        let revision = d["function"]["computeVersion"].to_string();
+        let function = (
+            d["function"]["name"].as_str().unwrap_or_default(),
+            &*revision,
+        );
+        let ports = (&receivers[..], &senders[..]);
+        let device = mfdk_nmos::device::Device::new(&n.ids, &n.label, function, ports, &workers);
+        let device = Arc::new(device);
+        let link = is12::Link {
+            device: device.clone(),
+            commands,
+            submit,
+        };
+        let take = mfdk_nmos::device::upgrade(device.clone(), Arc::new(link));
+        upgrade = Some(Arc::new(take) as Arc<mfdk_obs::ops::Upgrade>);
+        n.device = Some(device);
+    }
     let served = Arc::new(Mutex::new(n.resources(replica)));
     let listen = env::var("MFDK_NMOS_LISTEN").unwrap_or_else(|_| format!("0.0.0.0:{}", nmos::PORT));
-    nmos::listen(&listen, Arc::clone(&served))?;
+    nmos::listen(&listen, Arc::clone(&served), upgrade)?;
     Ok(Some((n, served)))
 }
 

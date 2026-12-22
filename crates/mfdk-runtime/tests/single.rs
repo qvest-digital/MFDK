@@ -78,6 +78,8 @@ struct Running {
     live: Live,
     /// Whether the singleton took this start as its first.
     first_start: bool,
+    /// Takes IS-12 writes to the journal.
+    is12: Option<mfdk_runtime::replica::api::Is12Submit>,
 }
 
 fn run(dir: &std::path::Path) -> Running {
@@ -91,7 +93,21 @@ fn start(
     hash: [u8; 32],
     held: impl FnOnce(std::net::SocketAddr),
 ) -> Result<Running, mfdk_runtime::exit::Exit> {
-    let descriptor = Box::leak(Box::new(descriptor("stateless")));
+    start_serving(dir, hash, held, false)
+}
+
+/// As [`start`], with IS-12 on when `is12`.
+fn start_serving(
+    dir: &std::path::Path,
+    hash: [u8; 32],
+    held: impl FnOnce(std::net::SocketAddr),
+    is12: bool,
+) -> Result<Running, mfdk_runtime::exit::Exit> {
+    let mut descriptor = descriptor("stateless");
+    if is12 {
+        descriptor["nmos"] = json!({"is04": true, "is05": false, "is12": true});
+    }
+    let descriptor = Box::leak(Box::new(descriptor));
     let var = |name: &str| {
         Some(match name {
             "MFDK_STORE" => dir.display().to_string(),
@@ -129,6 +145,7 @@ fn start(
     held(api);
     let live = single.commands.clone();
     let first_start = single.first_start;
+    let is12 = single.is12.clone();
     let timing = Timing {
         margin: 0,
         hold: 0,
@@ -174,6 +191,7 @@ fn start(
         first,
         live,
         first_start,
+        is12,
     })
 }
 
@@ -285,6 +303,87 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     let mut again = run(dir.path());
     assert_eq!(again.params(again.first), 5);
     again.end();
+}
+
+// A singleton serving IS-12 enables the IS-12 write in its journal: a
+// write answers once applied, and a restart replays its value.
+#[test]
+fn a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart() {
+    use mfdk_replica::entry::Is12;
+    let dir = tempfile::tempdir().unwrap();
+    let held = |r: &Running| {
+        let c = r.live.timeline().lock().unwrap();
+        c.observed()
+            .properties
+            .get(&(vec!["root".into()], 1, 6))
+            .cloned()
+    };
+    let first = start_serving(dir.path(), [1; 32], |_| {}, true).unwrap();
+    let submit = first.is12.clone().unwrap();
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let write = Is12::Set {
+            path: vec!["root".into()],
+            property: (1, 6),
+            value: r#""studio""#.into(),
+        };
+        match submit(write) {
+            Ok(()) => break,
+            Err(code) => assert_eq!(code, "command_unavailable"),
+        }
+        assert!(Instant::now() < deadline, "the write was never enabled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(held(&first).as_deref(), Some(r#""studio""#));
+    let large = Is12::Set {
+        path: vec!["root".into()],
+        property: (1, 6),
+        value: json!("x".repeat(2000)).to_string(),
+    };
+    assert_eq!(submit(large), Err("too_large".into()));
+    first.end();
+    let again = start_serving(dir.path(), [1; 32], |_| {}, true).unwrap();
+    assert_eq!(held(&again).as_deref(), Some(r#""studio""#));
+    again.end();
+}
+
+// An applied IS-12 write leaves one audit record that names the client's
+// route, the object, the property and the answer; one refused before the
+// log leaves an event instead. Run in a process of its own, whose
+// standard output holds the records.
+#[test]
+fn an_applied_is12_write_leaves_an_audit_record() {
+    let test = "a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = String::from_utf8(out.stdout).unwrap();
+    let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
+    let records: Vec<Value> = records
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let of = |kind: &str, field: &str, value: &str| {
+        let of = |r: &&Value| r["kind"] == kind && r[field] == value;
+        records.iter().filter(of).collect::<Vec<_>>()
+    };
+    let audited = of("audit", "target", "mfdk.is12");
+    assert_eq!(audited.len(), 1, "{out}");
+    let r = audited[0];
+    assert_eq!(
+        json!([
+            r["subject"],
+            r["object"],
+            r["property"],
+            r["status"],
+            r["outcome"]
+        ]),
+        json!(["anonymous", ["root"], "1p6", 200, "applied"])
+    );
+    assert!(r["id"].is_string(), "{r}");
+    let refused = of("event", "event", "nmos.write_refused");
+    assert!(!refused.is_empty(), "{out}");
 }
 
 // A command posted in the start hold of a later start, the journal having

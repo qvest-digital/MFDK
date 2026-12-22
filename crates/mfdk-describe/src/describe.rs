@@ -2331,6 +2331,7 @@ pub struct Describe {
     pub(crate) inputs: Vec<InputDecl>,
     pub(crate) outputs: Vec<OutputDecl>,
     pub(crate) nmos: Nmos,
+    pub(crate) nmos_workers: Vec<String>,
     roles: Option<Vec<Role>>,
     secrets: Vec<(String, Vec<String>)>,
     metrics: Vec<(String, MetricKind)>,
@@ -2453,6 +2454,14 @@ impl Describe {
     /// The NMOS interfaces served; none unless given.
     pub fn nmos(&mut self, nmos: Nmos) -> &mut Self {
         self.nmos = nmos;
+        self
+    }
+
+    /// An IS-12 worker of role `role` in the device model, after those
+    /// declared before it. Needs IS-12. A controller's write of its
+    /// `enabled` is stored and served, and does not reach the function.
+    pub fn nmos_worker(&mut self, role: &str) -> &mut Self {
+        self.nmos_workers.push(role.into());
         self
     }
 
@@ -2647,10 +2656,12 @@ impl Describe {
         let mut put = |name: &str, value: Value| {
             keys.insert(name.to_owned(), value);
         };
-        put(
-            "nmos",
-            json!({"is04": self.nmos.is04, "is05": self.nmos.is05, "is12": self.nmos.is12}),
-        );
+        let mut nmos =
+            json!({"is04": self.nmos.is04, "is05": self.nmos.is05, "is12": self.nmos.is12});
+        if !self.nmos_workers.is_empty() {
+            nmos["workers"] = json!(self.nmos_workers);
+        }
+        put("nmos", nmos);
         let roles = self
             .roles
             .clone()
@@ -3491,6 +3502,20 @@ mod tests {
                 "platforms": {"values": ["linux/amd64", "linux/arm64"]},
                 "secrets": [], "metrics": [], "logEvents": [], "telemetry": {}, "extensions": [],
             })
+        );
+    }
+
+    // Workers render in declaration order, and a descriptor without any
+    // keeps the key it had.
+    #[test]
+    fn nmos_workers_render_only_when_declared() {
+        let mut d = Describe::default();
+        d.nmos(Nmos::on());
+        assert!(d.function_keys().unwrap()["nmos"].get("workers").is_none());
+        d.nmos_worker("keyer").nmos_worker("fader");
+        assert_eq!(
+            d.function_keys().unwrap()["nmos"]["workers"],
+            json!(["keyer", "fader"])
         );
     }
 

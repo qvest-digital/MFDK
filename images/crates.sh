@@ -9,7 +9,9 @@
 # lists too many; a crate of the tree it lacks fails. Licences and
 # sources come from cargo metadata. A crate whose source holds no
 # licence text takes the texts in images/licenses/<crate>-<version>/,
-# from its repository at its tag. A binary without the section and a
+# from its repository at its tag. A binary whose tree holds mfdk-nmos
+# embeds the AMWA models of its models/ directory, whose LICENSE and
+# NOTICE follow the crates' texts. A binary without the section and a
 # crate without licence texts fail. Runs offline, after the build.
 # usage: crates.sh TRIPLE NOTICES BINARY:ROOT[,PACKAGE...]...
 set -eu
@@ -46,11 +48,15 @@ with open(sys.argv[1], "rb") as f:
     # root at depth 0 to the next are that root's tree.
     # shellcheck disable=SC2046
     cargo tree --locked --offline $(printf ' -p %s' $(echo "$packages" | tr , ' ')) \
-        --target "$triple" -e normal,no-proc-macro --prefix depth --format '{p}' |
-        awk -v root="$root" '
-            /^0/ { in_root = ($1 == "0" root) }
-            in_root && /^[1-9]/ && !/ \(\// { sub(/^[0-9]+/, ""); sub(/^v/, "", $2); print $1, $2 }
-        ' | sort -u > "$tmp/tree"
+        --target "$triple" -e normal,no-proc-macro --prefix depth --format '{p}' > "$tmp/all"
+    awk -v root="$root" '
+        /^0/ { in_root = ($1 == "0" root) }
+        in_root && $1 ~ /^[0-9]+mfdk-nmos$/ { gsub(/[()]/, "", $3); print $3 "/models" }
+    ' "$tmp/all" >> "$tmp/models"
+    awk -v root="$root" '
+        /^0/ { in_root = ($1 == "0" root) }
+        in_root && /^[1-9]/ && !/ \(\// { sub(/^[0-9]+/, ""); sub(/^v/, "", $2); print $1, $2 }
+    ' "$tmp/all" | sort -u > "$tmp/tree"
     if [ ! -s "$tmp/tree" ]; then
         echo "$bin: cargo tree lists no crate for $root" >&2
         exit 1
@@ -95,6 +101,13 @@ jq -r '.[] | [.name, .version, (.license // "NOASSERTION"), (.manifest_path | rt
         done
         printf '%s\n\n' '----------------------------------------------------------------------'
     done >> "$notices"
+sort -u "$tmp/models" | while read -r dir; do
+    printf 'AMWA MS-05-02 and NMOS control feature set models (Apache-2.0)\n\n'
+    cat "$dir/LICENSE"
+    echo
+    cat "$dir/NOTICE"
+    printf '\n%s\n\n' '----------------------------------------------------------------------'
+done >> "$notices"
 [ ! -s "$tmp/missing" ] || exit 1
 
 jq '{bomFormat: "CycloneDX", specVersion: "1.6", components: [.[] | {
