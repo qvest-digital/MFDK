@@ -17,7 +17,7 @@ static ALLOC: Counting = Counting;
 
 #[test]
 fn the_fence_decides_without_allocating() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
@@ -43,7 +43,7 @@ fn the_fence_decides_without_allocating() {
 // resumes it: without allocating.
 #[test]
 fn the_fence_hashes_a_tick_withheld_in_shadow_without_allocating() {
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
