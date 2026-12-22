@@ -11,6 +11,10 @@
 //! judged at that read. A failed read hands `process` the input's
 //! declared fill.
 //!
+//! An audio read of a replica also fails where the head does not vouch
+//! for its samples: below the first head seen since the flow opened, or
+//! since a tick was due above the head (`docs/concepts/mxl-io.md`).
+//!
 //! Each input also has the state the set committed for it, which the
 //! reducer hands over with the params ([`crate::params::Change`]). An
 //! input the set took down or whose flow it refused is not read: `process`
@@ -484,6 +488,46 @@ impl Samples for Silence {
     }
 }
 
+/// From which sample on an audio flow's head vouches for the ring. A head
+/// says how far a flow is written, not that every sample below it was: a
+/// writer that skips samples leaves zeros there or, as the first writer on
+/// a flow it found, an earlier turn of the ring, and libmxl reads both.
+#[derive(Clone, Copy, Debug)]
+struct Trust {
+    /// No range that starts below reads; `u64::MAX` before a first head.
+    from: u64,
+    /// The head last seen.
+    head: u64,
+    /// A tick was due while the head was below its end.
+    behind: bool,
+}
+
+impl Trust {
+    /// A flow just opened, which none of its samples is trusted of yet.
+    fn new() -> Self {
+        Trust {
+            from: u64::MAX,
+            head: 0,
+            behind: false,
+        }
+    }
+
+    /// Takes the flow's `head` as a tick due whose samples end at `end`
+    /// finds it. The first head, one that moved since a tick was due above
+    /// it, and one that stepped back can each follow a gap, so the samples
+    /// are trusted from there on.
+    fn see(&mut self, head: u64, end: u64) {
+        // 0 at the flow's creation, and libmxl's undefined index.
+        if head == 0 || head == u64::MAX {
+            return;
+        }
+        if self.from == u64::MAX || head < self.head || self.behind && head != self.head {
+            self.from = head;
+        }
+        (self.head, self.behind) = (head, head < end);
+    }
+}
+
 /// An input of a running lane.
 pub(crate) struct Input<'d, 'l> {
     pub(crate) spec: InputSpec,
@@ -495,6 +539,9 @@ pub(crate) struct Input<'d, 'l> {
     /// What the tick found of the input, once `got` is read.
     found: Cell<Found>,
     got: Cell<Got>,
+    /// Which samples of an audio input's flow a replica reads; `None` for a
+    /// singleton, which has no peer to differ from.
+    trust: Option<Trust>,
     /// The view of an audio read, valid for the tick.
     samples: UnsafeCell<Option<SampleView<'static>>>,
     /// The last good grain of a discrete input with a repeat fill, in a
@@ -563,6 +610,7 @@ impl<'d, 'l> Input<'d, 'l> {
             arrived: Err(Failure::Late),
             found: Cell::new(Found::NoFlow),
             got: Cell::new(Got::Unread),
+            trust: None,
             samples: UnsafeCell::new(None),
             held: UnsafeCell::new(held),
             held_len: Cell::new(held_len),
@@ -879,23 +927,22 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 
     /// Reads the head of the input for the tick over `range` of the
-    /// domain's `rate`, and prepares its view.
+    /// domain's rate `tick`, and prepares its view.
     fn poll(
         &mut self,
         math: &impl IndexMath,
-        rate: Rate,
+        tick: Rate,
         range: Range<u64>,
     ) -> Option<Result<u64, Failure>> {
         let read_at = self.rate();
-        let spec = &self.spec;
-        let discrete = spec.format.discrete();
+        let (discrete, offset) = (self.spec.format.discrete(), self.spec.offset);
         self.prepare_view(input_range(
             math,
-            rate,
-            range,
+            tick,
+            range.clone(),
             read_at,
             discrete,
-            spec.offset,
+            offset,
         ));
         let need = if discrete {
             self.range.start
@@ -908,6 +955,15 @@ impl<'d, 'l> Input<'d, 'l> {
             Some(Err(e)) => Err(e),
             _ => Err(Failure::Late),
         };
+        if let (false, Some(Ok(h)), Some(trust)) = (discrete, head, &mut self.trust) {
+            // At the flow's rate, which the committed one can differ from.
+            let rate = self.spec.rate;
+            trust.see(h, input_range(math, tick, range, rate, false, offset).end);
+            let found = trust.from;
+            if self.arrived.is_ok() && self.range.start < found {
+                self.arrived = Err(Failure::Stale { found });
+            }
+        }
         head
     }
 
@@ -1020,6 +1076,8 @@ pub(crate) struct Opened<'d, 'l> {
     rate: Rate,
     /// The margin the input needs at that rate.
     margin: u64,
+    /// Seen from the open on, also while the flow waits for its tick.
+    trust: Trust,
 }
 
 /// A reader on `spec`'s flow, off RT, for a domain at `rate` with ticks of
@@ -1082,6 +1140,10 @@ pub(crate) fn open<'d, 'l>(
     if !crate::setup::prefault_and_lock(&mut held) {
         unlocked.fetch_add(1, Ordering::Relaxed);
     }
+    let mut trust = Trust::new();
+    if let Ok(head) = reader.head() {
+        trust.see(head, 0);
+    }
     let page = crate::fault::page_size();
     reader.history(|bytes| {
         for i in (0..bytes.len()).step_by(page) {
@@ -1095,6 +1157,7 @@ pub(crate) fn open<'d, 'l>(
         own: digest(&def),
         rate: at,
         margin: spec.margin(at),
+        trust,
     })
 }
 
@@ -2270,6 +2333,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     fn attach(&mut self, i: usize, opened: Opened<'d, 'l>, now: u64) {
         let need = opened.margin;
         let continuous = !self.inputs[i].spec.format.discrete();
+        let replicated = self.schedule.profile() == Profile::Replicated;
+        self.inputs[i].trust = replicated.then_some(opened.trust);
         let spent = self.inputs[i].attach(opened, now);
         if spent.capacity() > 0 {
             self.links.hand_back(Spent::Slot(spent));
@@ -2577,10 +2642,12 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
-    /// Polls each input's head at the wake for tick `k`. An input without
-    /// a reader, or whose head has not moved for the stall time, is sent to
-    /// the opener, one request at a time. After a detach the next request
-    /// follows at once; after any other answer, a stall time later.
+    /// Polls each input's head at the wake for tick `k`, and that of each
+    /// audio flow opened ahead, so a gap in it before its tick is seen. An
+    /// input without a reader, or whose head has not moved for the stall
+    /// time, is sent to the opener, one request at a time. After a detach
+    /// the next request follows at once; after any other answer, a stall
+    /// time later.
     pub(crate) fn prepare(&mut self, k: u64, now: u64) {
         let math = self.schedule.math();
         let rate = self.schedule.rate();
@@ -2589,6 +2656,15 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         };
         for (i, input) in self.inputs.iter_mut().enumerate() {
             let head = input.poll(math, rate, range.clone());
+            if !input.spec.format.discrete() {
+                let offset = input.spec.offset;
+                for (_, o) in &mut input.ahead {
+                    let end = input_range(math, rate, range.clone(), o.rate, false, offset).end;
+                    if let Ok(head) = o.reader.head() {
+                        o.trust.see(head, end);
+                    }
+                }
+            }
             let stalled = match head {
                 None | Some(Err(Failure::FlowInvalid)) => true,
                 Some(Ok(h)) if h != input.watch.0 => {
@@ -3046,7 +3122,106 @@ fn validate_ports(inputs: &[InputSpec], outputs: &[OutputSpec]) -> Result<(), Er
 
 #[cfg(test)]
 mod tests {
+    use mfdk_time::Harness;
+
     use super::*;
+
+    /// What the ticks of an audio input at 48 kHz and `tick` a second find
+    /// when each is due and the head stands at `head` of the tick's number
+    /// and range: true where the range reads. The flow was opened at the
+    /// head `opened`, which is given the range of tick 0.
+    fn trusted(
+        tick: Rate,
+        opened: impl Fn(Range<u64>) -> u64,
+        head: impl Fn(u64, Range<u64>) -> u64,
+    ) -> Vec<bool> {
+        let range = |i| {
+            let k = 30_000_000_000 + i;
+            let khz48 = Rate::new(48_000, 1).unwrap();
+            input_range(&Harness, tick, k..k + 1, khz48, false, 0)
+        };
+        let mut trust = Trust::new();
+        trust.see(opened(range(0)), 0);
+        (0..10)
+            .map(|i| {
+                let (r, head) = (range(i), head(i, range(i)));
+                trust.see(head, r.end);
+                head >= r.end && r.start >= trust.from
+            })
+            .collect()
+    }
+
+    /// Ticks of 20 ms, and of 1001/60000 s, 800 or 801 samples each.
+    fn audio_ticks() -> [Rate; 2] {
+        [(50, 1), (60_000, 1001)].map(|(n, d)| Rate::new(n, d).unwrap())
+    }
+
+    /// `true` for ten ticks but those in `failed`.
+    fn but(failed: impl IntoIterator<Item = usize>) -> Vec<bool> {
+        let mut ticks = vec![true; 10];
+        failed.into_iter().for_each(|i| ticks[i] = false);
+        ticks
+    }
+
+    // A source whose head is past each tick's end when the tick is due
+    // fails no read of a tick that starts at or after the head the flow was
+    // opened at. One opened during tick 0 fails that tick, and one first
+    // written when tick 0 is due, 100 samples past its end, that tick and
+    // the next, which starts below that head.
+    #[test]
+    fn a_healthy_source_reads_from_the_head_it_was_opened_at() {
+        for tick in audio_ticks() {
+            let healthy = |_, r: Range<u64>| r.end + 100;
+            assert_eq!(trusted(tick, |r| r.start, healthy), but([]));
+            assert_eq!(trusted(tick, |r| r.start + 1, healthy), but([0]));
+            assert_eq!(trusted(tick, |_| 0, healthy), but([0, 1]));
+            assert_eq!(trusted(tick, |_| u64::MAX, healthy), but([0, 1]));
+        }
+    }
+
+    // A head below a tick's end when the tick is due is a gap once it
+    // moves, whether or not the samples arrived after all: the ticks that
+    // start below the first head seen then fail. A source late by less
+    // than the margin never is below.
+    #[test]
+    fn samples_below_the_first_head_after_a_late_one_are_not_trusted() {
+        for tick in audio_ticks() {
+            // Tick 3 finds the head one sample short, tick 4 finds it 100
+            // samples past its end again.
+            let late = |i, r: Range<u64>| if i == 3 { r.end - 1 } else { r.end + 100 };
+            assert_eq!(trusted(tick, |r| r.start, late), but([3, 4, 5]));
+            // 34 ms past each tick's end, as of a source at its lateness:
+            // the ticks until one starts at or after the new head fail.
+            let late = |i, r: Range<u64>| if i == 3 { r.end - 1 } else { r.end + 34 * 48 };
+            let failed = if tick.denominator() == 1 {
+                3..=6
+            } else {
+                3..=7
+            };
+            assert_eq!(trusted(tick, |r| r.start, late), but(failed));
+            // Exactly at each tick's end, as with no margin to spare.
+            let late = |i, r: Range<u64>| if i == 3 { r.end - 1 } else { r.end };
+            assert_eq!(trusted(tick, |r| r.start, late), but([3, 4]));
+            // The head stands still for three ticks, then moves twice
+            // before it is past a tick's end.
+            let stood = |i, r: Range<u64>| match i {
+                3..=5 => 1,
+                6 | 7 => r.end - 1,
+                _ => r.end,
+            };
+            assert_eq!(trusted(tick, |r| r.start, stood), but(3..=8));
+        }
+    }
+
+    // A head that steps back is another writer's, which wrote nothing
+    // below it, though it is past the tick's end.
+    #[test]
+    fn samples_below_a_head_that_stepped_back_are_not_trusted() {
+        for tick in audio_ticks() {
+            let back = |i, r: Range<u64>| if i < 3 { r.end + 5000 } else { r.end + 100 };
+            assert_eq!(trusted(tick, |r| r.start, back), but([3, 4]));
+        }
+    }
 
     fn audio(numerator: u32, denominator: u32) -> String {
         format!(

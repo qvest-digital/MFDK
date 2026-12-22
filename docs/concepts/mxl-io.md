@@ -25,6 +25,40 @@ backwards, and the read fails at once, without a retry. libmxl moves the
 head on every commit, a partial one too, so a grain whose slices are not
 yet complete is read again until the tick is due.
 
+A head says how far an audio flow is written, not that every sample below
+it was. A writer that skips samples leaves zeros in the gap, and one that
+opens a flow it did not create can leave samples of an earlier turn of the
+ring there; libmxl reads both as good, and engines of a set that read
+separate copies of the flow would compute from other samples. On an engine
+of a set a tick's range therefore reads only from the input's *trusted*
+index on, and one that starts below it fails as `Stale`, with the input's
+fill, digest and report like any failed read. A singleton has no peer to
+differ from and does not apply the rule:
+
+| the lane sees | trusted from |
+|---|---|
+| the flow opened, again or for an activation | its head at the open; for a head of 0, the first one after it |
+| a tick due while the head is below its end | the first head seen once it moves |
+| a head behind the one before | that head |
+
+A source whose head is past the end of every tick when the tick is due
+fails no read by this, but of the ticks that start before the head the
+flow was opened at. A flow opened ahead of an activation is watched from
+its open on, so its first tick reads. After a late head the samples may
+all have arrived, which no head tells: the late tick fails, and so do the
+ticks after it until one starts at or after the first head seen once it
+moves. That head is past the end of the tick that sees it by about the
+input's margin and content offset, less the source's lateness. At the
+default margin of an input whose flow has a lateness tag that is 4 failed
+ticks at 50 Hz, the late one included, and 5 at ticks of 1001/60000 s; a
+larger margin costs more.
+
+A gap the source closes within the input's margin and content offset is
+not seen, as no tick was due above the head, nor is one that falls while
+the lane runs no tick or before its first. A replay reads a flow's history
+through readers of its own and does not apply the rule
+([Joins](joins.md#shadow) says what catches wrong audio there).
+
 ```mermaid
 stateDiagram-v2
     state failed <<choice>>

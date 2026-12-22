@@ -646,7 +646,16 @@ fn source<'d>(domain: &'d Domain<'_>, spec: &InputSpec) -> Box<dyn FnMut(u64, Op
     })
 }
 
-/// Runs a replica from `start` over ticks 0 to 8 whose input `spec` gets the grains of
+/// A fence that passes every tick.
+struct Commit;
+
+impl Fence for Commit {
+    fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+        Some(true)
+    }
+}
+
+/// Runs a replica from `start` over ticks 0 to 9 whose input `spec` gets the grains of
 /// `grains`, each written before the tick of its number is computed, and is
 /// down by the set for ticks 6 and 7. Returns each tick's digest and the
 /// content `process` read.
@@ -657,12 +666,6 @@ fn over_an_outage(
     spec: &InputSpec,
     grains: &[(u64, Option<u8>)],
 ) -> Vec<(u64, Option<Vec<u8>>)> {
-    struct Commit;
-    impl Fence for Commit {
-        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
-            Some(true)
-        }
-    }
     let dir = domain_dir(libmxl, name);
     let domain = Domain::open(libmxl, &dir.0).unwrap();
     let math = Mxl::new(libmxl);
@@ -694,7 +697,7 @@ fn over_an_outage(
         Some(Box::new(Commit)),
     )
     .unwrap();
-    let end = lane_end(math, first + 10);
+    let end = lane_end(math, first + 11);
     let stop = AtomicBool::new(false);
     let mut write = |tick: u64| {
         for (_, content) in grains.iter().filter(|(g, _)| *g == tick) {
@@ -709,7 +712,7 @@ fn over_an_outage(
         &mut lane,
         |_, t, _| {
             let tick = t.index() - first;
-            if tick <= 8 {
+            if tick <= 9 {
                 seen.push(content(t, spec.format, spec.events));
             }
             write(tick + 1);
@@ -722,12 +725,12 @@ fn over_an_outage(
     let mut digests = vec![];
     while let Some(report) = reports.pop() {
         if let Report::Tick { tick, digest, .. } = report
-            && tick <= first + 8
+            && tick <= first + 9
         {
             digests.push(digest);
         }
     }
-    assert_eq!((digests.len(), seen.len()), (9, 9));
+    assert_eq!((digests.len(), seen.len()), (10, 10));
     digests.into_iter().zip(seen).collect()
 }
 
@@ -742,7 +745,8 @@ fn lane_end(math: Mxl<'_>, k: u64) -> u64 {
 // the set then does with the input, two replicas whose ticks have equal
 // digests handed `process` equal content, so they may both commit it, and
 // a tick with digest 0, which commits without a look at the peers, has the
-// content of every other replica's. Once the input is back all agree.
+// content of every other replica's. Once the input is back all agree, for
+// audio from the first tick after the one whose head follows the gap.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn replicas_that_repeat_other_grains_differ_in_their_digests() {
@@ -766,12 +770,12 @@ fn replicas_that_repeat_other_grains_differ_in_their_digests() {
         let start = Mxl::new(&libmxl).now();
         let last = |n: u8| (0..n).map(|i| (u64::from(i), Some(i + 1)));
         let run = |slot: &str, n| {
-            let grains: Vec<_> = last(n).chain([(8, Some(9))]).collect();
+            let grains: Vec<_> = last(n).chain([(8, Some(9)), (9, Some(10))]).collect();
             let dir = format!("outage-{name}-{slot}");
             over_an_outage(&libmxl, &dir, start, &spec, &grains)
         };
         let runs = [run("a", 4), run("b", 3), run("c", 0)];
-        for tick in 4..=8 {
+        for tick in 4..=9 {
             for (i, j) in [(0, 1), (0, 2), (1, 2)] {
                 let ((d, x), (e, y)) = (&runs[i][tick], &runs[j][tick]);
                 assert!(
@@ -780,10 +784,13 @@ fn replicas_that_repeat_other_grains_differ_in_their_digests() {
                 );
             }
         }
-        assert!(
-            runs.iter().all(|r| r[8] == runs[0][8] && r[8].0 == 0),
-            "{name}"
-        );
+        let back = if spec.format == Format::Audio { 9 } else { 8 };
+        for tick in back..=9 {
+            assert!(
+                (runs.iter()).all(|r| r[tick] == runs[0][tick] && r[tick].0 == 0),
+                "{name}, tick {tick}"
+            );
+        }
         let shown = |r: usize| runs[r][7].1.as_ref().map(|c| c.first().copied());
         if spec.format != Format::Audio {
             assert_eq!(
@@ -793,6 +800,185 @@ fn replicas_that_repeat_other_grains_differ_in_their_digests() {
             );
         }
     }
+}
+
+// A writer that skips block 4 and commits block 5 leaves zeros under its
+// head, which libmxl reads as good. The tick that reads the end of block 4
+// is a failed read under a digest of its own, so the replica does not
+// commit it as its peer does, which has a source without the gap. Once a
+// tick starts past the first head after the gap both read alike.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replica_reads_no_samples_its_writer_skipped() {
+    let libmxl = libmxl();
+    let spec = InputSpec {
+        offset: 480,
+        ..audio_input()
+    };
+    let start = Mxl::new(&libmxl).now();
+    let run = |name, skipped| {
+        let blocks = (0..10).filter(|b| Some(*b) != skipped);
+        let blocks: Vec<_> = blocks.map(|b| (b, Some(b as u8 + 1))).collect();
+        over_an_outage(&libmxl, name, start, &spec, &blocks)
+    };
+    let [whole, gap] = [run("no-gap", None), run("gap", Some(4))];
+    let digests = |r: &[(u64, _)]| [2, 3, 4, 5, 8, 9].map(|k: usize| r[k].0 == 0);
+    assert_eq!(digests(&whole), [true; 6]);
+    assert_eq!(digests(&gap), [true, true, false, false, true, true]);
+    // Not the half block of zeros: the fill, which has no samples before
+    // the set committed a flow.
+    assert_eq!(gap[5].1, Some(vec![]));
+    assert_eq!(gap[8..], whole[8..]);
+}
+
+/// Runs a replica over ticks 0 to 8 on audio flows whose sources write each
+/// block 35 ms before its tick is due. The input reads `INPUT`, and from
+/// tick 5 on what `change` says; the source of `flow` skips block `skipped`
+/// and writes nothing until the next. Returns what each tick found.
+fn audio_change(
+    name: &str,
+    flow: &str,
+    skipped: Option<u64>,
+    changes: impl Fn(&FlowDef) -> Vec<(u64, Option<Flow>, Option<Route>)>,
+    ahead: Option<Route>,
+) -> Vec<Found> {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let dir = domain_dir(&libmxl, name);
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let schedule = Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let def = |id: &str| FlowDef {
+        id: id.into(),
+        ..audio_flow(Rate::new(48_000, 1).unwrap())
+    };
+    let ids: &[&str] = if flow == INPUT {
+        &[INPUT]
+    } else {
+        &[INPUT, flow]
+    };
+    let sources: Vec<_> = ids
+        .iter()
+        .map(|id| (*id, Holder::new(&libmxl, &dir.0, &def(id))))
+        .collect();
+    // The heads before tick 0: at its start as the flows open.
+    for (_, source) in &sources {
+        source.commit_samples(first * 960, 480);
+    }
+    let (mut feeder, taker) = params(&schedule, first, first, start);
+    if let Some(route) = ahead {
+        assert!(feeder.announce(0, route));
+    }
+    for (at, flow, route) in changes(&def(flow)) {
+        let change = Change {
+            from: first + at,
+            input: 0,
+            state: InputState::Live,
+            flow,
+            route,
+        };
+        assert!(feeder.change(change).is_ok());
+    }
+    feeder.cover(u64::MAX);
+    let (mut lane, mut reports, opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![audio_input()],
+        vec![output(Fill::None)],
+        Some(Box::new(Commit)),
+    )
+    .unwrap();
+    let write = |block: u64| {
+        for (id, source) in &sources {
+            if *id != flow || Some(block) != skipped {
+                source.commit_samples((first + block + 1) * 960, 960);
+            }
+        }
+    };
+    write(0);
+    let end = schedule.times(first + 9).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    assert!(mfdk_rt::fpenv::set());
+    thread::scope(|s| {
+        s.spawn(|| opener::run(opener, &stop));
+        let process = |_, t: &mut Tick<'_>, _: &u8| {
+            let tick = t.index() - first;
+            // The clock is virtual: this gives the opener time.
+            if tick == 0 {
+                thread::sleep(Duration::from_millis(500));
+            }
+            content(t, Format::Audio, false);
+            write(tick + 1);
+            Outcome::Write
+        };
+        assert_eq!(hard::run(&mut lane, process, &clock, &stop), Stop::Stopped);
+    });
+    let mut founds = vec![];
+    while let Some(report) = reports.pop() {
+        if let Report::Read { found, .. } = report {
+            founds.push(found);
+        }
+    }
+    founds.truncate(9);
+    founds
+}
+
+/// The flow of `def`, committed at `hz`.
+fn judged(def: &FlowDef, hz: i64) -> Option<Flow> {
+    Some(Flow::Judged {
+        digest: digest(&def.to_json()),
+        rate: Some(Rate::new(hz, 1).unwrap()),
+        fill: vec![0; hz as usize / 50 * 4],
+    })
+}
+
+// A flow opened ahead of its activation is watched while it waits: a block
+// its source skipped before the change is a gap, so the first tick on the
+// flow fails though the head is past its end. Without a gap it reads.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_flow_opened_ahead_is_watched_for_gaps_until_its_tick() {
+    const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b11";
+    let route = || Route {
+        at: 1,
+        flow: Some(NEXT.into()),
+    };
+    let run = |name, skipped| {
+        let changes = |def: &FlowDef| vec![(5, judged(def, 48_000), Some(route()))];
+        audio_change(name, NEXT, skipped, changes, Some(route()))
+    };
+    assert_eq!(run("ahead-whole", None)[5..], [Found::Good; 4]);
+    let gap = run("ahead-gap", Some(4));
+    assert!(
+        matches!(gap[5], Found::Failed(Failure::Stale { .. })),
+        "{gap:?}"
+    );
+    assert_eq!(gap[6..], [Found::Good; 3]);
+}
+
+// The head of a flow is judged at the flow's own rate: while the set still
+// has the input at 96 kHz committed, the head of the 48 kHz flow the
+// reader is on is not behind, so the ticks read from the change on.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_audio_input_reads_from_the_tick_its_rate_drops_at() {
+    let changes = |def: &FlowDef| {
+        let other = FlowDef {
+            rate: Rate::new(96_000, 1).unwrap(),
+            ..audio_flow(def.rate)
+        };
+        vec![
+            (0, judged(&other, 96_000), None),
+            (5, judged(def, 48_000), None),
+        ]
+    };
+    let found = audio_change("rate-drop", INPUT, None, changes, None);
+    assert_eq!(found[5..], [Found::Good; 4], "{found:?}");
 }
 
 // A valid grain that holds no envelope fails its read, and the repeat still
