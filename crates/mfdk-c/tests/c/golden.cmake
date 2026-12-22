@@ -1,5 +1,6 @@
 # Runs PROG in golden mode on SCENARIO and checks that every row it
-# writes is a row of ROWS, the Rust function's committed rows.
+# writes is a row of ROWS, the Rust function's committed rows, whose
+# `source` digest names the Rust build.
 execute_process(COMMAND ${PROG} --mfdk-golden ${SCENARIO} ${OUT} RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "exit ${rc}")
@@ -15,6 +16,7 @@ foreach(row IN LISTS got)
   set(found FALSE)
   foreach(w IN LISTS want)
     string(REGEX REPLACE ",$" "" w "${w}")
+    string(REGEX REPLACE "\"source\":\"[^\"]*\"," "" w "${w}")
     if(row STREQUAL w)
       set(found TRUE)
     endif()

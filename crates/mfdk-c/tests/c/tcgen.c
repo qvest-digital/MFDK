@@ -73,7 +73,7 @@ static mfdk_port TC;
 static mfdk_status describe(void* user, mfdk_describer* d) {
     (void)user;
     static const mfdk_anc anc[] = {{0x60, 0x60}};
-    mfdk_d_function(d, "tcgen", 1);
+    mfdk_d_function(d, "tcgen", 2);
     mfdk_d_profile(d, &(mfdk_profile_desc){
                           .struct_size = sizeof(mfdk_profile_desc),
                           .modes = MFDK_MODE_SINGLETON | MFDK_MODE_LOCKSTEP | MFDK_MODE_TWO_PLUS_WITNESS,
@@ -107,8 +107,20 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
                                  .doc = "Set the user bits of every label."});
 }
 
+/* The frame numbers of a second, and how many of them each minute but
+ * every tenth skips. */
+static void numbering(const tc_config* c, int64_t* fps, int64_t* drop) {
+    int64_t n = c->grain_rate.numerator;
+    int64_t d = c->grain_rate.denominator > 1 ? c->grain_rate.denominator : 1;
+    *fps = (n + d - 1) / d;
+    *drop = c->drop_frame && d == 1001 ? *fps / 15 : 0;
+}
+
+/* The labels from 00:00:00:00 to 23:59:59 and its last frame number. */
 static int64_t frames_per_day(const tc_config* c) {
-    return 86400 * c->grain_rate.numerator / (c->grain_rate.denominator > 1 ? c->grain_rate.denominator : 1);
+    int64_t fps, drop;
+    numbering(c, &fps, &drop);
+    return 86400 * fps - (1440 - 144) * drop;
 }
 
 static mfdk_fn_result reduce(void* user, void* state, const mfdk_apply_ctx* ctx, uint32_t type,
@@ -147,23 +159,29 @@ static mfdk_status derive(void* user, const void* state, const void* config, voi
     return MFDK_OK;
 }
 
-/* The label of grain index at TAI time, in frames since midnight, as the
- * Rust function computes it with 128-bit integers. */
-static uint32_t label(const tc_params* p, uint64_t index, uint64_t time) {
-    __int128 n = p->c.grain_rate.numerator;
-    __int128 d = p->c.grain_rate.denominator > 1 ? p->c.grain_rate.denominator : 1;
-    __int128 per_day = 86400 * n / d;
+/* The label of grain index as the number of its HH:MM:SS:FF, counted from
+ * the jam in free-run, else from local midnight, above 30 from its first
+ * pair of grains, as the Rust function computes it. */
+static uint32_t label(const tc_params* p, uint64_t index) {
+    int64_t fps, drop;
+    numbering(&p->c, &fps, &drop);
+    int64_t per_day = frames_per_day(&p->c);
     __int128 frames;
     if (p->s.mode == 1) {
         frames = (__int128)p->s.tc_frames + (__int128)index - (__int128)p->s.at;
     } else {
-        __int128 utc_ns = (__int128)time - (__int128)1000000000 * (p->c.tai_utc_s - p->c.utc_offset_s);
-        frames = utc_ns * n / (d * 1000000000);
+        __int128 n = p->c.grain_rate.numerator;
+        __int128 d = p->c.grain_rate.denominator > 1 ? p->c.grain_rate.denominator : 1;
+        __int128 shift = (__int128)p->c.tai_utc_s - p->c.utc_offset_s;
+        int64_t unit = fps > 30 ? 2 : 1, second = (int64_t)(index % (uint64_t)unit);
+        __int128 r = (((__int128)index - second) * d - shift * n) % (86400 * n);
+        if (r < 0) r += 86400 * n;
+        frames = r / (unit * d) * unit + second;
     }
-    if (per_day < 1) per_day = 1;
-    __int128 r = frames % per_day;
-    if (r < 0) r += per_day;
-    return (uint32_t)r;
+    frames %= per_day;
+    if (frames < 0) frames += per_day;
+    int64_t f = (int64_t)frames, ten = 600 * fps - 9 * drop;
+    return (uint32_t)(f + drop * (9 * (f / ten) + (f % ten - drop) / (60 * fps - drop)));
 }
 
 static mfdk_outcome process(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING {
@@ -173,10 +191,10 @@ static mfdk_outcome process(void* user, mfdk_tick* t, const void* params) MFDK_N
     mfdk_slot out = {.struct_size = sizeof out};
     if (mfdk_tick_get_info(t, &info) != MFDK_OK || mfdk_tick_output(t, TC, &out) != MFDK_OK || out.len < 8)
         return MFDK_SUSPECT;
-    uint32_t frames = label(p, info.index, info.tai_ns);
+    uint32_t tc = label(p, info.index);
     uint32_t bits = p->s.user_bits;
     for (int i = 0; i < 4; i++) {
-        out.data[i] = (uint8_t)(frames >> (8 * i));
+        out.data[i] = (uint8_t)(tc >> (8 * i));
         out.data[4 + i] = (uint8_t)(bits >> (8 * i));
     }
     return MFDK_WRITE;

@@ -1,4 +1,6 @@
 [
 {"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"timecode":"46c0d81d6dbe69ac0833eb0aaf8addf1"},"scenario":"time-of-day-5994","state":"0732ccc34f1588aaf38e808214eb9f42","stateVersion":1,"triple":"aarch64-unknown-linux-gnu"},
-{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"timecode":"46c0d81d6dbe69ac0833eb0aaf8addf1"},"scenario":"time-of-day-5994","state":"0732ccc34f1588aaf38e808214eb9f42","stateVersion":1,"triple":"x86_64-unknown-linux-gnu"}
+{"computeVersion":2,"contentVersion":1,"emulated":false,"outputs":{"timecode":"da04d55992bda70ed1e005a7602cebc1"},"scenario":"time-of-day-5994","source":"sha256:60869f2780607f4d4a43592af883b3cf3503125fe08c3deade0b541228cb37bc","state":"52c27e9dfe9a0fe1ca19df0b93fed941","stateVersion":1,"triple":"aarch64-unknown-linux-gnu"},
+{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"timecode":"46c0d81d6dbe69ac0833eb0aaf8addf1"},"scenario":"time-of-day-5994","state":"0732ccc34f1588aaf38e808214eb9f42","stateVersion":1,"triple":"x86_64-unknown-linux-gnu"},
+{"computeVersion":2,"contentVersion":1,"emulated":false,"outputs":{"timecode":"da04d55992bda70ed1e005a7602cebc1"},"scenario":"time-of-day-5994","source":"sha256:60869f2780607f4d4a43592af883b3cf3503125fe08c3deade0b541228cb37bc","state":"52c27e9dfe9a0fe1ca19df0b93fed941","stateVersion":1,"triple":"x86_64-unknown-linux-gnu"}
 ]
