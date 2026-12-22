@@ -16,13 +16,14 @@ use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
 use mfdk_replica::contact::PERIOD;
 use mfdk_replica::depart::{Api, Class, Step};
-use mfdk_replica::entry::{Body, Entry};
+use mfdk_replica::entry::{Body, Entry, Envelope};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::{Found, Marker, Memory};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::{Ballot, Names};
 use mfdk_replica::restart::Cause;
 use mfdk_replica::store::{Store, store_bound};
+use mfdk_replica::timeline::Slot;
 use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
@@ -1934,6 +1935,23 @@ fn committing(fences: &mut [Lane], tick: &mut u64) {
     );
 }
 
+/// Takes `r`'s timeline up to now as its reducer would, holding back what
+/// the contact core holds unresolved and what it does not know committed:
+/// a command taken before the leader's decision on it diverges the replica
+/// once the decision moves it.
+fn reduce_to_now(r: &Replica, reduce: impl FnOnce(&[(Slot, Envelope)]) -> Vec<u8>) {
+    let now = tai_now();
+    let (committed, unresolved) = r.exchange.with(|c, _| {
+        (
+            c.last_committed().map_or(0, |l| l.index),
+            c.unresolved_here().collect::<Vec<_>>(),
+        )
+    });
+    let held = |index: u64| index > committed || unresolved.contains(&index);
+    let mut c = r.commands.timeline().lock().unwrap();
+    c.advance(now, held, reduce);
+}
+
 /// Drives the departure of replica `k` of `replicas`, which have each a
 /// fence in `fences`, from SIGTERM until it leaves, deciding a tick on
 /// every fence between steps, and returns its steps, each once in the
@@ -3543,8 +3561,7 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
             while !sent.is_finished() {
                 committing(&mut fences, &mut tick);
                 for r in &replicas {
-                    let mut c = r.commands.timeline().lock().unwrap();
-                    c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
+                    reduce_to_now(r, |_| Vec::new());
                 }
             }
             sent.join().unwrap()
@@ -3690,17 +3707,12 @@ fn check_view_cursor(restamp: bool) {
                 assert!(Instant::now() < deadline, "the command never came due");
                 committing(&mut fences, &mut tick);
                 for (r, s) in replicas.iter().zip(&mut state) {
-                    let mut c = r.commands.timeline().lock().unwrap();
-                    c.advance(
-                        tai_now(),
-                        |_| false,
-                        |due| {
-                            if !due.is_empty() {
-                                *s = changed.clone();
-                            }
-                            s.clone()
-                        },
-                    );
+                    reduce_to_now(r, |due| {
+                        if !due.is_empty() {
+                            *s = changed.clone();
+                        }
+                        s.clone()
+                    });
                 }
             }
             let at = tai_now();
@@ -3998,15 +4010,10 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
                 assert!(Instant::now() < deadline, "the command never came due");
                 committing(&mut fences, &mut tick);
                 for (r, d) in replicas.iter().zip(&mut due) {
-                    let mut c = r.commands.timeline().lock().unwrap();
-                    c.advance(
-                        tai_now(),
-                        |_| false,
-                        |taken| {
-                            *d |= !taken.is_empty();
-                            if *d { after.to_vec() } else { before.to_vec() }
-                        },
-                    );
+                    reduce_to_now(r, |taken| {
+                        *d |= !taken.is_empty();
+                        if *d { after.to_vec() } else { before.to_vec() }
+                    });
                 }
             }
             // A leader that learns the commit late restamps the command,

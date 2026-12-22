@@ -2245,6 +2245,101 @@ mod tests {
         assert!(c.unresolved_anywhere(NOW).is_empty());
     }
 
+    // A cancel every voter learned past its deadline is restamped. Each
+    // timeline that held it back, as the reducer does with an entry its
+    // contact core holds unresolved, keeps it for the new point and cancels
+    // its target there. One that took it out at the first point applied
+    // what the decision then moves, so it diverged, on every voter alike.
+    #[test]
+    fn a_late_cancel_is_restamped_where_held_back_and_diverges_where_taken() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::state::State;
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let command = |id: u8, name: &str, apply_at| {
+            let mut e = envelope(id, None, NOW, 0);
+            if name == CANCEL {
+                (e.name, e.digest, e.args) = (CANCEL.into(), [0; 32], vec![1; 16]);
+            }
+            let stamp = Stamp {
+                apply_at,
+                floor: NOW,
+                lead: 0,
+                late_by: 0,
+                term: 1,
+            };
+            let mut batch = Batch::new(NOW, NOW);
+            batch.push(e, stamp).unwrap();
+            batch.finish()
+        };
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(cut()),
+        };
+        // The contact cores stand at NOW + 10 ms, past the cancel's deadline.
+        let (at, learned) = (NOW + 20 * MS, NOW + 10 * MS);
+        let log = [
+            (1, enable),
+            (2, command(1, "cut", NOW + S)),
+            (3, command(2, CANCEL, at)),
+        ];
+        let mut cs = three_hashes([7; 32]);
+        for c in &mut cs {
+            for (index, entry) in &log {
+                let raft = openraft::Entry::<crate::TypeConfig> {
+                    log_id: id(*index),
+                    payload: EntryPayload::Normal(entry.encode().unwrap()),
+                };
+                c.follow(Change::Committed(&raft), learned);
+            }
+            c.set_processed(Some(at), None);
+        }
+        let period = crate::contact::PERIOD;
+        for now in [learned + period, learned + 2 * period] {
+            crate::contact::departures::exchange(&mut cs, now, &[]);
+        }
+        let start = || {
+            let mut c = Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
+            for (index, entry) in &log {
+                c.apply(id(*index), Some(&entry.encode().unwrap())).unwrap();
+            }
+            c
+        };
+        let now = learned + 2 * period;
+        let decided = leader().decide(&Harness, &mut cs[0], &start(), &log, |_| vec![], 1, now);
+        let [decision] = &decided[..] else {
+            panic!("{decided:?}");
+        };
+        let Body::Decide { index: 3, verdicts } = &decision.body else {
+            panic!("{decision:?}");
+        };
+        let [Verdict::Restamp { apply_ns, .. }] = verdicts[..] else {
+            panic!("{verdicts:?}");
+        };
+        let decision = decision.encode().unwrap();
+        for contact in &cs {
+            let unresolved: Vec<_> = contact.unresolved_here().collect();
+            assert_eq!(unresolved, [3]);
+            let mut held = start();
+            let due = held.advance(at, |i| unresolved.contains(&i), |_| vec![]);
+            assert!(due.is_empty(), "{due:?}");
+            held.apply(id(4), Some(&decision)).unwrap();
+            assert!(!held.diverged());
+            held.advance(apply_ns, |_| false, |_| vec![]);
+            assert_eq!(held.pending().count(), 0, "the target is cancelled");
+            assert!(!held.diverged());
+
+            let mut taken = start();
+            taken.advance(at, |_| false, |_| vec![]);
+            assert!(!taken.diverged(), "not before the decision");
+            taken.apply(id(4), Some(&decision)).unwrap();
+            assert!(taken.diverged());
+        }
+    }
+
     // A followed flow the lane cannot build on goes in without its
     // definition while the lane is unbuilt, stamped W_arm past the floor
     // as every followed flow then is, so the build waits instead of
