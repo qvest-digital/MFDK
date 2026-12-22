@@ -1278,26 +1278,30 @@ struct Contacts {
     links: BTreeMap<(NodeId, NodeId), Link>,
     /// Each voter's contact address and the peers its exchange dials.
     addrs: Vec<(String, Vec<(String, String)>)>,
+    timing: Timing,
 }
 
 fn exchange<S>(
     voter: &Voter<S>,
+    timing: Timing,
     peers: Vec<(String, String)>,
     listener: std::net::TcpListener,
 ) -> Exchange {
-    exchange_on(mfdk_replica::exchange::tai_now, voter, peers, listener)
+    let tai = mfdk_replica::exchange::tai_now;
+    exchange_on(tai, voter, timing, peers, listener)
 }
 
 /// As [`exchange`], on the TAI clock `tai`.
 fn exchange_on<S>(
     tai: fn() -> u64,
     voter: &Voter<S>,
+    timing: Timing,
     peers: Vec<(String, String)>,
     listener: std::net::TcpListener,
 ) -> Exchange {
     voter.endpoint.epochs().try_start(1).unwrap();
     let (acceptor, connector) = voter.tls.clone();
-    let mut contact = Contact::new(voter.id, Role::Engine, TIMING);
+    let mut contact = Contact::new(voter.id, Role::Engine, timing);
     contact.set_standing(mfdk_replica::report::Standing {
         group_epoch: voter.endpoint.epochs().group(),
         ..Default::default()
@@ -1309,6 +1313,10 @@ fn exchange_on<S>(
 
 impl Contacts {
     async fn start<S>(voters: &[Voter<S>], links: bool) -> Contacts {
+        Contacts::start_at(voters, links, TIMING).await
+    }
+
+    async fn start_at<S>(voters: &[Voter<S>], links: bool, timing: Timing) -> Contacts {
         let listeners: Vec<_> = voters
             .iter()
             .map(|_| std::net::TcpListener::bind(port::free()).unwrap())
@@ -1338,12 +1346,13 @@ impl Contacts {
                 })
                 .collect();
             dialed.push((contact_addr(voter.id), peers.clone()));
-            exchanges.push(exchange(voter, peers, listener));
+            exchanges.push(exchange(voter, timing, peers, listener));
         }
         Contacts {
             exchanges,
             links: proxies,
             addrs: dialed,
+            timing,
         }
     }
 
@@ -1354,7 +1363,8 @@ impl Contacts {
         drop(self.exchanges.remove(i));
         let (addr, peers) = self.addrs[i].clone();
         let listener = std::net::TcpListener::bind(addr).unwrap();
-        self.exchanges.insert(i, exchange(voter, peers, listener));
+        let restarted = exchange(voter, self.timing, peers, listener);
+        self.exchanges.insert(i, restarted);
     }
 
     fn cut(&self, from: NodeId, to: NodeId, cut: bool) {
@@ -2002,10 +2012,10 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
 // tick at or above the floor it takes from E. Every voter admits the
 // command at that stamp and holds it in time. Once the pending set is
 // full, the next command is refused before it reaches the log. The lead
-// is the bound of one wait, so the floor lies that far past E. The write
-// and each voter's apply are waited for one after another, each within
-// that bound on its own; the command stays in time unless together they
-// take longer than one bound.
+// comes from the contact timing, which the leader's floor follows whatever
+// lead it started with, so the margin M makes room for a loaded host: two
+// writes and each voter's apply of both, eight steps of at most one bound
+// each. A step that takes longer fails as stuck, never as a late commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
     use mfdk_replica::entry::{
@@ -2024,7 +2034,11 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
         Shared::new(Commands::new(known.clone(), [0; 32], Default::default()))
     })
     .await;
-    let contacts = Contacts::start(&v, false).await;
+    let timing = Timing {
+        m: 8 * WAIT.unwrap().as_nanos() as u64,
+        ..TIMING
+    };
+    let contacts = Contacts::start_at(&v, false, timing).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     for voter in &v {
         contacts.of(voter.id).follow(&voter.store);
@@ -2033,8 +2047,8 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
             .with(|c, now| c.set_processed(Some(now), None));
     }
     let rate = Rate::new(50, 1).unwrap();
-    let bound = WAIT.unwrap().as_nanos() as u64;
-    let mut leader = Leader::new(Lead::new(&Harness, rate, bound), Default::default());
+    let lead = Lead::new(&Harness, rate, timing.lead_min());
+    let mut leader = Leader::new(lead, Default::default());
     let own: Vec<_> = known.clone().into_iter().collect();
     let peers: Vec<_> = [2, 3]
         .map(|p| v[0].endpoint.peer(p).unwrap().digests)
@@ -2075,7 +2089,8 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
         });
         for entry in &turn.entries {
             let body = entry.encode().unwrap();
-            let index = v[0].raft.client_write(body).await.unwrap().log_id.index;
+            let written = within("the write", v[0].raft.client_write(body)).await;
+            let index = written.unwrap().log_id.index;
             leader.written(&Harness, index, entry, tai_now());
             for voter in &v {
                 voter
@@ -2122,7 +2137,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
     .await;
 
     // Far ahead, so E passes none of them while the test runs.
-    let ahead = Requested::Absolute(tai_now() + 60 * 1_000_000_000);
+    let ahead = Requested::Absolute(floor + 60_000 * MS);
     for id in 2..6 {
         leader.receive(envelope(id, 56 << 10, ahead)).unwrap();
     }
@@ -2982,8 +2997,8 @@ mod two_plus_w {
                 .collect::<Vec<_>>()
         };
         let exchanges = vec![
-            Some(exchange(&e1, peers(0), c1)),
-            Some(exchange(&e2, peers(1), c2)),
+            Some(exchange(&e1, TIMING, peers(0), c1)),
+            Some(exchange(&e2, TIMING, peers(1), c2)),
         ];
         Set {
             engines: vec![e1, e2],
@@ -3132,7 +3147,7 @@ mod two_plus_w {
             (SLOT.to_owned(), s.contact[2].clone()),
         ];
         let listener = std::net::TcpListener::bind(&s.contact[1]).unwrap();
-        s.exchanges[1] = Some(exchange_on(ahead, &s.engines[1], peers, listener));
+        s.exchanges[1] = Some(exchange_on(ahead, &s.engines[1], TIMING, peers, listener));
         for k in 0..2 {
             s.of(k + 1).with(|c, _| c.depart(Some(Class::Roll), true));
             s.engines[k as usize].raft.runtime_config().elect(false);
@@ -3251,7 +3266,7 @@ mod two_plus_w {
             (SLOT.to_owned(), s.contact[2].clone()),
         ];
         let c2 = std::net::TcpListener::bind(&s.contact[1]).unwrap();
-        s.exchanges[1] = Some(exchange(&e2, peers, c2));
+        s.exchanges[1] = Some(exchange(&e2, TIMING, peers, c2));
         s.engines.push(e2);
 
         // The witness strands once it leads, after an election timeout,
