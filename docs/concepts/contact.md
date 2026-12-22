@@ -306,3 +306,6 @@ the floor, a witness, and a cut of one report link. Each voter decides
 its ticks with `withhold::step`, so the cases cover commit through as
 well. Each asserts that no two voters commit one tick with different
 content.
+
+Further cases change the number of voters through a joint configuration
+in the log, with one of them stopping at any step of it, and lower w.

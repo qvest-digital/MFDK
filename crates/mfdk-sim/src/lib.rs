@@ -76,7 +76,6 @@
 
 use std::collections::BTreeMap;
 
-use mfdk_replica::NodeId;
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
 use mfdk_replica::depart::{Class, Departure, Drain, Seen, Set, Silence, Step};
@@ -91,8 +90,9 @@ use mfdk_replica::state::State;
 use mfdk_replica::store::Change;
 use mfdk_replica::timeline::{Commands, Reduced};
 use mfdk_replica::withhold::{self, Computed, Decision};
+use mfdk_replica::{Member, NodeId};
 use mfdk_time::{Harness, IndexMath, Rate};
-use openraft::{CommittedLeaderId, EntryPayload, LogId};
+use openraft::{CommittedLeaderId, EntryPayload, LogId, Membership};
 
 pub const MS: u64 = 1_000_000;
 const STEP: u64 = 100_000;
@@ -234,6 +234,16 @@ pub struct Raise {
     pub to: Timing,
 }
 
+/// A change of the engine voters from the first [`Case::voters`] to the
+/// first `to`, through a joint configuration in the log, from this true
+/// time, ms after the start. The voters that join run from the start as
+/// learners; one that leaves takes no append once the change committed.
+#[derive(Clone, Copy, Debug)]
+pub struct Resize {
+    pub at_ms: u64,
+    pub to: usize,
+}
+
 /// A cancel of the command of explicit stamp `of`, stamped at this true
 /// time, applying at `apply_ms`, both in ms after the start.
 #[derive(Clone, Copy, Debug)]
@@ -256,6 +266,7 @@ pub struct Case {
     pub cuts: Vec<Cut>,
     pub raises: Vec<Raise>,
     pub elect: Option<Elect>,
+    pub resize: Option<Resize>,
     pub install: Option<Install>,
     pub outage: Option<Outage>,
     pub class3: Option<Class3>,
@@ -320,6 +331,7 @@ impl Case {
             cuts: vec![],
             raises: vec![],
             elect: None,
+            resize: None,
             install: None,
             outage: None,
             class3: None,
@@ -459,8 +471,10 @@ struct Join {
 #[derive(Clone)]
 struct Entry {
     log_id: LogId<NodeId>,
-    /// None for the entry a new term opens with.
+    /// None for the entry a new term opens with and for a configuration.
     logged: Option<Logged>,
+    /// The voter sets of a configuration, and every voter.
+    voters: Option<Membership<NodeId, Member>>,
 }
 
 impl Entry {
@@ -468,9 +482,10 @@ impl Entry {
     fn raw(&self) -> openraft::Entry<mfdk_replica::TypeConfig> {
         openraft::Entry {
             log_id: self.log_id,
-            payload: match &self.logged {
-                Some(e) => EntryPayload::Normal(e.encode().unwrap()),
-                None => EntryPayload::Blank,
+            payload: match (&self.logged, &self.voters) {
+                (Some(e), _) => EntryPayload::Normal(e.encode().unwrap()),
+                (None, Some(m)) => EntryPayload::Membership(m.clone()),
+                (None, None) => EntryPayload::Blank,
             },
         }
     }
@@ -594,6 +609,8 @@ struct Sim<'a> {
     contents: BTreeMap<u64, (usize, u64)>,
     install: Option<Install>,
     installed: Option<usize>,
+    /// The log indices of the configurations a [`Resize`] entered.
+    resized: Vec<u64>,
     departs: Vec<Depart>,
     /// The departures this term's leader stamped.
     granted: Vec<(NodeId, Class)>,
@@ -886,11 +903,23 @@ impl Sim<'_> {
 
     /// Appends an entry to the leader's log.
     fn append(&mut self, logged: Option<Logged>) -> LogId<NodeId> {
+        self.log(logged, None)
+    }
+
+    fn log(
+        &mut self,
+        logged: Option<Logged>,
+        voters: Option<Membership<NodeId, Member>>,
+    ) -> LogId<NodeId> {
         let v = &mut self.voters[self.leader];
         let now = v.local(self.t);
         let index = v.last() + 1;
         let log_id = id(self.term, self.leader, index);
-        let e = Entry { log_id, logged };
+        let e = Entry {
+            log_id,
+            logged,
+            voters,
+        };
         if let Some(e) = &e.logged {
             self.floor = self.floor.max(e.floor_ns);
         }
@@ -1110,6 +1139,27 @@ impl Sim<'_> {
                 },
             );
         }
+    }
+
+    /// The scripted change of the voters: the joint configuration once its
+    /// time came, the new one once that committed.
+    fn resize(&mut self) {
+        let (Some(r), committed) = (self.case.resize, self.voters[self.leader].committed) else {
+            return;
+        };
+        let set = |n: usize| (1..=n as NodeId).collect();
+        let sets = match self.resized[..] {
+            [] if self.t >= ORIGIN + r.at_ms * MS => vec![set(self.case.voters), set(r.to)],
+            [joint] if committed >= joint => vec![set(r.to)],
+            [_, new] if committed >= new => return self.config.truncate(r.to),
+            _ => return,
+        };
+        let nodes: BTreeMap<_, _> = (1..=self.voters.len() as NodeId)
+            .map(|v| (v, Member::default()))
+            .collect();
+        let id = self.log(None, Some(Membership::new(sets, nodes)));
+        self.resized.push(id.index);
+        self.replicate();
     }
 
     /// The scripted leader change, once its time came.
@@ -1338,6 +1388,7 @@ impl Sim<'_> {
             let stamped = self.stamp(Some(ORIGIN + apply * MS), None);
             self.explicit.push(stamped);
         }
+        self.resize();
         if let Some(i) = (self.cancels.iter()).position(|c| start >= c.at_ms * MS) {
             let c = self.cancels.remove(i);
             let of = self.explicit[c.of].1;
@@ -1682,18 +1733,21 @@ pub fn run(case: &Case) -> Outcome {
         "an outage and an input folded into the state in one case"
     );
     let mut rng = Rng::new(case.seed);
-    let members: Vec<usize> = (0..case.voters).collect();
-    let config = config_of(&members);
+    let count = case.voters.max(case.resize.map_or(0, |r| r.to));
+    let members: Vec<usize> = (0..count).collect();
+    let mut config = config_of(&members[..case.voters]);
+    config.id = case.resize.map(|_| id(0, 0, 0));
+    let learners: Vec<_> = (case.voters..count).map(|v| v as NodeId + 1).collect();
     let engines = case.voters - usize::from(case.witness);
-    let voters = (0..case.voters)
+    let voters = (0..count)
         .map(|v| {
-            let role = if v < engines {
+            let role = if v < engines || v >= case.voters {
                 Role::Engine
             } else {
                 Role::Witness
             };
             let mut voter = new_voter(case, &mut rng, v, role);
-            voter.contact.set_config(config.clone(), &[]);
+            voter.contact.set_config(config.clone(), &learners);
             voter
         })
         .collect();
@@ -1707,7 +1761,7 @@ pub fn run(case: &Case) -> Outcome {
         leader: 0,
         term: 1,
         elect: case.elect.clone(),
-        acked: vec![0; case.voters],
+        acked: vec![0; count],
         floor: 0,
         next_stamp: ORIGIN,
         raises: case.raises.clone(),
@@ -1720,6 +1774,7 @@ pub fn run(case: &Case) -> Outcome {
         contents: BTreeMap::new(),
         install: case.install,
         installed: None,
+        resized: vec![],
         departs: case.departs.clone(),
         granted: vec![],
         silence: Silence::new(false),
@@ -1727,10 +1782,10 @@ pub fn run(case: &Case) -> Outcome {
         config: members,
         replacing: vec![],
         out: Outcome {
-            committed_by: vec![0; case.voters],
-            departed_ms: vec![None; case.voters],
-            last_ms: vec![None; case.voters],
-            joined_ms: vec![None; case.voters],
+            committed_by: vec![0; count],
+            departed_ms: vec![None; count],
+            last_ms: vec![None; count],
+            joined_ms: vec![None; count],
             ..Outcome::default()
         },
     };
