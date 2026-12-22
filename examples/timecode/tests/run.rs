@@ -192,6 +192,39 @@ fn a_domain_it_cannot_open_ends_the_process_with_75() {
     assert!(stdout.contains("MXL domain"), "{stdout}");
 }
 
+// An MXL domain the process may read but not write takes no output: the
+// process ends on the flow it cannot create, and never turned ready.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_domain_it_cannot_write_never_turns_ready() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    let b = Booking::new("unwritable");
+    let mxl = b.dir.join("mxl");
+    std::fs::set_permissions(&mxl, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut command = b.command();
+    // Root writes whatever the mode says: its child runs as the library's
+    // owner, who can load it, or else as nobody.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        let owner = std::fs::metadata(LIBMXL_PATH).unwrap().uid();
+        let user = if owner == 0 { 65534 } else { owner };
+        let mut chown = std::process::Command::new("chown");
+        let chown = chown.arg("-R").arg(user.to_string()).arg(&b.dir);
+        assert!(chown.status().unwrap().success());
+        command.uid(user);
+    }
+    // Not through `lines`: libmxl prints lines of its own between the log's.
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let code = wait(&mut child, Duration::from_secs(10));
+    let mut said = String::new();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_to_string(&mut said).unwrap();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("mxlCreateFlowWriter failed"), "{said}");
+    assert!(!said.contains(r#""msg":"ready""#), "{said}");
+}
+
 // Another producer committing to the flow is a foreign writer: the process
 // ends with exit 73, since nothing in it can stop the other one.
 // A producing singleton answers its probes on the ops listener it logged,
