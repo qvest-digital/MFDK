@@ -12,8 +12,7 @@
 //!
 //! Each engine voter decides every tick of one output with the real
 //! [`withhold::step`]: it commits a fenced tick that nothing degraded,
-//! holds one that an unresolved entry or an entry missing its body
-//! degrades, and commits that one through only on the other voters'
+//! holds one that an unresolved entry degrades, and commits that one through only on the other voters'
 //! statuses. A voter whose clock is not within g withholds. By default a
 //! voter's clock counts as within g while its offset from true time is,
 //! so offsets reach 2g between voters, the bound the fence must hold to;
@@ -58,8 +57,9 @@
 //! holds none, and the tick's digest is that of the grain, as a lane's is.
 //! The engines rank by their number, as under a naming learned in time,
 //! and record only the units they commit.
-//! The content of a tick is the entries held in time up to it; an
-//! unresolved entry is left out. The run reports every tick two voters
+//! The content of a tick is the entries up to it that the voter's own log
+//! committed, as the runtime's reducer takes them; an unresolved entry is
+//! left out. The run reports every tick two voters
 //! committed with different content.
 
 use std::collections::BTreeMap;
@@ -372,9 +372,6 @@ struct Voter {
     /// Entries folded into the state so far, and its hash.
     state: u64,
     folded: std::collections::BTreeSet<LogId<NodeId>>,
-    /// The entries a decided tick left out for want of their body, hashed:
-    /// the state lacks them for good, so every later tick is degraded.
-    lacking: u64,
     starting: bool,
     /// Entries a snapshot carried that apply later, with their apply
     /// points.
@@ -496,12 +493,7 @@ impl Sim<'_> {
             .range(..=last.index)
             .map(|(&i, &e)| (i, e))
             .collect();
-        let (state, folded, lacking, next_tick) = (
-            leader.state,
-            leader.folded.clone(),
-            leader.lacking,
-            leader.next_tick,
-        );
+        let (state, folded, next_tick) = (leader.state, leader.folded.clone(), leader.next_tick);
         let voter = &mut self.voters[v];
         voter.log.retain(|&k, _| k > last.index);
         voter.log.extend(log);
@@ -509,7 +501,6 @@ impl Sim<'_> {
         voter.commits.retain(|e| e.log_id.index > last.index);
         voter.state = state;
         voter.folded = folded;
-        voter.lacking = lacking;
         voter.pending = pending;
         voter.next_tick = next_tick;
         voter.unit = next_tick;
@@ -1040,9 +1031,15 @@ impl Sim<'_> {
             }
             // The core keeps an applied entry until every voter reports it
             // committed: each folds into the state once.
+            // As the runtime's reducer, it takes what this voter's own log
+            // committed and the contact core does not hold unresolved.
             let folded = &voter.folded;
+            let own = voter.contact.last_committed().map_or(0, |l| l.index);
             let up_to = |k: &&Known| {
-                k.apply_ns <= start && k.held == Held::InTime && !folded.contains(&k.log_id)
+                k.apply_ns <= start
+                    && k.log_id.index <= own
+                    && k.held != Held::Unresolved
+                    && !folded.contains(&k.log_id)
             };
             let known = voter.contact.known().iter().filter(up_to);
             let carried = voter
@@ -1052,14 +1049,7 @@ impl Sim<'_> {
                 .map(|(id, _)| *id);
             let mut taken: Vec<LogId<NodeId>> = known.clone().map(|k| k.log_id).collect();
             taken.extend(carried.clone());
-            let missing = known
-                .clone()
-                .filter(|k| !k.stored)
-                .fold(voter.lacking, |d, k| {
-                    d.wrapping_mul(0x100_0000_01b3) ^ k.log_id.index
-                });
-            let mut applied: Vec<u64> =
-                known.filter(|k| k.stored).map(|k| k.log_id.index).collect();
+            let mut applied: Vec<u64> = known.map(|k| k.log_id.index).collect();
             applied.extend(carried.map(|id| id.index));
             applied.sort_unstable();
             let state = applied.iter().fold(voter.state, |s, &index| {
@@ -1124,7 +1114,6 @@ impl Sim<'_> {
             } else {
                 voter.signal = signal;
             }
-            voter.lacking = missing;
             voter.folded.extend(taken);
             voter.next_tick += 1;
             if decision == Decision::Withheld {
@@ -1193,7 +1182,6 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         next_tick: 0,
         state: 0,
         folded: std::collections::BTreeSet::new(),
-        lacking: 0,
         starting: offset.unsigned_abs() > g,
         pending: vec![],
         installing: 0,

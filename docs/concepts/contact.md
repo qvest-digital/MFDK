@@ -75,7 +75,7 @@ round trip and not of the period lateness.
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w: at most 64, lowest apply point first |
 | `unlisted_min` | the lowest apply point left out of a full listing |
 | `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
-| `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender knew its commit |
+| `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender's log committed it |
 | `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time, and the start of its withdrawal |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
@@ -127,16 +127,19 @@ A report counts at its arrival, or at its fold if that is later.
 stateDiagram-v2
   [*] --> Awaited: learned before its deadline
   [*] --> Unresolved: learned at or after its deadline
-  Awaited --> InTime: commit known before the deadline
+  Awaited --> InTime: committed in the own log before the deadline
   Awaited --> Unresolved: deadline passed
 ```
 
-A commit learned from a report counts for the entries that report lists
-while its commit index covers them, so a follower the leader never
-reaches learns commits from the other followers. A report lists only
-what the sender's log holds: entries the log drops for a new leader's
-are no longer listed. Committing an entry, with an apply point or
-without, drops every other entry known at its index.
+An entry is held in time only once this voter's own log committed it,
+since the reducer applies nothing else. A report makes an entry it lists
+known, and never committed: a voter whose log falls behind while reports
+still arrive holds each such entry unresolved from its deadline until the
+leader decides it, and withholds the ticks from its apply point on that
+no other voter degrades alike. A report lists only what the sender's log
+holds: entries the log drops for a new leader's are no longer listed.
+Committing an entry, with an apply point or without, drops every other
+entry known at its index.
 `unresolved_through(t)` says whether ticks up to t hold an unresolved
 entry, or reach the `unlisted_min` of a voter not held silent.
 
@@ -147,9 +150,7 @@ change, in apply point and then index, under the new values. The change
 itself is held in time only by the earlier of its deadlines under the
 values before it and after it, whichever way it moves them: judged under
 the later one, a voter learning it between the two could take it after
-reducing a tick at its apply point without it. A commit learned from a
-listing before the voter stores the change is judged again once it
-does.
+reducing a tick at its apply point without it.
 
 A change held unresolved stands once the leader decides it. The voter
 then takes it from its apply point on, so no voter keeps the old values

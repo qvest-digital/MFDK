@@ -349,3 +349,25 @@ fn a_witness_counts_in_the_fence_of_two_engines() {
         );
     }
 }
+
+// 1 takes no append from before the entry is stamped until past the ticks
+// it applies to, while 0 and 2 commit it and report it committed to 1
+// well before its deadline. 1's log never committed it, so its reducer
+// leaves it out: 1 withholds those ticks.
+#[test]
+fn a_commit_known_from_reports_alone_is_never_held_in_time() {
+    let mut case = Case::new(5);
+    case.offsets = vec![0; 3];
+    case.every = 10_000 * MS;
+    case.stamps = vec![(1_000, 1_100)];
+    case.stalls = vec![Stall {
+        voter: 1,
+        part: Part::Control,
+        at_ms: 990,
+        len: 210 * MS,
+    }];
+    case.run_ms = 1_400;
+    let o = safe(&case);
+    assert_eq!(o.explicit[1][0], Some(Held::Unresolved), "{o:?}");
+    assert!(o.committed_by[1] < o.committed_by[2], "{o:?}");
+}

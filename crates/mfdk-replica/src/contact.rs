@@ -89,9 +89,11 @@ impl Timing {
 /// on its own clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
-    /// Known, its commit not yet, its deadline not yet passed.
+    /// Known, not committed here yet, its deadline not yet passed.
     Awaited,
-    /// Its commit was known before its deadline.
+    /// This replica's own log committed it before its deadline. A commit
+    /// known from a peer's report alone does not count: the reducer applies
+    /// what its own log committed.
     InTime,
     /// Its deadline passed first, or it was first learned at or after it.
     Unresolved,
@@ -108,7 +110,7 @@ pub struct Known {
     pub stored: bool,
     /// The timing the entry changes to, from its apply point.
     pub raise: Option<Timing>,
-    /// When this replica first knew its commit, on its own clock; its
+    /// When this replica's log committed it, on its own clock; its
     /// slack was queued for the reports then.
     pub committed_ns: Option<u64>,
     /// Whether it was restored at a restart with its apply point passed:
@@ -1758,16 +1760,8 @@ impl Contact {
     ) {
         self.expire(now);
         let i = self.learn(log_id, apply_ns, now);
-        let k = &mut self.known[i];
-        k.stored = true;
-        k.raise = raise;
-        // A commit known from a listing before the entry was stored was
-        // judged without its change; under the earlier deadline it may be
-        // late.
-        let k = *k;
-        if k.held == Held::InTime && k.committed_ns.is_some_and(|at| at >= self.deadline(&k)) {
-            self.known[i].held = Held::Unresolved;
-        }
+        self.known[i].stored = true;
+        self.known[i].raise = raise;
         self.take_raise(log_id);
     }
 
@@ -2161,10 +2155,7 @@ impl Contact {
             if !known && own.is_some_and(|c| l.log_id.index <= c) {
                 continue;
             }
-            let i = self.learn(l.log_id, l.apply_ns, now);
-            if report.committed.is_some_and(|c| c.index >= l.log_id.index) {
-                self.committed_at(i, now);
-            }
+            self.learn(l.log_id, l.apply_ns, now);
         }
         self.compare_awaited();
     }

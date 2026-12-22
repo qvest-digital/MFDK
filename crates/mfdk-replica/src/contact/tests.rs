@@ -738,40 +738,30 @@ fn a_report_folded_after_it_arrived_is_judged_at_its_arrival() {
     assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
 }
 
+// The leader never reaches 1. 2 lists the entry and reports it committed
+// before the deadline, but 1's reducer applies only what its own log
+// committed.
 #[test]
-fn a_commit_learned_only_from_the_other_follower_counts_by_the_deadline() {
-    // The leader never reaches 1; 2 lists the entry and knows it
-    // committed.
-    let mut early = Contact::new(1, Role::Engine, T);
+fn a_commit_learned_only_from_the_other_follower_leaves_the_entry_unresolved() {
+    let mut c = Contact::new(1, Role::Engine, T);
     let listing = report(2, 1, &[(id(1, 5), A)], Some(id(1, 6)));
-    early.fold(&listing, DEADLINE - 1, DEADLINE - 1);
-    assert_eq!(held(&early, id(1, 5)), Some(Held::InTime));
-
-    // Listed in time, its commit learned from 2 only after the deadline.
-    let mut late = Contact::new(1, Role::Engine, T);
-    late.fold(
-        &report(2, 1, &[(id(1, 5), A)], Some(id(1, 4))),
-        10 * MS,
-        10 * MS,
-    );
-    assert_eq!(held(&late, id(1, 5)), Some(Held::Awaited));
-    late.fold(
-        &report(2, 2, &[(id(1, 5), A)], Some(id(1, 5))),
-        DEADLINE,
-        DEADLINE,
-    );
-    assert_eq!(held(&late, id(1, 5)), Some(Held::Unresolved));
+    c.fold(&listing, DEADLINE - 1, DEADLINE - 1);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+    c.period(DEADLINE, |_, _| {});
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    assert_ne!(c.unresolved_digest(A, DEADLINE), 0);
+    // Its own log's commit in time counts, also after the listing.
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.fold(&listing, 10 * MS, 10 * MS);
+    c.committed(id(1, 5), A, None, DEADLINE - 1);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
 }
 
 #[test]
 fn the_committed_entry_at_an_index_drops_the_others() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.stored(id(1, 5), A, None, 10 * MS);
-    c.fold(
-        &report(2, 1, &[(id(2, 5), A + MS)], Some(id(2, 5))),
-        20 * MS,
-        20 * MS,
-    );
+    c.committed(id(2, 5), A + MS, None, 20 * MS);
     assert_eq!(held(&c, id(1, 5)), None, "overwritten, never committed");
     assert_eq!(held(&c, id(2, 5)), Some(Held::InTime));
     // A commit with no apply point drops them too.
@@ -977,17 +967,10 @@ fn each_entry_reports_its_slack_once_when_its_commit_is_known() {
     let mut c = mesh(2).remove(0);
     c.stored(id(1, 5), A, None, 10 * MS);
     c.committed(id(1, 5), A, None, DEADLINE - 3 * MS);
-    // Late: learned committed 2 ms past its deadline.
-    c.fold(
-        &report(2, 1, &[(id(1, 6), A)], Some(id(1, 6))),
-        DEADLINE + 2 * MS,
-        DEADLINE + 2 * MS,
-    );
-    c.fold(
-        &report(2, 2, &[(id(1, 6), A)], Some(id(1, 6))),
-        DEADLINE + 3 * MS,
-        DEADLINE + 3 * MS,
-    );
+    // Late: committed 2 ms past its deadline, and reported so by 2 before.
+    let listing = report(2, 1, &[(id(1, 6), A)], Some(id(1, 6)));
+    c.fold(&listing, DEADLINE - MS, DEADLINE - MS);
+    c.committed(id(1, 6), A, None, DEADLINE + 2 * MS);
     let mut sent = None;
     c.period(DEADLINE + 4 * MS, |_, r| sent = Some(r.slack.clone()));
     let slack: std::vec::Vec<_> = sent
@@ -1067,21 +1050,6 @@ fn a_change_of_timing_is_held_by_the_earlier_of_its_deadlines() {
             assert_eq!(c.timing(A).w, w, "{from:?} {at}");
         }
     }
-}
-
-// A change's commit learned from a peer's listing before this voter
-// stores it is judged without the change; once stored, a commit known
-// between its two deadlines, 77 ms, is late and the change not taken.
-#[test]
-fn a_change_listed_before_it_is_stored_is_judged_again_by_the_earlier_deadline() {
-    let raised = Timing { w: 12 * MS, ..T };
-    let mut c = Contact::new(1, Role::Engine, T);
-    let listing = report(2, 1, &[(id(1, 7), A)], Some(id(1, 7)));
-    c.fold(&listing, 77 * MS, 77 * MS);
-    assert_eq!(held(&c, id(1, 7)), Some(Held::InTime));
-    c.stored(id(1, 7), A, Some(raised), 78 * MS);
-    assert_eq!(held(&c, id(1, 7)), Some(Held::Unresolved));
-    assert_eq!(c.timing(A).w, T.w);
 }
 
 /// The committed entry at `index` that decides the entry at `of`, with no

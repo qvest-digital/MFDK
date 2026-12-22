@@ -15,7 +15,7 @@ use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, defaults, derives, enable,
     entry, timeline,
 };
-use common::{MS, STUCK, Set, TIMING, fences, formed};
+use common::{MS, STUCK, Set, TIMING, all_commit, decide_from, fences, formed};
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
 use mfdk_describe::tick::Outcome;
@@ -754,6 +754,78 @@ fn a_committed_command_reaches_every_engines_params_at_its_apply_point() {
                 assert_eq!(params, if k < apply { 0 } else { 9 }, "engine {e} tick {k}");
             }
         }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// One engine's log applies a command only after its apply deadline, while
+// its peers' reports list the entry and its commit before that. Its
+// reducer leaves the command out, so the engine never commits the tick
+// the others commit with it.
+#[test]
+fn an_engine_whose_log_stalls_never_commits_a_tick_without_a_command_its_peers_applied() {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    let stalled = (leader + 1) % 3;
+    let mut lanes = fences(&replicas);
+    all_commit(&mut lanes, 0);
+    write(&runtime, &replicas[leader], &enable());
+    let now = tai_now();
+    let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
+    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(k))]);
+    let r = &replicas[stalled];
+    wait("the stalled engine applied the log so far", || {
+        let newest = replicas[leader].exchange.with(|c, _| c.last_committed());
+        r.exchange.with(|c, _| c.last_committed()) == newest
+    });
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        // The apply of the log waits for this lock; reports do not.
+        let log = r.commands.timeline().lock().unwrap();
+        let index = write(&runtime, &replicas[leader], &set_9);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, k, &stop)).collect();
+        wait("a peer lists the entry as committed", || {
+            let listed = |c: &mfdk_replica::contact::Contact| {
+                c.known().iter().any(|k| k.log_id.index == index)
+                    && c.known_commit().is_some_and(|c| c.index >= index)
+            };
+            r.exchange.with(|c, now| {
+                assert!(now < t(k) - TIMING.guard(), "listed before the deadline");
+                listed(c)
+            })
+        });
+        // Past the reducer's read of the tick.
+        wait("the reducer read the tick", || {
+            tai_now() > t(k) - W_ARM_NS + 100 * MS
+        });
+        assert!(
+            r.exchange
+                .with(|c, _| c.last_committed().unwrap().index < index)
+        );
+        drop(log);
+        let params: Vec<u64> = (takers.iter_mut())
+            .map(|rx| {
+                loop {
+                    if let Take::Params(p) = rx.take(k) {
+                        break *p;
+                    }
+                    assert!(tai_now() < t(k) + 10_000 * MS, "tick {k} not covered");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+            .collect();
+        let mut without = [9; 3];
+        without[stalled] = 0;
+        assert_eq!(params, without);
+        let (committed, _) = decide_from(&mut lanes, k, t(k), [0; 3], [9; 3]);
+        assert!(
+            !committed[stalled],
+            "committed {committed:?} with {params:?}"
+        );
+        assert!(committed[leader], "{committed:?}");
     });
     for r in replicas {
         r.stop();
