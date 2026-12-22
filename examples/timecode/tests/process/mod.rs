@@ -563,6 +563,7 @@ impl Set {
                 1,
                 "{voters:?}"
             );
+            assert!(voters.iter().all(|v| v["clockOut"] == false), "{voters:?}");
             let ids: Vec<&serde_json::Value> = voters.iter().map(|v| &v["id"]).collect();
             let configuration =
                 serde_json::json!({"halves": [ids], "learners": [], "committed": true});

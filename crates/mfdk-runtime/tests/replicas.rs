@@ -2942,6 +2942,49 @@ fn a_step_past_g_fences_the_ticks_while_it_lasts() {
     }
 }
 
+// The leader's turns judge a replica whose clock is 3 s off, past g of 1 s,
+// out on every replica, in the state and in the contact core, and clear it
+// once the clock is back.
+#[test]
+fn the_leader_judges_a_replica_s_clock_out_and_clears_it() {
+    static AHEAD: AtomicI64 = AtomicI64::new(3_000 * MS as i64);
+    fn ahead() -> u64 {
+        tai_now().saturating_add_signed(AHEAD.load(Ordering::Relaxed))
+    }
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3)
+        .map(|k| match k {
+            2 => set.engine_on(k, [7; 32], ahead),
+            _ => set.engine(k, [7; 32]),
+        })
+        .map(Result::unwrap)
+        .collect();
+    formed(&replicas, &set.ids());
+    let off = replicas[2].id;
+    leading(&replicas, || {
+        for out in [true, false] {
+            let deadline = Instant::now() + STUCK;
+            let judged = |r: &Replica| {
+                let state = r.commands.timeline().lock().unwrap();
+                let held = state.observed().clock_out.contains(&off);
+                drop(state);
+                let seen = r.exchange.with(|c, now| c.candidates(now));
+                let excluded = seen.iter().any(|c| c.id == off && c.excluded);
+                (held, excluded) == (out, out)
+            };
+            while !replicas.iter().all(judged) {
+                assert!(Instant::now() < deadline, "not judged out {out}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            AHEAD.store(0, Ordering::Relaxed);
+            replicas[2].exchange.with(|c, now| c.clock_step(now));
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
 // A replica that started with a fault record clears it once a tick at or
 // after the recorded fault ran `process`: its state moved past the fault.
 // Replica 0's state is not the one its record names, so it runs on and

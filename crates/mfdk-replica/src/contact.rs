@@ -1346,6 +1346,32 @@ impl Contact {
         Some((best.offset, best.rtt / 2))
     }
 
+    /// The offset of each voter's clock against this voter's and the most
+    /// it may be wrong by ([`Contact::clock_offset`]), for the leader's
+    /// clock verdicts: this voter's own, and that of each voter it does not
+    /// hold silent and has a full window of exchanges with.
+    pub(crate) fn clock_offsets(&self, now: u64) -> std::vec::Vec<(NodeId, i64, u64)> {
+        let measured = |v: NodeId| match v == self.me {
+            true => Some((v, 0, 0)),
+            false => {
+                let full = !self.silent(v, now) && self.peer(v)?.exchanges.is_full();
+                let (offset, delay) = self.clock_offset(v).filter(|_| full)?;
+                Some((v, offset, delay))
+            }
+        };
+        self.voters().into_iter().filter_map(measured).collect()
+    }
+
+    /// Whether a committed clock verdict judges `voter` out.
+    pub fn clock_out(&self, voter: NodeId) -> bool {
+        self.clock_out.contains(&voter)
+    }
+
+    /// The sets of voters of the newest configuration, two for a joint one.
+    pub(crate) fn voter_sets(&self) -> &[Fixed<NodeId, { crate::report::MEMBERS }>] {
+        &self.config.sets
+    }
+
     /// Whether `peer`'s clock lies within g of this voter's: the estimate
     /// plus its one-way delay within g, so that two voters within g of a
     /// third are within 2g of each other whatever the estimate's error.
@@ -1899,8 +1925,7 @@ impl Contact {
     /// The clock verdicts replace those it held, since the snapshot may
     /// cover the entry that cleared one. The state applies a verdict before
     /// this voter follows its commit, so `observed`, read once the snapshot
-    /// is in place, lacks none this voter saw. A witness's state holds no
-    /// verdict, and no witness reads one.
+    /// is in place, lacks none this voter saw.
     pub fn restore(&mut self, observed: &crate::observe::Observed) {
         if let Some((_, _, start)) = observed.restarted {
             self.raise_floor(start);

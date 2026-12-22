@@ -78,6 +78,7 @@ pub mod events {
     pub const OUTPUT_WRITE_FAILED: Event = event("output.write_failed", Warn);
     pub const TICK_GAP: Event = event("tick.gap", Warn);
     pub const CLOCK_STEPPED: Event = event("clock.stepped", Warn);
+    pub const CLOCK_VERDICT: Event = event("clock.verdict", Warn);
     pub const VERIFIER_BEHIND: Event = event("verifier.behind", Warn);
     pub const VERIFIER_UNOPENED: Event = event("verifier.unopened", Warn);
     pub const ARRIVALS_FAILED: Event = event("arrivals.failed", Warn);
@@ -156,6 +157,7 @@ pub mod events {
         OUTPUT_WRITE_FAILED,
         TICK_GAP,
         CLOCK_STEPPED,
+        CLOCK_VERDICT,
         VERIFIER_BEHIND,
         VERIFIER_UNOPENED,
         ARRIVALS_FAILED,

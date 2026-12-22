@@ -71,6 +71,8 @@ fn sleep_until(tai: u64) {
 
 /// One peer's latest report frame, in or out. A newer one replaces it.
 struct Slot {
+    /// The TAI clock that dates its frames and its breaks.
+    tai: fn() -> u64,
     /// When its last inbound stream ended, on the TAI clock.
     broke_at: AtomicU64,
     /// The peer's slot.
@@ -94,8 +96,9 @@ struct Frame {
 }
 
 impl Slot {
-    fn new(name: &str) -> Arc<Slot> {
+    fn new(name: &str, tai: fn() -> u64) -> Arc<Slot> {
         Arc::new(Slot {
+            tai,
             broke_at: AtomicU64::new(0),
             name: name.to_owned(),
             peer: AtomicU64::new(0),
@@ -248,8 +251,7 @@ impl Exchange {
     }
 
     /// As [`Exchange::start`], on the TAI clock `tai` in place of
-    /// [`tai_now`]: a test steps it. The contact thread still sleeps on the
-    /// kernel's.
+    /// [`tai_now`]: a test steps it or sets it off the kernel's.
     #[doc(hidden)]
     pub fn start_on(
         tai: fn() -> u64,
@@ -261,8 +263,8 @@ impl Exchange {
         endpoint: Endpoint,
     ) -> io::Result<Exchange> {
         let w = contact.timing(tai()).w;
-        let inboxes: Arc<Vec<_>> = Arc::new(peers.iter().map(|p| Slot::new(&p.0)).collect());
-        let outboxes: Vec<_> = peers.iter().map(|p| Slot::new(&p.0)).collect();
+        let inboxes: Arc<Vec<_>> = Arc::new(peers.iter().map(|p| Slot::new(&p.0, tai)).collect());
+        let outboxes: Vec<_> = peers.iter().map(|p| Slot::new(&p.0, tai)).collect();
         let boxes = inboxes.iter().chain(&outboxes).cloned().collect();
         let shared = Arc::new(Shared {
             contact: Mutex::new(contact),
@@ -497,7 +499,8 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let mut periods = 0;
     let mut next = (shared.tai)().next_multiple_of(PERIOD);
     while !shared.stop.load(Ordering::Relaxed) {
-        sleep_until(next);
+        // `next` is on the exchange's clock, the sleep on the kernel's.
+        sleep_until(tai_now() + next.saturating_sub((shared.tai)()));
         let mut contact = lock(&shared.contact);
         newest_config(raft, &mut seen, &mut contact);
         let heard = peer_ids(inboxes, outboxes);
@@ -655,7 +658,7 @@ struct Broke<'a>(&'a Slot);
 
 impl Drop for Broke<'_> {
     fn drop(&mut self) {
-        self.0.broke_at.fetch_max(tai_now(), Ordering::AcqRel);
+        self.0.broke_at.fetch_max((self.0.tai)(), Ordering::AcqRel);
     }
 }
 
@@ -709,7 +712,7 @@ async fn read_reports(
         if len == HEADER {
             endpoint.epochs().note(from, epoch);
         } else if endpoint.epochs().admit(Kind::Report, from, epoch)? {
-            slot.put(&buf[..len], tai_now(), from);
+            slot.put(&buf[..len], (slot.tai)(), from);
         }
     }
 }
@@ -818,6 +821,16 @@ mod tests {
         m: 0,
         cap: 80 * MS,
     };
+
+    // A break is dated on the clock that dates the reports, not on the
+    // kernel's: on a clock behind it, every later report would count as
+    // from before the break.
+    #[test]
+    fn a_break_is_dated_on_the_exchange_s_clock() {
+        let slot = Slot::new("peer", || 5);
+        drop(Broke(&slot));
+        assert_eq!(slot.broke_at.load(Ordering::Acquire), 5);
+    }
 
     fn id(index: u64) -> LogId<NodeId> {
         LogId::new(CommittedLeaderId::new(1, 1), index)

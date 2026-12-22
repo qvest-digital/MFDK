@@ -19,9 +19,10 @@ flowchart LR
 ## Its state and snapshot
 
 The witness applies every committed entry and keeps only the timing in
-force (M, w, g and D), from the log's timing entries or from an engine
-leader's snapshot. Its snapshot holds the last applied log id, the
-membership and that timing: metadata only, which lets openraft purge its
+force (M, w, g and D) and the voters judged out by
+[clock verdicts](verification.md#clock-verdicts), from the log's entries
+or from an engine leader's snapshot. Its snapshot holds the last applied
+log id, the membership and those two: metadata only, which lets openraft purge its
 log. Its network declines every snapshot send, so no engine is sent it;
 an engine below the witness's log start waits for an engine leader.
 
@@ -35,9 +36,9 @@ snapshot carried. A snapshot it cannot read is refused, exit 78.
 ```text
 engine snapshot: format | config hash | admission | pending | boundary |
                  function state (dropped) | last applied | restamps |
-                 fault Voids | diverged | observed
-                                              |
-witness store:   log id, membership, timing <-+
+                 fault Voids | diverged | observed -----------+
+                                                              |
+witness store:   log id, membership, timing, clock verdicts <-+
 ```
 
 ## Store bound, log cap and purge
@@ -95,7 +96,9 @@ wire version.
 ## Leading and handing over
 
 The witness stays electable, since it can hold a newer log than a
-surviving engine. Once an engine voter in contact matches its last log
+surviving engine. While it leads it stamps no apply point; the one entry
+its rules append is a [clock verdict](verification.md#clock-verdicts).
+Once an engine voter in contact matches its last log
 index it appends nothing and turns its heartbeats off, so that engine
 wins the next election; see [Departures](departures.md). At the
 departure gate a witness's roll passes before an engine's.

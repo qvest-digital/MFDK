@@ -1146,9 +1146,261 @@ fn skewed(cs: &mut [Contact], offsets: &[i64], from: u64, to: u64, delay: u64) {
             c.period(local(i, t), |to, r| sent.push((to as usize - 1, r.clone())));
         }
         for (to, r) in sent {
-            let at = local(to, t + delay);
-            cs[to].fold(&r, at, at);
+            // One without an offset is down.
+            if to < offsets.len() {
+                let at = local(to, t + delay);
+                cs[to].fold(&r, at, at);
+            }
         }
+    }
+}
+
+/// A set whose clocks are skewed and the leader that judges them, each
+/// entry it makes committed at once unless `lost`.
+struct Judged {
+    cs: std::vec::Vec<Contact>,
+    judge: crate::observe::ClockJudge,
+    out: std::collections::BTreeSet<NodeId>,
+    now: u64,
+    delay: u64,
+    lost: bool,
+}
+
+impl Judged {
+    fn new(voters: u64) -> Judged {
+        Judged {
+            cs: mesh(voters),
+            judge: Default::default(),
+            out: Default::default(),
+            now: START,
+            delay: 100_000,
+            lost: false,
+        }
+    }
+
+    /// Runs `ms` with voter i's clock `offsets[i]` off and voter `leader`
+    /// taking a turn each 100 ms, and returns the verdicts, as the time
+    /// into the run in ms, the voter and whether it is out. Never may the
+    /// voters judged out leave the others without a strict majority.
+    fn run(
+        &mut self,
+        leader: usize,
+        offsets: &[i64],
+        ms: u64,
+    ) -> std::vec::Vec<(u64, NodeId, bool)> {
+        let (from, mut told) = (self.now, std::vec::Vec::new());
+        while self.now < from + ms * MS {
+            let to = self.now + 100 * MS;
+            skewed(
+                &mut self.cs[..offsets.len()],
+                offsets,
+                self.now,
+                to,
+                self.delay,
+            );
+            self.now = to;
+            let own = to.checked_add_signed(offsets[leader]).unwrap();
+            for e in self.judge.turn(&self.cs[leader], &self.out, own) {
+                let crate::entry::Body::ClockVerdict { voter, out } = e.body else {
+                    panic!("{e:?}");
+                };
+                told.push(((to - from) / MS, voter, out));
+                match out {
+                    _ if self.lost => false,
+                    true => self.out.insert(voter),
+                    false => self.out.remove(&voter),
+                };
+            }
+            assert!(self.lost || 2 * self.out.len() < self.cs.len());
+        }
+        told
+    }
+}
+
+const OFF: i64 = 20 * MS as i64;
+
+// Voter 3's clock is 20 ms off, past g of 6 ms. Whoever leads, an engine,
+// a witness or voter 3 itself, judges it out once that held for 1 s from
+// the first full window of exchanges, once, and clears it once back
+// within g for as long.
+#[test]
+fn the_leader_judges_a_clock_out_and_clears_it_once() {
+    for (leader, role) in [(0, Role::Engine), (0, Role::Witness), (2, Role::Engine)] {
+        let mut s = Judged::new(3);
+        s.cs[leader].own.role = role;
+        assert_eq!(s.run(leader, &[0, 0, OFF], 5_000), [(1_200, 3, true)]);
+        // Its step back drops the exchanges, so a new window fills first.
+        s.cs[2].clock_step(s.now);
+        let cleared = s.run(leader, &[0; 3], 5_000);
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!((cleared[0].1, cleared[0].2), (3, false));
+        assert!(cleared[0].0 >= 1_200, "{cleared:?}");
+    }
+}
+
+// The leader tells each verdict once, when its state shows it, with the
+// clock it judged; one not committed yet is not told.
+#[test]
+fn a_committed_verdict_is_told_once_with_its_clock() {
+    let mut s = Judged::new(3);
+    let (none, out) = (Default::default(), [3].into());
+    assert_eq!(s.run(0, &[0, 0, OFF], 1_200), [(1_200, 3, true)]);
+    assert_eq!(s.judge.committed(&s.cs[0], &none), []);
+    let clock = |out, offset| crate::observe::Clock {
+        out,
+        offset,
+        bound: T.g,
+    };
+    let told = s.judge.committed(&s.cs[0], &out);
+    assert_eq!(told, [(3, true, Some(clock(true, OFF)))]);
+    assert_eq!(s.judge.committed(&s.cs[0], &out), []);
+    s.cs[2].clock_step(s.now);
+    assert_eq!(s.run(0, &[0; 3], 1_200), [(1_200, 3, false)]);
+    let told = s.judge.committed(&s.cs[0], &none);
+    assert_eq!(told, [(3, false, Some(clock(false, 0)))]);
+}
+
+// A verdict that does not commit is entered again a hold later, not at
+// each turn.
+#[test]
+fn a_verdict_not_committed_is_entered_again_each_hold() {
+    let mut s = Judged::new(3);
+    s.lost = true;
+    let told = s.run(0, &[0, 0, OFF], 3_500);
+    assert_eq!(told, [1_200, 2_200, 3_200].map(|at| (at, 3, true)));
+}
+
+// A clock that swings 50 us about g, less than the exchange's delay, is
+// neither judged out nor, once out, cleared; one that is past g for less
+// than the hold at a time is not judged out either.
+#[test]
+fn a_clock_at_the_threshold_does_not_flap() {
+    let g = T.g as i64;
+    for out in [false, true] {
+        let mut s = Judged::new(3);
+        s.out = out.then_some(3).into_iter().collect();
+        for i in 0..40 {
+            let off = g + [-50_000, 50_000][i % 2];
+            assert_eq!(s.run(0, &[0, 0, off], 100), [], "out {out}");
+        }
+    }
+    let mut s = Judged::new(3);
+    for i in 0..10 {
+        assert_eq!(s.run(0, &[0, 0, [OFF, 0][i % 2]], 800), []);
+    }
+}
+
+// No verdict without a strict majority that agrees: two voters apart,
+// three voters each off the others, and one of three silent. The off
+// clock is then unverified by its own check.
+#[test]
+fn no_clock_is_judged_without_a_majority_that_agrees() {
+    assert_eq!(Judged::new(2).run(0, &[0, OFF], 3_000), []);
+    assert_eq!(Judged::new(3).run(0, &[0, OFF, -OFF], 3_000), []);
+    assert_eq!(Judged::new(3).run(0, &[0, OFF], 3_000), []);
+}
+
+// Two of five go out, a minority. When a third joins them, those three
+// are the majority: the two are cleared first and only then the other two
+// judged out, so a majority is in at every step (asserted in `run`).
+#[test]
+fn a_majority_is_never_judged_out() {
+    let mut s = Judged::new(5);
+    let told = s.run(0, &[0, 0, 0, OFF, OFF], 3_000);
+    assert_eq!(told, [(1_200, 4, true), (1_200, 5, true)]);
+    let told = s.run(0, &[0, 0, OFF, OFF, OFF], 6_000);
+    let voters: std::vec::Vec<_> = told.iter().map(|t| (t.1, t.2)).collect();
+    assert_eq!(voters, [(4, false), (5, false), (1, true), (2, true)]);
+}
+
+// Verdicts on 4 and 5 do not commit yet while 3 joins them and the three
+// become the majority. The two may still commit, so 1 and 2 are not judged
+// out beside them.
+#[test]
+fn verdicts_not_committed_yet_count_towards_the_minority() {
+    let mut s = Judged::new(5);
+    s.lost = true;
+    let told = s.run(0, &[0, 0, 0, OFF, OFF], 1_500);
+    assert_eq!(told, [(1_200, 4, true), (1_200, 5, true)]);
+    assert_eq!(s.run(0, &[0, 0, OFF, OFF, OFF], 5_000), []);
+}
+
+// A voter judged out that goes silent is not measured: its verdict stands,
+// and a cause held before a gap in the turns counts for nothing after it.
+#[test]
+fn silence_neither_judges_nor_clears() {
+    let mut s = Judged::new(3);
+    assert_eq!(s.run(0, &[0, 0, OFF], 900), []);
+    s.now += 2_000 * MS;
+    let told = s.run(0, &[0, 0, OFF], 3_000);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].0 >= 1_000, "{told:?}");
+    assert_eq!(s.run(0, &[0, 0], 5_000), []);
+    assert_eq!(s.out, [3].into());
+}
+
+// Voter 3 falls silent before its cause held: the window it left behind
+// neither judges it out nor clears it, and back again, its cause counts
+// from then on.
+#[test]
+fn a_silent_voter_is_not_measured_by_the_window_it_left() {
+    for (out, off) in [(false, OFF), (true, 0)] {
+        let mut s = Judged::new(3);
+        s.out = out.then_some(3).into_iter().collect();
+        assert_eq!(s.run(0, &[0, 0, off], 800), []);
+        assert_eq!(s.run(0, &[0, 0], 3_000), [], "out {out}");
+        let told = s.run(0, &[0, 0, off], 2_000);
+        assert_eq!(told, [(1_100, 3, !out)], "out {out}");
+    }
+}
+
+// Two engines and a witness at g 1 ms: engine 1 is judged out, engine 3 is
+// lost and the witness, 2, leads, 0.9 ms one way from engine 1. Its clock
+// back, engine 1 verifies itself, so the verdict ends and a naming may name
+// it, though the delay counted twice is past g.
+#[test]
+fn a_sole_engine_that_verifies_itself_is_cleared() {
+    let timing = Timing { g: MS, ..T };
+    let mut s = Judged::new(3);
+    let roles = [Role::Engine, Role::Witness, Role::Engine];
+    for (c, (id, role)) in s.cs.iter_mut().zip((1..).zip(roles)) {
+        *c = Contact::new(id, role, timing);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+    }
+    s.delay = 900_000;
+    assert_eq!(s.run(1, &[OFF, 0, 0], 2_000), [(1_200, 1, true)]);
+    s.cs[0].clock_step(s.now);
+    assert_eq!(s.run(1, &[0, 0], 3_000), [(1_200, 1, false)]);
+    assert!(s.cs[0].clock_verified(s.now));
+}
+
+// A new leader reads the verdicts from its state: it repeats none, holds a
+// cause from its own first turn, and clears what the last one judged.
+#[test]
+fn a_new_leader_takes_the_verdicts_over() {
+    let mut s = Judged::new(3);
+    assert_eq!(s.run(0, &[0, 0, OFF], 2_000).len(), 1);
+    s.judge = Default::default();
+    assert_eq!(s.run(1, &[0, 0, OFF], 3_000), []);
+    s.cs[2].clock_step(s.now);
+    let told = s.run(1, &[0; 3], 5_000);
+    assert_eq!((told.len(), told[0].1, told[0].2), (1, 3, false));
+}
+
+// A voter that left the configuration is cleared, unheard as it is, and so
+// is one the others no longer outnumber, however far off its clock is.
+#[test]
+fn a_verdict_ends_with_its_voter_or_its_majority() {
+    for (left, voters) in [([1, 2], [0, 0]), ([1, 3], [0, OFF])] {
+        let mut s = Judged::new(3);
+        assert_eq!(s.run(0, &[0, 0, OFF], 2_000).len(), 1);
+        s.lost = true;
+        s.cs[0].set_config(config(&[&left]), &[]);
+        let offsets = [0, 0, voters[1]];
+        let told = s.run(0, &offsets, 1_500);
+        assert_eq!(told, [(1_100, 3, false)], "{left:?}");
+        s.out.clear();
+        assert_eq!(s.run(0, &offsets, 3_000), [], "{left:?}");
     }
 }
 

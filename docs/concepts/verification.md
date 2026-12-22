@@ -36,7 +36,7 @@ not hold silent. Two voters within g of a third are within 2g of each
 other, the bound the fence holds to. A tick decided while the clock is
 not verified is withheld, and the voter withdraws. The report carries
 the result, and E counts a peer's processed end only while the peer
-reports its clock verified.
+reports its clock verified and is not [judged out](#clock-verdicts).
 
 ### Steps
 
@@ -90,9 +90,50 @@ singleton resumes at the newest due tick ([scheduler](scheduler.md)).
 
 ### Clock verdicts
 
-The leader compares every voter's offset with the median. One that lies
-off by more than `max(g, 4 MAD)` is judged out by a `ClockVerdict` and
-leaves E; it is cleared once back within g of the median.
+The leader, an engine or a witness, judges every voter's clock, its own
+and the witness's included, and enters what it finds as a `ClockVerdict`
+(`observe::ClockJudge`). It measures each against its own clock by the
+exchanges above; a voter it holds silent, or with fewer than 64
+exchanges since a clock step on either side, is not measured.
+
+```mermaid
+stateDiagram-v2
+    [*] --> counted
+    counted --> out: off the median by more than max(g, 4 MAD)
+    out --> counted: within g of the median, or its ground is gone
+```
+
+A clock is off only if it is so wherever within its one-way delay each
+offset lies, the median's included, so a delay alone judges none out.
+With delays above about g/2 to most voters none may be judged at all;
+each voter's own check still runs. A clock is within g by the rule of
+that check: its distance from the median plus its own one-way delay is
+at most g, whatever the others' delays. So a lone engine beside the
+witness is cleared once it verifies itself, however late the other
+engine returns. Between the two bounds nothing is entered. A cause also has to hold for
+1 s, over which the leader takes its turns without a gap of 1 s; a new
+leader starts that count again.
+
+- **Out**: only while the voters measured within g of the median and not
+  judged out are a strict majority of every set of the configuration. So
+  a verdict never takes a majority out, two voters never judge each
+  other, and at two engines and a witness one voter at most is out.
+- **Cleared**: once the voter is within g of the median with a strict
+  majority; once the configuration no longer names it; or once the voters
+  not judged out are no strict majority any more, as after others left.
+- A voter judged out that is not measured stays out.
+
+The leader reads the committed verdicts from its state, so it repeats
+none, and enters one that did not commit again after another 1 s; until
+it commits, its voter counts as out for the majority above. While a
+voter is judged out its processed end does not count in another voter's
+E, and a naming the leader enters leaves it out. The leader's own
+processed end always counts in its own E. A verdict changes no vote and
+withholds no tick; the voter's own check of its clock does that.
+
+The leader logs each verdict it sees committed as `clock.verdict`, and
+`/replicas` gives the voters judged out as `clockOut`
+([observability](../reference/observability.md)).
 
 ## Unit hashes
 

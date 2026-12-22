@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
-use crate::contact::Timing;
-use crate::entry::{Body, Is12, Verdict, size};
+use crate::contact::{Contact, Timing};
+use crate::entry::{Body, Entry, Is12, Verdict, size};
 use crate::report::InputRecord;
 
 const MS: u64 = 1_000_000;
@@ -455,34 +455,177 @@ pub fn readable_history(grain_count: u64, tau: u64) -> u64 {
     grain_count.saturating_sub(1).saturating_mul(tau)
 }
 
-/// The voters whose clock offset lies off the median by more than
-/// `max(g, 4 MAD)`; one already `out` stays out until it is back within
-/// g of the median. `offsets` are each voter's, against any one clock.
-pub fn clock_outliers(
-    offsets: &[(NodeId, i64)],
-    g: u64,
-    out: &BTreeSet<NodeId>,
-) -> BTreeSet<NodeId> {
-    let median = |v: &mut Vec<i128>| {
+/// How long a clock verdict's cause holds before the leader enters it, and
+/// the least time between two entries of one uncommitted verdict.
+pub const CLOCK_HOLD_NS: u64 = 1_000 * MS;
+
+/// A clock as [`judge_clocks`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Clock {
+    pub(crate) out: bool,
+    /// Its offset from the median, and the bound that judged it, in ns.
+    pub(crate) offset: i64,
+    pub(crate) bound: u64,
+}
+
+/// Judges each clock of `offsets`, a voter's offset against any one clock
+/// and the most that offset may be wrong by, its exchange's one-way delay.
+/// One is out when it lies off the median by more than `max(g, 4 MAD)`
+/// wherever within its error each offset lies, so no message delay judges
+/// a clock out. One is in when its distance from the median plus its own
+/// delay is within g, the rule by which a voter verifies its own clock: the
+/// others' delays do not hold a verdict on a clock that verifies itself.
+/// A clock that is neither is left out.
+fn judge_clocks(offsets: &[(NodeId, i64, u64)], g: u64) -> BTreeMap<NodeId, Clock> {
+    let median = |mut v: Vec<i128>| {
         v.sort_unstable();
-        v.get(v.len().saturating_sub(1) / 2).copied()
+        v.get(v.len().saturating_sub(1) / 2).copied().unwrap_or(0)
     };
-    let mut all: Vec<i128> = offsets.iter().map(|(_, o)| i128::from(*o)).collect();
-    let Some(med) = median(&mut all) else {
-        return BTreeSet::new();
-    };
-    let mut dev: Vec<i128> = all.iter().map(|o| (o - med).abs()).collect();
-    let mad = median(&mut dev).unwrap_or(0);
-    let g = i128::from(g);
-    let bound = g.max(4 * mad);
-    offsets
-        .iter()
-        .filter(|(v, o)| {
-            let d = (i128::from(*o) - med).abs();
-            d > bound || (out.contains(v) && d > g)
-        })
-        .map(|(v, _)| *v)
-        .collect()
+    let at = |o: &(NodeId, i64, u64)| i128::from(o.1);
+    let low = |o: &(NodeId, i64, u64)| at(o) - i128::from(o.2);
+    let high = |o: &(NodeId, i64, u64)| at(o) + i128::from(o.2);
+    let middle = median(offsets.iter().map(at).collect());
+    let mad = median(offsets.iter().map(|o| (at(o) - middle).abs()).collect());
+    // The true median lies between the medians of the bounds.
+    let least = median(offsets.iter().map(low).collect());
+    let most = median(offsets.iter().map(high).collect());
+    let (g, far) = (i128::from(g), i128::from(g).max(4 * mad));
+    let judged = offsets.iter().filter_map(|o| {
+        let out = (low(o) - most).max(least - high(o)) > far;
+        let within = (at(o) - middle).abs() + i128::from(o.2) <= g;
+        let offset = at(o) - middle;
+        let clock = Clock {
+            out,
+            offset: offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+            bound: u64::try_from(if out { far } else { g }).unwrap_or(u64::MAX),
+        };
+        (out || within).then_some((o.0, clock))
+    });
+    judged.collect()
+}
+
+/// The leader's clock verdicts, for an engine and a witness that leads
+/// alike.
+#[derive(Clone, Debug, Default)]
+pub struct ClockJudge {
+    /// Per voter, the verdict to enter and since when its cause holds.
+    pending: BTreeMap<NodeId, (bool, u64)>,
+    /// The verdicts it entered that its state does not show yet, with the
+    /// clock it found, none for a voter not measured. One judged out may
+    /// still commit, so its voter does not count as in.
+    entered: BTreeMap<NodeId, (bool, Option<Clock>)>,
+    /// The last turn: after a hold without one, or a step of this voter's
+    /// clock back past it, no cause counts as held.
+    at: u64,
+}
+
+impl ClockJudge {
+    /// The verdicts entered that `out` shows committed since the last call,
+    /// each once, with the clock found for it.
+    pub(crate) fn committed(
+        &mut self,
+        contact: &Contact,
+        out: &BTreeSet<NodeId>,
+    ) -> Vec<(NodeId, bool, Option<Clock>)> {
+        let mut committed = Vec::new();
+        self.entered.retain(|v, (verdict, clock)| {
+            let done = out.contains(v) == *verdict;
+            if done {
+                committed.push((*v, *verdict, *clock));
+            }
+            !done && (contact.member(*v) || !*verdict)
+        });
+        committed
+    }
+
+    /// One turn at `now` of a leader that has committed an entry of its own
+    /// term, `out` the voters its state holds judged out: the
+    /// [`Body::ClockVerdict`] entries to append, each once its cause held
+    /// for [`CLOCK_HOLD_NS`], and again each hold after while it is not
+    /// committed.
+    ///
+    /// A voter is judged out once its clock lies off the median by more
+    /// than `max(g, 4 MAD)`, and only while voters within g of the median
+    /// and not judged out, committed or not, are a strict majority of every
+    /// set of the newest configuration, so a verdict never takes a majority
+    /// out. It is
+    /// cleared once back within g of the median, a strict majority with it,
+    /// once the configuration no longer names it, and once the voters not
+    /// judged out are no strict majority any more. A voter held silent, or
+    /// without a full window of exchanges since the last clock step, is not
+    /// measured, which neither judges nor clears it.
+    pub fn turn(&mut self, contact: &Contact, out: &BTreeSet<NodeId>, now: u64) -> Vec<Entry> {
+        if now < self.at || now - self.at >= CLOCK_HOLD_NS {
+            self.pending.clear();
+        }
+        self.at = now;
+        let sets = contact.voter_sets();
+        if sets.is_empty() {
+            self.pending.clear();
+            return Vec::new();
+        }
+        for (voter, verdict, clock) in self.committed(contact, out) {
+            tell(voter, verdict, clock);
+        }
+        let judged = judge_clocks(&contact.clock_offsets(now), contact.timing(now).g);
+        let majority = |of: &dyn Fn(NodeId) -> bool| {
+            (sets.iter()).all(|s| 2 * s.iter().filter(|&&v| of(v)).count() > s.len())
+        };
+        let within = |v| judged.get(&v).is_some_and(|c| !c.out);
+        let entered = &self.entered;
+        let may_judge = majority(&|v| within(v) && !out.contains(&v) && !entered.contains_key(&v));
+        let may_clear = majority(&within);
+        let outnumbered = !majority(&|v| !out.contains(&v));
+        let wanted = |v: NodeId| match out.contains(&v) {
+            true => (!contact.member(v) || outnumbered || may_clear && within(v)).then_some(false),
+            false => (may_judge && judged.get(&v).is_some_and(|c| c.out)).then_some(true),
+        };
+        let voters: BTreeSet<NodeId> = judged.keys().chain(out).copied().collect();
+        self.pending.retain(|v, _| voters.contains(v));
+        let mut entries = Vec::new();
+        for voter in voters {
+            let Some(verdict) = wanted(voter) else {
+                self.pending.remove(&voter);
+                continue;
+            };
+            let held = self.pending.entry(voter).or_insert((verdict, now));
+            if held.0 != verdict {
+                *held = (verdict, now);
+            }
+            if now.saturating_sub(held.1) >= CLOCK_HOLD_NS {
+                held.1 = now;
+                let clock = judged.get(&voter).copied();
+                self.entered.insert(voter, (verdict, clock));
+                entries.push(Entry {
+                    e_ns: contact.estimate(now).unwrap_or(0),
+                    floor_ns: contact.floor().unwrap_or(0),
+                    body: Body::ClockVerdict {
+                        voter,
+                        out: verdict,
+                    },
+                });
+            }
+        }
+        entries
+    }
+}
+
+/// Logs a clock verdict its leader sees committed.
+fn tell(voter: NodeId, out: bool, clock: Option<Clock>) {
+    let judged = if out { "judged out" } else { "cleared" };
+    let by = clock.map_or("not measured".into(), |c| {
+        format!("{} ns off the median, bound {} ns", c.offset, c.bound)
+    });
+    mfdk_obs::log::log(
+        mfdk_obs::log::events::CLOCK_VERDICT,
+        &format!("voter {voter}: clock {judged}, {by}"),
+        serde_json::json!({
+            "voter": voter.to_string(),
+            "out": out,
+            "offset_ns": clock.map(|c| c.offset),
+            "bound_ns": clock.map(|c| c.bound),
+        }),
+    );
 }
 
 /// An input's committed flow.
@@ -1812,18 +1955,30 @@ mod tests {
         assert_eq!(majority(&[], 0), None);
     }
 
-    // Offsets 0, 1, 2 and 30 ms: median 1, MAD 1, so the bound is 4 MAD,
-    // 4 ms. 30 is out; back at 5 it stays out, past g; at 2 it is in
-    // again.
+    // Offsets 0, 1, 2 and 30 ms at g 3: median 1, MAD 1, so the bound is
+    // 4 MAD, 4 ms. 30 is off; 5 is neither off nor within g; 2 is within.
     #[test]
-    fn a_clock_off_the_median_is_out_until_back_within_g() {
-        let g = 3 * MS;
-        let at = |far: i64| [(1, 0), (2, MS as i64), (3, 2 * MS as i64), (4, far)];
-        let out = clock_outliers(&at(30 * MS as i64), g, &BTreeSet::new());
-        assert_eq!(out, BTreeSet::from([4]));
-        assert_eq!(clock_outliers(&at(5 * MS as i64), g, &out), out);
-        assert!(clock_outliers(&at(5 * MS as i64), g, &BTreeSet::new()).is_empty());
-        assert!(clock_outliers(&at(2 * MS as i64), g, &out).is_empty());
+    fn a_clock_is_off_past_4_mad_and_within_at_g() {
+        let of = |far: i64, delay: u64| {
+            let at = |v, o: i64| (v, o * MS as i64, delay);
+            judge_clocks(&[at(1, 0), at(2, 1), at(3, 2), at(4, far)], 3 * MS)
+        };
+        let far = |o, delay| of(o, delay).get(&4).map(|c| c.out);
+        assert_eq!(of(30, 0).values().filter(|c| c.out).count(), 1);
+        assert_eq!(
+            [30, 5, 2].map(|o| far(o, 0)),
+            [Some(true), None, Some(false)]
+        );
+        // An offset wrong by its delay, and a median wrong by its own, can
+        // each hide a clock that is not off and one that is not within g.
+        assert_eq!([7, 8].map(|o| far(o, MS)), [None, Some(true)]);
+        assert_eq!([2, 4].map(|o| far(o, MS)), [Some(false), None]);
+        // A true clock whose reports take 20 ms one way and none the other.
+        let slow = [(1, 0, 0), (2, 0, 0), (3, 10 * MS as i64, 10 * MS)];
+        assert_eq!(judge_clocks(&slow, 3 * MS).get(&3), None);
+        let found = of(-30, 0)[&4];
+        assert_eq!((found.offset, found.bound), (-30 * MS as i64, 4 * MS));
+        assert!(judge_clocks(&[], 3 * MS).is_empty());
     }
 
     // A group a restart empty formed takes its first timing from the
