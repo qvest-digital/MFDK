@@ -165,7 +165,11 @@ jobs:
             a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process
 
   repository:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -233,6 +237,31 @@ jobs:
               exit 1
             fi
           done
+
+      # A dry run of Renovate over a scaffold with the preset it extends:
+      # one grouped update moves every MFDK pin, commits included. The image
+      # holds Renovate's whole dependency tree, so the run needs no network.
+      # A pull request that touches none of these paths cannot change it.
+      - name: The Renovate preset updates a scaffold
+        if: matrix.runner == 'ubuntu-24.04'
+        env:
+          RENOVATE_IMAGE: ghcr.io/renovatebot/renovate:45.46.0@sha256:744358ea70f9cd1be1ce78703dbbab086c58e87712e8266e08c7a38b00af7626
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base=$(git cat-file -p HEAD | awk '/^parent/{print $2; exit}')
+            git fetch --depth=1 origin "$base"
+            if git diff --quiet FETCH_HEAD HEAD -- mfdk.json crates/mfdk-cli .github/workflows/ci.yml; then
+              echo "the preset, the scaffold and this workflow are unchanged"
+              exit 0
+            fi
+          fi
+          for wait in 10 30 0; do
+            docker pull --quiet "$RENOVATE_IMAGE" && break
+            sleep "$wait"
+          done
+          docker run --rm --pull never --network none -v "$PWD:/w:ro" -w /w --entrypoint node \
+            "$RENOVATE_IMAGE" crates/mfdk-cli/tests/preset.mjs /usr/local/renovate
 
   # libmxl built natively on each arch, never under emulation.
   domain-runtime:
@@ -1250,11 +1279,16 @@ jobs:
   # goes into `needs`.
   # The alert rules load, and each fires on the fault it names.
   alerts:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     env:
       PROMETHEUS_VERSION: 3.17.0
-      PROMETHEUS_SHA256: 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
+      PROMETHEUS_SHA256_AMD64: 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
+      PROMETHEUS_SHA256_ARM64: 149efa3659ecb9b656f49ed1c3f6527e5d069730a0f7f54e072afa8f2377ae04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1263,10 +1297,14 @@ jobs:
       - name: promtool
         run: |
           set -eu
-          name="prometheus-$PROMETHEUS_VERSION.linux-amd64"
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 sha=$PROMETHEUS_SHA256_AMD64 ;;
+            ARM64) arch=arm64 sha=$PROMETHEUS_SHA256_ARM64 ;;
+          esac
+          name="prometheus-$PROMETHEUS_VERSION.linux-$arch"
           curl -fsSL -o prometheus.tgz \
             "https://github.com/prometheus/prometheus/releases/download/v$PROMETHEUS_VERSION/$name.tar.gz"
-          echo "$PROMETHEUS_SHA256  prometheus.tgz" | sha256sum -c -
+          echo "$sha  prometheus.tgz" | sha256sum -c -
           tar -xzf prometheus.tgz -C "$RUNNER_TEMP" --strip-components=1 "$name/promtool"
 
       - name: Rules

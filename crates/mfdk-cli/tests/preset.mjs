@@ -1,4 +1,5 @@
-// Offline dry run. Pass the directory of an installed renovate@45.46.0.
+// Offline dry run. Pass the directory Renovate is installed in; ci.yml's
+// RENOVATE_IMAGE names the version it runs on.
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -58,6 +59,8 @@ async function plan(tag, image) {
   git.getReleases = async () => ({ releases: [
     { version: "v0.0.0", newDigest: pin.currentDigest },
     { version: "v1.2.2", newDigest: initial },
+    // No release tag, yet Renovate reads it as 9.0.0.
+    { version: "v9.0", newDigest: "c".repeat(40) },
     ...(tag === "1.2.3" ? [{ version: "v1.2.3", newDigest: sha }] : []),
   ] });
   getDatasourceFor("docker").getReleases = async () => ({
@@ -113,7 +116,8 @@ if (refresh) {
 }
 assert.equal(branches.length, 2);
 const group = branches.find(b => b.branchName === "renovate/mfdk-1.2.3");
-assert.ok(group.upgrades.length >= group.minimumGroupSize);
+// A smaller minimum opens an update that misses a pin.
+assert.equal(group.minimumGroupSize, group.upgrades.length);
 for (const update of group.upgrades.filter(u => u.packageFile === ci)) {
   assert.equal(update.replaceString, "\n" + container);
 }

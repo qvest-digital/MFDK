@@ -387,13 +387,17 @@ A test checks that the rules and the dashboard name only series of the
 schema; CI runs `promtool check rules` and `promtool test rules`.
 promtool comes with Prometheus, and the `alerts` job takes it from the
 release `PROMETHEUS_VERSION` names and checks the download against
-`PROMETHEUS_SHA256`, the sha256 of the linux-amd64 tarball. So does
-this, on amd64, from the checkout's root:
+the sha256 of its arch's tarball, `PROMETHEUS_SHA256_AMD64` or
+`PROMETHEUS_SHA256_ARM64`. So does this, from the checkout's root:
 
 ```sh
 version=$(yq -r '.jobs.alerts.env.PROMETHEUS_VERSION' .github/workflows/ci.yml)
-sha=$(yq -r '.jobs.alerts.env.PROMETHEUS_SHA256' .github/workflows/ci.yml)
-name=prometheus-$version.linux-amd64
+case $(uname -m) in
+  x86_64) arch=amd64 key=PROMETHEUS_SHA256_AMD64 ;;
+  aarch64) arch=arm64 key=PROMETHEUS_SHA256_ARM64 ;;
+esac
+sha=$(yq -r ".jobs.alerts.env.$key" .github/workflows/ci.yml)
+name=prometheus-$version.linux-$arch
 mkdir -p target
 curl -fsSL -o target/prometheus.tgz \
   "https://github.com/prometheus/prometheus/releases/download/v$version/$name.tar.gz"

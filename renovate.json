@@ -12,6 +12,15 @@
         "libmxlMonitoring:\\n  repository: https://github\\.com/(?<depName>\\S+)\\n  tag: (?<currentValue>\\S+)\\n  commit: (?<currentDigest>[0-9a-f]{40})"
       ],
       "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "The Renovate image ci.yml runs the preset test in, its tag and digest together",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": [
+        "RENOVATE_IMAGE: (?<depName>[^\\s:]+):(?<currentValue>[^\\s@]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "datasourceTemplate": "docker"
     }
   ],
   "packageRules": [
@@ -32,6 +41,14 @@
       "description": "Group GitHub Actions bumps into one PR; they reach no release artifact, so they keep chore(deps)",
       "matchManagers": ["github-actions"],
       "groupName": "GitHub Actions"
+    },
+    {
+      "description": "Renovate releases several times a day; one bump a week, and it reaches no release artifact, so chore(deps); ghcr.io gives no release date, so a minimum age would hold it forever",
+      "matchPackageNames": ["ghcr.io/renovatebot/renovate"],
+      "minimumReleaseAge": null,
+      "schedule": ["* 0-5 * * 1"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
     }
   ]
 }
