@@ -82,6 +82,29 @@ fn the_others_commit_on_once_an_engine_stops() {
     }
 }
 
+// The rule in force: at 1 ms, a leader that stops with an entry stored but
+// not committed leaves the output with gaps for good. Every tick from the
+// entry on needs the other engine's status, and a voter reports none for a
+// tick until it decided the one before it. Reports go every 2 ms, so both
+// fall behind and withhold most ticks as late, also once a new leader
+// decided the entry and named a baseline.
+#[test]
+fn a_leader_lost_with_an_open_entry_locks_out_a_1_ms_output_under_the_rule_in_force() {
+    for seed in [1, 2, 8, 11] {
+        let mut case = stateful(seed, Some(48), &[]);
+        case.every = 7 * MS;
+        case.timing.m = case.margin;
+        case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+        case.input.as_mut().unwrap().crashes = vec![(0, 800)];
+        let o = run(&case);
+        assert!(o.conflicts.is_empty(), "seed {seed}: {:?}", o.conflicts);
+        assert_eq!((o.elections, o.diverged), (1, 0), "seed {seed}");
+        let late = 1_600..1_900;
+        let none = late.filter(|t| !o.committers.contains_key(t)).count();
+        assert!(none > 100, "seed {seed}: {none} of 300 ticks uncommitted");
+    }
+}
+
 // The rule in force: one engine whose read failed withholds that tick,
 // then commits the next through on digest 0, from another state.
 #[test]
