@@ -121,6 +121,11 @@ pub struct Known {
     /// Whether it was restored at a restart with its apply point passed:
     /// it is awaited until its commit is known, past its deadline too.
     pub restored: bool,
+    /// Whether it is stored and carries a cancel. A voter whose log had
+    /// committed it when its reducer read a tick held the target back, one
+    /// whose log had not applied it: held unresolved alike, their content
+    /// can still differ.
+    pub cancels: bool,
 }
 
 /// The contact measurements over their window: the send jitter J_c, and
@@ -1693,6 +1698,7 @@ impl Contact {
             stored: false,
             raise: None,
             restored: false,
+            cancels: false,
         };
         if now >= self.deadline(&k) {
             k.held = Held::Unresolved;
@@ -1853,18 +1859,23 @@ impl Contact {
                 self.extend(entry.log_id);
                 let decoded = self.decode(entry);
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
+                let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
+                    let i = self.learn(entry.log_id, a, now);
+                    self.known[i].cancels = cancels;
                 }
             }
             Change::Restored(entry) => {
                 self.extend(entry.log_id);
                 let decoded = self.decode(entry);
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
+                let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
+                    let i = self.learn(entry.log_id, a, now);
+                    self.known[i].cancels = cancels;
                     if a <= now {
-                        let i = self.learn(entry.log_id, a, now);
                         self.known[i].held = Held::Awaited;
                         self.known[i].restored = true;
                     }
@@ -2433,8 +2444,10 @@ impl Contact {
     /// to `t` at `now`: those unresolved or still awaited past their
     /// deadline, and the lowest apply point a peer in contact left
     /// unlisted with this voter's commit index, since two voters told so
-    /// may lack different entries; 0 when none does. Replicas that hold the same entries unresolved
-    /// compute the same digest.
+    /// may lack different entries, and this voter's id with an entry that
+    /// cancels ([`Known::cancels`]); 0 when none does. Replicas that hold
+    /// the same entries unresolved, none of them a cancel, compute the same
+    /// digest.
     pub fn unresolved_digest(&self, t: u64, now: u64) -> u64 {
         let (mut digest, mut before) = (0, 0);
         for k in &self.known {
@@ -2443,6 +2456,9 @@ impl Contact {
             before = before.max(unsettled(k));
             if late && k.apply_ns <= t {
                 digest = mix(digest, k.log_id.index);
+                if k.cancels {
+                    digest = mix(digest, self.me);
+                }
             }
         }
         if let Some(a) = self.left_out(t, now) {

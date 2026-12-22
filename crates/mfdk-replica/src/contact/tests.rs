@@ -2767,6 +2767,47 @@ fn the_unresolved_digest_is_equal_for_equal_unresolved_entries() {
     assert_eq!(b.unresolved_digest(A - 1, DEADLINE), 0);
 }
 
+// Two voters hold a cancel unresolved. The one that had committed it when
+// its reducer read the tick held the target back, the other applied it: the
+// digest keeps them from committing the tick as alike.
+#[test]
+fn voters_that_hold_a_cancel_unresolved_differ() {
+    use crate::entry::{Batch, CANCEL, Envelope, Late, Receipt, Stamp, When};
+    let cancel = Envelope {
+        id: crate::entry::CommandId([1; 16]),
+        idem: None,
+        principal: Default::default(),
+        name: CANCEL.into(),
+        digest: [0; 32],
+        args: [5; 16].to_vec(),
+        requested: When::Immediate,
+        late: Late::Earliest,
+        expires: None,
+        preempt: false,
+        received: Receipt { replica: 1, tai: 0 },
+    };
+    let stamp = Stamp {
+        apply_at: A,
+        floor: 0,
+        lead: 0,
+        late_by: 0,
+        term: 1,
+    };
+    let mut batch = Batch::new(0, 0);
+    batch.push(cancel, stamp).unwrap();
+    let entry = openraft::Entry::<crate::TypeConfig> {
+        log_id: id(1, 5),
+        payload: EntryPayload::Normal(batch.finish().encode().unwrap()),
+    };
+    let digests = [0, 1].map(|v| {
+        let mut c = mesh(2).remove(v);
+        c.follow(Change::Stored(&entry), 10 * MS);
+        c.unresolved_digest(A, DEADLINE)
+    });
+    assert!(digests.iter().all(|d| *d != 0));
+    assert_ne!(digests[0], digests[1]);
+}
+
 // A 50p output beside a 1 ms one whose status changes every tick: more
 // statuses than the record preallocates, more runs than a report
 // carries. The slow output's status stays in every report until its

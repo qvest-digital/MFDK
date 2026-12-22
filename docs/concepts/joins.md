@@ -373,7 +373,7 @@ snapshot:
 ```text
 SNAPSHOT_FORMAT | config hash | admission | pending commands |
 boundary | function state | last applied | restamps | fault Voids |
-diverged | observations | changed
+diverged | observations | changed | unapplied
 ```
 
 - **Format.** A build reads and writes one snapshot format. A snapshot
@@ -383,6 +383,9 @@ diverged | observations | changed
   the snapshot before it writes anything, exit 78. `Store::bind_config`
   binds a store to the config hash on its first call, and refuses
   another hash with exit 78, leaving the store as it is.
+- **Unapplied.** The targets of pending cancels that were cancelled or
+  refused, so the decision on such a cancel does not take them for
+  applied.
 - **Changed.** The apply point of the last command that changed the
   function state, or of the last fault Void, which the view's cursor
   names

@@ -185,29 +185,37 @@ when the pending set is full, since a cancel frees room. Admission
 claims the target in log order when it is still pending and applies
 after the cancel, and refuses the cancel `too_late` otherwise. The
 claimed target keeps its place in the pending set and its lock until
-an entry's E passes the cancel's slot; a decision on the cancel moves
-the claim, and a void drops it. E passing the cancel releases the
-target and its lock.
+an entry's E passes the cancel's slot, which releases both. A cancel
+that is dropped before then gives up its claim.
 
-While the cancel is unresolved, the timeline holds its target even
-past the target's apply point. The following cases start with a
-cancel at C before a target at A. Once E passes C, admission keeps
-the released target until E passes A.
+A cancel changes nothing before its target applies. So one that commits
+late is never moved to a later apply point, nor refused for being late,
+also where it asks to be with `late: reject`. While it is unresolved,
+each engine that committed it holds the target back, also past the
+target's apply point. The leader decides it by its own state:
 
 ```text
-cancel in time or stands       -> cancel applied, target cancelled
-restamped before A             -> at the new slot, cancel applied,
-                                  target cancelled
-restamped at or past A while the released target is still held
-  at the decision              -> target refused: activation_late
-  at the new cancel slot       -> no target left: cancel refused too_late
-cancel voided while released   -> cancel refused with the Void reason,
-                                  target refused: activation_late
+target still pending  -> the cancel stands, at once:
+                         cancel applied, target cancelled
+target gone, applied or taken out by another cancel
+                      -> once every engine processed past the cancel:
+                         cancel refused too_late, nothing else changes
+some engine took the cancel in time
+                      -> the cancel stands
 ```
 
-If every replica applied the target before the cancel committed,
-a restamp past A leaves the target applied and the cancel `too_late`.
-A replica that already applied a target the decision voids diverges.
+An engine whose state went the other way diverges: one that applied the
+target of a cancel that stands, and one that held a target back past its
+apply point that a refused cancel no longer claims. The leader's own
+state agrees with its decision, unless another engine took the cancel in
+time after the leader applied the target.
+
+A late target whose cancel is pending waits for the cancel: the leader
+decides the target only once the cancel took it out or was refused, so
+no engine takes out a command that a decision then moves.
+
+Voters that hold a cancel unresolved do not commit a tick as alike,
+since one of them may have applied the target.
 
 A command declared `lock: scheduled` and requested for an instant locks
 the keys it sets from its admission. Admission refuses every other
@@ -224,9 +232,8 @@ stateDiagram-v2
     Held --> [*]: the command voided
 ```
 
-Once E passes the cancel, a replacement can apply before A. If the
-cancel is restamped before A, the target returns to the pending set
-without its lock. No decision restores a released lock.
+Once E passes the cancel, a replacement can apply before the target's
+time. No decision restores a released lock.
 
 If the floor has passed a late scheduled command with a lock and
 no voter applied it, the leader voids it with `activation_late`.
