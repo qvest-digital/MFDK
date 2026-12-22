@@ -17,6 +17,8 @@ use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::TXT};
 use crate::{API_VERSION, register::Http};
 
 const SECOND: Duration = Duration::from_secs(1);
+/// How long one question waits for its answer.
+const WAIT: Duration = Duration::from_millis(200);
 const SERVICE: &str = "_nmos-register._tcp";
 
 /// Current endpoints and the next time their DNS records need refreshing.
@@ -242,6 +244,7 @@ fn query(
     name: &Name,
     kind: RecordType,
     deadline: Instant,
+    wait: Duration,
 ) -> Option<Vec<Record>> {
     if Instant::now() >= deadline {
         return None;
@@ -264,7 +267,7 @@ fn query(
         socket.connect(server).ok()?;
         socket.send(&bytes).ok()?;
     }
-    let until = deadline.min(Instant::now() + Duration::from_millis(200));
+    let until = deadline.min(Instant::now() + wait);
     let mut records = Vec::new();
     let mut buf = [0; 9000];
     while let Some(left) = until.checked_duration_since(Instant::now()) {
@@ -312,9 +315,10 @@ fn ask(
     name: &Name,
     kind: RecordType,
     deadline: Instant,
+    wait: Duration,
     now: Instant,
 ) -> impl Iterator<Item = (Record, Instant)> {
-    let records = query(server, name, kind, deadline).unwrap_or_default();
+    let records = query(server, name, kind, deadline, wait).unwrap_or_default();
     records.into_iter().map(move |r| {
         let expiry = now + Duration::from_secs(r.ttl.into());
         (r, expiry)
@@ -329,12 +333,18 @@ struct Browse {
     instances: std::collections::VecDeque<(Name, Instant)>,
     endpoints: Vec<Endpoint>,
     renewed: bool,
+    /// How long each question waits; an instance's together five times that.
+    wait: Duration,
 }
 
 impl Browse {
     fn start(server: SocketAddr, service: &Name, now: Instant) -> Self {
-        let deadline = Instant::now() + SECOND;
-        let records: Vec<_> = ask(server, service, RecordType::PTR, deadline, now).collect();
+        Self::start_waiting(server, service, now, WAIT)
+    }
+
+    fn start_waiting(server: SocketAddr, service: &Name, now: Instant, wait: Duration) -> Self {
+        let deadline = Instant::now() + 5 * wait;
+        let records: Vec<_> = ask(server, service, RecordType::PTR, deadline, wait, now).collect();
         let instances = records
             .iter()
             .filter_map(|(r, expiry)| match &r.data {
@@ -347,6 +357,7 @@ impl Browse {
         Self {
             records,
             instances,
+            wait,
             ..Self::default()
         }
     }
@@ -354,14 +365,15 @@ impl Browse {
     fn resolve_next(&mut self, server: SocketAddr, now: Instant) {
         let (name, ptr_expiry) = self.instances.pop_front().unwrap();
         let records = &mut self.records;
-        let deadline = Instant::now() + SECOND;
+        let wait = self.wait;
+        let deadline = Instant::now() + 5 * wait;
         // A DNS-SD response often includes all the dependent records.
         for kind in [RecordType::SRV, RecordType::TXT] {
             if !records
                 .iter()
                 .any(|(r, _)| r.name == name && r.record_type() == kind)
             {
-                records.extend(ask(server, &name, kind, deadline, now));
+                records.extend(ask(server, &name, kind, deadline, wait, now));
             }
         }
         let Some((pri, txt_expiry)) = records.iter().find_map(|(r, expiry)| match &r.data {
@@ -385,7 +397,7 @@ impl Browse {
             {
                 break;
             }
-            records.extend(ask(server, &srv.target, kind, deadline, now));
+            records.extend(ask(server, &srv.target, kind, deadline, wait, now));
         }
         for (r, expiry) in records.iter().filter(|(r, _)| r.name == srv.target) {
             if let Some(ip) = r.data.ip_addr() {
@@ -412,6 +424,12 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
+
+    // A fake server's thread can lose the CPU for longer than an answer
+    // may take, which none of the tests with a slow server is about.
+    fn patient(server: SocketAddr, service: &Name, now: Instant) -> Browse {
+        Browse::start_waiting(server, service, now, 2 * SECOND)
+    }
 
     #[test]
     fn configured_urls_never_browse() {
@@ -561,7 +579,8 @@ mod tests {
         tcp.set_nonblocking(true).unwrap();
         let name = Name::from_ascii("r.test.").unwrap();
         thread::scope(|s| {
-            let client = s.spawn(|| query(addr, &name, RecordType::TXT, Instant::now() + SECOND));
+            let client =
+                s.spawn(|| query(addr, &name, RecordType::TXT, Instant::now() + SECOND, WAIT));
             let mut buf = [0; 512];
             socket.set_read_timeout(Some(SECOND)).unwrap();
             let (len, to) = socket.recv_from(&mut buf).unwrap();
@@ -631,8 +650,16 @@ mod tests {
             let mut servers = vec![(silent.local_addr().unwrap(), service.clone()); 6];
             servers.push((server, service.clone()));
             let mut d = Discovery::with_servers(vec![], servers);
-            d.refresh(Instant::now());
-            d.refresh(Instant::now());
+            // Six silent servers take one turn and part of the next.
+            for _ in 0..2 {
+                d.refresh_with(Instant::now(), |to, name, now| {
+                    if to == server {
+                        patient(to, name, now)
+                    } else {
+                        Browse::start(to, name, now)
+                    }
+                });
+            }
             let found = d.current();
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].addr.to_string(), "127.0.0.1:8010");
@@ -713,10 +740,10 @@ mod tests {
                     respond(vec![]);
                 }
             });
-            assert_eq!(d.refresh(Instant::now()), None);
+            assert_eq!(d.refresh_with(Instant::now(), patient), None);
             assert!(d.current().is_empty());
             for _ in 0..4 {
-                d.refresh(Instant::now());
+                d.refresh_with(Instant::now(), patient);
                 if !d.current().is_empty() || d.due.unwrap() > Instant::now() {
                     break;
                 }
@@ -807,7 +834,7 @@ mod tests {
             });
             let mut now = Instant::now();
             let published = (0..6).any(|_| {
-                d.refresh(now);
+                d.refresh_with(now, patient);
                 now += 2 * SECOND;
                 d.current().len() == 5
             });
