@@ -1,7 +1,7 @@
 //! A function that keeps state from its input, under the rule in force:
 //! what the simulation reports of a read that failed on one engine.
 
-use mfdk_sim::{Case, Input, MS, Rng, run};
+use mfdk_sim::{Case, Cut, Input, MS, Rng, run};
 use mfdk_time::Rate;
 
 /// Three engines at 50 fps, or at 1 ms audio of `block` samples, any two
@@ -117,5 +117,36 @@ fn a_read_failed_on_one_engine_splits_under_the_rule_in_force() {
         assert!(!o.committers[&tick].contains(&1), "{block:?}");
         let first = o.conflicts.iter().map(|c| c.0).min();
         assert_eq!(first, Some(tick + 1), "{block:?}: {:?}", o.apart);
+    }
+}
+
+// The rule in force: an engine commits a tick clean at its due time, and
+// nothing it sends arrives from just before. A majority holds it silent
+// before the hold of the engines that degraded that tick ends, and they
+// commit other content through on its silence.
+#[test]
+fn an_engine_cut_off_as_it_commits_is_counted_silent_under_the_rule_in_force() {
+    for witness in [false, true] {
+        for (block, tau) in OUTPUTS {
+            let tick = 800 / tau;
+            let mut split = vec![];
+            for at_ms in 800..840 {
+                let mut case = stateful(1, block, &[(1, tick), (2, tick)]);
+                case.offsets = vec![0; 3];
+                case.witness = witness;
+                case.cuts = [1, 2]
+                    .map(|to| Cut {
+                        from: 0,
+                        to,
+                        at_ms,
+                        len: 100 * MS,
+                    })
+                    .to_vec();
+                let o = run(&case);
+                let first = o.conflicts.iter().map(|c| c.0).min();
+                split.extend((first == Some(tick)).then_some(at_ms));
+            }
+            assert!(!split.is_empty(), "witness {witness}, {block:?}");
+        }
     }
 }
