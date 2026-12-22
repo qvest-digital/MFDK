@@ -256,6 +256,54 @@ impl Component for Pass {
     }
 }
 
+/// Copies the halves of its input that each of `$takes` names, taking its
+/// output once for each, leaves the rest of the grain as it was lent, and
+/// calls the tick `$outcome`.
+macro_rules! halves {
+    ($name:ident, $takes:expr, $outcome:expr) => {
+        #[derive(Default)]
+        pub struct $name;
+        entry_points!($name);
+
+        impl Component for $name {
+            type Config = Config;
+            type Command = Cmd;
+            type State = St;
+            type Params = St;
+
+            fn describe(d: &mut Describe) {
+                Pass::describe(d);
+            }
+
+            fn reduce(s: &mut St, cmd: &Cmd, ctx: &ApplyCtx<'_, Config>) -> Result<(), Reject> {
+                Pass::reduce(s, cmd, ctx)
+            }
+
+            fn derive(s: &St, cfg: &Config) -> St {
+                Pass::derive(s, cfg)
+            }
+
+            fn process(&mut self, t: &mut Tick<'_>, _: &St) -> Outcome {
+                let (ins, mut outs) = t.split();
+                let Read::Ready(src) = ins.get(SRC) else {
+                    return Outcome::Invalid;
+                };
+                let half = src.len() / 2;
+                for (from, to) in $takes {
+                    let part = from * half..to * half;
+                    outs.get_mut(CLEAN)[part.clone()].copy_from_slice(&src[part]);
+                }
+                $outcome
+            }
+        }
+    };
+}
+halves!(TopHalf, [(0, 1)], Outcome::Write);
+halves!(TopHalfInvalid, [(0, 1)], Outcome::Invalid);
+halves!(TopHalfSuspect, [(0, 1)], Outcome::Suspect("half"));
+halves!(OneTake, [(0, 2)], Outcome::Write);
+halves!(TwoTakes, [(0, 1), (1, 2)], Outcome::Write);
+
 fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks(4)
@@ -331,4 +379,27 @@ fn a_function_reading_only_the_first_fragment_is_refused() {
 fn a_function_pairing_input_and_output_fragments_is_refused() {
     let err = golden::row::<Paired>("paired", AUDIO, &mfdk_time::Harness).unwrap_err();
     assert!(matches!(err, golden::Error::Determinism(_)), "{err}");
+}
+
+// A video grain is lent with the bytes an earlier tick left there, which
+// differ between replicas: a function that commits a grain it wrote only
+// half of is refused, even on a single tick. A tick committed invalid or
+// withheld carries no bytes, so what it left unwritten does not matter.
+#[test]
+fn a_function_committing_unwritten_video_bytes_is_refused() {
+    let one = br#"{"range": [0, 1], "inputs": {"src": "index-stamp@1"}}"#;
+    for scenario in [VIDEO, one] {
+        let err = golden::row::<TopHalf>("half", scenario, &mfdk_time::Harness).unwrap_err();
+        assert!(matches!(err, golden::Error::Determinism(_)), "{err}");
+    }
+    golden::row::<TopHalfInvalid>("half", VIDEO, &mfdk_time::Harness).unwrap();
+    golden::row::<TopHalfSuspect>("half", VIDEO, &mfdk_time::Harness).unwrap();
+}
+
+// As in the lane, a second take in a tick finds what the first wrote.
+#[test]
+fn a_video_grain_written_in_two_takes_gives_the_row_of_one() {
+    let row = golden::row::<TwoTakes>("takes", VIDEO, &mfdk_time::Harness).unwrap();
+    let one = golden::row::<OneTake>("takes", VIDEO, &mfdk_time::Harness).unwrap();
+    assert_eq!(row, one);
 }

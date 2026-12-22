@@ -251,14 +251,16 @@ pub struct Run {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub(crate) enum Mode<'a> {
     /// Keep each tick's outcome and output bytes.
     #[cfg_attr(not(feature = "harness"), allow(dead_code))]
     Keep,
-    /// Digests and hashes only.
+    /// Digests, hashes and outcomes only.
     Hash,
-    /// Digests and hashes only, perturbed.
-    Perturb,
+    /// Digests and hashes only, perturbed. A video grain is lent with
+    /// stale bytes on each tick these outcomes of the plain run commit;
+    /// the bytes of another tick reach no flow.
+    Perturb(&'a BTreeMap<u64, Outcome>),
 }
 
 /// The parameters, the commands at their indices and the synth of each
@@ -311,7 +313,7 @@ where
         &self,
         setup: &Setup,
         range: Range<u64>,
-        mode: Mode,
+        mode: Mode<'_>,
         math: &(dyn IndexMath + Sync),
     ) -> Result<(Run, Signal<F>), Error> {
         thread::scope(|s| {
@@ -330,7 +332,7 @@ where
         &self,
         setup: &Setup,
         range: Range<u64>,
-        mode: Mode,
+        mode: Mode<'_>,
         math: &(dyn IndexMath + Sync),
     ) -> Result<(Run, Signal<F>), Error> {
         let block = setup.block;
@@ -376,8 +378,10 @@ where
             let due: Vec<&(u64, F::Command)> =
                 std::iter::from_fn(|| pending.next_if(|(at, _)| *at < end)).collect();
             let digests = match mode {
-                Mode::Perturb => {
-                    let (moved, digests) = self.perturbed(live, setup, math, k..end, &due)?;
+                Mode::Perturb(plain) => {
+                    let stale = plain.get(&k) == Some(&Outcome::Write);
+                    let (moved, digests) =
+                        self.perturbed(live, setup, math, k..end, &due, stale)?;
                     live = moved;
                     digests
                 }
@@ -385,8 +389,8 @@ where
                     let ins = Synthed::new(&setup.inputs, k, 0, None);
                     let outcome =
                         live.tick(self, setup, math, k..end, &due, false, &ins, &mut outs)?;
+                    run.outcomes.insert(k, outcome);
                     if mode == Mode::Keep {
-                        run.outcomes.insert(k, outcome);
                         for (i, port) in setup.outputs.iter().enumerate() {
                             if let Some(bytes) = outs.written(i) {
                                 run.grains
@@ -440,6 +444,7 @@ where
         math: &(dyn IndexMath + Sync),
         range: Range<u64>,
         due: &[&(u64, F::Command)],
+        stale: bool,
     ) -> Result<(Live<F>, Vec<u128>), Error> {
         thread::scope(|s| {
             s.spawn(move || {
@@ -466,6 +471,9 @@ where
                 // more.
                 let ins = Synthed::new(&setup.inputs, range.start, off, Some(n));
                 let mut outs = Slots::new(&setup.outputs, off, Some(n + 1));
+                if stale {
+                    outs.stale = 1 + (n % 255) as u8;
+                }
                 let k = range.start;
                 let outcome = live.tick(self, setup, math, range, due, true, &ins, &mut outs)?;
                 drop(shift);
@@ -872,6 +880,23 @@ impl Grain {
         &mut self.block[self.start..][..self.layout.bytes()]
     }
 
+    /// The grain as `process` is lent it, `taken` whether it took it
+    /// before in this tick: at the first take video is filled with `stale`
+    /// and data zeroed, and a later one finds what the earlier wrote. The
+    /// lane zeroes an audio block at every take.
+    fn lend(&mut self, taken: &mut bool, stale: u8) -> &mut [u8] {
+        let again = std::mem::replace(taken, true);
+        let layout = self.layout;
+        let bytes = self.bytes_mut();
+        match layout {
+            Layout::Audio { .. } => bytes.fill(0),
+            _ if again => {}
+            Layout::Video { .. } => bytes.fill(stale),
+            Layout::Data | Layout::Events => bytes.fill(0),
+        }
+        bytes
+    }
+
     /// An audio grain's channel count and bytes a channel; none for
     /// another.
     fn channels(&self) -> (usize, usize) {
@@ -972,12 +997,15 @@ impl Inputs for Synthed {
     }
 }
 
-/// The output grains of one tick, zeroed when `process` takes one.
+/// The output grains of one tick, as [`Grain::lend`] fills them.
 struct Slots {
     names: Vec<String>,
     events: Vec<Option<(u16, u16)>>,
     grains: Vec<Grain>,
     taken: Vec<bool>,
+    /// The byte a video grain holds until `process` writes it, as a
+    /// replica's holds what an earlier tick left there.
+    stale: u8,
 }
 
 impl Slots {
@@ -992,13 +1020,13 @@ impl Slots {
                 .map(|o| Grain::new(off, o.layout, cut))
                 .collect(),
             taken: vec![false; outputs.len()],
+            stale: 0,
         }
     }
 
     fn take(&mut self, port: &str) -> Option<usize> {
         let i = self.names.iter().position(|n| n == port)?;
-        self.taken[i] = true;
-        self.grains[i].bytes_mut().fill(0);
+        self.grains[i].lend(&mut self.taken[i], self.stale);
         Some(i)
     }
 
@@ -1051,9 +1079,7 @@ impl Outputs for Slots {
             let Some(p) = ports.iter().position(|port| port == name) else {
                 continue;
             };
-            *taken = true;
-            let bytes = grain.bytes_mut();
-            bytes.fill(0);
+            let bytes = grain.lend(taken, self.stale);
             if let Some((capacity, max)) = *events {
                 EnvelopeWriter::start(bytes, capacity, max);
             }
@@ -1124,6 +1150,40 @@ mod tests {
         let b = domain_name(&String::from("video"));
         assert!(std::ptr::eq(a, b));
         assert_eq!(domain_name("audio"), "audio");
+    }
+
+    // As the hard-rt lane lends them: the second take of a video or data
+    // grain in a tick finds what the first wrote, that of an audio block
+    // finds zeros, and the next tick's first take is filled anew.
+    #[test]
+    fn a_second_take_in_a_tick_keeps_a_grain_and_zeroes_a_block() {
+        let video = Layout::Video {
+            stride: 4,
+            bytes: 16,
+        };
+        let audio = Layout::Audio {
+            channels: 1,
+            samples: 4,
+        };
+        let outputs = [("video", video), ("data", Layout::Data), ("audio", audio)];
+        let outputs = outputs.map(|(name, layout)| OutPort {
+            name: name.into(),
+            layout,
+            events: None,
+            hashed: layout.bytes(),
+        });
+        let mut outs = Slots::new(&outputs, 0, None);
+        outs.stale = 9;
+        for _ in 0..2 {
+            outs.reset();
+            for port in ["video", "data"] {
+                outs.grain(port)[0] = 1;
+            }
+            outs.samples("audio").channel(0)[0][0] = 1;
+            assert_eq!(outs.grain("video")[..2], [1, 9]);
+            assert_eq!(outs.grain("data")[..2], [1, 0]);
+            assert_eq!(outs.samples("audio").channel(0)[0][..2], [0, 0]);
+        }
     }
 
     // A cut lends each channel in two fragments, neither empty, as a live

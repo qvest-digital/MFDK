@@ -236,7 +236,7 @@ where
         .run(&setup, range.clone(), Mode::Hash, math)
         .map_err(fails)?;
     let (perturbed, _) = run
-        .run(&setup, range.clone(), Mode::Perturb, math)
+        .run(&setup, range.clone(), Mode::Perturb(&plain.outcomes), math)
         .map_err(fails)?;
     if perturbed.hashes != plain.hashes {
         return Err(Error::Determinism(format!(
@@ -252,7 +252,12 @@ where
         let skip = ticks / 2;
         let later = range.start + skip * setup.block;
         let (shifted, _) = run
-            .run(&setup, later..range.end, Mode::Perturb, math)
+            .run(
+                &setup,
+                later..range.end,
+                Mode::Perturb(&plain.outcomes),
+                math,
+            )
             .map_err(fails)?;
         let differs = plain.ticks.iter().find_map(|(output, digests)| {
             let from = &digests[skip as usize..];

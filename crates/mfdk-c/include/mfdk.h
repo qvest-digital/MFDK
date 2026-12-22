@@ -504,8 +504,9 @@ typedef struct mfdk_view {
     size_t len;
 } mfdk_view;
 
-/* An output's bytes, valid until process returns; a data grain arrives
- * zeroed. */
+/* An output's bytes, valid until process returns. A data grain arrives
+ * zeroed. A video grain holds what an earlier tick left there: process
+ * writes every byte of it. */
 typedef struct mfdk_slot {
     uint32_t struct_size;
     uint8_t* data;

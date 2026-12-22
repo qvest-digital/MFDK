@@ -162,7 +162,8 @@ pub trait Inputs {
 /// grain or block in place, a staging buffer, or a scratch slot when the
 /// host already withholds the tick.
 pub trait Outputs {
-    /// The bytes of a video or data output's grain, zeroed for data.
+    /// The bytes of a video or data output's grain: zeroed for data, for
+    /// video what an earlier tick left there.
     fn grain(&mut self, port: &str) -> &mut [u8];
     /// The block of an audio output.
     fn samples(&mut self, port: &str) -> &mut dyn SamplesMut;
@@ -495,6 +496,8 @@ pub struct Outs<'t>(&'t mut dyn Outputs, &'t Families);
 impl Outs<'_> {
     /// The grain of a video or data output; empty for a member the
     /// booking does not have, as [`Member`] lists.
+    /// A data grain is zeroed. A video grain holds what an earlier tick
+    /// left there, which differs between replicas: write every byte of it.
     pub fn get_mut<K: Grains>(&mut self, port: impl OutputRef<K>) -> &mut [u8] {
         match port.name(self.1) {
             Some(name) => self.0.grain(name),
