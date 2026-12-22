@@ -59,7 +59,8 @@ const EPOCH_FILE: &str = "epoch";
 pub const DEFAULT_MAX_STATE: u64 = 1 << 20;
 
 /// The bound on the MFDK's own part of a snapshot. The admission caps
-/// and the one on IS-12 values hold it ([`crate::admission`]).
+/// hold it ([`crate::admission`]), but for the timeline's `connections`,
+/// which they do not count: they grow with the ports, not the writes.
 pub const MFDK_STATE_MAX: u64 = 1 << 20;
 
 /// The log's share of the store bound: the retained entries, the log
