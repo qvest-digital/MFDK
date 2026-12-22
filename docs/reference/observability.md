@@ -104,8 +104,8 @@ signal on, a replica from its departure's first `Wait`, `Write` or
 
 `schemas/metrics-schema.json` is the contract: each series' name, type,
 unit, labels and the profiles that export it, `singleton`, `lockstep`,
-`2w` or `witness`. Every label is a closed set or a configured port, so a
-process exports a fixed count of series per input and per output, and
+`2w` or `witness`. Every label is a closed set, a configured port or
+a slot, so a process exports a fixed count of series per input and per output, and
 an input family that count per member. An instance configured with
 `metrics.inputLatenessHistogram: true` adds each input's commit lateness
 histogram, 19 series (16 buckets, `+Inf`, sum and count). The registry
@@ -131,16 +131,16 @@ test imposes no separate limit on each input.
 | build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while the first read waits for an input's flow or a followed input holds the lane unbuilt (`inputs_pending`), from the recorded build until every output wrote its first tick (`lane_building`), while an output's ring bound is below the write-ahead (`ring_short`), or while a class-3 joiner is too slow to replay (`replay_too_slow`) |
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
-| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state, `mfdk_input_floor_source` by source |
+| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state, `mfdk_input_floor_source` by source; `mfdk_output_head_offset_ratio`, the clock less the end of the newest committed tick, in tick periods: it grows while the output withholds, is below 0 for one written ahead, and is NaN before the first commit and once another writer took the flow |
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | timing | `mfdk_replica_raise_refused_total{field="margin_ceiling"}`, raises entered only up to the raise allowance, and `mfdk_replica_raise_capped`, 1 while the requirement exceeds it, in every profile, `mfdk_output_write_ahead_seconds`, X in force, and `mfdk_replica_start_held{reason="ring_short"}`, 1 while an output's ring bound holds the start ([scheduler](../concepts/scheduler.md#writing-ahead)) |
 | commit window | `mfdk_output_commit_lateness_seconds`, per committed tick the margin of its commit above `M + K - X - tau`, the earliest commit with the margin M in force and the write-ahead X, less one tick period, on one ladder of 16 bounds from -0.4 to 4.8 tick periods, fixed in seconds at the lane's start, -8 to 96 ms at 50p; the edge moves with the timing in force; `mfdk_output_commit_lateness_min_seconds`, the least commit lateness, commit instant less T(i+1), over the last completed 60 s window of tick time, the measured E, NaN until one completes and again from a change of the timing in force |
 | input commit window | `mfdk_input_commit_lateness_min_seconds`, the least lateness of an input over the last completed 60 s window of its indices' ends, how late each became readable after its end as the arrival observer first sees it, below 0 for a writer ahead of the clock, NaN until a window completes; with `metrics.inputLatenessHistogram: true` configured, `mfdk_input_commit_lateness_seconds`, the same lateness on one ladder of 16 bounds from -64 to 128 ms. An input on another writer's flow so shows that writer's commit window ([probe](../../examples/probe)) |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
-| telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped |
+| telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped; `mfdk_status_snapshot_age_seconds`, the age of the `/status` page at the scrape, NaN before the first page |
 | secrets | `mfdk_secret_loaded_timestamp_seconds{secret}`, when the values in use were read; `mfdk_secret_reload_failures_total{secret}` |
 | peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the CA certificate the voter issues from expires; `{cert="peer_leaf"}`, when its leaf expires; `mfdk_peer_leaf_reissue_failures_total` |
-| witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS |
+| witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS; `mfdk_contact_send_jitter_seconds`, the p99.99 send jitter over the last 300 s, NaN until 10,000 samples; and per engine slot `peer`, `mfdk_peer_contact_age_seconds`, since its last report arrived directly, and `mfdk_clock_offset_seconds`, its clock less the witness's, off by up to half the least round trip of the last 64, NaN while it is out of contact |
 
 `mfdk_build_info` carries the MFDK version, the function's compute
 version, the compatibility key, and of the libmxl the process mapped, as
@@ -356,12 +356,14 @@ only the namespace of their PrometheusRule.
 | `MfdkForeignWriter` | critical | a container of the release last exited 73, a second writer of its member flow, kept for 15 min; reads kube-state-metrics |
 | `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
 | `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
+| `MfdkReplicaWithholdsAlone` | warning | a replica withheld or fenced an output for 1 min, its clock verified, while a producing replica of the release commits it; names the pod. Silent while a StatefulSet of the release rolls, since a roll to another compatibility key makes the old key's replicas withhold; the roll is read from kube-state-metrics |
 | `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |
 | `MfdkReplicaRejoining` | warning | a pod rejoined by exit 75 more than twice in 30 min, every cause together |
 | `MfdkRollRefused` | warning | a roll gate Job of the release failed, kept for 15 min after it went; reads kube-state-metrics |
 | `MfdkRollStuck` | warning | a StatefulSet of the release has pods short of its update revision for 15 min; reads kube-state-metrics |
 | `MfdkProcessFaultUnattributed` | critical | the unattributed-fault alarm is raised |
 | `MfdkClockUnverified` | warning | a replica's clock is unverified for 1 min |
+| `MfdkClockOffsetHigh` | warning | the witness measures an engine's clock more than half the guard g from its own for 2 min |
 | `MfdkCpuThrottled` | warning | the cgroup throttles a process for 5 min |
 | `MfdkRtDegraded` | warning | an RT set-up step degraded |
 | `MfdkAuthOff` | warning | the command API's sign-in is off, so every request that reaches it is the admin's |
@@ -370,6 +372,8 @@ only the namespace of their PrometheusRule.
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
+| `MfdkInputLost` | warning | an input has read its fill for 1 min: `mfdk_input_state{state="filled"}`, its flow absent or not advancing |
+| `MfdkMarginCeiling` | warning | for 1 min the margin or contact window an instance requires has been above its raise allowance: `mfdk_replica_raise_capped` of a set's leader or of a singleton. In a set it clears once the requirement fits, and is silent while the witness leads; a singleton's stays until it restarts |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, the lane has been building for 1 min, or a class-3 joiner has been too slow to join for 1 min |
 | `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |

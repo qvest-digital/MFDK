@@ -15,10 +15,15 @@
 //! config hash takes the `breaking` keys, each only off its baseline
 //! ([`hashed`]): each moves the write lateness or the earliest commit an
 //! output publishes at its starting values.
+//!
+//! [`Latency`] derives a domain's command latency from its declaration,
+//! which the descriptor test prints.
 
 use serde_json::{Map, Value, json};
 
 use crate::codec;
+use crate::declare::Rational;
+use crate::descriptor::{CONTACT_WINDOW_NS, MAX_HOLD_NS};
 use crate::vocab::{Field, IntKind, Type};
 
 /// The group's name among a booking's parameters.
@@ -194,6 +199,167 @@ pub fn hashed(timing: &Value) -> Option<Value> {
     (!hashed.is_empty()).then_some(Value::Object(hashed))
 }
 
+/// The leader's commit time c in the lead, in ns.
+const COMMIT_NS: u64 = 4_000_000;
+/// The clock guard g a descriptor declares by default, in ms.
+const GUARD_MS: u64 = 6;
+/// The writer jitter `J_w`, in ns.
+const WRITE_JITTER_NS: u64 = 200_000;
+/// What a margin floor keeps past an arrival, in ns.
+const ARRIVAL_NS: u64 = 2_000_000;
+/// The tolerance of an ordered merge at the default skew budget, in ns.
+const ORDERED_NS: u64 = 20_000_000;
+
+/// The figures of a clock domain that its command latency follows from, at
+/// one rate and block, in ns.
+///
+/// ```
+/// use mfdk_describe::declare::Rational;
+/// use mfdk_describe::timing::Latency;
+///
+/// // 50/1 video at the 10 ms bound of compute, reading a flow merged by
+/// // first arrival: c + w + 2g + M is 59.2 ms, a lead of three ticks.
+/// let video = Latency {
+///     rate: Rational::new(50, 1),
+///     block: 1,
+///     depth: 1,
+///     compute: 10_000_000,
+///     guard: 6_000_000,
+///     discrete: true,
+/// };
+/// let margin = video.upstream_margin(false);
+/// assert_eq!(margin, 35_200_000);
+/// assert_eq!(video.press_to_commit(margin, true), 90_000_000);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Latency {
+    pub rate: Rational,
+    pub block: u64,
+    pub depth: u8,
+    /// C: the declared compute at `block`.
+    pub compute: u64,
+    /// The clock guard g.
+    pub guard: u64,
+    /// The domain has a video, data or event output.
+    pub discrete: bool,
+}
+
+impl Latency {
+    /// `n` periods of the rate, rounded up.
+    fn periods(&self, n: u64) -> u64 {
+        let ns = u128::from(n) * 1_000_000_000 * u128::from(self.rate.denominator.unsigned_abs());
+        let ns = ns.div_ceil(u128::from(self.rate.numerator.unsigned_abs()));
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+
+    /// The compute allowance K, `(depth - 1) tau`.
+    fn allowance(&self) -> u64 {
+        self.periods(self.block.saturating_mul(u64::from(self.depth.max(1) - 1)))
+    }
+
+    /// The margin floor of an input at content offset 0 read from a
+    /// replicated generator on another node, with this domain's rate,
+    /// block and depth, a margin of 2 ms and the default raise allowance:
+    /// `W_U + 2g + J_w + 2 ms`, plus 20 ms for an `ordered` merge, where
+    /// `W_U = Y + M_U + K + D + w`.
+    pub fn upstream_margin(&self, ordered: bool) -> u64 {
+        let (window, hold) = (CONTACT_WINDOW_NS as u64, MAX_HOLD_NS as u64);
+        let hold = match self.discrete {
+            true => hold.min(self.periods(self.block).saturating_sub(window)),
+            false => hold,
+        };
+        let raise = u64::from(RAISE_MS) * 1_000_000;
+        let lateness = (raise + ARRIVAL_NS + hold + window).saturating_add(self.allowance());
+        let tolerance = if ordered { ORDERED_NS } else { 0 };
+        lateness.saturating_add(2 * self.guard + WRITE_JITTER_NS + ARRIVAL_NS + tolerance)
+    }
+
+    /// From the leader accepting an immediate command to the commit of the
+    /// first tick carrying it, at margin `margin`: `L + tau + K + C`, L
+    /// being `c + w + 2g + M` in whole ticks. A singleton has no w and no
+    /// g. Up to one tick of grid alignment, and the build lead of a
+    /// command that has one, come on top.
+    pub fn press_to_commit(&self, margin: u64, replicated: bool) -> u64 {
+        let contact = match replicated {
+            true => CONTACT_WINDOW_NS as u64 + 2 * self.guard,
+            false => 0,
+        };
+        let lead = u128::from(COMMIT_NS + contact) + u128::from(margin);
+        let tick = u128::from(self.block)
+            * 1_000_000_000
+            * u128::from(self.rate.denominator.unsigned_abs());
+        let ticks = (lead * u128::from(self.rate.numerator.unsigned_abs())).div_ceil(tick);
+        let ticks = u64::try_from(ticks).unwrap_or(u64::MAX).saturating_add(1);
+        self.periods(ticks.saturating_mul(self.block))
+            .saturating_add(self.allowance())
+            .saturating_add(self.compute)
+    }
+}
+
+/// The derived press-to-commit of `domain` of `descriptor`, a line for
+/// each rate and extreme block in `at` and each kind of mode the profile
+/// offers. The margin is 0 without inputs, else the largest
+/// [`Latency::upstream_margin`] less the input's content offset, counted
+/// at the domain's rate: one figure for upstreams merged by first arrival
+/// and one for ordered ones.
+pub(crate) fn press_to_commit(
+    descriptor: &Value,
+    domain: &str,
+    discrete: bool,
+    at: impl Iterator<Item = (Rational, u64, u64)>,
+) -> Vec<String> {
+    let component = &descriptor["components"][0];
+    let guard = descriptor["clock"]["guardMs"].as_u64().unwrap_or(GUARD_MS) * 1_000_000;
+    let depth = component["domains"][domain]["depth"].as_u64().unwrap_or(1) as u8;
+    let modes = component["profile"]["values"].as_array();
+    let offers = |singleton: bool| {
+        (modes.into_iter().flatten()).any(|mode| (mode == "singleton") == singleton)
+    };
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let mut lines = Vec::new();
+    for (rate, block, compute) in at {
+        let latency = Latency {
+            rate,
+            block,
+            depth,
+            compute,
+            guard,
+            discrete,
+        };
+        let offset = (component["inputs"].as_array().into_iter().flatten())
+            .map(|input| input["offset"]["initial"].as_u64().unwrap_or(0))
+            .min();
+        let margin = |ordered: bool, offset: u64| {
+            (latency.upstream_margin(ordered)).saturating_sub(latency.periods(offset))
+        };
+        for (mode, replicated) in [("singleton", false), ("replicated", true)] {
+            if !offers(!replicated) {
+                continue;
+            }
+            let figure = |margin| ms(latency.press_to_commit(margin, replicated));
+            let figures = match offset {
+                None => format!("{:.1} ms, no inputs", figure(0)),
+                Some(offset) => {
+                    let (first, ordered) = (margin(false, offset), margin(true, offset));
+                    format!(
+                        "{:.1} ms after a first-arrival upstream (margin {:.1} ms), \
+                         {:.1} ms after an ordered one (margin {:.1} ms)",
+                        figure(first),
+                        ms(first),
+                        figure(ordered),
+                        ms(ordered),
+                    )
+                }
+            };
+            lines.push(format!(
+                "press-to-commit of domain {domain} at {}/{}, block {block}, {mode}: {figures}",
+                rate.numerator, rate.denominator,
+            ));
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +525,111 @@ mod tests {
             None
         );
         assert_eq!(hashed(&json!({}), Value::Null), None);
+    }
+
+    // The latency from a press to the first commit carrying it, reading a
+    // generator's output merged by first arrival or in order, at the
+    // compute bound of depth 1. The ticks are the domain's, so each rate
+    // rounds the lead on its own grid, and a tighter clock guard shortens
+    // the margin as well as the lead.
+    #[test]
+    fn press_to_commit_follows_the_rate_the_merge_and_the_guard() {
+        const MS: u64 = 1_000_000;
+        let video = |n, d, compute, guard| Latency {
+            rate: Rational::new(n, d),
+            block: 1,
+            depth: 1,
+            compute,
+            guard: guard * MS,
+            discrete: true,
+        };
+        let audio = |block, compute, guard| Latency {
+            rate: Rational::new(48_000, 1),
+            block,
+            discrete: false,
+            ..video(1, 1, compute, guard)
+        };
+        // Tenths of a ms: margin and press-to-commit, first arrival then
+        // ordered.
+        let cases = [
+            (video(25, 1, 10 * MS, 6), [352, 1300], [552, 1300]),
+            (video(50, 1, 10 * MS, 6), [352, 900], [552, 1100]),
+            (video(60_000, 1001, 8_683_333, 6), [339, 921], [539, 1088]),
+            (video(25, 1, 10 * MS, 1), [252, 900], [452, 1300]),
+            (video(50, 1, 10 * MS, 1), [252, 700], [452, 900]),
+            (video(60_000, 1001, 8_683_333, 1), [239, 754], [439, 921]),
+            (audio(48, MS, 6), [352, 620], [552, 820]),
+            (audio(256, 5_333_333, 6), [352, 747], [552, 907]),
+            (audio(48, MS, 1), [252, 420], [452, 620]),
+            (audio(256, 5_333_333, 1), [252, 533], [452, 747]),
+        ];
+        for (latency, first, ordered) in cases {
+            for (is_ordered, figures) in [(false, first), (true, ordered)] {
+                let margin = latency.upstream_margin(is_ordered);
+                let got = [margin, latency.press_to_commit(margin, true)];
+                assert_eq!(
+                    got.map(|ns| (ns + 50_000) / 100_000),
+                    figures,
+                    "{latency:?}"
+                );
+            }
+        }
+        // Depth 2 adds a tick of allowance here and one to the upstream's.
+        let deep = Latency {
+            depth: 2,
+            ..video(50, 1, 10 * MS, 6)
+        };
+        assert_eq!(deep.upstream_margin(false), 55_200_000);
+        assert_eq!(deep.press_to_commit(35_200_000, true), 110 * MS);
+        // A singleton waits for no peer: 39.2 ms of lead is two ticks.
+        let alone = video(50, 1, 10 * MS, 6);
+        assert_eq!(alone.press_to_commit(35_200_000, false), 70 * MS);
+    }
+
+    // A line for each kind of mode the profile offers; the margin is that
+    // of the input with the least content offset, and none without inputs.
+    #[test]
+    fn the_report_takes_the_modes_the_guard_and_the_inputs_declared() {
+        let report = |guard: Value, modes: Value, inputs: Value| {
+            let d = json!({"clock": guard, "components": [{
+                "profile": {"values": modes},
+                "domains": {"tick": {"depth": 1}},
+                "inputs": inputs,
+            }]});
+            let at = [(Rational::new(50, 1), 1, 10_000_000)];
+            press_to_commit(&d, "tick", true, at.into_iter())
+        };
+        let line = |mode, figures| {
+            format!("press-to-commit of domain tick at 50/1, block 1, {mode}: {figures}")
+        };
+        let offset = |d: u64| json!({"offset": {"initial": d}});
+        let both = json!(["singleton", "lockstep"]);
+        assert_eq!(
+            report(Value::Null, both, json!([offset(1), offset(0)])),
+            [
+                line(
+                    "singleton",
+                    "70.0 ms after a first-arrival upstream (margin 35.2 ms), \
+                     90.0 ms after an ordered one (margin 55.2 ms)"
+                ),
+                line(
+                    "replicated",
+                    "90.0 ms after a first-arrival upstream (margin 35.2 ms), \
+                     110.0 ms after an ordered one (margin 55.2 ms)"
+                ),
+            ]
+        );
+        assert_eq!(
+            report(json!({"guardMs": 1}), json!(["2w"]), json!([offset(1)])),
+            [line(
+                "replicated",
+                "50.0 ms after a first-arrival upstream (margin 5.2 ms), \
+                     70.0 ms after an ordered one (margin 25.2 ms)"
+            )]
+        );
+        assert_eq!(
+            report(Value::Null, json!(["singleton"]), json!([])),
+            [line("singleton", "50.0 ms, no inputs")]
+        );
     }
 }

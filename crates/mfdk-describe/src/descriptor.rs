@@ -17,6 +17,7 @@ use crate::describe::{self, Component, Describe, DescribeError, Extension, Rate,
 use crate::jcs;
 use crate::key::{self, ExtensionPin};
 use crate::signal::{CORE_COPY_BYTES_PER_S, CORE_MAX_BYTES};
+use crate::timing;
 use crate::vocab::{Docs, Refs, Type, VocabError};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -938,12 +939,56 @@ pub fn check<F: Component>(dir: &Path, bless: bool) -> Result<(), String> {
 }
 
 /// The test `#[mfdk::function]` emits: [`check`] in the crate's directory,
-/// blessing when `MFDK_BLESS` is `1`.
+/// blessing when `MFDK_BLESS` is `1`. It prints [`press_to_commit`], a
+/// finding that fails nothing.
 pub fn assert_current<F: Component>(dir: &str) {
     let bless = std::env::var_os("MFDK_BLESS").is_some_and(|v| v == "1");
     if let Err(e) = check::<F>(Path::new(dir), bless) {
         panic!("{e}");
     }
+    for line in press_to_commit::<F>().expect("a checked descriptor") {
+        println!("{line}");
+    }
+}
+
+/// The derived press-to-commit of `F`'s domain, if it has an output, at
+/// every rate and at the smallest and the largest block an instance can
+/// choose, a line each ([`timing::Latency`]).
+pub fn press_to_commit<F: Component>() -> Result<Vec<String>, DescribeError> {
+    let descriptor = descriptor::<F>()?;
+    let mut d = Describe::default();
+    F::describe(&mut d);
+    let params = F::Config::ty();
+    let mut lines = Vec::new();
+    for domain in &d.domains {
+        let mut outputs = (d.outputs.iter())
+            .filter(|o| o.domain == Some(domain.name()))
+            .peekable();
+        if outputs.peek().is_none() {
+            continue;
+        }
+        let discrete = outputs.any(|o| o.kind != describe::Audio::NAME);
+        let at = domain.at();
+        let (_, rates) = rates_of(domain.rate.as_ref(), &params, &at)?;
+        let (_, blocks) = domain.block.bounds(&params, &format!("{at}/block"))?;
+        let compute_us = domain.compute_us.expect("a rendered domain");
+        let (least, largest) = blocks.into_inner();
+        let mut ends = vec![least, largest];
+        ends.dedup();
+        let points = rates.iter().flat_map(|rate| {
+            ends.iter().map(move |&block| {
+                // At most the declared compute, which fits.
+                (*rate, block, compute_at(compute_us, block, largest) as u64)
+            })
+        });
+        lines.extend(timing::press_to_commit(
+            &descriptor,
+            domain.name(),
+            discrete,
+            points,
+        ));
+    }
+    Ok(lines)
 }
 
 fn state_schema<F: Component>(d: &Describe, types: &mut Refs) -> Result<Value, DescribeError> {

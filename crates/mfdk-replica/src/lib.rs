@@ -31,6 +31,7 @@ pub mod quorum;
 pub mod rejoin;
 pub mod report;
 pub mod restart;
+pub mod series;
 pub mod stamp;
 pub mod state;
 pub mod store;

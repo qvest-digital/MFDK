@@ -1777,8 +1777,8 @@ fn assert_current_in_the_bless_dir() {
 }
 
 /// `MFDK_BLESS=1` in the environment rewrites the files, and no other
-/// value does. Each run is a child process, so no other test sees the
-/// variable.
+/// value does. A run that passes prints the press-to-commit figures. Each
+/// run is a child process, so no other test sees the variable.
 #[test]
 fn bless_comes_from_the_environment() {
     let dir = scratch("bless-env");
@@ -1807,4 +1807,9 @@ fn bless_comes_from_the_environment() {
     assert!(file.exists() && dir.join(descriptor::LOCK_FILE).exists());
     let (ok, text) = run(None);
     assert!(ok, "{text}");
+    let figures = descriptor::press_to_commit::<Plain>().unwrap();
+    assert!(!figures.is_empty());
+    for line in figures {
+        assert!(text.contains(&line), "no {line} in:\n{text}");
+    }
 }

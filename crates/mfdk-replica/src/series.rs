@@ -1,0 +1,123 @@
+//! What a voter measures of its peers, as series of its registry: its own
+//! send jitter, and per peer slot the age of the last report heard
+//! directly and the offset of the peer's clock.
+
+use mfdk_obs::metrics::{Gauge, Registry};
+
+use crate::exchange::Exchange;
+
+/// The series of a voter's contact exchange, one of each per peer slot.
+pub struct Peers {
+    jitter: Gauge,
+    peers: Vec<Peer>,
+}
+
+struct Peer {
+    slot: String,
+    /// When its last report arrived, kept past the break of its contact,
+    /// so the age goes on growing.
+    heard: Option<u64>,
+    age: Gauge,
+    offset: Gauge,
+}
+
+impl Peers {
+    /// Registers the series with the peers in `slots`, NaN until measured.
+    pub fn register(r: &Registry, slots: impl IntoIterator<Item = String>) -> Peers {
+        let unmeasured = |name: &str, labels: &[(&str, &str)]| {
+            let g = r.gauge(name, labels);
+            g.set(f64::NAN);
+            g
+        };
+        Peers {
+            jitter: unmeasured("mfdk_contact_send_jitter_seconds", &[]),
+            peers: slots
+                .into_iter()
+                .map(|slot| Peer {
+                    age: unmeasured("mfdk_peer_contact_age_seconds", &[("peer", &slot)]),
+                    offset: unmeasured("mfdk_clock_offset_seconds", &[("peer", &slot)]),
+                    heard: None,
+                    slot,
+                })
+                .collect(),
+        }
+    }
+
+    /// Takes what `exchange` measured by now.
+    pub fn sample(&mut self, exchange: &Exchange) {
+        let latest = exchange.latest();
+        exchange.with(|c, now| {
+            self.jitter.set(seconds(c.send_jitter()));
+            for p in &mut self.peers {
+                let l = latest.get(&p.slot);
+                let offset = l.and_then(|l| c.clock_offset(l.node)).map(|(o, _)| o);
+                p.take(l.map(|l| l.at), offset, now);
+            }
+        });
+    }
+}
+
+impl Peer {
+    /// Its last report arrived at `at`, and its clock lies `offset` ns
+    /// ahead of this voter's; neither while its contact is broken.
+    fn take(&mut self, at: Option<u64>, offset: Option<i64>, now: u64) {
+        self.heard = at.or(self.heard);
+        let age = self.heard.map(|h| now.saturating_sub(h) as f64 / 1e9);
+        self.age.set(age.unwrap_or(f64::NAN));
+        self.offset.set(offset.map_or(f64::NAN, |o| o as f64 / 1e9));
+    }
+}
+
+/// A quantile in s, NaN until measured and infinite past its histogram's
+/// last bucket.
+fn seconds(ns: Option<u64>) -> f64 {
+    match ns {
+        None => f64::NAN,
+        Some(u64::MAX) => f64::INFINITY,
+        Some(ns) => ns as f64 / 1e9,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mfdk_time::window::MEASURED;
+
+    use super::*;
+    use crate::contact::{Contact, Timing};
+    use crate::report::Role;
+
+    const S: u64 = 1_000_000_000;
+
+    // A peer that broke off keeps ageing from its last report, which is
+    // when the age matters, and its clock offset is no longer known.
+    #[test]
+    fn a_peer_that_broke_off_keeps_ageing_and_loses_its_offset() {
+        let mut s = Peers::register(&Registry::new(), ["0".to_owned()]);
+        let p = &mut s.peers[0];
+        p.take(None, None, 5 * S);
+        assert!(p.age.get().is_nan() && p.offset.get().is_nan());
+        p.take(Some(5 * S), Some(-2_500_000), 6 * S);
+        assert_eq!((p.age.get(), p.offset.get()), (1.0, -0.0025));
+        p.take(None, None, 9 * S);
+        assert_eq!(p.age.get(), 4.0);
+        assert!(p.offset.get().is_nan());
+    }
+
+    #[test]
+    fn the_jitter_counts_once_measured() {
+        let timing = Timing {
+            w: 8_000_000,
+            g: 6_000_000,
+            d: 10_000_000,
+            m: 0,
+            cap: 80_000_000,
+        };
+        let mut c = Contact::new(1, Role::Witness, timing);
+        (1..MEASURED).for_each(|_| c.record_jitter(120_000, S));
+        assert!(seconds(c.send_jitter()).is_nan());
+        c.record_jitter(120_000, S);
+        assert_eq!(seconds(c.send_jitter()), 0.000_15);
+        (0..MEASURED).for_each(|_| c.record_jitter(S, S));
+        assert_eq!(seconds(c.send_jitter()), f64::INFINITY);
+    }
+}

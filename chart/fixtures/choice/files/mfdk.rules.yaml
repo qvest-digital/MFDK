@@ -57,6 +57,34 @@ groups:
         expr: max by (namespace, release) (mfdk_output_member_state{state="withheld"}) == 1
         for: 1m
         labels: {severity: warning}
+      # A replica withholds while a peer that produces commits. A tick the
+      # fence decides against reads `fenced` whatever the cause, so both
+      # states count. A verified clock needs a majority in contact, so a
+      # replica cut off from the others is left to MfdkClockUnverified. In
+      # a roll to another compatibility key the replicas still on the old
+      # key withhold by design, so a release with pods short of their
+      # StatefulSet's update revision does not count.
+      - alert: MfdkReplicaWithholdsAlone
+        expr: |
+          max by (namespace, release, output, pod) (
+            mfdk_output_member_state{state=~"withheld|fenced"} == 1
+            and on (namespace, pod) mfdk_clock_verified == 1
+          )
+          and on (namespace, release, output)
+          (
+            mfdk_output_member_state{state="committing"} == 1
+            and on (namespace, pod) mfdk_lifecycle_state{state="producing"} == 1
+          )
+          unless on (namespace, release)
+          (
+            label_replace(mfdk_build_info, "statefulset", "$1", "pod", "(.+)-[0-9]+")
+            and on (namespace, statefulset)
+            (kube_statefulset_status_update_revision
+              unless on (namespace, statefulset, revision)
+              kube_statefulset_status_current_revision)
+          )
+        for: 1m
+        labels: {severity: warning}
       - alert: MfdkReplicaDiverged
         expr: max by (namespace, release) (max_over_time(mfdk_replica_diverged[5m])) == 1
         labels: {severity: critical}
@@ -79,6 +107,18 @@ groups:
       - alert: MfdkClockUnverified
         expr: min by (namespace, release) (mfdk_clock_verified) == 0
         for: 1m
+        labels: {severity: warning}
+      # Half the guard leaves a voter that much drift before its clock
+      # turns unverified. Neither a peer out of contact, NaN, nor a guard
+      # of 0 before one is in force fires it.
+      - alert: MfdkClockOffsetHigh
+        expr: |
+          max by (namespace, release) (
+            abs(mfdk_clock_offset_seconds)
+            > on (namespace, pod) group_left ()
+            (0.5 * mfdk_clock_guard_seconds > 0)
+          ) > 0
+        for: 2m
         labels: {severity: warning}
       - alert: MfdkCpuThrottled
         expr: sum by (namespace, release) (rate(mfdk_process_cpu_throttled_seconds_total[5m])) > 0
@@ -137,6 +177,21 @@ groups:
       # other inputs and outputs run on.
       - alert: MfdkInputRefused
         expr: max by (namespace, release, input) (mfdk_input_state{state="refused"}) == 1
+        for: 1m
+        labels: {severity: warning}
+      # An input whose flow is not read: it reads its fill.
+      - alert: MfdkInputLost
+        expr: max by (namespace, release, input) (mfdk_input_state{state="filled"}) == 1
+        for: 1m
+        labels: {severity: warning}
+      # Only a set's leader updates the gauge, so a former leader's last
+      # value does not count. A singleton has no role.
+      - alert: MfdkMarginCeiling
+        expr: |
+          max by (namespace, release, field) (
+            mfdk_replica_raise_capped
+            unless on (namespace, pod) mfdk_replica_role{role="leader"} == 0
+          ) == 1
         for: 1m
         labels: {severity: warning}
       # An input absent at the end of the first start's wait with no floor
