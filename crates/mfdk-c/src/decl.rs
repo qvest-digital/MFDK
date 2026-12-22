@@ -528,6 +528,8 @@ pub struct Describer {
     pub domains: Vec<&'static str>,
     /// The domains last declared MFDK_EXEC_SOFT_RT_PULL.
     pub pull: Vec<&'static str>,
+    /// The first port declared MFDK_FILL_CONSTANT.
+    pub constant: Option<String>,
     pub error: Option<String>,
 }
 
@@ -567,6 +569,12 @@ pub fn declare(table: mfdk_function) -> Result<Decl, String> {
     }
     if table.process_pull.is_some() && d.domains.iter().any(|n| !d.pull.contains(n)) {
         return Err("process_pull runs a soft-rt pull domain only".into());
+    }
+    if let (Some(port), None) = (&d.constant, table.constant) {
+        return Err(format!(
+            "{port} fills with MFDK_FILL_CONSTANT, and the function has no constant to give \
+             its content"
+        ));
     }
     let (name, compute_version) = d.name.ok_or("describe calls mfdk_d_function")?;
     let (state_version, state) = d.state.ok_or("describe calls mfdk_d_state")?;
@@ -882,6 +890,9 @@ pub unsafe extern "C" fn mfdk_d_input(
         if let Some(f) = fill(x.fill)? {
             decl.fill(f);
         }
+        if x.fill == MFDK_FILL_CONSTANT {
+            b.constant.get_or_insert(format!("input {name}"));
+        }
         // SAFETY: the caller supplies nullable strings for the declaration.
         let (group, role) = unsafe { (opt_text(x.group, "group")?, opt_text(x.role, "role")?) };
         if let Some(group) = group {
@@ -992,6 +1003,9 @@ pub unsafe extern "C" fn mfdk_d_output(
         }
         if let Some(f) = fill(x.fill)? {
             decl.fill(f);
+        }
+        if x.fill == MFDK_FILL_CONSTANT {
+            b.constant.get_or_insert(format!("output {name}"));
         }
         if let Some(g) = geometry {
             decl.geometry(g);
@@ -1125,6 +1139,13 @@ pub unsafe extern "C" fn mfdk_d_command(
         };
         if b.commands.iter().any(|c| c.type_id == x.type_id) {
             return Err(format!("command {name}: type_id {} is taken", x.type_id));
+        }
+        if x.modes & !(MFDK_APPLY_IMMEDIATE | MFDK_APPLY_ABSOLUTE | MFDK_APPLY_RELATIVE) != 0 {
+            return Err(format!(
+                "command {name}: modes {:#x} has bits other than MFDK_APPLY_IMMEDIATE, \
+                 MFDK_APPLY_ABSOLUTE and MFDK_APPLY_RELATIVE",
+                x.modes
+            ));
         }
         let mut timing = Timing::default();
         if x.modes != 0 {

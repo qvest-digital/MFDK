@@ -1,6 +1,7 @@
 //! The code each derive and the function attribute emit.
 
 use crate::attrs::{self, FieldAttrs};
+use mfdk_describe::declare;
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
@@ -465,8 +466,6 @@ struct Ui {
     max_rate_hz: Option<u32>,
 }
 
-const MAX_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
-
 fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
     let mut out = CommandAttrs::default();
     let keys = [
@@ -476,7 +475,7 @@ fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
         match key {
             "name" => {
                 let name: LitStr = meta.value()?.parse()?;
-                if !attrs::command_name(&name.value()) {
+                if !declare::command_name(&name.value()) {
                     return Err(Error::new(
                         name.span(),
                         "a command name is lower-case letters, digits and underscores, starting with a letter",
@@ -487,7 +486,7 @@ fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
             "keys" => {
                 let keys = attrs::strings(meta)?;
                 for (i, key) in keys.iter().enumerate() {
-                    if !attrs::literal_pointer(&key.value()) {
+                    if !declare::literal_pointer(&key.value()) {
                         return Err(Error::new(
                             key.span(),
                             "a key is a literal JSON Pointer (RFC 6901) into the state, without placeholders",
@@ -546,7 +545,7 @@ fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
                     "max_ahead_ms" => {
                         let lit: LitInt = inner.value()?.parse()?;
                         match lit.base10_parse::<u64>() {
-                            Ok(ms) if (1..=MAX_AHEAD_MS).contains(&ms) => {
+                            Ok(ms) if (1..=declare::MAX_AHEAD_MS).contains(&ms) => {
                                 out.max_ahead_ms = Some(ms)
                             }
                             _ => {
@@ -994,7 +993,7 @@ fn command_name(
         .as_ref()
         .map_or_else(|| attrs::snake_case(&variant.ident), LitStr::value);
     let span = a.name.as_ref().map_or(variant.ident.span(), LitStr::span);
-    if !attrs::command_name(&wire) {
+    if !declare::command_name(&wire) {
         return Err(Error::new(
             span,
             "the variant's command name needs `#[mfdk(name = \"..\")]`",

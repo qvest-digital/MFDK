@@ -87,11 +87,20 @@ never which member or node served the bytes.
 | silence | zeros on every channel | the same |
 | none | `Missing` | `Missing` |
 
+A port declares the fills of its kind. Any other pair is refused in the
+[descriptor](../reference/descriptor.md):
+
+| kind | input | output |
+|---|---|---|
+| video | repeat, black, empty, constant, none | repeat, black, constant, none |
+| data | repeat, empty, constant, none | the same |
+| audio | silence, none | the same |
+| event | repeat, empty, none | the same |
+
 A constant fill's content is the bytes the function gives at set-up. On
 an output it must be one grain of the output's flow; on an input it is
 handed over as given, since no input flow is known when the lane is
-built. Constant on an audio or event port, or an input constant without
-content, refuses the lane.
+built. An input constant without content refuses the lane.
 
 ### Committed flows
 
@@ -209,12 +218,14 @@ its own slot's id from `MFDK_POD_NAME`.
 | step writes | the open grain, in place | one staging buffer |
 | commit | the open grain | the buffer copied into the grain, at the fence's answer |
 
-A data grain is zeroed before the step writes it, since libmxl resets only
-the header of a reused slot, and commits its declared length as its
-`grainSize`. A video grain is the flow's grain size, whatever `grainSize`
-the slot's last writer left in its header. An index at or below the last
-one committed is refused as an overlap, a sample range libmxl cannot place
-as `BadRange`. A writer checks the flow's files at open as a reader does,
+A data grain is zeroed before the step writes it, since libmxl resets
+only the header of a reused slot, and commits its declared length as its
+`grainSize`. A video grain is not: it holds what an earlier tick left
+there, which differs between replicas, so the step writes every byte of
+it. It is the flow's grain size, whatever `grainSize` the slot's last
+writer left in its header. An index at or below the last one committed
+is refused as an overlap, a sample range libmxl cannot place as
+`BadRange`. A writer checks the flow's files at open as a reader does,
 and a flow that fails is a `Layout` error, exit 78. A tick the replica
 cannot prove is written at its index, never left absent:
 

@@ -189,39 +189,26 @@ where
         .unwrap_or_else(|| Value::Object(Default::default()));
     let config = offline::config_of::<F>(&config).map_err(|e| bad(format!("config: {e}")))?;
     let mut run = Scenario::<F>::new(config);
-    for (family, names) in s
-        .get("members")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
+    let object = |key| part(s, key, "an object", Value::as_object);
+    for (family, names) in object("members")?.into_iter().flatten() {
         let names = names
             .as_array()
-            .into_iter()
-            .flatten()
-            .map(|n| n.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()
+            .and_then(|names| {
+                let names = names.iter().map(|n| n.as_str().map(str::to_owned));
+                names.collect::<Option<Vec<_>>>()
+            })
             .ok_or_else(|| bad(format!("members of {family}: a list of port names")))?;
         run.members.insert(family.clone(), names);
     }
-    for (port, synth) in s
-        .get("inputs")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
+    for (port, synth) in object("inputs")?.into_iter().flatten() {
         let synth = synth
             .as_str()
             .and_then(Synth::named)
             .ok_or_else(|| bad(format!("input {port}: no synth {synth}")))?;
         run.inputs.insert(port.clone(), synth);
     }
-    for cmd in s
-        .get("commands")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    let commands = part(s, "commands", "a list", Value::as_array)?;
+    for cmd in commands.into_iter().flatten() {
         run.commands.push(command::<F>(cmd).map_err(bad)?);
     }
 
@@ -236,7 +223,7 @@ where
         .run(&setup, range.clone(), Mode::Hash, math)
         .map_err(fails)?;
     let (perturbed, _) = run
-        .run(&setup, range.clone(), Mode::Perturb, math)
+        .run(&setup, range.clone(), Mode::Perturb(&plain.outcomes), math)
         .map_err(fails)?;
     if perturbed.hashes != plain.hashes {
         return Err(Error::Determinism(format!(
@@ -252,7 +239,12 @@ where
         let skip = ticks / 2;
         let later = range.start + skip * setup.block;
         let (shifted, _) = run
-            .run(&setup, later..range.end, Mode::Perturb, math)
+            .run(
+                &setup,
+                later..range.end,
+                Mode::Perturb(&plain.outcomes),
+                math,
+            )
             .map_err(fails)?;
         let differs = plain.ticks.iter().find_map(|(output, digests)| {
             let from = &digests[skip as usize..];
@@ -286,6 +278,18 @@ where
         .iter()
         .map(|(n, h)| (n.as_str(), h.as_str()));
     Ok(Row::new(key, outputs, &plain.hashes.state))
+}
+
+/// The part `key` of the scenario `s`, which must be `what`; `None` when it is
+/// left out.
+fn part<'s, T>(
+    s: &'s serde_json::Map<String, Value>,
+    key: &str,
+    what: &str,
+    read: impl Fn(&'s Value) -> Option<T>,
+) -> Result<Option<T>, Error> {
+    let part = |v| read(v).ok_or_else(|| Error::Scenario(format!("{key} must be {what}")));
+    s.get(key).map(part).transpose()
 }
 
 /// A command of the scenario: `{"at": <index>, "<name>": {<args>}}`.

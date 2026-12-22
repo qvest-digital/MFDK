@@ -48,6 +48,28 @@ or `channels` for audio. Zero leaves a limit unset.
 clock a domain declared before may write at most
 ([timing keys](descriptor.md#timing-keys)).
 
+A port with `MFDK_FILL_CONSTANT` takes its fill from the `constant`
+callback of `mfdk_function`, from minor 10. It gets the port, whether it
+is an output, and the configuration, and writes the content with
+`mfdk_buf_set`:
+
+| port | content |
+|---|---|
+| video output | one whole grain of its flow |
+| data output | `max_bytes` bytes, 4096 where that is 0 |
+| input | the bytes `process` reads |
+
+The callback is pure and gives the same bytes on every replica. The
+runtime calls it on the main thread before the first tick, after the
+extensions started, so other threads may exist. It calls it again for an
+output each time it builds the lane again. A function without the
+callback is refused with `MFDK_ERR_DESCRIBE`. Another status than
+`MFDK_OK` discards the content and is logged as `c_abi.refused`. No
+content, or another length for an output,
+[refuses the lane](../concepts/mxl-io.md#input-state-and-source): the
+process exits, or, where an output follows an input's geometry, holds its
+start and builds the lane again.
+
 `mfdk_d_signal_state` gives `process` a block of bytes, zero at start,
 that it keeps across ticks. With `mfdk_d_state_class(d,
 MFDK_STATE_UNBOUNDED)` a joining replica is handed those bytes from one
@@ -55,7 +77,9 @@ in the set, so they hold no pointers; an unbounded function has no
 soft-rt pull domain.
 
 `mfdk_describe_json` returns the descriptor's canonical bytes, or the
-reason a declaration is refused. `tests/c/tcgen.c` declares the
+reason a declaration is refused. A C declaration is held to the
+[rules](descriptor.md) of a Rust one, its commands' names, keys and
+`max_ahead_ms` included. `tests/c/tcgen.c` declares the
 timecode generator of `examples/timecode` in C, and its descriptor
 equals the committed one byte for byte. Run through C `reduce`, `derive`
 and `process` in the offline harness, it computes the Rust generator's

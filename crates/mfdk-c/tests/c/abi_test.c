@@ -95,6 +95,13 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
     case 4: /* an output struct of minor 1 */
         minor1_video(d);
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 11: /* a constant fill */
+        mfdk_d_output(d,
+                      &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                          .kind = MFDK_KIND_DATA, .name = "out", .domain = "d",
+                                          .format = "video/smpte291", .fill = MFDK_FILL_CONSTANT},
+                      &OUT);
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
     case 5: /* a signal state past the state's bound */
         mfdk_d_signal_state(d, (1u << 20) + 1);
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
@@ -133,6 +140,12 @@ static mfdk_status derive(void* u, const void* s, const void* c, void* p) {
 static mfdk_outcome process(void* u, mfdk_tick* t, const void* p) MFDK_NONBLOCKING {
     (void)u, (void)t, (void)p;
     return MFDK_WRITE;
+}
+
+static mfdk_status constant(void* u, mfdk_port port, bool output, const void* config,
+                            mfdk_buf* content) {
+    (void)u, (void)port, (void)output, (void)config;
+    return mfdk_buf_set(content, "", 1);
 }
 
 static const mfdk_function fn = {
@@ -175,6 +188,17 @@ int main(void) {
     variant = 0;
     CHECK(describe_json(&fn, buf) == MFDK_OK);
     CHECK(strstr(text(buf), "{\"a\":{\"default\":0,\"u32\":{}},\"b\":{\"default\":7,\"idx\":{}}}") != NULL);
+
+    /* A constant fill needs the callback that gives its content; a table
+     * that ends before it has none. */
+    variant = 11;
+    mfdk_function filled = fn;
+    filled.constant = constant;
+    CHECK(describe_json(&filled, buf) == MFDK_OK);
+    CHECK(strstr(text(buf), "\"options\":[\"constant\"]") != NULL);
+    filled.struct_size = offsetof(mfdk_function, constant);
+    CHECK(describe_json(&filled, buf) == MFDK_ERR_DESCRIBE);
+    CHECK(strstr(text(buf), "output out fills with MFDK_FILL_CONSTANT") != NULL);
 
     /* A refused declaration says why. */
     variant = 1;

@@ -244,16 +244,13 @@ impl<'d, 'l> Reader<'d, 'l> {
 
     /// The indices of the flow's readable history up to its head: a
     /// discrete flow's `grainCount - 1` grains, a continuous flow's
-    /// `bufferLength / 2` samples; `None` while libmxl gives no config.
+    /// `bufferLength / 2` samples. Always `Some`.
     pub fn depth(&self) -> Option<u64> {
-        if !self.format.discrete() {
-            return Some(self.ring / 2);
-        }
-        let config = self.config().ok()?;
-        // SAFETY: both variants of the union are plain integers, so any
-        // bytes are a valid value; a discrete flow's hold the discrete one.
-        let grains = unsafe { config.__bindgen_anon_1.discrete }.grainCount;
-        Some(u64::from(grains).saturating_sub(1))
+        Some(if self.format.discrete() {
+            self.ring.saturating_sub(1)
+        } else {
+            self.ring / 2
+        })
     }
 
     /// Hands `each` the bytes of the flow's readable history

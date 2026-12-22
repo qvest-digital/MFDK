@@ -66,9 +66,10 @@ pub trait Component: Function {
     /// declared with [`Fill::Constant`]: one grain of the port's flow.
     /// The lane checks an output's against its flow's grain when it is
     /// built, and an input's only for being there, not against the
-    /// input's flow. Called
-    /// once at start, off RT, for each such port; the MFDK chooses no
-    /// media content.
+    /// input's flow. Called off RT for each such port before the first
+    /// tick, and for an output again each time the lane is built again.
+    /// Every replica must give the same bytes. The MFDK chooses no media
+    /// content.
     fn constant(port: Port<'_>, config: &Self::Config) -> Vec<u8> {
         let _ = (port, config);
         Vec::new()
@@ -1178,7 +1179,16 @@ impl Card {
 }
 
 /// What a read that fails at the due time yields, or what an output
-/// writes when withheld locally.
+/// writes when withheld locally. A port takes the fills of its kind:
+///
+/// | fill | input | output |
+/// |---|---|---|
+/// | `Repeat` | video, data, event | video, data, event |
+/// | `Black` | video | video |
+/// | `Silence` | audio | audio |
+/// | `Empty` | video, data, event | data, event |
+/// | `Constant` | video, data | video, data |
+/// | `None` | every kind | every kind |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fill {
     Repeat,
@@ -1190,6 +1200,15 @@ pub enum Fill {
 }
 
 impl Fill {
+    const ALL: [Fill; 6] = [
+        Fill::Repeat,
+        Fill::Black,
+        Fill::Silence,
+        Fill::Empty,
+        Fill::Constant,
+        Fill::None,
+    ];
+
     fn name(self) -> &'static str {
         match self {
             Fill::Repeat => "repeat",
@@ -1209,14 +1228,39 @@ struct Fills {
 }
 
 impl Fills {
-    /// The entry of the fill at `at`.
-    fn render(&self, at: &str) -> Result<Value, DescribeError> {
+    /// The entry of the fill at `at` of a port of `kind`, `port` an input
+    /// or an output. It takes the fills the lane has content for: see
+    /// `Input` and `Writing::withhold` in `mfdk_rt::lane`.
+    fn render(&self, port: &str, kind: &str, at: &str) -> Result<Value, DescribeError> {
         let options: Vec<_> = self.options.iter().map(|f| f.name()).collect();
         once(&format!("{at}/options"), options.iter().copied())?;
         if !self.options.contains(&self.default) {
             return Err(DescribeError::new(
                 format!("{at}/default"),
                 "the fill default is not an option",
+            ));
+        }
+        let (video, audio) = (kind == Video::NAME, kind == Audio::NAME);
+        let taken = |fill: &Fill| match fill {
+            Fill::None => true,
+            Fill::Repeat => !audio,
+            Fill::Black => video,
+            Fill::Silence => audio,
+            // A video output writes a grain of its one size.
+            Fill::Empty => !audio && !(video && port == "output"),
+            Fill::Constant => video || kind == Data::NAME,
+        };
+        if let Some(i) = self.options.iter().position(|fill| !taken(fill)) {
+            let mut allowed = Fill::ALL.to_vec();
+            allowed.retain(taken);
+            let allowed: Vec<_> = allowed.iter().map(|f| f.name()).collect();
+            return Err(DescribeError::new(
+                format!("{at}/options/{i}"),
+                format!(
+                    "`{}` is no fill of {kind} {port}s, which take {}",
+                    options[i],
+                    allowed.join(", ")
+                ),
             ));
         }
         Ok(json!({"options": options, "default": self.default.name()}))
@@ -1503,7 +1547,7 @@ impl InputDecl {
             input["cardinality"] = json!({"min": card.min, "max": card.max.render()});
         }
         if let Some(fill) = &self.fill {
-            input["fill"] = fill.render(&format!("{at}/fill"))?;
+            input["fill"] = fill.render("input", self.kind, &format!("{at}/fill"))?;
         }
         grouping(&mut input, at, self.group, self.role)?;
         if self.nmos {
@@ -1876,7 +1920,7 @@ impl OutputDecl {
             output["maxEventBytes"] = bytes.into();
         }
         if let Some(fill) = &self.fill {
-            output["fill"] = fill.render(&format!("{at}/fill"))?;
+            output["fill"] = fill.render("output", self.kind, &format!("{at}/fill"))?;
         }
         grouping(&mut output, at, self.group, self.role)?;
         if self.nmos {
@@ -2943,6 +2987,75 @@ mod tests {
             let names: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
             json!({"keys": names, "defaults": defaults})
         })
+    }
+
+    #[test]
+    fn a_port_declares_only_the_fills_its_kind_can_hand_over() {
+        use Fill::*;
+        let p = params();
+        let (video, data) = ("video/v210", "video/smpte291");
+        let refused = |rendered: Result<Value, DescribeError>| match rendered {
+            Ok(_) => false,
+            Err(e) => {
+                assert_eq!(e.at, "/p/fill/options/1", "{e}");
+                assert!(e.reason.ends_with("none"), "{e}");
+                true
+            }
+        };
+        for (fill, inputs, outputs) in [
+            // Whether video, data, audio and event ports take the fill.
+            (Repeat, [true, true, false, true], [true, true, false, true]),
+            (
+                Black,
+                [true, false, false, false],
+                [true, false, false, false],
+            ),
+            (
+                Silence,
+                [false, false, true, false],
+                [false, false, true, false],
+            ),
+            // A video output's grain has one size, so none is empty.
+            (Empty, [true, true, false, true], [false, true, false, true]),
+            (
+                Constant,
+                [true, true, false, false],
+                [true, true, false, false],
+            ),
+        ] {
+            let mut d = Describe::default();
+            let options = &[None, fill];
+            let input = |i: &mut InputDecl, format| {
+                !refused(
+                    i.formats([format])
+                        .fill_options(options, None)
+                        .render("/p", &p),
+                )
+            };
+            let taken = [
+                input(d.input(In::<Video>::new("p")), video),
+                input(d.input(In::<Data>::new("p")), data),
+                input(d.input(In::<Audio>::new("p")), "audio/float32"),
+                input(d.input(In::<Event>::new("p")), data),
+            ];
+            assert_eq!(taken, inputs, "{fill:?} on an input");
+            let output = |o: &mut OutputDecl, format| {
+                let o = o.domain(Domain::new("d")).format(format);
+                !refused(o.fill_options(options, None).render("/p", &p, &[]))
+            };
+            let frame = Geometry::video(Expr::lit(1920), Expr::lit(1080));
+            let taken = [
+                output(d.output(Out::<Video>::new("p")).geometry(frame), video),
+                output(d.output(Out::<Data>::new("p")), data),
+                output(
+                    d.output(Out::<Audio>::new("p"))
+                        .geometry(Geometry::audio(Expr::lit(2))),
+                    "audio/float32",
+                ),
+                output(d.output(Out::<Event>::new("p")).capacity(1, 8), data),
+            ];
+            assert_eq!(taken, outputs, "{fill:?} on an output");
+        }
     }
 
     #[test]

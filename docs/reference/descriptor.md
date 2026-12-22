@@ -242,8 +242,10 @@ section first.
 
 - an input without formats, caps of another kind or without formats, a
   frame on caps not a video input's or channels on caps not an audio
-  input's, a cardinality on a single port, a repeated fill option, or a
-  fill default outside its options;
+  input's, a cardinality on a single port, a repeated fill option, a
+  fill default outside its options, or a fill the
+  [port's kind](../concepts/mxl-io.md#input-state-and-source) does not
+  take, on an input or an output;
 - an output without a domain or format, naming an undeclared domain, an
   audio or video output without a geometry, a geometry, `verify`,
   `maxBytes`, `anc` or capacity on a kind that has none, `verify` on an
@@ -258,8 +260,11 @@ section first.
   a secret, metric, log event, telemetry topic, extension, device
   resource, role, platform or CPU baseline platform declared twice;
 - an empty string where the descriptor writes a name, no role, no
-  platform, a secret without keys, a command without keys, or a device
-  count or memory of zero;
+  platform, a secret without keys, or a device count or memory of zero;
+- a command declared twice, without keys or an apply mode, with a name, a
+  key or a `max_ahead_ms` outside the
+  [command rules](declarations.md#commands); the Rust derive refuses
+  these when it compiles;
 - a metric or log event name other than lower-case letters, digits and
   underscores, not starting with a digit;
 - metrics that export more series than the series budget, 500 unless

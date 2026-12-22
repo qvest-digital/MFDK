@@ -393,6 +393,17 @@ fn a_scenario_names_only_known_keys_commands_and_synths() {
             "no input named dst",
         ),
         (r#"{"range": [0, 1], "config": {"add": -1}}"#, "config"),
+        (r#"{"range": [0, 1], "members": []}"#, "members must be"),
+        (r#"{"range": [0, 1], "inputs": ["src"]}"#, "inputs must be"),
+        (r#"{"range": [0, 1], "inputs": null}"#, "inputs must be"),
+        (
+            r#"{"range": [0, 1], "commands": {"at": 0, "set": {"add": 1}}}"#,
+            "commands must be",
+        ),
+        (
+            r#"{"range": [0, 1], "members": {"ins": "in-1"}}"#,
+            "members of ins: a list of port names",
+        ),
         (
             r#"{"range": [0, 2], "commands": [{"at": 2, "set": {"add": 1}}]}"#,
             "a command at 2, at or after the range's end",

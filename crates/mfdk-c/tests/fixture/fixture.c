@@ -313,12 +313,16 @@ const mfdk_function fx_audio = {
     .process = au_process,
 };
 
-/* The pull loop: runs and commits the first tick, leaves the second
+/* The pull loop: a call without room for the tick's index is refused and
+ * takes no tick. It runs and commits the first tick, leaves the second
  * unrun for the clock thread to withhold, refuses to withhold a tick
  * that ran, and returns. *fates gets the fate of each commit. */
 mfdk_status fx_audio_loop(void* user, mfdk_pull* pull) {
     mfdk_fate* fates = user;
-    mfdk_pull_info info = {.struct_size = sizeof info};
+    mfdk_pull_info info = {0};
+    if (mfdk_pull_next(pull, NULL) != MFDK_ERR_ARG || mfdk_pull_next(pull, &info) != MFDK_ERR_ARG)
+        return MFDK_ERR_ARG;
+    info.struct_size = sizeof info;
     if (mfdk_pull_next(pull, &info) != MFDK_OK || mfdk_pull_run(pull) != MFDK_OK) return MFDK_ERR_ARG;
     if (mfdk_pull_withhold(pull) != MFDK_ERR_STATE) return MFDK_ERR_ARG;
     if (mfdk_pull_commit(pull, &fates[0]) != MFDK_OK) return MFDK_ERR_ARG;
@@ -469,4 +473,108 @@ const mfdk_function fx_pin = {
     .reduce = reduce,
     .derive = derive,
     .process = dv_process,
+};
+
+/* fx_commands: declares the commands of the fx_command_list its user
+ * pointer names. */
+typedef struct {
+    const mfdk_command_desc* commands;
+    uint32_t n;
+} fx_command_list;
+
+static mfdk_status cm_describe(void* user, mfdk_describer* d) {
+    const fx_command_list* list = user;
+    mfdk_d_function(d, "fx_commands", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .compute_us = 1000});
+    for (uint32_t i = 0; i < list->n; i++) mfdk_d_command(d, &list->commands[i]);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+const mfdk_function fx_commands = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = cm_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = dv_process,
+};
+
+/* fx_constant: an input and an output that fill with content of the
+ * function's own; the output's is a grain of the configured level. process
+ * writes 0x55 into its output, which it leaves alone on the tick *user. */
+typedef struct {
+    uint32_t level;
+} ct_config;
+
+static const mfdk_field ct_fields[] = {
+    {.struct_size = sizeof(mfdk_field), .type = MFDK_T_U32, .name = "level",
+     .offset = offsetof(ct_config, level), .default_json = "7", .change = MFDK_CHANGE_KEY},
+};
+static mfdk_port CT_FIRST, CT_IN, CT_OUT;
+
+static mfdk_status ct_describe(void* user, mfdk_describer* d) {
+    (void)user;
+    mfdk_d_function(d, "fx_constant", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .exec = MFDK_EXEC_SOFT_RT_PULL,
+                                         .compute_us = 1000});
+    mfdk_input_desc in = {.struct_size = sizeof in, .kind = MFDK_KIND_DATA, .name = "first",
+                          .formats = EV_FORMATS, .nformats = 1};
+    mfdk_d_input(d, &in, &CT_FIRST);
+    in.name = "in";
+    in.fill = MFDK_FILL_CONSTANT;
+    mfdk_d_input(d, &in, &CT_IN);
+    mfdk_d_output(d,
+                  &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                      .kind = MFDK_KIND_DATA, .name = "out", .domain = "d",
+                                      .format = "video/smpte291", .fill = MFDK_FILL_CONSTANT},
+                  &CT_OUT);
+    mfdk_d_parameters(d, ct_fields, 1, sizeof(ct_config));
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+static mfdk_status ct_constant(void* user, mfdk_port port, bool output, const void* config,
+                               mfdk_buf* content) {
+    (void)user;
+    char grain[4096];
+    if (!output && port == CT_IN) return mfdk_buf_set(content, "none yet", 8);
+    if (!output || port != CT_OUT) {
+        mfdk_buf_set(content, "part", 4);
+        return MFDK_ERR_PORT;
+    }
+    memset(grain, (int)((const ct_config*)config)->level, sizeof grain);
+    return mfdk_buf_set(content, grain, sizeof grain);
+}
+
+static mfdk_outcome ct_process(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING {
+    (void)params;
+    const uint64_t* skip = user;
+    mfdk_tick_info info = {.struct_size = sizeof info};
+    mfdk_slot out = {.struct_size = sizeof out};
+    if (mfdk_tick_get_info(t, &info) != MFDK_OK) return MFDK_INVALID;
+    if (skip && info.index == *skip) return MFDK_WRITE;
+    if (mfdk_tick_output(t, CT_OUT, &out) != MFDK_OK) return MFDK_INVALID;
+    memset(out.data, 0x55, out.len);
+    return MFDK_WRITE;
+}
+
+/* Runs and commits two ticks and withholds a third. */
+mfdk_status fx_constant_loop(void* user, mfdk_pull* pull) {
+    mfdk_pull_info info = {.struct_size = sizeof info};
+    mfdk_fate fate;
+    (void)user;
+    for (int i = 0; i < 2; i++)
+        if (mfdk_pull_next(pull, &info) != MFDK_OK || mfdk_pull_run(pull) != MFDK_OK ||
+            mfdk_pull_commit(pull, &fate) != MFDK_OK)
+            return MFDK_ERR_ARG;
+    return mfdk_pull_next(pull, &info) != MFDK_OK ? MFDK_ERR_ARG : mfdk_pull_withhold(pull);
+}
+
+const mfdk_function fx_constant = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = ct_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = ct_process,
+    .constant = ct_constant,
 };
