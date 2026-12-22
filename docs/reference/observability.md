@@ -142,6 +142,7 @@ test imposes no separate limit on each input.
 | telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped; `mfdk_status_snapshot_age_seconds`, the age of the `/status` page at the scrape, NaN before the first page |
 | sign-in | `mfdk_auth_mode`, a replica only; `mfdk_auth_requests_total` by method (`token` the static token, `bearer` another bearer token, `session` a browser session) and outcome, `ok` or `refused`: a request without a credential counts nowhere, a bearer that is no JWT counts under `token` where a static token is configured, and an open view stream is checked again every second and at each command, each check counting; `mfdk_auth_provider_up`, 1 while the issuer answered the last request to it without a server error, NaN before the first; `mfdk_auth_jwks_refresh_total` by outcome; `mfdk_auth_grace_requests_total`, the session checks admitted only by the [grace](http-api.md#browser-sign-in) |
 | view streams | `mfdk_ui_connections`, the open [view streams](http-api.md#the-view-stream) of the command API; `mfdk_ui_resumes_total`, those resumed from the cursor their client held; `mfdk_ui_stream_resets_total` by cause: `ring`, a snapshot because the replica no longer held the client's cursor, and `send`, a stream dropped because its client took longer than 5 s to take a message |
+| NMOS | with IS-04 on: `mfdk_nmos_registered`, 1 while this process keeps the [Node registered](../concepts/nmos.md), as the registry in use answered its last request, and 0 on a replica that is not the registrar; `mfdk_nmos_heartbeat_age_seconds`, since a registry last accepted its heartbeat, NaN before the first; `mfdk_nmos_registrations_total` by outcome, the resources posted that the registry accepted, `ok`, or did not, `failed` |
 | secrets | `mfdk_secret_loaded_timestamp_seconds{secret}`, when the values in use were read; `mfdk_secret_reload_failures_total{secret}` |
 | peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the CA certificate the voter issues from expires; `{cert="peer_leaf"}`, when its leaf expires; `mfdk_peer_leaf_reissue_failures_total` |
 | witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS; `mfdk_contact_send_jitter_seconds`, the p99.99 send jitter over the last 300 s, NaN until 10,000 samples; and per engine slot `peer`, `mfdk_peer_contact_age_seconds`, since its last report arrived directly, and `mfdk_clock_offset_seconds`, its clock less the witness's, off by up to half the least round trip of the last 64, NaN while it is out of contact |
@@ -344,7 +345,7 @@ itself, so the scrape renames none.
 
 | file | content |
 |---|---|
-| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, a replica's store |
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, a replica's store, the NMOS registration |
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 
@@ -376,6 +377,7 @@ only the namespace of their PrometheusRule.
 | `MfdkRtDegraded` | warning | an RT set-up step degraded |
 | `MfdkAuthOff` | warning | the command API's sign-in is off, so every request that reaches it is the admin's |
 | `MfdkTokenRefused` | warning | a client presented a static token the instance does not hold in the last 10 min, such as one read before its Secret was replaced; have the client read the token again |
+| `MfdkNmosUnregistered` | warning | with IS-04 on, no replica of the release has been registered with an NMOS registry for 2 min; an instance whose network has no registry fires it too |
 | `MfdkTelemetryDropped` | warning | log records or lane reports were dropped in each 5 min window for 5 min |
 | `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |

@@ -2753,6 +2753,9 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
         upgrade = Some(Arc::new(take) as Arc<mfdk_obs::ops::Upgrade>);
         n.device = Some(device);
     }
+    if let Some(series) = obs::get().and_then(|o| o.nmos.clone()) {
+        n.series = series;
+    }
     let served = Arc::new(Mutex::new(n.resources(replica)));
     let listen = env::var("MFDK_NMOS_LISTEN").unwrap_or_else(|_| format!("0.0.0.0:{}", nmos::PORT));
     nmos::listen(&listen, Arc::clone(&served), connection, upgrade)?;

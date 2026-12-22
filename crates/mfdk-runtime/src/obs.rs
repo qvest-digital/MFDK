@@ -303,6 +303,8 @@ pub struct Obs {
     pub auth: mfdk_api::series::Auth,
     /// What the command API's view streams report to.
     pub streams: mfdk_api::series::Streams,
+    /// What the NMOS registrar reports to, with IS-04 on.
+    pub nmos: Option<crate::nmos::Series>,
 }
 
 impl Obs {
@@ -479,6 +481,7 @@ impl Obs {
             secrets: Secrets::new(b.descriptor, &r),
             auth: mfdk_api::series::Auth::register(&r),
             streams: mfdk_api::series::Streams::register(&r),
+            nmos: (b.descriptor["nmos"]["is04"] == true).then(|| crate::nmos::Series::register(&r)),
             health: Arc::new(Health::exported(&r)),
             registry: r,
         }
@@ -1297,6 +1300,7 @@ mod tests {
             "metrics": [{"name": "frames_total", "kind": "counter"}],
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
             "secrets": [{"name": "license", "keys": ["key"]}],
+            "nmos": {"is04": true},
         })
     }
 
@@ -1600,6 +1604,27 @@ mod tests {
                 assert_eq!(exported, given, "{} in {profile}", spec.name);
             }
         }
+    }
+
+    // Without IS-04 there is no registration to report, which an alert on
+    // a gauge at 0 would take for a lost one.
+    #[test]
+    fn without_nmos_the_registrar_has_no_series() {
+        let mut d = descriptor();
+        d["nmos"]["is04"] = false.into();
+        let b = Booking {
+            descriptor: &d,
+            profile: "lockstep",
+            slot: 0,
+            key: String::new(),
+            config_hash: None,
+            inputs: vec![],
+            outputs: vec![],
+            input_histogram: false,
+            tick_ns: 20_000_000,
+        };
+        let text = Obs::new(&b, Default::default()).registry.render();
+        assert!(!text.contains("mfdk_nmos_"), "{text}");
     }
 
     // Per-port growth must stay linear. The total budget also bounds

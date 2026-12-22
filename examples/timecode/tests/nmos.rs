@@ -774,15 +774,22 @@ fn call(
 // The device model browses alike on every engine. A Set through one
 // engine answers once it applied, and every engine then holds the value
 // and notifies its subscribers; a read-only property refuses a Set, and a
-// counter reset also answers once it applied.
+// counter reset also answers once it applied. Each engine's metrics show
+// its store, one engine the registration, and one a view stream and the
+// token it refused.
 fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     let mut set = Set::new(name, 3, false);
     for b in &mut set.engines {
         b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
-        b.set("MFDK_AUTH_MODE", "off");
+        b.set("MFDK_AUTH_MODE", "token");
+        b.set("MFDK_API_TOKEN", "held");
         b.set("MFDK_API_LISTEN", "127.0.0.1:0");
     }
-    let (_engines, _) = set.start();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = free.local_addr().unwrap().to_string();
+    drop(free);
+    set.engines[0].set("MFDK_API_LISTEN", &api);
+    let (_engines, said) = set.start();
     let nmos = |k: usize| env(&set.engines[k], "MFDK_NMOS_LISTEN").to_owned();
     let (mut a, mut b) = (ncp(&nmos(0)), ncp(&nmos(1)));
     let members = |ws: &mut _| call(ws, 1, (2, 1), json!({"recurse": true}))["value"].clone();
@@ -826,6 +833,47 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         .find(|m| m["classId"] == json!([1, 2, 2, 2]));
     let oid = monitor.unwrap()["oid"].as_u64().unwrap();
     assert_eq!(call(&mut b, oid, (4, 2), json!({}))["status"], 200);
+    let view = |token: &str| {
+        let url = format!("ws://{api}/api/v1/ws").parse().unwrap();
+        let request = tungstenite::ClientRequestBuilder::new(url)
+            .with_header("Authorization", format!("Bearer {token}"));
+        tungstenite::client(request, TcpStream::connect(&api).unwrap()).unwrap()
+    };
+    // The upgrade completes and the stream is refused on it.
+    let _streams = [view("other"), view("held")];
+    let sum = |series: &str| -> f64 {
+        let ops = said.iter().flat_map(|s| s.lines());
+        ops.filter_map(|l| l.strip_prefix("mfdk: ops listener on "))
+            .map(|addr| {
+                let text = process::ops_get(addr, "/metrics");
+                let line = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '));
+                line.unwrap().parse::<f64>().unwrap()
+            })
+            .sum()
+    };
+    let start = Instant::now();
+    let checks = |o| {
+        sum(&format!(
+            "mfdk_auth_requests_total{{method=\"token\",outcome=\"{o}\"}}"
+        ))
+    };
+    let read = || {
+        (
+            sum("mfdk_nmos_registered"),
+            sum("mfdk_ui_connections"),
+            checks("refused"),
+        )
+    };
+    while read() != (1.0, 1.0, 1.0) {
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", read());
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(sum("mfdk_nmos_registrations_total{outcome=\"ok\"}") > 0.0);
+    assert!(checks("ok") > 0.0);
+    assert!(sum("mfdk_store_bytes") > 0.0);
+    assert!(sum("mfdk_store_bound_bytes") > sum("mfdk_store_bytes"));
 }
 
 #[test]

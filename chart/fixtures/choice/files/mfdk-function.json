@@ -397,6 +397,33 @@
           "legendFormat": "{{pod}}"
         }
       ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "NMOS registration",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_nmos_registered{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} registered"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (outcome) (increase(mfdk_nmos_registrations_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "posts {{outcome}}"
+        }
+      ]
     }
   ]
 }

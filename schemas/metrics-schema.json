@@ -676,6 +676,36 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_nmos_registered",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while this process keeps the Node registered, as the registry in use answered its last request; 0 on a replica that is not the registrar. Exported with IS-04 on",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_heartbeat_age_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "Time since a registry last accepted this process's heartbeat, NaN before the first and while it is not the registrar. Exported with IS-04 on",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_registrations_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Resources posted to a registry, by whether it accepted them. Exported with IS-04 on",
+      "labels": {"outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_audit_records_dropped_total",
       "type": "counter",
       "unit": "",

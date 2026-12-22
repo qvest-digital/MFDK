@@ -743,3 +743,22 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 12m, alertname: MfdkStoreNearLimit, exp_alerts: []}
+  # A set none of whose replicas is registered for 2 min fires; one whose
+  # registrar moves to another replica does not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_nmos_registered{namespace="a", release="r", pod="r-0"}'
+        values: '1x4 0x15 1x20'
+      - series: 'mfdk_nmos_registered{namespace="a", release="r", pod="r-1"}'
+        values: '0x40'
+      - series: 'mfdk_nmos_registered{namespace="a", release="q", pod="q-0"}'
+        values: '1x10 0x30'
+      - series: 'mfdk_nmos_registered{namespace="a", release="q", pod="q-1"}'
+        values: '0x12 1x28'
+    alert_rule_test:
+      - {eval_time: 3m, alertname: MfdkNmosUnregistered, exp_alerts: []}
+      - eval_time: 4m
+        alertname: MfdkNmosUnregistered
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 6m, alertname: MfdkNmosUnregistered, exp_alerts: []}
