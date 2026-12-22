@@ -36,7 +36,7 @@ use tokio::sync::Notify;
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{
     AnyError, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend, RaftLogReader,
-    SnapshotMeta, StorageError, StorageIOError, Vote,
+    SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote,
 };
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +122,10 @@ pub enum Change<'a> {
     /// Every entry at or below it is applied in the snapshot's state or
     /// was overwritten, and the store no longer needs it.
     Installed(LogId<NodeId>),
+    /// The newest configuration in the snapshot the store held when
+    /// observing began, or the state machine installed: the entries that
+    /// brought it are not told.
+    Configured(&'a StoredMembership<NodeId, Member>),
     /// The store holds a snapshot through this entry now, built or
     /// installed.
     Saved(LogId<NodeId>),
@@ -707,6 +711,9 @@ impl Store {
         if let Some(last) = g.installed {
             f(Change::Installed(last));
         }
+        if let Some((meta, _)) = &g.snapshot {
+            f(Change::Configured(&meta.last_membership));
+        }
         for (entry, _) in g.entries.values() {
             if applied.is_some_and(|a| entry.log_id.index <= a.index) {
                 f(Change::Held(entry));
@@ -736,6 +743,9 @@ impl Store {
         g.installed = Some(last);
         if let Some(f) = &g.observer {
             f(Change::Installed(last));
+            if let Some((meta, _)) = &g.snapshot {
+                f(Change::Configured(&meta.last_membership));
+            }
         }
     }
 
@@ -1360,6 +1370,7 @@ mod tests {
                     Change::Committed(e) => (e.log_id.index, Some(u64::MAX)),
                     Change::Installed(l) => (l.index, Some(u64::MAX - 1)),
                     Change::Saved(l) => (l.index, Some(u64::MAX - 2)),
+                    Change::Configured(_) => return,
                 })
             }
         });
@@ -1393,6 +1404,7 @@ mod tests {
             move |c| {
                 seen.lock().unwrap().push(match c {
                     Change::Saved(l) => (l.index, "saved"),
+                    Change::Configured(_) => return,
                     Change::Held(e) => (e.log_id.index, "held"),
                     Change::Restored(e) => (e.log_id.index, "restored"),
                     _ => (0, "other"),

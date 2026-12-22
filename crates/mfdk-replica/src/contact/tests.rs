@@ -1,5 +1,6 @@
 use openraft::CommittedLeaderId;
 
+mod evidence;
 use super::*;
 
 const MS: u64 = 1_000_000;
@@ -3568,3 +3569,5 @@ fn a_witness_forgets_what_every_voter_committed() {
 
 mod late_change;
 mod listed;
+mod net;
+mod silence;

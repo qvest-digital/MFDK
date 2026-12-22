@@ -2538,8 +2538,10 @@ impl Decider {
         // Read before the take: a step counted later is taken later, and
         // keeps its fence until then.
         let steps = self.clock.count();
-        if let Some(at) = self.clock.take() {
-            self.exchange.with(|c, _| c.clock_step(at));
+        if self.clock.take().is_some() {
+            // At the time of this call: report periods may have run since the
+            // scheduler noted the step, and the contact core counts them.
+            self.exchange.with(|c, now| c.clock_step(now));
         }
         if self.clock.fences(u64::MAX) {
             self.exchange.with(|c, now| {

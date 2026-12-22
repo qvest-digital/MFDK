@@ -1308,7 +1308,9 @@ fn exchange_on<S>(
     });
     let (raft, endpoint) = (voter.raft.clone(), voter.endpoint.clone());
     let tls = (acceptor, connector);
-    Exchange::start_on(tai, contact, raft, peers, listener, tls, endpoint).unwrap()
+    let exchange = Exchange::start_on(tai, contact, raft, peers, listener, tls, endpoint).unwrap();
+    exchange.follow(&voter.store);
+    exchange
 }
 
 impl Contacts {
@@ -1650,9 +1652,6 @@ async fn a_followed_store_feeds_stored_and_committed_entries_to_the_contact_core
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
     let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
-    for voter in &v {
-        contacts.of(voter.id).follow(&voter.store);
-    }
     let tai = mfdk_replica::exchange::tai_now();
     let all: Vec<_> = v.iter().collect();
     write(&v[0].raft, &all, &command(1, None, 7, 1, tai, TIMING.cap)).await;
@@ -2041,7 +2040,6 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
     let contacts = Contacts::start_at(&v, false, timing).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     for voter in &v {
-        contacts.of(voter.id).follow(&voter.store);
         contacts
             .of(voter.id)
             .with(|c, now| c.set_processed(Some(now), None));
@@ -2173,7 +2171,6 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
     let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
     let mut v = voters_with(&ca, &dirs, commands).await;
     let mut contacts = Contacts::start(&v[..2], false).await;
-    contacts.of(1).follow(&v[0].store);
     let enable = Entry {
         e_ns: 0,
         floor_ns: 0,
@@ -2217,7 +2214,6 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
     };
     let two = restart(2).await;
     contacts.restart(&two);
-    contacts.of(2).follow(&two.store);
     for id in [1, 2] {
         contacts.of(id).with(|c, now| {
             assert!(now > a);
@@ -2586,7 +2582,6 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
     let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
     for x in &v {
-        contacts.of(x.id).follow(&x.store);
         contacts
             .of(x.id)
             .with(|c, now| c.set_processed(Some(now), None));
@@ -3213,7 +3208,6 @@ mod two_plus_w {
         let set = within("the set forms", set_with(&ca, &dirs, || Nothing, config)).await;
         let mut s = Detached::new(set);
         let e1 = &s.engines[0];
-        s.of(1).follow(&e1.store);
         tokio::spawn({
             let (store, raft) = (e1.store.clone(), e1.raft.clone());
             async move { store.snapshot_when_due(raft).await }
@@ -3576,9 +3570,6 @@ async fn fault_case(
     })
     .await;
     let contacts = Contacts::start(&v, false).await;
-    for x in &v {
-        contacts.of(x.id).follow(&x.store);
-    }
     let all: Vec<_> = v.iter().collect();
     let enable = Entry {
         e_ns: 0,
@@ -3841,9 +3832,6 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     form(&v).await;
     let addrs: Vec<_> = v.iter().map(|x| x.addr.clone()).collect();
     let contacts = Contacts::start(&v[..3], false).await;
-    for x in &v[..3] {
-        contacts.of(x.id).follow(&x.store);
-    }
     let enable = Entry {
         e_ns: 0,
         floor_ns: 0,

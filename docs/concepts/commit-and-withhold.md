@@ -67,12 +67,14 @@ sequenceDiagram
 ## Evidence
 
 A held tick commits through once every other engine voter of each set
-of the configuration gave evidence. A voter gives evidence when it:
+of every configuration [in force](contact.md#the-fence) for it gave
+evidence: also one that left and may have committed the tick before. A
+voter gives evidence when it:
 
 - withheld the tick;
 - holds the tick at a lower rank;
 - holds or committed it with an equal digest;
-- is silent: a majority of every set, this voter included, held it
+- is silent: a majority of every such set, this voter included, held it
   silent in reports sent at or after the tick's due time, and none of
   them received a report it sent at or after the tick's fence point, the
   tick's end less w.

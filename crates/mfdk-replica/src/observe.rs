@@ -641,6 +641,10 @@ pub struct Observed {
     /// member flows publish their write lateness and earliest commit from
     /// it, and a replica that starts later takes it.
     pub starting: Option<Timing>,
+    /// Each value the largest any timing entered had. Never pruned: a
+    /// voter whose log lags may still decide ticks under a timing that a
+    /// later one replaced long ago.
+    pub largest: Option<Timing>,
     /// Each input's state from each apply point on.
     pub live: BTreeMap<u16, Vec<(u64, bool)>>,
     /// Each input's readable history, in ns, from each apply point on.
@@ -896,13 +900,18 @@ impl Observed {
         self.registrar = Some((ordinal, pod_ip, e_ns.max(after)));
     }
 
+    fn enter(&mut self, at: u64, timing: Timing) {
+        keep(&mut self.timing, at, timing);
+        self.largest = Some(self.largest.map_or(timing, |t| t.max(timing)));
+    }
+
     /// Records `body` if it is an observation, a clock verdict or a rank
     /// order.
     pub fn apply(&mut self, body: &Body) {
         match body {
             Body::Timing { timing, apply_ns } => {
                 self.starting.get_or_insert(*timing);
-                keep(&mut self.timing, *apply_ns, *timing);
+                self.enter(*apply_ns, *timing);
             }
             Body::Restart {
                 timing,
@@ -911,7 +920,7 @@ impl Observed {
                 cause,
             } => {
                 self.starting = Some(*timing);
-                keep(&mut self.timing, *start_ns, *timing);
+                self.enter(*start_ns, *timing);
                 self.restarted = Some((*cause, *formed_ns, *start_ns));
             }
             Body::InputLiveness {

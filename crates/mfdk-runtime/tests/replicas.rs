@@ -1556,9 +1556,17 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
     let verified = || replicas[0].exchange.with(|c, now| c.clock_verified(now));
     assert!(verified(), "verified before the step");
     let steps = fence.clock().expect("the fence takes clock steps");
-    steps.step(tai_now());
+    // Noted 50 ms before the turn: the contact core counts the report periods
+    // since, so it takes the step at the time of the call.
+    let called = tai_now();
+    steps.step(called - 50_000_000);
     decider.turn(&mfdk_time::Harness);
     assert!(!verified(), "verified after the step");
+    let taken = replicas[0].exchange.with(|c, _| c.stepped_at());
+    assert!(
+        taken >= Some(called),
+        "{taken:?} before the turn at {called}"
+    );
     drop((fence, decider));
     replicas.pop().unwrap().stop();
 }

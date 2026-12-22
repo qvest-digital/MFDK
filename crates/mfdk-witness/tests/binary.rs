@@ -73,7 +73,9 @@ async fn engine(ca: &Path, contact: TcpListener, witness: String) -> Exchange {
     let state = StateMachine::new(store.clone(), Timings::default()).unwrap();
     let network = Network::new(connector.clone(), endpoint.clone());
     let config = Arc::new(mfdk_replica::config());
-    let raft = Raft::new(id, config, network, store, state).await.unwrap();
+    let raft = Raft::new(id, config, network, store.clone(), state)
+        .await
+        .unwrap();
     let timing = Timing {
         w: 8_000_000,
         g: 6_000_000,
@@ -83,7 +85,10 @@ async fn engine(ca: &Path, contact: TcpListener, witness: String) -> Exchange {
     };
     let peers = vec![("w".to_owned(), witness)];
     let me = Contact::new(id, Role::Engine, timing);
-    Exchange::start(me, raft, peers, contact, acceptor, connector, endpoint).unwrap()
+    let exchange =
+        Exchange::start(me, raft, peers, contact, acceptor, connector, endpoint).unwrap();
+    exchange.follow(&store);
+    exchange
 }
 
 // A witness whose engines are not up starts, stays alive and unready,

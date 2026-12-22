@@ -402,7 +402,8 @@ diverged | observations | changed | unapplied
   and the committed rank orders, and the values and counter resets
   written through [IS-12](nmos.md#is-12-device-model), and the command
   entries held back past their apply points. The starting timing is never
-  dropped.
+  dropped, nor are the largest w, g and M of all timings, by which a
+  [silence](commit-and-withhold.md#evidence) counts.
   The rank order in force at the snapshot's boundary and every later one
   stay; older ones are dropped with the boundary.
 
@@ -410,7 +411,12 @@ diverged | observations | changed | unapplied
 
 A set grows and shrinks by two voters at a time, so its count stays odd,
 up to the member cap. openraft moves through a joint configuration, and
-the contact core counts both halves meanwhile.
+the contact core counts both halves meanwhile, and each earlier
+configuration a little longer ([The fence](contact.md#the-fence)). An
+engine that joins commits its first tick about w + 2g after the new
+configuration committed, one that leaves its last when its log stores
+the joint one: until then, and from then on, not every voter asks it what
+it did with a tick.
 `membership::next` names the next set.
 
 ```text
