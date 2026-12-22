@@ -25,7 +25,7 @@ fn enabled(params: &Value) -> bool {
 }
 
 /// The flow a port's parameters `params` read or write; `None` closes it.
-fn flow(params: &Value) -> Option<String> {
+pub fn flow(params: &Value) -> Option<String> {
     let id = params["transport_params"][0]["mxl_flow_id"].as_str();
     id.filter(|_| enabled(params)).map(str::to_owned)
 }

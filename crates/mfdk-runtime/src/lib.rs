@@ -2286,6 +2286,9 @@ where
             // Read before the reports, so that a tick reported by `now`
             // counts.
             let now = math.now();
+            if let Some(m) = &monitors {
+                m.follow(logged.get().observed());
+            }
             while let Some(report) = reports.pop() {
                 if let (
                     Some(c),
@@ -2440,12 +2443,7 @@ where
             }
             clock_verified = replica.as_ref().map(|_| verified);
             if let Some(m) = &monitors {
-                m.turn(
-                    logged.get().observed(),
-                    schedule.tick_ns(),
-                    now,
-                    clock_verified,
-                );
+                m.turn(schedule.tick_ns(), now, clock_verified);
             }
             let clock = ClockStatus::read(&math).ok();
             obs.sample(obs::Sample {
@@ -2813,7 +2811,8 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
                 sender: false,
                 index,
                 samples: inputs.get(index)?.format == Format::Audio,
-                active: !instance.inputs[index].id.is_empty(),
+                flow: Some(instance.inputs[index].id.clone()).filter(|id| !id.is_empty()),
+                command: routes::command("receiver", name),
             })
         });
         let senders = n.senders.iter().filter_map(|s| {
@@ -2822,12 +2821,13 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
                 sender: true,
                 index: position(&instance.outputs, &s.name)?,
                 samples: matches!(s.flow.essence, Essence::Audio { .. }),
-                active: true,
+                flow: Some(s.flow.id.clone()),
+                command: routes::command("sender", &s.name),
             })
         });
         let ports = receivers.chain(senders).collect();
         let domain = instance.domain.clone();
-        let monitors = monitor::Monitors::new(monitoring, ports, rate.0, domain, replica.is_none());
+        let monitors = monitor::Monitors::new(monitoring, ports, domain, replica.is_none());
         let monitors = Arc::new(monitors.map_err(Exit::refused)?);
         let link = is12::Link {
             device: device.clone(),

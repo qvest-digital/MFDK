@@ -869,28 +869,76 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         .iter()
         .find(|m| m["classId"] == json!([1, 2, 2, 2]));
     let oid = monitor.unwrap()["oid"].as_u64().unwrap();
-    // Every engine judges its own writes and clock: the clock's status is
-    // set by a judgement, and past the reporting delay the others would be
-    // unhealthy without the lane's reports.
+    // Every engine judges its own writes and clock. The clock's status is
+    // set by a judgement, and past the reporting delay only the lane's
+    // reports keep the transmission from "nothing committed": healthy, or
+    // on a host that stalls the failed commit of a tick withheld.
     let judged = |k: usize| {
         let mut ws = ncp(&nmos(k));
-        [(3, 1), (4, 1), (4, 4), (4, 7), (4, 11)].map(|(level, index)| {
+        [(3, 1), (4, 1), (4, 4), (4, 5), (4, 7), (4, 11)].map(|(level, index)| {
             let id = json!({"id": {"level": level, "index": index}});
             call(&mut ws, oid, (1, 1), id)["value"].clone()
         })
     };
+    let reported = |k: usize| {
+        let [overall, link, sent, why, clock, essence] = judged(k);
+        let withheld = why.as_str().is_some_and(|w| w.contains(" failed commit"));
+        [link, clock, essence] == [1, 1, 1].map(Value::from)
+            && overall == sent
+            && (sent == 1 || withheld)
+    };
     within(30, "the monitors judged", || {
-        (0..3).all(|k| judged(k)[3] == 1)
+        (0..3).all(|k| judged(k)[4] == 1)
     });
     thread::sleep(Duration::from_secs(5));
     for k in 0..3 {
-        within(10, "a healthy sender", || {
-            judged(k) == [1, 1, 1, 1, 1].map(Value::from)
-        });
+        within(10, "a sender that commits", || reported(k));
+    }
+    // Every failed commit a monitor counts is a tick its engine withheld,
+    // no write failed, and most ticks were committed.
+    // An engine started again says it once more.
+    let ops = |s: &String| {
+        let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
+        s.lines().filter_map(line).next_back()
+    };
+    for (k, addr) in run.said.iter().filter_map(ops).enumerate() {
+        let counters = call(&mut ncp(&nmos(k)), oid, (4, 1), json!({}))["value"].clone();
+        let errors = counters.as_array().unwrap().iter();
+        let failed: f64 = errors.map(|c| c["value"].as_f64().unwrap()).sum();
+        let text = process::ops_get(&addr, "/metrics");
+        let sum = |series: &str| -> f64 {
+            let of = text.lines().filter(|l| l.starts_with(series));
+            of.map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+                .sum()
+        };
+        let withheld = sum("mfdk_replica_withheld_ticks_total{");
+        let ticks = sum("mfdk_tick_total{");
+        assert_eq!(sum("mfdk_output_write_failures_total{"), 0.0, "engine {k}");
+        assert!(failed <= withheld, "engine {k}: {failed} of {withheld}");
+        assert!(withheld < ticks / 2.0, "engine {k}: {withheld} of {ticks}");
     }
     let counters = call(&mut a, oid, (4, 1), json!({}))["value"].clone();
     assert_eq!(counters.as_array().unwrap().len(), 3, "{counters}");
     assert_eq!(call(&mut b, oid, (4, 2), json!({}))["status"], 200);
+    // One engine takes the PATCH, and every engine's monitor follows it.
+    let (_, senders) = get(&nmos(0), "/x-nmos/node/v1.3/senders/").unwrap();
+    let senders: Value = serde_json::from_str(&senders).unwrap();
+    let id = senders[0]["id"].as_str().unwrap();
+    let staged = format!("/x-nmos/connection/v1.2/single/senders/{id}/staged");
+    for on in [false, true] {
+        let body = json!({"master_enable": on, "activation": {"mode": "activate_immediate"}});
+        let (status, doc) = request("PATCH", &nmos(1), &staged, &body.to_string()).unwrap();
+        assert_eq!(status, 200, "{doc}");
+        for k in 0..3 {
+            within(10, "the monitor of an activation", || {
+                let [overall, link, sent, _, clock, essence] = judged(k);
+                match on {
+                    true => reported(k),
+                    false => [overall, link, sent, clock, essence] == [0, 1, 0, 1, 0],
+                }
+            });
+        }
+    }
     let view = |token: &str| {
         let url = format!("ws://{api}/api/v1/ws").parse().unwrap();
         let request = tungstenite::ClientRequestBuilder::new(url)
@@ -899,11 +947,6 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     };
     // The upgrade completes and the stream is refused on it.
     let _streams = [view("other"), view("held")];
-    // An engine started again says it once more.
-    let ops = |s: &String| {
-        let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
-        s.lines().filter_map(line).next_back()
-    };
     let sum = |series: &str| -> f64 {
         (run.said.iter().filter_map(ops))
             .map(|addr| {

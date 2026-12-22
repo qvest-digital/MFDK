@@ -7,6 +7,8 @@
 //!                         one: two snapshots -> the library's statuses
 //!                     |
 //!                     +-> reporting delay, transition counts, messages
+//! observed state -> follow(): the IS-05 activations, applied with the
+//!                         first tick from each one's apply point on
 //! IS-12 sessions <------- values(), counters()
 //! ```
 //!
@@ -35,6 +37,7 @@ use mxl_sys::{
 use serde_json::{Value, json};
 
 use crate::exit::Exit;
+use crate::routes;
 
 const SECOND: u64 = 1_000_000_000;
 /// `statusReportingDelay` in seconds, until a controller sets it.
@@ -130,10 +133,15 @@ impl Flow {
         }
     }
 
-    /// Leaves the flow without a target, which reads inactive.
-    fn disconnect(&mut self) {
-        // SAFETY: the flow is of the live context, as in every call below.
-        unsafe { self.lib.mxlMonitoringSetFlowTarget(self.flow, ptr::null()) };
+    /// Points the flow at the MXL flow `id`; `None` leaves it without a
+    /// target, which reads inactive until the next record.
+    fn target(&mut self, id: Option<&str>) {
+        // An id with a NUL names no flow.
+        let id = id.map(|id| CString::new(id).unwrap_or_default());
+        let id = id.as_ref().map_or(ptr::null(), |id| id.as_ptr());
+        // SAFETY: the flow is of the live context, as in every call below,
+        // and the library copies the id.
+        unsafe { self.lib.mxlMonitoringSetFlowTarget(self.flow, id) };
     }
 
     fn format(&mut self, samples: bool, rate: Rate) {
@@ -275,18 +283,18 @@ struct Domain {
 impl Domain {
     /// Takes the status judged at `now`: a worse one is reported at once
     /// and counted, a better one once it held for `delay`. In the `grace`
-    /// after an activation the reported one stays healthy.
+    /// after an activation the reported one gets no worse.
     fn take(&mut self, now: u64, delay: u64, (level, cause): Level, grace: bool) {
         for (l, since) in (0..).zip(&mut self.since) {
             *since = (level <= l).then(|| since.unwrap_or(now).min(now));
         }
-        if level == 0 || grace || self.level == 0 {
+        if level == 0 || self.level == 0 {
             self.level = level.min(HEALTHY);
         }
-        if grace {
-            return;
-        }
         if level > self.level {
+            if grace {
+                return;
+            }
             self.level = level;
             self.transitions += 1;
             // Told again, though a reset cleared the message of the same.
@@ -313,6 +321,16 @@ impl Domain {
             self.cause = cause;
         }
     }
+
+    /// Starts over at `level`, healthy or inactive, at an activation.
+    fn restart(&mut self, level: u8) {
+        (self.level, self.since) = (level, [None; 4]);
+        self.explain(None);
+    }
+
+    fn reset(&mut self) {
+        (self.transitions, self.message) = (0, None);
+    }
 }
 
 /// A port to monitor.
@@ -323,15 +341,29 @@ pub struct Monitored {
     pub index: usize,
     /// Its indices are samples, not grains.
     pub samples: bool,
-    /// A flow is configured for it.
-    pub active: bool,
+    /// The id of the flow configured for it, if one is.
+    pub flow: Option<String>,
+    /// The IS-05 command that connects it.
+    pub command: String,
 }
+
+/// An IS-05 activation: its apply point, parameters and activation.
+type Activation = (u64, (String, String));
 
 struct Port {
     of: Monitored,
     /// The monitor's role path in the device model.
     path: Vec<String>,
     flow: Flow,
+    /// Whether it has a flow. What an inactive port's ticks report is not
+    /// recorded: the library would take the flow for open again.
+    active: bool,
+    /// The activations the log holds for it, and the one in force here.
+    activations: Vec<Activation>,
+    applied: Option<Activation>,
+    /// `autoResetCountersAndMessages`.
+    auto_reset: bool,
+    /// The rate its format was set to last.
     rate: Option<Rate>,
     /// The units of the last tick recorded.
     units: u64,
@@ -345,7 +377,7 @@ struct Port {
     /// The snapshot judged last, and the one the counters count from.
     last: Snapshot,
     baseline: Snapshot,
-    /// The stamp of the reset the counters count from.
+    /// The stamp of the last reset taken over.
     reset: u64,
     /// The last content status that said something.
     content: Level,
@@ -354,6 +386,79 @@ struct Port {
 }
 
 impl Port {
+    /// Brings into force at `now` the activation that applies at `t`, and
+    /// says whether what a tick starting there reports is of the port as
+    /// it is. A tick from before the one in force is not, and undoes
+    /// nothing; one from over a second and `patience` before is of a clock
+    /// set back.
+    fn activate(&mut self, t: u64, patience: u64, now: u64) -> bool {
+        if let Some((at, _)) = self.applied
+            && (t + 1..t.saturating_add(SECOND + patience)).contains(&at)
+        {
+            return false;
+        }
+        let i = self.activations.partition_point(|(at, _)| *at <= t);
+        let next = i.checked_sub(1).map(|i| &self.activations[i]);
+        if next == self.applied.as_ref() {
+            return self.active;
+        }
+        self.applied = next.cloned();
+        let id = match &self.applied {
+            Some((_, (params, _))) => {
+                routes::flow(&serde_json::from_str(params).unwrap_or_default())
+            }
+            None => self.of.flow.clone(),
+        };
+        self.active = id.is_some();
+        self.flow.clock.store(now, Ordering::Relaxed);
+        self.flow.target(id.as_deref());
+        // The library forgets the format with the target.
+        self.rate = None;
+        // The statuses that can be inactive, connection and content.
+        let level = u8::from(self.active);
+        self.domains[1].restart(level);
+        self.domains[3].restart(level);
+        self.content = (level, None);
+        self.sum();
+        if self.active && self.auto_reset {
+            self.reset();
+        }
+        if let Some(s) = self.flow.snapshot() {
+            self.last = s;
+        }
+        self.due = None;
+        self.active
+    }
+
+    /// Counts anew from here and drops the messages.
+    fn reset(&mut self) {
+        if let Some(s) = self.flow.snapshot() {
+            self.baseline = s;
+        }
+        for d in self.domains.iter_mut().chain([&mut self.overall]) {
+            d.reset();
+        }
+    }
+
+    /// The overall status: the worst of the domains', with their causes.
+    fn sum(&mut self) {
+        let worst = self.domains.iter().map(|d| d.level).max().unwrap_or(0);
+        self.overall.level = if self.active { worst } else { 0 };
+        let causes = (self.domains.iter())
+            .filter(|d| d.level == self.overall.level)
+            .filter_map(|d| d.cause.as_deref());
+        let causes = causes.collect::<Vec<_>>().join("; ");
+        (self.overall).explain((self.overall.level > HEALTHY).then_some(causes));
+    }
+
+    /// Sets the format of the flow once, and again with each target.
+    fn format(&mut self, rate: Rate) {
+        if self.rate != Some(rate) {
+            self.rate = Some(rate);
+            self.flow.format(self.of.samples, rate);
+        }
+    }
+
     /// Judges the port at `now` once a second is over: with a tick just
     /// recorded, or `patience` after the second for want of one.
     ///
@@ -379,7 +484,7 @@ impl Port {
             return;
         };
         let up = std::fs::read_dir(path).is_ok();
-        if self.of.active {
+        if self.active {
             // The library looks at the domain only where it opens a flow.
             let access = match up {
                 false => Some((MXL_MONITORING_ACCESS_DOMAIN_UNAVAILABLE, MXL_ERR_UNKNOWN)),
@@ -422,13 +527,7 @@ impl Port {
         for (d, level) in self.domains.iter_mut().zip(levels) {
             d.take(now, self.delay, level, grace);
         }
-        let worst = self.domains.iter().map(|d| d.level).max().unwrap_or(0);
-        self.overall.level = if self.of.active { worst } else { 0 };
-        let causes = (self.domains.iter())
-            .filter(|d| d.level == self.overall.level)
-            .filter_map(|d| d.cause.as_deref());
-        let causes = causes.collect::<Vec<_>>().join("; ");
-        (self.overall).explain((self.overall.level > HEALTHY).then_some(causes));
+        self.sum();
     }
 
     /// Records what a tick due at `due` found of the input.
@@ -440,10 +539,7 @@ impl Port {
         due: u64,
         math: &M,
     ) {
-        if self.rate != Some(rate) {
-            self.rate = Some(rate);
-            self.flow.format(self.of.samples, rate);
-        }
+        self.format(rate);
         // libmxl names samples by the end of their range.
         let index = if self.of.samples { to } else { from };
         let units = to.saturating_sub(from);
@@ -531,23 +627,18 @@ pub struct Monitors {
 }
 
 impl Monitors {
-    /// The monitors of `ports`, written at `rate`, judged by `lib`, in a
-    /// singleton or in an engine of a set.
+    /// The monitors of `ports`, judged by `lib`, in a singleton or in an
+    /// engine of a set.
     pub fn new(
         lib: LibmxlMonitoring,
         ports: Vec<Monitored>,
-        rate: Rate,
         domain: PathBuf,
         singleton: bool,
     ) -> Result<Monitors, String> {
         let lib = Arc::new(lib);
         let ports = ports.into_iter().map(|of| {
             let mut flow = Flow::new(&lib, &of.name, of.sender)?;
-            if !of.active {
-                flow.disconnect();
-            } else if of.sender {
-                flow.format(of.samples, rate);
-            }
+            flow.target(of.flow.as_deref());
             let start = || flow.snapshot().ok_or("libmxl-monitoring: no snapshot");
             let (last, baseline) = (start()?, start()?);
             let block = if of.sender {
@@ -559,11 +650,15 @@ impl Monitors {
                 level,
                 ..Default::default()
             };
-            let active = u8::from(of.active);
+            let active = u8::from(of.flow.is_some());
             Ok(Port {
                 path: vec!["root".into(), block.into(), of.name.clone()],
+                active: of.flow.is_some(),
                 of,
                 flow,
+                activations: Vec::new(),
+                applied: None,
+                auto_reset: true,
                 rate: None,
                 units: 0,
                 failed: None,
@@ -613,9 +708,18 @@ impl Monitors {
         // Read before the reports: one that came after it is of a later time.
         let now = now.max(times.due);
         let gap = matches!(report, Report::Gap { .. });
-        for p in self.ports().iter_mut().filter(|p| {
-            p.of.active && (gap || p.of.sender == sender && index.is_none_or(|i| i == p.of.index))
-        }) {
+        let patience = 2 * schedule.tick_ns();
+        for p in self
+            .ports()
+            .iter_mut()
+            .filter(|p| gap || p.of.sender == sender && index.is_none_or(|i| i == p.of.index))
+        {
+            if !p.activate(times.start, patience, now) {
+                continue;
+            }
+            if p.of.sender {
+                p.format(schedule.rate());
+            }
             p.flow.clock.store(now, Ordering::Relaxed);
             let (from, to) = (range.start, range.end);
             match *report {
@@ -645,23 +749,34 @@ impl Monitors {
         }
     }
 
-    /// Takes over at `now` what the log says of the monitors, and judges
-    /// those no report came for. `tick_ns` is the lane's tick period.
-    pub fn turn(&self, observed: &Observed, tick_ns: u64, now: u64, clock: Option<bool>) {
+    /// Takes over what the log says of the monitors: their settings, the
+    /// resets, and the activations, which [`Monitors::report`] and
+    /// [`Monitors::turn`] bring into force.
+    pub fn follow(&self, observed: &Observed) {
         for p in self.ports().iter_mut() {
-            let set = observed.properties.get(&(p.path.clone(), 3, 3));
-            let delay = set.and_then(|v| v.parse::<u64>().ok()).unwrap_or(DELAY_S);
-            p.delay = delay.saturating_mul(SECOND);
-            if !p.current(observed)
-                && let Some(s) = p.flow.snapshot()
-            {
-                p.reset = observed.resets.get(&p.path).copied().unwrap_or(0);
-                p.baseline = s;
-                for d in p.domains.iter_mut().chain([&mut p.overall]) {
-                    (d.transitions, d.message) = (0, None);
-                }
+            let set = |level, index| observed.properties.get(&(p.path.clone(), level, index));
+            let delay = set(3, 3).and_then(|v| v.parse::<u64>().ok());
+            let auto_reset = set(4, 14).is_none_or(|v| v != "false");
+            p.delay = delay.unwrap_or(DELAY_S).saturating_mul(SECOND);
+            p.auto_reset = auto_reset;
+            let active = (observed.connections.get(&p.of.command)).map_or(&[][..], |c| &c.active);
+            if p.activations != active {
+                p.activations = active.to_vec();
             }
-            p.turn(now, 2 * tick_ns, clock, &self.domain);
+            if !p.current(observed) {
+                p.reset = observed.resets.get(&p.path).copied().unwrap_or(0);
+                p.reset();
+            }
+        }
+    }
+
+    /// Judges at `now` the ports no report came for. `tick_ns` is the
+    /// lane's tick period.
+    pub fn turn(&self, tick_ns: u64, now: u64, clock: Option<bool>) {
+        let patience = 2 * tick_ns;
+        for p in self.ports().iter_mut() {
+            p.activate(now.saturating_sub(patience), patience, now);
+            p.turn(now, patience, clock, &self.domain);
         }
     }
 

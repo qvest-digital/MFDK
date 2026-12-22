@@ -70,7 +70,8 @@ impl Rig {
             sender,
             index,
             samples: block > 1,
-            active: active || sender,
+            flow: (active || sender).then(|| format!("{name}-0")),
+            command: routes::command(if sender { "sender" } else { "receiver" }, name),
         };
         let domain = tempfile::tempdir().unwrap();
         let ports = [
@@ -80,7 +81,7 @@ impl Rig {
             port(OUT2, true, 1),
         ];
         let lib = open(&library()).unwrap();
-        let monitors = Monitors::new(lib, ports.into(), rate, domain.path().into(), true).unwrap();
+        let monitors = Monitors::new(lib, ports.into(), domain.path().into(), true).unwrap();
         let ids = mfdk_nmos::Ids {
             seed: "s".into(),
             namespace: "n".into(),
@@ -135,6 +136,7 @@ impl Rig {
         let end = self.now + ns;
         while self.now < end {
             self.now += POLL;
+            self.monitors.follow(&self.observed);
             while self.schedule.times(self.tick).unwrap().earliest <= self.now {
                 for r in lane(self, self.tick) {
                     let filled = || self.filled;
@@ -143,8 +145,7 @@ impl Rig {
                 self.tick += 1;
             }
             let tick_ns = self.schedule.tick_ns();
-            self.monitors
-                .turn(&self.observed, tick_ns, self.now, self.clock);
+            self.monitors.turn(tick_ns, self.now, self.clock);
             for (worst, name) in worst.iter_mut().zip([IN, OUT]) {
                 let levels = self.levels(name);
                 worst
@@ -171,6 +172,27 @@ impl Rig {
             true => lane(r, k),
             false => r.good(k),
         });
+    }
+
+    /// Activates `flow` for a port from `at` on, or switches it off.
+    fn activation(&mut self, name: &str, flow: Option<&str>, at: u64) {
+        let role = if name == IN { "receiver" } else { "sender" };
+        let args = json!({
+            "params": {"master_enable": flow.is_some(), "transport_params": [{"mxl_flow_id": flow}]},
+            "activation": {"mode": "activate_immediate"},
+        });
+        let command = routes::command(role, name);
+        (self.observed).activate(&command, args.to_string().as_bytes(), at);
+    }
+
+    /// The library's target of a port's flow.
+    fn target(&self, name: &str) -> String {
+        let ports = self.monitors.ports();
+        let p = ports.iter().find(|p| p.of.name == name).unwrap();
+        let id = p.flow.snapshot().unwrap().target;
+        // SAFETY: the library ends the id with a NUL.
+        let id = unsafe { CStr::from_ptr(id.as_ptr().cast::<c_char>()) };
+        id.to_string_lossy().into_owned()
     }
 
     fn path(name: &str) -> Vec<String> {
@@ -574,7 +596,14 @@ fn thresholds_follow_the_rate() {
 fn an_index_not_there_is_late_or_lost_by_its_due_time() {
     for (rate, block) in [(hz(50, 1), 1), (hz(60000, 1001), 1), (hz(48000, 1), 480)] {
         let tick_ns = Rig::new(rate, block).schedule.tick_ns();
-        for (ahead, late, lost) in [(0, 1, 0), (tick_ns + 4 * MS, 0, block)] {
+        // Read within the tick, a grain's timestamp has passed and that of
+        // the tick's last sample has not.
+        let (late, lost) = if block == 1 { (1, 0) } else { (0, block) };
+        for (ahead, late, lost) in [
+            (0, 1, 0),
+            (tick_ns / 2, late, lost),
+            (tick_ns + 4 * MS, 0, block),
+        ] {
             let mut r = Rig::of(rate, block, true, ahead);
             r.healthy();
             r.once(|r, k| r.reports(k, FAILS, Fate::Committed, 0));
@@ -697,10 +726,39 @@ fn the_link_is_the_domain() {
             Some("MXL domain unavailable")
         );
     }
+    r.run(2 * SECOND, |r, k| {
+        r.reports(k, Found::Unread, Fate::Committed, 1)
+    });
     std::fs::create_dir(r.domain.path()).unwrap();
-    r.run(5 * SECOND, |r, k| r.reports(k, FAILS, Fate::Committed, 1));
+    r.run(5 * SECOND, |r, k| {
+        r.reports(k, Found::Unread, Fate::Committed, 1)
+    });
     assert_eq!(r.levels(IN)[..3], [3, 1, 3]);
     assert_eq!(r.levels(OUT)[..3], [2, 1, 1]);
+}
+
+// An inactive port has a link all the same: down while the domain is gone,
+// whether it was switched off then or never had a flow, and up again once
+// the domain is back. Its other statuses stay inactive.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_inactive_port_reports_its_link() {
+    let mut r = Rig::of(hz(50, 1), 1, false, 0);
+    r.healthy();
+    std::fs::remove_dir(r.domain.path()).unwrap();
+    r.run(3 * SECOND, |r, k| r.good(k));
+    r.activation(OUT, None, r.now);
+    r.run(6 * SECOND, |r, k| r.good(k));
+    for name in [IN, OUT] {
+        assert_eq!(r.levels(name), [0, 3, 0, 0, 0], "{name}");
+        let why = r.messages(name)[1].clone();
+        assert_eq!(why.as_deref(), Some("MXL domain unavailable"), "{name}");
+    }
+    std::fs::create_dir(r.domain.path()).unwrap();
+    r.run(5 * SECOND, |r, k| r.good(k));
+    for name in [IN, OUT] {
+        assert_eq!(r.levels(name), [0, 1, 0, 0, 0], "{name}");
+    }
 }
 
 // An input with no flow configured is inactive, whatever its ticks report.
@@ -712,6 +770,150 @@ fn a_port_without_a_flow_is_inactive() {
     let worst = r.run(6 * SECOND, none);
     assert_eq!(worst, [[0, 1, 0, 0, 0], ALL_HEALTHY[1]]);
     assert_eq!(r.messages(IN), [const { None }; 5]);
+}
+
+// A port switched off is inactive from its apply point on and not before,
+// whatever its ticks go on reporting, and none of that counts; its link
+// stays as it is.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_port_switched_off_is_inactive_at_once() {
+    let mut r = Rig::new(hz(50, 1), 1);
+    r.healthy();
+    let at = r.now + SECOND / 2;
+    for name in [IN, OUT] {
+        r.activation(name, None, at);
+    }
+    r.run(at - r.now - POLL, |r, k| r.good(k));
+    assert_eq!([r.levels(IN), r.levels(OUT)], ALL_HEALTHY);
+    // The tick that starts there is reported once it is due.
+    r.run(60 * MS, |r, k| r.good(k));
+    let bad = |r: &Rig, k| r.reports(k, FAILS, Fate::Withheld(Reason::Fence), 1);
+    for _ in 0..2 {
+        for name in [IN, OUT] {
+            assert_eq!(r.levels(name), [0, 1, 0, 0, 0]);
+            assert_eq!(r.target(name), "");
+            assert_eq!(r.transitions(name), [0; 4]);
+        }
+        assert_eq!(count(&r.counters(IN, 1), "skipped"), 0);
+        assert_eq!(count(&r.counters(OUT, 1), "write_error"), 0);
+        r.run(5 * SECOND, bad);
+    }
+}
+
+// An activation connects the port to its flow, healthy at once and for the
+// reporting delay, and counts anew unless a controller turned that off.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_activation_starts_the_port_over() {
+    for auto_reset in [true, false] {
+        for off in [true, false] {
+            let mut r = Rig::new(hz(50, 1), 1);
+            if !auto_reset {
+                let id = (Rig::path(IN), 4, 14);
+                r.observed.properties.insert(id, "false".into());
+            }
+            let aged =
+                |r: &Rig, k| r.reports(k, Found::Failed(Failure::TooLate), Fate::Committed, 0);
+            r.healthy();
+            r.once(aged);
+            let counted = |r: &Rig| (count(&r.counters(IN, 1), "skipped"), r.transitions(IN)[1]);
+            assert_eq!(counted(&r), (1, 1));
+            if off {
+                r.activation(IN, None, r.now);
+                r.run(SECOND, |r, k| r.good(k));
+                assert_eq!(r.levels(IN), [0, 1, 0, 0, 0]);
+                // Switching off resets nothing.
+                assert_eq!(counted(&r), (1, 1));
+            }
+            assert_ne!(r.levels(IN)[2], 1);
+            r.activation(IN, Some("in-1"), r.now);
+            r.run(60 * MS, |r, k| {
+                r.reports(k, Found::NoFlow, Fate::Committed, 0)
+            });
+            assert_eq!(r.target(IN), "in-1");
+            assert_eq!(r.levels(IN), ALL_HEALTHY[0]);
+            let kept = if auto_reset { (0, 0) } else { (1, 1) };
+            assert_eq!(r.transitions(IN)[1], kept.1);
+            assert_eq!(r.messages(IN)[2].is_none(), auto_reset);
+            // The flow is not there: told only past the delay.
+            let gone = |r: &Rig, k| r.reports(k, Found::NoFlow, Fate::Committed, 0);
+            assert_eq!(r.run(3 * SECOND - 80 * MS, gone)[0], ALL_HEALTHY[0]);
+            r.run(SECOND + 100 * MS, gone);
+            assert_eq!(r.levels(IN), [3, 1, 3, 0, 1]);
+            r.run(6 * SECOND, |r, k| r.good(k));
+            assert_eq!(r.levels(IN), ALL_HEALTHY[0]);
+            assert_eq!(r.transitions(IN)[1], kept.1 + 1);
+            assert_eq!(r.levels(OUT), ALL_HEALTHY[1]);
+        }
+    }
+}
+
+// What the flow left behind lost in the second of the activation is not
+// the new one's, also where no reporting delay hides it, and what the new
+// one loses is told in its own unit.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_activation_is_not_judged_by_the_flow_before() {
+    let mut r = Rig::new(hz(48000, 1), 480);
+    (r.observed.properties).insert((Rig::path(IN), 3, 3), "0".into());
+    r.healthy();
+    let aged = |r: &Rig, k| r.reports(k, Found::Failed(Failure::TooLate), Fate::Committed, 0);
+    r.run(100 * MS, aged);
+    r.activation(IN, Some("in-1"), r.now);
+    let worst = r.run(3 * SECOND, |r, k| r.good(k));
+    assert_eq!(worst[0], ALL_HEALTHY[0]);
+    r.once(aged);
+    assert_eq!(r.messages(IN)[2].as_deref(), Some("480 samples lost"));
+}
+
+// An input without a configured flow is monitored once one is activated.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_activation_monitors_a_port_configured_without_a_flow() {
+    let mut r = Rig::of(hz(50, 1), 1, false, 0);
+    r.activation(IN, Some("in-1"), r.now);
+    r.run(6 * SECOND, |r, k| r.reports(k, FAILS, Fate::Committed, 0));
+    assert_eq!(r.levels(IN)[2], 3);
+}
+
+// A restarted engine finds its activation in the log, of long before its
+// first tick, and monitors by it, not by the configuration.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_restart_keeps_the_activation() {
+    let mut r = Rig::new(hz(50, 1), 1);
+    r.activation(IN, Some("in-1"), START - 3600 * SECOND);
+    r.activation(OUT, None, START - 3600 * SECOND);
+    let gone = |r: &Rig, k| r.reports(k, Found::NoFlow, Fate::Committed, 0);
+    r.run(POLL, gone);
+    assert_eq!(r.target(IN), "in-1");
+    assert_eq!(
+        [r.levels(IN), r.levels(OUT)],
+        [ALL_HEALTHY[0], [0, 1, 0, 0, 0]]
+    );
+    // The delay runs from the start of the process.
+    assert_eq!(r.run(3 * SECOND - 2 * POLL, gone)[0], ALL_HEALTHY[0]);
+    r.run(SECOND + 100 * MS, gone);
+    assert_eq!(r.levels(IN)[2], 3);
+}
+
+// Without a tick to report, as while the lane is halted, an activation
+// applies all the same, and a tick from before it changes nothing after.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_activation_applies_without_a_tick() {
+    let mut r = Rig::new(hz(50, 1), 1);
+    r.healthy();
+    let last = r.tick - 1;
+    r.activation(IN, None, r.now);
+    r.run(100 * MS, |_, _| Vec::new());
+    assert_eq!(r.levels(IN), [0, 1, 0, 0, 0]);
+    for report in r.good(last) {
+        (r.monitors).report(&report, &r.schedule, || false, r.now, None);
+    }
+    assert_eq!(r.target(IN), "");
+    assert_eq!(r.levels(IN), [0, 1, 0, 0, 0]);
 }
 
 // The clock set back by an hour delays no judgement by one.
