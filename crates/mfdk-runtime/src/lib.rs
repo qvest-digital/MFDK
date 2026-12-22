@@ -344,7 +344,7 @@ impl Settled {
                 self.newest = self.newest.max(Some(tick));
                 None
             }
-            Report::WriteFailed { output, tick } => {
+            Report::WriteFailed { output, tick, .. } => {
                 let first = self.failed.is_none_or(|f| f.saturating_add(1) < tick);
                 self.failed = Some(tick);
                 first.then(|| {
@@ -3534,7 +3534,11 @@ mod tests {
             digest: 0,
             written: 0,
         };
-        let failed = |tick| Report::WriteFailed { output: 0, tick };
+        let failed = |tick| Report::WriteFailed {
+            output: 0,
+            tick,
+            status: 1,
+        };
         assert_eq!(settled.take(tick(5), &outputs), None);
         assert_eq!(
             settled.take(failed(6), &outputs),

@@ -840,7 +840,7 @@ impl Obs {
                 self.raise_refused.inc();
                 self.raise_capped.set(1.0);
             }
-            Report::Gap { .. } | Report::Margin { .. } => {}
+            Report::Gap { .. } | Report::Margin { .. } | Report::Read { .. } => {}
         }
     }
 
@@ -1541,7 +1541,11 @@ mod tests {
         // its report.
         let tick = |tick, fails: bool| {
             if fails {
-                o.report(&Report::WriteFailed { output: 1, tick });
+                o.report(&Report::WriteFailed {
+                    output: 1,
+                    tick,
+                    status: 1,
+                });
             }
             o.committed(end(tick), 0);
             o.report(&Report::Tick {
@@ -1861,7 +1865,11 @@ mod tests {
         o.report(&tick(Fate::Withheld(Reason::Halted)));
         o.report(&tick(Fate::Filled(Reason::Late)));
         o.report(&Report::Reopen { input: 0 });
-        o.report(&Report::WriteFailed { output: 0, tick: 3 });
+        o.report(&Report::WriteFailed {
+            output: 0,
+            tick: 3,
+            status: 1,
+        });
         let text = o.registry.render();
         let v = |s: &str| value(&text, s);
         assert_eq!(v("mfdk_tick_total{output=\"out\"}"), 4.0);
