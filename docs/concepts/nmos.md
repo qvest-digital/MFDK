@@ -438,6 +438,9 @@ counters, transitions and messages over, unless a controller set
 `autoResetCountersAndMessages` to false; one that switches it off leaves
 them. A restarted engine takes the activation in force from the log.
 
+Each engine exports the statuses of its monitors as
+[`mfdk_nmos_monitor_status`](../reference/observability.md#metrics).
+
 The statuses, messages, transitions and counters are each engine's own
 and start over with its process. In a set a session reads those of the
 engine it reached: two engines can answer differently, and an engine that

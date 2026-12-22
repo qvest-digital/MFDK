@@ -36,6 +36,7 @@ fn hz(numerator: i64, denominator: i64) -> Rate {
 struct Rig {
     monitors: Monitors,
     device: Device,
+    registry: Registry,
     observed: Observed,
     schedule: Schedule<Harness>,
     domain: tempfile::TempDir,
@@ -65,6 +66,7 @@ impl Rig {
         let profile = Profile::Singleton;
         let mut schedule = Schedule::new(Harness, rate, block, 1, true, profile, timing).unwrap();
         schedule.write_ahead(ahead).unwrap();
+        let registry = Registry::new();
         let port = |name: &str, sender, index| Monitored {
             name: name.into(),
             sender,
@@ -72,6 +74,7 @@ impl Rig {
             samples: block > 1,
             flow: (active || sender).then(|| format!("{name}-0")),
             command: routes::command(if sender { "sender" } else { "receiver" }, name),
+            series: series(&registry, name, sender),
         };
         let domain = tempfile::tempdir().unwrap();
         let ports = [
@@ -94,6 +97,7 @@ impl Rig {
         Rig {
             monitors,
             device: Device::new(&ids, "i n", ("f", "1"), ports, &[]),
+            registry,
             observed: Observed::default(),
             schedule,
             domain,
@@ -929,6 +933,43 @@ fn a_clock_step_back_leaves_the_judgement_running() {
     assert_eq!(r.levels(IN), [3, 1, 1, 0, 3]);
     r.run(6 * SECOND, |r, k| r.good(k));
     assert_eq!(r.levels(IN), ALL_HEALTHY[0]);
+}
+
+// The series of a port are the statuses a controller reads of it, from the
+// start on, after a judgement and after an activation, each under the name
+// its specification has for it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_series_follow_the_statuses() {
+    let mut r = Rig::new(hz(50, 1), 1);
+    r.clock = Some(true);
+    let exported = |r: &Rig, monitor: &str, port: &str, domains: [&str; 5]| {
+        let text = r.registry.render();
+        assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 4 * 5);
+        domains.map(|domain| {
+            let labels = format!("port=\"{monitor}.{port}\",domain=\"{domain}\"");
+            let series = format!("mfdk_nmos_monitor_status{{{labels}}} ");
+            let line = text.lines().find_map(|l| l.strip_prefix(&series));
+            line.unwrap_or_else(|| panic!("{series}: {text}"))
+                .parse::<u64>()
+                .unwrap()
+        })
+    };
+    let check = |r: &Rig, input: [u64; 5], output: [u64; 5]| {
+        assert_eq!([r.levels(IN), r.levels(OUT)], [input, output]);
+        let sync = "external_synchronization";
+        let of = ["overall", "link", "connection", sync, "stream"];
+        assert_eq!(exported(r, "receiver", IN, of), input);
+        let of = ["overall", "link", "transmission", sync, "essence"];
+        assert_eq!(exported(r, "sender", OUT, of), output);
+    };
+    check(&r, ALL_HEALTHY[0], ALL_HEALTHY[1]);
+    r.run(6 * SECOND, |r, k| r.good(k));
+    r.once(|r, k| r.reports(k, Found::Refused, Fate::Withheld(Reason::Fence), 0));
+    check(&r, [3, 1, 1, 1, 3], [3, 1, 3, 1, 1]);
+    r.activation(IN, None, r.now);
+    r.run(100 * MS, |r, k| r.good(k));
+    check(&r, [0, 1, 0, 1, 0], [3, 1, 3, 1, 1]);
 }
 
 // Without the library a process that serves IS-12 does not start, and one

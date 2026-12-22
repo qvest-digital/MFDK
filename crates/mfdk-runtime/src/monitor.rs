@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mfdk_mxl::read::Failure;
 use mfdk_nmos::device::{Device, Values};
+use mfdk_obs::metrics::{Gauge, Registry};
 use mfdk_replica::observe::Observed;
 use mfdk_rt::lane::{Fate, Found, Report};
 use mfdk_rt::schedule::Schedule;
@@ -333,6 +334,19 @@ impl Domain {
     }
 }
 
+/// The series of a port's statuses: the overall one, then the domains'.
+pub fn series(r: &Registry, port: &str, sender: bool) -> [Gauge; 5] {
+    let (monitor, flow, content) = match sender {
+        true => ("sender", "transmission", "essence"),
+        false => ("receiver", "connection", "stream"),
+    };
+    let port = format!("{monitor}.{port}");
+    ["overall", "link", flow, "external_synchronization", content].map(|domain| {
+        let labels = [("port", port.as_str()), ("domain", domain)];
+        r.gauge("mfdk_nmos_monitor_status", &labels)
+    })
+}
+
 /// A port to monitor.
 pub struct Monitored {
     pub name: String,
@@ -345,6 +359,8 @@ pub struct Monitored {
     pub flow: Option<String>,
     /// The IS-05 command that connects it.
     pub command: String,
+    /// Its [`series`].
+    pub series: [Gauge; 5],
 }
 
 /// An IS-05 activation: its apply point, parameters and activation.
@@ -441,6 +457,7 @@ impl Port {
     }
 
     /// The overall status: the worst of the domains', with their causes.
+    /// Exports them all.
     fn sum(&mut self) {
         let worst = self.domains.iter().map(|d| d.level).max().unwrap_or(0);
         self.overall.level = if self.active { worst } else { 0 };
@@ -449,6 +466,10 @@ impl Port {
             .filter_map(|d| d.cause.as_deref());
         let causes = causes.collect::<Vec<_>>().join("; ");
         (self.overall).explain((self.overall.level > HEALTHY).then_some(causes));
+        let levels = [&self.overall].into_iter().chain(&self.domains);
+        for (gauge, d) in self.of.series.iter().zip(levels) {
+            gauge.set(d.level.into());
+        }
     }
 
     /// Sets the format of the flow once, and again with each target.
@@ -651,7 +672,7 @@ impl Monitors {
                 ..Default::default()
             };
             let active = u8::from(of.flow.is_some());
-            Ok(Port {
+            let mut port = Port {
                 path: vec!["root".into(), block.into(), of.name.clone()],
                 active: of.flow.is_some(),
                 of,
@@ -670,7 +691,9 @@ impl Monitors {
                 content: (active, None),
                 domains: [HEALTHY, active, 0, active].map(level),
                 overall: level(active),
-            })
+            };
+            port.sum();
+            Ok(port)
         });
         Ok(Monitors {
             domain,

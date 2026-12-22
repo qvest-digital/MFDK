@@ -890,31 +890,43 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     within(30, "the monitors judged", || {
         (0..3).all(|k| judged(k)[4] == 1)
     });
+    // An engine started again says it once more.
+    let ops = |s: &String| {
+        let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
+        s.lines().filter_map(line).next_back()
+    };
+    // The sum of the values of `series` at `addr`.
+    let total = |addr: &str, series: &str| -> f64 {
+        let text = process::ops_get(addr, "/metrics");
+        let of = text.lines().filter(|l| l.starts_with(series));
+        of.map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+            .sum()
+    };
+    let (withheld, ticks) = ("mfdk_replica_withheld_ticks_total{", "mfdk_tick_total{");
+    // Ticks withheld until the set formed say nothing of its commits.
+    let formed: Vec<_> = (run.said.iter().filter_map(ops))
+        .map(|addr| (total(&addr, withheld), total(&addr, ticks), addr))
+        .collect();
     thread::sleep(Duration::from_secs(5));
     for k in 0..3 {
         within(10, "a sender that commits", || reported(k));
     }
     // Every failed commit a monitor counts is a tick its engine withheld,
     // no write failed, and most ticks were committed.
-    // An engine started again says it once more.
-    let ops = |s: &String| {
-        let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
-        s.lines().filter_map(line).next_back()
-    };
     for (k, addr) in run.said.iter().filter_map(ops).enumerate() {
         let counters = call(&mut ncp(&nmos(k)), oid, (4, 1), json!({}))["value"].clone();
         let errors = counters.as_array().unwrap().iter();
         let failed: f64 = errors.map(|c| c["value"].as_f64().unwrap()).sum();
         let text = process::ops_get(&addr, "/metrics");
-        let sum = |series: &str| -> f64 {
-            let of = text.lines().filter(|l| l.starts_with(series));
-            of.map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
-                .sum()
-        };
-        let withheld = sum("mfdk_replica_withheld_ticks_total{");
-        let ticks = sum("mfdk_tick_total{");
+        // Its one NMOS port, by its overall status and four domains.
+        let statuses = text.matches("\nmfdk_nmos_monitor_status{port=\"sender.");
+        assert_eq!(statuses.count(), 5, "engine {k}");
+        let sum = |series| total(&addr, series);
         assert_eq!(sum("mfdk_output_write_failures_total{"), 0.0, "engine {k}");
-        assert!(failed <= withheld, "engine {k}: {failed} of {withheld}");
+        assert!(failed <= sum(withheld), "engine {k}: {failed}");
+        // An engine started again counts from 0.
+        let (w, t) = (formed.iter().find(|f| f.2 == addr)).map_or((0.0, 0.0), |f| (f.0, f.1));
+        let (withheld, ticks) = (sum(withheld) - w, sum(ticks) - t);
         assert!(withheld < ticks / 2.0, "engine {k}: {withheld} of {ticks}");
     }
     let counters = call(&mut a, oid, (4, 1), json!({}))["value"].clone();

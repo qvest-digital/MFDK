@@ -2803,6 +2803,12 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
         let ports = (&receivers[..], &senders[..]);
         let device = mfdk_nmos::device::Device::new(&n.ids, &n.label, function, ports, &workers);
         let device = Arc::new(device);
+        let series = |port: &str, sender| {
+            let o = obs::get();
+            o.map_or_else(Default::default, |o| {
+                monitor::series(&o.registry, port, sender)
+            })
+        };
         let position = |b: &[Booked], name: &str| b.iter().position(|b| b.name == name);
         let receivers = receivers.iter().filter_map(|name| {
             let index = position(&instance.inputs, name)?;
@@ -2813,6 +2819,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
                 samples: inputs.get(index)?.format == Format::Audio,
                 flow: Some(instance.inputs[index].id.clone()).filter(|id| !id.is_empty()),
                 command: routes::command("receiver", name),
+                series: series(name, false),
             })
         });
         let senders = n.senders.iter().filter_map(|s| {
@@ -2823,6 +2830,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
                 samples: matches!(s.flow.essence, Essence::Audio { .. }),
                 flow: Some(s.flow.id.clone()),
                 command: routes::command("sender", &s.name),
+                series: series(&s.name, true),
             })
         });
         let ports = receivers.chain(senders).collect();
