@@ -2322,7 +2322,11 @@ impl Contact {
         if plausible(report.sent_at, received_at) {
             peer.heard_through = peer.heard_through.max(Some(report.sent_at));
         }
-        peer.last = Some(report.clone());
+        let mut last = report.clone();
+        // One that came before this process sent the seq it names echoes a
+        // report of an earlier process, which a later send must not revive.
+        last.echo = last.echo.filter(|_| sent_at.is_some());
+        peer.last = Some(last);
         if !report.own.built || report.own.diverged {
             self.verified.retain(|v| *v != report.from);
         }
@@ -2343,8 +2347,9 @@ impl Contact {
         self.compare_awaited();
     }
 
-    /// When this core sent report `seq`, while it is still in the ring; a
-    /// seq of an earlier process on the same store is not.
+    /// When this core sent report `seq`, while it is still in the ring. An
+    /// earlier process on the same store may have sent the seq as well, if
+    /// the clock was set back since.
     fn sent_at(&self, seq: u64) -> Option<u64> {
         let (sent, at) = self.sent[seq as usize % SENT];
         (seq > 0 && sent == seq).then_some(at)
@@ -2420,6 +2425,7 @@ impl Contact {
         r.echo.filter(|e| {
             self.sent_at(e.seq)
                 .is_some_and(|s| s >= from && plausible(s, e.received_at))
+                && e.seq > self.stepped_seq
         })
     }
 
