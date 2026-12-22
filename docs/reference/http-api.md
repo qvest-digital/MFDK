@@ -138,7 +138,8 @@ backoff and authentication retry. Closes 4004, 1008 and 1009 return
 errors with the close code. Bound the wait with a Tokio timeout.
 
 For a second engine, start `standby()` after welcome and keep polling
-the primary while the search runs. It tries up to 16 upgrades. Poll
+the primary while the search runs. It tries up to 16 upgrades, with a
+growing pause after each that fails or is refused, then gives none. Poll
 both clients, maintain a view for each and check `replica()` after
 reconnects. Issue commands on the primary alone. Call
 `primary.promote_if_needed(&mut standby)` after status changes and
@@ -243,7 +244,9 @@ button.onclick = async () => {
   responses. During a roll another build may answer HTTP, so hints
   such as rate limits can differ from the stream's until the builds
   converge. The API exposes no page bundle digest.
-- Optional `standby` searches for a second engine. A healthy standby
+- Optional `standby` searches for a second engine for as long as the
+  page lives. While each try reaches the engine in use, the pause
+  between tries grows to at most 30 s. A healthy standby
   takes over after disconnect or at least 250 ms of uninterrupted
   loss of contact or command availability while the standby is healthy.
   A direct switch needs matching visible cursors and no queued deltas.

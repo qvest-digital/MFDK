@@ -90,7 +90,7 @@ def main() -> int:
     failed = False
     for config, probe, cmd, env in PROBES:
         out = subprocess.run(
-            cmd, cwd=ROOT, env=dict(os.environ, **env), capture_output=True, text=True, check=True
+            cmd, cwd=ROOT, env=dict(os.environ, **env), stdout=subprocess.PIPE, text=True, check=True
         )
         want = entries(tomllib.loads((ROOT / config).read_text()), platform.machine())
         for kind, path in sorted(want - flagged(out.stdout.splitlines(), probe)):

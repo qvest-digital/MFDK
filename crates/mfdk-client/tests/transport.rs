@@ -148,3 +148,14 @@ async fn interrupted_delta_sequence_applies_each_change_once() {
     server.await.unwrap();
     assert_eq!(view, json!(["b", "c"]));
 }
+
+// A replica at its most streams closes 1013 at once, so a search without
+// pauses would spend its sixteen tries within milliseconds. With the
+// shortest pauses the tries still take 375 ms.
+#[tokio::test]
+async fn a_standby_search_pauses_after_each_refusal() {
+    let mut c = scripted([vec![0], vec![1013; 16]].concat()).await;
+    event(&mut c).await.unwrap();
+    let search = tokio::time::timeout(Duration::from_millis(300), c.standby());
+    assert!(search.await.is_err());
+}

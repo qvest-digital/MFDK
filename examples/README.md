@@ -16,7 +16,7 @@ the runtime withholds its result.
 | example | what it shows |
 |---|---|
 | [count](count/) | the smallest function: one data output on a hard-rt domain, one command, the four calls `describe`, `reduce`, `derive` and `process`, and `mfdk::run` |
-| [timecode](timecode/) | a timecode generator on a soft-rt pull domain: the function's own loop with `mfdk::run_pull`, the mode chosen per instance, golden rows and a no-allocation test |
+| [timecode](timecode/) | a timecode generator on a soft-rt pull domain: the function's own loop with `mfdk::run_pull`, the mode chosen per instance, labels counted from local midnight, drop-frame or not, golden rows and a no-allocation test |
 | [gain](gain/) | audio at 48 kHz: a family of inputs, one output of several channels, and a command that ramps a gain from its apply point |
 | [v210](v210/) | video: an output whose geometry follows its input's flow, and replicas found computing other pictures by their hashes |
 | [stubdev](stubdev/) | a function on a device behind an extension: the extension hooks, a device fault that makes a tick `Suspect`, and a device absent at start |

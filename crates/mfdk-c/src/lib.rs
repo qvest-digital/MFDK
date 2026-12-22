@@ -1325,12 +1325,49 @@ mod tests {
             assert_eq!(c.unwrap(), rust, "{name}");
             let rows = std::fs::read(format!("{golden}/{name}.rows.json")).unwrap();
             let rows: serde_json::Value = serde_json::from_slice(&rows).unwrap();
-            assert_eq!(rows[0]["state"], rust.state.as_str(), "{name}");
+            let row =
+                rows.as_array().unwrap().iter().find(|row| {
+                    row["computeVersion"] == <TcGen as mfdk::Function>::COMPUTE_VERSION
+                });
+            let row = row.expect("a row at the compute version");
+            assert_eq!(row["state"], rust.state.as_str(), "{name}");
             assert_eq!(
-                rows[0]["outputs"]["timecode"],
+                row["outputs"]["timecode"],
                 rust.outputs["timecode"].as_str(),
                 "{name}"
             );
+        }
+    }
+
+    // The C generator writes the Rust generator's labels at each counting:
+    // around a present-day midnight, the minutes after it and the next
+    // midnight, which falls inside a pair at 59.94, and around a jam's wrap.
+    #[test]
+    fn the_c_timecode_generator_labels_as_the_rust_one() {
+        // 2027-01-01 00:00 UTC, 37 s behind TAI.
+        const MIDNIGHT: u64 = 1_798_761_600 + 37;
+        // SAFETY: the fixture's table is a static the C code initialises.
+        let table = unsafe { tcgen };
+        for (n, d) in [(25, 1), (30_000, 1_001), (50, 1), (60_000, 1_001)] {
+            for drop_frame in [false, true] {
+                for s in [0, 60, 600, 86_400] {
+                    let at = ((MIDNIGHT + s) * n).div_ceil(d);
+                    let scenario = serde_json::json!({
+                        "range": [at - 8, at + 16],
+                        "config": {
+                            "grain_rate": {"numerator": n, "denominator": d},
+                            "drop_frame": drop_frame,
+                        },
+                        "commands": [{"at": at + 8, "jam": {"tc_frames": 60 * n.div_ceil(d) - 4}}],
+                    });
+                    let scenario = scenario.to_string();
+                    let rust = golden::row::<TcGen>("t", scenario.as_bytes(), &mfdk_time::Harness);
+                    let c = declared(table, || {
+                        golden::row::<CFn>("t", scenario.as_bytes(), &mfdk_time::Harness)
+                    });
+                    assert_eq!(c.unwrap(), rust.unwrap(), "{scenario}");
+                }
+            }
         }
     }
 

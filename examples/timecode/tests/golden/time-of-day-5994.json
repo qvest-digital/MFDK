@@ -1,8 +1,8 @@
 {
-  "range": [1000000, 1000060],
-  "config": {"grain_rate": {"numerator": 60000, "denominator": 1001}, "utc_offset_s": 3600},
+  "range": [107817664526, 107817664586],
+  "config": {"grain_rate": {"numerator": 60000, "denominator": 1001}, "drop_frame": true, "utc_offset_s": 3600},
   "commands": [
-    {"at": 1000030, "jam": {"tc_frames": 0}},
-    {"at": 1000050, "time_of_day": {}}
+    {"at": 107817664531, "jam": {"tc_frames": 3590}},
+    {"at": 107817664546, "time_of_day": {}}
   ]
 }
