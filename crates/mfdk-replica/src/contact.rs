@@ -1014,6 +1014,17 @@ impl Contact {
     pub fn set_processed(&mut self, processed: Option<u64>, build_ns: Option<u64>) {
         self.own.processed = processed;
         self.own.build_ns = build_ns;
+        self.own.replaying = false;
+    }
+
+    /// This engine replays its log at a start and withholds every tick at
+    /// `now`. It takes no command before the leader decided those it holds
+    /// unresolved, so what applies up to now is final here and counts as
+    /// processed. Until [`Contact::set_processed`] it does not count as
+    /// committing, nor as having applied a command another engine faulted on.
+    pub fn replaying(&mut self, now: u64) {
+        self.own.processed = Some(now);
+        self.own.replaying = true;
     }
 
     /// The engines counted at `now`: this voter and every engine it does
@@ -3158,11 +3169,13 @@ impl Contact {
 
     /// What each engine voter counted at `now` reports of the command at
     /// `slot`: faulted on it, applied it ([`Contact::applied_by_some`]'s
-    /// test, for that voter alone), or neither yet.
+    /// test, for that voter alone, and not replaying its log), or neither
+    /// yet.
     pub fn seen(&self, slot: &crate::timeline::Slot, now: u64) -> std::vec::Vec<(NodeId, Seen)> {
         let (a, index) = (slot.0, slot.1);
         let own = (self.own.role == Role::Engine).then(|| {
-            let applied = self.committed.is_some_and(|c| c.index >= index)
+            let applied = !self.own.replaying
+                && self.committed.is_some_and(|c| c.index >= index)
                 && self.own.processed.is_some_and(|p| p >= a)
                 && !self
                     .known
@@ -3177,7 +3190,8 @@ impl Contact {
             .filter_map(|p| Some((p.id, p.last.as_ref()?)))
             .filter(|(_, r)| r.own.role == Role::Engine)
             .map(|(id, r)| {
-                let applied = r.committed.is_some_and(|c| c.index >= index)
+                let applied = !r.own.replaying
+                    && r.committed.is_some_and(|c| c.index >= index)
                     && r.own.processed.is_some_and(|p| p >= a)
                     && r.unresolved.len() < crate::report::UNRESOLVED
                     && !r.unresolved.contains(&index);
@@ -3508,11 +3522,12 @@ impl Contact {
     }
 
     /// Whether a voter's `own` shows it committing at `now`: built,
-    /// processing, not withdrawn, not diverged, and of the key of the
-    /// naming in force.
+    /// processing, not replaying its log at a start, not withdrawn, not
+    /// diverged, and of the key of the naming in force.
     fn committing(&self, own: &Own, now: u64) -> bool {
         own.built
             && own.processed.is_some()
+            && !own.replaying
             && own.withdrawn.is_none()
             && !own.diverged
             && !self.other_key(own.key, now)

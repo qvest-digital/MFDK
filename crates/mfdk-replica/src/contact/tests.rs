@@ -3599,6 +3599,39 @@ fn a_witness_forgets_what_every_voter_committed() {
     assert_eq!((cs[0].known().len(), cs[0].settled.len()), (0, 0));
 }
 
+// An engine that replays its log at a start is past the commands it
+// holds, so the leader can decide them. It writes nothing yet: it takes
+// over from no engine that leaves, and it can still fault on a command
+// another engine faulted on, so no verdict takes it as applied.
+#[test]
+fn a_replaying_engine_neither_commits_nor_applied_a_command() {
+    let mut cs = mesh(2);
+    for c in &mut cs {
+        c.set_built(true, false);
+        c.committed(id(1, 5), A, None, 0);
+        c.replaying(A);
+    }
+    let slot = (A, 5, 0);
+    let read = |c: &Contact, now| {
+        assert!(c.processed_past(A, now));
+        let (all, seen) = (c.candidates(now), c.seen(&slot, now));
+        (
+            c.peer_produces(now),
+            [all[0].committing, all[1].committing],
+            [seen[0].1, seen[1].1],
+        )
+    };
+    use crate::decide::Seen::{Applied, Pending};
+    round(&mut cs, A, &[]);
+    assert_eq!(read(&cs[0], A), (false, [false; 2], [Pending; 2]));
+    for c in &mut cs {
+        c.set_processed(Some(A), None);
+    }
+    let now = A + PERIOD;
+    round(&mut cs, now, &[]);
+    assert_eq!(read(&cs[0], now), (true, [true; 2], [Applied; 2]));
+}
+
 mod evidence;
 mod late_change;
 mod listed;

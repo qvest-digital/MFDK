@@ -354,7 +354,8 @@ diverged and waiting for its own resync, and every engine that reports
 its pod's revision reports the same one, the witness left out. A
 withdrawn engine keeps its store and its vote too, and resumes once the
 fresh incarnation commits beside the others, on the first unit equal to
-every committing peer's. An engine down, unbuilt or filling holds the
+every committing peer's. An engine down, unbuilt, filling or still
+[replaying its log](reducer.md#replaying-the-log-at-a-start) holds the
 resync, and so does one that departs for another cause: a pending roll
 goes first, and between a roll's steps, whose replaced pods report the
 new revision, no resync lands.

@@ -689,7 +689,7 @@ fn write(runtime: &tokio::runtime::Runtime, leader: &Replica, entry: &Entry) -> 
 }
 
 /// Waits up to [`STUCK`] for `done`.
-fn wait(what: &str, done: impl Fn() -> bool) {
+fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + STUCK;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
@@ -723,21 +723,33 @@ fn current_thread() -> tokio::runtime::Runtime {
 fn a_committed_command_reaches_every_engines_params_at_its_apply_point() {
     let (_set, replicas, leader, term) = set();
     let runtime = current_thread();
-    // Far enough ahead that every engine knows the commit by its apply
-    // deadline, w + 2g before it.
-    let now = tai_now();
-    let first = Harness.first_index_from(rate(), now);
-    let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.w + 2 * TIMING.g);
-    let late = first + 10;
-    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(apply))]);
-    let add_1 = commands(now, term, &[(Cmd::Add { by: 1 }, t(late))]);
-    for e in [enable(), set_9, add_1] {
-        write(&runtime, &replicas[leader], &e);
-    }
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         let _stop = Stop(&stop);
+        let mut first = Harness.first_index_from(rate(), tai_now());
         let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        // Every engine runs before the commands: one that starts with the
+        // late one in its log withholds until a leader decides it.
+        for rx in &mut takers {
+            wait("the engine runs", || match rx.take(first) {
+                Take::Params(_) => true,
+                Take::Halted => {
+                    first += 1;
+                    false
+                }
+                Take::Uncovered => false,
+            });
+        }
+        // Far enough ahead that every engine knows the commit by its apply
+        // deadline, w + 2g before it.
+        let now = tai_now();
+        let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard());
+        let late = first + 10;
+        let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(apply))]);
+        let add_1 = commands(now, term, &[(Cmd::Add { by: 1 }, t(late))]);
+        for e in [enable(), set_9, add_1] {
+            write(&runtime, &replicas[leader], &e);
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         for k in first..apply + 3 {
             for (e, rx) in takers.iter_mut().enumerate() {
@@ -772,21 +784,26 @@ fn an_engine_whose_log_stalls_never_commits_a_tick_without_a_command_its_peers_a
     let mut lanes = fences(&replicas);
     all_commit(&mut lanes, 0);
     write(&runtime, &replicas[leader], &enable());
-    let now = tai_now();
-    let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
-    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(k))]);
-    let r = &replicas[stalled];
-    wait("the stalled engine applied the log so far", || {
-        let newest = replicas[leader].exchange.with(|c, _| c.last_committed());
-        r.exchange.with(|c, _| c.last_committed()) == newest
-    });
+    let first = Harness.first_index_from(rate(), tai_now());
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         let _stop = Stop(&stop);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        wait("every reducer replayed its log", || {
+            let k = Harness.first_index_from(rate(), tai_now());
+            (takers.iter_mut()).all(|rx| matches!(rx.take(k), Take::Params(_)))
+        });
+        let now = tai_now();
+        let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
+        let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(k))]);
+        let r = &replicas[stalled];
+        wait("the stalled engine applied the log so far", || {
+            let newest = replicas[leader].exchange.with(|c, _| c.last_committed());
+            r.exchange.with(|c, _| c.last_committed()) == newest
+        });
         // The apply of the log waits for this lock; reports do not.
         let log = r.commands.timeline().lock().unwrap();
         let index = write(&runtime, &replicas[leader], &set_9);
-        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, k, &stop)).collect();
         wait("a peer lists the entry as committed", || {
             let listed = |c: &mfdk_replica::contact::Contact| {
                 c.known().iter().any(|k| k.log_id.index == index)
