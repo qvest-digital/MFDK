@@ -3,6 +3,9 @@
 //! stuck test.
 
 mod common;
+mod metrics;
+
+use metrics::checks;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1669,4 +1672,23 @@ async fn browser_control_stream() {
     assert!(node.wait().unwrap().success());
     assert_eq!(replicas[0].arrived.load(Ordering::Acquire), 1);
     assert_eq!(replicas[1].arrived.load(Ordering::Acquire), 1);
+}
+
+// A request's credential counts once, whichever route answers it.
+#[tokio::test]
+async fn each_request_counts_its_credential_once() {
+    let r = mfdk_obs::metrics::Registry::new();
+    let token =
+        mfdk_api::token::StaticToken::new(["held"]).reporting(mfdk_api::series::Auth::register(&r));
+    let (addr, _fake) = start_as(Fake::default(), Arc::new(token)).await;
+    let one = "/api/v1/commands/01010101010101010101010101010101";
+    let cancel = format!("{one}:cancel");
+    let mut sent = 0.0;
+    for (method, path) in [("GET", "/api/v1/state"), ("GET", one), ("POST", &cancel)] {
+        for bearer in ["Bearer held", "Bearer other"] {
+            call(&addr, method, path, &[("authorization", bearer)], "").await;
+        }
+        sent += 1.0;
+        assert_eq!(checks(&r, "token"), (sent, sent), "{method} {path}");
+    }
 }

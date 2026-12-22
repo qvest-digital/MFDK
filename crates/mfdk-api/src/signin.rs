@@ -598,6 +598,26 @@ impl SignIn {
         redirect(&location, &[Self::clear(SESSION_COOKIE)])
     }
 
+    /// The principal of the session `headers` carry, if it admits a
+    /// request with `method`.
+    fn by_session(&self, method: &Method, headers: &HeaderMap) -> Option<Principal> {
+        let s = self.session_of(headers)?;
+        let (now, expires) = (now(), s["inner_exp"].as_u64()?);
+        let grace = s["grace_until"].as_u64().unwrap_or_default();
+        if now >= expires.max(grace) {
+            return None;
+        }
+        let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+            && !crate::stream::websocket(headers);
+        if !safe && !self.same_origin(headers) {
+            return None;
+        }
+        if now >= expires {
+            self.issuer.series.grace.inc();
+        }
+        Some(self.principal_of(&s))
+    }
+
     /// Whether a request carrying `headers` comes from the function's
     /// own origin.
     fn same_origin(&self, headers: &HeaderMap) -> bool {
@@ -617,20 +637,13 @@ impl Authenticator for SignIn {
         headers: &'a HeaderMap,
     ) -> Answer<'a, Option<Principal>> {
         Box::pin(async move {
-            if let Some(token) = bearer(headers) {
-                return self.issuer.verify(token).await.ok();
+            if bearer(headers).is_some() {
+                return self.issuer.principal(method, headers).await;
             }
-            let s = self.session_of(headers)?;
-            let grace = s["grace_until"].as_u64().unwrap_or_default();
-            if now() >= s["inner_exp"].as_u64()?.max(grace) {
-                return None;
-            }
-            let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-                && !crate::stream::websocket(headers);
-            if !safe && !self.same_origin(headers) {
-                return None;
-            }
-            Some(self.principal_of(&s))
+            cookie(headers, SESSION_COOKIE)?;
+            let p = self.by_session(method, headers);
+            self.issuer.series.session.count(p.is_some());
+            p
         })
     }
 

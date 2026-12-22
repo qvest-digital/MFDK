@@ -139,6 +139,7 @@ test imposes no separate limit on each input.
 | input commit window | `mfdk_input_commit_lateness_min_seconds`, the least lateness of an input over the last completed 60 s window of its indices' ends, how late each became readable after its end as the arrival observer first sees it, below 0 for a writer ahead of the clock, NaN until a window completes; with `metrics.inputLatenessHistogram: true` configured, `mfdk_input_commit_lateness_seconds`, the same lateness on one ladder of 16 bounds from -64 to 128 ms. An input on another writer's flow so shows that writer's commit window ([probe](../../examples/probe)) |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
 | telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped; `mfdk_status_snapshot_age_seconds`, the age of the `/status` page at the scrape, NaN before the first page |
+| sign-in | `mfdk_auth_mode`, a replica only; `mfdk_auth_requests_total` by method (`token` the static token, `bearer` another bearer token, `session` a browser session) and outcome, `ok` or `refused`: a request without a credential counts nowhere, a bearer that is no JWT counts under `token` where a static token is configured, and an open view stream is checked again every second and at each command, each check counting; `mfdk_auth_provider_up`, 1 while the issuer answered the last request to it without a server error, NaN before the first; `mfdk_auth_jwks_refresh_total` by outcome; `mfdk_auth_grace_requests_total`, the session checks admitted only by the [grace](http-api.md#browser-sign-in) |
 | secrets | `mfdk_secret_loaded_timestamp_seconds{secret}`, when the values in use were read; `mfdk_secret_reload_failures_total{secret}` |
 | peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the CA certificate the voter issues from expires; `{cert="peer_leaf"}`, when its leaf expires; `mfdk_peer_leaf_reissue_failures_total` |
 | witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS; `mfdk_contact_send_jitter_seconds`, the p99.99 send jitter over the last 300 s, NaN until 10,000 samples; and per engine slot `peer`, `mfdk_peer_contact_age_seconds`, since its last report arrived directly, and `mfdk_clock_offset_seconds`, its clock less the witness's, off by up to half the least round trip of the last 64, NaN while it is out of contact |
@@ -341,7 +342,7 @@ itself, so the scrape renames none.
 
 | file | content |
 |---|---|
-| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log |
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks |
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 
@@ -372,6 +373,7 @@ only the namespace of their PrometheusRule.
 | `MfdkCpuThrottled` | warning | the cgroup throttles a process for 5 min |
 | `MfdkRtDegraded` | warning | an RT set-up step degraded |
 | `MfdkAuthOff` | warning | the command API's sign-in is off, so every request that reaches it is the admin's |
+| `MfdkTokenRefused` | warning | a client presented a static token the instance does not hold in the last 10 min, such as one read before its Secret was replaced; have the client read the token again |
 | `MfdkTelemetryDropped` | warning | log records or lane reports were dropped in each 5 min window for 5 min |
 | `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |

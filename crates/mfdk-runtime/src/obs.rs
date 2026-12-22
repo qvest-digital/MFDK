@@ -297,6 +297,8 @@ pub struct Obs {
     function_dropped: Arc<AtomicU64>,
     told_function: AtomicBool,
     pub secrets: Secrets,
+    /// What sign-in reports to.
+    pub auth: mfdk_api::series::Auth,
 }
 
 impl Obs {
@@ -471,6 +473,7 @@ impl Obs {
             function_dropped,
             told_function: AtomicBool::new(false),
             secrets: Secrets::new(b.descriptor, &r),
+            auth: mfdk_api::series::Auth::register(&r),
             health: Arc::new(Health::exported(&r)),
             registry: r,
         }

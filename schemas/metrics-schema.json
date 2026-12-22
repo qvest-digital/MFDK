@@ -586,6 +586,46 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_auth_requests_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Checks of the credential a request carries, by its method: the static token, another bearer token or a browser session; an open view stream is checked again every second",
+      "labels": {"method": ["token", "bearer", "session"], "outcome": ["ok", "refused"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_auth_provider_up",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the OpenID Connect issuer answered the last request to it without a server error, 0 while it did not, NaN before the first",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_auth_jwks_refresh_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Fetches of the issuer's keys; a failed one keeps the keys held",
+      "labels": {"outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_auth_grace_requests_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Session checks admitted past the session's expiry, within the grace an unreachable issuer leaves it",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_audit_records_dropped_total",
       "type": "counter",
       "unit": "",

@@ -131,6 +131,14 @@ groups:
       - alert: MfdkAuthOff
         expr: max by (namespace, release) (mfdk_auth_mode{mode="off"}) == 1
         labels: {severity: warning}
+      # A client holds a static token of an earlier install. A request
+      # without a credential does not count.
+      - alert: MfdkTokenRefused
+        expr: |
+          sum by (namespace, release) (
+            increase(mfdk_auth_requests_total{method="token",outcome="refused"}[10m])
+          ) > 0
+        labels: {severity: warning}
       - alert: MfdkTelemetryDropped
         expr: |
           sum by (namespace, release) (

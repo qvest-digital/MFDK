@@ -699,3 +699,24 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 6m, alertname: MfdkClockOffsetHigh, exp_alerts: []}
+  # A refused static token fires for the 10 min after it; one taken, and a
+  # refused session or bearer, do not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_auth_requests_total{namespace="a", release="r", pod="r-0", method="token", outcome="refused"}'
+        values: '0x4 1x60'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="token", outcome="refused"}'
+        values: '0x64'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="token", outcome="ok"}'
+        values: '0+1x64'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="session", outcome="refused"}'
+        values: '0+1x64'
+      - series: 'mfdk_auth_requests_total{namespace="a", release="q", pod="q-0", method="bearer", outcome="refused"}'
+        values: '0+1x64'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: MfdkTokenRefused, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MfdkTokenRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 12m, alertname: MfdkTokenRefused, exp_alerts: []}

@@ -321,6 +321,33 @@
           "legendFormat": "{{pod}}"
         }
       ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Credential checks and issuer",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (method, outcome) (rate(mfdk_auth_requests_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{method}} {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "min by (pod) (mfdk_auth_provider_up{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} issuer up"
+        }
+      ]
     }
   ]
 }

@@ -9,6 +9,7 @@ use mfdk_replica::entry::Principal;
 use ring::digest::{SHA256, digest};
 
 use crate::issuer::bearer;
+use crate::series::Auth;
 use crate::{Answer, Authenticate, Authenticator, HeaderMap};
 
 /// The subject of a request the static token authenticated.
@@ -17,7 +18,7 @@ pub const SUBJECT: &str = "static-token";
 /// The role the static token holds.
 pub const ROLE: &str = "operator";
 
-pub struct StaticToken(Vec<[u8; 32]>);
+pub struct StaticToken(Vec<[u8; 32]>, Auth);
 
 fn sha256(s: &str) -> [u8; 32] {
     let mut d = [0; 32];
@@ -34,7 +35,14 @@ impl StaticToken {
                 .filter(|t| !t.is_empty())
                 .map(sha256)
                 .collect(),
+            Auth::default(),
         )
+    }
+
+    /// Reports to `series`.
+    pub fn reporting(mut self, series: Auth) -> StaticToken {
+        self.1 = series;
+        self
     }
 
     /// Whether `token` is one of the tokens, compared by digest in a time
@@ -53,20 +61,22 @@ impl Authenticator for StaticToken {
         _: &'a Method,
         headers: &'a HeaderMap,
     ) -> Answer<'a, Option<Principal>> {
-        let p = bearer(headers)
-            .filter(|t| self.holds(t))
-            .map(|_| Principal {
-                sub: SUBJECT.into(),
-                roles: vec![ROLE.into()],
-                ..Principal::default()
-            });
+        let held = bearer(headers).map(|t| self.holds(t));
+        if let Some(held) = held {
+            self.1.token.count(held);
+        }
+        let p = held.filter(|held| *held).map(|_| Principal {
+            sub: SUBJECT.into(),
+            roles: vec![ROLE.into()],
+            ..Principal::default()
+        });
         Box::pin(std::future::ready(p))
     }
 }
 
 /// The static token beside another authenticator: a bearer the token
-/// holds is the operator's; every other request, and sign-in, is the
-/// other's.
+/// holds is the operator's, and one that is no JWT is refused as a static
+/// token; every other request, and sign-in, is the other's.
 pub struct Beside(pub StaticToken, pub Authenticate);
 
 impl Authenticator for Beside {
@@ -75,7 +85,9 @@ impl Authenticator for Beside {
         method: &'a Method,
         headers: &'a HeaderMap,
     ) -> Answer<'a, Option<Principal>> {
-        match bearer(headers).is_some_and(|t| self.0.holds(t)) {
+        // A JWT in the compact form has two dots (RFC 7519, section 3).
+        let jwt = |t: &str| t.matches('.').count() == 2;
+        match bearer(headers).is_some_and(|t| self.0.holds(t) || !jwt(t)) {
             true => self.0.principal(method, headers),
             false => self.1.principal(method, headers),
         }

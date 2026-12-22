@@ -1145,7 +1145,8 @@ where
                 ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
                 is05: is05_commands(&booking),
-                authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
+                authenticate: auth::authenticator(|n| env::var(n).ok(), &obs.auth)
+                    .map_err(Exit::refused)?,
                 ui: ui.clone(),
                 fixed: fixed(&booking),
                 timings: {
@@ -1278,7 +1279,8 @@ where
                 config_hash: booking.config_hash,
                 followed: followed.clone(),
                 is05: is05_commands(&booking),
-                authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
+                authenticate: auth::authenticator(|n| env::var(n).ok(), &obs.auth)
+                    .map_err(Exit::refused)?,
                 ui,
                 fixed: fixed(&booking),
             };
