@@ -339,6 +339,26 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_store_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "Bytes the replica's store holds, purged entries not yet compacted included",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_store_bound_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "The store's bound, past which it refuses a write and the replica exits 70",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_withheld_ticks_total",
       "type": "counter",
       "unit": "",

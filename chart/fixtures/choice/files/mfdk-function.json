@@ -375,6 +375,28 @@
           "legendFormat": "resets {{cause}}"
         }
       ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Store against its bound",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_store_bytes{namespace=\"$namespace\", release=\"$release\"} / mfdk_store_bound_bytes{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
     }
   ]
 }

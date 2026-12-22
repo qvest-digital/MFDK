@@ -489,6 +489,11 @@ impl Store {
         g.log_bytes + g.snapshot_bytes
     }
 
+    /// The bytes past which a write is refused.
+    pub fn bound(&self) -> u64 {
+        self.lock().bound
+    }
+
     pub(crate) fn snapshot(&self) -> Option<Snapshot> {
         self.lock().snapshot.clone()
     }

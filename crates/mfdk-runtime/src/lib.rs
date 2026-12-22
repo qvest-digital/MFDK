@@ -2398,6 +2398,7 @@ where
                 });
                 verified = sample.verified;
                 obs.replica(sample);
+                obs.store(&r.store);
                 obs.membership(configuration.clone());
             }
             let clock = ClockStatus::read(&math).ok();

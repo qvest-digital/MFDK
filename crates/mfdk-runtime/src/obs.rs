@@ -201,6 +201,8 @@ struct Replica {
     term: Gauge,
     commit: Gauge,
     applied: Gauge,
+    store_bytes: Gauge,
+    store_bound: Gauge,
     reversals: Counter,
     unattributed: Gauge,
     gate_timeouts: Counter,
@@ -907,6 +909,14 @@ impl Obs {
         }
     }
 
+    /// What the replica's `store` holds against its bound.
+    pub fn store(&self, store: &mfdk_replica::store::Store) {
+        if let Some(r) = &self.replica {
+            r.store_bytes.set(store.bytes() as f64);
+            r.store_bound.set(store.bound() as f64);
+        }
+    }
+
     /// The raises entered only up to the raise allowance, `total` so far,
     /// and whether the last requirement observed exceeds it.
     pub fn raise(&self, total: u64, capped: bool) {
@@ -1233,6 +1243,8 @@ impl Replica {
             term: r.gauge("mfdk_replica_term", &[]),
             commit: r.gauge("mfdk_replica_commit_index", &[]),
             applied: r.gauge("mfdk_replica_applied_index", &[]),
+            store_bytes: r.gauge("mfdk_store_bytes", &[]),
+            store_bound: r.gauge("mfdk_store_bound_bytes", &[]),
             reversals: r.counter("mfdk_replica_void_reversal_total", &[]),
             unattributed: r.gauge("mfdk_replica_process_fault_unattributed", &[]),
             gate_timeouts: r.counter("mfdk_replica_departure_gate_timeouts_total", &[]),
@@ -1856,6 +1868,32 @@ mod tests {
         let lateness = "mfdk_input_lateness_ratio_bucket{input=\"in\",le=";
         assert_eq!(v(&format!("{lateness}\"0.2\"}}")), 0.0);
         assert_eq!(v(&format!("{lateness}\"0.3\"}}")), 1.0);
+    }
+
+    // The store series follow a replica's store as it is written.
+    #[test]
+    fn the_store_series_follow_the_store() {
+        use mfdk_replica::store::Store;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 4096).unwrap();
+        let o = obs("lockstep");
+        let read = || {
+            let text = o.registry.render();
+            ["mfdk_store_bytes", "mfdk_store_bound_bytes"].map(|s| value(&text, s))
+        };
+        assert_eq!(read(), [0.0, 0.0]);
+        o.store(&store);
+        let [before, bound] = read();
+        assert_eq!(bound, 4096.0);
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let vote = openraft::Vote::new(1, 1);
+        let mut writer = store.clone();
+        let written = openraft::storage::RaftLogStorage::save_vote(&mut writer, &vote);
+        runtime.unwrap().block_on(written).unwrap();
+        o.store(&store);
+        let [after, _] = read();
+        let log = std::fs::metadata(dir.path().join("log")).unwrap().len();
+        assert!(after > before && after == log as f64, "{after}, {log}");
     }
 
     // Every set-up step mfdk-rt reports is a value of mfdk_rt_setup's step

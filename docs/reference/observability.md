@@ -134,6 +134,7 @@ test imposes no separate limit on each input.
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state, `mfdk_input_floor_source` by source; `mfdk_output_head_offset_ratio`, the clock less the end of the newest committed tick, in tick periods: it grows while the output withholds, is below 0 for one written ahead, and is NaN before the first commit and once another writer took the flow |
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
+| store | `mfdk_store_bytes` against `mfdk_store_bound_bytes`, a replica's [store](../concepts/replication.md) and the bound past which it refuses a write; a singleton's journal has no bound, so it exports neither |
 | timing | `mfdk_replica_raise_refused_total{field="margin_ceiling"}`, raises entered only up to the raise allowance, and `mfdk_replica_raise_capped`, 1 while the requirement exceeds it, in every profile, `mfdk_output_write_ahead_seconds`, X in force, and `mfdk_replica_start_held{reason="ring_short"}`, 1 while an output's ring bound holds the start ([scheduler](../concepts/scheduler.md#writing-ahead)) |
 | commit window | `mfdk_output_commit_lateness_seconds`, per committed tick the margin of its commit above `M + K - X - tau`, the earliest commit with the margin M in force and the write-ahead X, less one tick period, on one ladder of 16 bounds from -0.4 to 4.8 tick periods, fixed in seconds at the lane's start, -8 to 96 ms at 50p; the edge moves with the timing in force; `mfdk_output_commit_lateness_min_seconds`, the least commit lateness, commit instant less T(i+1), over the last completed 60 s window of tick time, the measured E, NaN until one completes and again from a change of the timing in force |
 | input commit window | `mfdk_input_commit_lateness_min_seconds`, the least lateness of an input over the last completed 60 s window of its indices' ends, how late each became readable after its end as the arrival observer first sees it, below 0 for a writer ahead of the clock, NaN until a window completes; with `metrics.inputLatenessHistogram: true` configured, `mfdk_input_commit_lateness_seconds`, the same lateness on one ladder of 16 bounds from -64 to 128 ms. An input on another writer's flow so shows that writer's commit window ([probe](../../examples/probe)) |
@@ -343,7 +344,7 @@ itself, so the scrape renames none.
 
 | file | content |
 |---|---|
-| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams |
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, a replica's store |
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 
@@ -386,6 +387,7 @@ only the namespace of their PrometheusRule.
 | `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
+| `MfdkStoreNearLimit` | warning | a replica's store is above 80 % of its bound for 5 min; at the bound the replica exits 70 and joins again on an empty store |
 | `MfdkCertExpiring` | warning | the peer CA certificate a voter issues from expires in under 180 days, or a voter's leaf in under 12 h, for 1 h |
 | `MfdkPeerLeafReissueFailing` | warning | a voter's leaf failed to reissue in each 5 min window for 30 min |
 | `MfdkSecretReloadFailing` | warning | a declared secret failed to reload in each 2 min window for 10 min |
