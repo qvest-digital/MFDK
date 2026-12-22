@@ -526,10 +526,10 @@ pub fn tls(
 pub fn admit(ours: &Hello, cert: &CertificateDer<'_>, theirs: &Hello) -> io::Result<()> {
     let refuse = |why: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     let (_, parsed) = x509_parser::parse_x509_certificate(cert)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
     let sans = parsed.subject_alternative_name().map_err(|e| {
         io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
             format!("node {} presents SANs that fail to parse: {e}", theirs.node),
         )
     })?;

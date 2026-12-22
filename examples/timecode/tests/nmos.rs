@@ -817,8 +817,8 @@ fn call(
 // engine answers once it applied, and every engine then holds the value
 // and notifies its subscribers; a read-only property refuses a Set, and a
 // counter reset also answers once it applied. Each engine's metrics show
-// its store, one engine the registration, and one a view stream and the
-// token it refused.
+// its store and the reports it sent each peer, one engine the registration,
+// and one a view stream and the token it refused.
 fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     let mut set = Set::new(name, 3, false);
     for b in &mut set.engines {
@@ -921,6 +921,20 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     assert!(checks("ok") > 0.0);
     assert!(sum("mfdk_store_bytes") > 0.0);
     assert!(sum("mfdk_store_bound_bytes") > sum("mfdk_store_bytes"));
+    for (k, said) in said.iter().enumerate() {
+        let addr = said
+            .lines()
+            .find_map(|l| l.strip_prefix("mfdk: ops listener on "));
+        let text = process::ops_get(addr.unwrap(), "/metrics");
+        let sent = |peer: usize| {
+            let series = format!("mfdk_peer_report_bytes_total{{peer=\"{peer}\"}} ");
+            let line = text.lines().find_map(|l| l.strip_prefix(&series));
+            line.is_some_and(|v| v.parse::<f64>().unwrap() > 0.0)
+        };
+        let peers: Vec<usize> = (0..3).filter(|&peer| sent(peer)).collect();
+        let others: Vec<usize> = (0..3).filter(|&peer| peer != k).collect();
+        assert_eq!(peers, others, "engine {k}");
+    }
 }
 
 #[test]

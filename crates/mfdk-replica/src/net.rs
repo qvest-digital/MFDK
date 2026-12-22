@@ -37,6 +37,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 use crate::entry::{Envelope, Stamp};
 use crate::join::{CORE_MAX, Core, CoreRefused, CoreRequest};
 use crate::leader::Forward;
+use crate::series::{Transport, UNKNOWN};
 use crate::wire::{
     Answer, COMMAND_WIRE, Call, Hello, NO_EPOCH, Request, Response, SNAPSHOT_CHUNK, Wire, decode,
     negotiate, read_epoch_frame, read_hello, write_epoch_frame, write_hello,
@@ -272,6 +273,7 @@ pub struct Endpoint {
     backoff: Arc<Mutex<BTreeMap<NodeId, (Instant, Duration)>>>,
     refusals: mpsc::UnboundedSender<Refusal>,
     epochs: Epochs,
+    series: Transport,
 }
 
 impl Endpoint {
@@ -301,6 +303,7 @@ impl Endpoint {
             backoff: Default::default(),
             refusals,
             epochs: Epochs::default(),
+            series: Transport::default(),
         };
         (endpoint, rx)
     }
@@ -308,6 +311,15 @@ impl Endpoint {
     /// This endpoint, its frames carrying and admitted by `epochs`.
     pub fn with_epochs(self, epochs: Epochs) -> Endpoint {
         Endpoint { epochs, ..self }
+    }
+
+    /// This endpoint, its connections reporting to `series`.
+    pub fn reporting(self, series: Transport) -> Endpoint {
+        Endpoint { series, ..self }
+    }
+
+    pub(crate) fn series(&self) -> &Transport {
+        &self.series
     }
 
     /// The epochs its frames carry and are admitted by.
@@ -560,9 +572,12 @@ pub(crate) async fn accept(
     endpoint: &Endpoint,
 ) -> io::Result<(TlsStream<TcpStream>, Hello)> {
     tcp.set_nodelay(true)?;
-    tokio::time::timeout(HELLO_WITHIN, greet(tcp, tls, endpoint))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    let greeted = tokio::time::timeout(HELLO_WITHIN, greet(tcp, tls, endpoint)).await;
+    let (stream, theirs) = greeted
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .inspect_err(|e| endpoint.series.tls_failed(UNKNOWN, e))?;
+    endpoint.meet(theirs.clone())?;
+    Ok((stream, theirs))
 }
 
 /// A client without a certificate is dropped, whatever the acceptor allows.
@@ -587,7 +602,6 @@ async fn greet(
     let theirs = read_hello(&mut stream).await?;
     pki::admit(&endpoint.hello, &cert, &theirs)?;
     write_hello(&mut stream, &endpoint.hello).await?;
-    endpoint.meet(theirs.clone())?;
     Ok((stream, theirs))
 }
 
@@ -646,10 +660,9 @@ impl Network {
     /// id and incarnation. It dials a connection of its own and closes it.
     pub async fn hello(&self, slot: &str, addr: &str) -> io::Result<Hello> {
         let dialed = connect(&self.tls, &self.endpoint, Target::Slot(slot), addr);
-        match tokio::time::timeout(HELLO_WITHIN, dialed).await {
-            Ok(Ok((_, hello))) => Ok(hello),
-            Ok(Err(Fail::Unreachable(e) | Fail::Network(e))) => Err(e),
-            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        match dialed.await {
+            Ok((_, hello)) => Ok(hello),
+            Err(Fail::Unreachable(e) | Fail::Network(e)) => Err(e),
         }
     }
 
@@ -952,10 +965,9 @@ async fn dial(
     Ok(Conn::start(stream, endpoint.epochs.clone(), target))
 }
 
-/// The TLS handshake and the `Hello` exchange of a dialed connection. A
-/// peer whose `Hello` names another node is not `target`, so its connection
-/// is dropped. A peer that refused this voter is not dialed again until its
-/// backoff passed.
+/// Dials `target` at `addr` and exchanges `Hello`s with it, within
+/// [`HELLO_WITHIN`]. A peer that refused this voter is not dialed again
+/// until its backoff passed.
 pub(crate) async fn connect(
     tls: &TlsConnector,
     endpoint: &Endpoint,
@@ -968,10 +980,39 @@ pub(crate) async fn connect(
         let e = io::Error::new(io::ErrorKind::ConnectionRefused, "refused this voter");
         return Err(Fail::Unreachable(e));
     }
-    let tcp = TcpStream::connect(addr).await.map_err(|e| match e.kind() {
-        io::ErrorKind::ConnectionRefused => Fail::Unreachable(e),
-        _ => Fail::Network(e),
-    })?;
+    let deadline = Instant::now() + HELLO_WITHIN;
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::ConnectionRefused => Fail::Unreachable(e),
+            _ => Fail::Network(e),
+        })?;
+    let greeted = tokio::time::timeout_at(deadline, greet_target(tcp, tls, endpoint, target, addr));
+    let (stream, theirs) = greeted
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .inspect_err(|e| match target {
+            Target::Slot(slot) => endpoint.series.tls_failed(slot, e),
+            Target::Node(node) => {
+                let slot = endpoint.peer(node).map_or(String::new(), |h| h.slot);
+                endpoint.series.tls_failed(&slot, e);
+            }
+        })?;
+    endpoint.meet(theirs.clone()).map_err(Fail::Unreachable)?;
+    Ok((stream, theirs))
+}
+
+/// The TLS handshake and the `Hello` exchange of a dialed connection. A
+/// peer whose `Hello` names another node is not `target`, so its
+/// connection is dropped.
+async fn greet_target(
+    tcp: TcpStream,
+    tls: &TlsConnector,
+    endpoint: &Endpoint,
+    target: Target<'_>,
+    addr: &str,
+) -> io::Result<(client::TlsStream<TcpStream>, Hello)> {
     tcp.set_nodelay(true)?;
     let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
     let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
@@ -979,16 +1020,16 @@ pub(crate) async fn connect(
     let mut stream = tls.connect(name, tcp).await?;
     write_hello(&mut stream, &endpoint.hello).await?;
     let theirs = read_hello(&mut stream).await?;
+    let refuse = |why: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     let expected = match target {
         Target::Node(node) => theirs.node == node,
         Target::Slot(slot) => theirs.slot == slot,
     };
     if !expected {
-        let e = format!(
+        return refuse(format!(
             "{addr} is node {} of slot {:?}, not {target:?}",
             theirs.node, theirs.slot
-        );
-        return Err(io::Error::new(io::ErrorKind::InvalidData, e).into());
+        ));
     }
     let Some(cert) = stream
         .get_ref()
@@ -996,19 +1037,16 @@ pub(crate) async fn connect(
         .peer_certificates()
         .and_then(|c| c.first())
     else {
-        let e = format!("{addr} presents no certificate");
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, e).into());
+        return refuse(format!("{addr} presents no certificate"));
     };
     pki::admit(&endpoint.hello, cert, &theirs)?;
-    endpoint.meet(theirs.clone()).map_err(Fail::Unreachable)?;
     Ok((stream, theirs))
 }
 
 /// One connection, dialed when first needed and again once it closed. A
-/// dial runs as a task of its own, within [`HELLO_WITHIN`] as the acceptor
-/// greets: a call that gives up while it waits, as openraft gives up on an
-/// append after one heartbeat interval, leaves the dial going, and the
-/// calls after it take the connection it makes.
+/// dial runs as a task of its own: a call that gives up while it waits, as
+/// openraft gives up on an append after one heartbeat interval, leaves the
+/// dial going, and the calls after it take the connection it makes.
 #[derive(Default)]
 struct Channel {
     conn: Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>,
@@ -1026,10 +1064,7 @@ impl Channel {
         }
         let dialed = dial();
         let dialing = tokio::spawn(async move {
-            let Ok(conn) = tokio::time::timeout(HELLO_WITHIN, dialed).await else {
-                return Err(Fail::Network(io::ErrorKind::TimedOut.into()));
-            };
-            let conn = Arc::new(conn?);
+            let conn = Arc::new(dialed.await?);
             *slot = Some(conn.clone());
             Ok(conn)
         });
@@ -2026,15 +2061,18 @@ mod tests {
         assert_eq!(dials.load(Ordering::Relaxed), 1);
     }
 
-    // A dial that never completes, as one whose SYNs are dropped, gives up
-    // after HELLO_WITHIN, and the next call dials anew.
+    // A dial that is never greeted gives up after HELLO_WITHIN, and the
+    // next call dials anew.
     #[tokio::test(start_paused = true)]
     async fn a_dial_gives_up_after_the_bound() {
         let channel = Channel::default();
         let dials = AtomicU64::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
         let hangs = || {
             dials.fetch_add(1, Ordering::Relaxed);
-            std::future::pending::<Result<Conn, Fail>>()
+            let endpoint = Endpoint::new(hello(1, WIRE), false).0;
+            async move { dial(&tls(), &endpoint, 2, &addr).await }
         };
         let started = tokio::time::Instant::now();
         let first = tokio::time::timeout(2 * HELLO_WITHIN, channel.connection(hangs)).await;
@@ -2066,6 +2104,33 @@ mod tests {
         assert!(matches!(dialed, Ok(None)), "the dial ends within the bound");
         assert!(started.elapsed() >= HELLO_WITHIN);
         drop(listener);
+    }
+
+    // A dial for the log knows the node, not the slot: its failure counts
+    // under the slot the node greeted as, else as `unknown`.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_dial_of_a_node_counts_under_its_slot() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let r = mfdk_obs::metrics::Registry::new();
+        let known = Hello {
+            slot: "2".into(),
+            ..hello(2, WIRE)
+        };
+        let series = Transport::register(&r, std::slice::from_ref(&known.slot));
+        let endpoint = Endpoint::new(hello(1, WIRE), false).0.reporting(series);
+        endpoint.meet(known.clone()).unwrap();
+        let tls = tls();
+        for (node, slot) in [(2, &*known.slot), (3, UNKNOWN)] {
+            let dialed = connect(&tls, &endpoint, Target::Node(node), &addr).await;
+            assert!(matches!(
+                dialed,
+                Err(Fail::Network(_) | Fail::Unreachable(_))
+            ));
+            let labels = format!("{{peer=\"{slot}\",reason=\"timeout\"}}");
+            let line = format!("mfdk_peer_tls_failures_total{labels} 1\n");
+            assert!(r.render().contains(&line), "{}", r.render());
+        }
     }
 
     #[test]

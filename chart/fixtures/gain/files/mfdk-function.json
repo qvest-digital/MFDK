@@ -446,6 +446,33 @@
           "legendFormat": "{{pod}}"
         }
       ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Peer connections",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 64
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (peer, reason) (increase(mfdk_peer_tls_failures_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "handshakes with {{peer}} {{reason}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (pod, peer) (increase(mfdk_peer_report_timeouts_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{pod}} to {{peer}} timed out"
+        }
+      ]
     }
   ]
 }

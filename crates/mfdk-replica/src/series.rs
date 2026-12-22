@@ -1,8 +1,12 @@
 //! What a voter measures of its peers, as series of its registry: its own
 //! send jitter, and per peer slot the age of the last report heard
-//! directly and the offset of the peer's clock.
+//! directly, the offset of the peer's clock, the reports sent to it and
+//! the handshakes that failed.
 
-use mfdk_obs::metrics::{Gauge, Registry};
+use std::io;
+
+use mfdk_obs::metrics::{self, Counter, Gauge, Registry};
+use tokio_rustls::rustls::{self, AlertDescription};
 
 use crate::exchange::Exchange;
 
@@ -65,6 +69,98 @@ impl Peer {
         let age = self.heard.map(|h| now.saturating_sub(h) as f64 / 1e9);
         self.age.set(age.unwrap_or(f64::NAN));
         self.offset.set(offset.map_or(f64::NAN, |o| o as f64 / 1e9));
+    }
+}
+
+/// What the connections to a voter's peers report to. The default counts
+/// into no registry.
+#[derive(Clone, Default)]
+pub struct Transport {
+    sent: Vec<(String, Sent)>,
+    /// Per peer and reason; an accepted connection that fails has not
+    /// proved a slot and counts under [`UNKNOWN`].
+    tls: Vec<(String, String, Counter)>,
+}
+
+/// The reports sent to one peer.
+#[derive(Clone, Default)]
+pub(crate) struct Sent {
+    pub bytes: Counter,
+    pub timeouts: Counter,
+}
+
+pub(crate) const UNKNOWN: &str = "unknown";
+const TLS_FAILURES: &str = "mfdk_peer_tls_failures_total";
+
+impl Transport {
+    /// Registers the series with the peers in `slots`.
+    pub fn register(r: &Registry, slots: &[String]) -> Transport {
+        let reasons = metrics::closed(metrics::spec(TLS_FAILURES), "reason");
+        let peers = slots.iter().map(String::as_str).chain([UNKNOWN]);
+        Transport {
+            sent: (slots.iter())
+                .map(|slot| {
+                    let labels = [("peer", slot.as_str())];
+                    let sent = Sent {
+                        bytes: r.counter("mfdk_peer_report_bytes_total", &labels),
+                        timeouts: r.counter("mfdk_peer_report_timeouts_total", &labels),
+                    };
+                    (slot.clone(), sent)
+                })
+                .collect(),
+            tls: peers
+                .flat_map(|peer| reasons.iter().map(move |reason| (peer, reason)))
+                .map(|(peer, reason)| {
+                    let c = r.counter(TLS_FAILURES, &[("peer", peer), ("reason", reason)]);
+                    (peer.to_owned(), reason.clone(), c)
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn sent(&self, slot: &str) -> Sent {
+        let found = self.sent.iter().find(|(s, _)| s == slot);
+        found.map(|(_, sent)| sent.clone()).unwrap_or_default()
+    }
+
+    /// The handshake with the peer in `slot` failed by `e`.
+    pub(crate) fn tls_failed(&self, slot: &str, e: &io::Error) {
+        let of = |slot: &str| {
+            let reason = reason(e);
+            (self.tls.iter()).find(|(s, r, _)| s == slot && r == reason)
+        };
+        if let Some((.., c)) = of(slot).or_else(|| of(UNKNOWN)) {
+            c.inc();
+        }
+    }
+}
+
+/// Why a handshake failed: a certificate either side refused, a peer that
+/// may not speak as it says, no answer in time, or anything else.
+fn reason(e: &io::Error) -> &'static str {
+    use AlertDescription as Alert;
+    let tls = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+    match (tls, e.kind()) {
+        (
+            Some(
+                rustls::Error::InvalidCertificate(_)
+                | rustls::Error::NoCertificatesPresented
+                | rustls::Error::AlertReceived(
+                    Alert::BadCertificate
+                    | Alert::UnsupportedCertificate
+                    | Alert::CertificateRevoked
+                    | Alert::CertificateExpired
+                    | Alert::CertificateUnknown
+                    | Alert::UnknownCA
+                    | Alert::DecryptError
+                    | Alert::CertificateRequired,
+                ),
+            ),
+            _,
+        ) => "certificate",
+        (_, io::ErrorKind::PermissionDenied) => "identity",
+        (_, io::ErrorKind::TimedOut) => "timeout",
+        _ => "io",
     }
 }
 

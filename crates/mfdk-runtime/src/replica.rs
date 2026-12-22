@@ -805,7 +805,12 @@ impl Replica {
         };
         let joining = fresh;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
-        let endpoint = endpoint.with_epochs(Epochs::of(&store));
+        let transport = crate::obs::get()
+            .and_then(|o| o.transport())
+            .unwrap_or_default();
+        let endpoint = endpoint
+            .with_epochs(Epochs::of(&store))
+            .reporting(transport);
         let mut decls = api::decls(component);
         decls.extend(
             s.is05

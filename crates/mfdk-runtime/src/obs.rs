@@ -23,6 +23,7 @@ use mfdk_obs::{build_info, cgroup};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
+use mfdk_replica::series::Transport;
 use mfdk_rt::lane::{Fate, Reason, Report};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
@@ -54,6 +55,8 @@ pub struct Booking<'a> {
     pub key: String,
     /// The config hash, hex, of an engine of a set; a singleton has none.
     pub config_hash: Option<String>,
+    /// The slots of the other voters; none for a singleton.
+    pub peers: Vec<String>,
     pub inputs: Vec<&'a str>,
     pub outputs: Vec<&'a str>,
     /// Whether each input exports its commit lateness histogram, configured in
@@ -217,6 +220,7 @@ struct Replica {
     guard: Gauge,
     lateness: Vec<Histogram>,
     peer_tls: pki::Watch,
+    transport: Transport,
 }
 
 const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
@@ -873,6 +877,11 @@ impl Obs {
         Some(r.peer_tls.clone())
     }
 
+    /// The series the connections to the peers report to.
+    pub fn transport(&self) -> Option<Transport> {
+        Some(self.replica.as_ref()?.transport.clone())
+    }
+
     /// The replica's state at a turn. It keeps the configuration
     /// [`Obs::membership`] took last, so `/status` never lacks one.
     pub fn replica(&self, s: ReplicaSample) {
@@ -1292,6 +1301,7 @@ impl Replica {
                 ),
                 reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
             },
+            transport: Transport::register(r, &b.peers),
         }
     }
 }
@@ -1343,6 +1353,7 @@ mod tests {
             slot: 1,
             key: "ab".into(),
             config_hash: None,
+            peers: vec!["0".into(), "2".into()],
             inputs: vec!["in"],
             outputs: vec!["out"],
             input_histogram: true,
@@ -1446,6 +1457,7 @@ mod tests {
             slot: 1,
             key: "ab".into(),
             config_hash: None,
+            peers: vec!["0".into(), "2".into()],
             inputs: vec![],
             outputs: vec!["a", "b"],
             input_histogram: false,
@@ -1534,6 +1546,7 @@ mod tests {
                 slot: 1,
                 key: "ab".into(),
                 config_hash: None,
+                peers: vec!["0".into(), "2".into()],
                 inputs: vec![],
                 outputs: vec!["out"],
                 input_histogram: false,
@@ -1624,6 +1637,7 @@ mod tests {
             slot: 0,
             key: String::new(),
             config_hash: None,
+            peers: vec!["0".into(), "2".into()],
             inputs: vec![],
             outputs: vec![],
             input_histogram: false,
@@ -1647,6 +1661,7 @@ mod tests {
                 slot: 0,
                 key: String::new(),
                 config_hash: None,
+                peers: vec!["0".into(), "2".into()],
                 inputs: ins.iter().map(String::as_str).collect(),
                 outputs: outs.iter().map(String::as_str).collect(),
                 input_histogram: histogram,
@@ -1665,7 +1680,7 @@ mod tests {
                     let n = count(i, o);
                     assert_eq!(n, base + i * per_input + o * per_output);
                     assert!(
-                        n <= 242 + 66 * o + most * i,
+                        n <= 300 + 66 * o + most * i,
                         "{profile}, {i} in, {o} out: {n}, {base} + {per_input}/in + {per_output}/out"
                     );
                 }
@@ -2003,6 +2018,7 @@ mod tests {
                 profile,
                 slot: 0,
                 key: key.clone(),
+                peers: vec!["0".into(), "2".into()],
                 config_hash: (profile != "singleton").then(|| "cd".repeat(32)),
                 inputs: vec!["in"],
                 outputs: vec!["out"],

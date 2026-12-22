@@ -952,6 +952,14 @@ where
             key: key.iter().map(|b| format!("{b:02x}")).collect(),
             config_hash: (booking.replica.as_ref())
                 .map(|r| r.config_hash.iter().map(|b| format!("{b:02x}")).collect()),
+            peers: match &booking.replica {
+                Some(r) => {
+                    let list = env::var("MFDK_PEERS").unwrap_or_default();
+                    let peers = replica::peers(&list, &r.slot.to_string())?;
+                    peers.into_iter().map(|p| p.slot).collect()
+                }
+                None => Vec::new(),
+            },
             inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
             outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
             input_histogram: booking.input_histogram,

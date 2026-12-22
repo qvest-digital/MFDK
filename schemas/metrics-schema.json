@@ -786,6 +786,36 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_peer_report_bytes_total",
+      "type": "counter",
+      "unit": "bytes",
+      "help": "Bytes of the contact reports sent to the peer, before TLS",
+      "labels": {"peer": "slot"},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_report_timeouts_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Contact reports to the peer that did not drain within the contact window, each of which drops the connection",
+      "labels": {"peer": "slot"},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_tls_failures_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Handshakes with a peer that failed: certificate, refused by either side; identity, a peer that may not speak as it says; timeout, unfinished within 5 s; io, anything else. The peer is unknown on an accepted connection and while a dialed node's slot is not known",
+      "labels": {"peer": "slot", "reason": ["certificate", "identity", "timeout", "io"]},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_secret_reload_failures_total",
       "type": "counter",
       "unit": "",

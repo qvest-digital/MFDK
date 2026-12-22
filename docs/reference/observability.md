@@ -122,7 +122,7 @@ and 43. Two inputs therefore add 48 series to a replica, or 86 with
 the histogram, on top of its base and output series.
 
 The runtime test checks the total for 64 inputs with 4 outputs and
-24 inputs with 9 outputs against `242 + 66 * outputs + 21 * inputs`
+24 inputs with 9 outputs against `300 + 66 * outputs + 21 * inputs`
 (40 per input with the histogram). The extra three series per replica
 input use spare room in the combined base and output allowance. The
 test imposes no separate limit on each input.
@@ -145,6 +145,7 @@ test imposes no separate limit on each input.
 | NMOS | with IS-04 on: `mfdk_nmos_registered`, 1 while this process keeps the [Node registered](../concepts/nmos.md), as the registry in use answered its last request, and 0 on a replica that is not the registrar; `mfdk_nmos_heartbeat_age_seconds`, since a registry last accepted its heartbeat, NaN before the first; `mfdk_nmos_registrations_total` by outcome, the resources posted that the registry accepted, `ok`, or did not, `failed` |
 | secrets | `mfdk_secret_loaded_timestamp_seconds{secret}`, when the values in use were read; `mfdk_secret_reload_failures_total{secret}` |
 | peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the CA certificate the voter issues from expires; `{cert="peer_leaf"}`, when its leaf expires; `mfdk_peer_leaf_reissue_failures_total` |
+| peer connections | per peer slot `peer`, an engine's `mfdk_peer_report_bytes_total`, the contact reports it sent, before TLS, and `mfdk_peer_report_timeouts_total`, those that did not drain within the contact window, each of which drops the connection; `mfdk_peer_tls_failures_total{peer,reason}`, the handshakes that failed: `certificate`, one either side refused; `identity`, a peer that may not speak as the slot it names; `timeout`, not finished within 5 s; `io`, anything else, such as a connection closed early. An accepted connection that fails has proved no slot and counts as `peer="unknown"`, as does a dialed node whose slot is not known yet. An address that takes no connection is no failed handshake |
 | witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS; `mfdk_contact_send_jitter_seconds`, the p99.99 send jitter over the last 300 s, NaN until 10,000 samples; and per engine slot `peer`, `mfdk_peer_contact_age_seconds`, since its last report arrived directly, and `mfdk_clock_offset_seconds`, its clock less the witness's, off by up to half the least round trip of the last 64, NaN while it is out of contact |
 
 `mfdk_build_info` carries the MFDK version, the function's compute
@@ -345,7 +346,7 @@ itself, so the scrape renames none.
 
 | file | content |
 |---|---|
-| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, a replica's store, the NMOS registration, ring memory |
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, peer connections, a replica's store, the NMOS registration, ring memory |
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 

@@ -41,6 +41,7 @@ fn a_declared_secret_is_copied_into_a_buffer_it_fits() {
         slot: 0,
         key: String::new(),
         config_hash: None,
+        peers: Vec::new(),
         inputs: Vec::new(),
         outputs: Vec::new(),
         input_histogram: false,
