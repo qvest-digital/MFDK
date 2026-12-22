@@ -372,7 +372,7 @@ fn echo(c: &mut Contact, from: NodeId, seq: u64, now: u64) {
     r.echo = Some(Echo {
         seq: c.seq(),
         received_at: now,
-        silent_at: None,
+        silent_at: Some(0),
     });
     c.fold(&r, now, now);
 }
@@ -608,7 +608,13 @@ fn a_voter_restarted_on_its_store_is_heard_at_once() {
     let end = back + 2 * PERIOD;
     let due = end + 10 * MS;
     assert!(cs[2].passed(0, end, due, back + PERIOD));
-    assert!(cs[0].passed(0, end, due, back + PERIOD));
+    // 3's echo counts for ticks due past what the process before it may
+    // have told.
+    let now = back + 3 * PERIOD;
+    rounds(&mut cs, back + 2 * PERIOD, now, &[(1, 2)]);
+    let later = back + 2 * PERIOD + 3 * T.g;
+    assert!(!cs[0].passed(0, end, later, now));
+    assert!(cs[0].passed(0, end, later + 1, now));
     // An echo of a report of the earlier process is no round trip.
     let mut stats = Stats::default();
     cs[2].stats(&mut stats);
@@ -1677,17 +1683,78 @@ fn a_step_past_g_keeps_the_voter_unverified_while_it_lasts() {
     }
 }
 
-// The witness's contact thread runs the step detector at each wake:
-// TAI moving 10 ms against the monotonic clock between two wakes is a
-// step, which drops the exchanges; the same advance on both clocks is
-// none.
+/// A reading `width` ns wide.
+fn reading(monotonic_before: u64, tai: u64, width: u64) -> mfdk_time::Reading {
+    mfdk_time::Reading {
+        monotonic_before,
+        tai,
+        monotonic_after: monotonic_before + width,
+    }
+}
+
+// TAI jumps 2 ms ahead of the monotonic clock in each period, less than g/2.
+// Against the oldest exchange the clock is verified with the jumps add up to
+// a step. A clock that runs 500 ppm fast for a minute never steps: an
+// exchange places a peer for 1 s, also one whose echoes stopped.
+#[test]
+fn jumps_too_small_for_a_step_add_up() {
+    let run = |fast: &dyn Fn(u64) -> u64, periods: u64| {
+        let mut cs = mesh(3);
+        for i in 0..periods {
+            let mono = i * PERIOD;
+            let now = START + mono + fast(mono);
+            for c in &mut cs {
+                c.wake(reading(mono, now, 1_000));
+            }
+            let late = i > 1_000;
+            round(&mut cs, now, if late { &[(1, 3)] } else { &[] });
+        }
+        cs[0].stepped_at().is_some()
+    };
+    let jump = |mono: u64| (mono / PERIOD).saturating_sub(10) * 2 * MS;
+    assert!(!run(&jump, 12));
+    assert!(run(&jump, 13));
+    assert!(!run(&|mono| mono / 2_000, 30_000));
+}
+
+// The clock steps while its reading is preempted: the reading cannot tell,
+// so the clock is not verified until the next narrow one, which shows it.
+#[test]
+fn a_reading_too_wide_to_tell_a_step_unverifies_the_clock() {
+    let end = START + 10 * PERIOD;
+    for step in [0, 15 * MS] {
+        let mut cs = mesh(2);
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        assert!(cs[1].wake(reading(0, end, 1_000)) && cs[1].clock_verified(end));
+        assert!(!cs[1].wake(reading(MS, end + MS, 15 * MS)));
+        assert!(!cs[1].clock_verified(end + MS));
+        assert!(cs[1].wake(reading(20 * MS, end + 20 * MS - step, 1_000)));
+        assert_eq!(cs[1].stepped_at().is_some(), step > 0);
+        assert_eq!(cs[1].clock_offset(1).is_some(), step == 0);
+    }
+}
+
+// The clock steps back between the exchange that verifies it for the first
+// time and the next report. Unnoted, the instant from which this process
+// states a silence would lie before what the one before it echoed.
+#[test]
+fn a_step_before_the_first_verified_report_starts_nothing() {
+    let mut cs = mesh(2);
+    let end = START + 2 * PERIOD;
+    skewed(&mut cs, &[0, 0], START, end, 100_000);
+    cs[1].wake(reading(0, end, 1_000));
+    assert!(cs[1].clock_verified(end) && cs[1].started.is_none());
+    cs[1].wake(reading(PERIOD, end + PERIOD - 20 * MS, 1_000));
+    cs[1].period(end + PERIOD - 20 * MS, |_, _| {});
+    assert_eq!(cs[1].started, None);
+}
+
+// The contact thread takes a clock reading at each wake: TAI moving 10 ms
+// against the monotonic clock between two wakes is a step, which drops the
+// exchanges; the same advance on both clocks is none.
 #[test]
 fn a_wake_across_a_clock_step_drops_the_exchanges() {
-    let at = |mono: u64, tai: u64| mfdk_time::Reading {
-        monotonic_before: mono,
-        tai,
-        monotonic_after: mono + 1_000,
-    };
+    let at = |mono, tai| reading(mono, tai, 1_000);
     let end = START + 10 * PERIOD;
     for (jump, stepped) in [(0, false), (10 * MS, true)] {
         let mut cs = mesh(2);
@@ -2177,7 +2244,7 @@ fn measured(role: Role, rtt: u64) -> Contact {
         r.echo = Some(Echo {
             seq: i + 1,
             received_at: now + MS,
-            silent_at: None,
+            silent_at: Some(0),
         });
         c.fold(&r, now + rtt, now + rtt);
     }
@@ -2691,6 +2758,7 @@ fn a_withdrawn_voter_without_a_status_is_no_evidence() {
 #[test]
 fn silence_counts_from_a_majority_of_reports_at_or_after_the_due_time() {
     let mut cs = mesh(3);
+    cs.iter_mut().for_each(Contact::long_verified);
     rounds(&mut cs, 0, 2 * PERIOD, &[]);
     status(&mut cs[1], Kind::Held, 7, 2, &[]);
     let away = [(3, 1), (3, 2)];
@@ -3579,11 +3647,7 @@ fn a_witness_forgets_what_every_voter_committed() {
     cs[0] = Contact::new(1, Role::Witness, T);
     cs[0].set_config(config(&[&[1, 2]]), &[]);
     let wake = |c: &mut Contact, at: u64| {
-        c.wake(mfdk_time::Reading {
-            monotonic_before: at,
-            tai: at,
-            monotonic_after: at,
-        })
+        c.wake(reading(at, at, 0));
     };
     cs[0].committed(id(1, 5), A, None, 10 * MS);
     wake(&mut cs[0], A);

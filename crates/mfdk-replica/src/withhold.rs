@@ -393,6 +393,7 @@ mod tests {
             .map(|me| {
                 let mut c = Contact::new(me, Role::Engine, T);
                 c.set_config(config.clone(), &[]);
+                c.long_verified();
                 c
             })
             .collect()

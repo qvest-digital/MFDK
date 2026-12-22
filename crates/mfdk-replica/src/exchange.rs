@@ -30,6 +30,10 @@ use crate::{NodeId, Raft};
 /// the next, and a failed accept before the next.
 const REDIAL: Duration = Duration::from_millis(100);
 
+/// The clock readings of one wake whose bracket is too wide, one after the
+/// other.
+const READS: usize = 4;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -60,6 +64,21 @@ fn next_after(at: u64, now: u64) -> u64 {
         true => now.next_multiple_of(PERIOD),
         false => next,
     }
+}
+
+/// Reads the clock `tai` for `contact`, which notes a step of it, and again
+/// while the reading's bracket is too wide to tell ([`Contact::wake`]). Past
+/// [`READS`] the clock is not verified until the next wake.
+fn wake(contact: &mut Contact, tai: fn() -> u64) -> u64 {
+    let mut now = 0;
+    for _ in 0..READS {
+        let reading = mfdk_time::Reading::around(tai).expect("CLOCK_MONOTONIC_RAW");
+        now = reading.tai;
+        if contact.wake(reading) {
+            break;
+        }
+    }
+    now
 }
 
 /// Sleeps until the clock `tai` reads `at`, one period at most: a step of
@@ -338,7 +357,8 @@ impl Exchange {
     /// periods of the contact thread.
     pub fn with<R>(&self, f: impl FnOnce(&mut Contact, u64) -> R) -> R {
         let mut contact = lock(&self.shared.contact);
-        f(&mut contact, (self.shared.tai)())
+        let now = wake(&mut contact, self.shared.tai);
+        f(&mut contact, now)
     }
 
     /// Feeds every entry `store` holds and every later change to its log
@@ -491,17 +511,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
-        let monotonic_before = clock(libc::CLOCK_MONOTONIC);
-        let now = (shared.tai)();
-        // The witness runs no tick, so its clock is watched here; an
-        // engine's scheduler watches an engine's.
-        if witness {
-            contact.wake(mfdk_time::Reading {
-                monotonic_before,
-                tai: now,
-                monotonic_after: clock(libc::CLOCK_MONOTONIC),
-            });
-        }
+        let now = wake(&mut contact, shared.tai);
         contact.record_jitter(now.saturating_sub(next), now);
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         receive_reports(shared, &mut contact, inboxes, &mut frame[..], now);
@@ -859,6 +869,7 @@ mod tests {
         a.set_standing(standing(Some(7)));
         let mut b = Contact::new(2, Role::Engine, TIMING);
         b.set_booking(&[1]);
+        b.long_verified();
         a.period(92 * MS, |to, r| {
             if to == 2 {
                 receive(&mut b, r, Some(7), 93 * MS);
@@ -984,6 +995,7 @@ mod tests {
             c.set_config(config(&[1, 3, 4]), &[2]);
             c.set_standing(standing(Some(7)));
             c.committed(id(24), 100 * MS, None, 70 * MS);
+            c.long_verified();
             c
         });
         learner.period(92 * MS, |to, r| {
