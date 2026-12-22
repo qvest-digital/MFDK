@@ -64,9 +64,11 @@ const EXCHANGES: usize = 64;
 /// configuration.
 const DEPARTURES: usize = 2 * crate::report::MEMBERS;
 
-/// How long after a change of timing applies another voter may still
-/// decide ticks under the values before it, in ns.
-const CHANGING: u64 = 10_000_000_000;
+/// The timings held: past them the oldest goes once a later one applies.
+const TIMINGS: usize = 16;
+
+/// The changes of timing a voter remembers a peer to have.
+const TIMED: usize = 4;
 
 /// How long past M and the reach of a fence point
 /// ([`Contact::fence_reach`]) an earlier configuration is kept once a later one
@@ -228,6 +230,9 @@ struct Peer {
     exchanges: Fixed<Exchange, EXCHANGES>,
     /// The peer's newest clock step it reported.
     stepped_at: Option<u64>,
+    /// The newest changes of timing the peer reported it follows, by their
+    /// key in [`Contact::timings`], and when it first did.
+    timed: Fixed<((u64, u64), u64), TIMED>,
 }
 
 impl Peer {
@@ -487,7 +492,7 @@ impl Contact {
     }
 
     pub fn new(me: NodeId, role: Role, timing: Timing) -> Contact {
-        let mut timings = Vec::with_capacity(16);
+        let mut timings = Vec::with_capacity(TIMINGS + 1);
         timings.push(((0, 0), timing));
         Contact {
             me,
@@ -1875,6 +1880,9 @@ impl Contact {
         }
         self.timings.insert(i, (key, t));
         self.largest = self.largest.max(t);
+        if self.timings.len() > TIMINGS && self.timings[1].0.0 <= now {
+            self.timings.remove(0);
+        }
     }
 
     /// The leader decided the entry at `index`. A change of timing always
@@ -2432,6 +2440,7 @@ impl Contact {
         // report of an earlier process, which a later send must not revive.
         last.echo = last.echo.filter(|_| sent_at.is_some());
         peer.last = Some(last);
+        self.note_timed(report, received_at);
         if !report.own.built || report.own.diverged {
             self.verified.retain(|v| *v != report.from);
         }
@@ -2450,6 +2459,33 @@ impl Contact {
             self.known[i].retimes = l.retimes;
         }
         self.compare_awaited();
+    }
+
+    /// Notes which of the newest changes of timing the sender of `report`
+    /// follows: its log committed the change, and it holds nothing up to it
+    /// unresolved. Of one a snapshot brought, whose index is not known,
+    /// that index is at most `unlisted_through`.
+    fn note_timed(&mut self, report: &Report, received_at: u64) {
+        let through = self.unlisted_through.map_or(0, |id| id.index);
+        let follows = |index: u64| {
+            report.committed.is_some_and(|c| c.index >= index)
+                && report.unresolved.len() < crate::report::UNRESOLVED
+                && report.unresolved.iter().all(|&u| u > index)
+        };
+        let Some(p) = self.peers.iter_mut().find(|p| p.id == report.from) else {
+            return;
+        };
+        for &(key, _) in self.timings.iter().rev().take(TIMED).rev() {
+            if key == (0, 0) || p.timed.iter().any(|(k, _)| *k == key) {
+                continue;
+            }
+            if follows(if key.1 == 0 { through } else { key.1 }) {
+                if p.timed.is_full() {
+                    p.timed.remove(0);
+                }
+                let _ = p.timed.push((key, report.sent_at.max(received_at)));
+            }
+        }
     }
 
     /// When this core sent report `seq`, while it is still in the ring. An
@@ -2481,6 +2517,7 @@ impl Contact {
                     rtt: Window::new(BUCKET, 0),
                     exchanges: Fixed::new(),
                     stepped_at: None,
+                    timed: Fixed::new(),
                 });
                 self.peers.len() - 1
             }
@@ -2568,29 +2605,43 @@ impl Contact {
         known.then(|| earlier.map(|(c, _)| c).chain([&self.config]))
     }
 
-    /// The highest w and M another voter may decide a tick from `start`
-    /// under: those in force there within [`CHANGING`], and those of each
-    /// change up to there this voter has not settled. `None` while a peer
-    /// lists a change, or may have left out an entry, that this voter does
-    /// not store.
-    fn timing_high(&self, start: u64, now: u64) -> Option<(u64, u64)> {
-        let unread = |k: &Known| !k.stored && k.retimes;
-        let unsettled = self.known.iter().filter(|k| k.apply_ns <= start);
-        if self.left_out(start, now).is_some() || unsettled.clone().any(unread) {
+    /// Whether a change of timing that applies by `start` may be missing
+    /// here: a peer lists one this voter does not store, or may have left
+    /// out an entry.
+    fn untold(&self, start: u64, now: u64) -> bool {
+        let mut known = self.known.iter().take_while(|k| k.apply_ns <= start);
+        known.any(|k| !k.stored && k.retimes) || self.left_out(start, now).is_some()
+    }
+
+    /// The highest w and M `voter` may decide a tick from `start` under:
+    /// those in force there, those of each change up to there this voter
+    /// has not settled, and, back to the newest change `voter` reported by
+    /// then that it follows, those before. `None` while this voter lacks a
+    /// change.
+    fn timing_high(&self, voter: NodeId, start: u64, now: u64) -> Option<(u64, u64)> {
+        if self.untold(start, now) {
             return None;
         }
-        let since = start.saturating_sub(CHANGING);
-        let first = self.timing(since);
-        let later = (self.timings.iter())
-            .filter(|((at, _), _)| (since..=start).contains(at))
-            .map(|(_, t)| t);
-        let high = |(w, m): (u64, u64), t: &Timing| (w.max(t.w), m.max(t.m));
-        let settled = later.fold((first.w, first.m), high);
-        Some(
-            unsettled
-                .filter_map(|k| k.raise.as_ref())
-                .fold(settled, high),
-        )
+        let timed = self.peer(voter).map_or(&[][..], |p| &p.timed);
+        let high = |(w, m): (u64, u64), t: &Timing| (t.w.max(w), t.m.max(m));
+        let unsettled = self.known.iter().take_while(|k| k.apply_ns <= start);
+        let unsettled = unsettled.filter_map(|k| k.raise.as_ref());
+        let mut highest = unsettled.fold((0, 0), high);
+        for (key, t) in self.timings.iter().rev() {
+            if key.0 > start {
+                continue;
+            }
+            highest = high(highest, t);
+            if *key == (0, 0) || timed.iter().any(|(k, at)| k == key && *at <= start) {
+                return Some(highest);
+            }
+            // Of those before one a snapshot brought only the largest are
+            // known.
+            if key.1 == 0 {
+                break;
+            }
+        }
+        Some(high(highest, &self.largest))
     }
 
     /// Whether the tick from `start` to `end`, due at `due`, passed the
@@ -2945,11 +2996,11 @@ impl Contact {
     /// Whether a majority of every set of each configuration in force for
     /// `tick`, this voter included, held `voter` silent in reports sent at
     /// or after its due time and had received none it sent at or after its
-    /// fence point. While a change of w or M may not be settled on every
-    /// voter, the later due time and the earlier fence point count, and none
-    /// does while this voter cannot tell them.
+    /// fence point. While `voter` may not follow a change of w or M yet,
+    /// the later due time and the earlier fence point count, and none does
+    /// while this voter cannot tell them.
     fn held_silent(&self, voter: NodeId, tick: &Tick, now: u64) -> bool {
-        let Some((w, m)) = self.timing_high(tick.start, now) else {
+        let Some((w, m)) = self.timing_high(voter, tick.start, now) else {
             return false;
         };
         let from = tick.end.saturating_sub(w);
@@ -3051,6 +3102,21 @@ impl Contact {
             .filter(|(_, r)| r.own.role == Role::Engine)
             .filter_map(|(id, r)| Some((id, r.fault?)));
         own.into_iter().chain(peers).collect()
+    }
+
+    /// Whether the leader may enter the timing `to` after `from` at `now`:
+    /// a lower w or M waits until every engine voter is heard. Voters count
+    /// the silence of one that does not follow a lowering by the values
+    /// before it ([`Contact::evidence`]), so they would withhold on it for
+    /// as long as it stays a voter.
+    pub fn may_enter(&self, from: &Timing, to: &Timing, now: u64) -> bool {
+        let heard = |&v: &NodeId| {
+            let last = self.peer(v).and_then(|p| p.last.as_ref());
+            v == self.me
+                || !self.silent(v, now)
+                || last.is_some_and(|r| r.own.role == Role::Witness)
+        };
+        (to.w >= from.w && to.m >= from.m) || self.config.sets.iter().flatten().all(heard)
     }
 
     /// The engine voters of the configuration: every member but those

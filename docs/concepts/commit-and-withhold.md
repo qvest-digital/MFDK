@@ -90,11 +90,23 @@ A replica that passed [the fence](contact.md#the-fence) for a tick is
 therefore never counted silent for it: it may have committed the tick,
 though no report says so. When a replica is lost while the others hold
 their ticks degraded, they withhold those due within `w + M` of its last
-report that it did not report itself, M the margin in force. Around a
-change of w or M the later due time and the earlier fence point count,
-from the change's apply point until 10 s after it. A replica that has
-such a change only listed, or is told that entries are left out, counts
-no silence from there on.
+report that it did not report itself, M the margin in force.
+
+A voter that does not know yet that a change of w or M committed decides
+by the values before it. After such a change the later due time and the
+earlier fence point count for a voter's silence, until that voter reports
+that it follows the change: its log committed the entry, and it holds
+nothing up to it unresolved. Of the timings before a snapshot a replica
+knows the largest values, which the snapshot carries, and counts by those.
+A replica that has such a change only listed, or is told that entries its
+log may lack are left out, counts no silence from there on.
+
+The leader therefore enters a lower w or M only while it hears every
+engine voter. If an engine stops for good right after a lowering, before
+it reported that it follows it, the others count its silence by the old
+values until it is replaced. When M fell by more than `D + w`, that
+silence comes too late for a tick, and the others withhold every tick
+that needs it, the degraded ones, until then. Clean ticks commit.
 
 Ticks are decided in order. While one waits for evidence, the replica
 already reports the later ones held that it would hold in their turn:

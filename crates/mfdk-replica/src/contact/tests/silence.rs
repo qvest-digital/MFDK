@@ -1,7 +1,9 @@
-//! What a voter's echo promises over restarts and clock steps. Times are in
-//! ms from the tick's end.
+//! What a voter's echo and its statement of a silence promise each other,
+//! over restarts, clock steps and changes of timing: X, voter 1, never
+//! commits a tick another voter commits on its silence. Times are in ms
+//! from the tick's end.
 
-use super::late_change::commits;
+use super::late_change::{commits, w};
 use super::net::*;
 use super::*;
 use crate::withhold::{Computed, step};
@@ -185,4 +187,138 @@ fn an_echo_that_came_before_its_report_was_sent_never_counts() {
             assert_eq!(cs[0].voter_echo(2, 0).is_some(), !before, "{back}");
         }
     }
+}
+
+/// X stored the change of timing from `old` to `new` and learns that it
+/// committed at its apply point, too late, or never if not `told`; the
+/// others learn it in time. It applied `late` ms before the tick, whose
+/// margin is `old`'s M on X and `new`'s on the others. X's reports are lost
+/// while `lost` holds.
+fn undecided(old: Timing, new: Timing, late: u64, told: bool, lost: impl Fn(i64) -> bool) -> Net {
+    let mut n = Net::new(3, C3, 0);
+    for v in 1..=3 {
+        let mut c = Contact::new(v, Role::Engine, old);
+        c.set_config(config(&[C3]), &[]);
+        n.cs[v as usize - 1] = c;
+    }
+    let at = START + 200 * MS;
+    let end = at + late * MS + 40 * MS;
+    for t in (START..end + 60 * MS).step_by(PERIOD as usize) {
+        if t == START + 60 * MS {
+            n.cs[0].stored(id(1, 7), at, Some(new), t);
+            for c in &mut n.cs[1..] {
+                c.committed(id(1, 7), at, Some(new), t);
+            }
+        }
+        if told && t == at {
+            n.cs[0].committed(id(1, 7), at, Some(new), t);
+        }
+        let ms = (t as i64 - end as i64) / MS as i64;
+        n.round(t, |from, _| from == 0 && lost(ms));
+        for i in 0..3 {
+            let m = if i == 0 { old.m } else { new.m };
+            let tick = Tick {
+                due: end + m,
+                ..ending(end)
+            };
+            n.decide(i, tick, t + MS);
+        }
+        // Up to the change alone: X keeps it unresolved.
+        for c in &mut n.cs {
+            c.forget_through(t.saturating_sub(20 * MS), t);
+        }
+    }
+    assert_eq!((n.cs[0].timing(end), n.cs[1].timing(end)), (old, new));
+    n
+}
+
+// w falls from 12 to 8 ms, and X, whose last report leaves 10 ms before the
+// tick's end, passes under 12. However long ago the change applied, the
+// others count X silent from its fence point until it reports that it
+// follows the change, which one that holds it unresolved does not.
+#[test]
+fn a_lower_w_counts_no_silence_of_a_voter_that_does_not_follow_it() {
+    for (late, told) in [(0, false), (5_000, false), (12_000, false), (5_000, true)] {
+        let n = undecided(
+            Timing { m: 2 * MS, ..w(12) },
+            Timing { m: 2 * MS, ..w(8) },
+            late,
+            told,
+            |ms| ms > -10,
+        );
+        n.committed(&[0]);
+    }
+}
+
+// M falls from 22 to 2 ms, and X's reports are lost for 24 ms: they arrive
+// again before the tick is due on X, which no longer sees a silence held
+// before that.
+#[test]
+fn a_lower_m_counts_no_silence_of_a_voter_that_does_not_follow_it() {
+    for late in [0, 12_000] {
+        let (old, new) = (Timing { m: 22 * MS, ..T }, Timing { m: 2 * MS, ..T });
+        let n = undecided(old, new, late, false, |ms| (-16..8).contains(&ms));
+        n.committed(&[0]);
+    }
+}
+
+// w rises from 8 to 12 ms on X and 3, and 2's log lacks the change. X's
+// last report leaves 10 ms before the tick's end: past its fence point under
+// 12, before the one 2 knows. 3 lists the change to 2.
+#[test]
+fn no_silence_counts_while_a_change_of_timing_is_only_listed() {
+    let mut n = Net::new(3, C3, 0);
+    let at = START + 150 * MS;
+    let change = |n: &mut Net, ms, _| {
+        if ms == -140 {
+            for i in [0, 2] {
+                n.cs[i].committed(id(1, 7), at, Some(w(12)), START + 60 * MS);
+            }
+        }
+    };
+    n.run(change, |from, _, ms| from == 0 && ms > -10, |_| 0);
+    assert_eq!(n.cs[1].timing(E), T);
+    n.committed(&[0]);
+}
+
+// The leader lowers w or M only while it hears every engine voter: one that
+// is gone never follows the change. A raise waits for nobody, and nothing
+// waits for a witness.
+#[test]
+fn a_lower_timing_waits_until_every_engine_voter_is_heard() {
+    let low = Timing { m: 2 * MS, ..T };
+    let high = Timing { m: 4 * MS, ..w(12) };
+    for role in [Role::Engine, Role::Witness] {
+        let mut cs = mesh(3);
+        cs[2].own.role = role;
+        let may = |c: &Contact, now| {
+            let down = [Timing { w: low.w, ..high }, Timing { m: low.m, ..high }];
+            assert!(c.may_enter(&low, &high, now) && c.may_enter(&high, &high, now));
+            down.map(|to| c.may_enter(&high, &to, now))
+        };
+        assert_eq!(may(&cs[0], START), [false; 2], "never heard");
+        rounds(&mut cs, START, START + 10 * MS, &[]);
+        assert_eq!(may(&cs[0], START + 10 * MS), [true; 2]);
+        let gone = START + 40 * MS;
+        rounds(&mut cs, START + 12 * MS, gone, &[(3, 1), (3, 2)]);
+        assert_eq!(may(&cs[0], gone), [role == Role::Witness; 2]);
+    }
+}
+
+// Of the timings before the one a snapshot brought, a voter knows the
+// largest values: a silence counts by those until the silent voter reports
+// that it follows a newer one, so an engine that restarts beside a dead one
+// still counts its silence.
+#[test]
+fn a_silence_counts_by_the_largest_timing_a_snapshot_tells() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[C3]), &[]);
+    let mut observed = crate::observe::Observed::default();
+    let high = Timing { m: 9 * MS, ..w(60) };
+    for (apply_ns, timing) in [(START, high), (START + MS, w(12))] {
+        observed.apply(&crate::entry::Body::Timing { timing, apply_ns });
+    }
+    observed.prune(E);
+    c.restore(&observed);
+    assert_eq!(c.timing_high(2, E, E), Some((high.w, high.m)));
 }

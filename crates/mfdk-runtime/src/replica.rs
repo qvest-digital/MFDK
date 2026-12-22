@@ -2056,7 +2056,9 @@ impl<M: Marker + Send + Sync> Form<M> {
     /// input flows' floors raise to, up to the allowance: the latest
     /// timing entered is the one raised from, so a raise not yet in force
     /// is not entered again. The set's start checks are not run again
-    /// here; the allowance bounds the write lateness. The write shares the
+    /// here; the allowance bounds the write lateness. A lowering due while
+    /// an engine voter is not heard is dropped ([`Contact::may_enter`]) and
+    /// is due again after the same wait. The write shares the
     /// turn's [`TURN`], cut off at `deadline`.
     async fn raise(&mut self, deadline: tokio::time::Instant) {
         let now = tai_now();
@@ -2082,6 +2084,9 @@ impl<M: Marker + Send + Sync> Form<M> {
         let (Some(from), Some(to)) = (latest, seen.to) else {
             return;
         };
+        if !self.exchange.with(|c, now| c.may_enter(&from, &to, now)) {
+            return;
+        }
         let entry = Entry {
             e_ns: now,
             floor_ns: now,

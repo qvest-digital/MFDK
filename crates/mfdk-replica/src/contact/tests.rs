@@ -1,6 +1,5 @@
 use openraft::CommittedLeaderId;
 
-mod evidence;
 use super::*;
 
 const MS: u64 = 1_000_000;
@@ -2758,10 +2757,10 @@ fn a_voter_states_a_silence_only_past_what_an_earlier_process_echoed() {
     assert!(stated.iter().all(|s| (s.1, s.2) == (3, through)));
 }
 
-// 3 is gone, 2 holds the tick alike, and w and M change at the tick's
-// start. Until every voter has settled the change, 3 may have decided the
-// tick under the values before or after it: 1 counts the silence by the
-// larger of each, and not at all while it only has the change listed.
+// w and M change at the tick's start. Until 3 reports that it follows the
+// change, it may have decided the tick under the values before or after it,
+// however long ago that was: 1 counts its silence by the larger of each,
+// and not at all while it only has the change listed.
 #[test]
 fn a_silence_counts_by_the_larger_timing_around_a_change() {
     let mut c = mesh(3).remove(0);
@@ -2772,12 +2771,27 @@ fn a_silence_counts_by_the_larger_timing_around_a_change() {
         let high = Some((w.max(old.w), m.max(old.m)));
         let to = Timing { w, m, ..old };
         c.stored(id(1, 5), A, Some(to), 0);
-        assert_eq!(c.timing_high(A, A), high, "not settled");
-        assert_eq!(c.timing_high(A - 1, A), Some((old.w, old.m)), "before it");
+        assert_eq!(c.timing_high(3, A, A), high, "not settled");
+        let before = Some((old.w, old.m));
+        assert_eq!(c.timing_high(3, A - 1, A), before, "before it");
         c.take_decided(5, A);
         c.known.clear();
-        assert_eq!(c.timing_high(A + CHANGING - 1, A), high, "just settled");
-        assert_eq!(c.timing_high(A + CHANGING, A), Some((w, m)), "long settled");
+        let mut three = mesh(3).remove(2);
+        let mut tell = |c: &mut Contact, now| {
+            let mut sent = None;
+            three.period(now, |to, r| {
+                sent = (to == 1).then(|| r.clone()).or(sent.take())
+            });
+            c.fold(&sent.unwrap(), now, now);
+            three.note_commit(id(1, 5));
+        };
+        tell(&mut c, A);
+        let late = A + 60_000 * MS;
+        assert_eq!(c.timing_high(3, late, late), high, "not committed there");
+        tell(&mut c, A + MS);
+        assert_eq!(c.timing_high(3, late, late), Some((w, m)), "followed");
+        assert_eq!(c.timing_high(3, A, late), high, "not yet at the tick");
+        assert_eq!(c.timing_high(2, late, late), high, "2 told nothing");
     }
     let mut peer = mesh(3).remove(1);
     peer.stored(id(1, 5), A, Some(Timing { w: 12 * MS, ..T }), 0);
@@ -2786,8 +2800,8 @@ fn a_silence_counts_by_the_larger_timing_around_a_change() {
         listed = (to == 1).then(|| r.clone()).or(listed.take())
     });
     c.fold(&listed.unwrap(), 20 * MS, 20 * MS);
-    assert_eq!(c.timing_high(A, 20 * MS), None);
-    assert_eq!(c.timing_high(A - 1, 20 * MS), Some((T.w, T.m)));
+    assert_eq!(c.timing_high(3, A, 20 * MS), None);
+    assert_eq!(c.timing_high(3, A - 1, 20 * MS), Some((T.w, T.m)));
 }
 
 #[test]
@@ -3567,6 +3581,7 @@ fn a_witness_forgets_what_every_voter_committed() {
     assert_eq!((cs[0].known().len(), cs[0].settled.len()), (0, 0));
 }
 
+mod evidence;
 mod late_change;
 mod listed;
 mod net;
