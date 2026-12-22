@@ -406,9 +406,13 @@ where
         wait = POLL;
         let requested = clock.now();
         let kept = Cell::new(false);
-        let failed = match logged_attempt(&mut waits, log::logger(), || {
+        let attempted = logged_attempt(&mut waits, log::logger(), || {
             attempt(j, requested, faulted, &kept, &mut armed, clock, stop)
-        }) {
+        });
+        if let Some(outcome) = resync(&attempted) {
+            j.obs.resynced(outcome);
+        }
+        let failed = match attempted {
             Ok(Attempted::Handed(at)) => {
                 j.replica.exchange.with(|c, _| c.took_state());
                 log::log(
@@ -506,6 +510,16 @@ fn logged_attempt(
         *last = Some(cause);
     }
     result
+}
+
+/// The outcome an attempt counts under; one that waits for its seed or is
+/// stopped has none.
+fn resync(attempted: &Result<Attempted, Failed>) -> Option<&'static str> {
+    match attempted {
+        Ok(Attempted::Handed(_)) => Some("completed"),
+        Ok(Attempted::Stopped | Attempted::Unseeded) => None,
+        Ok(Attempted::Timeline) | Err(_) => Some("failed"),
+    }
 }
 
 /// How a join that retries no more ends: the process exits with the code
@@ -917,6 +931,17 @@ mod tests {
         let exit = given_up(Failed::Exit(admission)).unwrap_err();
         assert_eq!(exit.code, 70);
         assert!(given_up(Failed::Refused).is_ok());
+    }
+
+    // A resync counts once it is over: neither a wait for the seed nor the
+    // process's stop is one.
+    #[test]
+    fn a_resync_counts_by_how_its_attempt_ended() {
+        assert_eq!(resync(&Ok(Attempted::Handed(9))), Some("completed"));
+        assert_eq!(resync(&Err(Failed::TooSlow)), Some("failed"));
+        assert_eq!(resync(&Ok(Attempted::Timeline)), Some("failed"));
+        assert_eq!(resync(&Ok(Attempted::Unseeded)), None);
+        assert_eq!(resync(&Ok(Attempted::Stopped)), None);
     }
 
     // A join that keeps failing alike logs its cause once, and again each

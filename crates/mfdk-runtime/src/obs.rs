@@ -221,8 +221,11 @@ struct Replica {
     lateness: Vec<Histogram>,
     peer_tls: pki::Watch,
     transport: Transport,
+    /// By outcome.
+    resyncs: Vec<(String, Counter)>,
 }
 
+const RESYNCS: &str = "mfdk_replica_resync_total";
 const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
 const REJOINS: &str = "mfdk_replica_rejoins_total";
 
@@ -653,6 +656,14 @@ impl Obs {
     /// too slow to join, or releases it. The other reasons do not touch it.
     pub fn replay_too_slow(&self, on: bool) {
         self.replay_too_slow.set(f64::from(u8::from(on)));
+    }
+
+    /// Counts an attempt of a class-3 joiner that ended as `outcome`.
+    pub(crate) fn resynced(&self, outcome: &str) {
+        let resyncs = self.replica.iter().flat_map(|r| &r.resyncs);
+        for (_, c) in resyncs.filter(|(o, _)| o == outcome) {
+            c.inc();
+        }
     }
 
     /// Holds the start for `hold`, or releases it with `None`. An input it
@@ -1311,6 +1322,10 @@ impl Replica {
                 reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
             },
             transport: Transport::register(r, &b.peers),
+            resyncs: metrics::closed(metrics::spec(RESYNCS), "outcome")
+                .into_iter()
+                .map(|o| (o.clone(), r.counter(RESYNCS, &[("outcome", &o)])))
+                .collect(),
         }
     }
 }
@@ -1725,6 +1740,18 @@ mod tests {
             assert!(line.contains(label), "{line}");
         }
         assert!(line.ends_with("} 1"), "{line}");
+    }
+
+    #[test]
+    fn a_resync_counts_under_its_outcome() {
+        let o = obs("lockstep");
+        o.resynced("failed");
+        o.resynced("failed");
+        o.resynced("completed");
+        for (outcome, count) in [("failed", 2.0), ("completed", 1.0)] {
+            let series = format!("mfdk_replica_resync_total{{outcome=\"{outcome}\"}}");
+            assert_eq!(value(&o.registry.render(), &series), count);
+        }
     }
 
     // Each tick's fate counts once per output, under its outcome; a

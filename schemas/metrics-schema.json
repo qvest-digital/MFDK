@@ -463,6 +463,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_resync_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Attempts of a class-3 replica to join by replay that ended, by outcome: completed, its replayed state taken over; failed, to be tried again unless its cause is final",
+      "labels": {"outcome": ["completed", "failed"]},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_restarted_empty_timestamp_seconds",
       "type": "gauge",
       "unit": "seconds",

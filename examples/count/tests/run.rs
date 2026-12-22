@@ -48,13 +48,22 @@ const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
 // its catch-up budget, or for the restart rules, is started again, as
 // its StatefulSet would: a stall of the host may end a hard-rt engine
 // that way, and a restarted engine joins as the others did. Any other
-// exit fails the test.
+// exit fails the test. Each joiner counts its join.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn engines_that_join_by_replay_commit_the_same_count() {
     let set = Set::new("join", 3, false);
     let mut run = Restarting::new(&set);
     run.join_and_commit_alike(&[1, 2], 0);
+    run.tend();
+    for said in &run.said[1..] {
+        // An engine started again says its new address last.
+        let mut at = said
+            .lines()
+            .filter_map(|l| l.strip_prefix("mfdk: ops listener on "));
+        let completed = "mfdk_replica_resync_total{outcome=\"completed\"}";
+        assert_eq!(process::series(at.next_back().unwrap(), completed), 1.0);
+    }
     run.end();
 }
 
