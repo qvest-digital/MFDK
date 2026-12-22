@@ -344,7 +344,7 @@ impl Running {
 // params the command made.
 #[test]
 fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let mut first = run(dir.path());
     let (status, record) = post(first.api, "set", r#"{"args": {"to": 5}}"#);
     assert_eq!(status, 200, "{record}");
@@ -531,7 +531,7 @@ fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
 // there is taken.
 #[test]
 fn a_flow_the_receiver_cannot_read_answers_400() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let domain = tempfile::tempdir().unwrap();
     let run = run(dir.path());
     let (c, _) = connect(run.path.clone(), domain.path());
@@ -575,7 +575,7 @@ fn a_flow_the_receiver_cannot_read_answers_400() {
 #[test]
 fn a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart() {
     use mfdk_replica::entry::Is12;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let held = |r: &Running| {
         let c = r.live.timeline().lock().unwrap();
         c.observed()
@@ -657,7 +657,7 @@ fn an_applied_is12_write_leaves_an_audit_record() {
 // the hold drops it rather than committing it.
 #[test]
 fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let first = run(dir.path());
     assert_eq!(post(first.api, "set", r#"{"args": {"to": 5}}"#).0, 200);
     // The declared UI has `/` and takes no POST; without one it is a 404.
@@ -699,7 +699,7 @@ fn post(api: std::net::SocketAddr, name: &str, body: &str) -> (u16, Value) {
 // same directory replays the Void and does not fault again.
 #[test]
 fn a_fault_in_reduce_is_voided_in_the_journal_and_a_restart_does_not_repeat_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let mut first = run(dir.path());
     let (status, _) = post(first.api, "set", r#"{"args": {"to": 4}}"#);
     assert_eq!(status, 200);
@@ -728,7 +728,7 @@ fn a_fault_in_reduce_is_voided_in_the_journal_and_a_restart_does_not_repeat_it()
 #[test]
 fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
     use mfdk_replica::entry::{Body, Entry};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     // Three entries short of a compaction: the first turn's entry that
     // enables the commands, then set, then park, whose write compacts
     // before it applies.
@@ -772,7 +772,7 @@ fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
 // anything of it is replayed.
 #[test]
 fn a_journal_of_another_config_hash_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     run(dir.path()).end();
     let refused = start(dir.path(), [2; 32], |_| {}).err().expect("refused");
     assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
@@ -783,7 +783,7 @@ fn a_journal_of_another_config_hash_is_refused() {
 // to does not misread a newer journal.
 #[test]
 fn a_journal_of_another_format_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     run(dir.path()).end();
     let format = dir.path().join("format");
     assert_eq!(
@@ -866,8 +866,13 @@ fn spawn(name: &str, dir: &Path, phase: &str, at: u32) -> Option<i32> {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if out.status.signal().is_none() {
-        assert_eq!(out.status.code(), Some(0), "{phase}: {stderr}");
+    match out.status.signal() {
+        None => assert_eq!(out.status.code(), Some(0), "{phase}: {stderr}"),
+        // Shown where the test then fails.
+        Some(signal) => {
+            let log = String::from_utf8_lossy(&out.stdout);
+            eprintln!("{phase}: signal {signal}: {stderr}{log}");
+        }
     }
     out.status.signal()
 }
@@ -876,7 +881,7 @@ fn spawn(name: &str, dir: &Path, phase: &str, at: u32) -> Option<i32> {
 /// record names that call and its one command, and the restart does not
 /// die again.
 fn crash_and_restart(name: &str, at: u32, stage: Stage) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     assert_eq!(spawn(name, dir.path(), "crash", at), Some(libc::SIGABRT));
     let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
     let recorded = recorded.expect("the crash is recorded");
@@ -926,7 +931,7 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
         return;
     }
     let name = "a_crash_in_process_is_recorded_and_the_restart_halts_its_tick";
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     assert_eq!(
         spawn(name, dir.path(), "crash-process", 0),
         Some(libc::SIGABRT)
@@ -948,7 +953,7 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
 // than the ticks still to run is kept.
 #[test]
 fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let mut s = run(dir.path());
     let mut ticks = Vec::new();
     for to in 1..=20 {
@@ -974,7 +979,7 @@ fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
 // own leader, and the ticks run on with the state from before it.
 #[test]
 fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let mut s = run(dir.path());
     let applied = s.set(4);
     assert_eq!(s.params(applied), 4);
@@ -1006,7 +1011,7 @@ fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
 // for its followed inputs.
 #[test]
 fn a_journal_with_records_makes_a_later_start() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = memory();
     let mut first = run(dir.path());
     assert!(first.first_start, "an empty journal is a first start");
     let applied = first.set(4);
