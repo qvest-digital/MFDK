@@ -160,8 +160,10 @@ alike.
   command's apply point, or past the cancel or void that took the command
   out. The records take at most 384 KiB with their keys, the oldest by
   that count retiring first. After its command a record is so kept for
-  `min(15 min, 384 KiB / (record bytes x record rate))`. Floor time: a
-  command scheduled far ahead retires nothing.
+  `min(15 min, B / (record bytes x record rate))`, where B is the 384 KiB
+  less the records of the pending commands, about 170 KiB with a full
+  set. Floor time: a command scheduled far ahead retires nothing by its
+  apply point.
 - A command scheduled far ahead keeps its record, keyed or not, however
   full the history is. The 256 KiB of the pending set bound how many
   there are: past it a command is refused `schedule_full`. The records of
