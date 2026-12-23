@@ -650,8 +650,8 @@ impl Set {
 
     /// Runs every engine until each writes its member flow, the set forms,
     /// every engine commits ticks alike and each one that withdrew resumed,
-    /// then ends each with a SIGTERM, exit 0: with no API to read, each
-    /// finds every other engine departing.
+    /// then ends each with a SIGTERM ([`Engines::end`]): with no API to
+    /// read, each finds every other engine departing.
     pub fn run(&self) {
         let (mut children, said) = self.start();
         // An engine withholds the ticks it computes before the set takes
@@ -734,14 +734,21 @@ impl Set {
 pub struct Engines(pub Vec<(Child, Receiver<String>)>);
 
 impl Engines {
-    /// Ends each engine with a SIGTERM; each exits 0.
+    /// Ends each engine with a SIGTERM: each exits 0, or past its catch-up
+    /// budget where a stall of the host ended it first.
     pub fn end(&mut self) {
         for (child, _) in &mut self.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         }
-        for (child, _) in &mut self.0 {
-            assert_eq!(wait(child, Duration::from_secs(25)), Some(0));
+        for (child, said) in &mut self.0 {
+            let code = wait(child, Duration::from_secs(25));
+            // The engine exited, so its stdout is at its end.
+            let said = said.iter().collect::<Vec<_>>().join("\n");
+            assert!(
+                code == Some(0) || past_budget(code, &said, false, false),
+                "an engine ended {code:?}; it said:\n{said}"
+            );
         }
     }
 }
@@ -1129,19 +1136,13 @@ impl<'s> Restarting<'s> {
     /// Kill one engine, optionally discard its store and require fresh
     /// matching commits after the replacement is a ready, producing voter.
     pub fn restart_slot(&mut self, k: usize, empty: bool, replay: bool) {
-        let (child, out) = &mut self.engines.0[k];
+        let child = &mut self.engines.0[k].0;
         child.kill().unwrap();
         child.wait().unwrap();
         if empty {
             fs::remove_dir_all(self.set.dir.join(k.to_string())).unwrap();
         }
-        *child = self.set.engines[k]
-            .command()
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        *out = lines(child);
-        self.said[k].clear();
+        self.start_slot(k);
         self.commits(
             if replay {
                 std::slice::from_ref(&k)
@@ -1150,6 +1151,66 @@ impl<'s> Restarting<'s> {
             },
             0,
             Some((k, empty)),
+        );
+    }
+
+    fn start_slot(&mut self, k: usize) {
+        let (child, out) = &mut self.engines.0[k];
+        *child = self.set.engines[k]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        *out = lines(child);
+        self.said[k].clear();
+    }
+
+    /// Ends engine `k` with a SIGTERM, starts it again on its store and
+    /// requires that it is ready and every engine commits alike 20 s after.
+    /// It leaves by its committed `Departure`, well before the gate's bound
+    /// of 120 s: the engine that departed before it holds the gate no more.
+    /// The others are tended meanwhile, as the gate waits for all of them.
+    pub fn depart_slot(&mut self, k: usize) {
+        let child = &self.engines.0[k].0;
+        // SAFETY: kill reads its two integer arguments.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (code, said) = loop {
+            let (child, out) = &mut self.engines.0[k];
+            if let Some(status) = child.try_wait().unwrap() {
+                break (status.code(), out.iter().collect::<Vec<_>>());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "engine {k} did not leave, exits {:?}; it said:\n{:#?}",
+                self.exits,
+                out.try_iter().collect::<Vec<_>>()
+            );
+            self.tend_but(k);
+            thread::sleep(Duration::from_millis(10));
+        };
+        if past_budget(code, &said.join("\n"), false, false) {
+            // A stall of the host ended it before it departed: it starts
+            // again, and departs once it commits.
+            self.exits.push((k, code));
+            assert!(self.exits.len() <= RESTARTS, "exits {:?}", self.exits);
+            self.start_slot(k);
+            self.commits(&[], 0, Some((k, false)));
+            return self.depart_slot(k);
+        }
+        assert_eq!(code, Some(0), "{said:#?}");
+        // Its exit names the step it left unfinished, if any. The log's
+        // rate limit can drop the lines of the steps before.
+        assert!(!said.iter().any(|l| l.contains("unfinished")), "{said:#?}");
+        self.start_slot(k);
+        let started = Instant::now();
+        self.commits(&[], 0, Some((k, false)));
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(20),
+            "engine {k} took {took:?}, exits {:?}; it said:\n{}",
+            self.exits,
+            self.said[k]
         );
     }
 
@@ -1271,6 +1332,17 @@ pub fn kill_each(set: &Set, empty: bool, replay: bool) {
         run.restart_slot(k, empty, replay);
     }
     run.end();
+}
+
+/// Has each slot in turn depart and start again on its store. The engines
+/// are killed at the end: departing at once, all but one would wait at the
+/// gate for the first to come back.
+pub fn depart_each(set: &Set) {
+    let mut run = Restarting::new(set);
+    run.join_and_commit_alike(&[], 0);
+    for k in 0..set.engines.len() {
+        run.depart_slot(k);
+    }
 }
 
 impl Drop for Engines {

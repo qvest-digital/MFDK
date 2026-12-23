@@ -314,6 +314,9 @@ pub struct Own {
     pub filling: bool,
     /// The sender's state differs from what the log decided.
     pub diverged: bool,
+    /// The sender replays its log at a start: it withholds every tick, and
+    /// `processed` is the time up to which what applies is final here.
+    pub replaying: bool,
 }
 
 /// The versions a compatibility key is built under, compared field by
@@ -399,6 +402,7 @@ pub(crate) fn full() -> Report {
         built: true,
         filling: true,
         diverged: true,
+        replaying: true,
     };
     let silent = Silent {
         voter: u64::MAX,
@@ -529,7 +533,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_459, 853));
+        assert_eq!((len, MAX_REPORT - len), (12_473, 839));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

@@ -65,6 +65,40 @@ committed is always filed.
 The order is apply point, then log index, then position in the entry,
 whatever order the log holds the entries in.
 
+## Replaying the log at a start
+
+An engine that starts learns every command committed before from its
+log or from a peer, past its apply deadline, so it can hold one
+unresolved. Until its log is applied through the newest commit it knows,
+every past entry its store kept and every entry it holds unresolved, and
+no command it knows is held back, the reducer takes nothing and pushes
+tick k a slot without params: the engine withholds the tick, and its
+state stays where it started. It then takes all of them at once, in apply
+order. A state reduced past a held command's apply point would lack it,
+and the engine would diverge once the leader decided that the command
+stands. The check ends at the first tick it lets through: a command held
+back after that follows the table above.
+
+A held command that a pending cancel takes out first does not count, once
+that cancel itself is not held. The leader decides such a command only
+after its own reducer took the cancel, so a reducer that waited for the
+decision first would never go on. The cancel's own decision waits for
+nothing: it stands while its target is pending. The state is the same
+either way, as the cancel removes the command before it applies.
+
+The leader restamps or voids a command no engine applied only once every
+engine it hears reports that it processed past it. A withheld tick is not
+processed, so once the known commits are applied the reducer reports the
+present time as processed while it waits: what applies up to then and is
+not held is taken once it goes on. Without that report the leader would
+wait for the engine and the engine for the leader. Made earlier, the
+report would leave the commands of a kept log unresolved, and the leader
+would decide again what the set applied before the restart.
+
+Until its first tick is processed, an engine that waited does not count
+as committing, so no engine leaves on the strength of it, and a verdict on
+a [fault](faults.md) does not take it as having applied the command.
+
 ## Restore
 
 The live state starts from the function state the store's newest

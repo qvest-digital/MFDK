@@ -70,6 +70,7 @@ use mfdk_describe::declare::{Commands as _, Vocabulary};
 use mfdk_describe::describe::{Component, Domain};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply, derive};
 use mfdk_describe::vocab::Type;
+use mfdk_replica::contact::Held;
 use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{CommandId, Envelope, When};
 use mfdk_replica::exchange::tai_now;
@@ -500,6 +501,18 @@ where
         Ok(())
     }
 
+    /// Steps tick `k` without taking a command or moving the state: it
+    /// gets a slot without params, so the tick thread withholds it.
+    pub fn hold(&mut self, k: u64) {
+        if !self.halted {
+            self.halted = true;
+            self.next = Some(Slot {
+                from: k,
+                params: None,
+            });
+        }
+    }
+
     /// The outputs `names`, in the lane's order, each written as the lane
     /// starts it until [`Reducer::connect`] says otherwise.
     pub fn outputs<'n>(&mut self, names: impl Iterator<Item = &'n str>) {
@@ -709,6 +722,15 @@ where
 /// a slot of the replica's fault record and enters each `reduce` and
 /// `derive` call on it.
 ///
+/// Until the log a replica starts with is replayed, applied through the
+/// newest commit known and with no command held back, each tick is
+/// withheld and the state stays where it started. A command committed
+/// before the start is learned past its apply deadline, so it is held
+/// until the leader decides it: a state reduced past its apply point by
+/// then would lack it, and diverge once it stands.
+/// One a pending cancel that is not held takes out first does not count:
+/// the leader decides it only once its own reducer took that cancel.
+///
 /// Timing entries change the contact core's timing, and so each later
 /// deadline. The margin M in force at each tick's start goes to the
 /// lane before the tick is covered, so its due time follows M from the
@@ -754,6 +776,7 @@ where
         let held = |index: u64| index > committed || unresolved.contains(&index);
         reducer.restart(replica.commands.timeline(), fault, held, Some(&mut armed))?;
     }
+    let mut replayed = false;
     for k in first.. {
         let Some(start) = schedule.times(k).map(|t| t.start) else {
             return Ok(());
@@ -780,7 +803,34 @@ where
             }
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
-        reducer.step_live(&replica.commands, k, start, held, Some(&mut armed))?;
+        let caught_up = replayed || {
+            let applied = replica.raft.metrics().borrow().last_applied;
+            // A peer that replays its own log reports each commit as it
+            // applies it, so the newest one reported can lie below an entry
+            // of the kept log that the set committed.
+            replica.exchange.with(|c, _| {
+                c.known_commit().is_some_and(|k| applied >= Some(k))
+                    && (c.known().iter()).all(|k| !k.restored || k.held != Held::Awaited)
+            })
+        };
+        // An entry stored but not committed here can be held already.
+        replayed = replayed
+            || caught_up
+                && unresolved.iter().all(|i| *i <= committed)
+                && !replica.commands.get().awaits(held);
+        if replayed {
+            reducer.step_live(&replica.commands, k, start, held, Some(&mut armed))?;
+        } else {
+            reducer.hold(k);
+            // The leader decides a command no engine applied once every
+            // engine it hears processed past it, and a tick withheld here
+            // is never counted so. Reported before the known commits are
+            // applied, it would leave an entry of the kept log unresolved
+            // that the set applied before.
+            if caught_up {
+                replica.exchange.with(|c, now| c.replaying(now));
+            }
+        }
         let own: Vec<Option<String>> = (replica.seen.lock())
             .unwrap_or_else(|e| e.into_inner())
             .iter()

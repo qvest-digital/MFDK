@@ -21,10 +21,14 @@ use mfdk_describe::tick::InputState;
 use mfdk_describe::tick::Outcome;
 use mfdk_mxl::flow::Format;
 use mfdk_replica::admission::Admitted;
+use mfdk_replica::baseline::Splice;
+use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::Stage;
-use mfdk_replica::entry::{Body, CommandId, Entry, Verdict};
+use mfdk_replica::entry::{Body, CANCEL, CommandId, Entry, Verdict};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::join::Failed;
+use mfdk_replica::leader::Passes;
+use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
@@ -689,7 +693,7 @@ fn write(runtime: &tokio::runtime::Runtime, leader: &Replica, entry: &Entry) -> 
 }
 
 /// Waits up to [`STUCK`] for `done`.
-fn wait(what: &str, done: impl Fn() -> bool) {
+fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + STUCK;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
@@ -723,21 +727,33 @@ fn current_thread() -> tokio::runtime::Runtime {
 fn a_committed_command_reaches_every_engines_params_at_its_apply_point() {
     let (_set, replicas, leader, term) = set();
     let runtime = current_thread();
-    // Far enough ahead that every engine knows the commit by its apply
-    // deadline, w + 2g before it.
-    let now = tai_now();
-    let first = Harness.first_index_from(rate(), now);
-    let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.w + 2 * TIMING.g);
-    let late = first + 10;
-    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(apply))]);
-    let add_1 = commands(now, term, &[(Cmd::Add { by: 1 }, t(late))]);
-    for e in [enable(), set_9, add_1] {
-        write(&runtime, &replicas[leader], &e);
-    }
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         let _stop = Stop(&stop);
+        let mut first = Harness.first_index_from(rate(), tai_now());
         let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        // Every engine runs before the commands: one that starts with the
+        // late one in its log withholds until a leader decides it.
+        for rx in &mut takers {
+            wait("the engine runs", || match rx.take(first) {
+                Take::Params(_) => true,
+                Take::Halted => {
+                    first += 1;
+                    false
+                }
+                Take::Uncovered => false,
+            });
+        }
+        // Far enough ahead that every engine knows the commit by its apply
+        // deadline, w + 2g before it.
+        let now = tai_now();
+        let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard());
+        let late = first + 10;
+        let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(apply))]);
+        let add_1 = commands(now, term, &[(Cmd::Add { by: 1 }, t(late))]);
+        for e in [enable(), set_9, add_1] {
+            write(&runtime, &replicas[leader], &e);
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         for k in first..apply + 3 {
             for (e, rx) in takers.iter_mut().enumerate() {
@@ -760,6 +776,327 @@ fn a_committed_command_reaches_every_engines_params_at_its_apply_point() {
     }
 }
 
+// An engine that starts on an emptied store learns the set's old commands
+// past their apply deadlines and holds each until the leader decides it.
+// It moves its state past none of them meanwhile, so the decision that
+// one stands, as the others applied it, does not diverge it: it withholds
+// until then and runs with the command after. The decision is entered
+// only once the engine covered ticks with the command held.
+#[test]
+fn an_engine_on_an_emptied_store_takes_the_commands_the_set_applied() {
+    let (set, mut replicas, leader, term) = set();
+    let runtime = current_thread();
+    let now = tai_now();
+    let apply = now + TIMING.cap + TIMING.guard();
+    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, apply)]);
+    write(&runtime, &replicas[leader], &enable());
+    let index = write(&runtime, &replicas[leader], &set_9);
+    let slot = (leader + 1) % 3;
+    let leads = replicas[leader].id;
+    replicas.remove(slot).stop();
+    std::fs::remove_dir_all(set.path(&slot.to_string())).unwrap();
+    wait("the command's apply point passed", || tai_now() > apply);
+    let emptied = set.engine(slot as u32, [7; 32]).unwrap();
+    let first = Harness.first_index_from(rate(), tai_now());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut rx = start(s, &emptied, first, &stop);
+        wait("the engine holds the command", || {
+            (emptied.exchange).with(|c, _| c.unresolved_here().any(|i| i == index))
+        });
+        let mut k = Harness.first_index_from(rate(), tai_now() + TIMING.guard()) + 5;
+        let deadline = Instant::now() + STUCK;
+        while matches!(rx.take(k), Take::Uncovered) {
+            assert!(Instant::now() < deadline, "tick {k} not covered");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let committing = (emptied.exchange).with(|c, now| {
+            let all = c.candidates(now);
+            all.iter().any(|c| c.id == emptied.id && c.committing)
+        });
+        assert!(!committing, "it writes nothing yet");
+        let decide = Body::Decide {
+            index,
+            verdicts: vec![Verdict::Stands],
+        };
+        let leader = replicas.iter().find(|r| r.id == leads).unwrap();
+        write(&runtime, leader, &entry(tai_now(), decide));
+        wait("the engine learns the decision", || {
+            (emptied.exchange).with(|c, _| c.unresolved_here().all(|i| i != index))
+        });
+        assert!(!emptied.commands.timeline().lock().unwrap().diverged());
+        loop {
+            match rx.take(k) {
+                Take::Params(p) => break assert_eq!(*p, 9, "tick {k}"),
+                Take::Halted => k += 1,
+                Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
+            }
+            assert!(Instant::now() < deadline, "tick {k} without the command");
+        }
+    });
+    for r in replicas.into_iter().chain([emptied]) {
+        r.stop();
+    }
+}
+
+/// Starts every engine of `replicas` while each holds the entries
+/// `indices`, and leads the set, until every engine reduced a tick whose
+/// params `runs` accepts and holds and awaits nothing.
+fn run_from_held(replicas: Vec<Replica>, indices: &[u64], runs: impl Fn(u64) -> bool) {
+    let holds = |r: &Replica| {
+        (r.exchange).with(|c, _| indices.iter().all(|i| c.unresolved_here().any(|u| u == *i)))
+    };
+    wait("every engine holds the entries", || {
+        replicas.iter().all(holds)
+    });
+    let first = Harness.first_index_from(rate(), tai_now());
+    let splices = [Splice::new(0, rate(), 1, false)];
+    // c times 100 like TIMING, so the restamp is known in time.
+    let lead_min = 100 * COMMIT_NS + TIMING.guard();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut takers = Vec::new();
+        for r in &replicas {
+            let (splices, stop) = (&splices, &stop);
+            takers.push(start(s, r, first, stop));
+            s.spawn(move || {
+                let leading: (_, _, &[u16], Passes<'_>) = (rate(), lead_min, &[], &|_, _, _| true);
+                r.lead(&schedule(), splices, leading, stop)
+            });
+        }
+        let deadline = Instant::now() + STUCK;
+        for (e, rx) in takers.iter_mut().enumerate() {
+            let mut k = first;
+            loop {
+                match rx.take(k) {
+                    Take::Params(p) if runs(*p) => break,
+                    Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
+                    _ => k += 1,
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "engine {e}: tick {k} withheld or without the command"
+                );
+            }
+        }
+        wait("every engine holds nothing", || {
+            replicas.iter().all(|r| {
+                (r.exchange).with(|c, _| c.unresolved_here().next().is_none())
+                    && r.commands.timeline().lock().unwrap().pending().count() == 0
+            })
+        });
+    });
+    for r in replicas {
+        assert!(!r.commands.timeline().lock().unwrap().diverged());
+        r.stop();
+    }
+}
+
+// Every engine starts holding one command that none of them applied, as
+// after a restart of the whole set. The leader decides it only once each
+// engine it hears processed past it, and an engine that waits for that
+// decision processes no tick: each reports what it holds final, so the
+// leader restamps the command and every engine runs with it.
+#[test]
+fn engines_that_all_start_with_a_command_held_run_once_it_is_restamped() {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    let now = tai_now();
+    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, now)]);
+    write(&runtime, &replicas[leader], &enable());
+    let index = write(&runtime, &replicas[leader], &set_9);
+    run_from_held(replicas, &[index], |p| p == 9);
+}
+
+// Every engine starts holding a command and its cancel. The leader lets
+// the cancel stand, and decides the command only once its own reducer
+// took the cancel: a reducer that waited for that decision first would
+// withhold for ever. Each engine runs, without the command.
+#[test]
+fn engines_that_all_start_with_a_command_and_its_cancel_held_run_without_it() {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    let now = tai_now();
+    write(&runtime, &replicas[leader], &enable());
+    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, now + 200 * MS)]);
+    let target = write(&runtime, &replicas[leader], &set_9);
+    let mut cancel = commands(now, term, &[(Cmd::Set { to: 9 }, now + 100 * MS)]);
+    let Body::Commands(of) = &mut cancel.body else {
+        unreachable!()
+    };
+    let id = of[0].0.id;
+    let e = &mut of[0].0;
+    (e.id, e.name, e.digest, e.args) = (CommandId([2; 16]), CANCEL.into(), [0; 32], id.0.to_vec());
+    let cancel = write(&runtime, &replicas[leader], &cancel);
+    run_from_held(replicas, &[target, cancel], |p| p != 9);
+}
+
+/// Whether the reducer `rx` reads from withholds a tick `ahead` past the
+/// present one, once it covered it.
+fn withholds(rx: &mut Taker<u64>, ahead: u64) -> bool {
+    let k = Harness.first_index_from(rate(), tai_now() + ahead);
+    let mut halted = false;
+    wait("the tick is covered", || match rx.take(k) {
+        Take::Uncovered => false,
+        taken => {
+            halted = matches!(taken, Take::Halted);
+            true
+        }
+    });
+    halted
+}
+
+// An engine that starts with a command held whose apply point is still
+// ahead withholds the ticks before it too: run through them, its state
+// would pass the apply point before the leader's decision.
+#[test]
+fn an_engine_that_starts_with_a_command_held_ahead_withholds() {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    let r = &replicas[leader];
+    write(&runtime, r, &enable());
+    let apply = tai_now() + TIMING.guard() * 3 / 4;
+    let index = write(
+        &runtime,
+        r,
+        &commands(tai_now(), term, &[(Cmd::Set { to: 9 }, apply)]),
+    );
+    let applied = || r.raft.metrics().borrow().last_applied;
+    wait("the engine holds the command", || {
+        r.exchange
+            .with(|c, _| c.unresolved_here().any(|i| i == index) && applied() >= c.known_commit())
+    });
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut rx = start(s, r, Harness.first_index_from(rate(), tai_now()), &stop);
+        assert!(withholds(&mut rx, TIMING.guard() / 4));
+        assert!(tai_now() < apply, "the host stalled past the apply point");
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The contact core holds an entry the log stored but did not commit here
+// unresolved once its apply deadline passed, while the timeline holds no
+// command of it. An engine that starts then withholds: the entry can
+// commit, and its command apply at a tick already past. The entry stays
+// uncommitted here as the leader's peers are gone.
+#[test]
+fn an_engine_that_starts_with_an_entry_not_committed_withholds() {
+    let (_set, mut replicas, leader, term) = set();
+    let runtime = current_thread();
+    write(&runtime, &replicas[leader], &enable());
+    let r = replicas.swap_remove(leader);
+    for peer in replicas {
+        peer.stop();
+    }
+    let now = tai_now();
+    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, now)]);
+    let bytes = set_9.encode().unwrap();
+    let written = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(500), r.raft.client_write(bytes)).await
+    });
+    assert!(written.is_err(), "no majority commits the entry");
+    let applied = || r.raft.metrics().borrow().last_applied;
+    wait("the engine holds the entry", || {
+        r.exchange.with(|c, _| {
+            let committed = c.last_committed().map_or(0, |l| l.index);
+            c.unresolved_here().any(|i| i > committed) && applied() >= c.known_commit()
+        })
+    });
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut rx = start(s, &r, Harness.first_index_from(rate(), tai_now()), &stop);
+        assert!(withholds(&mut rx, TIMING.guard()));
+    });
+    r.stop();
+}
+
+// A whole set restarts on kept stores, each with a command it applied
+// above a snapshot. The first engine runs before any commit is known, and
+// then knows one below the command's, as a peer that replays its log
+// reports. It waits for the command's own commit: with the present reported as
+// processed it would hold the command unresolved, and the leader would
+// restamp what the set applied and answered.
+#[test]
+fn a_command_above_a_snapshot_is_not_decided_again_after_a_set_restart() {
+    let (set, mut replicas, leader, term) = set();
+    let runtime = current_thread();
+    write(&runtime, &replicas[leader], &enable());
+    for r in &replicas {
+        runtime.block_on(r.raft.trigger().snapshot()).unwrap();
+        wait("the snapshot is built", || {
+            r.raft.metrics().borrow().snapshot.is_some()
+        });
+    }
+    let apply = tai_now() + TIMING.cap + TIMING.guard();
+    let set_9 = commands(tai_now(), term, &[(Cmd::Set { to: 9 }, apply)]);
+    let index = write(&runtime, &replicas[leader], &set_9);
+    wait(
+        "every engine holds the command in time, past its apply point",
+        || {
+            let applied = |r: &Replica| r.raft.metrics().borrow().last_applied;
+            tai_now() > apply
+                && replicas
+                    .iter()
+                    .all(|r| applied(r).is_some_and(|a| a.index >= index))
+        },
+    );
+    for r in replicas.drain(..) {
+        r.stop();
+    }
+    let first = set.engine(0, [7; 32]).unwrap();
+    let timing = first
+        .commands
+        .timeline()
+        .lock()
+        .unwrap()
+        .observed()
+        .starting;
+    assert!(timing.is_some(), "the snapshot holds the timing");
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut k = Harness.first_index_from(rate(), tai_now());
+        let mut rx = start(s, &first, k, &stop);
+        assert!(withholds(&mut rx, 0), "no commit is known yet");
+        let below = first.raft.metrics().borrow().last_applied.unwrap();
+        assert!(below.index < index);
+        first.exchange.with(|c, _| c.note_commit(below));
+        let ahead = 2 * W_ARM_NS;
+        assert!(withholds(&mut rx, ahead), "the command's is not");
+        replicas.extend((1..3).map(|k| set.engine(k, [7; 32]).unwrap()));
+        let known = |r: &Replica| {
+            let of = |c: &mut Contact, _| (c.last_committed(), c.unresolved_here().count());
+            let (committed, unresolved) = r.exchange.with(of);
+            assert_eq!(unresolved, 0, "a command held unresolved");
+            committed.is_some_and(|l| l.index >= index)
+        };
+        wait("every engine knows the commit", || {
+            known(&first) & replicas.iter().all(known)
+        });
+        wait("the first engine runs", || match rx.take(k) {
+            Take::Params(p) => {
+                assert_eq!(*p, 9, "tick {k}");
+                true
+            }
+            Take::Halted => {
+                k += 1;
+                false
+            }
+            Take::Uncovered => false,
+        });
+    });
+    for r in replicas.into_iter().chain([first]) {
+        r.stop();
+    }
+}
+
 // One engine's log applies a command only after its apply deadline, while
 // its peers' reports list the entry and its commit before that. Its
 // reducer leaves the command out, so the engine never commits the tick
@@ -772,21 +1109,26 @@ fn an_engine_whose_log_stalls_never_commits_a_tick_without_a_command_its_peers_a
     let mut lanes = fences(&replicas);
     all_commit(&mut lanes, 0);
     write(&runtime, &replicas[leader], &enable());
-    let now = tai_now();
-    let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
-    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(k))]);
-    let r = &replicas[stalled];
-    wait("the stalled engine applied the log so far", || {
-        let newest = replicas[leader].exchange.with(|c, _| c.last_committed());
-        r.exchange.with(|c, _| c.last_committed()) == newest
-    });
+    let first = Harness.first_index_from(rate(), tai_now());
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         let _stop = Stop(&stop);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        wait("every reducer replayed its log", || {
+            let k = Harness.first_index_from(rate(), tai_now());
+            (takers.iter_mut()).all(|rx| matches!(rx.take(k), Take::Params(_)))
+        });
+        let now = tai_now();
+        let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
+        let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(k))]);
+        let r = &replicas[stalled];
+        wait("the stalled engine applied the log so far", || {
+            let newest = replicas[leader].exchange.with(|c, _| c.last_committed());
+            r.exchange.with(|c, _| c.last_committed()) == newest
+        });
         // The apply of the log waits for this lock; reports do not.
         let log = r.commands.timeline().lock().unwrap();
         let index = write(&runtime, &replicas[leader], &set_9);
-        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, k, &stop)).collect();
         wait("a peer lists the entry as committed", || {
             let listed = |c: &mfdk_replica::contact::Contact| {
                 c.known().iter().any(|k| k.log_id.index == index)

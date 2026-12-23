@@ -662,7 +662,8 @@ impl Contact {
         });
     }
 
-    /// This voter's log holds `departure` at `log_id`, committed or not.
+    /// This voter's log holds `departure` at `log_id`, committed or not. Its
+    /// own is dropped once committed if a former process asked for it.
     pub fn note_departure(&mut self, log_id: LogId<NodeId>, departure: Departure, committed: bool) {
         match self.departures.iter_mut().find(|(id, ..)| *id == log_id) {
             Some(held) => held.2 |= committed,
@@ -673,16 +674,28 @@ impl Contact {
                 let _ = self.departures.push((log_id, departure, committed));
             }
         }
-        if let (true, true, Some(d)) = (
-            committed,
-            departure.voter == self.me,
-            self.departing.as_mut(),
-        ) {
+        let own = departure.voter == self.me;
+        let ended = departure.ended(self.departing);
+        if let (true, true, Some(d)) = (committed, own && !ended, self.departing.as_mut()) {
             d.committed = true;
         }
         if committed && departure.class == Class::ScaleIn {
             self.scale_in(departure.voter);
         }
+        if own && ended {
+            self.departures.retain(|(id, _, c)| *id != log_id || !*c);
+        }
+    }
+
+    /// Whether `voter`, granted a departure of `class`, last reported
+    /// itself back from it ([`Departure::ended`]).
+    pub fn back(&self, voter: NodeId, class: Class) -> bool {
+        let departure = Departure {
+            voter,
+            class,
+            apply_ns: 0,
+        };
+        departure.ended(self.departing_of(voter).map(|(d, _)| d))
     }
 
     /// The voters whose `unknown` `Departure` committed and that did not
@@ -1014,6 +1027,17 @@ impl Contact {
     pub fn set_processed(&mut self, processed: Option<u64>, build_ns: Option<u64>) {
         self.own.processed = processed;
         self.own.build_ns = build_ns;
+        self.own.replaying = false;
+    }
+
+    /// This engine replays its log at a start and withholds every tick at
+    /// `now`. It takes no command before the leader decided those it holds
+    /// unresolved, so what applies up to now is final here and counts as
+    /// processed. Until [`Contact::set_processed`] it does not count as
+    /// committing, nor as having applied a command another engine faulted on.
+    pub fn replaying(&mut self, now: u64) {
+        self.own.processed = Some(now);
+        self.own.replaying = true;
     }
 
     /// The engines counted at `now`: this voter and every engine it does
@@ -2441,6 +2465,13 @@ impl Contact {
         last.echo = last.echo.filter(|_| sent_at.is_some());
         peer.last = Some(last);
         self.note_timed(report, received_at);
+        let through = report.committed.map_or(0, |c| c.index);
+        // One that departs again names no `Departure` committed: the process
+        // that departed learns its entry and that it committed at once.
+        let again = report.departing.is_some_and(|d| !d.committed);
+        self.departures.retain(|(id, d, _)| {
+            d.voter != report.from || id.index > through || !(again || d.ended(report.departing))
+        });
         if !report.own.built || report.own.diverged {
             self.verified.retain(|v| *v != report.from);
         }
@@ -3158,11 +3189,13 @@ impl Contact {
 
     /// What each engine voter counted at `now` reports of the command at
     /// `slot`: faulted on it, applied it ([`Contact::applied_by_some`]'s
-    /// test, for that voter alone), or neither yet.
+    /// test, for that voter alone, and not replaying its log), or neither
+    /// yet.
     pub fn seen(&self, slot: &crate::timeline::Slot, now: u64) -> std::vec::Vec<(NodeId, Seen)> {
         let (a, index) = (slot.0, slot.1);
         let own = (self.own.role == Role::Engine).then(|| {
-            let applied = self.committed.is_some_and(|c| c.index >= index)
+            let applied = !self.own.replaying
+                && self.committed.is_some_and(|c| c.index >= index)
                 && self.own.processed.is_some_and(|p| p >= a)
                 && !self
                     .known
@@ -3177,7 +3210,8 @@ impl Contact {
             .filter_map(|p| Some((p.id, p.last.as_ref()?)))
             .filter(|(_, r)| r.own.role == Role::Engine)
             .map(|(id, r)| {
-                let applied = r.committed.is_some_and(|c| c.index >= index)
+                let applied = !r.own.replaying
+                    && r.committed.is_some_and(|c| c.index >= index)
                     && r.own.processed.is_some_and(|p| p >= a)
                     && r.unresolved.len() < crate::report::UNRESOLVED
                     && !r.unresolved.contains(&index);
@@ -3508,11 +3542,12 @@ impl Contact {
     }
 
     /// Whether a voter's `own` shows it committing at `now`: built,
-    /// processing, not withdrawn, not diverged, and of the key of the
-    /// naming in force.
+    /// processing, not replaying its log at a start, not withdrawn, not
+    /// diverged, and of the key of the naming in force.
     fn committing(&self, own: &Own, now: u64) -> bool {
         own.built
             && own.processed.is_some()
+            && !own.replaying
             && own.withdrawn.is_none()
             && !own.diverged
             && !self.other_key(own.key, now)

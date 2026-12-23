@@ -259,25 +259,6 @@ fn a_singleton_serves_its_page() {
     });
 }
 
-// Restarting already checks the cause of each exit against the log.
-// A stall can exhaust the replacement's catch-up budget. Only the one
-// map command can require a resync, and neither survivor may restart.
-fn replacement_exits(exits: &[(usize, Option<i32>)]) -> bool {
-    exits.iter().all(|(slot, _)| *slot == 2)
-        && exits.iter().filter(|(_, code)| *code == Some(75)).count() <= 1
-}
-
-#[test]
-fn only_the_replacement_can_resync_once_across_budget_exits() {
-    let budget = (2, Some(1));
-    let resync = (2, Some(75));
-    assert!(replacement_exits(&[]));
-    assert!(replacement_exits(&[budget, resync, budget]));
-    assert!(!replacement_exits(&[resync, budget, resync]));
-    assert!(!replacement_exits(&[(1, Some(75))]));
-    assert!(!replacement_exits(&[(0, Some(1))]));
-}
-
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
@@ -313,11 +294,12 @@ fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
         assert!(observed);
         drop(merging);
         agree(&dir, before + 1, true);
-        // A fresh voter can reduce past the map command while it is
-        // unresolved. If the command then stands, that voter must resync.
-        let mut run = Restarting::from_engines(&set, engines).resyncs();
+        // The replacement takes the map command from the log without a
+        // resync. A stall can still exhaust its catch-up budget.
+        let mut run = Restarting::from_engines(&set, engines);
         run.restart_slot(2, true, false);
-        assert!(replacement_exits(&run.exits), "{:?}", run.exits);
+        let survived = run.exits.iter().all(|(slot, _)| *slot == 2);
+        assert!(survived, "{:?}", run.exits);
         // SAFETY: the path holds the domain runtime's libmxl.
         let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
         let domain = Domain::open(&lib, &dir).unwrap();

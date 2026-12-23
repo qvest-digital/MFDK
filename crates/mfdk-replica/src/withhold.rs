@@ -1759,9 +1759,21 @@ mod tests {
                 class: Class::Roll,
                 apply_ns: a,
             };
+            cs[0].depart(Some(Class::Roll), true);
             cs[0].note_departure(id, d, committed);
             let decided = step(&mut cs[0], &computed(0), TICK.due);
             assert_eq!(decided, Some(decision), "{a} {committed}");
         }
+        // Started again on the store it departed with, it commits: the
+        // Departure was its former process's.
+        let mut cs = in_contact();
+        let d = Departure {
+            voter: 1,
+            class: Class::Roll,
+            apply_ns: TICK.start,
+        };
+        cs[0].note_departure(id, d, true);
+        let decided = step(&mut cs[0], &computed(0), TICK.due);
+        assert_eq!(decided, Some(Decision::Committed), "started again");
     }
 }

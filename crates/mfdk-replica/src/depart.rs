@@ -198,6 +198,16 @@ pub struct Departure {
     pub apply_ns: u64,
 }
 
+impl Departure {
+    /// Whether this departure is over for its voter, which knows the entry
+    /// committed and reports `departing`: a process departs until it
+    /// exits, so one that does not started again on the store it departed
+    /// with. A resync is asked for by a process that did not depart yet.
+    pub fn ended(&self, departing: Option<Departing>) -> bool {
+        departing.is_none_or(|d| d.class == Some(Class::Resync) && self.class != Class::Resync)
+    }
+}
+
 /// The voter's place in its set.
 #[derive(Clone, Copy, Debug)]
 pub struct Set {

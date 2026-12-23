@@ -2248,7 +2248,9 @@ fn a_joint_configuration_completes_while_the_api_holds_its_answer() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // Slot 1 or 2, at or above the API's one engine.
-    let departed = replicas[if l == 2 { 1 } else { 2 }].id;
+    let departs = &replicas[if l == 2 { 1 } else { 2 }];
+    let departed = departs.id;
+    (departs.exchange).with(|c, _| c.depart(Some(Class::Unknown), true));
     let departure = Entry {
         e_ns: 0,
         floor_ns: 0,

@@ -1333,6 +1333,16 @@ impl Commands {
         before.any(|(_, e)| e.cancels() == Some(id))
     }
 
+    /// Whether a pending command of an entry `held` names waits for the
+    /// leader's decision. One does not that a pending cancel takes out
+    /// before it applies: the leader decides it only once that cancel took
+    /// it out ([`crate::leader::Leader::decide`]). A cancel of a held entry
+    /// waits for its own decision.
+    pub fn awaits(&self, held: impl Fn(u64) -> bool) -> bool {
+        let mut pending = self.pending.iter();
+        pending.any(|(slot, e)| held(slot.1) && !self.claimed(slot, e.id))
+    }
+
     /// Whether the command `id` changed nothing here: it is pending, or it
     /// was refused or cancelled, here or before the snapshot installed. One
     /// nothing is kept of counts as applied.
@@ -2205,6 +2215,43 @@ pub(crate) mod tests {
             let cancelled = (2, CommandId([1; 16]), Admitted::Refused("cancelled"));
             assert_eq!(c.take_outcomes(), [cancelled], "{dropped:?} {takes:?}");
             assert_eq!(c.take_settled(), [(CommandId([2; 16]), Settled::Applied)]);
+        }
+    }
+
+    // A held command awaits the leader's decision, but not where a cancel
+    // that is not held takes it out first: the leader waits for that take
+    // before it decides. One such cancel of several is enough. A cancel
+    // itself always awaits its own decision, which waits for nothing, and
+    // is no target: a cancel of it is refused. A state restored from a
+    // snapshot answers alike.
+    #[test]
+    fn a_held_command_awaits_no_decision_once_its_cancel_can_go() {
+        let cancel = |id: u8, target: u8, at| {
+            let (mut e, stamp) = command(id, None, at);
+            (e.name, e.digest, e.args) = (CANCEL.into(), [0; 32], vec![target; 16]);
+            body(Body::Commands(vec![(e, stamp)]))
+        };
+        let mut c = enabled();
+        let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        c.apply(at(2), Some(&target)).unwrap();
+        assert!(c.awaits(|i| i == 2), "no cancel");
+        c.apply(at(3), Some(&cancel(2, 1, 3 * S))).unwrap();
+        c.apply(at(4), Some(&cancel(3, 1, 4 * S))).unwrap();
+        c.take_outcomes();
+        c.apply(at(5), Some(&cancel(4, 2, 2 * S))).unwrap();
+        assert_eq!(
+            c.take_outcomes(),
+            [(5, CommandId([4; 16]), Admitted::Refused("too_late"))]
+        );
+        let mut restored = enabled();
+        restored.decode(&c.encode()).unwrap();
+        for mut c in [c, restored] {
+            assert!(!c.awaits(|_| false));
+            assert!(!c.awaits(|i| i == 2), "both cancels go");
+            assert!(c.awaits(|i| [2, 3].contains(&i)), "a cancel is held");
+            assert!(c.awaits(|i| [2, 3, 4].contains(&i)), "all held");
+            assert!(c.advance(6 * S, |i| i == 2, |_| vec![]).is_empty());
+            assert_eq!(c.pending().count(), 0, "the target is cancelled");
         }
     }
 
