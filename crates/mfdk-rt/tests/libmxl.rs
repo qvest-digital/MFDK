@@ -18,8 +18,9 @@ use std::{env, fs, process, ptr, thread};
 
 use common::{Leave, Lockstep};
 
-use mfdk_describe::describe::{Audio, In, Out, Video};
+use mfdk_describe::describe::{Audio, Event, In, Out, Video};
 use mfdk_describe::describe::{Fill, Refuse};
+use mfdk_describe::envelope::EnvelopeWriter;
 use mfdk_describe::tick::{InputState, Outcome, Read, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black, digest};
@@ -581,6 +582,232 @@ fn two_replicas_read_one_input_alike() {
     assert_eq!(fates, committed);
     let degraded: Vec<u64> = digests.iter().filter(|d| d.1).map(|d| d.0).collect();
     assert_eq!(degraded, [8], "only the failed read degrades: {digests:?}");
+}
+
+/// The content `process` read from input `in` of `format`, `None` for a
+/// Missing read.
+fn content(t: &mut Tick<'_>, format: Format, events: bool) -> Option<Vec<u8>> {
+    let (ins, _) = t.split();
+    match (format, events) {
+        (Format::Audio, _) => match ins.samples(In::<Audio>::new("in")) {
+            Read::Ready(s) | Read::Filled(s) => {
+                let bytes = (0..s.channels()).flat_map(|c| s.channel(c).concat());
+                Some(bytes.collect())
+            }
+            Read::Missing => None,
+        },
+        (_, true) => match ins.events(In::<Event>::new("in")) {
+            Read::Ready(e) | Read::Filled(e) => Some(e.events().flatten().copied().collect()),
+            Read::Missing => None,
+        },
+        _ => match ins.get(IN) {
+            Read::Ready(b) | Read::Filled(b) => Some(b.to_vec()),
+            Read::Missing => None,
+        },
+    }
+}
+
+/// The writer of input `spec`'s flow, created in `domain`: it writes grain
+/// or block `i` of the byte given, or for an event input without one a
+/// valid grain that holds no envelope.
+fn source<'d>(domain: &'d Domain<'_>, spec: &InputSpec) -> Box<dyn FnMut(u64, Option<u8>) + 'd> {
+    if spec.format == Format::Audio {
+        let def = audio_flow(Rate::new(48000, 1).unwrap());
+        let mut w = domain.sample_writer(&def).unwrap();
+        return Box::new(move |i, byte| {
+            let mut samples = w.open(i * 960..(i + 1) * 960).unwrap();
+            for c in 0..samples.channels() {
+                for part in samples.channel(c) {
+                    part.fill(byte.unwrap());
+                }
+            }
+            samples.commit().unwrap();
+        });
+    }
+    let events = spec.events;
+    let mut def = video(INPUT.into(), 64, 4);
+    if events {
+        def.essence = Essence::Data { max_bytes: 64 };
+    }
+    let mut w = domain.grain_writer(&def).unwrap();
+    Box::new(move |i, byte| {
+        let mut g = w.open(i).unwrap();
+        match byte {
+            Some(byte) if events => EnvelopeWriter::start(g.payload(), 4, 8)
+                .push(&[byte; 8])
+                .unwrap(),
+            _ => g.payload().fill(byte.unwrap_or(0xff)),
+        }
+        g.commit().unwrap();
+    })
+}
+
+/// Runs a replica from `start` over ticks 0 to 8 whose input `spec` gets the grains of
+/// `grains`, each written before the tick of its number is computed, and is
+/// down by the set for ticks 6 and 7. Returns each tick's digest and the
+/// content `process` read.
+fn over_an_outage(
+    libmxl: &Libmxl,
+    name: &str,
+    start: u64,
+    spec: &InputSpec,
+    grains: &[(u64, Option<u8>)],
+) -> Vec<(u64, Option<Vec<u8>>)> {
+    struct Commit;
+    impl Fence for Commit {
+        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+            Some(true)
+        }
+    }
+    let dir = domain_dir(libmxl, name);
+    let domain = Domain::open(libmxl, &dir.0).unwrap();
+    let math = Mxl::new(libmxl);
+    let schedule = Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    // The flow exists on every replica, also where no grain reached it.
+    let mut source = source(&domain, spec);
+    let (mut feeder, taker) = params(&schedule, first, first, start);
+    let down = InputState::Filled(spec.fill);
+    for (at, state) in [(6, down), (8, InputState::Live)] {
+        let change = Change {
+            from: first + at,
+            input: 0,
+            state,
+            flow: None,
+            route: None,
+        };
+        assert!(feeder.change(change).is_ok());
+    }
+    feeder.cover(u64::MAX);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![spec.clone()],
+        vec![output(Fill::None)],
+        Some(Box::new(Commit)),
+    )
+    .unwrap();
+    let end = lane_end(math, first + 10);
+    let stop = AtomicBool::new(false);
+    let mut write = |tick: u64| {
+        for (_, content) in grains.iter().filter(|(g, _)| *g == tick) {
+            source(first + tick, *content);
+        }
+    };
+    write(0);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let mut seen = vec![];
+    assert!(mfdk_rt::fpenv::set());
+    let stopped = hard::run(
+        &mut lane,
+        |_, t, _| {
+            let tick = t.index() - first;
+            if tick <= 8 {
+                seen.push(content(t, spec.format, spec.events));
+            }
+            write(tick + 1);
+            Outcome::Write
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    let mut digests = vec![];
+    while let Some(report) = reports.pop() {
+        if let Report::Tick { tick, digest, .. } = report
+            && tick <= first + 8
+        {
+            digests.push(digest);
+        }
+    }
+    assert_eq!((digests.len(), seen.len()), (9, 9));
+    digests.into_iter().zip(seen).collect()
+}
+
+/// When a tick `k` of 50/1 with the margin of [`timing`] is due, at the
+/// latest.
+fn lane_end(math: Mxl<'_>, k: u64) -> u64 {
+    math.time_of(rate(), k + 2)
+}
+
+// The input's last grain, 3, reaches one of three replicas; another holds
+// grain 2, and a third, as one that joins during the outage, none. Whatever
+// the set then does with the input, two replicas whose ticks have equal
+// digests handed `process` equal content, so they may both commit it, and
+// a tick with digest 0, which commits without a look at the peers, has the
+// content of every other replica's. Once the input is back all agree.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn replicas_that_repeat_other_grains_differ_in_their_digests() {
+    let libmxl = libmxl();
+    let events = InputSpec {
+        format: Format::Data,
+        events: true,
+        ..input(Fill::Repeat)
+    };
+    let audio = InputSpec {
+        fill: Fill::Repeat,
+        ..audio_input()
+    };
+    for (name, spec) in [
+        ("video", input(Fill::Repeat)),
+        ("events", events),
+        ("audio", audio),
+        ("silence", audio_input()),
+    ] {
+        // One start, so tick `k` has one index on every replica.
+        let start = Mxl::new(&libmxl).now();
+        let last = |n: u8| (0..n).map(|i| (u64::from(i), Some(i + 1)));
+        let run = |slot: &str, n| {
+            let grains: Vec<_> = last(n).chain([(8, Some(9))]).collect();
+            let dir = format!("outage-{name}-{slot}");
+            over_an_outage(&libmxl, &dir, start, &spec, &grains)
+        };
+        let runs = [run("a", 4), run("b", 3), run("c", 0)];
+        for tick in 4..=8 {
+            for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+                let ((d, x), (e, y)) = (&runs[i][tick], &runs[j][tick]);
+                assert!(
+                    x == y || (d != e && *d != 0 && *e != 0),
+                    "{name}, tick {tick}: replicas {i} and {j} differ under digests {d:x} {e:x}"
+                );
+            }
+        }
+        assert!(
+            runs.iter().all(|r| r[8] == runs[0][8] && r[8].0 == 0),
+            "{name}"
+        );
+        let shown = |r: usize| runs[r][7].1.as_ref().map(|c| c.first().copied());
+        if spec.format != Format::Audio {
+            assert_eq!(
+                [shown(0), shown(1)],
+                [Some(Some(4)), Some(Some(3))],
+                "{name}"
+            );
+        }
+    }
+}
+
+// A valid grain that holds no envelope fails its read, and the repeat still
+// hands the events of the last grain that held one.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_grain_without_an_envelope_leaves_the_repeated_events() {
+    let libmxl = libmxl();
+    let spec = InputSpec {
+        format: Format::Data,
+        events: true,
+        ..input(Fill::Repeat)
+    };
+    let grains = [(0, Some(1)), (1, Some(2)), (2, None), (8, Some(9))];
+    let start = Mxl::new(&libmxl).now();
+    let seen = over_an_outage(&libmxl, "no-envelope", start, &spec, &grains);
+    for (tick, want) in [(1, 2), (2, 2), (3, 2), (7, 2), (8, 9)] {
+        assert_eq!(seen[tick].1, Some(vec![want; 8]), "tick {tick}");
+    }
 }
 
 // An input is routed to another flow of the same format, whose reader the

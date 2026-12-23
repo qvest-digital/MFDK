@@ -13,11 +13,16 @@
 //!
 //! Each input also has the state the set committed for it, which the
 //! reducer hands over with the params ([`crate::params::Change`]). An
-//! input the set took down or whose flow it refused is not read:
-//! `process` gets its declared fill as content, or `Missing` for fill
-//! none, and the tick is not degraded. A black fill renders the
-//! definition of the flow the set committed last for the input, never of
-//! one this replica opened, which its peers may not have, and a silence
+//! input the set took down or whose flow it refused is not read: `process`
+//! gets its declared fill as content, or `Missing` for fill none, and the
+//! tick is not degraded, but for a repeat: replicas can hold other last
+//! grains, or one that joined none, so a tick that repeats one is degraded
+//! in every state, with the flow and the grain held in its digest.
+//! Replicas that hold one grain thus commit it through together, and the
+//! others withhold until the input is read again. A closed input holds
+//! none anywhere, and its repeat degrades nothing. A black fill renders
+//! the definition of the flow the set committed last for the input, never
+//! of one this replica opened, which its peers may not have, and a silence
 //! has the samples a tick of that flow holds, none before the set
 //! committed one. Once the set committed a flow, a read of a flow with
 //! another digest fails; a read without a reader fails as any failed read
@@ -25,8 +30,8 @@
 //! other failed reads in the tick's digest, so the tick never commits
 //! through with peers that read the set's flow: a read of another flow, a
 //! repeat of one in any state, any read of a flow this replica cannot
-//! judge, and a black fill with nothing to render. Such a read's repeat
-//! or black fill is an empty grain on every replica.
+//! judge, and a black fill with nothing to render. Such a read's repeat or
+//! black fill is an empty grain on every replica.
 //!
 //! A change can also route an input to another flow ([`Route`]): from its
 //! tick on the input reads that flow, with the reader the opener opened
@@ -127,8 +132,8 @@ pub enum Report {
     Tick {
         tick: u64,
         fate: Fate,
-        /// The digest of the inputs whose read failed; 0 when none did or
-        /// the tick was not computed by then.
+        /// The digest of the inputs whose read failed or that repeat a
+        /// grain; 0 when none did or the tick was not computed by then.
         digest: u64,
         /// The clock's reading once the tick's outputs were written, in
         /// ns: the commit instant of a committed tick.
@@ -182,7 +187,8 @@ pub struct Held {
     pub times: Times,
     /// K, the compute allowance.
     pub allowance: u64,
-    /// A digest of the inputs whose read failed; 0 when none did.
+    /// A digest of the inputs whose read failed or that repeat a grain; 0
+    /// when none did.
     pub digest: u64,
     /// False for `Suspect`: equal digests of nothing prove nothing.
     pub may_commit_through: bool,
@@ -633,15 +639,15 @@ impl<'d, 'l> Input<'d, 'l> {
                 // until `clear`, and references to them borrow `self`.
                 Ok(view) => {
                     let bytes: &'static [u8] = unsafe { std::mem::transmute(view.payload) };
-                    self.last_good.set(Some(self.range.start));
-                    if self.spec.events {
-                        match Envelope::read(bytes) {
-                            Ok(envelope) => Got::Events(envelope),
-                            Err(_) => Got::Failed,
-                        }
+                    let got = if self.spec.events {
+                        Envelope::read(bytes).map_or(Got::Failed, Got::Events)
                     } else {
                         Got::Grain(bytes)
+                    };
+                    if !matches!(got, Got::Failed) {
+                        self.last_good.set(Some(self.range.start));
                     }
+                    got
                 }
                 Err(_) => Got::Failed,
             },
@@ -685,6 +691,13 @@ impl<'d, 'l> Input<'d, 'l> {
             self.held_len.set(n);
             self.held_index.set(Some(good));
         }
+    }
+
+    /// Whether the input's fill is a grain it read itself, which the peers
+    /// need not hold. A closed input holds none on any replica, and an
+    /// audio input has no repeat.
+    fn repeats(&self) -> bool {
+        self.spec.fill == Fill::Repeat && self.spec.format.discrete() && !self.spec.flow.is_empty()
     }
 
     fn held(&self) -> &[u8] {
@@ -848,15 +861,24 @@ fn take_changes<'d, 'l, P>(
     }
 }
 
-/// The digest of the inputs whose read failed: FNV-1a over their
-/// positions, each one that failed apart followed by a 1, so equal digests
-/// mean equal fills; 0 when none did. Reads every input `process` did not.
+/// The digest of the inputs whose read failed or that repeat a grain, in
+/// any state: FNV-1a over their positions, each followed by a 1 if its read
+/// failed apart, else for a repeat by the flow, the index and the length
+/// of the grain held, so equal digests mean equal fills; 0 when there are
+/// none. A data grain copied before its last slice is shorter than the
+/// same one copied whole. Reads every input `process` did not.
 fn failed_digest(inputs: &[Input<'_, '_>]) -> u64 {
     let mut digest = 0u64;
     for (i, input) in inputs.iter().enumerate() {
-        let apart = match input.read() {
-            Got::Failed => &[][..],
-            Got::Alien => &[1][..],
+        let held;
+        let fill = match input.read() {
+            Got::Alien => [&[1][..], &[]],
+            Got::Failed | Got::Committed if input.repeats() => {
+                let index = input.held_index.get().unwrap_or(u64::MAX);
+                held = [index, input.held_len.get() as u64].map(u64::to_le_bytes);
+                [input.spec.flow.as_bytes(), held.as_flattened()]
+            }
+            Got::Failed => [&[][..], &[]],
             _ => continue,
         };
         let mut h = if digest == 0 {
@@ -864,7 +886,11 @@ fn failed_digest(inputs: &[Input<'_, '_>]) -> u64 {
         } else {
             digest
         };
-        for b in (i as u32).to_le_bytes().iter().chain(apart) {
+        for b in (i as u32)
+            .to_le_bytes()
+            .iter()
+            .chain(fill.into_iter().flatten())
+        {
             h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
         }
         digest = h;
@@ -2481,7 +2507,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
-    /// The digest of the inputs whose read failed ([`failed_digest`]).
+    /// The digest of the inputs whose read failed or that repeat a grain
+    /// ([`failed_digest`]).
     pub(crate) fn digest(&self) -> u64 {
         failed_digest(&self.inputs)
     }
@@ -3285,9 +3312,11 @@ mod tests {
 
     // An input the set took down or refused is not read: its fill is its
     // content, handed over as Ready, and the read does not fail, so it adds
-    // nothing to the tick's digest. Fill none has no content and reads
-    // Missing, not degraded. Black on a replica that never opened the flow
-    // cannot render its peers' picture: that read fails and degrades.
+    // nothing to the tick's digest, but for a repeat, whose grain it adds
+    // (`a_repeat_is_in_the_digest_with_the_grain_it_holds`). Fill none has
+    // no content and reads Missing, not degraded. Black on a replica that
+    // never opened the flow cannot render its peers' picture: that read
+    // fails and degrades.
     #[test]
     fn a_committed_state_hands_the_fill_as_content() {
         let video = |fill, held, state| committed(Format::Video, false, fill, held, state);
@@ -3388,6 +3417,89 @@ mod tests {
         let refused = input(Fill::Black, absent, Some(7), SetFlow::Digest(8));
         assert_eq!(refused.grain(), Read::Ready(&[0x22; 8][..]));
         assert_eq!(digest(refused), 0);
+    }
+
+    // Replicas that repeat other grains hand `process` other pictures, so
+    // their digests differ, whether the read failed or the set took the
+    // input down: by the grain's index, by its flow, by the length
+    // of a data grain one copied before its last slice, and where one holds
+    // none. A repeat of one grain is one digest. A closed input and an audio
+    // one, which repeats nothing, read alike everywhere and add none.
+    #[test]
+    fn a_repeat_is_in_the_digest_with_the_grain_it_holds() {
+        let states: [fn(Fill) -> InputState; 3] = [
+            |_| InputState::Live,
+            InputState::Filled,
+            |_| InputState::Absent,
+        ];
+        let digest = |format, state, flow: &str, held: Option<(u64, usize)>| {
+            let mut input = committed(format, false, Fill::Repeat, vec![0x22; 8], state);
+            input.spec.flow = flow.into();
+            input.held_len.set(held.map_or(0, |(_, len)| len));
+            input.held_index.set(held.map(|(index, _)| index));
+            failed_digest(std::slice::from_ref(&input))
+        };
+        for state in states {
+            let data = |flow, held| digest(Format::Data, state, flow, held);
+            let all = [
+                0,
+                data("a", None),
+                data("a", Some((9, 8))),
+                data("a", Some((10, 8))),
+                data("a", Some((10, 4))),
+                data("b", Some((10, 8))),
+            ];
+            let distinct = std::collections::BTreeSet::from(all);
+            assert_eq!(distinct.len(), all.len(), "{all:x?}");
+            assert_eq!(data("a", Some((10, 8))), all[3]);
+        }
+        assert_eq!(digest(Format::Video, InputState::Filled, "", None), 0);
+        assert_eq!(digest(Format::Audio, InputState::Filled, "a", None), 0);
+    }
+
+    // An activation routes the input to a flow that stops at once: one
+    // replica read a grain of it, and one opened it too late and holds none.
+    // The route drops the grain of the flow before, so the late one hands
+    // over an empty grain and not that one, and their digests differ. An
+    // activation that names no flow leaves every replica without a grain:
+    // the closed input's fill adds nothing to the digest.
+    #[test]
+    fn a_route_drops_the_grain_a_repeat_holds() {
+        let routed = |flow: Option<&str>, state, read: Option<u64>| {
+            let live = |_| InputState::Live;
+            let mut input = committed(Format::Video, false, Fill::Repeat, vec![0x22; 8], live);
+            input.spec.flow = "a".into();
+            input.held_len.set(8);
+            input.held_index.set(Some(10));
+            input.take_change(Change {
+                from: 1,
+                input: 0,
+                state,
+                flow: None,
+                route: Some(Route {
+                    at: 9,
+                    flow: flow.map(Into::into),
+                }),
+            });
+            if read.is_some() {
+                input.held_len.set(8);
+                input.held_index.set(read);
+            }
+            let len = match input.grain() {
+                Read::Ready(g) | Read::Filled(g) => g.len(),
+                Read::Missing => panic!("a repeat has a grain"),
+            };
+            (len, failed_digest(std::slice::from_ref(&input)))
+        };
+        let filled = InputState::Filled(Fill::Repeat);
+        for state in [InputState::Live, filled] {
+            let (len, late) = routed(Some("b"), state, None);
+            assert_eq!(len, 0);
+            let (len, read) = routed(Some("b"), state, Some(10));
+            assert_eq!(len, 8);
+            assert!(late != 0 && read != 0 && late != read);
+        }
+        assert_eq!(routed(None, filled, None), (0, 0));
     }
 
     // A replica without a reader under a committed flow, before its flow
