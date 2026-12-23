@@ -182,6 +182,10 @@ stateDiagram-v2
     fence_held --> producing
     starting --> applying: the log applied is behind the newest commit known
     applying --> producing
+    applying --> starting: the log caught up, not ready yet
+    applying --> clock_unverified
+    applying --> fence_held
+    applying --> draining: signal
     producing --> starting: not ready
     producing --> clock_unverified
     producing --> fence_held
@@ -361,7 +365,7 @@ itself, so the scrape renames none.
 
 | file | content |
 |---|---|
-| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, commands, peer connections, a replica's store, the NMOS registration, ring memory, NMOS activations |
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, commands, peer connections, a replica's store, the NMOS registration, ring memory, NMOS activations, the fence lag, peer round trips and clock offsets, verdicts and mismatches, the apply lead, tick load and late wakes, input ticks not used |
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 
@@ -385,10 +389,15 @@ only the namespace of their PrometheusRule.
 | `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |
 | `MfdkReplicaRejoining` | warning | a pod rejoined by exit 75 more than twice in 30 min, every cause together |
 | `MfdkRollRefused` | warning | a roll gate Job of the release failed, kept for 15 min after it went; reads kube-state-metrics |
+| `MfdkSetDegraded` | critical | for 1 min no majority of an instance's engines commits an output, counted against its StatefulSet's replicas less the slot a roll's departure took out, which is spared until its replacement is in and for 5 min at most, the engines that withhold because their compatibility key is not the baseline's, and those whose lane is still `pending`. An output every reporting engine has `pending` or `disabled` does not count, nor does a singleton. Also, without `output`, once the witness of a started set is the only one that reports for 1 min; a set without a witness then has no series left. Reads kube-state-metrics |
+| `MfdkSetDegraded` | warning | an engine is missing from the same count for 5 min, a `pending` one too, also where no majority commits |
 | `MfdkRollStuck` | warning | a StatefulSet of the release has pods short of its update revision for 15 min; reads kube-state-metrics |
 | `MfdkProcessFaultUnattributed` | critical | the unattributed-fault alarm is raised |
 | `MfdkClockUnverified` | warning | a replica's clock is unverified for 1 min |
-| `MfdkClockOffsetHigh` | warning | the witness measures an engine's clock more than half the guard g from its own for 2 min |
+| `MfdkClockOffsetHigh` | warning | a voter measures a peer's clock more than half the guard g from its own for 2 min |
+| `MfdkFenceHeld` | warning | a replica's fence lags by more than twice the apply lead cap for 1 min: the echoes of a majority do not reach it |
+| `MfdkApplyLeadAtCap` | warning | the leader has stamped commands with the largest lead for 30 min, longer than the 21 min one late entry holds it there: `mfdk_replica_apply_lead_raised_total` names the engines whose slack raised it |
+| `MfdkCommandLatencyHigh` | warning | the p99 of `mfdk_command_latency_seconds{stage="end_to_end"}` over 5 min is above twice the apply lead cap plus `mfdk_command_build_lead_seconds` for 5 min. A singleton has no cap and never fires it |
 | `MfdkCpuThrottled` | warning | the cgroup throttles a process for 5 min |
 | `MfdkRtDegraded` | warning | an RT set-up step degraded |
 | `MfdkAuthOff` | warning | the command API's sign-in is off, so every request that reaches it is the admin's |

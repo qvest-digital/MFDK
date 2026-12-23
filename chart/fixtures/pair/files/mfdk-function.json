@@ -549,6 +549,173 @@
           "legendFormat": "{{port}} late, s"
         }
       ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Fence lag",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 80
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_replica_fence_lag_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Peer round trip and clock offset",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 88
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod, peer) (mfdk_peer_rtt_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} to {{peer}}, s"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod, peer) (mfdk_clock_offset_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} to {{peer}} offset, s"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Unit verdicts and mismatches",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 88
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (output, verdict) (increase(mfdk_replica_verdicts_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{output}} {{verdict}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod, reason) (mfdk_replica_compat_mismatch{namespace=\"$namespace\", release=\"$release\"}) == 1",
+          "legendFormat": "{{pod}} {{reason}} differs"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (pod) (mfdk_replica_roll_departed{namespace=\"$namespace\", release=\"$release\"}) == 1",
+          "legendFormat": "{{pod}} roll departed"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Apply lead against its cap",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 96
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_replica_apply_lead_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}, s"
+        },
+        {
+          "refId": "B",
+          "expr": "max(mfdk_replica_apply_lead_cap_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "cap, s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (peer) (increase(mfdk_replica_apply_lead_raised_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "raised for {{peer}}"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Tick load and late wakes, p99, ticks",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 96
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (pod, output, le) (rate(mfdk_tick_load_ratio_bucket{namespace=\"$namespace\", release=\"$release\"}[5m])))",
+          "legendFormat": "{{pod}} {{output}} load"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (pod, output, le) (rate(mfdk_tick_wake_late_ratio_bucket{namespace=\"$namespace\", release=\"$release\"}[5m])))",
+          "legendFormat": "{{pod}} {{output}} wake late"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Input ticks not used",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 104
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod, input, decision) (rate(mfdk_input_ticks_total{namespace=\"$namespace\", release=\"$release\", decision!=\"used\"}[5m]))",
+          "legendFormat": "{{pod}} {{input}} {{decision}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (reason) (increase(mfdk_input_reopen_reasons_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "reopened, {{reason}}"
+        }
+      ]
     }
   ]
 }

@@ -178,7 +178,8 @@ fn the_rules_and_the_dashboard_name_series_of_the_schema() {
                     continue;
                 };
                 let label = label.trim().trim_end_matches('!');
-                if scrape.iter().any(|l| l == label) {
+                // `le` is a histogram's bucket bound.
+                if label == "le" || scrape.iter().any(|l| l == label) {
                     continue;
                 }
                 let set = spec.labels.get(label);
@@ -199,8 +200,9 @@ fn the_rules_and_the_dashboard_name_series_of_the_schema() {
             let rest = &text[i + m.len()..];
             for label in rest[..rest.find(')').unwrap()].split(',') {
                 let label = label.trim();
-                // `le` is a histogram's bucket bound.
+                // A rule can make a label of its own.
                 let known = label == "le"
+                    || text.contains(&format!(r#""{label}", "$1""#))
                     || scrape.iter().any(|l| l == label)
                     || schema.series.iter().any(|s| s.labels.contains_key(label));
                 assert!(known, "{file}: by {label}");
