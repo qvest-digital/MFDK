@@ -191,19 +191,17 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
 
     // A second process on the store of the running one is refused; one after
     // it was killed is not. The engine has heard the first by then.
-    let heard = |after: u64| {
+    let hears = |up: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if let Some(l) = engine.latest().get("w")
-                && l.at > after
-            {
-                return l.at;
-            }
-            assert!(std::time::Instant::now() < deadline, "not heard");
+        while engine.latest().contains_key("w") != up {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the witness is not heard as up: {up}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };
-    heard(0);
+    hears(true);
     let out = command
         .env("MFDK_CONTACT_LISTEN", "127.0.0.1:0")
         .output()
@@ -214,10 +212,11 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     running.0.kill().unwrap();
     running.0.wait().unwrap();
     command.env("MFDK_CONTACT_LISTEN", &witness);
-    let before = heard(0);
+    // The engine drops the killed one's last report, so the next is the new one's.
+    hears(false);
     running.0 = command.spawn().unwrap();
     started(&mut running.0);
-    heard(before);
+    hears(true);
     drop(engine);
 }
 
