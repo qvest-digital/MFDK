@@ -84,8 +84,8 @@ use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{Armed, InCall};
 use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
 use mfdk_rt::lane::{
-    Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
-    Reports, Stop, continuous_rate,
+    Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, Report, Reports, Stop,
+    continuous_rate,
 };
 use mfdk_rt::params::{PENDING, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
@@ -1929,7 +1929,7 @@ where
             let spawned = control.spawn(s, "fence", move || {
                 while !stop.load(Ordering::Acquire) {
                     decider.turn(math);
-                    thread::sleep(Duration::from_nanos(POLL_NS));
+                    decider.wait();
                 }
             });
             if let Err(e) = spawned {

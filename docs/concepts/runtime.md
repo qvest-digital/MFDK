@@ -599,7 +599,7 @@ roles](../reference/http-api.md#identity-and-roles) for exceptions.
 | `replica`, two | SCHED_OTHER: n and 2w, the log, its peer channels and the leader's turn |
 | `contact` | SCHED_OTHER: n and 2w, the contact exchange's reports; its FIFO class is not set in this version |
 | `contact-io` | SCHED_OTHER: n and 2w, the reports over TLS |
-| `fence` | SCHED_OTHER: n and 2w, the fence's decisions, every 500 us |
+| `fence` | SCHED_OTHER: n and 2w, the fence's decisions, as the lane hands a tick over and every 500 us |
 | `leader` | SCHED_OTHER: n and 2w, the leader's namings and decisions, every 100 ms |
 | `secrets` | SCHED_OTHER: with a declared secret, its reload every 10 s |
 

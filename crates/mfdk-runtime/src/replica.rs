@@ -46,7 +46,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 use mfdk_mxl::flow::{lateness, ordered_merge};
@@ -81,7 +82,7 @@ use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
-use mfdk_rt::lane::{Content, Fence, Held, InputSpec, continuous_rate};
+use mfdk_rt::lane::{Content, Fence, Held, InputSpec, POLL_NS, continuous_rate};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::Schedule;
 use mfdk_time::{IndexMath, Rate, starting_window};
@@ -2280,6 +2281,9 @@ pub struct ContactFence {
     late: Arc<AtomicU64>,
     /// Where the lane's scheduler hands over the clock steps it detects.
     clock: Arc<ClockSteps>,
+    /// The thread to wake with each tick handed over, once
+    /// [`Decider::wait`] ran on it.
+    decider: Arc<OnceLock<Thread>>,
 }
 
 /// The decider's answer on a tick.
@@ -2302,6 +2306,8 @@ enum Answer {
 /// output, and answers each committed once [`withhold::step`] commits
 /// every output of it, withheld once it withholds any.
 pub struct Decider {
+    /// [`ContactFence::decider`].
+    thread: Arc<OnceLock<Thread>>,
     exchange: Arc<Exchange>,
     commands: Live,
     /// Where each output may switch keys.
@@ -2384,6 +2390,7 @@ pub fn fence(
     let view = Arc::new(HaltView::default());
     let g = replica.exchange.with(|c, now| c.timing(now).g);
     let clock = Arc::new(ClockSteps::new(g));
+    let thread = Arc::new(OnceLock::new());
     let hashed = (0..splices.len()).map(|o| shadow.hashes(o)).collect();
     let (rate, unrecorded) = (shadow.rate(), Arc::new(AtomicU64::new(0)));
     let fence = ContactFence {
@@ -2399,8 +2406,10 @@ pub fn fence(
         skip: None,
         late: replica.committed_late.clone(),
         clock: clock.clone(),
+        decider: thread.clone(),
     };
     let decider = Decider {
+        thread,
         exchange: replica.exchange.clone(),
         commands: replica.commands.clone(),
         decided: vec![None; splices.len()],
@@ -2471,6 +2480,9 @@ impl Fence for ContactFence {
         let pushed = self.asks.push((*held, skipped)).is_ok();
         if pushed {
             self.asked = Some(held.tick);
+            if let Some(decider) = self.decider.get() {
+                decider.unpark();
+            }
         }
         pushed
     }
@@ -2524,6 +2536,14 @@ impl Decider {
     /// Takes the IS-05 command of each output, in the lane's order.
     pub fn senders(&mut self, commands: Vec<String>) {
         self.senders = commands;
+    }
+
+    /// Waits on the calling thread, which takes the turns, until the fence
+    /// hands over a tick, [`POLL_NS`] at most: a tick waiting for contact
+    /// or evidence is stepped again then.
+    pub fn wait(&self) {
+        self.thread.get_or_init(thread::current);
+        thread::park_timeout(Duration::from_nanos(POLL_NS));
     }
 
     /// The branch of the withhold step last logged for `output`.
@@ -3713,6 +3733,7 @@ mod tests {
         let late = Arc::new(AtomicU64::new(0));
         let (_skip, skips) = ring(IN_FLIGHT);
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,
@@ -3752,6 +3773,46 @@ mod tests {
         assert_eq!(late.load(Ordering::Relaxed), 1);
     }
 
+    // A tick handed over wakes the thread that decides: waiting out its
+    // look every 500 us instead, it takes that off the tick's hold.
+    #[test]
+    fn a_tick_handed_over_wakes_the_decider() {
+        let mut fence = ContactFence {
+            decider: Arc::new(OnceLock::from(thread::current())),
+            asks: ring(1).0,
+            answers: ring(1).1,
+            ahead: None,
+            asked: None,
+            shadowed: None,
+            shadow: Shadow::new(Vec::new(), 0, Rate::new(50, 1).unwrap()),
+            units: ring(1).0,
+            unrecorded: Arc::default(),
+            skips: ring(1).1,
+            skip: None,
+            late: Arc::default(),
+            clock: Arc::new(ClockSteps::new(0)),
+        };
+        let times = mfdk_rt::schedule::Times {
+            start: 0,
+            end: 0,
+            due: 0,
+            earliest: 0,
+            bound: 0,
+            withhold: 0,
+        };
+        assert!(fence.ask(&Held {
+            tick: 1,
+            times,
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+            suspect: 0,
+        }));
+        let asked = std::time::Instant::now();
+        thread::park_timeout(Duration::from_secs(10));
+        assert!(asked.elapsed() < Duration::from_secs(5), "it slept on");
+    }
+
     // The fence hands each tick to the decider once, in tick order: one
     // handed over ahead is not handed over again when the lane asks to
     // decide it, and one the full ring refused is handed over at the
@@ -3762,6 +3823,7 @@ mod tests {
         let (_answer, answers) = ring(IN_FLIGHT);
         let (_skip, skips) = ring(IN_FLIGHT);
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,
@@ -3833,6 +3895,7 @@ mod tests {
         let (_skip, skips) = ring(IN_FLIGHT);
         let data = Hashed::Data { max_bytes: 8 };
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,
@@ -4083,6 +4146,7 @@ mod tests {
         let (ask, mut asks) = ring(IN_FLIGHT);
         let (_answer, answers) = ring(IN_FLIGHT);
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,
