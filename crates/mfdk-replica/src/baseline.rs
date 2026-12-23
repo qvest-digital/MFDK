@@ -21,11 +21,15 @@
 //!                            silent or stalled: then the top committing
 //!                            replica, else the top candidate, else, with
 //!                            none heard committing, the baseline named
-//!                            again; never one diverged or gone
+//!                            again; never one diverged or gone;
+//!                            from the third naming in a row nobody
+//!                            commits after, any other candidate
 //!            other key:      the top ready replica of that key
-//! naming:    stamped at its floor, one in flight until it is in force,
-//!            or INFLIGHT past its apply point, when it is known lost;
-//!            one naming the baseline again until then
+//! naming:    stamped at its floor, later the more in a row nobody
+//!            commits after ([`Naming::backoff`]), one in flight until
+//!            it is in force, or INFLIGHT past its apply point, when
+//!            it is known lost; one naming the baseline again until
+//!            then
 //! P:         per output, the first switch point at or after the
 //!            naming's apply point ([`Splice`])
 //! stalled:   its start bound, the end of the first unit from P plus
@@ -125,6 +129,11 @@ impl Candidate {
     }
 }
 
+/// Whether no engine of `candidates` is heard committing.
+fn dark(candidates: &[Candidate]) -> bool {
+    !candidates.iter().any(|c| c.heard && c.committing)
+}
+
 /// The order to name: the candidates that may be named, best first.
 pub fn order(candidates: &[Candidate]) -> Vec<NodeId> {
     let mut named: Vec<_> = candidates.iter().filter(|c| c.eligible()).collect();
@@ -214,9 +223,23 @@ pub struct Naming {
     /// The naming in flight names the baseline in force again, which it
     /// equals before it is in force: it is in flight until known lost.
     again: bool,
+    /// The namings in a row made while no engine heard committed.
+    unheeded: u32,
 }
 
 impl Naming {
+    /// How many times its lead the next naming applies past its floor: none
+    /// for the first made while no engine heard commits, then 1, 3 and 7.
+    /// With every engine in shadow only a naming its first engine learns in
+    /// time ends that, and one that learned the last late would learn the
+    /// next late too. None either while one of `candidates` commits.
+    pub fn backoff(&self, candidates: &[Candidate]) -> u64 {
+        match dark(candidates) {
+            true => (1 << self.unheeded.min(3)) - 1,
+            false => 0,
+        }
+    }
+
     /// The naming to stamp at `now` for the apply point `apply`, if it
     /// differs from the baseline in force and none is in flight.
     /// `candidates` are the engine voters of the newest configuration;
@@ -235,6 +258,10 @@ impl Naming {
         }
         if current.is_none() && candidates.len() <= 1 {
             return None;
+        }
+        let dark = dark(candidates);
+        if !dark {
+            self.unheeded = 0;
         }
         let target = self.target(candidates, current, target, now);
         // A keyless one is named only in a set where none reports a key,
@@ -269,13 +296,16 @@ impl Naming {
                 // engine that agreed with it on the last unit judged; one
                 // that diverged passes by rank, as none agreed with it.
                 let base_diverged = (candidates.iter()).any(|c| Some(&c.id) == base && c.diverged);
+                // Nor does agreement count once nobody committed after two
+                // namings: the baseline may diverge again after each.
+                let any = base_diverged || dark && self.unheeded >= 2;
                 // Nobody commits and the baseline will not: with no other
                 // candidate it is named again, since only a naming newer
                 // than a voter's withdrawal resumes it.
-                again = kept.is_none() && !candidates.iter().any(|c| c.heard && c.committing);
+                again = kept.is_none() && dark;
                 kept.or_else(|| {
-                    let others = (pool.iter())
-                        .filter(|c| Some(&c.id) != base && (base_diverged || !c.off_base));
+                    let others =
+                        (pool.iter()).filter(|c| Some(&c.id) != base && (any || !c.off_base));
                     let mut others = others.peekable();
                     let top = others.peek().copied();
                     others.find(committing).or(top)
@@ -319,6 +349,7 @@ impl Naming {
             return None;
         }
         self.again = unchanged;
+        self.unheeded += u32::from(dark);
         self.named = Some(named.clone());
         self.lost_at = Some(apply.saturating_add(INFLIGHT));
         Some(named)
@@ -857,6 +888,28 @@ mod tests {
         assert_eq!(again, Some(order));
     }
 
+    // A baseline that commits after none of its namings, as one that diverges
+    // again after each, passes to an off-base candidate at the third.
+    #[test]
+    fn a_baseline_named_again_in_vain_passes_to_an_off_base_one() {
+        let off = |id| Candidate {
+            off_base: true,
+            ..ready(id)
+        };
+        let order = named(&[1, 2, 3], K1, V1);
+        let stalled = Current {
+            stalled: true,
+            ..current(&order)
+        };
+        let set = [ready(1), off(2), off(3)];
+        let mut n = Naming::default();
+        for (k, first) in (1..).zip([1, 1, 2]) {
+            let now = 2 * k * INFLIGHT;
+            let to = n.name(&set, Some(stalled), None, now, now).unwrap();
+            assert_eq!(to.order[0], first, "naming {k}");
+        }
+    }
+
     // A wedged baseline that ranks top, heard but processing nothing, does
     // not starve a working candidate: with nobody committing the other
     // is named first, kept once it commits, and named first again each
@@ -880,6 +933,28 @@ mod tests {
             let again = n.name(&[ready(1), ready(2)], Some(stalled(&base)), None, now, now);
             assert_eq!(again.map(|n| n.order), Some(vec![2, 1]), "at {now}");
         }
+    }
+
+    // Each naming made while nobody commits applies later than the one
+    // before it, up to a bound, and one commit seen starts over.
+    #[test]
+    fn a_naming_nobody_heeds_is_followed_by_one_with_a_longer_lead() {
+        let base = named(&[1], K1, V1);
+        let stalled = Current {
+            stalled: true,
+            ..current(&base)
+        };
+        let mut n = Naming::default();
+        for (k, leads) in (1..).zip([0, 1, 3, 7, 7]) {
+            assert_eq!(n.backoff(&[ready(1)]), leads);
+            let now = 2 * k * INFLIGHT;
+            assert!(n.name(&[ready(1)], Some(stalled), None, now, now).is_some());
+        }
+        assert_eq!(n.backoff(&[committing(1)]), 0, "at once");
+        let now = 20 * INFLIGHT;
+        let heard = [ready(1), committing(2)];
+        assert!(n.name(&heard, Some(stalled), None, now, now).is_some());
+        assert_eq!(n.backoff(&[ready(1)]), 0);
     }
 
     // A naming of the baseline again equals the one in force from the

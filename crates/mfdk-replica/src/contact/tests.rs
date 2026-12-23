@@ -2507,6 +2507,23 @@ fn an_unverified_joiner_leaves_shadow_at_its_first_whole_unit_once_joined() {
     assert_eq!(c.withdrawn(), None);
 }
 
+// Already in shadow, a voter told of a bad tick leaves it unverified only
+// at a unit begun after that tick.
+#[test]
+fn an_unverified_voter_told_of_a_bad_tick_waits_for_a_unit_after_it() {
+    let mut cs = mesh(1);
+    let c = &mut cs[0];
+    let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
+    c.set_built(true, false);
+    c.set_joined(0);
+    c.set_shadow(true);
+    c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+    c.missed(TICK.end);
+    assert_eq!(c.withdrawn(), Some(TICK.end));
+    assert!(!c.leave_shadow_unverified(at(TICK.start)), "begun before");
+    assert!(c.leave_shadow_unverified(at(TICK.end)));
+}
+
 // A hash of a tick withheld in shadow is compared to resume the voter
 // and carried in no report, so once the voter resumes no verdict
 // counts it: a unit of a tick it withheld, whose committers differ,

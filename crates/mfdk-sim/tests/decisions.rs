@@ -4,7 +4,9 @@
 
 use mfdk_replica::baseline::INFLIGHT;
 use mfdk_replica::contact::{Held, Timing};
-use mfdk_sim::{Cancel, Case, Cut, Elect, Install, MS, Outcome, Part, Raise, Rng, Stall, run};
+use mfdk_sim::{
+    Cancel, Case, Cut, Elect, Install, MS, Name, Outcome, Part, Raise, Rng, Stall, run,
+};
 use mfdk_time::Rate;
 
 fn safe(case: &Case) -> Outcome {
@@ -344,6 +346,25 @@ fn randoms(seeds: std::ops::Range<u64>, most: usize) {
     assert!(decisions > 0 && later > 0 && diverged > 0 && witness > 0);
 }
 
+// Every engine that carries state withheld a bad tick and is in shadow
+// beside a peer that committed, so only a naming its first engine learns in
+// time ends the silence. The first learns one of the usual lead late, time
+// and again: a later one waits longer.
+#[test]
+fn a_set_all_in_shadow_is_back_on_air_after_a_naming() {
+    let mut case = random(1_751);
+    case.class3 = Some(mfdk_sim::Class3 {
+        core: true,
+        prepared: 30 * MS,
+        speed: (3, 1),
+        history: 1_000 * MS,
+        snapshots: None,
+    });
+    let o = run(&case);
+    assert!(o.conflicts.is_empty(), "{:?}", o.conflicts);
+    assert!(o.gap_ms <= LONGEST, "dark for {} ms", o.gap_ms);
+}
+
 // A leader holds commands back past their apply point, and its snapshot is
 // installed before it decides them: they stand, since another engine applied
 // them. The installed voter lacks them as the leader does and withholds;
@@ -389,6 +410,37 @@ fn a_snapshot_taken_right_after_a_late_restamp_splits_no_tick() {
         }
     }
     assert!(decisions > 0);
+}
+
+// 1 holds a command back past another. It stands, so 1 diverges, and at
+// 858 ms, the leader by then, installs 0's snapshot. 2 installs 1's within
+// 4 ms, and a naming ends its shadow at once. 1's clock is 5 ms ahead of 2's:
+// it had read up to 5 ticks past those 2 withholds, before its own install.
+// 2 commits none of them with that content.
+#[test]
+fn a_snapshot_of_a_voter_that_just_installed_one_splits_no_tick() {
+    for (seed, at_ms) in (0..3).flat_map(|s| (859..863).map(move |at| (s, at))) {
+        let mut case = quiet(seed, (1_000, 1));
+        case.offsets = vec![-5 * MS as i64, 5 * MS as i64, 0];
+        case.stamps = vec![(480, 545), (500, 540)];
+        case.stalls = vec![stall(1, Part::Commit, 498, 60)];
+        case.elect = Some(Elect {
+            at_ms: 700,
+            voters: vec![1, 2, 0],
+        });
+        case.name = Some(Name {
+            at_ms: 800,
+            first: 2,
+        });
+        case.install = Some(Install {
+            voter: 2,
+            at_ms,
+            len: 0,
+        });
+        case.run_ms = 1_100;
+        let o = safe(&case);
+        assert!(o.diverged == 1 && o.after_install > 0, "{o:?}");
+    }
 }
 
 #[test]

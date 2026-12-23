@@ -64,6 +64,90 @@ sequenceDiagram
   Note over Q: withholds the tick, withdraws
 ```
 
+## Bad ticks and carried state
+
+A tick is bad when a read of it failed or repeated a grain, an entry it
+needs was unresolved, its result is suspect, it ran without the denormal
+mode, or it was read before the engine installed a snapshot. A function
+that carries state from tick to tick (class-3) keeps what a bad tick
+took. Its next ticks read what the peers read, and have the same digest,
+but can have other content: a digest covers what a tick read, not the
+state it ran on.
+
+```mermaid
+stateDiagram-v2
+    [*] --> commits
+    commits --> apart: withheld a bad tick,<br/>or one a peer committed<br/>under another digest
+    apart --> apart: no peer commits:<br/>commits through by rank alone
+    apart --> shadow: saw a peer commit
+    shadow --> commits: a whole unit equal,<br/>or a naming puts it first
+    shadow --> diverged: a whole unit differs<br/>from a majority's
+    diverged --> shadow: takes the set's state
+    apart --> commits: a whole unit equal,<br/>or a naming puts it first
+```
+
+A class-3 engine that withheld a bad tick counts its state as possibly
+wrong (`Contact::missed`). Until it resumes, it holds its ticks under a
+digest no peer has (`Contact::apart`), so no peer's commit is evidence for
+its own, nor its commit for a peer's. A tick it had already
+[reported held](#evidence) before it knew of the bad one carries the digest
+a peer may have committed it on, so the engine withholds that one. Beside a peer that commits it goes
+into [shadow](joins.md#shadow). Only a whole unit begun after the bad tick
+or a naming takes it out.
+
+What this costs:
+
+- An engine with a right state stays out until the first whole unit too: a
+  tick or a page where every unit is hashed whole, up to 1 s for video
+  hashed whole once a second.
+- With the states of several engines in doubt, one commits by its rank, at
+  equal ranks the lowest id, and the others stay in shadow until a unit
+  equals its unit or a naming puts one of them first. In a set of three
+  or more a unit that differs from that of one peer alone diverges none of
+  them, so they do not take its state either: started again, one joins
+  from it.
+- If the engine that commits stops meanwhile, the output is dark until a
+  naming its first engine learned in time. A naming without a baseline ends
+  no shadow, and the next follows about 1 s later. Each naming made while
+  nobody commits applies later than the last
+  ([below](#the-rank-order)).
+
+A naming can also end the shadow of an engine whose state is wrong. A
+class-3 engine withdrawn when a naming that puts another first applies
+therefore counts its state as possibly wrong too, whatever it withheld:
+it commits by its rank alone, and goes into shadow once a peer commits.
+
+A naming is stamped while no engine is heard committing, and one can
+resume on a unit before it applies, or commit unheard by the leader. The
+class-3 engine named first then stays out, as if it had learned the naming
+late, where it hears that engine commit (`Contact::leaves_naming`): it
+resumes on a unit, or at a later naming.
+
+A class-1 engine carries nothing, so its next tick is right again: it
+withholds the bad tick and commits through on equal digests after it.
+
+A tick the runtime withholds itself, done after its bound or computed
+without its params or the denormal mode, is not handed to the fence. The
+next tick that is names the end of the newest bad tick before it, and an
+engine that never decided that one counts it as withheld.
+
+The comparison needs a hash. A class-3 function whose outputs are all L2
+leaves shadow [unverified](joins.md#shadow), so its engine can then commit
+from a wrong state.
+
+Two cases are not covered, and a class-3 set can still commit a tick with
+two contents in them:
+
+- an engine withheld a good tick for another cause, such as lateness, while
+  a peer committed it from a bad read;
+- a naming resumes the engine it puts first unverified, also from shadow
+  over a bad tick. A peer withdrawn for any cause is in doubt then, but
+  one that learns the naming late, or that withdraws only after it
+  applied, can commit through beside it on equal digests. So can one that
+  resumes on a unit at the same instant, that the engine named first does
+  not hear, or whose reports trail the tick, as with ticks of 1 ms, commit
+  beside it. That lasts until a unit is compared.
+
 ## Evidence
 
 A held tick commits through once every other engine voter of each set
@@ -72,7 +156,9 @@ evidence: also one that left and may have committed the tick before. A
 voter gives evidence when it:
 
 - withheld the tick;
-- holds the tick at a lower rank;
+- holds the tick at a lower rank, or, for an engine whose state is
+  [in doubt](#bad-ticks-and-carried-state), at the same rank under a
+  higher id;
 - holds or committed it with an equal digest;
 - is silent: a majority of every such set, this voter included, held it
   silent in reports sent at or after the tick's due time, and none of
@@ -144,7 +230,8 @@ the fields.
 A withheld tick withdraws the replica from that tick's start on, on
 every output. So does a commit through that counted this replica's
 silence, which it also withholds. Withdrawn, a replica commits only
-through on evidence. It resumes after a whole
+through on evidence, and after a [bad tick](#bad-ticks-and-carried-state)
+a class-3 one only by its rank. It resumes after a whole
 [unit](verification.md#unit-hashes) that started past
 its last withheld tick hashes equal to every peer that committed it
 ([verification](verification.md)), or where a committed rank order
@@ -181,8 +268,12 @@ first:     none named yet: a committing replica that reports a key,
            with none heard committing and no other named: the
            baseline, named again unchanged, since only a naming newer
            than its withdrawal resumes a voter; one diverged or gone
-           is never named again
-apply at:  the floor the entry is stamped at
+           is never named again; from the third naming in a row that
+           nobody commits after, any other candidate, on base or not
+apply at:  the floor the entry is stamped at; for each further naming in
+           a row made while no engine heard commits, 1, 3, then 7 leads
+           past it, so an engine slow to learn one learns the next in
+           time; never before a naming logged earlier
 P:         per output, the first switch point at or after the apply
            point
 start:     the end of the first whole unit from P on every output,

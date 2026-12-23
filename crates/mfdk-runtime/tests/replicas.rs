@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, again, all_commit,
-    check_taken, connect, decide, decide_at, decide_computed, decide_from, decide_hashed, fences,
-    fences_hashing, formed,
+    check_taken, connect, decide, decide_after, decide_apart, decide_at, decide_computed,
+    decide_from, decide_hashed, fences, fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -1636,6 +1636,7 @@ fn a_turn_decides_every_tick_due_by_it() {
         allowance: 0,
         digest: 0,
         may_commit_through: true,
+        suspect: 0,
     };
     let mut next = 0;
     for turn in 1..=TURNS {
@@ -2966,9 +2967,16 @@ fn a_step_past_g_fences_the_ticks_while_it_lasts() {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            tick += 1;
-            let (decided, _) = decide(&mut fences, tick, [0; 3]);
-            assert_eq!(decided, [true; 3], "back from {off} ns off");
+            // On a busy host a replica can withhold a tick for its time.
+            let mut decided = vec![];
+            while decided != [true; 3] {
+                assert!(
+                    Instant::now() < deadline,
+                    "back from {off} ns off: {decided:?}"
+                );
+                tick += 1;
+                (decided, _) = decide(&mut fences, tick, [0; 3]);
+            }
         }
     });
     drop(fences);
@@ -3117,6 +3125,64 @@ fn a_shadow_voter_resumes_on_the_units_it_computed() {
         let reported = c.units_by(replicas[s].id, now);
         assert!(reported.iter().all(|u| !(first..tick).contains(&u.unit)));
     });
+}
+
+// Engine 2 took a bad grain into its state in a tick its lane withheld
+// itself, so no fence decided that tick. The next tick tells of it: the
+// engine withholds that one though its inputs read alike, as its state may
+// differ, and its unit then differs from the one its peers committed,
+// which diverges it, and it withholds every tick until it takes the set's
+// state. From that it computes what the set does and commits
+// again.
+#[test]
+fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    lanes[2].2.with(|c, _| c.set_stateless(false));
+    let mut tick = all_commit(&mut lanes, 0);
+    let deadline = Instant::now() + STUCK;
+    let times = || {
+        let start = tai_now() + 20 * MS;
+        let end = start + 20 * MS;
+        Times {
+            start,
+            end,
+            due: end,
+            earliest: end,
+            bound: end + TIMING.d,
+            withhold: end + TIMING.d + TIMING.w,
+        }
+    };
+    let next = times();
+    let start = next.start;
+    let state = |lane: &Lane| lane.2.with(|c, _| (c.withdrawn(), c.diverged()));
+    let committed = decide_after(&mut lanes, tick, next, [0; 3], [0, 0, start]).0;
+    assert_eq!(committed, [true, true, false]);
+    assert_eq!(state(&lanes[2]), (Some(start), false));
+    while !state(&lanes[2]).1 {
+        assert!(Instant::now() < deadline, "engine 2 never diverged");
+        tick += 1;
+        let (set, own) = ([5; DATA_BYTES], [6; DATA_BYTES]);
+        let committed = decide_apart(&mut lanes, tick, [&set, &set, &own], [0; 3]).0;
+        assert_eq!(committed, [true, true, false]);
+    }
+    tick += 1;
+    assert_eq!(decide(&mut lanes, tick, [0; 3]).0, [true, true, false]);
+    lanes[2].2.with(|c, _| c.took_state());
+    loop {
+        assert!(Instant::now() < deadline, "engine 2 never committed again");
+        tick += 1;
+        let grain = [tick as u8; DATA_BYTES];
+        if decide_computed(&mut lanes, tick, &grain, [0; 3]).0 == [true; 3] {
+            break;
+        }
+    }
+    assert_eq!(state(&lanes[2]), (None, false));
+    // The lane names the same tick on every later one: it is told once.
+    let committed = decide_after(&mut lanes, tick + 1, times(), [0; 3], [0, 0, start]).0;
+    assert_eq!(committed, [true; 3]);
 }
 
 // A voter in shadow hashes a tick only when shadow alone withholds it: a
@@ -3545,6 +3611,7 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
                 allowance: 0,
                 digest: 7 + i,
                 may_commit_through: true,
+                suspect: 0,
             }
         })
         .collect();

@@ -265,7 +265,8 @@ sequenceDiagram
   indices the tick thread reads for that tick: shifted back by the
   content offset `d`. A read whose index aged out of the ring, or whose
   slot holds a later index, ends the attempt as `replay_too_slow` at
-  once. The reads of the first tick, `k0 + 1 - d`, are checked so before
+  once, and so does a grain that
+  [went bad while `process` used it](mxl-io.md#input-state-and-source). The reads of the first tick, `k0 + 1 - d`, are checked so before
   the copy advances, so a core that arrived too late fails before any
   work. Any other failed read follows the tick thread's rule: an index
   not there yet is waited for until the tick is due, then the input's
@@ -483,7 +484,11 @@ For each output, comparison starts with units begun at or after its
 first tick reported in shadow. A matching whole unit can end shadow,
 as can a rank order learned in time that names the replica first
 (`Contact::set_shadow`). A page begun before shadow contains samples
-the joiner did not compute, so it cannot decide. The replica
+the joiner did not compute, so it cannot decide. This comparison is
+what catches a joiner whose replay computed from wrong audio: while its
+units differ from the committed ones it stays in shadow or diverges, but
+a wrong state no compared unit shows, a rank order that names it first,
+or a function with L2 outputs alone lets it commit unnoticed. The replica
 decides each tick in shadow as it comes due, before the peers that
 commit it have reported it, so the contact thread compares the unit
 again as each of their reports arrives (`Contact::await_unit`); it

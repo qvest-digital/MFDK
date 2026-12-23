@@ -195,6 +195,7 @@ fn compute<P, M: IndexMath>(
     } else {
         lane.place()
     };
+    let suspect = lane.suspect;
     let withheld = |reason| Pending {
         tick,
         times,
@@ -202,6 +203,7 @@ fn compute<P, M: IndexMath>(
         withheld: Some(reason),
         digest: 0,
         done: now,
+        suspect,
     };
     match lane.params.take(tick) {
         Take::Uncovered => {
@@ -233,9 +235,10 @@ fn compute<P, M: IndexMath>(
     lane.next = tick + 1;
     if unprepared {
         lane.unprepared = None;
+        lane.outlived(tick, outcome, mode, clock);
         return Ok(true);
     }
-    let digest = lane.digest(tick);
+    let (digest, outcome) = lane.digest(tick, outcome, mode, clock);
     let replicated = lane.schedule.profile() == Profile::Replicated;
     let done = clock.now();
     lane.ran(tick, &times, now, done);
@@ -246,6 +249,7 @@ fn compute<P, M: IndexMath>(
         withheld: (replicated && !mode).then_some(Reason::Fpenv),
         digest,
         done,
+        suspect,
     });
     Ok(true)
 }

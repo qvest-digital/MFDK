@@ -33,7 +33,8 @@
 //! where it is one: it takes the state, the commands applied and those
 //! still pending, and its contact core settles every entry the snapshot
 //! covers. It decides no tick while it installs, then resumes in shadow at
-//! that engine's next tick. Every engine hashes its state at each tick as
+//! that engine's next tick, and withholds each one before the boundary the
+//! state it took was reduced through. Every engine hashes its state at each tick as
 //! a whole unit, so the installed voter ends shadow on the first unit
 //! equal to the committers'.
 //!
@@ -383,6 +384,20 @@ impl Case {
         Harness.time_of(self.rate, self.index(i))
     }
 
+    /// The digest voter `v` holds tick `i` with. `grain`, the last grain it
+    /// read before, becomes the one it holds at `i`.
+    fn digest(&self, v: usize, i: u64, grain: &mut Option<u64>) -> u64 {
+        if let Some(o) = &self.outage {
+            let late = i + 1 == o.from && !o.reached.contains(&v);
+            if late || (o.from..o.until).contains(&i) {
+                return mix(1, grain.map_or(0, |g| g + 1));
+            }
+            *grain = Some(i);
+        }
+        let missed = |o: &Input| o.missed.contains(&(v, i));
+        u64::from(self.input.as_ref().is_some_and(missed))
+    }
+
     fn block(&self) -> Option<u64> {
         self.input.as_ref().and_then(|i| i.block)
     }
@@ -550,6 +565,8 @@ struct Voter {
     /// the commands taken, hashed in order.
     next_read: u64,
     state: u64,
+    /// The boundary the state installed last was reduced through.
+    loaded_at: u64,
     /// The state each tick was read with, until it is decided.
     reads: BTreeMap<u64, u64>,
     /// Every entry it held unresolved.
@@ -706,8 +723,14 @@ impl Sim<'_> {
         let log: Vec<_> = (donor.log.range(..=last.index))
             .map(|(&i, e)| (i, e.clone()))
             .collect();
-        let (snapshot, reads) = (donor.commands.encode(), donor.reads.clone());
-        let (next_tick, next_read) = (donor.next_tick, donor.next_read);
+        // The state is the one at the donor's last boundary, whose tick is
+        // read from it. What the donor held for that tick can be older: read
+        // before an install of its own.
+        let next_read = donor.next_read.saturating_sub(1);
+        let reads: Vec<_> = (donor.reads.range(..next_read))
+            .map(|(&i, &read)| (i, read))
+            .collect();
+        let (snapshot, next_tick) = (donor.commands.encode(), donor.next_tick);
         let (state, fed) = (donor.state, donor.fed);
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
@@ -720,6 +743,7 @@ impl Sim<'_> {
             voter.reads.entry(i).or_insert(read);
         }
         (voter.state, voter.next_read) = (state, next_read);
+        voter.loaded_at = voter.commands.product().0;
         voter.fed = fed;
         voter.hashed.clear();
         voter.next_tick = next_tick;
@@ -1580,14 +1604,8 @@ impl Sim<'_> {
                 None if case.class3.is_some() => signal,
                 None => state,
             };
-            let mut digest = u64::from(missed);
-            if let Some(o) = &case.outage {
-                let late = i + 1 == o.from && !o.reached.contains(&v);
-                if late || (o.from..o.until).contains(&i) {
-                    digest = mix(1, voter.grain.map_or(0, |g| g + 1));
-                } else {
-                    voter.grain = Some(i);
-                }
+            let digest = case.digest(v, i, &mut voter.grain);
+            if case.outage.is_some() {
                 content = mix(content, voter.grain.map_or(0, |g| g + 1));
             }
             let absolute = case.index(i);
@@ -1597,6 +1615,10 @@ impl Sim<'_> {
                 voter.contact.record_unit(unit(absolute, content));
             }
             let completed = case.completes(i);
+            let rank = |contact: &Contact, start| match case.outage {
+                Some(_) => v as u8,
+                None => contact.rank(start),
+            };
             let computed = Computed {
                 tick: Tick {
                     output: 0,
@@ -1608,11 +1630,9 @@ impl Sim<'_> {
                 k: 0,
                 digest,
                 may_commit_through: true,
-                rank: match case.outage {
-                    Some(_) => v as u8,
-                    None => voter.contact.rank(start),
-                },
-                halted: false,
+                rank: rank(&voter.contact, start),
+                // As the runtime's reducer: the state installed is past it.
+                halted: start < voter.loaded_at,
                 diverged: voter.commands.diverged(),
                 clock_verified: if case.verify_clocks {
                     voter.contact.clock_verified(now)
@@ -1626,13 +1646,13 @@ impl Sim<'_> {
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
                 // As the runtime's decider does with the ticks it was handed.
+                let mut grain = voter.grain;
                 for j in voter.reads.range(i + 1..).map(|(&j, _)| j) {
                     let (start, end) = (case.start(j), case.start(j + 1));
                     let due = end + voter.contact.timing(start).m;
                     if now < due + case.compute {
                         break;
                     }
-                    let missed = |o: &Input| o.missed.contains(&(v, j));
                     let switch = splice(case).switch_at(case.index(j));
                     let later = Computed {
                         tick: Tick {
@@ -1642,8 +1662,9 @@ impl Sim<'_> {
                             due,
                             ..computed.tick
                         },
-                        digest: u64::from(case.input.as_ref().is_some_and(missed)),
-                        rank: voter.contact.rank(start),
+                        digest: case.digest(v, j, &mut grain),
+                        rank: rank(&voter.contact, start),
+                        halted: start < voter.loaded_at,
                         unit: None,
                         boundary: Harness.time_of(case.rate, switch),
                         ..computed
@@ -1788,6 +1809,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
     if role == Role::Engine {
         contact.set_identity(KEY, Default::default(), [0; 32]);
         contact.set_built(true, false);
+        contact.set_stateless(case.class3.is_none());
     }
     let g = case.timing.g;
     let offset = case
@@ -1815,6 +1837,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         contradicted: false,
         starting: offset.unsigned_abs() > g,
         installing: 0,
+        loaded_at: 0,
         unit: 0,
         grain: None,
         signal: 0,

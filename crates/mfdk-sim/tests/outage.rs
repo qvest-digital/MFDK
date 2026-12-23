@@ -96,3 +96,24 @@ fn an_engine_that_joins_during_an_outage_commits_once_the_input_is_back() {
         committed(&out, 66..90, &[0, 1, 2], &what);
     }
 }
+
+// Ticks of 1 ms, so several are held while an earlier one waits. An engine
+// reports each with the digest of the grain it repeats, before the tick's own
+// turn: peers that hold another grain do not count it as theirs.
+#[test]
+fn a_tick_held_ahead_in_an_outage_is_reported_with_its_grain() {
+    for seed in 0..8 {
+        for reached in [&[0][..], &[2], &[1, 2]] {
+            for len in 1..4 {
+                let mut case = stopped(seed, reached);
+                case.rate = mfdk_time::Rate::new(1_000, 1).unwrap();
+                case.outage.as_mut().unwrap().from = 200;
+                case.outage.as_mut().unwrap().until = 200 + len;
+                case.run_ms = 400;
+                let out = run(&case);
+                let what = format!("seed {seed}, reached {reached:?}, {len} ticks");
+                assert!(out.conflicts.is_empty(), "{what}: {:?}", out.conflicts);
+            }
+        }
+    }
+}

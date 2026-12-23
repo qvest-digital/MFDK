@@ -1040,9 +1040,12 @@ fn lanes_built_late_everywhere_build_on_the_restamped_record() {
 // every engine did, the leader restamps it again, while an engine may
 // already have started on the first restamp at its next tick. The
 // second restamp moves that lane to its start tick, or diverges it
-// where the lane started. A diverged engine leaves to resync, is
-// started again as its StatefulSet would, and its fresh incarnation
-// joins: every engine then writes the same grains. An attempt a stall
+// where the lane started. A diverged engine beside one that commits
+// leaves to resync, is started again as its StatefulSet would, and its
+// fresh incarnation joins. While none commits, as before the others'
+// lanes start, it rebuilds in place and commits again without an exit
+// (docs/concepts/replication.md, restart empty). Either way every
+// engine then writes the same grains. An attempt a stall
 // of the host spoiled, an engine ended past its catch-up budget, proves
 // nothing: the test logs it and tries again on a new set, three
 // attempts at most.
@@ -1073,8 +1076,9 @@ const SLOW_MS: u64 = 1500;
 
 /// Asserts that every engine of `set`, its lane built late, ends on the
 /// latest record or diverged, each lane starting at or after its record's
-/// start tick, and that, once each diverged engine resynced and joined
-/// again, the lanes write the same grains from the start that came last.
+/// start tick, and that, once each diverged engine resynced or rebuilt in
+/// place and commits again, the lanes write the same grains from the start
+/// that came last.
 /// Err where an engine exited past its catch-up budget.
 fn on_the_restamped_record(set: &Set, engines: &mut Engines) -> Result<(), String> {
     let mut paths = Vec::new();
@@ -1102,7 +1106,9 @@ fn on_the_restamped_record(set: &Set, engines: &mut Engines) -> Result<(), Strin
 
 /// Starts each engine of `diverged` again once it exits to resync, as its
 /// StatefulSet would, and waits until its fresh incarnation joined: each
-/// one's ordinal and the tick its lane then starts from. Resyncs pass the
+/// one's ordinal and the tick its lane then starts from. One that rebuilt
+/// in place keeps its lane, so it is waited for until it resumes and is
+/// left out. Resyncs pass the
 /// departure gate one at a time, each once the engine before joined
 /// again, so every diverged engine is tended at once. Err where an engine
 /// exited past its catch-up budget.
@@ -1113,7 +1119,7 @@ fn resynced(
 ) -> Result<Vec<(usize, u64)>, String> {
     let deadline = Instant::now() + STUCK;
     let mut said = vec![String::new(); 3];
-    let mut left = diverged.to_vec();
+    let (mut left, mut rebuilt) = (diverged.to_vec(), Vec::new());
     while !left.is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -1130,6 +1136,10 @@ fn resynced(
             };
             now.iter().for_each(|l| said[k] += &format!("{l}\n"));
             let Some(status) = status else {
+                if resumed_in_place(&said[k]) {
+                    left.retain(|&j| j != k);
+                    rebuilt.push(k);
+                }
                 continue;
             };
             let (code, said) = (status.code(), &said[k]);
@@ -1143,7 +1153,7 @@ fn resynced(
         }
     }
     let mut starts = Vec::new();
-    for &k in diverged {
+    for &k in diverged.iter().filter(|k| !rebuilt.contains(k)) {
         let (child, lines) = &mut engines.0[k];
         match starts_from(lines) {
             Ok((_, _, path)) if path.starts_with(DIVERGED) => panic!("engine {k} diverged again"),
@@ -1152,6 +1162,26 @@ fn resynced(
         }
     }
     Ok(starts)
+}
+
+/// Whether an engine that `said` this since it diverged rebuilt in place
+/// and, by its last word on it, no longer withholds.
+fn resumed_in_place(said: &str) -> bool {
+    let since = said.split_once("mfdk: rebuilt in place: ");
+    let mut states = since.map_or("", |(_, l)| l).lines().rev();
+    states.find(|l| ["mfdk: withdrawn", "mfdk: resumed"].contains(l)) == Some("mfdk: resumed")
+}
+
+// An engine still diverged, or withdrawn since it rebuilt, has not come
+// back.
+#[test]
+fn an_engine_rebuilt_in_place_is_back_once_it_resumed() {
+    let rebuilt = "mfdk: rebuilt in place: no donor commits on its key\n";
+    let said = |after: &str| resumed_in_place(&format!("{rebuilt}{after}"));
+    assert!(said("mfdk: withdrawn\nmfdk: resumed\nmfdk: ready\n"));
+    assert!(!said("mfdk: withdrawn\n"));
+    assert!(!said("mfdk: resumed\nmfdk: withdrawn\n"));
+    assert!(!resumed_in_place("mfdk: withdrawn\nmfdk: resumed\n"));
 }
 
 // One engine whose state takes 1.5 s to construct builds its lane past

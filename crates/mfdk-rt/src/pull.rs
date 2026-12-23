@@ -468,6 +468,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 withheld,
                 digest: 0,
                 done: now,
+                suspect: self.lane.suspect,
             });
             match self.await_params()? {
                 Some(h) => halted = h,
@@ -495,6 +496,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 withheld: withheld.or(Some(Reason::Halted)),
                 digest: 0,
                 done: now,
+                suspect: self.lane.suspect,
             });
             return Ok(());
         }
@@ -517,7 +519,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             unrecorded(tick, &e);
         }
         drop(call);
-        if !(mode && fpenv::is_set()) && lane.schedule.profile() == Profile::Replicated {
+        let mode = mode && fpenv::is_set();
+        if !mode && lane.schedule.profile() == Profile::Replicated {
             withheld = withheld.or(Some(Reason::Fpenv));
         }
         let mut pending = Pending {
@@ -527,6 +530,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             withheld,
             digest: 0,
             done: self.clock.now(),
+            suspect: lane.suspect,
         };
         let result = match result {
             Ok(outcome) => {
@@ -534,8 +538,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 if pending.withheld != Some(Reason::Preparation) {
                     lane.ran(tick, &times, now, pending.done);
                 }
-                pending.outcome = outcome;
-                pending.digest = lane.digest(tick);
+                (pending.digest, pending.outcome) = lane.digest(tick, outcome, mode, self.clock);
                 Ok(())
             }
             Err(_) => {
@@ -649,6 +652,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 withheld: Some(Reason::Late),
                 digest: 0,
                 done: self.clock.now(),
+                suspect: lane.suspect,
             });
         }
         // Rendered into the hold rings, withheld or never run: the clock
