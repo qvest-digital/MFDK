@@ -1184,6 +1184,17 @@ impl Contact {
     /// leader on its own still stamps, and, once it built its state, while
     /// no other that built its own does, so that the leader stamps past what
     /// the only full state processed while an engine joins.
+    ///
+    /// While this voter's own counts, E is at least `now - M`, where a tick
+    /// that is due now ends: the newest processed end is up to a tick old,
+    /// and a command stamped from it would have that much less time to
+    /// reach every engine. M is the one in force now, so [`largest_from`]
+    /// counts it from E on and a floor of E and the least lead stays
+    /// `c + w + 2g` past `now`, whatever changes of timing lie between. A set
+    /// halted by a fault keeps its processed ends: E runs one lead cap past
+    /// them, no further, for a timeline holds what E passed.
+    ///
+    /// [`largest_from`]: Contact::largest_from
     pub fn estimate(&self, now: u64) -> Option<u64> {
         let peers = self
             .peers
@@ -1196,7 +1207,12 @@ impl Contact {
         let alone = peers.clone().all(|(_, built)| self.own.built && !built);
         let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
         let own = self.own.processed.filter(|_| counted || alone);
-        peers.map(|(end, _)| end).max().max(own)
+        let e = peers.map(|(end, _)| end).max().max(own)?;
+        if !counted && !alone {
+            return Some(e);
+        }
+        let t = self.timing(now);
+        Some(e.max(now.saturating_sub(t.m).min(e.saturating_add(t.cap))))
     }
 
     /// Whether every counted engine, this voter included, processed past

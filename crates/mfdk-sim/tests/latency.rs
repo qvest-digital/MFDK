@@ -1,0 +1,102 @@
+//! From the moment the leader accepts an immediate command to the first
+//! commit of a tick that shows it, and the ticks a contact stall costs,
+//! with every command stamped through the leader's own write path.
+
+use mfdk_replica::observe::{Requirement, derive};
+use mfdk_sim::{Case, MS, Outcome, Part, Rng, Stall, run};
+use mfdk_time::Rate;
+
+/// How long after its due time a tick is computed, at most.
+const COMPUTE: u64 = 2 * MS;
+
+/// Five seconds with a press every 20 to 80 ms, the clocks within 1 ms.
+fn case(seed: u64, rate: (i64, i64), voters: usize, m: u64) -> Case {
+    let mut r = Rng::new(seed ^ 0x1a7);
+    let mut c = Case::new(seed);
+    c.voters = voters;
+    c.rate = Rate::new(rate.0, rate.1).unwrap();
+    let need = Requirement {
+        w: 8 * MS,
+        g: 6 * MS,
+        m,
+    };
+    // Ticks of 1 ms are audio blocks, whose hold is not cut to a tick.
+    c.timing = derive(need, c.tau(), rate.0 != 1_000).unwrap();
+    c.compute = (c.tau() / 2).min(COMPUTE);
+    c.offsets = (0..voters)
+        .map(|_| r.range(0, 2 * MS) as i64 - MS as i64)
+        .collect();
+    c.every = 1_000_000 * MS;
+    c.run_ms = 5_000;
+    let mut at = 200 * MS;
+    while at < 4_500 * MS {
+        c.presses.push(at);
+        at += r.range(20 * MS, 80 * MS);
+    }
+    c
+}
+
+/// The share of engine ticks from 0.2 to 4.8 s that were not committed.
+fn withheld(c: &Case, o: &Outcome) -> f64 {
+    let ticks = 200 * MS / c.tau()..4_800 * MS / c.tau();
+    let all = (ticks.end - ticks.start) * c.voters as u64;
+    let by = |i: u64| o.committers.get(&i).map_or(0, |v| v.len());
+    1. - ticks.map(by).sum::<usize>() as f64 / all as f64
+}
+
+// A press waits for the lead from the end of the tick due now, half a tick
+// on average and one at most for the grid, and one tick for the tick that
+// shows it to end; that tick commits M and its compute time later.
+#[test]
+fn a_command_shows_within_the_least_lead_and_two_ticks() {
+    for rate in [(25, 1), (50, 1), (60_000, 1_001), (1_000, 1)] {
+        for voters in [3, 5] {
+            let mut took = vec![];
+            let (mut bound, mut half) = (0, 0);
+            for seed in 0..4 {
+                let c = case(seed, rate, voters, 55_200_000);
+                let o = run(&c);
+                assert!(o.conflicts.is_empty(), "{rate:?}/{voters}/{seed}");
+                took.extend(o.pressed.iter().map(|p| p.expect("shown")));
+                // The lead is whole ticks.
+                let lead = c.timing.lead_min().div_ceil(c.tau()) * c.tau();
+                bound = lead + 2 * c.tau() + COMPUTE + MS;
+                half = c.tau() / 2;
+            }
+            took.sort_unstable();
+            let median = took[took.len() / 2];
+            let p99 = took[took.len() * 99 / 100];
+            println!("{rate:?}/{voters}: {median} {p99}, bound {bound}");
+            assert!(median <= bound - half, "{rate:?}/{voters}: {median}");
+            assert!(p99 <= bound, "{rate:?}/{voters}: {p99}");
+        }
+    }
+}
+
+// The contact thread of one engine stops for 20 or 30 ms four times. A
+// command that reached the others late would hold them, and then the
+// engine that missed it, unresolved for long after the stall.
+#[test]
+fn a_short_contact_stall_costs_few_ticks() {
+    for voters in [3, 5] {
+        for len in [20 * MS, 30 * MS] {
+            let mut lost = 0.;
+            for seed in 0..8 {
+                let mut c = case(seed, (50, 1), voters, 55_200_000);
+                for k in 0..4 {
+                    c.stalls.push(Stall {
+                        voter: 1,
+                        part: Part::Contact,
+                        at_ms: 500 + 1_000 * k + 25 * seed,
+                        len,
+                    });
+                }
+                let o = run(&c);
+                assert!(o.conflicts.is_empty(), "{voters}/{len}/{seed}");
+                lost += withheld(&c, &o) / 8.;
+            }
+            println!("{voters}/{len}: {:.3} %", 100. * lost);
+            assert!(lost < 0.005, "{voters}/{len}: {lost}");
+        }
+    }
+}

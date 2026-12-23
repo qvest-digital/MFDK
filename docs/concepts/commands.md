@@ -89,12 +89,18 @@ index math.
 E  most advanced processed end of the counted engines, the leader included,
    whose clock is verified and not judged out, aged on the leader's clock;
    the leader's own too while there is none, or once it built its state
-   while none of them has
+   while none of them has;
+   while the leader's own counts, at least its clock less M, but at most
+   one lead cap past that processed end
 P  = max(E on the grid + lead, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
      or the requested instant, on the grid, when it is not earlier
 ```
 
+- M is the margin in force. A tick that is due now ends M ago, so E does
+  not age by up to a tick between two processed ends, and a command has
+  the whole lead to reach every engine. The cap holds E near the processed
+  ends of a set halted by a fault, since a timeline keeps what E passed.
 - P only grows, across leaders too: a new leader whose E is behind
   stamps at the highest floor it knows.
 - A leader whose clock is ahead by more than the lead allows gets the
