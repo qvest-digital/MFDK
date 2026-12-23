@@ -152,6 +152,9 @@ mod loom_tests {
                     tx.write(n, |_| n);
                 }
             });
+            // Without it loom runs this read before the writer starts, and
+            // in no other order.
+            loom::thread::yield_now();
             let first = rx.take();
             if let Some((n, words)) = &first {
                 assert_eq!(*words, [*n, *n]);
