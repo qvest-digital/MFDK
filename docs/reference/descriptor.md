@@ -166,9 +166,9 @@ impl Component for TcGen {
 The top level holds `format` (`mfdk-descriptor/v1`), `function` (name and
 compute version), `parameters` (the author's fields), `types` (the named
 struct types the state and parameters use), `components` (one), and the
-function-level keys: `nmos`, `auth`, `image`, `platforms`, `secrets`,
+function-level keys: `nmos`, `image`, `platforms`, `secrets`,
 `metrics`, `logEvents`, `telemetry` and `extensions`, and when declared
-`cpuBaseline`, `targets`, `ui`, `clock`, `referenceEssence` and
+`cpuBaseline`, `ui`, `clock`, `referenceEssence` and
 `seriesBudget`. A struct
 type that derives `State` is written once in `types` and referenced as
 `{"ref": "<name>"}`; one name for two different types is refused.
@@ -188,7 +188,6 @@ two files.
 | state signalMaxBytes | none: an `unbounded` component declares it |
 | domain block, depth | 1, 1 |
 | domain execution | `soft-rt-pull` for a tick of 10 ms or more, else `hard-rt` |
-| domain paramsPool maxBytes | 16777216 |
 | domain ahead | none: the domain writes no earlier than the clock |
 | rt | `capabilities` with a `hard-rt` domain, else `none`; `require: none`, `strict: false` |
 | input and output `group`, `role` | omitted, see [port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities) |
@@ -197,7 +196,6 @@ two files.
 | L3 video output verify | `sampled` |
 | data or event output maxBytes | 4096 |
 | nmos | IS-04, IS-05 and IS-12 off; no `workers`, see [IS-12](../concepts/nmos.md#is-12-device-model) |
-| auth roles | viewer, operator, admin |
 | platforms | linux/amd64, linux/arm64 |
 | telemetry maxHz | 25 |
 | image flavour | `base` |

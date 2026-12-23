@@ -1779,18 +1779,6 @@ fn an_exchange_across_a_backward_step_counts_on_neither_side() {
     assert_eq!(cs[0].clock_offset(2), None);
 }
 
-// However close its clock reads, a peer at another kernel TAI offset
-// is not within g.
-#[test]
-fn a_peer_at_another_tai_offset_is_not_within_g() {
-    let mut cs = mesh(2);
-    cs[1].set_tai_offset(37);
-    skewed(&mut cs, &[0, 0], START, START + 10 * PERIOD, 100_000);
-    assert!(!cs[0].clock_verified(START + 10 * PERIOD));
-    cs[0].set_tai_offset(37);
-    assert!(cs[0].clock_verified(START + 10 * PERIOD));
-}
-
 #[test]
 fn e_counts_only_engines_whose_clock_is_verified() {
     let mut cs = mesh(3);

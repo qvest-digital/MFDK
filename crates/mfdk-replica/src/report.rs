@@ -86,8 +86,6 @@ pub struct Report {
     /// stopped keeping them. The addressee withholds until its log holds
     /// this entry.
     pub unlisted_through: Option<LogId<NodeId>>,
-    /// The leader's estimate E of the most advanced processed end, in ns.
-    pub estimate: Option<u64>,
     /// The highest stamping floor P the sender has seen, in ns.
     pub floor: Option<u64>,
     pub slack: Vec<Slack, SLACK>,
@@ -338,8 +336,6 @@ pub struct Own {
     /// The start of the first tick from which this engine is withdrawn:
     /// it commits only through on evidence.
     pub withdrawn: Option<u64>,
-    /// The kernel's TAI offset on the sender's node, in whole seconds.
-    pub tai_offset_s: i32,
     /// When the sender's clock last stepped, on its clock after the step.
     /// A peer drops its exchanges with the sender from before it.
     pub stepped_at: Option<u64>,
@@ -441,7 +437,6 @@ pub(crate) fn full() -> Report {
         processed: Some(u64::MAX),
         build_ns: Some(u64::MAX),
         withdrawn: Some(u64::MAX),
-        tai_offset_s: i32::MIN,
         stepped_at: Some(u64::MAX),
         clock_verified: true,
         required_g: Some(u64::MAX),
@@ -485,7 +480,6 @@ pub(crate) fn full() -> Report {
         },
         unlisted_min: Some(u64::MAX),
         unlisted_through: Some(id(2)),
-        estimate: Some(u64::MAX),
         floor: Some(u64::MAX),
         own,
         revision: Some(u64::MAX),
@@ -605,7 +599,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_861, 451));
+        assert_eq!((len, MAX_REPORT - len), (12_780, 532));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

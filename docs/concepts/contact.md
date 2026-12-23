@@ -76,7 +76,7 @@ round trip and not of the period lateness.
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w, and whether each changes the timing: at most 64, lowest apply point first |
 | `unlisted_min` | the lowest apply point left out of a full listing |
 | `unlisted_through` | the last entry up to which the sender cannot list every one above the addressee's commit index |
-| `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
+| `floor` | the highest stamping floor the sender has seen |
 | `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender's log committed it |
 | `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time, and the start of its withdrawal |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |

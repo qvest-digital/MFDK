@@ -27,8 +27,9 @@ Each report and its echo give four timestamps: the report's send time,
 its arrival, the echo's send time and the echo's arrival. A voter keeps
 the last 64 such exchanges per peer and takes the offset from the one of
 lowest round trip. A peer counts as within g when that offset plus its
-one-way delay, half the round trip, is at most g, and its node holds the
-same kernel TAI offset.
+one-way delay, half the round trip, is at most g. What is compared is
+the TAI clock itself, so a node whose kernel holds another TAI offset
+shows here as one whole seconds away.
 
 A voter's clock is verified while, in every set of its configuration, a
 majority, itself included, is within g of it among the voters it does

@@ -83,9 +83,9 @@ declares one that changes no content.
 ## Devices
 
 `Device::new(resource, count)` declares `count` of the node resource
-`resource`, which the chart carries, with an optional `memory_mib` and a
-backend: an accelerator's kind and arch, or a bitstream's digest. The
-backend enters the compatibility key.
+`resource`, which the chart carries, with an optional backend: an
+accelerator's kind and arch, or a bitstream's digest. The backend enters
+the compatibility key.
 
 A device fault during a tick is local to the replica that sees it:
 `process` returns `Outcome::Suspect(reason)`. A device missing at start

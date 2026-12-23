@@ -451,7 +451,6 @@ pub struct Contact {
     /// stores one until it or an engine peer it hears reports itself
     /// built at or after that start.
     restart: Option<u64>,
-    estimate: Option<u64>,
     slack: Fixed<Slack, SLACK>,
     slack_dropped: u64,
     jitter: Window,
@@ -615,7 +614,6 @@ impl Contact {
             committed: None,
             floor: None,
             restart: None,
-            estimate: None,
             slack: Fixed::new(),
             slack_dropped: 0,
             jitter: Window::new(BUCKET, 0),
@@ -1205,10 +1203,6 @@ impl Contact {
         self.stateless = stateless;
     }
 
-    pub fn set_estimate(&mut self, estimate: Option<u64>) {
-        self.estimate = estimate;
-    }
-
     /// The end of the last tick this engine processed, and its p99.99
     /// build time.
     pub fn set_processed(&mut self, processed: Option<u64>, build_ns: Option<u64>) {
@@ -1678,13 +1672,6 @@ impl Contact {
         }
     }
 
-    /// The kernel's TAI offset on this voter's node, in whole seconds. A
-    /// peer counts towards this voter's clock majority only at the same
-    /// offset.
-    pub fn set_tai_offset(&mut self, seconds: i32) {
-        self.own.tai_offset_s = seconds;
-    }
-
     /// This voter's TAI clock stepped against its monotonic clock at
     /// `now`, on the clock after the step. Every exchange measured so far
     /// is dropped, here and, once the reports carry the step, on every
@@ -1786,14 +1773,10 @@ impl Contact {
 
     /// The offset bound of `peer`'s clock: the lowest round trip
     /// exchange's offset plus its one-way delay. `None` without an
-    /// exchange or at another kernel TAI offset.
+    /// exchange.
     fn clock_bound(&self, peer: &Peer) -> Option<u64> {
-        let same_offset = peer
-            .last
-            .as_ref()
-            .is_some_and(|r| r.own.tai_offset_s == self.own.tai_offset_s);
         let best = peer.exchanges.iter().min_by_key(|x| x.rtt)?;
-        same_offset.then(|| best.offset.unsigned_abs().saturating_add(best.rtt / 2))
+        Some(best.offset.unsigned_abs().saturating_add(best.rtt / 2))
     }
 
     /// The clock guard this engine's descriptor declares, in ns: the g it
@@ -1959,7 +1942,7 @@ impl Contact {
 
     /// Whether this voter's clock lies within g of a majority of every set
     /// of its configuration, itself included: of voters it does not hold
-    /// silent, at its own kernel TAI offset, by [`Contact::clock_offset`].
+    /// silent, by [`Contact::clock_offset`].
     /// A voter produces output only while it is.
     pub fn clock_verified(&self, now: u64) -> bool {
         let within = |v: NodeId| {
@@ -4344,7 +4327,6 @@ impl Contact {
         out.sent_at = now;
         out.committed = self.committed;
         out.config.clone_from(&self.config);
-        out.estimate = self.estimate;
         out.floor = self.floor;
         out.slack.clone_from(&self.slack);
         out.own = self.own;

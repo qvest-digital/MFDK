@@ -40,6 +40,8 @@ static const mfdk_ext_v1 NEXT = {
 };
 
 static mfdk_backend backend = MFDK_BACKEND_ACCELERATOR;
+static uint32_t memory_mib;
+static uint64_t params_pool_max_bytes;
 static mfdk_status next_status;
 
 static mfdk_status describe(void* user, mfdk_describer* d) {
@@ -47,9 +49,10 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
     mfdk_d_function(d, "ext", 1);
     mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
                                          .rate = {50, 1}, .exec = MFDK_EXEC_SOFT_RT_PULL,
-                                         .compute_us = 1000});
+                                         .compute_us = 1000,
+                                         .params_pool_max_bytes = params_pool_max_bytes});
     mfdk_d_device(d, &(mfdk_device_desc){.struct_size = sizeof(mfdk_device_desc),
-                                         .resource = "example.com/gpu", .count = 2, .memory_mib = 512,
+                                         .resource = "example.com/gpu", .count = 2, .memory_mib = memory_mib,
                                          .backend = backend, .kind = "gpu", .arch = "sm_90"});
     next_status = mfdk_d_extension(d, &NEXT);
     mfdk_d_extension(d, &EXT);
@@ -92,7 +95,7 @@ int main(void) {
 
     CHECK(mfdk_describe_json(&fn, buf) == MFDK_OK);
     CHECK(strstr(text(buf), "\"devices\":[{\"backend\":{\"accelerator\":{\"arch\":\"sm_90\","
-                            "\"kind\":\"gpu\"}},\"count\":2,\"memoryMib\":512,"
+                            "\"kind\":\"gpu\"}},\"count\":2,"
                             "\"resource\":\"example.com/gpu\"}]") != NULL);
     CHECK(strstr(text(buf), "\"extensions\":[{\"contentAffecting\":true,\"name\":\"grade\"}]") !=
           NULL);
@@ -101,6 +104,14 @@ int main(void) {
     backend = 9;
     CHECK(mfdk_describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
     CHECK(strstr(text(buf), "no backend 9") != NULL);
+    backend = MFDK_BACKEND_ACCELERATOR;
+    memory_mib = 512;
+    CHECK(mfdk_describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
+    CHECK(strstr(text(buf), "memory_mib is reserved") != NULL);
+    memory_mib = 0;
+    params_pool_max_bytes = 1 << 20;
+    CHECK(mfdk_describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
+    CHECK(strstr(text(buf), "params_pool_max_bytes is reserved") != NULL);
 
     CHECK(mfdk_reg_staging(NULL, alloc, release, NULL) == MFDK_ERR_ARG);
 

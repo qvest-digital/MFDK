@@ -4,7 +4,7 @@
   "title": "mfdk-descriptor/v1",
   "type": "object",
   "required": [
-    "format", "function", "parameters", "types", "components", "nmos", "auth",
+    "format", "function", "parameters", "types", "components", "nmos",
     "image", "platforms", "secrets", "metrics", "logEvents", "telemetry", "extensions"
   ],
   "additionalProperties": false,
@@ -48,19 +48,6 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}
-        }
-      }
-    },
-    "auth": {
-      "type": "object",
-      "required": ["roles"],
-      "additionalProperties": false,
-      "properties": {
-        "roles": {
-          "type": "array",
-          "minItems": 1,
-          "uniqueItems": true,
-          "items": {"enum": ["viewer", "operator", "admin"]}
         }
       }
     },
@@ -167,15 +154,6 @@
           "name": {"$ref": "#/$defs/name"},
           "contentAffecting": {"type": "boolean"}
         }
-      }
-    },
-    "targets": {
-      "type": "object",
-      "required": ["mediaMs", "commandMs"],
-      "additionalProperties": false,
-      "properties": {
-        "mediaMs": {"$ref": "#/$defs/count"},
-        "commandMs": {"$ref": "#/$defs/count"}
       }
     },
     "ui": {
@@ -393,7 +371,7 @@
     },
     "domain": {
       "type": "object",
-      "required": ["rate", "block", "execution", "depth", "computeUs", "paramsPool"],
+      "required": ["rate", "block", "execution", "depth", "computeUs"],
       "additionalProperties": false,
       "properties": {
         "rate": {
@@ -436,12 +414,6 @@
         "execution": {"enum": ["hard-rt", "soft-rt-pull", "control"]},
         "depth": {"enum": [1, 2]},
         "computeUs": {"$ref": "#/$defs/count"},
-        "paramsPool": {
-          "type": "object",
-          "required": ["maxBytes"],
-          "additionalProperties": false,
-          "properties": {"maxBytes": {"type": "integer", "minimum": 1}}
-        },
         "ahead": {
           "type": "object",
           "required": ["maxMs"],
@@ -634,7 +606,6 @@
       "properties": {
         "resource": {"$ref": "#/$defs/name"},
         "count": {"type": "integer", "minimum": 1},
-        "memoryMib": {"type": "integer", "minimum": 1},
         "backend": {
           "type": "object",
           "minProperties": 1,
