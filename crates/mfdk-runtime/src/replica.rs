@@ -1250,7 +1250,7 @@ impl Replica {
                     async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
                 let written = self.runtime.block_on(write);
                 if let Ok(Ok(written)) = written {
-                    leader.written(math, written.log_id.index, &entry, tai_now());
+                    leader.written(written.log_id.index, &entry, tai_now());
                 }
                 true
             });

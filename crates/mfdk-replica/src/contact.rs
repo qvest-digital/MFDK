@@ -1185,12 +1185,15 @@ impl Contact {
     /// no other that built its own does, so that the leader stamps past what
     /// the only full state processed while an engine joins.
     ///
-    /// While this voter's own counts, E is at least `now - M`, where a tick
-    /// that is due now ends: the newest processed end is up to a tick old,
-    /// and a command stamped from it would have that much less time to
-    /// reach every engine. M is the one in force now, so [`largest_from`]
-    /// counts it from E on and a floor of E and the least lead stays
-    /// `c + w + 2g` past `now`, whatever changes of timing lie between. A set
+    /// While this voter's own counts, E is at least `t - M`, where a tick
+    /// that is due at `t` ends, `t` being `now` on the most advanced clock
+    /// of this voter and the counted engines: the newest processed end is up
+    /// to a tick old, and a command stamped from it, or from a clock behind
+    /// an engine's, would have that much less time to reach that engine. Two
+    /// verified clocks lie within 2g of each other, so no more is added. M
+    /// is the one in force at `t`, so [`largest_from`] counts it from E on
+    /// and a floor of E and the least lead stays `c + w + 2g` past `t`,
+    /// whatever changes of timing lie between. A set
     /// halted by a fault keeps its processed ends: E runs one lead cap past
     /// them, no further, for a timeline holds what E passed.
     ///
@@ -1201,16 +1204,19 @@ impl Contact {
             .iter()
             .filter(|p| !self.clock_out.contains(&p.id))
             .filter(|p| !self.silent(p.id, now))
-            .filter_map(|p| Some((p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
-            .filter(|(own, _)| own.role == Role::Engine && own.clock_verified)
-            .filter_map(|(own, age)| Some((own.processed?.saturating_add(age), own.built)));
-        let alone = peers.clone().all(|(_, built)| self.own.built && !built);
+            .filter_map(|p| Some((p.id, p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
+            .filter(|(_, own, _)| own.role == Role::Engine && own.clock_verified)
+            .filter_map(|(id, own, age)| Some((id, own.processed?.saturating_add(age), own.built)));
+        let alone = peers.clone().all(|(.., built)| self.own.built && !built);
         let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
         let own = self.own.processed.filter(|_| counted || alone);
-        let e = peers.map(|(end, _)| end).max().max(own)?;
+        let e = peers.clone().map(|(_, end, _)| end).max().max(own)?;
         if !counted && !alone {
             return Some(e);
         }
+        let offsets = peers.filter_map(|(id, ..)| self.clock_offset(id));
+        let ahead = offsets.map(|(o, _)| o).max().unwrap_or(0).max(0) as u64;
+        let now = now + ahead.min(2 * self.timing(now).g);
         let t = self.timing(now);
         Some(e.max(now.saturating_sub(t.m).min(e.saturating_add(t.cap))))
     }

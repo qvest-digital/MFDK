@@ -1052,7 +1052,7 @@ impl Sim<'_> {
         assert!(turn.refused.is_empty(), "{:?}", turn.refused);
         for e in turn.entries {
             let id = self.append(Some(e.clone()));
-            self.core.written(&Harness, id.index, &e, now);
+            self.core.written(id.index, &e, now);
             self.out.entries += 1;
         }
         self.replicate();

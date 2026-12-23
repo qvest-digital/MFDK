@@ -197,7 +197,7 @@ impl Leader {
     /// An entry so stamped is in time under the values at its apply point
     /// whatever change, committed or not, lies between.
     fn floor(&mut self, math: &impl IndexMath, contact: &Contact, e: u64) -> u64 {
-        self.lead.least(math, contact.largest_from(e).lead_min());
+        self.lead.least(contact.largest_from(e).lead_min());
         self.lead.floor(math, e, contact.floor().unwrap_or(0))
     }
 
@@ -262,9 +262,9 @@ impl Leader {
     ) -> Turn {
         self.enter(term);
         for (from, s) in contact.take_slack() {
-            self.lead.record(math, from, s.log_index, s.slack_ns, now);
+            self.lead.record(from, s.log_index, s.slack_ns, now);
         }
-        self.lead.advance(math, now);
+        self.lead.advance(now);
         let mut turn = Turn::default();
         let Some(e) = contact.estimate(now) else {
             return turn;
@@ -770,7 +770,7 @@ impl Leader {
     ) -> Option<Entry> {
         let e = contact.estimate(now)?;
         let floor = self.floor(math, contact, e);
-        let lead = self.lead.ns(math);
+        let lead = self.lead.ns();
         let current = contact.current(math, splices, lead, now);
         let current = current.as_ref().map(|(named, silent, stalled)| Current {
             named,
@@ -986,11 +986,10 @@ impl Leader {
 
     /// The caller appended `entry` at log index `index`: its commands'
     /// slack counts towards the lead from now on.
-    pub fn written(&mut self, math: &impl IndexMath, index: u64, entry: &Entry, now: u64) {
+    pub fn written(&mut self, index: u64, entry: &Entry, now: u64) {
         if let Body::Commands(commands) = &entry.body {
             for (_, stamp) in commands {
-                self.lead
-                    .stamped(math, index, entry.e_ns, stamp, self.build, now);
+                self.lead.stamped(index, entry.e_ns, stamp, self.build, now);
             }
         }
     }
@@ -1567,7 +1566,7 @@ mod tests {
             }
             now += 100 * MS;
         }
-        let lead = l.lead().ns(&Harness);
+        let lead = l.lead().ns();
         let current = cs[0].current(&Harness, &[video], lead, apply_ns);
         assert_eq!(current.map(|(n, ..)| n.order), Some(order));
         assert_eq!(namings, 1, "named again in flight");
@@ -1623,7 +1622,7 @@ mod tests {
             now += crate::contact::PERIOD;
         }
         let mut l = leader();
-        let lead = l.lead().ns(&Harness);
+        let lead = l.lead().ns();
         let silent = |c: &Contact, now| {
             c.current(&Harness, &[video], lead, now)
                 .is_some_and(|(_, s, _)| s)

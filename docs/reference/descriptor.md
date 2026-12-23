@@ -588,10 +588,10 @@ cargo test -p mfdk-example-gain --locked mfdk_descriptor_is_current -- --show-ou
 ```
 
 ```text
-press-to-commit of domain audio at 48000/1, block 48, singleton: 41.1 ms after a first-arrival upstream (margin 35.2 ms), 61.1 ms after an ordered one (margin 55.2 ms)
-press-to-commit of domain audio at 48000/1, block 48, replicated: 61.1 ms after a first-arrival upstream (margin 35.2 ms), 81.1 ms after an ordered one (margin 55.2 ms)
-press-to-commit of domain audio at 48000/1, block 960, singleton: 62.0 ms after a first-arrival upstream (margin 35.2 ms), 82.0 ms after an ordered one (margin 55.2 ms)
-press-to-commit of domain audio at 48000/1, block 960, replicated: 82.0 ms after a first-arrival upstream (margin 35.2 ms), 102.0 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 48, singleton: 40.3 ms after a first-arrival upstream (margin 35.2 ms), 60.3 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 48, replicated: 60.3 ms after a first-arrival upstream (margin 35.2 ms), 80.3 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 960, singleton: 61.2 ms after a first-arrival upstream (margin 35.2 ms), 81.2 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 960, replicated: 81.2 ms after a first-arrival upstream (margin 35.2 ms), 101.2 ms after an ordered one (margin 55.2 ms)
 ```
 
 There is a line for every rate, for the smallest and the largest block,
@@ -599,7 +599,7 @@ and for each kind of mode the profile offers, `replicated` covering
 lockstep and 2 + W. A domain without outputs has none. The figure is
 `L + tau + K + C`, with the terms of the
 [admission checks](#admission). L is the least lead a command is
-stamped with, `c + w + 2g + M` rounded up to whole ticks: c is 4 ms, g
+stamped with, `c + w + 2g + M`: c is 4 ms, g
 the declared clock guard, 6 ms by default, and M the input margin. A
 singleton has no w and no g. Aligning to the tick grid adds up to one
 tick, and a command with a build lead adds that lead.

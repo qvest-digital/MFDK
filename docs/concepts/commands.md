@@ -90,17 +90,20 @@ E  most advanced processed end of the counted engines, the leader included,
    whose clock is verified and not judged out, aged on the leader's clock;
    the leader's own too while there is none, or once it built its state
    while none of them has;
-   while the leader's own counts, at least its clock less M, but at most
-   one lead cap past that processed end
-P  = max(E on the grid + lead, every floor the log recorded or a voter reported)
+   while the leader's own counts, at least the most advanced clock of
+   those engines less M, but at most one lead cap past that processed end
+P  = max(E + lead, on the grid, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
      or the requested instant, on the grid, when it is not earlier
 ```
 
 - M is the margin in force. A tick that is due now ends M ago, so E does
-  not age by up to a tick between two processed ends, and a command has
-  the whole lead to reach every engine. The cap holds E near the processed
-  ends of a set halted by a fault, since a timeline keeps what E passed.
+  not age by up to a tick between two processed ends. It is due first on
+  the most advanced clock, which the leader measures as it does for the
+  [clock guard](verification.md#the-clock-guard), and counts at most 2g
+  ahead of its own. So a command has the whole lead to reach every engine.
+  The cap holds E near the processed ends of a set halted by a fault,
+  since a timeline keeps what E passed.
 - P only grows, across leaders too: a new leader whose E is behind
   stamps at the highest floor it knows.
 - A leader whose clock is ahead by more than the lead allows gets the
@@ -120,12 +123,14 @@ A  = P + build time of the slowest engine, on the grid
   | an apply point past the request's `expires` | refused `expired` |
 
   A relative request reaches the leader as an absolute one.
-- The lead is whole ticks. It rises at once when the 0.01 % quantile of
-  the slack replicas report falls below 2 ms, and falls by one tick a
-  minute after ten minutes with room. It is capped at 50 ms or one tick
-  over its minimum. While capped, commands take 64 ms more, and the
-  replica whose slack holds the lead there is named. A new term clears
-  the slack history and keeps the lead.
+- E and the lead are in ns, and only P is moved to the grid, so an
+  immediate command waits for the grid once. The lead rises at once when
+  the 0.01 % quantile of the slack replicas report falls below 2 ms, and
+  falls by up to one tick a minute after ten minutes with room. It is
+  capped at the larger of 50 ms and one tick over its minimum. While
+  capped, commands take 64 ms more, and the replica whose slack holds the
+  lead there is named. A new term clears the slack history and keeps the
+  lead.
 
 Stamped envelopes go into one entry (`entry::Batch`). The entry closes
 before the next envelope would take it past 128 KiB, which keeps every
