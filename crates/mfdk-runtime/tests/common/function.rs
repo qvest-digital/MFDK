@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use mfdk::{ApplyCtx, Component, Data, Describe, EntryPoints, Function, Out, Reject};
+use mfdk::{ApplyCtx, Component, Data, Describe, EntryPoints, Function, Out, Reject, Topic};
 use mfdk_describe::codec;
 use mfdk_describe::declare::Commands as _;
 use mfdk_replica::entry::{
@@ -16,6 +16,8 @@ use mfdk_replica::timeline::Commands;
 use openraft::{CommittedLeaderId, LogId};
 
 const OUT: Out<Data> = Out::new("out");
+/// What `process` publishes at each tick.
+pub const METERS: Topic<[f32; 2]> = Topic::new("meters");
 /// The digest every command of [`Counter`] is enabled under.
 pub const DIGEST: [u8; 32] = [9; 32];
 
@@ -165,7 +167,8 @@ impl Component for Counter {
         s.value
     }
 
-    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &u64) -> mfdk::Outcome {
+    fn process(&mut self, t: &mut mfdk::Tick<'_>, _: &u64) -> mfdk::Outcome {
+        t.telemetry(METERS).publish(&[0.5, 0.25]);
         mfdk::Outcome::Write
     }
 }

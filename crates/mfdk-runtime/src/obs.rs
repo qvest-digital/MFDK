@@ -2487,7 +2487,9 @@ mod tests {
         };
         o.sample(sample);
         o.sample(sample);
-        let newest = VALUES as u64 + 3;
+        let newest = 2 * VALUES as u64 + 7;
+        (VALUES as u64 + 4..=newest).for_each(at);
+        o.sample(sample);
         assert_eq!(
             *level.borrow_and_update(),
             taken(json!([newest as f32, 0.5]), newest)
@@ -2495,7 +2497,7 @@ mod tests {
         r.publish("other", 0, LEVEL, &|_| 0);
         r.publish("level", 0, f32::TYPE, &|_| 0);
         let text = o.registry.render();
-        assert_eq!(value(&text, "mfdk_telemetry_dropped_total"), 8.0);
+        assert_eq!(value(&text, "mfdk_telemetry_dropped_total"), 12.0);
         assert_eq!(value(&text, "mfdk_function_records_dropped_total"), 2.0);
     }
 }

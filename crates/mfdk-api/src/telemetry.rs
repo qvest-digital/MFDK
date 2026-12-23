@@ -150,6 +150,23 @@ mod tests {
         assert_eq!(pace.due(), None, "no more than the most it can hold");
     }
 
+    // A stream sends a topic at the rate the descriptor declares for it.
+    #[tokio::test]
+    async fn a_topic_s_period_is_that_of_its_declared_rate() {
+        let descriptor = include_str!("../../../examples/timecode/mfdk.descriptor.json");
+        let mut descriptor: Value = serde_json::from_str(descriptor).unwrap();
+        descriptor["telemetry"] = serde_json::json!({
+            "slow": {"type": "f32", "maxHz": 5},
+            "fast": {"type": "f32", "maxHz": 50},
+        });
+        let off = std::sync::Arc::new(crate::Off);
+        let api = Api::new(&descriptor, "tcgen", "sha256:00", off).unwrap();
+        let period = |topic| Feed::new(&api, topic).map(|f| f.pace.period.as_millis());
+        assert_eq!(period("telemetry:slow"), Some(200));
+        assert_eq!(period("telemetry:fast"), Some(20));
+        assert_eq!(period("telemetry:other"), None);
+    }
+
     // A topic faster than its rate sends the newest value once per period
     // and skips those between.
     #[tokio::test(start_paused = true)]
