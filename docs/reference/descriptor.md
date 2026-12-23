@@ -473,13 +473,8 @@ each only where it differs from its baseline: `raiseMs` 1, `aheadMs` 0,
 each offset 0. The declared `ahead.maxMs` only bounds `aheadMs`, so a
 domain that newly declares `ahead`, configured at 0, keeps its hash.
 Changing only `floorMs` rolls the instance and preserves its config
-hash. A breaking timing change requires a fresh instance. Timing at
-baseline hashes as it did before timing keys existed. A set from
-before those keys whose component declares a non-zero initial offset
-hashes anew once: its
-upgrade halts at exit 78 on the first restarted pod, and the operator
-installs it afresh. The runtime reads each
-input's offset and floor from these keys.
+hash. A breaking timing change requires a fresh instance. The runtime
+reads each input's offset and floor from these keys.
 
 ### Digests and keys
 
@@ -492,18 +487,19 @@ flowchart LR
   core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline, version and digest<br/>of content-affecting extensions"] --> key
   bv["instance: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
   ports["descriptor: ports in order"] --> hash
-  depth["descriptor: depth of a domain<br/>with an output, if not 1"] --> hash
+  domain["descriptor: rate, block and depth<br/>of a domain with an output"] --> hash
 ```
 
-A domain's depth is a key component. The depth of a domain with an
-output also enters the config hash where it is not 1: it moves the
+A domain's depth is a key component. The rate, block and depth of a
+domain with an output, as declared, also enter the config hash, so a
+release that changes one of them needs a fresh install rather than a
+roll. A replica computes the tick at which an update passes the output
+from one compatibility key to the other from its own rate and block, and
+two that differ in them could both commit a tick. The depth moves the
 write lateness and earliest commit the outputs publish, which readers
-size their margins by, so a change of it needs a fresh install rather
-than a roll. A domain without an output publishes nothing
-and keeps its depth in the compatibility key alone. A set configured
-before this whose domain with an output is deeper than 1 hashes anew
-once: its upgrade halts at exit 78 on the first restarted pod, and the
-operator installs it afresh.
+size their margins by. A domain without an output publishes nothing and
+keeps its depth in the compatibility key alone. An update to such a
+release halts at exit 78 on the first restarted pod.
 
 Each command entry carries `digest`: the SHA-256 of the RFC 8785 bytes
 of the entry with every default resolved and descriptions and `ui` left

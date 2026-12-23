@@ -16,7 +16,8 @@
 //!   booking -------- `breaking` values, mode resolved from the
 //!                    mode keys, family member names and the
 //!                    `breaking` timing keys -----------------> config hash
-//!   descriptor ----- depth, not 1, of a domain with an output ^
+//!   descriptor ----- rate, block and depth of a domain
+//!                    with an output -------------------------^
 //! ```
 
 use crate::declare::Command;
@@ -359,25 +360,27 @@ pub fn config_hash(
     if let Some(timing) = crate::timing::hashed(timing) {
         hashed["timing"] = timing;
     }
-    if let Some(depths) = output_depths(descriptor) {
-        hashed["depths"] = depths;
-    }
+    hashed["domains"] = output_domains(descriptor);
     digest(&hashed)
 }
 
-/// The depth of each domain with an output, where it is not 1: a depth
-/// moves the write lateness and earliest commit its outputs publish, so
-/// a change of it is a fresh booking. A domain at depth 1, and one
-/// without an output, which publishes nothing, hash as before. `None`
-/// when no domain enters.
-fn output_depths(descriptor: &Value) -> Option<Value> {
+/// The rate, block and depth, as declared, of each domain with an output.
+/// Replicas of two rates or blocks put the switch from one compatibility
+/// key to the other at different times, so both could commit a tick, and a
+/// depth moves the write lateness and earliest commit the outputs publish.
+/// A domain without an output has neither.
+fn output_domains(descriptor: &Value) -> Value {
     let component = &descriptor["components"][0];
-    let outputs = component["outputs"].as_array()?;
-    let depths: Map<String, Value> = (component["domains"].as_object()?.iter())
-        .filter(|(name, d)| d["depth"] != 1 && outputs.iter().any(|o| o["domain"] == name.as_str()))
-        .map(|(name, d)| (name.clone(), d["depth"].clone()))
+    let outputs = component["outputs"].as_array();
+    let has_output = |name: &str| outputs.is_some_and(|o| o.iter().any(|o| o["domain"] == name));
+    let domains: Map<String, Value> = (component["domains"].as_object().into_iter().flatten())
+        .filter(|(name, _)| has_output(name))
+        .map(|(name, d)| {
+            let entry = json!({"rate": d["rate"], "block": d["block"], "depth": d["depth"]});
+            (name.clone(), entry)
+        })
         .collect();
-    (!depths.is_empty()).then(|| depths.into())
+    domains.into()
 }
 
 /// The highest change class the step from descriptor `old` to `new`
@@ -642,59 +645,60 @@ mod tests {
         assert!(e.to_string().contains("ext"), "{e}");
     }
 
-    // A booking whose timing keys are all at their baseline digests the
-    // object a booking made before the timing keys did, so an upgrade
-    // with no timing key set leaves a set's store bound to its hash.
+    // A timing key at its baseline and an omitted one configure the same
+    // instance, so writing one out leaves a set's store bound to its hash.
     #[test]
-    fn a_booking_at_the_timing_baseline_hashes_as_before_the_timing_keys() {
+    fn a_timing_key_at_its_baseline_hashes_as_an_omitted_one() {
         let families = Families {
             inputs: BTreeMap::from([("mics".to_owned(), vec!["mic-1".to_owned()])]),
             outputs: BTreeMap::from([("aux".to_owned(), vec!["aux-1".to_owned()])]),
         };
         let enabled = json!({"enabled": true});
         let config = json!({"gain": 0, "channels": 2, "label": "a"});
-        let none: [&str; 0] = [];
-        let before = digest(&json!({
-            "breaking": of_class(&descriptor(), &config, "breaking"),
-            "mode": mode(&descriptor(), &enabled),
-            "inputs": families.inputs,
-            "outputs": families.outputs,
-            "ports": {"inputs": none, "outputs": none},
-        }));
+        let hash =
+            |timing: &Value| config_hash(&descriptor(), &config, &enabled, timing, &families);
+        let omitted = hash(&Value::Null);
         for timing in [
-            Value::Null,
             json!({"raiseMs": 1}),
             json!({"raiseMs": 1, "aheadMs": 0, "inputs": {"a": {"offset": 0, "floorMs": 9}}}),
         ] {
-            let hash = config_hash(&descriptor(), &config, &enabled, &timing, &families);
-            assert_eq!(hash, before, "{timing}");
+            assert_eq!(hash(&timing), omitted, "{timing}");
         }
     }
 
-    // A deeper domain with an output publishes a later write lateness and
-    // earliest commit, so its depth is a fresh booking; a domain without
-    // an output publishes none and keeps its depth in the compatibility
-    // key alone, and depth 1 hashes as before.
+    // Two releases whose literal rate or block differs switch keys at
+    // different times, so a roll between them could give a tick two
+    // contents. A deeper domain publishes a later write lateness and
+    // earliest commit. A domain without an output does neither.
     #[test]
-    fn the_depth_of_a_domain_with_an_output_enters_the_config_hash() {
-        let hash = |depth: u8, output: bool| {
+    fn the_rate_block_and_depth_of_a_domain_with_an_output_make_a_release_breaking() {
+        let release = |rate: Value, block: Value, depth: u8, output: bool| {
             let mut d = descriptor();
-            d["components"][0]["domains"]["audio"]["depth"] = depth.into();
+            // A roll to another block comes with another compute version.
+            d["function"]["computeVersion"] = block.clone();
+            d["components"][0]["domains"]["audio"] =
+                json!({"rate": rate, "block": block, "depth": depth});
             if output {
                 d["components"][0]["outputs"] = json!([{"name": "out", "domain": "audio"}]);
             }
-            config_hash(
-                &d,
-                &json!({}),
-                &json!({}),
-                &Value::Null,
-                &Families::default(),
-            )
+            d
         };
-        assert_ne!(hash(2, true), hash(1, true));
-        assert_ne!(hash(3, true), hash(2, true));
-        assert_eq!(hash(2, false), hash(1, false));
-        assert_eq!(hash(3, false), hash(1, false));
+        let hz = |n: u32| json!({"lit": [n, 1]});
+        for (rate, block, depth) in [
+            (hz(48_000), 48, 1),
+            (hz(96_000), 960, 1),
+            (json!({"param": "rate"}), 960, 1),
+            (hz(48_000), 960, 2),
+        ] {
+            let step = |output| {
+                release_change(
+                    &release(hz(48_000), json!(960), 1, output),
+                    &release(rate.clone(), json!(block), depth, output),
+                )
+            };
+            assert_eq!(step(true), Change::Breaking, "{rate} {block} {depth}");
+            assert_ne!(step(false), Change::Breaking, "{rate} {block} {depth}");
+        }
     }
 
     // Replicated entries and reports name a port by its index: a release
