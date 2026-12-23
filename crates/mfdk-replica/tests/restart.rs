@@ -258,6 +258,7 @@ impl Set {
             endpoint.clone(),
         )
         .unwrap();
+        exchange.follow(&store);
         let exchange = Arc::new(exchange);
         let booking = self.slots.iter().map(|s| s.name.to_owned()).collect();
         let logs = self

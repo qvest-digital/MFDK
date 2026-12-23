@@ -34,8 +34,8 @@ pub const UNITS: usize = 16;
 /// The most input records one report carries.
 pub const INPUTS: usize = 16;
 /// The largest frame of a report, length included. A report with every
-/// field at capacity takes about 12.0 KiB, more than 8 KiB.
-pub const MAX_REPORT: usize = 12 << 10;
+/// field at capacity takes about 12.2 KiB.
+pub const MAX_REPORT: usize = 13 << 10;
 
 /// Voter ids, as many as a joint configuration holds.
 pub type Ids = Vec<NodeId, { 2 * MEMBERS }>;
@@ -66,8 +66,8 @@ pub struct Report {
     pub echo: Option<Echo>,
     /// How the sender's newest configuration names the addressee's slot.
     pub names: Names,
-    /// The voters the sender holds silent.
-    pub silent: Ids,
+    /// The voters the sender holds silent, while its clock is verified.
+    pub silent: Vec<Silent, { 2 * MEMBERS }>,
     /// The newest entry the sender knows committed.
     pub committed: Option<LogId<NodeId>>,
     /// The newest configuration in the sender's log.
@@ -228,6 +228,15 @@ pub struct Echo {
     pub silent_at: Option<u64>,
 }
 
+/// A voter the sender of a report holds silent.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Silent {
+    pub voter: NodeId,
+    /// The sender received no report the voter sent after this, on the
+    /// voter's clock.
+    pub heard_through: u64,
+}
+
 /// A configuration: one voter set, or both halves of a joint one.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
@@ -245,6 +254,8 @@ impl Config {
 pub struct Listed {
     pub log_id: LogId<NodeId>,
     pub apply_ns: u64,
+    /// The entry changes the timing from its apply point.
+    pub retimes: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,6 +400,10 @@ pub(crate) fn full() -> Report {
         filling: true,
         diverged: true,
     };
+    let silent = Silent {
+        voter: u64::MAX,
+        heard_through: u64::MAX,
+    };
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {
         from: u64::MAX,
@@ -400,7 +415,7 @@ pub(crate) fn full() -> Report {
             silent_at: Some(u64::MAX),
         }),
         names: Names::Another,
-        silent: Vec::from_slice(&[u64::MAX; 2 * MEMBERS]).unwrap(),
+        silent: Vec::from_iter([silent; 2 * MEMBERS]),
         committed: Some(id(0)),
         config: Config {
             id: Some(id(1)),
@@ -424,6 +439,7 @@ pub(crate) fn full() -> Report {
             .push(Listed {
                 log_id: id(i),
                 apply_ns: u64::MAX,
+                retimes: true,
             })
             .unwrap();
     }
@@ -513,7 +529,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_255, 33));
+        assert_eq!((len, MAX_REPORT - len), (12_459, 853));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

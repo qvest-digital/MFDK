@@ -67,7 +67,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 11;
+pub const SNAPSHOT_FORMAT: u16 = 12;
 
 /// How many IS-12 writes a replica keeps the records of. A session reads
 /// its write's once it applied, and has one write under way.

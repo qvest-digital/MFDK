@@ -1556,9 +1556,17 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
     let verified = || replicas[0].exchange.with(|c, now| c.clock_verified(now));
     assert!(verified(), "verified before the step");
     let steps = fence.clock().expect("the fence takes clock steps");
-    steps.step(tai_now());
+    // Noted 50 ms before the turn: the contact core counts the report periods
+    // since, so it takes the step at the time of the call.
+    let called = tai_now();
+    steps.step(called - 50_000_000);
     decider.turn(&mfdk_time::Harness);
     assert!(!verified(), "verified after the step");
+    let taken = replicas[0].exchange.with(|c, _| c.stepped_at());
+    assert!(
+        taken >= Some(called),
+        "{taken:?} before the turn at {called}"
+    );
     drop((fence, decider));
     replicas.pop().unwrap().stop();
 }
@@ -3498,6 +3506,59 @@ fn audio_recovery(skip: bool) {
         decide_at(&mut lanes, tick, times(tick), [0; 3]).0,
         [true; 3]
     );
+}
+
+// The decider of one engine alone turns, on four ticks each degraded: the
+// first waits for the others' statuses, and the three behind it are
+// reported held as well, each with its digest.
+#[test]
+fn the_ticks_behind_a_waiting_one_are_reported_held() {
+    use mfdk_replica::contact::Tick;
+
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let first = all_commit(&mut lanes, 0);
+    let (fence, decider, exchange) = &mut lanes[0];
+    let from = tai_now();
+    let ticks: Vec<Held> = (0..4)
+        .map(|i| {
+            let start = from + i * MS;
+            let end = start + MS;
+            Held {
+                tick: first + i,
+                times: Times {
+                    start,
+                    end,
+                    due: end,
+                    earliest: end,
+                    bound: end + TIMING.d,
+                    withhold: end + TIMING.d + TIMING.w,
+                },
+                allowance: 0,
+                digest: 7 + i,
+                may_commit_through: true,
+            }
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(10));
+    for h in &ticks {
+        assert_eq!(fence.decide(h, tai_now()), None);
+    }
+    decider.turn(&mfdk_time::Harness);
+    let held = |h: &Held| {
+        let tick = Tick {
+            output: 0,
+            index: h.tick,
+            start: h.times.start,
+            end: h.times.end,
+            due: h.times.due,
+        };
+        exchange.with(|c, _| c.held(&tick))
+    };
+    let digests: Vec<_> = ticks.iter().map(held).collect();
+    assert_eq!(digests, [Some(7), Some(8), Some(9), Some(10)]);
 }
 
 /// One HTTP/1.1 request to `addr`: the status and the JSON body.

@@ -60,18 +60,23 @@
 //! heartbeats back on before then cancel that election. A case can replace
 //! each voter that left: after a delay a new incarnation with a fresh id
 //! installs the leader's snapshot as above, and the model swaps it into
-//! the configuration at every voter at once. The run reports every tick
-//! two voters committed with different content.
+//! the configuration at every voter at once. A case can give the function
+//! an input whose grains it folds into its state, with reads that fail on
+//! some voters: such a tick is degraded, and its voter computes other
+//! content from then on. The leader then names baselines from the start
+//! and judges units, an audio output's units are pages, and an engine can
+//! stop for good; another is elected where it led. The run reports every
+//! tick two voters committed with different content.
 //! A case can stop the input for a while: from then on each engine repeats
 //! the last grain it holds as the tick's content, a voter that installs
 //! holds none, and the tick's digest is that of the grain, as a lane's is.
 //! The engines rank by their number, as under a naming learned in time,
-//! and record only the units they commit.
+//! and record only the units they commit. No case has both such an outage
+//! and an input folded into the state.
 
 use std::collections::BTreeMap;
 
-use mfdk_replica::NodeId;
-use mfdk_replica::baseline::Splice;
+use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
 use mfdk_replica::depart::{Class, Departure, Drain, Seen, Set, Silence, Step};
 use mfdk_replica::entry::{
@@ -85,13 +90,16 @@ use mfdk_replica::state::State;
 use mfdk_replica::store::Change;
 use mfdk_replica::timeline::{Commands, Reduced};
 use mfdk_replica::withhold::{self, Computed, Decision};
+use mfdk_replica::{Member, NodeId};
 use mfdk_time::{Harness, IndexMath, Rate};
-use openraft::{CommittedLeaderId, EntryPayload, LogId};
+use openraft::{CommittedLeaderId, EntryPayload, LogId, Membership};
 
 pub const MS: u64 = 1_000_000;
 const STEP: u64 = 100_000;
 /// True time starts here, so no clock offset reaches below zero.
 const ORIGIN: u64 = 10_000 * MS;
+/// How often a replica's leader names a baseline and judges units.
+const TURN: u64 = 100 * MS;
 
 /// splitmix64.
 pub struct Rng(u64);
@@ -202,11 +210,38 @@ pub struct Outage {
     pub reached: Vec<usize>,
 }
 
+/// The function reads one input and folds every grain of it into its
+/// state, so two voters that computed one tick from other grains differ in
+/// every later one. The real [`Leader`] names baselines from the
+/// start and judges units.
+#[derive(Clone, Debug, Default)]
+pub struct Input {
+    /// The samples per tick of an audio output; a grain without. Its units
+    /// are pages of 1024 samples.
+    pub block: Option<u64>,
+    /// The reads that failed, by voter and tick. A voter computes such a
+    /// tick from a fill, degraded, and alike on every voter.
+    pub missed: Vec<(usize, u64)>,
+    /// The voters that stop with no departure, and are not replaced, each
+    /// from this true time, ms after the start.
+    pub crashes: Vec<(usize, u64)>,
+}
+
 /// A change of timing the leader stamps at its floor.
 #[derive(Clone, Copy, Debug)]
 pub struct Raise {
     pub at_ms: u64,
     pub to: Timing,
+}
+
+/// A change of the engine voters from the first [`Case::voters`] to the
+/// first `to`, through a joint configuration in the log, from this true
+/// time, ms after the start. The voters that join run from the start as
+/// learners; one that leaves takes no append once the change committed.
+#[derive(Clone, Copy, Debug)]
+pub struct Resize {
+    pub at_ms: u64,
+    pub to: usize,
 }
 
 /// A cancel of the command of explicit stamp `of`, stamped at this true
@@ -231,6 +266,7 @@ pub struct Case {
     pub cuts: Vec<Cut>,
     pub raises: Vec<Raise>,
     pub elect: Option<Elect>,
+    pub resize: Option<Resize>,
     pub install: Option<Install>,
     pub outage: Option<Outage>,
     pub class3: Option<Class3>,
@@ -240,6 +276,7 @@ pub struct Case {
     pub no_gate: bool,
     /// A voter that left is replaced this many ms later.
     pub replace_ms: Option<u64>,
+    pub input: Option<Input>,
     /// The output's tick rate, and its margin M.
     pub rate: Rate,
     pub margin: u64,
@@ -294,12 +331,14 @@ impl Case {
             cuts: vec![],
             raises: vec![],
             elect: None,
+            resize: None,
             install: None,
             outage: None,
             class3: None,
             departs: vec![],
             no_gate: false,
             replace_ms: None,
+            input: None,
             rate: Rate::new(50, 1).unwrap(),
             margin: 10 * MS,
             timing,
@@ -324,8 +363,28 @@ impl Case {
 
     /// The start of tick `i`, the first at or after the start of the run.
     fn start(&self, i: u64) -> u64 {
-        let first = Harness.first_index_from(self.rate, ORIGIN);
-        Harness.time_of(self.rate, first + i)
+        Harness.time_of(self.rate, self.index(i))
+    }
+
+    fn block(&self) -> Option<u64> {
+        self.input.as_ref().and_then(|i| i.block)
+    }
+
+    /// The newest unit that tick `i` completes, and the tick of its first
+    /// sample, both counted from the epoch: the tick's own grain, or an
+    /// audio page.
+    fn completes(&self, i: u64) -> Option<(u64, u64)> {
+        let i = self.index(i);
+        let Some(block) = self.block() else {
+            return Some((i, i));
+        };
+        let end = (i + 1) * block / PAGE;
+        (end * PAGE > i * block).then(|| (end - 1, (end - 1) * PAGE / block))
+    }
+
+    /// The index of tick `i` counted from the epoch.
+    fn index(&self, i: u64) -> u64 {
+        Harness.first_index_from(self.rate, ORIGIN) + i
     }
 
     /// The start of the first tick at or after `t`, and of the `n`-th past
@@ -392,6 +451,9 @@ pub struct Outcome {
     pub joined_ms: Vec<Option<u64>>,
     /// The most voters of the configuration gone at once.
     pub gone_at_once: usize,
+    /// With an input, the voters that diverged, and the baselines named.
+    pub apart: std::collections::BTreeSet<usize>,
+    pub namings: usize,
 }
 
 /// A class-3 join in flight: its attempt seeded and asked at `at`, true
@@ -409,8 +471,10 @@ struct Join {
 #[derive(Clone)]
 struct Entry {
     log_id: LogId<NodeId>,
-    /// None for the entry a new term opens with.
+    /// None for the entry a new term opens with and for a configuration.
     logged: Option<Logged>,
+    /// The voter sets of a configuration, and every voter.
+    voters: Option<Membership<NodeId, Member>>,
 }
 
 impl Entry {
@@ -418,9 +482,10 @@ impl Entry {
     fn raw(&self) -> openraft::Entry<mfdk_replica::TypeConfig> {
         openraft::Entry {
             log_id: self.log_id,
-            payload: match &self.logged {
-                Some(e) => EntryPayload::Normal(e.encode().unwrap()),
-                None => EntryPayload::Blank,
+            payload: match (&self.logged, &self.voters) {
+                (Some(e), _) => EntryPayload::Normal(e.encode().unwrap()),
+                (None, Some(m)) => EntryPayload::Membership(m.clone()),
+                (None, None) => EntryPayload::Blank,
             },
         }
     }
@@ -482,6 +547,12 @@ struct Voter {
     grain: Option<u64>,
     /// Class 3: every tick's state folded in, from the first tick computed.
     signal: u64,
+    /// The input's grains folded in, through the last tick decided.
+    fed: u64,
+    /// The content of the last ticks it committed, or withheld in shadow,
+    /// by index, and which: a unit is recorded once it holds all of its
+    /// ticks, all of one kind.
+    hashed: BTreeMap<u64, (u64, bool)>,
     /// The state of each tick computed while a join runs, by tick.
     states: BTreeMap<u64, u64>,
     join: Option<Join>,
@@ -497,6 +568,10 @@ impl Voter {
 
     fn last(&self) -> u64 {
         self.log.keys().next_back().copied().unwrap_or(0)
+    }
+
+    fn last_id(&self) -> Option<LogId<NodeId>> {
+        self.log.values().next_back().map(|e| e.log_id)
     }
 
     fn note_late(&mut self) {
@@ -524,6 +599,8 @@ struct Sim<'a> {
     explicit: Vec<(LogId<NodeId>, CommandId)>,
     /// A baseline is named from now on.
     named: bool,
+    /// When a new leader is elected in place of one that stopped for good.
+    lost: Option<u64>,
     cancels: Vec<Cancel>,
     /// The commands stamped so far, which number their ids.
     commands: u64,
@@ -532,6 +609,8 @@ struct Sim<'a> {
     contents: BTreeMap<u64, (usize, u64)>,
     install: Option<Install>,
     installed: Option<usize>,
+    /// The log indices of the configurations a [`Resize`] entered.
+    resized: Vec<u64>,
     departs: Vec<Depart>,
     /// The departures this term's leader stamped.
     granted: Vec<(NodeId, Class)>,
@@ -605,7 +684,7 @@ impl Sim<'_> {
             .collect();
         let (snapshot, reads) = (donor.commands.encode(), donor.reads.clone());
         let (next_tick, next_read) = (donor.next_tick, donor.next_read);
-        let state = donor.state;
+        let (state, fed) = (donor.state, donor.fed);
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
         voter.log.retain(|&k, _| k > last.index);
@@ -617,6 +696,8 @@ impl Sim<'_> {
             voter.reads.entry(i).or_insert(read);
         }
         (voter.state, voter.next_read) = (state, next_read);
+        voter.fed = fed;
+        voter.hashed.clear();
         voter.next_tick = next_tick;
         voter.unit = next_tick;
         voter.starting = false;
@@ -822,11 +903,23 @@ impl Sim<'_> {
 
     /// Appends an entry to the leader's log.
     fn append(&mut self, logged: Option<Logged>) -> LogId<NodeId> {
+        self.log(logged, None)
+    }
+
+    fn log(
+        &mut self,
+        logged: Option<Logged>,
+        voters: Option<Membership<NodeId, Member>>,
+    ) -> LogId<NodeId> {
         let v = &mut self.voters[self.leader];
         let now = v.local(self.t);
         let index = v.last() + 1;
         let log_id = id(self.term, self.leader, index);
-        let e = Entry { log_id, logged };
+        let e = Entry {
+            log_id,
+            logged,
+            voters,
+        };
         if let Some(e) = &e.logged {
             self.floor = self.floor.max(e.floor_ns);
         }
@@ -952,20 +1045,28 @@ impl Sim<'_> {
 
     /// The leader names a baseline once every engine is withdrawn or
     /// diverged, which only a naming ends, and keeps it named from then on.
-    /// Until then the set runs without one.
+    /// Until then the set runs without one. With an input it names, and
+    /// judges units, every [`TURN`] once an entry of its term committed.
     fn name(&mut self) {
         let mut engines = (self.config.iter().map(|&v| &self.voters[v].contact))
             .filter(|c| c.role() == Role::Engine);
-        if !self.named && engines.any(|c| c.withdrawn().is_none() && !c.diverged()) {
+        let input = self.case.input.is_some();
+        self.named |= input || engines.all(|c| c.withdrawn().is_some() || c.diverged());
+        let v = &mut self.voters[self.leader];
+        let own_term = (v.contact.last_committed()).is_some_and(|c| c.leader_id.term == self.term);
+        if !self.named || input && !(own_term && self.t.is_multiple_of(TURN)) {
             return;
         }
-        self.named = true;
-        let v = &mut self.voters[self.leader];
         let now = v.local(self.t);
-        let splices = [Splice::new(0, self.case.rate, 1, false)];
+        let splices = [splice(self.case)];
         let named = (self.core).name(&Harness, &mut v.contact, &splices, None, now);
-        if named.is_some() {
-            self.append(named);
+        self.out.namings += usize::from(named.is_some());
+        let verdicts = match input {
+            true => self.core.judge(&v.contact, now).0,
+            false => vec![],
+        };
+        for entry in named.into_iter().chain(verdicts) {
+            self.append(Some(entry));
         }
     }
 
@@ -1040,9 +1141,30 @@ impl Sim<'_> {
         }
     }
 
+    /// The scripted change of the voters: the joint configuration once its
+    /// time came, the new one once that committed.
+    fn resize(&mut self) {
+        let (Some(r), committed) = (self.case.resize, self.voters[self.leader].committed) else {
+            return;
+        };
+        let set = |n: usize| (1..=n as NodeId).collect();
+        let sets = match self.resized[..] {
+            [] if self.t >= ORIGIN + r.at_ms * MS => vec![set(self.case.voters), set(r.to)],
+            [joint] if committed >= joint => vec![set(r.to)],
+            [_, new] if committed >= new => return self.config.truncate(r.to),
+            _ => return,
+        };
+        let nodes: BTreeMap<_, _> = (1..=self.voters.len() as NodeId)
+            .map(|v| (v, Member::default()))
+            .collect();
+        let id = self.log(None, Some(Membership::new(sets, nodes)));
+        self.resized.push(id.index);
+        self.replicate();
+    }
+
     /// The scripted leader change, once its time came.
     fn elect(&mut self) {
-        let newest = |v: usize| self.voters[v].log.values().next_back().map(|e| e.log_id);
+        let newest = |v: usize| self.voters[v].last_id();
         let elected = |e: &mut Elect| {
             let ahead = e.voters.iter().any(|&v| newest(v) > newest(e.voters[0]));
             self.t >= ORIGIN + e.at_ms * MS && !ahead
@@ -1062,6 +1184,36 @@ impl Sim<'_> {
         self.silence = Silence::new(false);
         self.succession = false;
         self.out.elections += 1;
+    }
+
+    /// Elects another leader 300 to 600 ms after the one before stopped for
+    /// good: the one with the newest log, an engine before the witness.
+    fn succeed(&mut self) {
+        if !self.voters[self.leader].gone {
+            return;
+        }
+        let Some(at) = self.lost else {
+            self.lost = Some(self.t + self.rng.range(300, 600) * MS);
+            return;
+        };
+        if self.t < at {
+            return;
+        }
+        self.lost = None;
+        let voters = &self.voters;
+        let rank = |&v: &usize| {
+            (
+                voters[v].last_id(),
+                voters[v].contact.role() == Role::Engine,
+            )
+        };
+        let mut to = self.config.clone();
+        to.retain(|&v| !voters[v].gone);
+        to.sort_by_key(|v| std::cmp::Reverse(rank(v)));
+        self.elect = Some(Elect {
+            at_ms: (self.t - ORIGIN) / MS,
+            voters: to,
+        });
     }
 
     /// Stamps a `Departure` for each departure the leader's gate passes,
@@ -1236,6 +1388,7 @@ impl Sim<'_> {
             let stamped = self.stamp(Some(ORIGIN + apply * MS), None);
             self.explicit.push(stamped);
         }
+        self.resize();
         if let Some(i) = (self.cancels.iter()).position(|c| start >= c.at_ms * MS) {
             let c = self.cancels.remove(i);
             let of = self.explicit[c.of].1;
@@ -1327,8 +1480,19 @@ impl Sim<'_> {
             };
             let joining = voter.join.is_some();
             let signal = mix(voter.signal, state);
-            let mut content = if case.class3.is_some() { signal } else { state };
-            let mut digest = 0;
+            let missed = |o: &Input| o.missed.contains(&(v, i));
+            let missed = case.input.as_ref().is_some_and(missed);
+            let fed = match (&case.input, missed) {
+                (None, _) => 0,
+                (Some(_), true) => mix(voter.fed, u64::MAX),
+                (Some(_), false) => mix(voter.fed, i),
+            };
+            let mut content = match case.input {
+                Some(_) => mix(state, fed),
+                None if case.class3.is_some() => signal,
+                None => state,
+            };
+            let mut digest = u64::from(missed);
             if let Some(o) = &case.outage {
                 let late = i + 1 == o.from && !o.reached.contains(&v);
                 if late || (o.from..o.until).contains(&i) {
@@ -1338,17 +1502,13 @@ impl Sim<'_> {
                 }
                 content = mix(content, voter.grain.map_or(0, |g| g + 1));
             }
-            let record = UnitRecord {
-                output: 0,
-                unit: i,
-                hash: content,
-                fingerprint: 0,
-                whole: true,
-            };
-            if digest == 0 && voter.unit <= i && !joining {
+            let absolute = case.index(i);
+            let boundary = Harness.time_of(case.rate, splice(case).switch_at(absolute));
+            if case.input.is_none() && digest == 0 && voter.unit <= i && !joining {
                 voter.unit = i + 1;
-                voter.contact.record_unit(record);
+                voter.contact.record_unit(unit(absolute, content));
             }
+            let completed = case.completes(i);
             let computed = Computed {
                 tick: Tick {
                     output: 0,
@@ -1371,10 +1531,36 @@ impl Sim<'_> {
                 } else {
                     !voter.starting
                 },
-                unit: (!joining).then_some(withhold::Unit::at(i, start)),
-                boundary: start,
+                unit: completed
+                    .filter(|_| !joining)
+                    .map(|(u, first)| withhold::Unit::at(u, Harness.time_of(case.rate, first))),
+                boundary,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
+                // As the runtime's decider does with the ticks it was handed.
+                for j in voter.reads.range(i + 1..).map(|(&j, _)| j) {
+                    let (start, end) = (case.start(j), case.start(j + 1));
+                    if now < end + case.margin {
+                        break;
+                    }
+                    let missed = |o: &Input| o.missed.contains(&(v, j));
+                    let switch = splice(case).switch_at(case.index(j));
+                    let later = Computed {
+                        tick: Tick {
+                            index: j,
+                            start,
+                            end,
+                            due: end + case.margin,
+                            ..computed.tick
+                        },
+                        digest: u64::from(case.input.as_ref().is_some_and(missed)),
+                        rank: voter.contact.rank(start),
+                        unit: None,
+                        boundary: Harness.time_of(case.rate, switch),
+                        ..computed
+                    };
+                    withhold::hold_ahead(&mut voter.contact, &later, now);
+                }
                 return;
             };
             // The function's state advances at every tick, whatever became
@@ -1386,6 +1572,27 @@ impl Sim<'_> {
             }
             voter.reads.remove(&i);
             voter.next_tick += 1;
+            voter.fed = fed;
+            if case.input.is_some() {
+                let contact = &mut voter.contact;
+                let commits = decision != Decision::Withheld;
+                if commits || contact.shadow() {
+                    voter.hashed.insert(absolute, (content, commits));
+                }
+                if let Some((u, first)) = completed {
+                    let of = |i| voter.hashed.get(&i).filter(|h| h.1 == commits);
+                    let hash = (first..=absolute).try_fold(0, |h, i| Some(mix(h, of(i)?.0)));
+                    match hash {
+                        Some(h) if commits => contact.record_unit(unit(u, h)),
+                        Some(h) => contact.record_shadow_unit(unit(u, h)),
+                        None => {}
+                    }
+                    voter.hashed = voter.hashed.split_off(&first);
+                }
+                if contact.diverged() {
+                    self.out.apart.insert(v);
+                }
+            }
             if decision == Decision::Withheld {
                 self.out.withheld += 1;
                 if start >= ORIGIN + 100 * MS {
@@ -1396,8 +1603,8 @@ impl Sim<'_> {
             if matches!(&decision, Decision::Through(s) if !s.is_empty()) {
                 self.out.through += 1;
             }
-            if digest != 0 {
-                voter.contact.record_unit(record);
+            if case.outage.is_some() && digest != 0 {
+                voter.contact.record_unit(unit(absolute, content));
             }
             self.out.committed += 1;
             self.out.committed_by[v] += 1;
@@ -1447,6 +1654,23 @@ fn core(case: &Case) -> Leader {
     Leader::new(lead, Default::default())
 }
 
+/// Where the case's output may switch keys.
+fn splice(case: &Case) -> Splice {
+    let block = case.block();
+    Splice::new(0, case.rate, block.unwrap_or(1), block.is_some())
+}
+
+/// The record of a tick as one whole unit.
+fn unit(unit: u64, hash: u64) -> UnitRecord {
+    UnitRecord {
+        output: 0,
+        unit,
+        hash,
+        fingerprint: 0,
+        whole: true,
+    }
+}
+
 /// The configuration of the voters `voters`.
 fn config_of(voters: &[usize]) -> Config {
     let ids = voters.iter().map(|&v| v as NodeId + 1);
@@ -1492,6 +1716,8 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         unit: 0,
         grain: None,
         signal: 0,
+        fed: 0,
+        hashed: BTreeMap::new(),
         states: BTreeMap::new(),
         join: None,
         drain: None,
@@ -1502,19 +1728,26 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
 /// Runs `case` and returns what it produced. The same case always
 /// produces the same outcome.
 pub fn run(case: &Case) -> Outcome {
+    assert!(
+        case.outage.is_none() || case.input.is_none(),
+        "an outage and an input folded into the state in one case"
+    );
     let mut rng = Rng::new(case.seed);
-    let members: Vec<usize> = (0..case.voters).collect();
-    let config = config_of(&members);
+    let count = case.voters.max(case.resize.map_or(0, |r| r.to));
+    let members: Vec<usize> = (0..count).collect();
+    let mut config = config_of(&members[..case.voters]);
+    config.id = case.resize.map(|_| id(0, 0, 0));
+    let learners: Vec<_> = (case.voters..count).map(|v| v as NodeId + 1).collect();
     let engines = case.voters - usize::from(case.witness);
-    let voters = (0..case.voters)
+    let voters = (0..count)
         .map(|v| {
-            let role = if v < engines {
+            let role = if v < engines || v >= case.voters {
                 Role::Engine
             } else {
                 Role::Witness
             };
             let mut voter = new_voter(case, &mut rng, v, role);
-            voter.contact.set_config(config.clone(), &[]);
+            voter.contact.set_config(config.clone(), &learners);
             voter
         })
         .collect();
@@ -1528,18 +1761,20 @@ pub fn run(case: &Case) -> Outcome {
         leader: 0,
         term: 1,
         elect: case.elect.clone(),
-        acked: vec![0; case.voters],
+        acked: vec![0; count],
         floor: 0,
         next_stamp: ORIGIN,
         raises: case.raises.clone(),
         explicit: vec![],
         named: false,
+        lost: None,
         cancels: case.cancels.clone(),
         commands: 0,
         core: core(case),
         contents: BTreeMap::new(),
         install: case.install,
         installed: None,
+        resized: vec![],
         departs: case.departs.clone(),
         granted: vec![],
         silence: Silence::new(false),
@@ -1547,15 +1782,21 @@ pub fn run(case: &Case) -> Outcome {
         config: members,
         replacing: vec![],
         out: Outcome {
-            committed_by: vec![0; case.voters],
-            departed_ms: vec![None; case.voters],
-            last_ms: vec![None; case.voters],
-            joined_ms: vec![None; case.voters],
+            committed_by: vec![0; count],
+            departed_ms: vec![None; count],
+            last_ms: vec![None; count],
+            joined_ms: vec![None; count],
             ..Outcome::default()
         },
     };
     let end = ORIGIN + case.run_ms * MS;
     while sim.t < end {
+        for &(v, at_ms) in case.input.iter().flat_map(|i| &i.crashes) {
+            sim.voters[v].gone |= sim.t >= ORIGIN + at_ms * MS;
+        }
+        if case.input.is_some() {
+            sim.succeed();
+        }
         sim.elect();
         sim.install();
         sim.depart();

@@ -54,7 +54,7 @@ sequenceDiagram
   Note over R,Q: due + K: R and L passed the fence, entry e unresolved on both
   R->>L: report, status held, digest d
   L->>R: report, status held, digest d
-  Note over Q: stalled: no report for w + D
+  Note over Q: stalled: no report for w + D, the last sent before end - w
   R->>L: report: Q silent, sent at or after due
   L->>R: report: Q silent, sent at or after due
   Note over R: L holds with digest d, Q silent by a majority
@@ -67,13 +67,23 @@ sequenceDiagram
 ## Evidence
 
 A held tick commits through once every other engine voter of each set
-of the configuration gave evidence. A voter gives evidence when it:
+of every configuration [in force](contact.md#the-fence) for it gave
+evidence: also one that left and may have committed the tick before. A
+voter gives evidence when it:
 
 - withheld the tick;
 - holds the tick at a lower rank;
 - holds or committed it with an equal digest;
-- is silent: a majority of every set, this voter included, held it
-  silent in reports sent at or after the tick's due time.
+- is silent: a majority of every such set, this voter included, held it
+  silent in reports sent at or after the tick's due time, and none of
+  them received a report it sent at or after the tick's fence point, the
+  tick's end less w.
+
+That a voter withheld or holds the tick counts only in a report that
+echoes one this voter sent at or after the tick's fence point. A replica
+whose clock runs ahead withholds a tick long before that point, and may
+restart on a right clock and commit it. Over a link that carries reports
+one way only, a status is therefore no evidence.
 
 A voter that committed the tick with another digest, or committed it
 through counting this voter's silence, makes it withhold. A voter's own
@@ -81,6 +91,51 @@ view of a peer's silence is not enough: cut off from that peer alone, it
 would commit through content the peer committed differently. The
 simulation's cut-link case commits a conflict when silence counts on one
 view.
+
+A replica that passed [the fence](contact.md#the-fence) for a tick is
+therefore never counted silent for it: it may have committed the tick,
+though no report says so. When a replica is lost while the others hold
+their ticks degraded, they withhold those due within `w + M` of its last
+report that it did not report itself, M the margin in force.
+
+Both rules hold for one process of a replica, and assume two things of
+the next one, which no code enforces:
+
+- An engine that stops after it reported a tick held or withheld past
+  the tick's fence point is not back before the tick's commit bound,
+  `w + M + K + D` after that point; K is one tick at depth 2. Back
+  earlier, it could commit the tick clean while the others count the
+  status of the process before.
+- An engine that restarts after its clock was set back reaches no report
+  seq that another voter still echoes from the process before. Such an
+  echo would pass the fence for the new report.
+
+A voter that does not know yet that a change of w or M committed decides
+by the values before it. After such a change the later due time and the
+earlier fence point count for a voter's silence, until that voter reports
+that it follows the change: its log committed the entry, and it holds
+nothing up to it unresolved. Of the timings before a snapshot a replica
+knows the largest values, which the snapshot carries, and counts by those.
+A replica that has such a change only listed, or is told that entries its
+log may lack are left out, counts no silence from there on.
+
+The leader therefore enters a lower w or M only while it hears every
+engine voter. If an engine stops for good right after a lowering, before
+it reported that it follows it, the others count its silence by the old
+values until it is replaced. When M fell by more than `D + w`, that
+silence comes too late for a tick, and the others withhold every tick
+that needs it, the degraded ones, until then. Clean ticks commit.
+
+Ticks are decided in order. While one waits for evidence, the replica
+already reports the later ones held that it would hold in their turn:
+past `due + K` and before their commit bound, past the fence, and degraded or
+due while it is withdrawn. A tick shorter than a report's round trip
+would otherwise queue up behind the ones before it until it is late. A
+held tick commits through or not at all, and keeps the digest and the
+rank it was first held with, so a status reported ahead stays true. At
+1 ms ticks an output has up to 31 statuses in the reports, in at most 16
+runs. A tick is reported ahead only while every run fits, so it never
+crowds out the status of the tick the others wait for.
 
 Each report carries the sender's recent statuses in runs per output, and
 the entries it holds unresolved; [Contact and the fence](contact.md) has

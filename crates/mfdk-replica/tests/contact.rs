@@ -113,7 +113,9 @@ async fn three(ca: &Ca) -> Vec<Voter> {
         let (acceptor, connector) = ca.tls();
         let network = Network::new(connector.clone(), endpoint.clone());
         let config = Arc::new(mfdk_replica::config());
-        let raft = Raft::new(id, config, network, store, state).await.unwrap();
+        let raft = Raft::new(id, config, network, store.clone(), state)
+            .await
+            .unwrap();
         raft.initialize(BTreeSet::from([1, 2, 3])).await.unwrap();
         let timing = Timing {
             w: 8 * MS,
@@ -136,6 +138,7 @@ async fn three(ca: &Ca) -> Vec<Voter> {
             endpoint,
         )
         .unwrap();
+        exchange.follow(&store);
         exchange.set_standing(mfdk_replica::report::Standing {
             group_epoch: Some(1),
             ..Default::default()

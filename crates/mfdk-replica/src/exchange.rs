@@ -22,7 +22,7 @@ use crate::contact::{Contact, PERIOD, Stats};
 use crate::depart::Silence;
 use crate::net::{Endpoint, Kind, Target, accept, connect};
 use crate::quorum::{CheckQuorum, check};
-use crate::report::{Config, Ids, MAX_REPORT, Names, Report, Role, Standing, decode, encode};
+use crate::report::{Ids, MAX_REPORT, Names, Report, Role, Standing, decode, encode};
 use crate::wire::{HEADER, Hello};
 use crate::{NodeId, Raft};
 
@@ -470,37 +470,6 @@ fn led(raft: &Raft, contact: &Contact, now: u64) -> (bool, bool, bool) {
     (leads, contact.has_successor(now), caught_up)
 }
 
-/// Hands `contact` the newest configuration in `raft`'s log, when it
-/// changed since `seen`.
-fn newest_config(raft: &Raft, seen: &mut Option<Config>, contact: &mut Contact) {
-    let metrics = raft.metrics();
-    let m = metrics.borrow();
-    let stored = &m.membership_config;
-    if seen.as_ref().is_some_and(|c| c.id == *stored.log_id()) {
-        return;
-    }
-    let mut config = Config {
-        id: *stored.log_id(),
-        ..Config::default()
-    };
-    // A configuration past a report's capacity passes no fence.
-    let fits = stored.membership().get_joint_config().iter().all(|set| {
-        let mut members = heapless::Vec::new();
-        set.iter().all(|&id| members.push(id).is_ok()) && config.sets.push(members).is_ok()
-    });
-    if !fits {
-        config.sets.clear();
-    }
-    let mut learners = Ids::new();
-    for id in stored.membership().learner_ids() {
-        if learners.push(id).is_err() {
-            break;
-        }
-    }
-    contact.set_config(config.clone(), &learners);
-    *seen = Some(config);
-}
-
 fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot>]) {
     let _watch = Watch(&shared.stop);
     let mut frame = Box::new([0; MAX_REPORT]);
@@ -508,7 +477,6 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let witness = lock(&shared.contact).role() == Role::Witness;
     let mut silence = Silence::new(witness);
     let hand_over = crate::depart::hand_over(raft.config().election_timeout_max);
-    let mut seen = None;
     let mut booking = Ids::new();
     let started = std::time::Instant::now();
     let mut periods = 0;
@@ -516,7 +484,6 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     while !shared.stop.load(Ordering::Relaxed) {
         sleep_until(shared.tai, next);
         let mut contact = lock(&shared.contact);
-        newest_config(raft, &mut seen, &mut contact);
         let heard = peer_ids(inboxes, outboxes);
         if heard != booking {
             contact.set_booking(&heard);
@@ -825,7 +792,7 @@ fn receive_reports(
 mod tests {
     use super::*;
     use crate::contact::Timing;
-    use crate::report::Listed;
+    use crate::report::{Config, Listed};
     use openraft::CommittedLeaderId;
 
     const MS: u64 = 1_000_000;
@@ -1048,6 +1015,8 @@ mod tests {
                 }
             });
         }
+        assert!(!passes(&learner), "no voter asks a learner");
+        learner.set_config(config(&[1, 2, 3]), &[]);
         assert!(passes(&learner));
         assert_ne!(learner.unresolved_digest(100 * MS, 110 * MS), 0);
     }
@@ -1122,6 +1091,7 @@ mod tests {
             .push(Listed {
                 log_id: id(24),
                 apply_ns: 100,
+                retimes: false,
             })
             .unwrap();
         for group in [None, Some(8)] {

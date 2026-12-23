@@ -646,7 +646,14 @@ fn report(
         ..Report::default()
     };
     for &(log_id, apply_ns) in listed {
-        r.listed.push(Listed { log_id, apply_ns }).unwrap();
+        let retimes = false;
+        r.listed
+            .push(Listed {
+                log_id,
+                apply_ns,
+                retimes,
+            })
+            .unwrap();
     }
     r
 }
@@ -2637,7 +2644,8 @@ fn judged(two: (Kind, u64, u8), three: (Kind, u64, u8)) -> Evidence {
     let mut cs = mesh(3);
     status(&mut cs[1], two.0, two.1, two.2, &[]);
     status(&mut cs[2], three.0, three.1, three.2, &[]);
-    round(&mut cs, DUE, &[]);
+    // The second report echoes the first, sent past the fence point.
+    rounds(&mut cs, DUE - PERIOD, DUE, &[]);
     cs[0].evidence(&TICK, 7, 1, DUE)
 }
 
@@ -2708,6 +2716,93 @@ fn silence_held_by_this_voter_alone_is_no_evidence() {
     rounds(&mut cs, 3 * PERIOD, due, &[(3, 1)]);
     assert!(cs[0].silent(3, due));
     assert_eq!(cs[0].evidence(&tick, 7, 1, due), Evidence::Wait);
+}
+
+// 1 commits a tick through on 3's silence, and a report of 3 that had
+// arrived before is folded only then: 1's echo of it is void for the tick.
+#[test]
+fn an_echo_repeats_a_silence_counted_before_the_report_was_folded() {
+    let mut cs = mesh(3);
+    rounds(&mut cs, 0, 2 * PERIOD, &[]);
+    let counted = 2 * PERIOD + T.silence();
+    assert!(cs[0].silent(3, counted));
+    cs[0].state_silence(&[3], counted);
+    let mut late = None;
+    cs[2].period(counted - 1, |to, r| {
+        late = (to == 1).then(|| r.clone()).or(late.take())
+    });
+    cs[0].fold(&late.unwrap(), counted - 1, counted);
+    let mut echo = None;
+    cs[0].period(counted + 1, |to, r| {
+        echo = (to == 3).then_some(r.echo).flatten().or(echo)
+    });
+    assert_eq!(echo.unwrap().silent_at, Some(counted));
+}
+
+// A voter that has just started cannot know what its earlier process
+// echoed: it states no silence until its clock is verified, and then none
+// for a tick whose fence point lies within 2g.
+#[test]
+fn a_voter_states_a_silence_only_past_what_an_earlier_process_echoed() {
+    let mut cs = mesh(3);
+    let away = [(3, 1), (3, 2)];
+    let mut stated = std::vec::Vec::new();
+    for now in (0..5 * PERIOD).step_by(PERIOD as usize) {
+        round(&mut cs, now, &away);
+        let r = cs[0].peer(2).unwrap().last.as_ref().unwrap();
+        stated.extend(r.silent.iter().map(|s| (now, s.voter, s.heard_through)));
+    }
+    let (first, _, through) = stated[0];
+    assert!(first > 0, "no exchange yet, so no verified clock");
+    assert_eq!(through, first + 2 * T.g);
+    assert!(stated.iter().all(|s| (s.1, s.2) == (3, through)));
+}
+
+// w and M change at the tick's start. Until 3 reports that it follows the
+// change, it may have decided the tick under the values before or after it,
+// however long ago that was: 1 counts its silence by the larger of each,
+// and not at all while it only has the change listed.
+#[test]
+fn a_silence_counts_by_the_larger_timing_around_a_change() {
+    let mut c = mesh(3).remove(0);
+    for (w, m) in [(T.w + 4 * MS, 5 * MS), (T.w - 4 * MS, 0)] {
+        let mut c = mesh(3).remove(0);
+        c.timings[0].1.m = 2 * MS;
+        let old = c.timing(0);
+        let high = Some((w.max(old.w), m.max(old.m)));
+        let to = Timing { w, m, ..old };
+        c.stored(id(1, 5), A, Some(to), 0);
+        assert_eq!(c.timing_high(3, A, A), high, "not settled");
+        let before = Some((old.w, old.m));
+        assert_eq!(c.timing_high(3, A - 1, A), before, "before it");
+        c.take_decided(5, A);
+        c.known.clear();
+        let mut three = mesh(3).remove(2);
+        let mut tell = |c: &mut Contact, now| {
+            let mut sent = None;
+            three.period(now, |to, r| {
+                sent = (to == 1).then(|| r.clone()).or(sent.take())
+            });
+            c.fold(&sent.unwrap(), now, now);
+            three.note_commit(id(1, 5));
+        };
+        tell(&mut c, A);
+        let late = A + 60_000 * MS;
+        assert_eq!(c.timing_high(3, late, late), high, "not committed there");
+        tell(&mut c, A + MS);
+        assert_eq!(c.timing_high(3, late, late), Some((w, m)), "followed");
+        assert_eq!(c.timing_high(3, A, late), high, "not yet at the tick");
+        assert_eq!(c.timing_high(2, late, late), high, "2 told nothing");
+    }
+    let mut peer = mesh(3).remove(1);
+    peer.stored(id(1, 5), A, Some(Timing { w: 12 * MS, ..T }), 0);
+    let mut listed = None;
+    peer.period(20 * MS, |to, r| {
+        listed = (to == 1).then(|| r.clone()).or(listed.take())
+    });
+    c.fold(&listed.unwrap(), 20 * MS, 20 * MS);
+    assert_eq!(c.timing_high(3, A, 20 * MS), None);
+    assert_eq!(c.timing_high(3, A - 1, 20 * MS), Some((T.w, T.m)));
 }
 
 #[test]
@@ -3487,5 +3582,8 @@ fn a_witness_forgets_what_every_voter_committed() {
     assert_eq!((cs[0].known().len(), cs[0].settled.len()), (0, 0));
 }
 
+mod evidence;
 mod late_change;
 mod listed;
+mod net;
+mod silence;

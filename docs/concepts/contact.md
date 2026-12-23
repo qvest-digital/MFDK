@@ -12,10 +12,10 @@ is in `mfdk-replica`: `report` (the codec), `contact` (the core),
 ```mermaid
 flowchart LR
   subgraph V[voter]
-    O[owner] -- "stored, committed, floor" --> C
+    O[owner] -- "stored, committed, configurations, floor" --> C
     C["contact thread, every p on CLOCK_TAI"] -- encode --> OUT[outbox per peer]
     IN[inbox per peer] -- "decode, fold" --> C
-    R[openraft] -- "metrics: configuration, quorum ack" --> C
+    R[openraft] -- "metrics: quorum ack" --> C
     C -- "heartbeats on or off" --> R
     IO[contact I/O thread] --- OUT
     IO --- IN
@@ -68,12 +68,12 @@ round trip and not of the period lateness.
 | field | content |
 |---|---|
 | `from`, `seq`, `sent_at` | the sender, its period on the TAI clock (above its last report's, across a restart too), its TAI send time |
-| `echo` | the addressee's newest report the sender has: its `seq`, when it arrived, and when the sender last held the addressee silent |
+| `echo` | the addressee's newest report the sender has: its `seq`, when it arrived, and when the sender last held the addressee silent or counted it silent |
 | `names` | how the sender's newest configuration names the addressee's slot: by the addressee's incarnation, as a voter or a learner; by another incarnation of the slot, as a voter in a half of a joint configuration that lost its majority as the sender heard it; or neither ([Replication](replication.md#restart-empty)) |
-| `silent` | the voters the sender holds silent: none heard for w + D |
+| `silent` | the voters the sender holds silent, not heard for w + D, while its clock is verified; with each the send time of the newest report it received from it |
 | `committed` | the sender's commit index |
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
-| `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w: at most 64, lowest apply point first |
+| `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w, and whether each changes the timing: at most 64, lowest apply point first |
 | `unlisted_min` | the lowest apply point left out of a full listing |
 | `unlisted_through` | the last entry up to which the sender cannot list every one above the addressee's commit index |
 | `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
@@ -84,7 +84,7 @@ round trip and not of the period lateness.
 | `unresolved` | log indices of the entries sender holds unresolved: at most 64 |
 | `standing` | what the restart rules read of the sender: its incarnation's start, group epoch, vote while it may vote by rule 4, whether its pod held a group epoch, whether it leads within its quorum and over a voter majority of the instance, and whether it is its group's Raft leader ([Replication](replication.md#restart-empty)) |
 
-Every field has a fixed capacity. A report is at most 12 KiB: the
+Every field has a fixed capacity. A report is at most 13 KiB: the
 frame header of the log's channels, length and group epoch
 ([Replication](replication.md)), then postcard. A voter in a group
 takes reports of its epoch and of replicas in no group; a replica in no
@@ -100,8 +100,12 @@ falls silent. A new group may never reach the old log's commit index.
 
 A voter R commits tick i, from T(i) to T(i+1) and due at due(i), only if
 in every set of every configuration it counts, a majority, R included,
-echoed a report R sent at or after T(i+1) - w. An echo from a voter that
-held R silent at or after due(i) - g does not count.
+echoed a report R sent at or after T(i+1) - w. An echo does not count
+from a voter that held R silent at or after due(i) - g, nor from one that
+names a configuration R's log does not hold yet, nor for a report R sent
+before a step of its clock. Nor does one that reached R before R sent
+the report of that seq: it echoes an earlier process of R, which used the
+seq on a clock that ran ahead.
 
 ```mermaid
 sequenceDiagram
@@ -112,10 +116,52 @@ sequenceDiagram
   Note over R: V counts for a tick ending at or before t + w,<br/>unless V held R silent at or after due - g
 ```
 
-R counts its own newest configuration, and every configuration named in
-a report from a voter R does not hold silent and that is a member of a
-configuration R already counts. A voter outside its own newest
-configuration, and not a learner, sends no reports.
+R counts the configurations in force for the tick, and every
+configuration named in a report from a voter R does not hold silent and
+that is a member of a configuration R already counts. In force are the
+newest configuration in R's log and each earlier one, until a later one
+was known committed at `T(i+1) - w - 2g`, with the largest w and g any
+timing of the set had. R has to be a voter in every set of those in
+force: a voter that joins commits its first tick, and one that leaves its
+last, while every other voter asks it for
+[evidence](commit-and-withhold.md#evidence).
+
+```text
+  joint(old, new) stored    joint known committed    new known committed
+          |                          |                       |
+old  -----+--------------------------+---- w + 2g ---->|     |
+joint     +--------------------------------------------------+-- w + 2g -->|
+new                                  +-------------------------------------
+```
+
+R withholds the ticks that end within w + 2g after it took a snapshot,
+since it cannot tell which configurations came before the snapshot's.
+The instants at which a configuration was replaced move with a step of
+R's clock: a step keeps an earlier configuration in force up to g/2 + 2
+ms longer, and longer still where gaps of g/2 or more lay between two of
+R's report periods, each of which counts as one period.
+
+A voter outside its own newest configuration, and not a learner, sends no
+reports.
+
+A tick that passed the fence stays R's, however late R writes the commit:
+no majority can count R silent for it. A voter's silence counts for a
+tick only from voters that received no report it sent at or after the
+tick's fence point T(i+1) - w ([Evidence](commit-and-withhold.md#evidence)).
+The voters that let R pass and the voters that count it silent share one:
+
+```mermaid
+flowchart LR
+  V{"the shared voter V"}
+  V -- "R's report came first" --> A["V never states the silence for the tick"]
+  V -- "V stated the silence first" --> B["V's later echo carries the instant:<br/>R does not count it"]
+```
+
+A report whose send time lies more than 1 s past the receiver's clock
+counts neither for the fence nor against a silence. A voter that has not
+heard a peer since it started states no silence until its clock is
+verified, and then takes the peer as heard up to 2g past that instant,
+since its earlier process may have echoed a report.
 
 ## The apply deadline
 
@@ -260,3 +306,6 @@ the floor, a witness, and a cut of one report link. Each voter decides
 its ticks with `withhold::step`, so the cases cover commit through as
 well. Each asserts that no two voters commit one tick with different
 content.
+
+Further cases change the number of voters through a joint configuration
+in the log, with one of them stopping at any step of it, and lower w.

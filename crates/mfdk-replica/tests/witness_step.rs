@@ -53,9 +53,15 @@ async fn witness_on(tai: fn() -> u64, dir: &TempDir) -> (Exchange, Raft) {
     let (endpoint, _) = Endpoint::new(hello, false);
     let (acceptor, connector) = ca.tls();
     let network = Network::new(connector.clone(), endpoint.clone());
-    let raft = Raft::new(1, Arc::new(mfdk_replica::config()), network, store, state)
-        .await
-        .unwrap();
+    let raft = Raft::new(
+        1,
+        Arc::new(mfdk_replica::config()),
+        network,
+        store.clone(),
+        state,
+    )
+    .await
+    .unwrap();
     raft.initialize(BTreeSet::from([1])).await.unwrap();
     let timing = Timing {
         w: 8 * MS,
@@ -74,6 +80,7 @@ async fn witness_on(tai: fn() -> u64, dir: &TempDir) -> (Exchange, Raft) {
         endpoint,
     )
     .unwrap();
+    exchange.follow(&store);
     (exchange, raft)
 }
 
