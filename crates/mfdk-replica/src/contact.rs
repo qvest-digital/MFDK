@@ -3494,6 +3494,15 @@ impl Contact {
         self.baseline_at(now)?.ids.first().copied()
     }
 
+    /// When the rank order in force at `t` applied, if that was since this
+    /// voter withdrew and it names another first. That one commits
+    /// unverified, so its state may not be this voter's.
+    pub fn named_other_from(&self, t: u64) -> Option<u64> {
+        let w = self.own.withdrawn?;
+        let o = self.baseline_at(t).filter(|o| o.at >= w)?;
+        (*o.ids.first()? != self.me).then_some(o.at)
+    }
+
     fn baseline_at(&self, t: u64) -> Option<&Order> {
         self.baselines.iter().rev().find(|o| o.at <= t)
     }

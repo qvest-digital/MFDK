@@ -23,7 +23,9 @@
 //! ([`Contact::missed`]), therefore holds its ticks under a digest no peer
 //! has ([`Contact::apart`]) until it resumes: it commits through by rank
 //! alone, never beside a peer that commits, and goes into shadow once it
-//! sees one that did. A tick it held ahead before then went out under a
+//! sees one that did. So does a voter withdrawn for any cause since a rank
+//! order names another first ([`Contact::named_other_from`]): that one
+//! resumes unverified. A tick it held ahead before then went out under a
 //! digest its peers may share, so it withholds that one.
 //!
 //! ```text
@@ -285,6 +287,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     }
     if contact.named_from(t.start) {
         contact.resume();
+    } else if let Some(at) = contact.named_other_from(t.start) {
+        contact.missed(at);
     }
     // A state that may differ from the set's makes equal inputs no evidence
     // of equal content: under a digest of its own, only its rank commits it.
@@ -2041,6 +2045,54 @@ mod tests {
             round(&mut cs, TICK.due, &[]);
             let decided = step(&mut cs[2], &computed(0), TICK.due + PERIOD);
             assert_eq!(decided, before.then_some(Decision::Withheld));
+        }
+    }
+
+    // A naming resumes the engine it puts first unverified, from shadow too.
+    // An engine withdrawn over good ticks reads what that one reads, so only
+    // a digest of its own keeps it from committing another state beside it.
+    #[test]
+    fn a_naming_of_another_puts_a_withdrawn_engine_with_a_state_in_doubt() {
+        use crate::entry::{Body, Entry};
+        use crate::store::Change;
+        let tick = Tick {
+            index: 1,
+            start: 20 * MS,
+            end: 40 * MS,
+            due: 50 * MS,
+            ..TICK
+        };
+        for (stateless, first, withdrawn, doubt) in [
+            (false, 1, tick.start, true),
+            (true, 1, tick.start, false),
+            (false, 3, tick.start, false),
+            (false, 1, tick.end, false),
+        ] {
+            let order = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::Baseline {
+                    order: vec![first, 2],
+                    key: [0; 32],
+                    versions: Default::default(),
+                    apply_ns: tick.start,
+                },
+            };
+            let raft = openraft::Entry::<crate::TypeConfig> {
+                log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 7),
+                payload: openraft::EntryPayload::Normal(order.encode().unwrap()),
+            };
+            let mut cs = in_contact();
+            let c = &mut cs[2];
+            c.set_stateless(stateless);
+            c.withdraw(withdrawn);
+            c.follow(Change::Committed(&raft), 0);
+            let computed = Computed {
+                tick,
+                ..computed(0)
+            };
+            step(c, &computed, tick.due);
+            assert_eq!(c.apart() != 0, doubt, "{stateless} {first} {withdrawn}");
         }
     }
 

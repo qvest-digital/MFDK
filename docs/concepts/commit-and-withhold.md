@@ -112,6 +112,11 @@ What this costs:
   nobody commits applies later than the last
   ([below](#the-rank-order)).
 
+A naming can also end the shadow of an engine whose state is wrong. A
+class-3 engine withdrawn when a naming that puts another first applies
+therefore counts its state as possibly wrong too, whatever it withheld:
+it commits by its rank alone, and goes into shadow once a peer commits.
+
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.
 
@@ -129,9 +134,10 @@ two contents in them:
 
 - an engine withheld a good tick for another cause, such as lateness, while
   a peer committed it from a bad read;
-- a naming puts first an engine whose state differs, as after a resync,
-  while a peer is withdrawn over good ticks alone: neither has a sign of
-  the difference, and their digests are equal.
+- a naming resumes the engine it puts first unverified, also from shadow
+  over a bad tick. A peer withdrawn for any cause is in doubt then, but
+  one that learns the naming late, or that withdraws only after it
+  applied, can commit through beside it on equal digests.
 
 ## Evidence
 
