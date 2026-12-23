@@ -208,9 +208,10 @@ groups:
           ) > 0
         for: 30m
         labels: {severity: warning}
-      # A command waits for the lead, at most its cap, for the commit and
-      # for the tick grid, and one with a warm part for the build lead on
-      # top. A singleton has no lead and no cap.
+      # A command waits for the lead, at most its cap, for its log entry and
+      # the tick grid, at most another, and for its tick to be committed, a
+      # tick and the margin, which the cap contains; one with a warm part
+      # waits for the build lead on top. A singleton has no lead and no cap.
       - alert: MfdkCommandLatencyHigh
         expr: |
           histogram_quantile(0.99, sum by (namespace, release, le) (
@@ -218,7 +219,7 @@ groups:
           ))
           > on (namespace, release)
           (
-            2 * max by (namespace, release) (mfdk_replica_apply_lead_cap_seconds)
+            3 * max by (namespace, release) (mfdk_replica_apply_lead_cap_seconds)
             + max by (namespace, release) (mfdk_command_build_lead_seconds)
           )
         for: 5m

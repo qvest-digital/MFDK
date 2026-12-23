@@ -505,6 +505,8 @@ pub struct Served<R> {
     activated: Vec<(String, Gauge)>,
     /// The function's commands received here whose end is not counted yet.
     own: Mutex<BTreeMap<CommandId, Own>>,
+    /// Those applied whose tick the lane has not settled yet.
+    unseen: Mutex<VecDeque<Unseen>>,
 }
 
 /// A command this replica received.
@@ -517,6 +519,14 @@ struct Own {
     scheduled: bool,
     /// When this replica saw it committed, TAI ns.
     committed: Option<u64>,
+}
+
+/// An applied command this replica received, until its tick is committed.
+struct Unseen {
+    received: u64,
+    apply_at: u64,
+    /// When it took effect and was seen committed.
+    applied: u64,
 }
 
 /// Registers how late each port with an IS-05 command among `known` was
@@ -651,6 +661,7 @@ impl<R: Route> Served<R> {
             series: Default::default(),
             activated: Vec::new(),
             own: Mutex::default(),
+            unseen: Mutex::default(),
         })
     }
 
@@ -893,20 +904,33 @@ impl<R: Route> Served<R> {
             let Some(committed) = o.committed.filter(|_| !o.scheduled) else {
                 continue;
             };
-            // The reducer works ahead of the clock, so it often settles a
-            // command whose apply point is still to come.
-            let applied = c.record_of(*id).map_or(now, |r| r.apply_at);
-            let applied = applied.max(committed);
-            let end = now.max(applied);
-            let stages = [
-                ("commit_to_apply", applied - committed),
-                ("apply_to_observed", end - applied),
-                ("end_to_end", end.saturating_sub(o.received)),
-            ];
-            for (stage, took) in stages {
-                self.series.took(stage, took);
+            let apply_at = c.record_of(*id).map_or(now, |r| r.apply_at);
+            let applied = apply_at.max(committed);
+            self.series.took("commit_to_apply", applied - committed);
+            let mut unseen = lock(&self.unseen);
+            if unseen.len() == RECORDS {
+                unseen.pop_front();
             }
+            unseen.push_back(Unseen {
+                received: o.received,
+                apply_at,
+                applied,
+            });
         }
+        // The reducer works ahead of the clock, so most often the tick is
+        // still to come. One withheld here shows on another replica, and one
+        // that no tick shows within [`WAIT`] is given up.
+        lock(&self.unseen).retain(|u| {
+            let Some(written) = self.commands.on_air().settled(u.apply_at) else {
+                return now < u.applied + WAIT.as_nanos() as u64;
+            };
+            if let Some(written) = written {
+                let end = written.max(u.applied);
+                self.series.took("apply_to_observed", end - u.applied);
+                (self.series).took("end_to_end", end.saturating_sub(u.received));
+            }
+            false
+        });
     }
 
     /// Waits for the end of the command `id` to count it, for the last
@@ -1591,6 +1615,11 @@ mod tests {
             failed,
             unchanged,
         };
+        // The lane settles the tick starting at `start`.
+        let tick = |start, written| {
+            served.commands.on_air().settle(start, written);
+            served.take();
+        };
         let mut apply_at = 10 * S;
         for (n, outcome) in (1..).zip([
             "applied",
@@ -1652,6 +1681,10 @@ mod tests {
                 (of("count"), of("sum"))
             };
             if outcome == "applied" {
+                assert_eq!(stage("end_to_end").0, 0.0, "its tick is to come");
+            }
+            tick(apply_at, Some(apply_at + S / 4));
+            if outcome == "applied" {
                 assert_eq!(stage("submit_to_commit"), (1.0, 0.5));
                 assert_eq!(stage("commit_to_apply"), (1.0, 0.5));
                 assert_eq!(stage("apply_to_observed"), (1.0, 0.25));
@@ -1691,7 +1724,8 @@ mod tests {
             })
         };
         // The reducer works ahead of the clock: a command it settles
-        // before its apply point still waits for it.
+        // before its apply point ends once its tick is committed, the first
+        // from the apply point on.
         let before = stages();
         apply_at += 10 * S;
         NOW.store(apply_at - S - S / 4, Ordering::Relaxed);
@@ -1705,9 +1739,12 @@ mod tests {
         let (admitted, ()) = tokio::join!(served.admit(request("cut"), true), commit);
         admitted.unwrap();
         settle(done(vec![], vec![]));
+        tick(apply_at - S / 4, Some(apply_at));
+        let took = || -> Vec<f64> { stages().iter().zip(before).map(|(a, b)| a - b).collect() };
+        assert_eq!(took(), [0.25, 1.0, 0.0, 0.0]);
+        tick(apply_at + S / 4, Some(apply_at + S / 2));
+        assert_eq!(took(), [0.25, 1.0, 0.5, 1.75]);
         let after = stages();
-        let took: Vec<f64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
-        assert_eq!(took, [0.25, 1.0, 0.0, 1.25]);
 
         // How long a scheduled one waits is its sender's choice.
         apply_at += 10 * S;
@@ -1724,6 +1761,7 @@ mod tests {
         let (admitted, ()) = tokio::join!(served.admit(scheduled, true), commit);
         admitted.unwrap();
         settle(done(vec![], vec![]));
+        tick(apply_at, Some(apply_at));
         assert_eq!(ended("applied"), 3.0);
         assert_eq!(stages(), after, "a scheduled command has no latency");
 
@@ -1740,6 +1778,32 @@ mod tests {
         let (admitted, ()) = tokio::join!(served.admit(request("cut"), true), commit);
         assert!(admitted.is_ok(), "{admitted:?}");
         assert_eq!(ended("applied"), 4.0);
+        // Its tick, withheld here, shows on another replica.
+        let end = || stages()[3];
+        let before = end();
+        tick(apply_at, None);
+        tick(apply_at + S, Some(apply_at + 2 * S));
+        assert_eq!(end(), before);
+        assert!(lock(&served.unseen).is_empty());
+
+        // One the lane settles no tick for is given up.
+        apply_at += 10 * S;
+        let stamp = Stamp { apply_at, ..stamp };
+        let commit = async {
+            let call: CommandCall = handed.recv().await.unwrap();
+            enter(Body::Commands(vec![(call.envelope, stamp)]));
+            call.answer.send(Ok(stamp)).unwrap();
+        };
+        let (admitted, ()) = tokio::join!(served.admit(request("cut"), true), commit);
+        admitted.unwrap();
+        settle(done(vec![], vec![]));
+        let wait = WAIT.as_nanos() as u64;
+        NOW.store(apply_at + wait - 1, Ordering::Relaxed);
+        served.take();
+        assert_eq!(lock(&served.unseen).len(), 1);
+        NOW.store(apply_at + wait, Ordering::Relaxed);
+        served.take();
+        assert!(lock(&served.unseen).is_empty());
 
         // One admission refuses counts where its sender is answered.
         let counts = || {

@@ -873,7 +873,7 @@
       "name": "mfdk_command_latency_seconds",
       "type": "histogram",
       "unit": "seconds",
-      "help": "Per command received here that asked to apply at once: submit_to_commit, from its receipt until it is seen committed; commit_to_apply, from there until its apply point; apply_to_observed, how far past both its result was seen, 0 for one the reducer settled ahead of its apply point; end_to_end, the sum of the three. The result is that of the function state, not yet of the output",
+      "help": "Per command received here that asked to apply at once: submit_to_commit, from its receipt until it is seen committed; commit_to_apply, from there until its apply point; apply_to_observed, from the later of both until this replica committed the first tick from the apply point on, 0 for a tick written ahead; end_to_end, the sum of the three. One whose tick this replica withheld has neither of the last two",
       "labels": {"stage": ["submit_to_commit", "commit_to_apply", "apply_to_observed", "end_to_end"]},
       "buckets": [0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.2, 0.3, 0.5, 1, 2, 5],
       "profiles": ["singleton", "lockstep", "2w"],

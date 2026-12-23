@@ -14,7 +14,9 @@
 //! which the flow does not tell from silence, so an audio tick counts once
 //! the merged flow passed it and this replica committed it.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use mfdk_mxl::domain::Domain;
@@ -28,11 +30,18 @@ use mfdk_time::{IndexMath, Rate};
 /// merged flow may have been created anew.
 const STALLED: Duration = Duration::from_millis(200);
 
+/// The settled ticks kept for [`OnAir::settled`]: over 100 ms at any tick
+/// period from 0.1 ms, and a command's end is looked up every 10 ms.
+const SETTLED: usize = 1024;
+
 /// How far the outputs are on air, as tick starts in TAI ns.
 #[derive(Default)]
 pub struct OnAir {
     through: AtomicU64,
     committed: AtomicU64,
+    /// The start of each of the lane's newest ticks with the function's
+    /// result and when it was committed, `None` for a withheld one.
+    settled: Mutex<VecDeque<(u64, Option<u64>)>>,
     waiting: AtomicUsize,
 }
 
@@ -56,18 +65,51 @@ impl OnAir {
         report: &Report,
         singleton: bool,
     ) {
-        if let Report::Tick {
+        let Report::Tick {
             tick,
-            fate: Fate::Committed | Fate::Late,
+            fate,
+            written,
             ..
         } = *report
-            && let Some(times) = schedule.times(tick)
-        {
+        else {
+            return;
+        };
+        let written = match fate {
+            Fate::Committed | Fate::Late => Some(written),
+            Fate::Withheld(_) => None,
+            Fate::Invalid | Fate::Filled(_) => return,
+        };
+        let Some(times) = schedule.times(tick) else {
+            return;
+        };
+        self.settle(times.start, written);
+        if written.is_some() {
             self.committed(times.start);
             if singleton {
                 self.reached(times.start);
             }
         }
+    }
+
+    fn ticks(&self) -> MutexGuard<'_, VecDeque<(u64, Option<u64>)>> {
+        self.settled.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lane committed the tick starting at `start` at `written`, or
+    /// withheld it.
+    pub(crate) fn settle(&self, start: u64, written: Option<u64>) {
+        let mut ticks = self.ticks();
+        if ticks.len() == SETTLED {
+            ticks.pop_front();
+        }
+        ticks.push_back((start, written));
+    }
+
+    /// When the lane committed the first tick the apply point `at` took
+    /// effect in, `Some(None)` where it withheld it; `None` before.
+    pub(crate) fn settled(&self, at: u64) -> Option<Option<u64>> {
+        let ticks = self.ticks();
+        ticks.iter().find(|(s, _)| *s >= at).map(|(_, w)| *w)
     }
 
     /// This replica's lane committed the tick starting at `start`.
@@ -235,7 +277,9 @@ mod tests {
 
     // Only a tick that carries the function's result counts, in time or
     // late: neither a fill nor a tick withheld or INVALID. A replica's own
-    // commit is not on air by itself.
+    // commit is not on air by itself. A command shows in the first such tick
+    // from its apply point on, at the instant the lane wrote it, unless the
+    // lane withheld one before; only the newest ticks are kept.
     #[test]
     fn a_tick_counts_once_the_lane_committed_its_result() {
         let schedule = schedule(Harness, Rate::new(50, 1).unwrap(), 1);
@@ -253,7 +297,7 @@ mod tests {
                 tick,
                 fate,
                 digest: 0,
-                written: 0,
+                written: tick - first,
             };
             alone.report(&schedule, &report, true);
             member.report(&schedule, &report, false);
@@ -261,6 +305,13 @@ mod tests {
             assert_eq!(member.committed.load(Ordering::Acquire), start(through));
             assert_eq!(member.through(), 0);
         }
+        let settled = [0, 1, 3, 5].map(|k| member.settled(start(first + k)));
+        assert_eq!(settled, [Some(Some(0)), Some(None), Some(Some(4)), None]);
+        for k in 0..SETTLED as u64 {
+            member.settle(start(first + 5 + k), None);
+        }
+        assert_eq!(member.settled(0), Some(None));
+        assert_eq!(member.ticks().len(), SETTLED);
     }
 
     // A flow created anew after its writer went away is read from there

@@ -1236,8 +1236,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 40m, alertname: MfdkApplyLeadAtCap, exp_alerts: []}
-  # At a cap of 0.06 s the commands of r take 0.2 to 0.3 s, with 0.15 s to
-  # build a warm part, and those of q 0.06 to 0.08 s with none; b is as
+  # At a cap of 0.06 s the commands of r take 0.2 to 0.3 s, with 0.05 s to
+  # build a warm part, and those of q 0.08 to 0.15 s with none; b is as
   # slow as r and takes 0.2 s to build. s is a singleton, as slow as r and
   # without a lead.
   - interval: 15s
@@ -1259,6 +1259,8 @@ tests:
       - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.06"}'
         values: '0x60'
       - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.08"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.15"}'
         values: '0+1x60'
       - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.2"}'
         values: '0+1x60'
@@ -1291,7 +1293,7 @@ tests:
       - series: 'mfdk_command_build_lead_seconds{namespace="a", release="b", pod="b-0"}'
         values: '0.2x60'
       - series: 'mfdk_command_build_lead_seconds{namespace="a", release="r", pod="r-0"}'
-        values: '0.15x60'
+        values: '0.05x60'
       - series: 'mfdk_command_build_lead_seconds{namespace="a", release="q", pod="q-0"}'
         values: '0x60'
     alert_rule_test:
