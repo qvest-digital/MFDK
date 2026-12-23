@@ -416,7 +416,7 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => return refuse(78, &e),
     };
-    let health = Arc::new(Health::exported(&registry));
+    let health = Arc::new(Health::exported(&registry, tai_now));
     let listen = std::env::var("MFDK_OPS_LISTEN").ok();
     let served = mfdk_obs::ops::bind(listen.as_deref())
         .and_then(|l| mfdk_obs::ops::serve(l, health.clone().routes(registry.clone())));
@@ -513,7 +513,7 @@ mod tests {
     fn the_witness_exports_the_series_the_schema_gives_it() {
         let r = Registry::new();
         let _series = Series::new(&r, ["0".to_owned()]);
-        let _health = Health::exported(&r);
+        let _health = Health::exported(&r, tai_now);
         let text = r.render();
         for spec in &mfdk_obs::metrics::schema().series {
             let exported = text.contains(&format!("# TYPE {} ", spec.name));

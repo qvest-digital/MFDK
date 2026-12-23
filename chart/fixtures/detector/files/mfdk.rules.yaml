@@ -1,10 +1,34 @@
-# Alert rules over the series of schemas/metrics-schema.json. Each
-# aggregates by namespace and release, the labels the chart's
+# Alert and recording rules over the series of
+# schemas/metrics-schema.json. Each alert aggregates by namespace and release, the labels the chart's
 # ServiceMonitor gives every series, and carries a severity;
 # docs/reference/observability.md says what each means.
 groups:
   - name: mfdk
     rules:
+      # A pod's TAI clock less the scraping Prometheus's clock, which stamps
+      # the sample as the scrape starts. A slow scrape only adds to it, so
+      # the least of 5 min is the one to keep.
+      - record: mfdk:clock_tai:lead5m
+        expr: |
+          min by (namespace, pod) (min_over_time(
+            (mfdk_clock_tai_seconds - timestamp(mfdk_clock_tai_seconds))[5m:15s]
+          ))
+      # The clock of each pod less the median clock of the engines that
+      # write the flow its input reads: Prometheus's own clock cancels out.
+      # No series for a flow that no scraped engine writes.
+      - record: mfdk_input_upstream_offset_seconds
+        expr: |
+          max by (namespace, release, pod, input) (
+            max by (namespace, release, pod, input, flow_id) (mfdk_input_info)
+            * on (namespace, pod) group_left mfdk:clock_tai:lead5m
+            - on (flow_id) group_left
+            quantile by (flow_id) (0.5,
+              max by (namespace, pod, flow_id) (
+                label_replace(mfdk_output_info, "flow_id", "$1", "output_flow_id", "(.+)")
+              )
+              * on (namespace, pod) group_left mfdk:clock_tai:lead5m
+            )
+          )
       - alert: MfdkDown
         expr: min by (namespace, release) (up{function!=""}) == 0
         for: 2m

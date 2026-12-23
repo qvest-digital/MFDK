@@ -1302,3 +1302,33 @@ tests:
         alertname: MfdkCommandLatencyHigh
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
+  # The clock of r-0 is 0.25 s ahead of the scraper's TAI and those of u,
+  # which writes the flow it reads, 0.125, 0.5 and 9 s: it is 0.25 s behind
+  # their median. One scrape of r-0 took 2 s longer. No scraped engine
+  # writes the flow of its input `other`.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_clock_tai_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '37.25+15x10 204.25 217.25+15x8'
+      - series: 'mfdk_clock_tai_seconds{namespace="b", release="u", pod="u-0"}'
+        values: '37.125+15x20'
+      - series: 'mfdk_output_info{namespace="b", release="u", pod="u-0", output="out", member_flow_id="m0", output_flow_id="f", identity="L3", preference="FirstArrival"}'
+        values: '1x20'
+      - series: 'mfdk_clock_tai_seconds{namespace="b", release="u", pod="u-1"}'
+        values: '37.5+15x20'
+      - series: 'mfdk_output_info{namespace="b", release="u", pod="u-1", output="out", member_flow_id="m1", output_flow_id="f", identity="L3", preference="FirstArrival"}'
+        values: '1x20'
+      - series: 'mfdk_clock_tai_seconds{namespace="b", release="u", pod="u-2"}'
+        values: '46+15x20'
+      - series: 'mfdk_output_info{namespace="b", release="u", pod="u-2", output="out", member_flow_id="m2", output_flow_id="f", identity="L3", preference="FirstArrival"}'
+        values: '1x20'
+      - series: 'mfdk_input_info{namespace="a", release="r", pod="r-0", input="in", flow_id="f", domain="d"}'
+        values: '1x20'
+      - series: 'mfdk_input_info{namespace="a", release="r", pod="r-0", input="other", flow_id="x", domain="d"}'
+        values: '1x20'
+    promql_expr_test:
+      - expr: mfdk_input_upstream_offset_seconds
+        eval_time: 2m45s
+        exp_samples:
+          - labels: 'mfdk_input_upstream_offset_seconds{namespace="a", release="r", pod="r-0", input="in"}'
+            value: -0.25

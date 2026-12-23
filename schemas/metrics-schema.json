@@ -666,6 +666,28 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_clock_tai_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The process's TAI clock as the scrape read it",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+
+    {
+      "name": "mfdk_input_upstream_offset_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The process's clock less the median clock of the instance that writes the input's flow; no process exports it, a recording rule of alerts/mfdk.rules.yaml computes it",
+      "labels": {"input": "input"},
+      "profiles": [],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+
+    {
       "name": "mfdk_clock_verified",
       "type": "gauge",
       "unit": "",
