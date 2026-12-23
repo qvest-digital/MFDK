@@ -281,6 +281,42 @@ writer opens the slot for a later index, `grainCount` grains on, or
 writes the same ring positions, a ring on, so a view is read within its
 tick.
 
+A grain good when it was read can be bad before `process` is done with it.
+Once `process` returned and every input was read, the tick thread looks
+at each grain the tick used again:
+
+```mermaid
+flowchart LR
+    U[grain N, used] --> T{now before the end of<br/>grain N + grainCount - 1<br/>plus the earliest commit?}
+    T -- no --> B[tick Suspect]
+    T -- yes --> H{header read again:<br/>still grain N, valid?}
+    H -- no --> B
+    H -- yes --> G[tick stands]
+```
+
+The time limit is for a copy of a flow, whose slot can keep the header of
+grain N and take bytes the producer wrote for a later one: a producer
+that commits no earlier than its flow's
+earliest commit tag says, 0 without one, reuses the slot from then on.
+One that commits earlier is not covered. A tick made `Suspect` is
+withheld by a replica and written as each output's fill by a singleton,
+its input is reported as a failed read, and no later tick repeats the
+grain. A replica whose tick was also withheld for another reason, such as
+being late, still learns of it
+([Commit and withhold](commit-and-withhold.md#suspect-ticks)). A replay ends
+its attempt as `replay_too_slow` instead
+([Joins](joins.md#the-replay-thread-and-the-hand-off)).
+
+These still read as good:
+
+- a grain of a copy whose ring is longer than its producer's, or whose
+  earliest commit tag is older than the producer's, as a copy keeps the
+  tags it was created with: the limit is then too late;
+- a grain whose header shows every slice before its payload is there, or
+  whose payload was cut short under a good header;
+- audio written over while `process` uses it, as audio is not looked at
+  again, or in the producer's ring before a copy took it.
+
 ## Writing a member flow
 
 A replica writes only its own member flow of each output. Its id is

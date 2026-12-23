@@ -2358,6 +2358,8 @@ pub struct Decider {
     /// No unverified page can include a tick skipped or withheld for
     /// another reason, even when shadow was already in force.
     clean_from: u64,
+    /// The newest [`Held::suspect`] taken.
+    suspect: u64,
 }
 
 /// The fence of `replica`'s lane, its decider and its tick thread's
@@ -2427,6 +2429,7 @@ pub fn fence(
             .map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
         told_diverged: false,
         clean_from: 0,
+        suspect: 0,
     };
     let catch = Catch::new(replica.record, view, (fault, skip), applied);
     (fence, decider, catch)
@@ -2663,6 +2666,13 @@ impl Decider {
         let mut changed = Vec::new();
         let (hashed, block, clock) = (&self.hashed_now, self.block, &self.clock);
         let mut shadow = false;
+        // A suspect tick never handed over; the tick stepped, if suspect
+        // itself, is withheld below.
+        let missed = held.suspect > self.suspect && held.suspect <= t.start;
+        self.suspect = self.suspect.max(held.suspect);
+        if missed {
+            self.clean_from = self.clean_from.max(held.suspect);
+        }
         let (mut divergence, mut withheld) = (None, false);
         let now = self.exchange.with(|contact, now| {
             // A replica missing its state diverges on every tick it
@@ -2670,6 +2680,9 @@ impl Decider {
             // hand-off that came after the commands were read counts.
             let diverged = diverged || !contact.built();
             clock.set_g(contact.timing(now).g);
+            if missed {
+                contact.missed(decided.len() as u16, held.suspect);
+            }
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.
             contact.set_processed(Some(t.end), None);
@@ -3636,6 +3649,7 @@ mod tests {
             allowance: 0,
             digest: 0,
             may_commit_through: true,
+            suspect: 0,
         };
         let of = |grain: bool, block: u64, tick: u64| {
             let splice = Splice::new(0, tick_rate(block), block, !grain);
@@ -3712,6 +3726,7 @@ mod tests {
             allowance: 0,
             digest: 0,
             may_commit_through: true,
+            suspect: 0,
         };
         for a in [
             (4, Answer::Commit),
@@ -3760,6 +3775,7 @@ mod tests {
             allowance: 0,
             digest: 0,
             may_commit_through: true,
+            suspect: 0,
         };
         assert!(fence.ask(&held(1)));
         assert!(fence.ask(&held(2)));
@@ -3830,6 +3846,7 @@ mod tests {
             allowance: 0,
             digest: 0,
             may_commit_through: true,
+            suspect: 0,
         };
         for a in [(1, Answer::Withhold), (2, shadow), (3, Answer::Commit)] {
             answer.push(a).unwrap();
@@ -4080,6 +4097,7 @@ mod tests {
             allowance: 0,
             digest: 0,
             may_commit_through: true,
+            suspect: 0,
         };
         for tick in 1..6 {
             let outcome = catch.call(&mut armed, tick * 10, || Outcome::Write);

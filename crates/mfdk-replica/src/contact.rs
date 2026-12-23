@@ -3000,6 +3000,25 @@ impl Contact {
         self.branch.take()
     }
 
+    /// Moves [`Contact::withheld_end`] of `output` up to `end`.
+    fn withheld_until(&mut self, output: u16, end: u64) {
+        match self.withheld_end.iter_mut().find(|(o, _)| *o == output) {
+            Some((_, e)) => *e = (*e).max(end),
+            None => self.withheld_end.push((output, end)),
+        }
+    }
+
+    /// Counts a tick that ended at `end`, and that [`crate::withhold::step`]
+    /// never saw, as withheld on each of `outputs`: its result is not the
+    /// set's, and a state may carry it on. The voter is withdrawn from `end`
+    /// on, and no unit begun before resumes it.
+    pub fn missed(&mut self, outputs: u16, end: u64) {
+        self.withdraw(end);
+        if !self.shadow {
+            (0..outputs).for_each(|o| self.withheld_until(o, end));
+        }
+    }
+
     /// Records this voter's status of `tick` for its reports until
     /// `until`, replacing an earlier one of the same tick.
     pub fn set_status(
@@ -3020,16 +3039,10 @@ impl Contact {
             silence,
             until,
         };
-        let bound = self
-            .withheld_end
-            .iter_mut()
-            .find(|(o, _)| *o == tick.output);
-        match bound {
-            Some((_, e)) if !self.shadow && kind == Kind::Withheld => *e = (*e).max(tick.end),
-            Some(_) => {}
-            None if self.shadow => self.withheld_end.push((tick.output, tick.start)),
-            None if kind == Kind::Withheld => self.withheld_end.push((tick.output, tick.end)),
-            None => {}
+        if !self.shadow && kind == Kind::Withheld {
+            self.withheld_until(tick.output, tick.end);
+        } else if self.shadow && self.withheld_end(tick.output).is_none() {
+            self.withheld_end.push((tick.output, tick.start));
         }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
         match self.ticks.iter_mut().find(same) {

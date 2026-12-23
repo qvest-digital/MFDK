@@ -586,6 +586,17 @@ pub fn decide_at(
     times: Times,
     digests: [u64; 3],
 ) -> (Vec<bool>, u64) {
+    decide_after(fences, tick, times, digests, [0; 3])
+}
+
+/// As [`decide_at`], each engine's newest suspect tick ending at `suspects`.
+pub fn decide_after(
+    fences: &mut [Lane],
+    tick: u64,
+    times: Times,
+    digests: [u64; 3],
+    suspects: [u64; 3],
+) -> (Vec<bool>, u64) {
     let mut decided = vec![None; fences.len()];
     let mut allocations = 0;
     let deadline = Instant::now() + STUCK;
@@ -601,6 +612,7 @@ pub fn decide_at(
                 allowance: 0,
                 digest: digests[k],
                 may_commit_through: true,
+                suspect: suspects[k],
             };
             let now = tai_now();
             if decided[k].is_none() {

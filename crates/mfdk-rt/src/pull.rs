@@ -468,6 +468,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 withheld,
                 digest: 0,
                 done: now,
+                suspect: self.lane.suspect,
             });
             match self.await_params()? {
                 Some(h) => halted = h,
@@ -495,6 +496,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 withheld: withheld.or(Some(Reason::Halted)),
                 digest: 0,
                 done: now,
+                suspect: self.lane.suspect,
             });
             return Ok(());
         }
@@ -527,6 +529,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             withheld,
             digest: 0,
             done: self.clock.now(),
+            suspect: lane.suspect,
         };
         let result = match result {
             Ok(outcome) => {
@@ -534,8 +537,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 if pending.withheld != Some(Reason::Preparation) {
                     lane.ran(tick, &times, now, pending.done);
                 }
-                pending.outcome = outcome;
-                pending.digest = lane.digest(tick);
+                (pending.digest, pending.outcome) = lane.digest(tick, outcome, self.clock);
+                pending.suspect = lane.suspect;
                 Ok(())
             }
             Err(_) => {
@@ -649,6 +652,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 withheld: Some(Reason::Late),
                 digest: 0,
                 done: self.clock.now(),
+                suspect: lane.suspect,
             });
         }
         // Rendered into the hold rings, withheld or never run: the clock

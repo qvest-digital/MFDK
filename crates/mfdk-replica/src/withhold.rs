@@ -811,7 +811,8 @@ mod tests {
     // 1 withheld tick 0 with its clock unverified, so it withdrew. Tick 1
     // completes a whole unit, which 2 and 3 commit with hash 5: 1 commits
     // it through and resumes with hash 5, diverges with another, and stays
-    // withdrawn on a unit that started before tick 0 ended.
+    // withdrawn on a unit that started before tick 0 ended. So it does when
+    // it never stepped tick 0, a suspect one, and was told of it.
     #[test]
     fn a_withdrawn_replica_resumes_on_a_whole_unit_equal_to_the_committers() {
         use crate::report::UnitRecord;
@@ -821,13 +822,22 @@ mod tests {
             (6, 20 * MS, Some(Decision::Withheld), None),
             (5, 10 * MS, through, Some(Some(0))),
         ];
-        for (hash, unit_start, decided, withdrawn) in cases {
+        let missed = cases.clone().map(|(hash, start, decided, withdrawn)| {
+            let from = withdrawn.map(|w: Option<u64>| w.map(|_| TICK.end));
+            (hash, start, decided, from, true)
+        });
+        let stepped = cases.map(|(h, s, d, w)| (h, s, d, w, false));
+        for (hash, unit_start, decided, withdrawn, missed) in stepped.into_iter().chain(missed) {
             let mut cs = in_contact();
             let unverified = Computed {
                 clock_verified: false,
                 ..computed(0)
             };
-            step(&mut cs[0], &unverified, TICK.due);
+            if missed {
+                cs[0].missed(1, TICK.end);
+            } else {
+                step(&mut cs[0], &unverified, TICK.due);
+            }
             let next = Computed {
                 tick: Tick {
                     index: 1,

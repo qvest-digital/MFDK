@@ -9,7 +9,8 @@
 //! first asks for it, and every input it did not ask for is read after it,
 //! so every input gates the tick; the slices of a discrete grain are
 //! judged at that read. A failed read hands `process` the input's
-//! declared fill.
+//! declared fill. A grain that went bad by the time every input was read,
+//! after `process`, makes the tick suspect.
 //!
 //! An audio read of a replica also fails where the head does not vouch
 //! for its samples: below the first head seen since the flow opened, or
@@ -55,7 +56,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
@@ -65,14 +66,15 @@ use mfdk_describe::tick::{
 };
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{
-    Essence, FlowDef, Format, Mismatch, black, black_planes, check_frame, digest, sample_rate,
+    Essence, FlowDef, Format, Mismatch, black, black_planes, check_frame, digest, lateness,
+    sample_rate,
 };
 use mfdk_mxl::read::{Failure, Reader, SampleView, input_range};
 use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
 use mxl_sys::mxlStatus;
 
-use crate::clock::{ClockSteps, Watch};
+use crate::clock::{Clock, ClockSteps, Watch};
 use crate::params::{Change, Enabled, Flow, Route, Taker};
 use crate::ring::{Consumer, Producer, ring};
 use crate::schedule::{Profile, Schedule, Times};
@@ -248,6 +250,11 @@ pub struct Held {
     pub digest: u64,
     /// False for `Suspect`: equal digests of nothing prove nothing.
     pub may_commit_through: bool,
+    /// The end of the newest `Suspect` tick up to this one, 0 before the
+    /// first. One the runtime withheld, late or without its params, is
+    /// never handed over, yet a state carried from tick to tick holds what
+    /// it took: the fence then counts it as withheld by the replica.
+    pub suspect: u64,
 }
 
 /// The fence of a replicated profile: whether a computed tick commits.
@@ -528,6 +535,15 @@ impl Trust {
     }
 }
 
+/// Until when the bytes of grain `index` can be its own in a ring of
+/// `grains` whose producer commits a grain `earliest` ns after its end at
+/// the earliest: the producer then reuses its slot. A copy of the flow can
+/// keep the grain's header and take bytes of the later grain from there on.
+fn good_until(math: &impl IndexMath, rate: Rate, index: u64, grains: u64, earliest: i64) -> u64 {
+    math.time_of(rate, index.saturating_add(grains))
+        .saturating_add_signed(earliest)
+}
+
 /// An input of a running lane.
 pub(crate) struct Input<'d, 'l> {
     pub(crate) spec: InputSpec,
@@ -552,6 +568,10 @@ pub(crate) struct Input<'d, 'l> {
     held_len: Cell<usize>,
     held_index: Cell<Option<u64>>,
     last_good: Cell<Option<u64>>,
+    /// The grain whose bytes in the ring the tick used.
+    used: Cell<Option<u64>>,
+    /// The earliest commit the reader's flow publishes, 0 without one.
+    earliest: i64,
     silence: Silence,
     /// An envelope of no events, an event input's empty fill.
     empty: [u8; ENVELOPE_HEADER_BYTES as usize],
@@ -616,6 +636,8 @@ impl<'d, 'l> Input<'d, 'l> {
             held_len: Cell::new(held_len),
             held_index: Cell::new(None),
             last_good: Cell::new(None),
+            used: Cell::new(None),
+            earliest: 0,
             silence: Silence {
                 zeros: Vec::new(),
                 channels,
@@ -659,6 +681,7 @@ impl<'d, 'l> Input<'d, 'l> {
     /// is swapped.
     pub(crate) fn clear(&mut self) {
         self.got.set(Got::Unread);
+        self.used.set(None);
         *self.samples.get_mut() = None;
     }
 
@@ -688,6 +711,7 @@ impl<'d, 'l> Input<'d, 'l> {
             held: slot,
             own,
             rate,
+            earliest,
             ..
         } = opened;
         self.clear();
@@ -695,6 +719,7 @@ impl<'d, 'l> Input<'d, 'l> {
         self.inode = inode;
         self.own = Some(own);
         self.spec.rate = rate;
+        self.earliest = earliest;
         self.watch = (u64::MAX, now);
         self.take_slot(slot)
     }
@@ -764,6 +789,7 @@ impl<'d, 'l> Input<'d, 'l> {
                     };
                     if !matches!(got, Got::Failed) {
                         self.last_good.set(Some(self.range.start));
+                        self.used.set(Some(self.range.start));
                     }
                     got
                 }
@@ -818,7 +844,38 @@ impl<'d, 'l> Input<'d, 'l> {
             held[..n].copy_from_slice(&view.payload[..n]);
             self.held_len.set(n);
             self.held_index.set(Some(good));
+            self.used.set(Some(good));
         }
+    }
+
+    /// Whether the grain the tick used went bad by `now`, which is read
+    /// after its last use: its slot was written again, or could have been
+    /// where the flow is a copy ([`good_until`]). It is then the input's
+    /// failed read, and no later tick repeats it.
+    fn outlived(&self, math: &impl IndexMath, now: u64) -> bool {
+        let (Some(used), Some(reader)) = (self.used.get(), &self.reader) else {
+            return false;
+        };
+        let grains = reader.depth().map_or(0, |depth| depth + 1);
+        let failure = if now >= good_until(math, self.spec.rate, used, grains, self.earliest) {
+            Failure::TooLate
+        } else {
+            // The header is read after the bytes the tick used.
+            fence(Ordering::Acquire);
+            match reader.grain(used) {
+                Ok(_) => return false,
+                Err(e) => e,
+            }
+        };
+        self.found.set(Found::Failed(failure));
+        if self.last_good.get() == Some(used) {
+            self.last_good.set(None);
+        }
+        if self.held_index.get() == Some(used) {
+            self.held_len.set(0);
+            self.held_index.set(None);
+        }
+        true
     }
 
     /// Whether the input's fill is a grain it read itself, which the peers
@@ -1076,6 +1133,8 @@ pub(crate) struct Opened<'d, 'l> {
     rate: Rate,
     /// The margin the input needs at that rate.
     margin: u64,
+    /// The earliest commit it publishes, 0 without one.
+    earliest: i64,
     /// Seen from the open on, also while the flow waits for its tick.
     trust: Trust,
 }
@@ -1157,6 +1216,7 @@ pub(crate) fn open<'d, 'l>(
         own: digest(&def),
         rate: at,
         margin: spec.margin(at),
+        earliest: lateness(&def).map_or(0, |(_, earliest)| earliest),
         trust,
     })
 }
@@ -1657,6 +1717,8 @@ pub(crate) struct Pending {
     pub(crate) withheld: Option<Reason>,
     pub(crate) digest: u64,
     pub(crate) done: u64,
+    /// [`Held::suspect`].
+    pub(crate) suspect: u64,
 }
 
 /// What to do with a pending tick now.
@@ -1876,7 +1938,14 @@ impl crate::replay::History for Replayed<'_, '_, '_, '_> {
             Some(reader) => reader.grain(range.start).map(drop),
         };
         i.arrived = read;
+        // Judged by `outlived` whether or not `process` asks for it.
+        i.used
+            .set((read.is_ok() && i.spec.format.discrete()).then_some(i.range.start));
         read
+    }
+
+    fn outlived(&self, math: &impl IndexMath, now: u64) -> bool {
+        self.inputs.0.iter().any(|i| i.outlived(math, now))
     }
 
     fn rate(&mut self, input: usize) -> Rate {
@@ -1932,6 +2001,8 @@ pub struct Lane<'d, 'l, P, M> {
     pub(crate) pending: VecDeque<Pending>,
     /// The last pending tick [`ask`] passed.
     asked: Option<u64>,
+    /// [`Held::suspect`], as of the last tick computed.
+    pub(crate) suspect: u64,
     /// The most ticks pending: one while an output holds grains, the
     /// hold ring's blocks when every output is audio.
     gate: usize,
@@ -2169,6 +2240,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             anchor: first,
             pending: VecDeque::with_capacity(capacity),
             asked: None,
+            suspect: 0,
             gate: if audio { capacity } else { 1 },
             audio,
             overlong,
@@ -2576,6 +2648,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 withheld: Some(Reason::Late),
                 digest: 0,
                 done: now,
+                suspect: self.suspect,
             });
         }
     }
@@ -2706,11 +2779,40 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         self.report(Report::Ran { tick, late, load });
     }
 
+    /// The `outcome` of tick `tick`, suspect if a grain it used went bad by
+    /// now ([`Input::outlived`]). Every tick `process` ran for passes here,
+    /// whatever withholds it, so the next one handed to the fence tells of a
+    /// suspect one ([`Held::suspect`]).
+    pub(crate) fn outlived(
+        &mut self,
+        tick: u64,
+        mut outcome: Outcome,
+        clock: &impl Clock,
+    ) -> Outcome {
+        let (math, now) = (self.schedule.math(), clock.now());
+        for input in &self.inputs {
+            if input.outlived(math, now) {
+                outcome = Outcome::Suspect("an input's grain was written over");
+            }
+        }
+        if matches!(outcome, Outcome::Suspect(_)) {
+            self.suspect = self.schedule.times(tick).map_or(self.suspect, |t| t.end);
+        }
+        outcome
+    }
+
     /// The digest of the inputs whose read failed or that repeat a grain at
-    /// computed tick `tick` ([`failed_digest`]); reports what the tick found
-    /// of each input.
-    pub(crate) fn digest(&mut self, tick: u64) -> u64 {
+    /// computed tick `tick` ([`failed_digest`]), and its `outcome` as
+    /// [`Lane::outlived`] leaves it; reports what the tick found of each
+    /// input.
+    pub(crate) fn digest(
+        &mut self,
+        tick: u64,
+        outcome: Outcome,
+        clock: &impl Clock,
+    ) -> (u64, Outcome) {
         let digest = failed_digest(&self.inputs);
+        let outcome = self.outlived(tick, outcome, clock);
         for i in 0..self.inputs.len() {
             let input = &self.inputs[i];
             self.report(Report::Read {
@@ -2722,7 +2824,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 found: input.found.get(),
             });
         }
-        digest
+        (digest, outcome)
     }
 
     /// What to do with pending tick `p` at `now`, or `None` to wait.
@@ -2940,6 +3042,7 @@ fn held(p: &Pending, allowance: u64) -> Held {
         allowance,
         digest: p.digest,
         may_commit_through: !matches!(p.outcome, Outcome::Suspect(_)),
+        suspect: p.suspect,
     }
 }
 
@@ -3163,6 +3266,23 @@ mod tests {
         ticks
     }
 
+    // A producer that commits every grain at its earliest commit reuses the
+    // slot of grain `k` no sooner than its limit, and a reader has the ring
+    // less one grain from the end of `k` until then, at every rate.
+    #[test]
+    fn a_grain_is_good_until_its_slot_can_be_written_again() {
+        for (n, d) in [(25, 1), (50, 1), (60_000, 1001)] {
+            let rate = Rate::new(n, d).unwrap();
+            let (k, ring) = (1_000_000_000, 10);
+            for earliest in [-10_000_000, 0, 30_000_000] {
+                let until = good_until(&Harness, rate, k, ring, earliest);
+                let end = Harness.time_of(rate, k + 1).saturating_add_signed(earliest);
+                let periods = 9 * 1_000_000_000 * d as u64 / n as u64;
+                assert!((until - end).abs_diff(periods) <= 1, "{n}/{d} {earliest}");
+            }
+        }
+    }
+
     // A source whose head is past each tick's end when the tick is due
     // fails no read of a tick that starts at or after the head the flow was
     // opened at. One opened during tick 0 fails that tick, and one first
@@ -3324,6 +3444,7 @@ mod tests {
             withheld: None,
             digest,
             done,
+            suspect: 0,
         }
     }
 

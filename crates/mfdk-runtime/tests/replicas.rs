@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, again, all_commit,
-    check_taken, connect, decide, decide_at, decide_computed, decide_from, decide_hashed, fences,
-    fences_hashing, formed,
+    check_taken, connect, decide, decide_after, decide_at, decide_computed, decide_from,
+    decide_hashed, fences, fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -1636,6 +1636,7 @@ fn a_turn_decides_every_tick_due_by_it() {
         allowance: 0,
         digest: 0,
         may_commit_through: true,
+        suspect: 0,
     };
     let mut next = 0;
     for turn in 1..=TURNS {
@@ -3119,6 +3120,53 @@ fn a_shadow_voter_resumes_on_the_units_it_computed() {
     });
 }
 
+// Engine 2 took a bad grain into its state in a tick its lane withheld
+// itself, so no fence decided that tick. The next tick tells of it: the
+// engine withdraws, its unit then differs from the one its peers
+// committed, which diverges it, and it withholds every tick until it takes
+// the set's state. From that it computes what the set does and commits
+// again.
+#[test]
+fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let mut tick = all_commit(&mut lanes, 0);
+    let deadline = Instant::now() + STUCK;
+    let start = tai_now() + 20 * MS;
+    let end = start + 20 * MS;
+    let times = Times {
+        start,
+        end,
+        due: end,
+        earliest: end,
+        bound: end + TIMING.d,
+        withhold: end + TIMING.d + TIMING.w,
+    };
+    let state = |lane: &Lane| lane.2.with(|c, _| (c.withdrawn(), c.diverged()));
+    let committed = decide_after(&mut lanes, tick, times, [0; 3], [0, 0, start]).0;
+    assert_eq!(committed[..2], [true; 2]);
+    assert_eq!(state(&lanes[2]), (Some(start), false));
+    while !state(&lanes[2]).1 {
+        assert!(Instant::now() < deadline, "engine 2 never diverged");
+        tick += 1;
+        decide_hashed(&mut lanes, tick, [0; 3], [5, 5, 6]);
+    }
+    tick += 1;
+    assert_eq!(decide(&mut lanes, tick, [0; 3]).0, [true, true, false]);
+    lanes[2].2.with(|c, _| c.took_state());
+    loop {
+        assert!(Instant::now() < deadline, "engine 2 never committed again");
+        tick += 1;
+        let grain = [tick as u8; DATA_BYTES];
+        if decide_computed(&mut lanes, tick, &grain, [0; 3]).0 == [true; 3] {
+            break;
+        }
+    }
+    assert_eq!(state(&lanes[2]), (None, false));
+}
+
 // A voter in shadow hashes a tick only when shadow alone withholds it: a
 // tick it computed degraded is not hashed, so no unit of one resumes it,
 // though its grain equals the committed one. It resumes once it computes
@@ -3545,6 +3593,7 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
                 allowance: 0,
                 digest: 7 + i,
                 may_commit_through: true,
+                suspect: 0,
             }
         })
         .collect();

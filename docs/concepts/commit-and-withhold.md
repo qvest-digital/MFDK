@@ -64,6 +64,20 @@ sequenceDiagram
   Note over Q: withholds the tick, withdraws
 ```
 
+## Suspect ticks
+
+A tick the runtime withholds itself, done after its bound or computed
+without its params or the denormal mode, is not handed to the fence. Where
+its result is also suspect, a state carried from tick to tick keeps what
+the tick took. The next tick the fence is handed therefore names the end of
+the newest suspect tick, and a replica that never decided that one
+withdraws from there, as if it had withheld it. The first whole unit begun
+after it then decides: equal to its peers', the replica commits again;
+different, it diverges and withholds until it takes the set's state. Until
+that comparison it can commit through on evidence, like any withdrawn
+replica. A failed read in a tick the runtime withholds itself is not named
+this way.
+
 ## Evidence
 
 A held tick commits through once every other engine voter of each set

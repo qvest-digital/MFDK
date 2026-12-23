@@ -13,7 +13,8 @@
 //!
 //! A read of an index the history no longer holds, aged out of the ring
 //! or overwritten by a later index, ends the attempt as `replay_too_slow`
-//! at once, and so does a replay the copy judges too slow. The reads of
+//! at once, and so do a grain that went bad while `process` used it and a
+//! replay the copy judges too slow. The reads of
 //! the first tick, input index `k0 + 1 - d` at content offset `d`, are
 //! checked so before anything else runs. Any other failed read follows
 //! the tick thread's rule: an index not there yet is waited for until
@@ -120,6 +121,12 @@ pub trait History {
     /// flow of the input, the read fails, as a read without a reader does
     /// on the tick thread.
     fn read(&mut self, input: usize, range: Range<u64>) -> Result<(), Failure>;
+    /// Whether a grain read for the tick went bad by `now`, read after
+    /// `process`: the state then holds other content than the set's. A
+    /// history that keeps what it read has none.
+    fn outlived(&self, _math: &impl IndexMath, _now: u64) -> bool {
+        false
+    }
     /// The digest of the definition of the flow it reads input `input`
     /// from ([`mfdk_mxl::flow::digest`]), `None` while it reads none. The
     /// attempt compares it with the committed flow's on every read.
@@ -159,7 +166,7 @@ pub enum End<F> {
     /// The tick thread took the state at tick `at`.
     Handed { at: u64 },
     /// `replay_too_slow`: the copy judged the replay too slow, or a read
-    /// found its index gone from the history.
+    /// found its index gone from the history, or a grain went bad in use.
     TooSlow,
     /// The copy ended the attempt.
     Failed(F),
@@ -277,6 +284,9 @@ where
             drop(call);
             if ran.is_err() {
                 return End::Fault { at: times.start };
+            }
+            if a.history.outlived(a.schedule.math(), clock.now()) {
+                return End::TooSlow;
             }
             a.log.ran();
             if !(mode && fpenv::is_set()) {
@@ -559,6 +569,8 @@ mod tests {
         head: Arc<AtomicU64>,
         fails: Option<(u64, Failure)>,
         digest: Option<u64>,
+        /// From when on a grain read is bad.
+        gone: u64,
         reads: Vec<(usize, Range<u64>)>,
         got: Got,
         scratch: Scratch,
@@ -573,6 +585,7 @@ mod tests {
             head: Arc::new(AtomicU64::new(head)),
             fails: None,
             digest: Some(1),
+            gone: u64::MAX,
             reads: Vec::new(),
             got: Got(None, InputState::Live),
             scratch: Scratch,
@@ -648,6 +661,10 @@ mod tests {
 
         fn rate(&mut self, _: usize) -> Rate {
             Rate::new(50, 1).unwrap()
+        }
+
+        fn outlived(&self, _: &impl IndexMath, now: u64) -> bool {
+            now >= self.gone
         }
 
         fn digest(&self, _: usize) -> Option<u64> {
@@ -767,6 +784,17 @@ mod tests {
         history.members = Arc::default();
         let (_, ran, ..) = replay(&inputs, fails(13), history, 11, &clock);
         assert_eq!(ran, [(11, None), (12, None)]);
+    }
+
+    // A grain good when it was read and bad once `process` returned leaves
+    // a state the set does not hold: the attempt ends before the next tick.
+    #[test]
+    fn a_grain_gone_while_it_is_used_is_replay_too_slow() {
+        let clock = clocked(due(100), true);
+        let mut history = ring(0, 100);
+        history.gone = due(100);
+        let (end, ran, ..) = replay(&[input(0)], fails(16), history, 11, &clock);
+        assert_eq!((end, ran), (End::TooSlow, vec![(11, Some(11))]));
     }
 
     // A read whose index aged out of the ring, or whose slot holds a later

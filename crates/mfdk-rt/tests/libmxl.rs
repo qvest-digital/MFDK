@@ -831,6 +831,292 @@ fn a_replica_reads_no_samples_its_writer_skipped() {
     assert_eq!(gap[8..], whole[8..]);
 }
 
+// A grain written over while `process` uses it, or used once its slot can
+// be written again, makes its tick suspect: the replica withholds it though
+// the read was good and the fence passes the tick. No later tick repeats
+// the grain. The flow publishes an earliest commit just before a tick is
+// due after its start, so at every rate a grain read a whole ring behind its
+// tick is past its time at the due and one a grain newer is not. The input's
+// flow ends after tick 1, and ticks 2 and 3 repeat: a ring less one grain
+// behind, the grain tick 2 repeats is past its time too, and tick 3 does
+// not repeat the copy tick 2 made of it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_tick_whose_grain_goes_bad_in_use_is_suspect() {
+    for (n, d) in [(25, 1), (50, 1), (60_000, 1001)] {
+        goes_bad_in_use(Rate::new(n, d).unwrap());
+    }
+}
+
+fn goes_bad_in_use(rate: Rate) {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let run = |name: &str, behind: fn(u64) -> u64, over: bool| {
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule =
+            Schedule::new(math, rate, 1, 1, false, Profile::Replicated, timing()).unwrap();
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let times = schedule.times(first).unwrap();
+        // A microsecond early, past the rounding of a tick's times.
+        let earliest = (times.due - times.start) as i64 - 1000;
+        let flow = |def| FlowDef {
+            rate,
+            lateness: Some((earliest, earliest)),
+            ..def
+        };
+        let source = Holder::new(&libmxl, &dir.0, &flow(video(INPUT.into(), 64, 4)));
+        let reader = domain.reader(INPUT, Format::Video, rate).unwrap();
+        let ring = reader.depth().unwrap() + 1;
+        drop(reader);
+        let offset = behind(ring);
+        source.commit(first - offset);
+        source.commit(first - offset + 1);
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+        let spec = InputSpec {
+            offset,
+            rate,
+            ..input(Fill::Repeat)
+        };
+        let mut out = output(Fill::None);
+        out.def = flow(out.def);
+        let (mut lane, mut reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![spec],
+            vec![out],
+            Some(Box::new(Commit)),
+        )
+        .unwrap();
+        let end = math.time_of(rate, first + 5);
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let mut repeated = vec![];
+        assert!(mfdk_rt::fpenv::set());
+        let process = |_, t: &mut Tick<'_>, _: &u8| {
+            let tick = t.index() - first;
+            let got = content(t, Format::Video, false).unwrap();
+            if tick == 1 && over {
+                source.commit(first + 1 + ring);
+            } else if tick == 2 || tick == 3 {
+                repeated.push(!got.is_empty());
+            }
+            Outcome::Write
+        };
+        assert_eq!(hard::run(&mut lane, process, &clock, &stop), Stop::Stopped);
+        let fates = fates(&mut reports).into_iter().take(3);
+        (fates.map(|(_, fate)| fate).collect::<Vec<_>>(), repeated)
+    };
+    let good = Fate::Committed;
+    let bad = Fate::Withheld(Reason::Suspect);
+    let none = |_| 0;
+    assert_eq!(
+        run("used-good", none, false),
+        (vec![good; 3], vec![true; 2])
+    );
+    assert_eq!(
+        run("used-over", none, true),
+        (vec![good, bad, good], vec![false; 2])
+    );
+    assert_eq!(
+        run("used-last", |ring| ring - 1, false),
+        (vec![good, good, bad], vec![true, false])
+    );
+    assert_eq!(
+        run("used-late", |ring| ring, false),
+        (vec![bad, bad, good], vec![false; 2])
+    );
+}
+
+/// What withholds a tick beside the grain that went bad in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Beside {
+    Nothing,
+    Late,
+    Preparation,
+    Fpenv,
+}
+
+/// Each tick the fence was handed, and [`Held::suspect`] of it.
+struct Asked(Arc<Mutex<Vec<(u64, u64)>>>);
+
+impl Fence for Asked {
+    fn decide(&mut self, held: &Held, _: u64) -> Option<bool> {
+        self.ask(held);
+        Some(true)
+    }
+
+    fn ask(&mut self, held: &Held) -> bool {
+        let mut asked = self.0.lock().unwrap();
+        if asked.last().is_none_or(|last| last.0 < held.tick) {
+            asked.push((held.tick, held.suspect));
+        }
+        true
+    }
+}
+
+/// A [`Lockstep`] that runs `.1` with the instant of each reading.
+struct Driven<F>(Lockstep, F);
+
+impl<F: Fn(u64) + Send + Sync> Clock for Driven<F> {
+    fn now(&self) -> u64 {
+        let now = self.0.now();
+        (self.1)(now);
+        now
+    }
+
+    fn sleep(&self, ns: u64) {
+        self.0.sleep(ns);
+    }
+}
+
+// A state carried from tick to tick keeps the bad grain of tick 1 whatever
+// else withholds the tick, and the fence decides only ticks computed in
+// time, with params and in the denormal mode. So the next tick it is
+// handed names the end of tick 1, on every host. An audio lane, which reads
+// no grains, has its function call tick 1 suspect.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_fence_learns_of_a_suspect_tick_whatever_withholds_it() {
+    for beside in [
+        Beside::Nothing,
+        Beside::Late,
+        Beside::Preparation,
+        Beside::Fpenv,
+    ] {
+        for (host, pulled, audio) in [
+            ("hard", false, false),
+            ("pull", true, false),
+            ("pull-audio", true, true),
+        ] {
+            learns_of_a_suspect_tick(host, pulled, audio, beside);
+        }
+    }
+}
+
+fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Beside) {
+    let name = format!("told-{host}-{beside:?}");
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let dir = domain_dir(&libmxl, &name);
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let (domain_rate, block, out) = if audio {
+        (Rate::new(48000, 1).unwrap(), 960, audio_output())
+    } else {
+        (rate(), 1, output(Fill::None))
+    };
+    let replicated = Profile::Replicated;
+    let schedule = Schedule::new(math, domain_rate, block, 1, audio, replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let bad = schedule.times(first + 1).unwrap();
+    let source = Holder::new(&libmxl, &dir.0, &video(INPUT.into(), 64, 4));
+    let reader = domain.reader(INPUT, Format::Video, rate()).unwrap();
+    let ring = reader.depth().unwrap() + 1;
+    drop(reader);
+    for i in 0..5 {
+        source.commit(first + i);
+    }
+    let covered = match beside {
+        Beside::Preparation => first + 1,
+        _ => u64::MAX,
+    };
+    let (feeder, taker) = params(&schedule, first, covered, start);
+    let feeder = Mutex::new(feeder);
+    let inputs = if audio {
+        vec![]
+    } else {
+        vec![input(Fill::Repeat)]
+    };
+    let asked = Arc::default();
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        inputs,
+        vec![out],
+        Some(Box::new(Asked(Arc::clone(&asked)))),
+    )
+    .unwrap();
+    let end = schedule.times(first + 5).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Driven(Lockstep::new(start, 1 + usize::from(pulled)), |now| {
+        if now > bad.due + 3 * MS {
+            feeder.lock().unwrap().cover(u64::MAX);
+        }
+        stop.store(now >= end, Ordering::Release);
+    });
+    assert!(mfdk_rt::fpenv::set());
+    let process = |t: &mut Tick<'_>| {
+        assert!(mfdk_rt::fpenv::set());
+        let tick = t.index() / block - first;
+        if !audio {
+            content(t, Format::Video, false).unwrap();
+        }
+        if tick == 1 {
+            source.commit(first + 1 + ring);
+            match beside {
+                Beside::Late => clock.sleep_until(bad.bound + MS, 20 * MS),
+                Beside::Fpenv => mfdk_rt::fpenv::clear(),
+                _ => {}
+            }
+            if audio {
+                return Outcome::Suspect("device");
+            }
+        }
+        Outcome::Write
+    };
+    let stopped = if pulled {
+        pull::run(
+            &mut lane,
+            &clock,
+            &stop,
+            || clock.0.thread(),
+            |puller| {
+                let _leave = Leave(&clock.0);
+                loop {
+                    let mut tick = match puller.next_tick() {
+                        Ok(tick) => tick,
+                        Err(stop) => return stop,
+                    };
+                    if let Err(stop) = tick.run(|t, _| process(t)) {
+                        return stop;
+                    }
+                    tick.commit();
+                }
+            },
+        )
+    } else {
+        hard::run(&mut lane, |_, t, _| process(t), &clock, &stop)
+    };
+    assert_eq!(stopped, Stop::Stopped, "{name}");
+    let reason = match beside {
+        Beside::Nothing => Reason::Suspect,
+        Beside::Late => Reason::Late,
+        Beside::Preparation => Reason::Preparation,
+        Beside::Fpenv => Reason::Fpenv,
+    };
+    let fates = fates(&mut reports);
+    assert!(
+        fates.contains(&(first + 1, Fate::Withheld(reason))),
+        "{name}: {fates:?}"
+    );
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked[0], (first, 0), "{name}");
+    let next = asked.iter().find(|(tick, _)| *tick > first + 1);
+    assert_eq!(next.map(|n| n.1), Some(bad.end), "{name}: {asked:?}");
+    // In time, tick 1 is handed over and names its own end.
+    let own = asked.iter().find(|(tick, _)| *tick == first + 1);
+    let named = (beside == Beside::Nothing).then_some(bad.end);
+    assert_eq!(own.map(|o| o.1), named, "{name}: {asked:?}");
+}
+
 /// Runs a replica over ticks 0 to 8 on audio flows whose sources write each
 /// block 35 ms before its tick is due. The input reads `INPUT`, and from
 /// tick 5 on what `change` says; the source of `flow` skips block `skipped`
@@ -2003,6 +2289,9 @@ fn a_replay_reads_the_history_and_writes_no_flow() {
     let mut history = replay.history(&own);
     let tick = first + 2;
     history.read(0, tick..tick + 1).unwrap();
+    // Its grain is good now, and not once its slot can be written again.
+    assert!(!history.outlived(&math, start));
+    assert!(history.outlived(&math, u64::MAX));
     let committed = domain.flow_def(INPUT).unwrap();
     assert_eq!(history.digest(0), Some(digest(&committed)));
     let (ins, outs) = history.views();

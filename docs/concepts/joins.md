@@ -265,7 +265,8 @@ sequenceDiagram
   indices the tick thread reads for that tick: shifted back by the
   content offset `d`. A read whose index aged out of the ring, or whose
   slot holds a later index, ends the attempt as `replay_too_slow` at
-  once. The reads of the first tick, `k0 + 1 - d`, are checked so before
+  once, and so does a grain that
+  [went bad while `process` used it](mxl-io.md#input-state-and-source). The reads of the first tick, `k0 + 1 - d`, are checked so before
   the copy advances, so a core that arrived too late fails before any
   work. Any other failed read follows the tick thread's rule: an index
   not there yet is waited for until the tick is due, then the input's
