@@ -3494,6 +3494,28 @@ impl Contact {
         self.baseline_at(now)?.ids.first().copied()
     }
 
+    /// Whether this voter, whose component carries state, leaves the naming
+    /// in force at `t` that puts it first, as if learned late: at `now` it
+    /// hears an engine commit that processed up to `t`. That one resumed
+    /// after the naming was stamped, or the leader does not hear it, and
+    /// this voter's state may differ from its.
+    pub fn leaves_naming(&mut self, t: u64, now: u64) -> bool {
+        let commits = |r: &Report| {
+            r.own.role == Role::Engine
+                && r.own.processed.is_some_and(|p| p >= t)
+                && self.committing(&r.own, now)
+        };
+        let leaves = !self.stateless
+            && (self.peers.iter())
+                .filter(|p| !self.silent(p.id, now))
+                .filter_map(|p| p.last.as_ref())
+                .any(commits);
+        if leaves && let Some(o) = self.baselines.iter_mut().rev().find(|o| o.at <= t) {
+            o.late = true;
+        }
+        leaves
+    }
+
     /// When the rank order in force at `t` applied, if that was since this
     /// voter withdrew and it names another first. That one commits
     /// unverified, so its state may not be this voter's.
