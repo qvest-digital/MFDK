@@ -315,11 +315,12 @@ clock verification instead, under which a voter off by more than g
 withholds. The cases also cover stalls of the contact, the log, the
 commit path or the whole process from below w to 2 s, a follower cut off
 from both the reports and the log while it still decides ticks, a new
-term that overwrites an entry on the old leader, raises of w and g at
-the floor, a witness, and a cut of one report link. Each voter decides
-its ticks with `withhold::step`, so the cases cover commit through as
-well. Each asserts that no two voters commit one tick with different
-content.
+term that overwrites an entry on the old leader, raises of w and g
+stamped as the runtime stamps them, with commands logged after a raise
+that apply before it, a witness, and a cut of one report link. Each voter
+decides its ticks with `withhold::step`, so the cases cover commit
+through as well. Each asserts that no two voters commit one tick with
+different content.
 
 Further cases change the number of voters through a joint configuration
 in the log, with one of them stopping at any step of it, and lower w.
