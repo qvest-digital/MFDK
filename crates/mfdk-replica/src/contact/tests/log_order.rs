@@ -85,12 +85,11 @@ impl Lanes {
         let (c, at) = (&mut self.net.cs[i], |k| START + k * self.tau);
         let (read, decide) = &mut self.next[i];
         while now >= at(*read) - c.timing(at(*read)).guard() {
-            let last = c.last_committed().map_or(0, |l| l.index);
-            let open: Vec<u64> = c.unresolved_here().collect();
+            let entries = c.read(at(*read));
             let taken = &mut self.taken[i];
             self.commands[i].advance(
                 at(*read),
-                |index| index > last || open.contains(&index),
+                |index| entries.holds_back(index),
                 |due| {
                     taken.extend(due.iter().map(|(slot, _)| slot.1));
                     Reduced::default()
@@ -234,4 +233,46 @@ fn an_entry_logged_after_a_raise_is_judged_by_it_wherever_it_applies() {
             }
         }
     }
+}
+
+// 2 reads the tick at 200 ms at its deadline, 20 ms ahead. Then its clock
+// steps back by 3 ms, no more than half of g, so no step is noted, and entry
+// 4 commits with the deadline ahead on that clock again. 3, 3 ms behind
+// from the start, takes 4 in and commits the tick with it: 2, which read it
+// without, withholds it.
+#[test]
+fn an_entry_that_commits_after_its_tick_was_read_is_not_in_time() {
+    let tau = 20 * MS;
+    let apply = START + 200 * MS;
+    let mut lanes = Lanes::new(T, tau, [0, 0, -3_000_000]);
+    let four = stored_entry(id(1, 4), START, apply);
+    let read = apply - T.guard();
+    let at = |lanes: &mut Lanes, t| {
+        if t == read + MS / 10 {
+            lanes.net.off[1] = -3_000_000;
+        }
+        if t == read + MS {
+            lanes.commit(C3, &four, t);
+        }
+    };
+    lanes.run(apply + tau + 40 * MS, at, |_, _| false);
+    assert_eq!(lanes.splits(), [0; 0]);
+    let committed = |i: usize| lanes.committed[i].get(&10);
+    assert_eq!(committed(2), Some(&vec![4]));
+    assert_eq!(committed(1), None);
+}
+
+// A start finds entry 5 in its log, applied before. A read before its commit
+// is known takes nothing and is not noted, so the entry is still held in
+// time once it commits; the next read takes it.
+#[test]
+fn a_read_while_a_restored_entry_awaits_its_commit_is_not_noted() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let e = stored_entry(id(1, 5), 0, 50 * MS);
+    c.follow(Change::Restored(&e), 100 * MS);
+    assert!(!c.read(120 * MS).noted);
+    c.follow(Change::Committed(&e), 101 * MS);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
+    let entries = c.read(121 * MS);
+    assert!(entries.noted && !entries.holds_back(5));
 }

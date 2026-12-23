@@ -317,6 +317,25 @@ impl Order {
     }
 }
 
+/// What the reducer takes into a tick it reads ([`Contact::read`]).
+pub struct Read {
+    /// Whether the read is noted. If not, the tick must be withheld.
+    pub noted: bool,
+    /// The index of the last entry known committed.
+    pub committed: u64,
+    /// The indices of the entries held unresolved.
+    pub unresolved: std::vec::Vec<u64>,
+    /// The margin M in force at the tick's start.
+    pub m: u64,
+}
+
+impl Read {
+    /// Whether the reducer holds back the commands of the entry at `index`.
+    pub fn holds_back(&self, index: u64) -> bool {
+        index > self.committed || self.unresolved.contains(&index)
+    }
+}
+
 /// One voter's side of the contact exchange.
 pub struct Contact {
     me: NodeId,
@@ -332,6 +351,8 @@ pub struct Contact {
     /// The latest start of a tick the reducer may have read before this
     /// voter installed a snapshot.
     read_before_install: Option<u64>,
+    /// The latest start of a tick the reducer read.
+    read: Option<u64>,
     config: Config,
     /// The configurations the log held before `config`, oldest first, each
     /// with when a later one was known committed: until then it may still
@@ -504,6 +525,7 @@ impl Contact {
             largest: timing,
             lowered: Vec::new(),
             read_before_install: None,
+            read: None,
             config: Config::default(),
             earlier: Vec::with_capacity(8),
             forgotten: None,
@@ -1855,12 +1877,15 @@ impl Contact {
     /// apply deadline less `now`, is queued for the reports. A restored
     /// entry is held in time only while this voter has processed no tick
     /// since the restart: a tick computed before its commit was known lacks
-    /// it.
+    /// it. So does a tick the reducer read before, whatever the clock says
+    /// now: a step back too small to be noted can put a deadline ahead
+    /// again after the read.
     fn committed_at(&mut self, i: usize, now: u64) {
         let deadline = self.deadline(&self.known[i]);
         let k = &mut self.known[i];
         if k.held == Held::Awaited {
-            k.held = if k.restored && self.own.processed.is_some() {
+            let read = self.read.is_some_and(|r| k.apply_ns <= r);
+            k.held = if read || k.restored && self.own.processed.is_some() {
                 Held::Unresolved
             } else {
                 Held::InTime
@@ -2340,6 +2365,24 @@ impl Contact {
             .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.note_commit(last);
         self.undiverge();
+    }
+
+    /// The reducer reads the tick that starts at `start`: what it takes
+    /// into it now. The read is noted, so an entry that applies by then and
+    /// commits later is unresolved. While a restored entry awaits its
+    /// commit, the reducer still replays the log and takes nothing: the
+    /// read is not noted, or that entry would be decided again.
+    pub fn read(&mut self, start: u64) -> Read {
+        let noted = !(self.known.iter()).any(|k| k.restored && k.held == Held::Awaited);
+        if noted {
+            self.read = self.read.max(Some(start));
+        }
+        Read {
+            noted,
+            committed: self.last_committed().map_or(0, |l| l.index),
+            unresolved: self.unresolved_here().collect(),
+            m: self.timing(start).m,
+        }
     }
 
     /// Whether the reducer may have read a tick that starts at `start`

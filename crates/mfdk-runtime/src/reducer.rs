@@ -70,7 +70,6 @@ use mfdk_describe::declare::{Commands as _, Vocabulary};
 use mfdk_describe::describe::{Component, Domain};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply, derive};
 use mfdk_describe::vocab::Type;
-use mfdk_replica::contact::Held;
 use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{CommandId, Envelope, When};
 use mfdk_replica::exchange::tai_now;
@@ -781,42 +780,37 @@ where
         let Some(start) = schedule.times(k).map(|t| t.start) else {
             return Ok(());
         };
-        let (committed, unresolved, margin) = loop {
+        let read = loop {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
             let ready = replica.exchange.with(|c, now| {
                 let timing = c.timing(start);
                 let at = start.saturating_sub(timing.guard().min(W_ARM_NS));
-                match now.checked_sub(at) {
-                    Some(_) => Ok((
-                        c.last_committed().map_or(0, |l| l.index),
-                        c.unresolved_here().collect::<Vec<_>>(),
-                        timing.m,
-                    )),
-                    None => Err(at - now),
+                if now < at {
+                    return Err(at - now);
                 }
+                Ok(c.read(start))
             });
             match ready {
                 Ok(ready) => break ready,
                 Err(wait) => std::thread::sleep(POLL.min(Duration::from_nanos(wait))),
             }
         };
-        let held = |index: u64| index > committed || unresolved.contains(&index);
-        let caught_up = replayed || {
-            let applied = replica.raft.metrics().borrow().last_applied;
-            // A peer that replays its own log reports each commit as it
-            // applies it, so the newest one reported can lie below an entry
-            // of the kept log that the set committed.
-            replica.exchange.with(|c, _| {
-                c.known_commit().is_some_and(|k| applied >= Some(k))
-                    && (c.known().iter()).all(|k| !k.restored || k.held != Held::Awaited)
-            })
-        };
+        let held = |index: u64| read.holds_back(index);
+        // A peer that replays its own log reports each commit as it applies
+        // it, so the newest one reported can lie below an entry of the kept
+        // log that the set committed. The read is noted once none awaits
+        // its commit.
+        let caught_up = replayed
+            || read.noted && {
+                let applied = replica.raft.metrics().borrow().last_applied;
+                (replica.exchange).with(|c, _| c.known_commit().is_some_and(|k| applied >= Some(k)))
+            };
         // An entry stored but not committed here can be held already.
         replayed = replayed
             || caught_up
-                && unresolved.iter().all(|i| *i <= committed)
+                && read.unresolved.iter().all(|i| *i <= read.committed)
                 && !replica.commands.get().awaits(held);
         if replayed {
             reducer.step_live(&replica.commands, k, start, held, Some(&mut armed))?;
@@ -852,7 +846,7 @@ where
         crate::inputs::log_refusals(refusals);
         reducer.connect(&commands, k, start);
         drop(commands);
-        reducer.margin(k, margin);
+        reducer.margin(k, read.m);
         while !reducer.push(k, start, tai_now()) {
             if stop.load(Ordering::Acquire) {
                 return Ok(());

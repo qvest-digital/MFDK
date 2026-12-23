@@ -1116,12 +1116,11 @@ impl Sim<'_> {
             if now < start - voter.contact.timing(start).guard() {
                 return;
             }
-            let own = voter.contact.last_committed().map_or(0, |l| l.index);
-            let open: Vec<u64> = voter.contact.unresolved_here().collect();
+            let entries = voter.contact.read(start);
             let state = &mut voter.state;
             voter.commands.advance(
                 start,
-                |index| index > own || open.contains(&index),
+                |index| entries.holds_back(index),
                 |due| {
                     for (_, e) in due {
                         *state = mix(*state, u128::from_le_bytes(e.id.0) as u64);

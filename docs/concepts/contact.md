@@ -169,6 +169,11 @@ An entry with apply point A has its apply deadline at A - (w + 2g) on
 the replica's own TAI clock. Each update first turns every awaited entry
 whose deadline has passed unresolved, and only then takes the new
 knowledge, so a commit learned at the deadline never counts as in time.
+Nor does one learned after the reducer read a tick from A on, which lacks
+the entry: a clock step of at most g/2 back is not noted and can put the
+deadline ahead again. A read made while a restored entry awaits its commit
+takes nothing and does not count: the engine still
+[replays its log](reducer.md#replaying-the-log-at-a-start).
 A report counts at its arrival, or at its fold if that is later.
 
 ```mermaid
@@ -176,7 +181,7 @@ stateDiagram-v2
   [*] --> Awaited: learned before its deadline
   [*] --> Unresolved: learned at or after its deadline
   Awaited --> InTime: committed in the own log before the deadline
-  Awaited --> Unresolved: deadline passed
+  Awaited --> Unresolved: deadline passed, or the tick at A read
 ```
 
 An entry is held in time only once this voter's own log committed it,
