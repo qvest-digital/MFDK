@@ -617,6 +617,12 @@ impl Api {
                     (Ok(status), Ok(key)) => (status, key),
                     (Err(p), _) | (_, Err(p)) => return problem(&p),
                 };
+                if status
+                    .as_deref()
+                    .is_some_and(|s| !openapi::STATUSES.contains(&s))
+                {
+                    return problem(&malformed("status"));
+                }
                 let records: Vec<Value> = backend
                     .records(status.as_deref(), key.as_deref())
                     .iter()
