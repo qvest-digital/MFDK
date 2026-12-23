@@ -38,6 +38,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::{DIR, FLOW, NAME, PORT, bin};
 
+/// The id of the MXL domain a test creates.
+pub const DOMAIN: &str = "5f0e6a4e-0c4e-4c3e-9a3b-0d5c7a1b2c3d";
+
 /// Creates the MXL domain at `dir` with a flow history of 280 ms: at
 /// libmxl's default 200 ms, a 25p reader's start exits 78 `history_short`.
 /// Its id is what the Connection API names.
@@ -45,7 +48,7 @@ fn domain(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let options = r#"{"urn:x-mxl:option:history_duration/v1.0":280000000}"#;
     fs::write(dir.join("options.json"), options).unwrap();
-    let def = r#"{"id":"5f0e6a4e-0c4e-4c3e-9a3b-0d5c7a1b2c3d"}"#;
+    let def = format!(r#"{{"id":"{DOMAIN}"}}"#);
     fs::write(dir.join("domain_def.json"), def).unwrap();
 }
 
@@ -204,6 +207,69 @@ pub fn ops_response(addr: &str, path: &str) -> std::io::Result<(u16, String)> {
         .and_then(|(code, _)| code.parse().ok())
         .ok_or_else(invalid)?;
     Ok((code, body.to_owned()))
+}
+
+/// The status and body `addr` answers a request of `path` with the method
+/// `method` and the JSON `body`; `None` where nothing answers.
+pub fn request(method: &str, addr: &str, path: &str, body: &str) -> Option<(u16, String)> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let length = body.len();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
+    );
+    s.write_all(request.as_bytes()).ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    let (head, body) = out.split_once("\r\n\r\n")?;
+    Some((head.get(9..12)?.parse().ok()?, body.to_owned()))
+}
+
+/// The value of the series `name`, labels included, on the ops listener
+/// at `addr`.
+pub fn series(addr: &str, name: &str) -> f64 {
+    let page = ops_get(addr, "/metrics");
+    let line = page
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+    line.unwrap_or_else(|| panic!("no {name} in:\n{page}"))
+        .parse()
+        .unwrap()
+}
+
+/// Sends `jam` to the command API at `api` with the token `held`, once to
+/// apply at once and once for an instant long past, and requires both to
+/// count on the ops listener at `addr`, the second as late.
+pub fn commands_count(api: &str, addr: &str) {
+    use std::io::{Read, Write};
+    let past =
+        r#", "activation": {"mode": "activate_scheduled_absolute", "requested_time": "1:0"}"#;
+    for activation in ["", past] {
+        let body = format!(r#"{{"args": {{"tc_frames": 1}}{activation}}}"#);
+        let mut s = std::net::TcpStream::connect(api).unwrap();
+        let head = format!(
+            "Host: {api}\r\nAuthorization: Bearer held\r\nContent-Length: {}\r\nConnection: close",
+            body.len()
+        );
+        write!(
+            s,
+            "POST /api/v1/commands/jam HTTP/1.1\r\n{head}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        // 200 where it applied before the answer, else 202.
+        assert!(answer.starts_with("HTTP/1.1 20"), "{answer}");
+    }
+    let applied = "mfdk_command_total{command=\"jam\",outcome=\"applied\"}";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while series(addr, applied) < 2.0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(series(addr, applied), 2.0);
+    assert_eq!(series(addr, "mfdk_command_late_seconds_count"), 1.0);
 }
 
 /// The status of a GET of `path` on the ops listener at `addr`, or

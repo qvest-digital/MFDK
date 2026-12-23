@@ -191,12 +191,58 @@ fn members_on_their_channels(dir: &Path, flows: &[String], tend: &mut dyn FnMut(
 fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
     let mut b = Booking::new("members");
     book(&mut b, r#"{"enabled":false,"witness":false}"#);
+    let nmos = process::free();
+    b.set("MFDK_NMOS_LISTEN", &nmos);
+    b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+    b.set("MFDK_AUTH_MODE", "off");
     let _sources = Sources::start(&b.dir.join("mxl"));
     let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
-    let said = lines(&mut child);
-    wait_for(&said, "mfdk: ready");
-    let mut engines = Engines(vec![(child, said)]);
+    let rest = lines(&mut child);
+    let said = wait_for(&rest, "mfdk: ready");
+    let mut engines = Engines(vec![(child, rest)]);
     members_on_their_channels(&b.dir.join("mxl"), &[FLOW.to_string()], &mut || {});
+    let mut lines = said.lines();
+    let ops = lines.find_map(|l| l.strip_prefix("mfdk: ops listener on "));
+    let read = |name: &str| process::series(ops.unwrap(), name);
+    for (port, id, _) in MEMBERS {
+        let domain = process::DOMAIN;
+        let info =
+            format!("mfdk_input_info{{input=\"{port}\",flow_id=\"{id}\",domain=\"{domain}\"}}");
+        assert_eq!(read(&info), 1.0);
+        let offset = format!("mfdk_input_offset_seconds{{input=\"{port}\"}}");
+        assert_eq!(read(&offset), 0.0);
+    }
+    let info = format!(
+        "mfdk_output_info{{output=\"{PORT}\",member_flow_id=\"{FLOW}\",output_flow_id=\"{FLOW}\",\
+         identity=\"L3\",preference=\"\"}}"
+    );
+    assert_eq!(read(&info), 1.0);
+
+    // An input connected to another flow names that one alone.
+    let ((port, was, _), (_, now, _)) = (MEMBERS[1], MEMBERS[0]);
+    let (_, receivers) =
+        process::request("GET", &nmos, "/x-nmos/node/v1.3/receivers/", "").unwrap();
+    let receivers: serde_json::Value = serde_json::from_str(&receivers).unwrap();
+    let of_port = |r: &&serde_json::Value| r["label"].as_str().unwrap().ends_with(port);
+    let receiver = receivers.as_array().unwrap().iter().find(of_port);
+    let id = receiver.unwrap()["id"].as_str().unwrap();
+    let staged = format!("/x-nmos/connection/v1.2/single/receivers/{id}/staged");
+    let body = format!(
+        r#"{{"master_enable":true,"transport_params":[{{"mxl_flow_id":"{now}"}}],"activation":{{"mode":"activate_immediate"}}}}"#
+    );
+    let (status, answer) = process::request("PATCH", &nmos, &staged, &body).unwrap();
+    assert_eq!(status, 200, "{answer}");
+    let info = |flow: &str| format!("mfdk_input_info{{input=\"{port}\",flow_id=\"{flow}\"");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = process::ops_get(ops.unwrap(), "/metrics");
+        if page.contains(&info(now)) {
+            assert!(!page.contains(&info(was)), "{page}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{page}");
+        thread::sleep(Duration::from_millis(50));
+    }
     engines.end();
 }
 

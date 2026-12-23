@@ -805,7 +805,12 @@ impl Replica {
         };
         let joining = fresh;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
-        let endpoint = endpoint.with_epochs(Epochs::of(&store));
+        let transport = crate::obs::get()
+            .and_then(|o| o.transport())
+            .unwrap_or_default();
+        let endpoint = endpoint
+            .with_epochs(Epochs::of(&store))
+            .reporting(transport);
         let mut decls = api::decls(component);
         decls.extend(
             s.is05
@@ -884,7 +889,7 @@ impl Replica {
             let name = component["name"].as_str().unwrap_or_default();
             let api = mfdk_api::Api::new(s.descriptor, name, &digest, s.authenticate.clone())
                 .map(|api| match crate::obs::get() {
-                    Some(obs) => api.reporting(obs.streams.clone()),
+                    Some(obs) => api.reporting(obs.streams.clone(), obs.commands.clone()),
                     None => api,
                 })
                 .and_then(|api| api.with_ui(s.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
@@ -909,7 +914,7 @@ impl Replica {
                 tai,
                 s.fixed.clone(),
             )
-            .map(Arc::new)
+            .map(|served| Arc::new(served.reporting(crate::obs::get())))
             .map_err(Exit::refused)?;
             path = Some(served.path(runtime.handle().clone()));
             is12 = Some(served.is12_submit(runtime.handle().clone()));

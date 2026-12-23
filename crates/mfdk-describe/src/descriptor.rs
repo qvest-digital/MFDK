@@ -607,6 +607,16 @@ pub fn compute_at(compute_us: u32, block: u64, block_max: u64) -> u128 {
     (u128::from(compute_us) * 1000 * u128::from(block)).div_ceil(u128::from(block_max))
 }
 
+/// How the merged output of the declared output `out` chooses among its
+/// members: the first complete copy where they are identical, else in
+/// order. Audio pages are never merged by arrival.
+pub fn preference(out: &Value) -> &'static str {
+    match out["identity"] == "L3" && out["kind"] != "audio" {
+        true => "FirstArrival",
+        false => "Ordered",
+    }
+}
+
 /// `sha256:` and the lowercase hex digest of `bytes`.
 pub fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)

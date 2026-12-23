@@ -1,9 +1,11 @@
 {
   "format": "mfdk-metrics/v1",
   "labelSources": {
+    "command": "a command name of the descriptor",
     "info": "any value; only in info series",
     "input": "an input port name of the descriptor",
     "output": "an output port name of the descriptor",
+    "port": "a port with the Connection API, sender.<output> or receiver.<input>",
     "secret": "a secret name of the descriptor",
     "slot": "a replica slot: its ordinal, or w for the witness"
   },
@@ -183,6 +185,36 @@
       "unit": "",
       "help": "1 for where the input's margin floor comes from: the upstream's published write lateness, a flow without one, or, for an input still absent after the first start's wait, its configured floor if set or the default floor otherwise",
       "labels": {"input": "input", "source": ["flow", "untagged", "configured", "default"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_input_offset_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "How far behind the tick the input's content is read, its content offset; NaN while its flow's rate is not known",
+      "labels": {"input": "input"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_input_info",
+      "type": "gauge",
+      "unit": "",
+      "help": "1, labelled with the flow the input reads and the id of its MXL domain; none while its connection is switched off",
+      "labels": {"input": "input", "flow_id": "info", "domain": "info"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_output_info",
+      "type": "gauge",
+      "unit": "",
+      "help": "1, labelled with the member flow the output writes, the output flow it is a member of, its identity and how the merge chooses among its members; a singleton writes the output flow itself and has no preference",
+      "labels": {"output": "output", "member_flow_id": "info", "output_flow_id": "info", "identity": "info", "preference": "info"},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
@@ -462,6 +494,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_resync_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Attempts of a class-3 replica to join by replay that ended, by outcome: completed, its replayed state taken over; failed, to be tried again unless its cause is final",
+      "labels": {"outcome": ["completed", "failed"]},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_restarted_empty_timestamp_seconds",
       "type": "gauge",
       "unit": "seconds",
@@ -686,6 +728,88 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_command_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Commands of the function received here, by how they ended: applied; unchanged, applied without a change; failed, refused or faulted by the function (not one voided after it applied); duplicate, a resend; rejected_auth, no identity or role; rejected_invalid, refused before it was taken for any other reason; late, too late for what it asked; not_applied, cancelled, superseded, or answered so because it was not taken or not committed in time",
+      "labels": {"command": "command", "outcome": ["applied", "unchanged", "failed", "duplicate", "rejected_auth", "rejected_invalid", "late", "not_applied"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_origin_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Commands received here and taken to the leader, cancels and connections included, by the way they came in",
+      "labels": {"origin": ["http", "ws", "nmos_is05", "is12", "surface", "automation", "system"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_latency_seconds",
+      "type": "histogram",
+      "unit": "seconds",
+      "help": "Per command received here that asked to apply at once: submit_to_commit, from its receipt until it is seen committed; commit_to_apply, from there until its apply point; apply_to_observed, how far past both its result was seen, 0 for one the reducer settled ahead of its apply point; end_to_end, the sum of the three. The result is that of the function state, not yet of the output",
+      "labels": {"stage": ["submit_to_commit", "commit_to_apply", "apply_to_observed", "end_to_end"]},
+      "buckets": [0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.2, 0.3, 0.5, 1, 2, 5],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_voided_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Admitted commands voided, by reason",
+      "labels": {"reason": ["command_late", "superseded", "activation_late", "reduce_fault", "derive_fault", "process_fault"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_enabled_digests",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while this build's version of the command is admitted, 0 while it is answered command_unavailable",
+      "labels": {"command": "command"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_restamps_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Decisions that moved a late command to a later apply point",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_late_seconds",
+      "type": "histogram",
+      "unit": "seconds",
+      "help": "How long after the instant it asked for a late command applied; one in time is not observed",
+      "labels": {},
+      "buckets": [0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.2, 0.3, 0.5, 1, 2, 5],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_pending",
+      "type": "gauge",
+      "unit": "",
+      "help": "Commands admitted and not applied yet",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_nmos_registered",
       "type": "gauge",
       "unit": "",
@@ -711,6 +835,26 @@
       "unit": "",
       "help": "Resources posted to a registry, by whether it accepted them. Exported with IS-04 on",
       "labels": {"outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_activations_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Activations a PATCH of the Connection API asked for here and the command path was given, by kind and outcome: ok, applied or scheduled; failed, refused or not known to be applied",
+      "labels": {"kind": ["immediate", "absolute", "relative"], "outcome": ["ok", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_nmos_activation_late_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "How long after the instant it asked for the port's last scheduled activation applied; 0 for one in time, NaN before the first",
+      "labels": {"port": "port"},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
@@ -782,6 +926,36 @@
       "help": "Reissues of this voter's peer leaf that failed and kept the current one",
       "labels": {},
       "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_report_bytes_total",
+      "type": "counter",
+      "unit": "bytes",
+      "help": "Bytes of the contact reports sent to the peer, before TLS",
+      "labels": {"peer": "slot"},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_report_timeouts_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Contact reports to the peer that did not drain within the contact window, each of which drops the connection",
+      "labels": {"peer": "slot"},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_tls_failures_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Handshakes with a peer that failed: certificate, refused by either side; identity, a peer that may not speak as it says; timeout, unfinished within 5 s; io, anything else. The peer is unknown on an accepted connection and while a dialed node's slot is not known",
+      "labels": {"peer": "slot", "reason": ["certificate", "identity", "timeout", "io"]},
+      "profiles": ["lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
     },

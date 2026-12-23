@@ -20,7 +20,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::contact::{Contact, PERIOD, Stats};
 use crate::depart::Silence;
-use crate::net::{Endpoint, HELLO_WITHIN, Kind, Target, accept, connect};
+use crate::net::{Endpoint, Kind, Target, accept, connect};
 use crate::quorum::{CheckQuorum, check};
 use crate::report::{Config, Ids, MAX_REPORT, Names, Report, Role, Standing, decode, encode};
 use crate::wire::{HEADER, Hello};
@@ -593,9 +593,9 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
 }
 
 /// Writes each new frame of `slot` to its peer's contact listener at
-/// `addr`. A dial has [`HELLO_WITHIN`], as the acceptor greets, and the
-/// frame it carries first is the newest once it connected. A write that
-/// does not drain within the w in force drops the connection.
+/// `addr`. The frame a connection carries first is the newest once it
+/// connected. A write that does not drain within the w in force drops the
+/// connection.
 async fn send(
     slot: Arc<Slot>,
     addr: String,
@@ -603,6 +603,7 @@ async fn send(
     endpoint: Endpoint,
     shared: Arc<Shared>,
 ) {
+    let sent = endpoint.series().sent(&slot.name);
     let mut buf = vec![0; MAX_REPORT];
     let mut conn = None;
     let mut dial_at = tokio::time::Instant::now();
@@ -635,22 +636,26 @@ async fn send(
             stream.flush().await
         };
         let within = Duration::from_nanos(shared.w.load(Ordering::Relaxed));
-        if !matches!(tokio::time::timeout(within, write).await, Ok(Ok(()))) {
-            conn = None;
+        match tokio::time::timeout(within, write).await {
+            Ok(Ok(())) => sent.bytes.add(len as u64),
+            Ok(Err(_)) => conn = None,
+            Err(_) => {
+                sent.timeouts.inc();
+                conn = None;
+            }
         }
     }
 }
 
 /// Dials the contact listener of the incarnation running `slot` at
-/// `addr`, within [`HELLO_WITHIN`].
+/// `addr`.
 pub(crate) async fn dial(
     tls: &TlsConnector,
     endpoint: &Endpoint,
     slot: &str,
     addr: &str,
 ) -> Option<(tokio_rustls::client::TlsStream<TcpStream>, Hello)> {
-    let dialed = connect(tls, endpoint, Target::Slot(slot), addr);
-    tokio::time::timeout(HELLO_WITHIN, dialed).await.ok()?.ok()
+    connect(tls, endpoint, Target::Slot(slot), addr).await.ok()
 }
 
 /// Marks its slot's contact broken when the stream reading it ends.

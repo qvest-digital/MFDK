@@ -163,6 +163,10 @@ pub struct Commands {
     processed: u64,
     /// The Voids for a fault of commands this replica had applied.
     reversals: u64,
+    /// What becomes of the commands is counted here from this TAI instant
+    /// on, so a log replayed after a restart counts nothing again: what an
+    /// entry decides by the log's floor, a command by its apply point.
+    series: Option<(crate::series::Timeline, u64)>,
 }
 
 /// The commands a take handed out, until they are recorded.
@@ -636,10 +640,23 @@ impl Commands {
             hold: None,
             processed: 0,
             reversals: 0,
+            series: None,
             flight: None,
             resets: 0,
             applied: 0,
         }
+    }
+
+    /// Counts what becomes of the commands from the TAI instant `since` on
+    /// into `series`.
+    pub fn report_to(&mut self, series: crate::series::Timeline, since: u64) {
+        self.series = Some((series, since));
+    }
+
+    /// The series, unless the entry that applies is a replayed one.
+    fn series(&self) -> Option<&crate::series::Timeline> {
+        let (series, since) = self.series.as_ref()?;
+        (self.admission.floor() >= *since).then_some(series)
     }
 
     /// Sets the inputs an output takes its geometry from, before any entry
@@ -1488,6 +1505,9 @@ impl Commands {
     fn outcome(&mut self, (index, id, admitted): (u64, CommandId, Admitted)) {
         if let Admitted::Refused(code) = admitted {
             self.fate(id, Fate::Refused(code.into()));
+            if let Some(series) = self.series() {
+                series.refused(code);
+            }
         }
         if self.keep {
             self.outcomes.push((index, id, admitted));
@@ -1502,6 +1522,21 @@ impl Commands {
     }
 
     fn settle(&mut self, (id, settled): (CommandId, Settled)) {
+        match (settled, &self.series) {
+            (Settled::Restamped(_), _) => {
+                if let Some(series) = self.series() {
+                    series.restamped();
+                }
+            }
+            // The reducer gets to a command after entries past it raised
+            // the floor, so its own apply point says when it applied.
+            (_, Some((series, since))) => {
+                if let Some(r) = self.record_of(id).filter(|r| r.apply_at >= *since) {
+                    series.applied(r.late_by);
+                }
+            }
+            _ => {}
+        }
         match settled {
             Settled::Applied => self.fate(id, Fate::Applied),
             Settled::Unchanged => self.fate(id, Fate::Unchanged),
@@ -2413,6 +2448,82 @@ pub(crate) mod tests {
         assert_eq!(c.record_of(id).unwrap().fate, Some(Fate::Applied));
         assert!(c.take_outcomes().is_empty());
         assert!(c.take_settled().is_empty());
+    }
+
+    // Voids by reason, restamps and how late a command applied count from
+    // the instant on the counting starts at, so a log replayed after a
+    // restart counts nothing again.
+    #[test]
+    fn what_becomes_of_the_commands_counts_from_the_start_on() {
+        let page = |since| {
+            let r = mfdk_obs::metrics::Registry::new();
+            let mut c = enabled();
+            c.keep_outcomes(false);
+            c.report_to(crate::series::Timeline::register(&r), since);
+            let three = (1..=4).map(|id| command(id, None, S)).collect();
+            c.apply(at(2), Some(&body(Body::Commands(three)))).unwrap();
+            c.advance(2 * S, |index| index == 2, |_| vec![]);
+            let decide = body(Body::Decide {
+                index: 2,
+                verdicts: vec![
+                    Verdict::Restamp {
+                        apply_ns: 3 * S,
+                        count: 1,
+                    },
+                    Verdict::Void(Void::Late),
+                    Verdict::Void(Void::Superseded),
+                    Verdict::Stands,
+                ],
+            });
+            c.apply(at(3), Some(&decide)).unwrap();
+            c.advance(u64::MAX, |_| false, |_| vec![]);
+            r.render()
+        };
+        let counted = |page: &str| {
+            let of = |name: &str| -> f64 {
+                let line = page.lines().find_map(|l| l.strip_prefix(name));
+                line.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+            };
+            [
+                of("mfdk_command_voided_total{reason=\"command_late\"} "),
+                of("mfdk_command_voided_total{reason=\"superseded\"} "),
+                of("mfdk_command_voided_total{reason=\"reduce_fault\"} "),
+                of("mfdk_command_restamps_total "),
+                of("mfdk_command_late_seconds_count "),
+                of("mfdk_command_late_seconds_sum "),
+            ]
+        };
+        assert_eq!(counted(&page(S)), [1.0, 1.0, 0.0, 1.0, 1.0, 2.0]);
+        // The restamped one applies at 3 S, after a start in between.
+        assert_eq!(counted(&page(S + 1)), [0.0, 0.0, 0.0, 0.0, 1.0, 2.0]);
+        assert_eq!(counted(&page(3 * S + 1)), [0.0; 6]);
+    }
+
+    // The reducer gets to a replayed command after later entries raised
+    // the floor past the start: it applied before it all the same.
+    #[test]
+    fn a_replayed_late_command_counts_nothing_again() {
+        for (since, count) in [(S, 1), (S + 1, 0)] {
+            let r = mfdk_obs::metrics::Registry::new();
+            let mut c = enabled();
+            c.report_to(crate::series::Timeline::register(&r), since);
+            let (envelope, stamp) = command(1, None, S);
+            let late = Stamp {
+                late_by: 5,
+                ..stamp
+            };
+            let entry = body(Body::Commands(vec![(envelope, late)]));
+            c.apply(at(2), Some(&entry)).unwrap();
+            let later = Entry {
+                e_ns: 2 * S,
+                floor_ns: 2 * S,
+                body: Body::Commands(vec![]),
+            };
+            c.apply(at(3), Some(&later.encode().unwrap())).unwrap();
+            c.advance(u64::MAX, |_| false, |_| vec![]);
+            let line = format!("mfdk_command_late_seconds_count {count}\n");
+            assert!(r.render().contains(&line), "since {since}");
+        }
     }
 
     // Records go as idempotency keys do, once the floor is a retention

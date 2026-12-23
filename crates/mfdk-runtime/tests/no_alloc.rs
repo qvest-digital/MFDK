@@ -157,6 +157,7 @@ fn the_functions_records_take_no_allocation() {
         slot: 0,
         key: String::new(),
         config_hash: None,
+        peers: vec![],
         inputs: vec![],
         outputs: vec!["out"],
         input_histogram: false,

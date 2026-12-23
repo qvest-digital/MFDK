@@ -22,6 +22,7 @@ fn an_input_switched_off_is_disabled_and_not_filled() {
         slot: 0,
         key: String::new(),
         config_hash: None,
+        peers: vec![],
         inputs: vec!["in"],
         outputs: vec![],
         input_histogram: false,

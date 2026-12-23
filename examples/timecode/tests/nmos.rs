@@ -34,28 +34,12 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Restarting, Set, lines, ops_code, ops_read, wait, wait_for};
+use process::{Booking, Restarting, Set, lines, ops_code, ops_read, request, wait, wait_for};
 
 /// The status and body of a GET of `path` at `addr`, `None` when
 /// nothing answers.
 fn get(addr: &str, path: &str) -> Option<(u16, String)> {
     request("GET", addr, path, "")
-}
-
-/// [`get`] with the method `method` and the JSON `body`.
-fn request(method: &str, addr: &str, path: &str, body: &str) -> Option<(u16, String)> {
-    let mut s = TcpStream::connect(addr).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let length = body.len();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
-    );
-    s.write_all(request.as_bytes()).ok()?;
-    let mut out = String::new();
-    s.read_to_string(&mut out).ok()?;
-    let (head, body) = out.split_once("\r\n\r\n")?;
-    Some((head.get(9..12)?.parse().ok()?, body.to_owned()))
 }
 
 /// The registry in the test's registration expiry: the garbage
@@ -731,6 +715,16 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     if !watch(&mut run, |r| r.tend(), &on_air) {
         return false;
     }
+    // The engine asked counts the activation; how late the scheduled one
+    // was, each knows from the log.
+    for (k, asked) in [(0, 0.0), (2, 1.0)] {
+        let ops = listener(&run.said[k]).unwrap();
+        let read = |name: &str| process::series(&ops, name);
+        let ok = "mfdk_nmos_activations_total{kind=\"immediate\",outcome=\"ok\"}";
+        assert_eq!(read(ok), asked, "engine {k}");
+        let late = "mfdk_nmos_activation_late_seconds{port=\"sender.timecode\"}";
+        assert!(read(late) >= 0.0, "engine {k}: {}", read(late));
+    }
     for (k, wrote) in survivors.iter().zip(&wrote) {
         // A stalled host withholds ticks, but not a quarter second of them.
         assert!(wrote.range(from - 12..from).count() > 0, "engine {k}");
@@ -817,8 +811,8 @@ fn call(
 // engine answers once it applied, and every engine then holds the value
 // and notifies its subscribers; a read-only property refuses a Set, and a
 // counter reset also answers once it applied. Each engine's metrics show
-// its store, one engine the registration, and one a view stream and the
-// token it refused.
+// its store and the reports it sent each peer, one engine the registration,
+// and one a view stream, the token it refused and the commands it received.
 fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     let mut set = Set::new(name, 3, false);
     for b in &mut set.engines {
@@ -884,12 +878,12 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     };
     // The upgrade completes and the stream is refused on it.
     let _streams = [view("other"), view("held")];
+    // An engine started again says it once more.
+    let ops = |s: &String| {
+        let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
+        s.lines().filter_map(line).next_back()
+    };
     let sum = |series: &str| -> f64 {
-        // An engine started again says it once more.
-        let ops = |s: &String| {
-            let line = |l: &str| l.strip_prefix("mfdk: ops listener on ").map(str::to_owned);
-            s.lines().filter_map(line).next_back()
-        };
         (run.said.iter().filter_map(ops))
             .map(|addr| {
                 let text = process::ops_get(&addr, "/metrics");
@@ -921,6 +915,27 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     assert!(checks("ok") > 0.0);
     assert!(sum("mfdk_store_bytes") > 0.0);
     assert!(sum("mfdk_store_bound_bytes") > sum("mfdk_store_bytes"));
+    // Each write counts once, at the engine that received it.
+    assert!(sum("mfdk_command_origin_total{origin=\"is12\"}") > 1.0);
+    let addrs: Vec<String> = run.said.iter().filter_map(ops).collect();
+    process::commands_count(&api, &addrs[0]);
+    for (k, addr) in addrs.iter().enumerate() {
+        let text = process::ops_get(addr, "/metrics");
+        let sent = |peer: usize| {
+            let series = format!("mfdk_peer_report_bytes_total{{peer=\"{peer}\"}} ");
+            let line = text.lines().find_map(|l| l.strip_prefix(&series));
+            line.is_some_and(|v| v.parse::<f64>().unwrap() > 0.0)
+        };
+        let peers: Vec<usize> = (0..3).filter(|&peer| sent(peer)).collect();
+        let others: Vec<usize> = (0..3).filter(|&peer| peer != k).collect();
+        assert_eq!(peers, others, "engine {k}");
+        let member = member_flow_id(FLOW, k as u32);
+        let info = format!(
+            "mfdk_output_info{{output=\"timecode\",member_flow_id=\"{member}\",\
+             output_flow_id=\"{FLOW}\",identity=\"L3\",preference=\"FirstArrival\"}} 1\n"
+        );
+        assert!(text.contains(&info), "{text}");
+    }
 }
 
 #[test]

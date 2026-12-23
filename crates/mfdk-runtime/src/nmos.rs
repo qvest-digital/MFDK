@@ -11,7 +11,7 @@ use mfdk_nmos::discovery::Discovery;
 use mfdk_nmos::register::{self, Error, Fenced, Held, Http, Registration};
 use mfdk_nmos::{Ids, Instance, Kind, Receiver, Sender, Subscription};
 use mfdk_obs::log::{events, log};
-use mfdk_obs::metrics::{Counter, Gauge, Registry};
+use mfdk_obs::metrics::{Counter, Gauge, Registry, closed, spec};
 use mfdk_replica::contact::Timing;
 use mfdk_replica::entry::{Body, Decl};
 use mfdk_replica::exchange::tai_now;
@@ -94,17 +94,25 @@ pub(crate) fn listen(
         .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))
 }
 
-/// What the registrar reports.
+/// What the registrar and the Connection API report.
 #[derive(Clone, Default)]
 pub struct Series {
     registered: Gauge,
     heartbeat_age: Gauge,
     accepted: Counter,
     failed: Counter,
+    /// By kind and outcome, with IS-05 on.
+    activations: Vec<(String, String, Counter)>,
 }
 
 impl Series {
-    pub fn register(r: &Registry) -> Series {
+    pub fn register(r: &Registry, is05: bool) -> Series {
+        const ACTIVATIONS: &str = "mfdk_nmos_activations_total";
+        let values = |label| closed(spec(ACTIVATIONS), label);
+        let activation = |kind: &String, outcome: String| {
+            let c = r.counter(ACTIVATIONS, &[("kind", kind), ("outcome", &outcome)]);
+            (kind.clone(), outcome, c)
+        };
         let posts = |outcome| r.counter("mfdk_nmos_registrations_total", &[("outcome", outcome)]);
         let heartbeat_age = r.gauge("mfdk_nmos_heartbeat_age_seconds", &[]);
         heartbeat_age.set(f64::NAN);
@@ -113,6 +121,9 @@ impl Series {
             heartbeat_age,
             accepted: posts("ok"),
             failed: posts("failed"),
+            activations: (values("kind").iter().filter(|_| is05))
+                .flat_map(|k| values("outcome").into_iter().map(move |o| activation(k, o)))
+                .collect(),
         }
     }
 
@@ -120,6 +131,14 @@ impl Series {
         self.registered.set(f64::from(u8::from(reg.holds_node())));
         let age = reg.beaten().map(|at| at.elapsed().as_secs_f64());
         self.heartbeat_age.set(age.unwrap_or(f64::NAN));
+    }
+
+    fn activated(&self, kind: &str, ok: bool) {
+        let outcome = if ok { "ok" } else { "failed" };
+        let mut all = self.activations.iter();
+        if let Some((.., c)) = all.find(|(k, o, _)| k == kind && o == outcome) {
+            c.inc();
+        }
     }
 }
 
@@ -537,6 +556,13 @@ pub fn is05_decl(name: &str) -> Decl {
 /// How long a domain definition that could not be read is not read again.
 const DOMAIN_RETRY: Duration = Duration::from_secs(10);
 
+/// The id the definition of the MXL domain at `dir` gives it.
+pub fn domain_id(dir: &std::path::Path) -> Option<String> {
+    let def = std::fs::read(dir.join("domain_def.json")).ok()?;
+    let def: Value = serde_json::from_slice(&def).ok()?;
+    def["id"].as_str().map(str::to_owned)
+}
+
 /// What bounds the margin a new sender may ask of an input.
 pub struct Ceiling {
     /// The timing the set starts with, and the raise allowance Y in ns.
@@ -637,6 +663,7 @@ pub struct Connect {
     read: Mutex<Result<String, Option<Instant>>>,
     /// The commands it may still send the log now.
     writes: mfdk_nmos::Writes,
+    pub series: Series,
 }
 
 /// Refuses the flow of definition `def` whose rate an input of a domain at
@@ -670,6 +697,7 @@ impl Connect {
             ports,
             read,
             writes: Default::default(),
+            series: Default::default(),
         }
     }
 
@@ -715,77 +743,14 @@ impl Connect {
         };
         (why, p.code() == "not_applied")
     }
-}
 
-use mfdk_nmos::connection::{Failed, Port, Refusal, State};
-
-impl mfdk_nmos::connection::Backend for Connect {
-    fn state(&self, port: &Port) -> State {
-        // First what is not taken out: one taken out since shows as taken.
-        let pending = self.pending(port).map(|(_, a, at)| (a, at));
-        let mut state = connected(self.path.commands.get().observed(), port, tai_now());
-        state.pending = state.pending.or(pending);
-        state
-    }
-
-    fn domain(&self) -> Option<String> {
-        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(at) = *read
-            && at.is_none_or(|at| at.elapsed() >= DOMAIN_RETRY)
-        {
-            let def = std::fs::read(self.domain.join("domain_def.json")).ok();
-            let id = def.and_then(|d| serde_json::from_slice::<Value>(&d).ok());
-            *read = id
-                .and_then(|v| v["id"].as_str().map(str::to_owned))
-                .ok_or(Some(Instant::now()));
-            if read.is_err() && at.is_none() {
-                let msg = "the domain's domain_def.json gives no id: not ready until it does";
-                log(events::NMOS_DOMAIN_UNREAD, msg, Value::Null);
-            }
-        }
-        read.as_ref().ok().cloned()
-    }
-
-    fn check(&self, port: &Port, flow: &str) -> Result<(), Refusal> {
-        let def = self
-            .domain
-            .join(format!("{flow}.mxl-flow"))
-            .join("flow_def.json");
-        let Ok(def) = std::fs::read_to_string(def) else {
-            return Ok(());
-        };
-        let Ok(parsed) = serde_json::from_str(&def) else {
-            return Ok(());
-        };
-        let caps = self.caps.get(&port.command);
-        if caps.is_some_and(|caps| !caps.accepts(&parsed)) {
-            return Err((400, format!("flow {flow} is outside the receiver's caps")));
-        }
-        let discrete = parsed["format"] != "urn:x-nmos:format:audio";
-        check_rate(&def, discrete, self.rate)
-            .map_err(|why| (400, format!("flow {flow}: {why}")))?;
-        let input = self.inputs.iter().position(|c| *c == port.command);
-        let Some(input) = input.and_then(|i| i.try_into().ok()) else {
-            return Ok(());
-        };
-        let timing = (self.path.commands.get().observed()).timing_at(tai_now());
-        self.ceiling
-            .admits(input, &def, &timing.unwrap_or(self.ceiling.base))
-    }
-
-    fn now(&self) -> u64 {
-        tai_now()
-    }
-
-    fn submit(
+    /// Takes the write `args` on `port` to the command path.
+    fn send(
         &self,
         port: &Port,
         mut args: Value,
         received: u64,
     ) -> Result<(u16, Option<u64>), Failed> {
-        if !self.writes.take() {
-            return Err(((503, "too many connections asked for".into()), false));
-        }
         use mfdk_api::activation::parse_time;
         use mfdk_replica::entry::{Late, Request, Requested};
         if let Some(input) = self.inputs.iter().position(|c| *c == port.command) {
@@ -844,6 +809,85 @@ impl mfdk_nmos::connection::Backend for Connect {
                 Err(((500, why), false))
             }
         }
+    }
+}
+
+use mfdk_nmos::connection::{Failed, Port, Refusal, State};
+
+impl mfdk_nmos::connection::Backend for Connect {
+    fn state(&self, port: &Port) -> State {
+        // First what is not taken out: one taken out since shows as taken.
+        let pending = self.pending(port).map(|(_, a, at)| (a, at));
+        let mut state = connected(self.path.commands.get().observed(), port, tai_now());
+        state.pending = state.pending.or(pending);
+        state
+    }
+
+    fn domain(&self) -> Option<String> {
+        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(at) = *read
+            && at.is_none_or(|at| at.elapsed() >= DOMAIN_RETRY)
+        {
+            *read = domain_id(&self.domain).ok_or(Some(Instant::now()));
+            if read.is_err() && at.is_none() {
+                let msg = "the domain's domain_def.json gives no id: not ready until it does";
+                log(events::NMOS_DOMAIN_UNREAD, msg, Value::Null);
+            }
+        }
+        read.as_ref().ok().cloned()
+    }
+
+    fn check(&self, port: &Port, flow: &str) -> Result<(), Refusal> {
+        let def = self
+            .domain
+            .join(format!("{flow}.mxl-flow"))
+            .join("flow_def.json");
+        let Ok(def) = std::fs::read_to_string(def) else {
+            return Ok(());
+        };
+        let Ok(parsed) = serde_json::from_str(&def) else {
+            return Ok(());
+        };
+        let caps = self.caps.get(&port.command);
+        if caps.is_some_and(|caps| !caps.accepts(&parsed)) {
+            return Err((400, format!("flow {flow} is outside the receiver's caps")));
+        }
+        let discrete = parsed["format"] != "urn:x-nmos:format:audio";
+        check_rate(&def, discrete, self.rate)
+            .map_err(|why| (400, format!("flow {flow}: {why}")))?;
+        let input = self.inputs.iter().position(|c| *c == port.command);
+        let Some(input) = input.and_then(|i| i.try_into().ok()) else {
+            return Ok(());
+        };
+        let timing = (self.path.commands.get().observed()).timing_at(tai_now());
+        self.ceiling
+            .admits(input, &def, &timing.unwrap_or(self.ceiling.base))
+    }
+
+    fn now(&self) -> u64 {
+        tai_now()
+    }
+
+    fn submit(
+        &self,
+        port: &Port,
+        args: Value,
+        received: u64,
+    ) -> Result<(u16, Option<u64>), Failed> {
+        if !self.writes.take() {
+            return Err(((503, "too many connections asked for".into()), false));
+        }
+        let kind = match args["activation"]["mode"].as_str() {
+            Some("activate_scheduled_absolute") => Some("absolute"),
+            Some("activate_scheduled_relative") => Some("relative"),
+            Some(_) => Some("immediate"),
+            None => None,
+        };
+        let answer = self.send(port, args, received);
+        if let Some(kind) = kind {
+            self.series.activated(kind, answer.is_ok());
+        }
+        answer
     }
 
     /// Under no rate of its own: it needs an activation that was. One the
@@ -1065,6 +1109,51 @@ mod tests {
         };
         let (c, port, _) = connect(applied);
         assert_eq!(c.submit(&port, relative, 7), Ok((202, Some(5))));
+    }
+
+    // Each activation counts by its kind and by whether the command path
+    // took it, and parameters staged alone count nowhere.
+    #[test]
+    fn an_activation_counts_by_kind_and_outcome() {
+        use mfdk_nmos::connection::Backend as _;
+        let r = Registry::new();
+        let series = Series::register(&r, true);
+        let kinds = [
+            ("activate_immediate", "immediate"),
+            ("activate_scheduled_absolute", "absolute"),
+            ("activate_scheduled_relative", "relative"),
+        ];
+        let send = |ok: bool, activation| {
+            let answer = move || match ok {
+                true => Ok(mfdk_api::Record {
+                    status: mfdk_api::Status::Applied,
+                    ..scheduled()
+                }),
+                false => Err(mfdk_api::Problem::new("too_far_ahead")),
+            };
+            let (mut c, port, _) = connect(answer);
+            c.series = series.clone();
+            let _ = c.submit(&port, json!({"params": {}, "activation": activation}), 7);
+        };
+        let counts = || {
+            let page = r.render();
+            let of = |kind, outcome| {
+                let labels = format!("{{kind=\"{kind}\",outcome=\"{outcome}\"}}");
+                let name = format!("mfdk_nmos_activations_total{labels} ");
+                let line = page.lines().find_map(|l| l.strip_prefix(&name)).unwrap();
+                line.parse::<u32>().unwrap()
+            };
+            kinds.map(|(_, k)| (of(k, "ok"), of(k, "failed")))
+        };
+        send(true, Value::Null);
+        assert_eq!(counts(), [(0, 0); 3]);
+        for (n, (mode, _)) in kinds.into_iter().enumerate() {
+            let activation = json!({"mode": mode, "requested_time": "2:0"});
+            send(true, activation.clone());
+            assert_eq!(counts()[n], (1, 0), "{mode}");
+            send(false, activation);
+            assert_eq!(counts()[n], (1, 1), "{mode}");
+        }
     }
 
     // Each refusal of the command path as IS-05 answers it, and whether the
@@ -1425,7 +1514,7 @@ mod tests {
         let on = json!({"nmos": {"is04": true}});
         let mut n = Nmos::from_env(&on, var, 7).unwrap().unwrap();
         let r = Registry::new();
-        n.series = Series::register(&r);
+        n.series = Series::register(&r, false);
         let read = |name: &str| {
             let text = r.render();
             let line = text

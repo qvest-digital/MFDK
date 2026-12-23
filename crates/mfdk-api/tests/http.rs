@@ -50,6 +50,8 @@ struct Fake {
     admitted: tokio::sync::watch::Sender<u64>,
     /// Records of commands no longer pending, by id.
     settled: Mutex<Vec<Record>>,
+    /// How a command submitted ended, in place of applied or scheduled.
+    ended: Option<Status>,
 }
 
 /// The view of the timecode example at its defaults, before a command.
@@ -123,6 +125,7 @@ impl Backend for Fake {
             Requested::Immediate => Status::Applied,
             _ => Status::Scheduled,
         };
+        let status = self.ended.unwrap_or(status);
         Ok(record(1, &request.name, status, request.requested))
     }
 
@@ -1712,7 +1715,7 @@ async fn the_series_follow_the_streams() {
     };
     let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
     let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(viewer)).unwrap();
-    let api = api.reporting(mfdk_api::series::Streams::register(&r));
+    let api = api.reporting(mfdk_api::series::Streams::register(&r), Default::default());
     let (addr, fake) = start_api(Fake::default(), api).await;
     let read = || {
         let reset = |c| series(&r, &format!("mfdk_ui_stream_resets_total{{cause=\"{c}\"}}"));
@@ -1764,4 +1767,99 @@ async fn the_series_follow_the_streams() {
     let ended = tokio::time::timeout(2 * mfdk_api::stream::SEND, dropped).await;
     assert!(ended.is_ok(), "{:?}", read());
     drop(deaf);
+}
+
+// What the API refuses counts for its command, over REST and the stream
+// alike; what it hands to the backend it leaves to it.
+#[tokio::test]
+async fn a_refused_command_counts_on_either_route() {
+    let r = mfdk_obs::metrics::Registry::new();
+    let operator = |h: &hyper::HeaderMap| {
+        (!h.contains_key("x-nobody")).then(|| Principal {
+            roles: vec!["operator".into(), "viewer".into()],
+            ..Principal::default()
+        })
+    };
+    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(operator)).unwrap();
+    let commands = mfdk_api::series::Commands::register(&r, &["jam", "set_user_bits"]);
+    let api = api.reporting(mfdk_api::series::Streams::default(), commands);
+    let (addr, _fake) = start_api(Fake::default(), api).await;
+    let count = |command: &str, outcome: &str| {
+        let labels = format!("{{command=\"{command}\",outcome=\"{outcome}\"}}");
+        series(&r, &format!("mfdk_command_total{labels}"))
+    };
+    let read = || {
+        (
+            count("jam", "rejected_auth"),
+            count("jam", "rejected_invalid"),
+            count("set_user_bits", "rejected_invalid"),
+            count("jam", "applied"),
+        )
+    };
+    let (jam, bits) = ("/api/v1/commands/jam", "/api/v1/commands/set_user_bits");
+    let good = "{\"args\": {\"tc_frames\": 1}}";
+    assert_eq!(call(&addr, "POST", jam, &[], good).await.status, 200);
+    assert_eq!(read(), (0.0, 0.0, 0.0, 0.0));
+    call(&addr, "POST", jam, &[("x-nobody", "")], good).await;
+    assert_eq!(read(), (1.0, 0.0, 0.0, 0.0));
+    call(&addr, "POST", jam, &[], "{\"args\": {}}").await;
+    assert_eq!(read(), (1.0, 1.0, 0.0, 0.0));
+    call(&addr, "POST", bits, &[], "{\"args\": {\"bits\": 1}}").await;
+    assert_eq!(read(), (1.0, 1.0, 1.0, 0.0));
+    let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": ["view"]})).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    assert_eq!(next(&mut ws).await["type"], "snapshot");
+    for (name, args, counted) in [
+        ("jam", json!({"tc_frames": 1}), (1.0, 1.0, 1.0, 0.0)),
+        ("jam", json!({}), (1.0, 2.0, 1.0, 0.0)),
+        ("set_user_bits", json!({"bits": 1}), (1.0, 2.0, 2.0, 0.0)),
+    ] {
+        let m = json!({"type": "command", "id": "k", "name": name, "args": args});
+        ws.send(Message::text(m.to_string())).await.unwrap();
+        next(&mut ws).await;
+        assert_eq!(read(), counted, "{m}");
+    }
+}
+
+// A command that was taken counts where it applies, so its refusal there
+// counts nothing here, over REST and the stream alike.
+#[tokio::test]
+async fn a_command_refused_at_its_apply_counts_nothing_at_the_api() {
+    let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    let operator = |_: &hyper::HeaderMap| {
+        Some(Principal {
+            roles: vec!["operator".into(), "viewer".into()],
+            ..Principal::default()
+        })
+    };
+    for (ended, code) in [
+        (Status::Failed, "refused_at_apply"),
+        (Status::Expired, "expired"),
+    ] {
+        let r = mfdk_obs::metrics::Registry::new();
+        let api = Api::new(&descriptor, "tcgen", "sha256:00", Arc::new(operator)).unwrap();
+        let commands = mfdk_api::series::Commands::register(&r, &["jam"]);
+        let api = api.reporting(mfdk_api::series::Streams::default(), commands);
+        let fake = Fake {
+            ended: Some(ended),
+            ..Fake::default()
+        };
+        let (addr, _fake) = start_api(fake, api).await;
+        let args = json!({"tc_frames": 1});
+        let body = json!({"args": args}).to_string();
+        let answer = call(&addr, "POST", "/api/v1/commands/jam", &[], &body).await;
+        assert_eq!(answer.body["code"], code);
+        let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": ["view"]})).await;
+        assert_eq!(next(&mut ws).await["type"], "welcome");
+        assert_eq!(next(&mut ws).await["type"], "snapshot");
+        let m = json!({"type": "command", "id": "k", "name": "jam", "args": args});
+        ws.send(Message::text(m.to_string())).await.unwrap();
+        next(&mut ws).await;
+        let page = r.render();
+        let mut total = page
+            .lines()
+            .filter(|l| l.starts_with("mfdk_command_total{"));
+        assert!(total.all(|l| l.ends_with(" 0")), "{page}");
+    }
 }

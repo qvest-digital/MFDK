@@ -106,7 +106,8 @@ signal on, a replica from its departure's first `Wait`, `Write` or
 `schemas/metrics-schema.json` is the contract: each series' name, type,
 unit, labels and the profiles that export it, `singleton`, `lockstep`,
 `2w` or `witness`. Every label is a closed set, a configured port or
-a slot, so a process exports a fixed count of series per input and per output, and
+a slot, or, on an `_info` series, an id of which each port has one at a
+time, so a process exports a fixed count of series per input and per output, and
 an input family that count per member. An instance configured with
 `metrics.inputLatenessHistogram: true` adds each input's commit lateness
 histogram, 19 series (16 buckets, `+Inf`, sum and count). The registry
@@ -115,17 +116,21 @@ series it does not list, a label it does not give the series, or a value
 outside a label's closed set. A label whose schema entry is a source,
 such as `output`, takes the instance's port names.
 
-Each input adds 11 series on a singleton and 24 on a replica. The
+Each input adds 13 series on a singleton and 26 on a replica. The
 replica's `mfdk_input_lateness_ratio` adds 11 buckets, a sum and a
-count. With the optional commit lateness histogram the totals are 30
-and 43. Two inputs therefore add 48 series to a replica, or 86 with
-the histogram, on top of its base and output series.
+count. With the optional commit lateness histogram the totals are 32
+and 45. Two inputs therefore add 52 series to a replica, or 90 with
+the histogram, on top of its base and output series. Each further peer
+adds 8 series to a replica and each command 9 to any process. With IS-05
+on, each port also adds its `mfdk_nmos_activation_late_seconds`.
 
 The runtime test checks the total for 64 inputs with 4 outputs and
-24 inputs with 9 outputs against `242 + 66 * outputs + 21 * inputs`
-(40 per input with the histogram). The extra three series per replica
-input use spare room in the combined base and output allowance. The
-test imposes no separate limit on each input.
+24 inputs with 9 outputs, on a set of three with one command, against
+`300 + 66 * outputs + 26 * inputs` (45 per input with the histogram).
+That is a check on growth and no limit of a process: further commands
+and peers add to it as above, as does what is registered after the
+start, the activation lateness of the ports and the contact age and
+clock offset of the peers.
 
 | group | series |
 |---|---|
@@ -133,7 +138,8 @@ test imposes no separate limit on each input.
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second; `mfdk_process_ring_shortfall_bytes`, what the output flows' files, their rings above all, need above the container's memory limit, taken once the lane is built: above 0 the process is killed for memory as it fills them; 0 where they fit or there is no limit. The chart sizes the limit [from the rings](chart.md) |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state, `mfdk_input_floor_source` by source; `mfdk_output_head_offset_ratio`, the clock less the end of the newest committed tick, in tick periods: it grows while the output withholds, is below 0 for one written ahead, and is NaN before the first commit and once another writer took the flow |
-| replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
+| ports | which flow each port has. `mfdk_input_info{input,flow_id,domain}`, 1 for the flow the input reads and the id its MXL domain has in `domain_def.json`, read once at the start and empty where that file gave none then; an input whose connection is switched off has no such series, and one connected to another flow has only the new one. `mfdk_input_offset_seconds{input}`, how far behind the tick the input's content is read, NaN while the rate of a continuous input's flow is not known. `mfdk_output_info{output,member_flow_id,output_flow_id,identity,preference}`, 1 for the flow this process writes, the output flow it is a member of, its identity, and how the merge chooses among the members: `FirstArrival` or `Ordered`. A singleton writes the output flow itself and has an empty `preference` |
+| replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_replica_resync_total` by outcome, the attempts of a class-3 replica to [join by replay](../concepts/joins.md), `completed` or `failed`, a failed one being tried again unless its cause is final, `mfdk_input_lateness_ratio` |
 | store | `mfdk_store_bytes` against `mfdk_store_bound_bytes`, a replica's [store](../concepts/replication.md) and the bound past which it refuses a write; a singleton's journal has no bound, so it exports neither |
 | timing | `mfdk_replica_raise_refused_total{field="margin_ceiling"}`, raises entered only up to the raise allowance, and `mfdk_replica_raise_capped`, 1 while the requirement exceeds it, in every profile, `mfdk_output_write_ahead_seconds`, X in force, and `mfdk_replica_start_held{reason="ring_short"}`, 1 while an output's ring bound holds the start ([scheduler](../concepts/scheduler.md#writing-ahead)) |
 | commit window | `mfdk_output_commit_lateness_seconds`, per committed tick the margin of its commit above `M + K - X - tau`, the earliest commit with the margin M in force and the write-ahead X, less one tick period, on one ladder of 16 bounds from -0.4 to 4.8 tick periods, fixed in seconds at the lane's start, -8 to 96 ms at 50p; the edge moves with the timing in force; `mfdk_output_commit_lateness_min_seconds`, the least commit lateness, commit instant less T(i+1), over the last completed 60 s window of tick time, the measured E, NaN until one completes and again from a change of the timing in force |
@@ -141,10 +147,12 @@ test imposes no separate limit on each input.
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
 | telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped; `mfdk_status_snapshot_age_seconds`, the age of the `/status` page at the scrape, NaN before the first page |
 | sign-in | `mfdk_auth_mode`; `mfdk_auth_requests_total` by method (`token` the static token, `bearer` another bearer token, `session` a browser session) and outcome, `ok` or `refused`: a request without a credential counts nowhere, a bearer that is no JWT counts under `token` where a static token is configured, and an open view stream is checked again every second and at each command, each check counting; `mfdk_auth_provider_up`, 1 while the issuer answered the last request to it without a server error, NaN before the first; `mfdk_auth_jwks_refresh_total` by outcome; `mfdk_auth_grace_requests_total`, the session checks admitted only by the [grace](http-api.md#browser-sign-in) |
+| commands | of the function's commands, counted by the replica that received each, so the sum over the replicas counts none twice; one whose client went away before it committed can count nowhere: `mfdk_command_total{command,outcome}`, how it ended: `applied`; `unchanged`, applied without a change; `failed`, refused or faulted by the function (one a later fault voids after it applied stays `applied`); `duplicate`, a resend; `rejected_auth`, no identity or role; `rejected_invalid`, refused before it was taken for any other reason; `late`, too late for what it asked; `not_applied`, cancelled, superseded, or answered so because it was not taken or not committed in time, also where it commits after that answer; and `mfdk_command_latency_seconds{stage}`, for those that asked to apply at once: `submit_to_commit`, from its receipt until this replica sees it committed; `commit_to_apply`, from there until its apply point; `apply_to_observed`, how far past both this replica saw its result, 0 where the reducer, which works ahead of the clock, had it before the apply point; and `end_to_end`, the sum of the three. They end at the result in the function's state, before the output that carries it is written. `mfdk_command_origin_total{origin}` counts what a replica took to the leader, and also cancels and the writes of NMOS, which have no outcome here. Of the log, so alike on every replica and not to be summed, each since the replica's start, not again for what a restart replays: `mfdk_command_voided_total{reason}`, admitted commands voided; `mfdk_command_restamps_total`, decisions that moved a late command to a later apply point; `mfdk_command_late_seconds`, how long after the instant it asked for a late command applied. `mfdk_command_pending`, admitted and not applied yet; `mfdk_command_enabled_digests{command}`, 1 while this build's version of the command is admitted, 0 while it is answered `command_unavailable` ([commands](../concepts/commands.md)) |
 | view streams | `mfdk_ui_connections`, the open [view streams](http-api.md#the-view-stream) of the command API; `mfdk_ui_resumes_total`, those resumed from the cursor their client held; `mfdk_ui_stream_resets_total` by cause: `ring`, a snapshot because the replica no longer held the client's cursor, and `send`, a stream dropped because its client took longer than 5 s to take a message |
-| NMOS | with IS-04 on: `mfdk_nmos_registered`, 1 while this process keeps the [Node registered](../concepts/nmos.md), as the registry in use answered its last request, and 0 on a replica that is not the registrar; `mfdk_nmos_heartbeat_age_seconds`, since a registry last accepted its heartbeat, NaN before the first; `mfdk_nmos_registrations_total` by outcome, the resources posted that the registry accepted, `ok`, or did not, `failed` |
+| NMOS | with IS-04 on: `mfdk_nmos_registered`, 1 while this process keeps the [Node registered](../concepts/nmos.md), as the registry in use answered its last request, and 0 on a replica that is not the registrar; `mfdk_nmos_heartbeat_age_seconds`, since a registry last accepted its heartbeat, NaN before the first; `mfdk_nmos_registrations_total` by outcome, the resources posted that the registry accepted, `ok`, or did not, `failed`. With IS-05 on too: `mfdk_nmos_activations_total{kind,outcome}`, the activations a PATCH asked this replica for and the [command path](../concepts/commands.md) was given, `immediate`, `absolute` or `relative`: `ok`, applied or scheduled, or `failed`, refused or not known to be applied; one the Connection API refuses before that counts nowhere; and per port, as `sender.<output>` or `receiver.<input>`, `mfdk_nmos_activation_late_seconds{port}`, how long after the instant it asked for the last scheduled activation applied, alike on every replica, 0 for one in time and NaN before the first |
 | secrets | `mfdk_secret_loaded_timestamp_seconds{secret}`, when the values in use were read; `mfdk_secret_reload_failures_total{secret}` |
 | peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the CA certificate the voter issues from expires; `{cert="peer_leaf"}`, when its leaf expires; `mfdk_peer_leaf_reissue_failures_total` |
+| peer connections | per peer slot `peer`, an engine's `mfdk_peer_report_bytes_total`, the contact reports it sent, before TLS, and `mfdk_peer_report_timeouts_total`, those that did not drain within the contact window, each of which drops the connection; `mfdk_peer_tls_failures_total{peer,reason}`, the handshakes that failed: `certificate`, one either side refused; `identity`, a peer that may not speak as the slot it names; `timeout`, not finished within 5 s; `io`, anything else, such as a connection closed early. An accepted connection that fails has proved no slot and counts as `peer="unknown"`, as does a dialed node whose slot is not known yet. An address that takes no connection is no failed handshake |
 | witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS; `mfdk_contact_send_jitter_seconds`, the p99.99 send jitter over the last 300 s, NaN until 10,000 samples; and per engine slot `peer`, `mfdk_peer_contact_age_seconds`, since its last report arrived directly, and `mfdk_clock_offset_seconds`, its clock less the witness's, off by up to half the least round trip of the last 64, NaN while it is out of contact |
 
 `mfdk_build_info` carries the MFDK version, the function's compute
@@ -345,7 +353,7 @@ itself, so the scrape renames none.
 
 | file | content |
 |---|---|
-| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, a replica's store, the NMOS registration, ring memory |
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log, credential checks, view streams, commands, peer connections, a replica's store, the NMOS registration, ring memory, NMOS activations |
 | `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
 | `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
 

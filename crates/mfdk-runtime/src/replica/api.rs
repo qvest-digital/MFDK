@@ -25,6 +25,7 @@ use mfdk_api::{Backend, Cursor, Delta, Problem, Record, Status};
 use mfdk_describe::codec;
 use mfdk_describe::vocab::{Type, from_vocabulary};
 use mfdk_obs::log::{self, events};
+use mfdk_obs::metrics::{Gauge, Registry};
 use mfdk_replica::admission::Admitted;
 use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::covers;
@@ -36,7 +37,7 @@ use mfdk_replica::exchange::Exchange;
 use mfdk_replica::leader::{Forward, Leader, Refused};
 use mfdk_replica::net::{CommandCall, Endpoint, Network};
 use mfdk_replica::store::Store;
-use mfdk_replica::timeline::{CommandRecord, Commands, Fate};
+use mfdk_replica::timeline::{CommandRecord, Commands, Fate, Settled};
 use mfdk_replica::{NodeId, Raft};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -312,6 +313,18 @@ struct Tracked {
     duplicate: Option<CommandId>,
 }
 
+impl Tracked {
+    /// The id whose record answers the command `id`, or its refusal, once
+    /// admission said either.
+    fn verdict(&self, id: CommandId) -> Option<Result<CommandId, Problem>> {
+        if let Some(p) = &self.refused {
+            return Some(Err(p.clone()));
+        }
+        let of = self.duplicate.or(self.admitted.then_some(id));
+        of.map(Ok)
+    }
+}
+
 /// What a replica's view holds beside the state, fixed for the booking:
 /// its key- and breaking-class parameter values, and its ports in the
 /// lane's order, each input with the fill it declares or null.
@@ -485,6 +498,38 @@ pub struct Served<R> {
     /// last drain saw it.
     through: AtomicU64,
     version: watch::Sender<u64>,
+    series: mfdk_api::series::Commands,
+    /// By IS-05 command, how late its port's last scheduled activation was.
+    activated: Vec<(String, Gauge)>,
+    /// The function's commands received here whose end is not counted yet.
+    own: Mutex<BTreeMap<CommandId, Own>>,
+}
+
+/// A command this replica received.
+struct Own {
+    name: String,
+    /// When it was received, TAI ns.
+    received: u64,
+    /// It asked for an instant. How long it waits is its sender's choice,
+    /// so it has no latency.
+    scheduled: bool,
+    /// When this replica saw it committed, TAI ns.
+    committed: Option<u64>,
+}
+
+/// Registers how late each port with an IS-05 command among `known` was
+/// activated last.
+fn activated(r: &Registry, known: &[(String, CommandDigest)]) -> Vec<(String, Gauge)> {
+    let ports = known
+        .iter()
+        .filter_map(|(n, _)| Some((n, n.strip_prefix(IS05)?)));
+    ports
+        .map(|(name, port)| {
+            let late = r.gauge("mfdk_nmos_activation_late_seconds", &[("port", port)]);
+            late.set(f64::NAN);
+            (name.clone(), late)
+        })
+        .collect()
 }
 
 /// The ring of one history since a reset of the state.
@@ -601,7 +646,21 @@ impl<R: Route> Served<R> {
             tracked: Mutex::default(),
             through: AtomicU64::new(0),
             version: watch::channel(0).0,
+            series: Default::default(),
+            activated: Vec::new(),
+            own: Mutex::default(),
         })
+    }
+
+    /// Reports the commands to the series of `obs`, if any.
+    pub fn reporting(mut self, obs: Option<&crate::obs::Obs>) -> Served<R> {
+        if let Some(obs) = obs {
+            self.series = obs.commands.clone();
+            let timeline = obs.timeline.clone();
+            self.commands.get().report_to(timeline, (self.tai)());
+            self.activated = activated(&obs.registry, &self.known);
+        }
+        self
     }
 
     /// The view of the state `bytes` with each input's liveness `live`:
@@ -743,10 +802,8 @@ impl<R: Route> Served<R> {
         // A state that does not decode answers each read of the view with
         // the problem.
         let _ = self.catch_up();
-        let (outcomes, settled, through) = {
-            let mut c = self.commands.get();
-            (c.take_outcomes(), c.take_settled(), c.product().0)
-        };
+        let mut c = self.commands.get();
+        let (outcomes, settled, through) = (c.take_outcomes(), c.take_settled(), c.product().0);
         let moved = self.through.swap(through, Ordering::Relaxed) != through;
         let mut tracked = lock(&self.tracked);
         for (_, id, admitted) in &outcomes {
@@ -762,12 +819,107 @@ impl<R: Route> Served<R> {
             }
         }
         drop(tracked);
+        // After `tracked`, which says to [`Served::admit`] what counts here.
+        self.count(&c, &outcomes, &settled);
+        drop(c);
         if !outcomes.is_empty() || !settled.is_empty() {
             self.admitted.send_modify(|v| *v += 1);
         }
         if moved || !outcomes.is_empty() || !settled.is_empty() {
             self.version.send_modify(|v| *v += 1);
         }
+    }
+
+    /// Counts what became of this replica's commands, and samples what the
+    /// log `c` holds.
+    fn count(
+        &self,
+        c: &Commands,
+        outcomes: &[(u64, CommandId, Admitted)],
+        settled: &[(CommandId, Settled)],
+    ) {
+        self.series.pending.set(c.pending().count() as f64);
+        for (name, enabled) in &self.series.enabled {
+            let known = self.known.iter().find(|(n, _)| n == name);
+            let on = known.is_some_and(|(n, digest)| c.admission().is_enabled(n, digest));
+            enabled.set(f64::from(u8::from(on)));
+        }
+        let now = (self.tai)();
+        let mut own = lock(&self.own);
+        for (_, id, admitted) in outcomes {
+            let Some(o) = own.get_mut(id) else { continue };
+            let outcome = match admitted {
+                Admitted::Yes | Admitted::Cancels(_) => {
+                    o.committed = Some(now);
+                    if !o.scheduled {
+                        let took = now.saturating_sub(o.received);
+                        self.series.took("submit_to_commit", took);
+                    }
+                    continue;
+                }
+                Admitted::Duplicate(_) => "duplicate",
+                Admitted::Refused(code) if o.committed.is_some() => match *code {
+                    "expired" | "command_late" => "late",
+                    "cancelled" | "superseded" | "activation_late" => "not_applied",
+                    _ => "failed",
+                },
+                // Its sender is answered the problem, which counts it.
+                Admitted::Refused(_) | Admitted::Locked { .. } => {
+                    own.remove(id);
+                    continue;
+                }
+            };
+            self.series.ended(&o.name, outcome);
+            own.remove(id);
+        }
+        for (id, settled) in settled {
+            let r = c
+                .record_of(*id)
+                .filter(|_| !matches!(settled, Settled::Restamped(_)));
+            if let Some(r) = r.filter(|r| r.requested != When::Immediate)
+                && let Some((_, late)) = self.activated.iter().find(|(n, _)| *n == r.name)
+            {
+                late.set(r.late_by as f64 / 1e9);
+            }
+            let outcome = match settled {
+                Settled::Applied => "applied",
+                Settled::Unchanged => "unchanged",
+                Settled::Restamped(_) => continue,
+            };
+            let Some(o) = own.remove(id) else { continue };
+            self.series.ended(&o.name, outcome);
+            let Some(committed) = o.committed.filter(|_| !o.scheduled) else {
+                continue;
+            };
+            // The reducer works ahead of the clock, so it often settles a
+            // command whose apply point is still to come.
+            let applied = c.record_of(*id).map_or(now, |r| r.apply_at);
+            let applied = applied.max(committed);
+            let end = now.max(applied);
+            let stages = [
+                ("commit_to_apply", applied - committed),
+                ("apply_to_observed", end - applied),
+                ("end_to_end", end.saturating_sub(o.received)),
+            ];
+            for (stage, took) in stages {
+                self.series.took(stage, took);
+            }
+        }
+    }
+
+    /// Waits for the end of the command `id` to count it, for the last
+    /// [`RECORDS`] whose end is open: that of one whose client went away
+    /// before its commit, or that a snapshot install settled, never comes.
+    fn await_end(&self, id: CommandId, command: Own) {
+        let mut own = lock(&self.own);
+        if own.len() >= RECORDS {
+            let oldest = own
+                .iter()
+                .min_by_key(|(_, o)| o.received)
+                .map(|(id, _)| *id);
+            oldest.map(|id| own.remove(&id));
+        }
+        own.insert(id, command);
     }
 
     fn track(&self, id: CommandId) {
@@ -821,8 +973,28 @@ impl<R: Route> Served<R> {
         if gate && !enabled {
             return Err(Problem::new("command_unavailable"));
         }
+        self.series.received(envelope.principal.via);
+        if self.series.enabled.iter().any(|(n, _)| *n == envelope.name) {
+            let own = Own {
+                name: envelope.name.clone(),
+                received: receipt.tai,
+                scheduled: envelope.requested != When::Immediate,
+                committed: None,
+            };
+            self.await_end(id, own);
+        }
         self.track(id);
-        let answer = self.admitted(id, envelope, deadline).await;
+        let mut answer = self.admitted(id, envelope, deadline).await;
+        if answer.is_err() {
+            // Read under the lock `count` takes after it: a command
+            // admitted since is counted there, any other by the API.
+            let mut own = lock(&self.own);
+            let admitted = lock(&self.tracked).0.get(&id).and_then(|t| t.verdict(id));
+            answer = admitted.unwrap_or(answer);
+            if answer.is_err() {
+                own.remove(&id);
+            }
+        }
         self.forget(id);
         answer
     }
@@ -955,16 +1127,8 @@ async fn admission(
         Err(_) => return Err(not_applied("not stamped in time")),
     }
     loop {
-        if let Some(t) = tracked() {
-            if let Some(p) = t.refused {
-                return Err(p);
-            }
-            if let Some(of) = t.duplicate {
-                return Ok(of);
-            }
-            if t.admitted {
-                return Ok(id);
-            }
+        if let Some(verdict) = tracked().and_then(|t| t.verdict(id)) {
+            return verdict;
         }
         if !matches!(
             tokio::time::timeout_at(deadline, version.changed()).await,
@@ -1290,19 +1454,23 @@ mod tests {
         Leader::new(lead, Decls::new())
     }
 
-    fn envelope(id: u8, tai: u64) -> Envelope {
-        let request = Request {
+    fn request(name: &str) -> Request {
+        Request {
             key: None,
             principal: Principal::default(),
-            name: "cut".into(),
+            name: name.into(),
             digest: [1; 32],
             args: vec![],
             requested: Requested::Immediate,
             late: Late::Earliest,
             expires: None,
             preempt: false,
-        };
-        Envelope::receive(request, CommandId([id; 16]), Receipt { replica: 2, tai }).unwrap()
+        }
+    }
+
+    fn envelope(id: u8, tai: u64) -> Envelope {
+        let receipt = Receipt { replica: 2, tai };
+        Envelope::receive(request("cut"), CommandId([id; 16]), receipt).unwrap()
     }
 
     type Answer = oneshot::Receiver<Result<Stamp, Forward>>;
@@ -1326,6 +1494,289 @@ mod tests {
             late_by: 0,
             term: 1,
         }
+    }
+
+    // Each command received here counts once, by how it ended, and one
+    // that asked to apply at once gives its latency by stage. One received
+    // at another replica counts there.
+    #[tokio::test]
+    async fn a_command_counts_where_it_was_received_by_how_it_ended() {
+        use mfdk_replica::entry::{Verdict, Void};
+        use mfdk_replica::state::State;
+        use mfdk_replica::timeline::Reduced;
+        use openraft::{CommittedLeaderId, LogId};
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        let r = mfdk_obs::metrics::Registry::new();
+        let read = |name: &str| -> f64 {
+            let page = r.render();
+            let line = page
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+            line.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+        };
+        let known = [("cut".to_owned(), [1; 32])];
+        let mut c = Commands::new(known.clone().into(), [0; 32], Decls::new());
+        c.keep_outcomes(true);
+        let (own, mut handed) = mpsc::channel(1);
+        let route = Alone {
+            me: 1,
+            own,
+            applied: Arc::new(AtomicU64::new(0)),
+        };
+        let mut served = Served::new(
+            route,
+            Live::new(c),
+            (&json!({"u32": {}}), &serde_json::Map::new()),
+            (Decls::new(), known.to_vec()),
+            || NOW.load(Ordering::Relaxed),
+            Fixed::default(),
+        )
+        .unwrap();
+        served.series = mfdk_api::series::Commands::register(&r, &["cut"]);
+        let mut index = 0;
+        let mut enter = |body| {
+            index += 1;
+            let entry = Entry {
+                e_ns: S,
+                floor_ns: S,
+                body,
+            };
+            let at = LogId::new(CommittedLeaderId::new(1, 1), index);
+            let bytes = entry.encode().unwrap();
+            served.commands.get().apply(at, Some(&bytes)).unwrap();
+            served.take();
+            index
+        };
+        served.take();
+        assert_eq!(read("mfdk_command_enabled_digests{command=\"cut\"}"), 0.0);
+        enter(Body::EnableCommands(known.to_vec()));
+        assert_eq!(read("mfdk_command_enabled_digests{command=\"cut\"}"), 1.0);
+
+        let ended = |outcome: &str| {
+            read(&format!(
+                "mfdk_command_total{{command=\"cut\",outcome=\"{outcome}\"}}"
+            ))
+        };
+        let settle = |reduced: Reduced| {
+            served
+                .commands
+                .get()
+                .advance(u64::MAX, |_| false, |_| reduced);
+            served.take();
+        };
+        let done = |unchanged, failed| Reduced {
+            state: None,
+            fault: None,
+            failed,
+            unchanged,
+        };
+        let mut apply_at = 10 * S;
+        for (n, outcome) in (1..).zip([
+            "applied",
+            "unchanged",
+            "failed",
+            "late",
+            "not_applied",
+            "duplicate",
+        ]) {
+            let key = if outcome == "duplicate" {
+                "1"
+            } else {
+                &n.to_string()
+            };
+            let request = Request {
+                key: Some(key.to_owned()),
+                ..request("cut")
+            };
+            apply_at += 10 * S;
+            NOW.store(apply_at - S, Ordering::Relaxed);
+            let stamp = Stamp {
+                apply_at,
+                ..stamp()
+            };
+            let commit = async {
+                let call: CommandCall = handed.recv().await.unwrap();
+                NOW.store(apply_at - S / 2, Ordering::Relaxed);
+                let at = enter(Body::Commands(vec![(call.envelope, stamp)]));
+                call.answer.send(Ok(stamp)).unwrap();
+                at
+            };
+            let (admitted, at) = tokio::join!(served.admit(request, true), commit);
+            admitted.unwrap();
+            let pending = f64::from(u8::from(outcome != "duplicate"));
+            assert_eq!(read("mfdk_command_pending"), pending, "{outcome}");
+            NOW.store(apply_at + S / 4, Ordering::Relaxed);
+            let mut void = |why| {
+                let held = |index| index == at;
+                (served.commands.get()).advance(u64::MAX, held, |_| done(vec![], vec![]));
+                enter(Body::Decide {
+                    index: at,
+                    verdicts: vec![Verdict::Void(why)],
+                });
+            };
+            match outcome {
+                "unchanged" => settle(done(vec![0], vec![])),
+                "failed" => settle(done(vec![], vec![(0, "refused")])),
+                "late" => void(Void::Late),
+                "not_applied" => void(Void::Superseded),
+                _ => settle(done(vec![], vec![])),
+            }
+            assert_eq!(ended(outcome), 1.0, "{outcome}");
+            let stage = |stage: &str| {
+                let of = |part| {
+                    read(&format!(
+                        "mfdk_command_latency_seconds_{part}{{stage=\"{stage}\"}}"
+                    ))
+                };
+                (of("count"), of("sum"))
+            };
+            if outcome == "applied" {
+                assert_eq!(stage("submit_to_commit"), (1.0, 0.5));
+                assert_eq!(stage("commit_to_apply"), (1.0, 0.5));
+                assert_eq!(stage("apply_to_observed"), (1.0, 0.25));
+                assert_eq!(stage("end_to_end"), (1.0, 1.25));
+            }
+        }
+        assert_eq!(read("mfdk_command_origin_total{origin=\"http\"}"), 6.0);
+        assert_eq!(read("mfdk_command_pending"), 0.0);
+        assert!(lock(&served.own).is_empty());
+
+        let stamp = Stamp {
+            apply_at: apply_at + S,
+            ..stamp()
+        };
+        enter(Body::Commands(vec![(envelope(9, 1), stamp)]));
+        settle(done(vec![], vec![]));
+        assert_eq!(ended("applied"), 1.0, "another replica's");
+        let refuse = async {
+            let call: CommandCall = handed.recv().await.unwrap();
+            call.answer.send(Err(Forward::NotLeading)).unwrap();
+        };
+        let (answer, ()) = tokio::join!(served.admit(request("cut"), true), refuse);
+        assert_eq!(answer.unwrap_err().code(), "not_applied");
+        assert!(lock(&served.own).is_empty(), "the API counts its refusal");
+
+        let stages = || {
+            [
+                "submit_to_commit",
+                "commit_to_apply",
+                "apply_to_observed",
+                "end_to_end",
+            ]
+            .map(|stage| {
+                read(&format!(
+                    "mfdk_command_latency_seconds_sum{{stage=\"{stage}\"}}"
+                ))
+            })
+        };
+        // The reducer works ahead of the clock: a command it settles
+        // before its apply point still waits for it.
+        let before = stages();
+        apply_at += 10 * S;
+        NOW.store(apply_at - S - S / 4, Ordering::Relaxed);
+        let stamp = Stamp { apply_at, ..stamp };
+        let commit = async {
+            let call: CommandCall = handed.recv().await.unwrap();
+            NOW.store(apply_at - S, Ordering::Relaxed);
+            enter(Body::Commands(vec![(call.envelope, stamp)]));
+            call.answer.send(Ok(stamp)).unwrap();
+        };
+        let (admitted, ()) = tokio::join!(served.admit(request("cut"), true), commit);
+        admitted.unwrap();
+        settle(done(vec![], vec![]));
+        let after = stages();
+        let took: Vec<f64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(took, [0.25, 1.0, 0.0, 1.25]);
+
+        // How long a scheduled one waits is its sender's choice.
+        apply_at += 10 * S;
+        let stamp = Stamp { apply_at, ..stamp };
+        let commit = async {
+            let call: CommandCall = handed.recv().await.unwrap();
+            enter(Body::Commands(vec![(call.envelope, stamp)]));
+            call.answer.send(Ok(stamp)).unwrap();
+        };
+        let scheduled = Request {
+            requested: Requested::Absolute(apply_at),
+            ..request("cut")
+        };
+        let (admitted, ()) = tokio::join!(served.admit(scheduled, true), commit);
+        admitted.unwrap();
+        settle(done(vec![], vec![]));
+        assert_eq!(ended("applied"), 3.0);
+        assert_eq!(stages(), after, "a scheduled command has no latency");
+
+        // The leader is lost after the command committed and before it
+        // answered: the command counts once, as what this replica saw.
+        apply_at += 10 * S;
+        let stamp = Stamp { apply_at, ..stamp };
+        let commit = async {
+            let call: CommandCall = handed.recv().await.unwrap();
+            enter(Body::Commands(vec![(call.envelope, stamp)]));
+            settle(done(vec![], vec![]));
+            call.answer.send(Err(Forward::NotLeading)).unwrap();
+        };
+        let (admitted, ()) = tokio::join!(served.admit(request("cut"), true), commit);
+        assert!(admitted.is_ok(), "{admitted:?}");
+        assert_eq!(ended("applied"), 4.0);
+
+        // One admission refuses counts where its sender is answered.
+        let counts = || {
+            let page = r.render();
+            let total = page
+                .lines()
+                .filter(|l| l.starts_with("mfdk_command_total{"));
+            total.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let before = counts();
+        let commit = async {
+            let call: CommandCall = handed.recv().await.unwrap();
+            enter(Body::Commands(vec![(call.envelope, stamp)]));
+            call.answer.send(Ok(stamp)).unwrap();
+        };
+        let reused = Request {
+            key: Some("1".into()),
+            args: vec![1],
+            ..request("cut")
+        };
+        let (answer, ()) = tokio::join!(served.admit(reused, true), commit);
+        assert_eq!(answer.unwrap_err().code(), "idempotency_mismatch");
+        assert_eq!(counts(), before);
+        assert!(lock(&served.own).is_empty());
+    }
+
+    // Commands whose clients went away before a leader took them hold no
+    // more than the last [`RECORDS`] places, and the newest keeps its own.
+    #[tokio::test]
+    async fn commands_nobody_waits_for_hold_a_bounded_number_of_places() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        let r = mfdk_obs::metrics::Registry::new();
+        let known = [("cut".to_owned(), [1; 32])];
+        let (own, _handed) = mpsc::channel(1);
+        let route = Alone {
+            me: 1,
+            own,
+            applied: Arc::new(AtomicU64::new(0)),
+        };
+        let mut served = Served::new(
+            route,
+            Live::new(Commands::new(known.clone().into(), [0; 32], Decls::new())),
+            (&json!({"u32": {}}), &serde_json::Map::new()),
+            (Decls::new(), known.to_vec()),
+            || NOW.fetch_add(1, Ordering::Relaxed),
+            Fixed::default(),
+        )
+        .unwrap();
+        served.series = mfdk_api::series::Commands::register(&r, &["cut"]);
+        for _ in 0..RECORDS + 100 {
+            let call = served.admit(request("cut"), false);
+            let gone = tokio::time::timeout(Duration::ZERO, call).await;
+            assert!(gone.is_err());
+        }
+        let own = lock(&served.own);
+        assert_eq!(own.len(), RECORDS);
+        let oldest = own.values().map(|o| o.received).min().unwrap();
+        assert!(oldest >= 100, "{oldest}");
     }
 
     // The Connection API's commands are no command of the function: a
@@ -1373,6 +1824,70 @@ mod tests {
         assert_eq!(admission.enabled, [("cut".to_owned(), true)].into());
         let pending: Vec<_> = admission.pending.iter().map(|p| &*p.name).collect();
         assert_eq!(pending, ["cut"]);
+    }
+
+    // A scheduled activation says how late its port was activated, on
+    // every replica alike; parameters staged alone and an activation at
+    // once asked for no instant.
+    #[test]
+    fn a_scheduled_activation_exports_how_late_it_applied() {
+        use mfdk_replica::state::State;
+        use openraft::{CommittedLeaderId, LogId};
+        let name = format!("{IS05}receiver.in");
+        let known = [(name.clone(), [1; 32])];
+        let c = Commands::new(known.clone().into(), [0; 32], Decls::new());
+        let route = Alone {
+            me: 1,
+            own: mpsc::channel(1).0,
+            applied: Arc::new(AtomicU64::new(0)),
+        };
+        let mut served = Served::new(
+            route,
+            Live::new(c),
+            (&json!({"u32": {}}), &serde_json::Map::new()),
+            (Decls::new(), known.to_vec()),
+            || 1,
+            Fixed::default(),
+        )
+        .unwrap();
+        let r = Registry::new();
+        served.activated = activated(&r, &known);
+        let mut index = 0;
+        let mut enter = |body| {
+            index += 1;
+            let entry = Entry {
+                e_ns: S,
+                floor_ns: S,
+                body,
+            };
+            let at = LogId::new(CommittedLeaderId::new(1, 1), index);
+            let mut c = served.commands.get();
+            c.apply(at, Some(&entry.encode().unwrap())).unwrap();
+            c.advance(u64::MAX, |_| false, |_| vec![]);
+            drop(c);
+            served.take();
+            r.render()
+        };
+        let late = "\nmfdk_nmos_activation_late_seconds{port=\"receiver.in\"} ";
+        let page = enter(Body::EnableCommands(known.to_vec()));
+        assert!(page.contains(&format!("{late}NaN\n")), "{page}");
+        let mut activate = |id, requested, late_by| {
+            let mut e = envelope(id, 1);
+            e.name = name.clone();
+            e.requested = requested;
+            let stamp = Stamp {
+                apply_at: (4 + u64::from(id)) * S,
+                late_by,
+                ..stamp()
+            };
+            enter(Body::Commands(vec![(e, stamp)]))
+        };
+        let page = activate(1, When::Absolute(4 * S), S / 2);
+        assert!(page.contains(&format!("{late}0.5\n")), "{page}");
+        let page = activate(2, When::Immediate, 0);
+        assert!(page.contains(&format!("{late}0.5\n")), "{page}");
+        let page = activate(3, When::Absolute(7 * S), 0);
+        assert!(page.contains(&format!("{late}0\n")), "{page}");
     }
 
     // A turn that does not lead answers what arrived and what is parked

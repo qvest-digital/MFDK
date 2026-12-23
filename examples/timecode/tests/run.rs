@@ -259,6 +259,7 @@ fn a_producing_singleton_serves_its_metrics() {
         assert!(Instant::now() < deadline, "the view stream is not counted");
         thread::sleep(Duration::from_millis(50));
     }
+    process::commands_count(&api, addr);
     let schema = mfdk_obs::metrics::schema();
     let exported: BTreeSet<&str> = text
         .lines()

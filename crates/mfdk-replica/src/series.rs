@@ -1,8 +1,12 @@
 //! What a voter measures of its peers, as series of its registry: its own
 //! send jitter, and per peer slot the age of the last report heard
-//! directly and the offset of the peer's clock.
+//! directly, the offset of the peer's clock, the reports sent to it and
+//! the handshakes that failed.
 
-use mfdk_obs::metrics::{Gauge, Registry};
+use std::io;
+
+use mfdk_obs::metrics::{self, Counter, Gauge, Histogram, Registry};
+use tokio_rustls::rustls::{self, AlertDescription};
 
 use crate::exchange::Exchange;
 
@@ -68,6 +72,140 @@ impl Peer {
     }
 }
 
+/// What the log says of the commands it carries, counted by every replica
+/// that applies it.
+#[derive(Clone, Default)]
+pub struct Timeline {
+    /// By reason, the codes that void an admitted command.
+    voided: Vec<(String, Counter)>,
+    restamps: Counter,
+    late: Option<Histogram>,
+}
+
+impl Timeline {
+    pub fn register(r: &Registry) -> Timeline {
+        const VOIDED: &str = "mfdk_command_voided_total";
+        let reasons = metrics::closed(metrics::spec(VOIDED), "reason");
+        Timeline {
+            voided: (reasons.into_iter())
+                .map(|v| (v.clone(), r.counter(VOIDED, &[("reason", &v)])))
+                .collect(),
+            restamps: r.counter("mfdk_command_restamps_total", &[]),
+            late: Some(r.histogram("mfdk_command_late_seconds", &[])),
+        }
+    }
+
+    /// An admitted command was refused with `code`.
+    pub(crate) fn refused(&self, code: &str) {
+        if let Some((_, c)) = self.voided.iter().find(|(reason, _)| reason == code) {
+            c.inc();
+        }
+    }
+
+    pub(crate) fn restamped(&self) {
+        self.restamps.inc();
+    }
+
+    /// A command applied `late_by` ns after the instant it asked for.
+    pub(crate) fn applied(&self, late_by: u64) {
+        if let Some(h) = self.late.as_ref().filter(|_| late_by > 0) {
+            h.observe(late_by as f64 / 1e9);
+        }
+    }
+}
+
+/// What the connections to a voter's peers report to. The default counts
+/// into no registry.
+#[derive(Clone, Default)]
+pub struct Transport {
+    sent: Vec<(String, Sent)>,
+    /// Per peer and reason; an accepted connection that fails has not
+    /// proved a slot and counts under [`UNKNOWN`].
+    tls: Vec<(String, String, Counter)>,
+}
+
+/// The reports sent to one peer.
+#[derive(Clone, Default)]
+pub(crate) struct Sent {
+    pub bytes: Counter,
+    pub timeouts: Counter,
+}
+
+pub(crate) const UNKNOWN: &str = "unknown";
+const TLS_FAILURES: &str = "mfdk_peer_tls_failures_total";
+
+impl Transport {
+    /// Registers the series with the peers in `slots`.
+    pub fn register(r: &Registry, slots: &[String]) -> Transport {
+        let reasons = metrics::closed(metrics::spec(TLS_FAILURES), "reason");
+        let peers = slots.iter().map(String::as_str).chain([UNKNOWN]);
+        Transport {
+            sent: (slots.iter())
+                .map(|slot| {
+                    let labels = [("peer", slot.as_str())];
+                    let sent = Sent {
+                        bytes: r.counter("mfdk_peer_report_bytes_total", &labels),
+                        timeouts: r.counter("mfdk_peer_report_timeouts_total", &labels),
+                    };
+                    (slot.clone(), sent)
+                })
+                .collect(),
+            tls: peers
+                .flat_map(|peer| reasons.iter().map(move |reason| (peer, reason)))
+                .map(|(peer, reason)| {
+                    let c = r.counter(TLS_FAILURES, &[("peer", peer), ("reason", reason)]);
+                    (peer.to_owned(), reason.clone(), c)
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn sent(&self, slot: &str) -> Sent {
+        let found = self.sent.iter().find(|(s, _)| s == slot);
+        found.map(|(_, sent)| sent.clone()).unwrap_or_default()
+    }
+
+    /// The handshake with the peer in `slot` failed by `e`.
+    pub(crate) fn tls_failed(&self, slot: &str, e: &io::Error) {
+        let of = |slot: &str| {
+            let reason = reason(e);
+            (self.tls.iter()).find(|(s, r, _)| s == slot && r == reason)
+        };
+        if let Some((.., c)) = of(slot).or_else(|| of(UNKNOWN)) {
+            c.inc();
+        }
+    }
+}
+
+/// Why a handshake failed: a certificate either side refused, a peer that
+/// may not speak as it says, no answer in time, or anything else.
+fn reason(e: &io::Error) -> &'static str {
+    use AlertDescription as Alert;
+    let tls = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+    match (tls, e.kind()) {
+        (
+            Some(
+                rustls::Error::InvalidCertificate(_)
+                | rustls::Error::NoCertificatesPresented
+                | rustls::Error::AlertReceived(
+                    Alert::BadCertificate
+                    | Alert::UnsupportedCertificate
+                    | Alert::CertificateRevoked
+                    | Alert::CertificateExpired
+                    | Alert::CertificateUnknown
+                    | Alert::UnknownCA
+                    | Alert::DecryptError
+                    | Alert::CertificateRequired,
+                ),
+            ),
+            _,
+        ) => "certificate",
+        (_, io::ErrorKind::PermissionDenied) => "identity",
+        (_, io::ErrorKind::TimedOut) => "timeout",
+        _ => "io",
+    }
+}
+
 /// A quantile in s, NaN until measured and infinite past its histogram's
 /// last bucket.
 fn seconds(ns: Option<u64>) -> f64 {
@@ -119,5 +257,19 @@ mod tests {
         assert_eq!(seconds(c.send_jitter()), 0.000_15);
         (0..MEASURED).for_each(|_| c.record_jitter(S, S));
         assert_eq!(seconds(c.send_jitter()), f64::INFINITY);
+    }
+
+    #[test]
+    fn every_reason_a_command_is_voided_for_has_its_series() {
+        use crate::decide::Stage;
+        use crate::entry::Void;
+        let timeline = Timeline::register(&Registry::new());
+        let voids = [Void::Late, Void::Superseded, Void::ActivationLate].map(Void::reason);
+        let faults = [Stage::Reduce, Stage::Derive, Stage::Process].map(Stage::reason);
+        for reason in voids.into_iter().chain(faults) {
+            timeline.refused(reason);
+        }
+        let counts: Vec<u64> = timeline.voided.iter().map(|(_, c)| c.get()).collect();
+        assert_eq!(counts, [1; 6]);
     }
 }
