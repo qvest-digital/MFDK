@@ -19,9 +19,10 @@
 //! }
 //! ```
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 macro_rules! scalars {
     ($($variant:ident $ty:ident $name:literal, $to:expr, $from:expr;)*) => {
@@ -59,6 +60,7 @@ macro_rules! scalars {
 
             impl Telemetry for $ty {
                 const TYPE: TelemetryType = TelemetryType::Scalar(Scalar::$variant);
+                const WORDS: usize = 1;
 
                 fn word(&self, _: usize) -> u64 {
                     Item::word(*self)
@@ -97,26 +99,30 @@ impl Scalar {
     }
 }
 
-/// A telemetry topic's value type: a scalar, or a fixed array of one,
-/// written `f32` and `f32[2]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A field of a struct value: its name and its type.
+pub type Field = (Cow<'static, str>, TelemetryType);
+
+/// A telemetry topic's value type: a scalar, a fixed array of one, or a
+/// struct of values, its fields in the order of their names. A descriptor
+/// writes them as `"f32"`, `"f32[2]"` and `{"struct": {"peak": "f32[2]"}}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelemetryType {
     Scalar(Scalar),
     Array(Scalar, u32),
-}
-
-impl std::fmt::Display for TelemetryType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TelemetryType::Scalar(s) => f.write_str(s.name()),
-            TelemetryType::Array(s, len) => write!(f, "{}[{len}]", s.name()),
-        }
-    }
+    Struct(Cow<'static, [Field]>),
 }
 
 impl TelemetryType {
-    /// The type a descriptor writes as `s`.
-    pub fn parse(s: &str) -> Option<TelemetryType> {
+    /// The type a descriptor writes as `declared`.
+    pub fn parse(declared: &Value) -> Option<TelemetryType> {
+        if let Some(fields) = declared["struct"].as_object() {
+            let field = |(name, ty): (&String, &Value)| {
+                Some((name.clone().into(), TelemetryType::parse(ty)?))
+            };
+            let fields = fields.iter().map(field).collect::<Option<Vec<_>>>()?;
+            return Some(TelemetryType::Struct(fields.into()));
+        }
+        let s = declared.as_str()?;
         let (name, len) = match s.strip_suffix(']') {
             Some(array) => array.split_once('[').map(|(n, len)| (n, Some(len)))?,
             None => (s, None),
@@ -128,28 +134,69 @@ impl TelemetryType {
         })
     }
 
+    /// The type as a descriptor writes it.
+    pub fn declared(&self) -> Value {
+        match self {
+            TelemetryType::Scalar(s) => s.name().into(),
+            TelemetryType::Array(s, len) => format!("{}[{len}]", s.name()).into(),
+            TelemetryType::Struct(fields) => {
+                let fields = fields.iter().map(|(n, ty)| (n.to_string(), ty.declared()));
+                json!({"struct": fields.collect::<Map<_, _>>()})
+            }
+        }
+    }
+
     /// The words a value takes, one per scalar.
-    pub fn words(self) -> usize {
+    pub fn words(&self) -> usize {
         match self {
             TelemetryType::Scalar(_) => 1,
-            TelemetryType::Array(_, len) => len as usize,
+            TelemetryType::Array(_, len) => *len as usize,
+            TelemetryType::Struct(fields) => fields.iter().map(|(_, ty)| ty.words()).sum(),
+        }
+    }
+
+    /// Whether the value, or a field of it, holds no scalar.
+    pub(crate) fn empty(&self) -> bool {
+        match self {
+            TelemetryType::Struct(fields) => {
+                fields.is_empty() || fields.iter().any(|(_, ty)| ty.empty())
+            }
+            _ => self.words() == 0,
         }
     }
 
     /// The JSON of the value whose words are `words`.
-    pub fn json(self, words: &[u64]) -> Value {
+    pub fn json(&self, mut words: &[u64]) -> Value {
         match self {
             TelemetryType::Scalar(s) => words.first().map_or(Value::Null, |w| s.json(*w)),
             TelemetryType::Array(s, _) => words.iter().map(|w| s.json(*w)).collect(),
+            TelemetryType::Struct(fields) => {
+                let field = |(name, ty): &Field| {
+                    let (own, rest) = words.split_at(ty.words().min(words.len()));
+                    words = rest;
+                    (name.to_string(), ty.json(own))
+                };
+                Value::Object(fields.iter().map(field).collect())
+            }
         }
     }
 
     /// The JSON Schema of a value.
-    pub fn schema(self) -> Value {
+    pub fn schema(&self) -> Value {
         match self {
             TelemetryType::Scalar(s) => s.schema(),
             TelemetryType::Array(s, len) => {
                 json!({"type": "array", "items": s.schema(), "minItems": len, "maxItems": len})
+            }
+            TelemetryType::Struct(fields) => {
+                let names: Vec<_> = fields.iter().map(|(name, _)| name).collect();
+                let schemas = fields.iter().map(|(n, ty)| (n.to_string(), ty.schema()));
+                json!({
+                    "type": "object",
+                    "required": names,
+                    "properties": schemas.collect::<Map<_, _>>(),
+                    "additionalProperties": false,
+                })
             }
         }
     }
@@ -162,15 +209,18 @@ pub trait Item: Copy {
 }
 
 /// A value a topic carries: an integer of 8 to 64 bits, `f32`, `f64`,
-/// `bool`, or a fixed array of one.
+/// `bool`, a fixed array of one, or a struct of these that derives it.
 pub trait Telemetry: Copy {
     const TYPE: TelemetryType;
+    /// [`TelemetryType::words`] of `TYPE`, known to the compiler.
+    const WORDS: usize;
     /// The word of the value's scalar `i`.
     fn word(&self, i: usize) -> u64;
 }
 
 impl<T: Item, const N: usize> Telemetry for [T; N] {
     const TYPE: TelemetryType = TelemetryType::Array(T::SCALAR, N as u32);
+    const WORDS: usize = N;
 
     fn word(&self, i: usize) -> u64 {
         self[i].word()
@@ -210,8 +260,9 @@ mod tests {
 
     fn sent<T: Telemetry>(value: T) -> (String, Value) {
         let words: Vec<u64> = (0..T::TYPE.words()).map(|i| value.word(i)).collect();
-        let name = T::TYPE.to_string();
+        let name = T::TYPE.declared();
         assert_eq!(TelemetryType::parse(&name), Some(T::TYPE));
+        let name = name.as_str().unwrap().to_owned();
         let json = T::TYPE.json(&words);
         let schema = jsonschema::draft202012::new(&T::TYPE.schema()).unwrap();
         assert!(schema.is_valid(&json), "{name}: {json}");
@@ -240,7 +291,10 @@ mod tests {
     #[test]
     fn a_type_no_descriptor_writes_is_none() {
         for s in ["", "f16", "f32[", "f32]", "f32[]", "f32[-1]", "[2]"] {
-            assert_eq!(TelemetryType::parse(s), None, "{s}");
+            assert_eq!(TelemetryType::parse(&json!(s)), None, "{s}");
+        }
+        for v in [json!(1), json!({"struct": {"a": "f16"}})] {
+            assert_eq!(TelemetryType::parse(&v), None, "{v}");
         }
     }
 }

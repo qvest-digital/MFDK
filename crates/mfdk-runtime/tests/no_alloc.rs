@@ -143,6 +143,11 @@ fn the_functions_records_take_no_allocation() {
     use mfdk_runtime::obs::{Booking, Obs};
     use serde_json::json;
 
+    #[derive(Clone, Copy, mfdk::Telemetry)]
+    struct Meters {
+        peak: [f32; 16],
+        rms: [f32; 16],
+    }
     let d = json!({
         "function": {"name": "f", "computeVersion": 1},
         "metrics": [
@@ -151,7 +156,9 @@ fn the_functions_records_take_no_allocation() {
             {"name": "spread", "kind": "histogram"},
         ],
         "logEvents": [{"name": "seen", "fields": ["a"]}],
-        "telemetry": {"meters": {"type": "f32[16]", "maxHz": 25}},
+        "telemetry": {"meters": {
+            "type": {"struct": {"peak": "f32[16]", "rms": "f32[16]"}}, "maxHz": 25,
+        }},
     });
     let b = Booking {
         descriptor: &d,
@@ -173,8 +180,11 @@ fn the_functions_records_take_no_allocation() {
             records.set("level", 0.5);
             records.observe("spread", k);
             records.log("seen", k, &[k]);
-            let peaks = [k as f32; 16];
-            records.publish("meters", k, <[f32; 16]>::TYPE, &|i| peaks.word(i));
+            let meters = Meters {
+                peak: [k as f32; 16],
+                rms: [0.5; 16],
+            };
+            records.publish("meters", k, &Meters::TYPE, &|i| meters.word(i));
         }
     });
     obs.sample(Default::default());

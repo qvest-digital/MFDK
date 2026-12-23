@@ -17,7 +17,12 @@ use openraft::{CommittedLeaderId, LogId};
 
 const OUT: Out<Data> = Out::new("out");
 /// What `process` publishes at each tick.
-pub const METERS: Topic<[f32; 2]> = Topic::new("meters");
+#[derive(Clone, Copy, mfdk::Telemetry)]
+pub struct Meters {
+    pub peak: [f32; 2],
+    pub clips: u32,
+}
+pub const METERS: Topic<Meters> = Topic::new("meters");
 /// The digest every command of [`Counter`] is enabled under.
 pub const DIGEST: [u8; 32] = [9; 32];
 
@@ -168,7 +173,10 @@ impl Component for Counter {
     }
 
     fn process(&mut self, t: &mut mfdk::Tick<'_>, _: &u64) -> mfdk::Outcome {
-        t.telemetry(METERS).publish(&[0.5, 0.25]);
+        t.telemetry(METERS).publish(&Meters {
+            peak: [0.5, 0.25],
+            clips: 3,
+        });
         mfdk::Outcome::Write
     }
 }

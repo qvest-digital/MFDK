@@ -199,7 +199,7 @@ pub trait Records {
     fn log(&self, event: &str, index: u64, fields: &[u64]);
     /// The value of telemetry topic `topic` at the tick that starts at TAI
     /// `time`: of type `ty`, its words given by `word`.
-    fn publish(&self, topic: &str, time: u64, ty: TelemetryType, word: &dyn Fn(usize) -> u64);
+    fn publish(&self, topic: &str, time: u64, ty: &TelemetryType, word: &dyn Fn(usize) -> u64);
 }
 
 /// The records of a host that keeps none.
@@ -210,7 +210,7 @@ impl Records for NoRecords {
     fn set(&self, _: &str, _: f64) {}
     fn observe(&self, _: &str, _: u64) {}
     fn log(&self, _: &str, _: u64, _: &[u64]) {}
-    fn publish(&self, _: &str, _: u64, _: TelemetryType, _: &dyn Fn(usize) -> u64) {}
+    fn publish(&self, _: &str, _: u64, _: &TelemetryType, _: &dyn Fn(usize) -> u64) {}
 }
 
 /// A count that only rises.
@@ -331,7 +331,7 @@ impl<T: Telemetry> Publish<'_, T> {
     pub fn publish(&self, value: &T) {
         let word = |i| value.word(i);
         self.records
-            .publish(self.topic.name(), self.time, T::TYPE, &word);
+            .publish(self.topic.name(), self.time, &T::TYPE, &word);
     }
 }
 
@@ -873,7 +873,7 @@ mod tests {
             fn log(&self, e: &str, i: u64, f: &[u64]) {
                 self.0.borrow_mut().push(format!("log {e} {i} {f:?}"));
             }
-            fn publish(&self, t: &str, at: u64, ty: TelemetryType, word: &dyn Fn(usize) -> u64) {
+            fn publish(&self, t: &str, at: u64, ty: &TelemetryType, word: &dyn Fn(usize) -> u64) {
                 let words: Vec<u64> = (0..ty.words()).map(word).collect();
                 let value = ty.json(&words);
                 self.0

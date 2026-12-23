@@ -1182,6 +1182,12 @@ fn entries_differ_by_pointer() {
     );
 }
 
+#[derive(Clone, Copy, mfdk::Telemetry)]
+struct Meters {
+    peak: [f32; 16],
+    rms: [f32; 16],
+}
+
 component!(
     Full,
     St,
@@ -1234,6 +1240,7 @@ component!(
                 Geometry::video(Expr::lit(1920), Expr::lit(1080)).colorimetry("BT2020", "PQ"),
             );
         d.telemetry(Topic::<[f32; 2]>::new("level"));
+        d.telemetry(Topic::<Meters>::new("meters"));
         d.nmos(Nmos::on())
             .roles(&[Role::Operator])
             .secret("license", &["key"])
@@ -1439,7 +1446,10 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
     );
     assert_eq!(
         full["telemetry"],
-        json!({"level": {"type": "f32[2]", "maxHz": 25}})
+        json!({
+            "level": {"type": "f32[2]", "maxHz": 25},
+            "meters": {"type": {"struct": {"peak": "f32[16]", "rms": "f32[16]"}}, "maxHz": 25},
+        })
     );
     for dir in examples() {
         let d = read(dir.join(descriptor::DESCRIPTOR_FILE));
@@ -1462,6 +1472,39 @@ component!(AheadOfNothing, St, |d: &mut Describe| {
 fn a_domain_ahead_by_at_most_nothing_is_refused() {
     let e = descriptor::descriptor::<AheadOfNothing>().unwrap_err();
     assert_eq!(e.at, "/components/0/domains/tick/ahead/maxMs", "{e}");
+}
+
+#[derive(Clone, Copy, mfdk::Telemetry)]
+struct NoFields {}
+
+component!(EmptyTopic, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).rate(Rate::lit(50, 1));
+    d.telemetry(Topic::<NoFields>::new("t"));
+});
+
+#[derive(Clone, Copy, mfdk::Telemetry)]
+struct NoItems {
+    level: f32,
+    none: [f32; 0],
+}
+
+component!(HollowTopic, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).rate(Rate::lit(50, 1));
+    d.telemetry(Topic::<NoItems>::new("t"));
+});
+
+// The descriptor's schema holds no struct without fields and no array of
+// no items, within a struct either.
+#[test]
+fn a_telemetry_struct_with_nothing_in_it_is_refused() {
+    for e in [
+        descriptor::descriptor::<EmptyTopic>().unwrap_err(),
+        descriptor::descriptor::<HollowTopic>().unwrap_err(),
+    ] {
+        assert_eq!(e.at, "/telemetry/t/type", "{e}");
+    }
 }
 
 #[test]
@@ -1495,6 +1538,8 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
         ("/components/0/outputs/4/geometry/width", json!(0)),
         ("/telemetry/level/type", json!("f16")),
         ("/telemetry/level/type", json!("f32[0]")),
+        ("/telemetry/level/type", json!({"struct": {}})),
+        ("/telemetry/meters/type/struct/peak", json!("f32[0]")),
         ("/telemetry/level/maxHz", json!(61)),
         ("/telemetry/", json!({"type": "f32", "maxHz": 25})),
         ("/ui/dir", json!("/srv/ui")),

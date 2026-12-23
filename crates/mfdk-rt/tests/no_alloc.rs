@@ -438,7 +438,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         fn log(&self, _: &str, _: u64, fields: &[u64]) {
             self.0.1.fetch_add(fields[0], Ordering::Relaxed);
         }
-        fn publish(&self, _: &str, _: u64, _: TelemetryType, _: &dyn Fn(usize) -> u64) {}
+        fn publish(&self, _: &str, _: u64, _: &TelemetryType, _: &dyn Fn(usize) -> u64) {}
     }
     const FRAMES: Metric<Counter> = Metric::new("frames_total");
     const SEEN: LogEvent = LogEvent::new("seen");

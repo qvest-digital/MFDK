@@ -5,7 +5,8 @@
 //! itself with [`function`], and declares the rest in
 //! [`Component::describe`]. [`Snapshot`] derives the raw copy of its
 //! signal state, the `self` of `process`, which a class-3 donor hands a
-//! joiner.
+//! joiner, and [`Telemetry`] a struct that `process` publishes on a
+//! [`Topic`].
 //!
 //! A function's `main` runs it with [`run`] for a hard-rt domain or
 //! [`run_pull`] for a soft-rt pull domain; both run golden mode when the
@@ -39,7 +40,7 @@ pub use mfdk_describe::tick::{
     Counter, Gauge, Histogram, InputRef, InputState, Inputs, Ins, LogEvent, Metric, Outcome,
     OutputRef, Outputs, Outs, Read, Samples, SamplesMut, Source, Tick,
 };
-pub use mfdk_macros::{Commands, Parameters, Snapshot, State, function, include_ui};
+pub use mfdk_macros::{Commands, Parameters, Snapshot, State, Telemetry, function, include_ui};
 pub use mfdk_rt::gate;
 pub use mfdk_rt::host::Signal;
 pub use mfdk_rt::lane::Stop;

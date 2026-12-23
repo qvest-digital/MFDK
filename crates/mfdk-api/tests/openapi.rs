@@ -51,7 +51,7 @@ fn checked() -> Vec<(String, Api)> {
     jam.unwrap().remove("description");
     descriptor["telemetry"] = serde_json::json!({
         "frame": {"type": "u64", "maxHz": 1},
-        "meters": {"type": "f32[2]", "maxHz": 50},
+        "meters": {"type": {"struct": {"peak": "f32[2]", "rms": "f32[2]"}}, "maxHz": 50},
     });
     let api = Api::new(
         &descriptor,

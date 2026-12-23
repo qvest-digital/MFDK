@@ -548,7 +548,7 @@ impl Obs {
         let topics = self.topics.iter().map(|t| {
             let (writer, reader) = latest(VALUES, t.ty.words());
             *t.ring.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
-            (t.name.clone(), t.ty, RefCell::new(writer))
+            (t.name.clone(), t.ty.clone(), RefCell::new(writer))
         });
         Ok(Box::new(RtRecords {
             topics: topics.collect(),
@@ -1223,7 +1223,7 @@ impl Topic {
         let topic = |(name, decl): (&String, &Value)| {
             Some(Topic {
                 name: name.clone(),
-                ty: TelemetryType::parse(decl["type"].as_str()?)?,
+                ty: TelemetryType::parse(&decl["type"])?,
                 ring: Mutex::default(),
                 latest: watch::channel(None).0,
             })
@@ -1320,8 +1320,8 @@ impl Records for RtRecords {
         }
     }
 
-    fn publish(&self, topic: &str, time: u64, ty: TelemetryType, word: &dyn Fn(usize) -> u64) {
-        let declared = self.topics.iter().find(|(n, t, _)| n == topic && *t == ty);
+    fn publish(&self, topic: &str, time: u64, ty: &TelemetryType, word: &dyn Fn(usize) -> u64) {
+        let declared = self.topics.iter().find(|(n, t, _)| n == topic && t == ty);
         let Some((_, _, ring)) = declared else {
             self.unknown.fetch_add(1, Ordering::Relaxed);
             return;
@@ -2468,7 +2468,7 @@ mod tests {
     // as its other records are.
     #[test]
     fn a_turn_hands_on_the_newest_telemetry_and_counts_the_dropped() {
-        const LEVEL: TelemetryType = <[f32; 2]>::TYPE;
+        const LEVEL: &TelemetryType = &<[f32; 2]>::TYPE;
         let o = obs("singleton");
         let mut level = o.telemetry().remove("level").unwrap();
         let r = o.records(&descriptor()).unwrap();
@@ -2495,7 +2495,7 @@ mod tests {
             taken(json!([newest as f32, 0.5]), newest)
         );
         r.publish("other", 0, LEVEL, &|_| 0);
-        r.publish("level", 0, f32::TYPE, &|_| 0);
+        r.publish("level", 0, &f32::TYPE, &|_| 0);
         let text = o.registry.render();
         assert_eq!(value(&text, "mfdk_telemetry_dropped_total"), 12.0);
         assert_eq!(value(&text, "mfdk_function_records_dropped_total"), 2.0);

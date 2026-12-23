@@ -151,7 +151,7 @@ fn a_value_process_publishes_reaches_a_stream_of_each_host() {
             &json!("telemetry:meters"),
             &json!(slot),
             &json!("0:7"),
-            &json!([0.5, 0.25]),
+            &json!({"peak": [0.5, 0.25], "clips": 3}),
         );
         assert_eq!(got, want, "{host}");
     }

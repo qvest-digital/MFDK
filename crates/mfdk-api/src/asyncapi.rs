@@ -249,7 +249,7 @@ pub fn document(
     ];
     if !topics.is_empty() {
         let each = telemetry.iter().zip(&topics).map(|((name, decl), topic)| {
-            let ty = decl["type"].as_str().and_then(TelemetryType::parse);
+            let ty = TelemetryType::parse(&decl["type"]);
             let ty = ty.ok_or_else(|| format!("telemetry {name} has no type"))?;
             Ok(message(
                 "telemetry",

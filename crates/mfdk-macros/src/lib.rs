@@ -1,6 +1,6 @@
-//! The derives that declare a function's parameters, commands, state and
-//! signal state, and the attribute that names the function and emits its
-//! entry points.
+//! The derives that declare a function's parameters, commands, state,
+//! signal state and telemetry values, and the attribute that names the
+//! function and emits its entry points.
 //! The `mfdk` crate re-exports them; the code they emit names it, so a
 //! function depends on `mfdk` alone.
 //!
@@ -196,6 +196,31 @@ pub fn derive_state(input: TokenStream) -> TokenStream {
 pub fn derive_snapshot(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     into(expand::snapshot(&input))
+}
+
+/// Declares the value of a telemetry topic on a `Copy` struct with named
+/// fields, each a `bool`, an integer of 8 to 64 bits, `f32`, `f64`, a
+/// fixed array of one, or a type deriving `Telemetry`.
+///
+/// ```
+/// #[derive(Clone, Copy, mfdk::Telemetry)]
+/// pub struct Meters {
+///     pub peak: [f32; 2],
+///     pub rms: [f32; 2],
+/// }
+/// const METERS: mfdk::Topic<Meters> = mfdk::Topic::new("meters");
+/// ```
+///
+/// Any other field type does not compile:
+///
+/// ```compile_fail,E0277
+/// #[derive(Clone, Copy, mfdk::Telemetry)]
+/// pub struct Named { pub name: &'static str }
+/// ```
+#[proc_macro_derive(Telemetry)]
+pub fn derive_telemetry(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    into(expand::telemetry(&input))
 }
 
 /// Names the function, `#[mfdk::function(name = "..", compute_version =

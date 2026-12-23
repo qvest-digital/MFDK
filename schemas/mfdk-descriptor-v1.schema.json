@@ -152,7 +152,7 @@
         "required": ["type", "maxHz"],
         "additionalProperties": false,
         "properties": {
-          "type": {"type": "string", "pattern": "^(bool|[ui](8|16|32|64)|f32|f64)(\\[[1-9][0-9]*\\])?$"},
+          "type": {"$ref": "#/$defs/telemetryType"},
           "maxHz": {"type": "integer", "minimum": 1, "maximum": 60}
         }
       }
@@ -200,6 +200,23 @@
     "referenceEssence": {"$ref": "#/$defs/name"}
   },
   "$defs": {
+    "telemetryType": {
+      "oneOf": [
+        {"type": "string", "pattern": "^(bool|[ui](8|16|32|64)|f32|f64)(\\[[1-9][0-9]*\\])?$"},
+        {
+          "type": "object",
+          "required": ["struct"],
+          "additionalProperties": false,
+          "properties": {
+            "struct": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {"$ref": "#/$defs/telemetryType"}
+            }
+          }
+        }
+      ]
+    },
     "name": {"type": "string", "minLength": 1},
     "text": {"type": "string"},
     "count": {"type": "integer", "minimum": 0},

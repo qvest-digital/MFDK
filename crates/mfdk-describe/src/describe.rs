@@ -2317,10 +2317,10 @@ impl TelemetryDecl {
 
     /// The entry at `at`.
     fn render(&self, at: &str) -> Result<Value, DescribeError> {
-        if self.ty.words() == 0 {
+        if self.ty.empty() {
             return Err(DescribeError::new(
                 format!("{at}/type"),
-                "an array of no items",
+                "a telemetry value holds at least one item in each array and struct",
             ));
         }
         if !(1..=MAX_TELEMETRY_HZ).contains(&self.max_hz) {
@@ -2329,7 +2329,7 @@ impl TelemetryDecl {
                 "a telemetry rate is 1 to 60 Hz",
             ));
         }
-        Ok(json!({"type": self.ty.to_string(), "maxHz": self.max_hz}))
+        Ok(json!({"type": self.ty.declared(), "maxHz": self.max_hz}))
     }
 }
 
