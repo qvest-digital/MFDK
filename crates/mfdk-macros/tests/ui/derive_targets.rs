@@ -13,4 +13,7 @@ pub union StateOnAUnion {
     pub a: u8,
 }
 
+#[derive(Clone, Copy, mfdk::Telemetry)]
+pub struct TelemetryOnATuple(f32);
+
 fn main() {}

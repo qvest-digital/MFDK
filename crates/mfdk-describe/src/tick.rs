@@ -72,6 +72,7 @@ use crate::describe::{
 };
 use crate::envelope::{Envelope, EnvelopeWriter};
 use crate::family::Families;
+use crate::telemetry::{Telemetry, TelemetryType, Topic};
 
 /// How the read of one input settled for the tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +187,7 @@ impl Grains for Data {}
 pub trait GrainPort: PortRef {}
 impl<K: Grains> GrainPort for Out<K> where Out<K>: PortRef {}
 
-/// Where a tick's metric writes and log records go: the host's, which
+/// Where a tick's metric writes, telemetry and log records go: the host's, which
 /// takes each without allocating, locking or formatting. A name the
 /// function did not declare is dropped.
 pub trait Records {
@@ -196,6 +197,9 @@ pub trait Records {
     /// A record of log event `event` at the tick whose first index is
     /// `index`, with up to five integer fields.
     fn log(&self, event: &str, index: u64, fields: &[u64]);
+    /// The value of telemetry topic `topic` at the tick that starts at TAI
+    /// `time`: of type `ty`, its words given by `word`.
+    fn publish(&self, topic: &str, time: u64, ty: &TelemetryType, word: &dyn Fn(usize) -> u64);
 }
 
 /// The records of a host that keeps none.
@@ -206,6 +210,7 @@ impl Records for NoRecords {
     fn set(&self, _: &str, _: f64) {}
     fn observe(&self, _: &str, _: u64) {}
     fn log(&self, _: &str, _: u64, _: &[u64]) {}
+    fn publish(&self, _: &str, _: u64, _: &TelemetryType, _: &dyn Fn(usize) -> u64) {}
 }
 
 /// A count that only rises.
@@ -313,6 +318,23 @@ impl Write<'_, Histogram> {
     }
 }
 
+/// The write of one telemetry topic within a tick.
+pub struct Publish<'t, T> {
+    records: &'t dyn Records,
+    time: u64,
+    topic: Topic<T>,
+}
+
+impl<T: Telemetry> Publish<'_, T> {
+    /// Publishes `value` as the topic's at the tick's start. Of several in
+    /// one tick, a stream sends the last at most.
+    pub fn publish(&self, value: &T) {
+        let word = |i| value.word(i);
+        self.records
+            .publish(self.topic.name(), self.time, &T::TYPE, &word);
+    }
+}
+
 /// An input a tick reads: a literal port, or a family member.
 pub trait InputRef<K> {
     /// The port's name in the booking whose families are `members`;
@@ -393,7 +415,7 @@ impl<'a> Tick<'a> {
         self
     }
 
-    /// The tick with its metric writes and log records going to
+    /// The tick with its metric writes, telemetry and log records going to
     /// `records`; without, they are dropped.
     pub fn with_records(self, records: &'a dyn Records) -> Self {
         Tick { records, ..self }
@@ -419,6 +441,17 @@ impl<'a> Tick<'a> {
             records: self.records,
             name: m.name,
             kind: PhantomData,
+        }
+    }
+
+    /// The write of the declared telemetry topic `topic`, as
+    /// [`telemetry`](crate::telemetry) shows. It neither allocates nor
+    /// waits.
+    pub fn telemetry<T: Telemetry>(&self, topic: Topic<T>) -> Publish<'_, T> {
+        Publish {
+            records: self.records,
+            time: self.time,
+            topic,
         }
     }
 
@@ -823,7 +856,7 @@ mod tests {
     // records, by the declared names, and a tick built without any drops
     // them.
     #[test]
-    fn metric_writes_and_log_records_reach_the_host() {
+    fn metric_writes_telemetry_and_log_records_reach_the_host() {
         use std::cell::RefCell;
         #[derive(Default)]
         struct Kept(RefCell<Vec<String>>);
@@ -840,20 +873,29 @@ mod tests {
             fn log(&self, e: &str, i: u64, f: &[u64]) {
                 self.0.borrow_mut().push(format!("log {e} {i} {f:?}"));
             }
+            fn publish(&self, t: &str, at: u64, ty: &TelemetryType, word: &dyn Fn(usize) -> u64) {
+                let words: Vec<u64> = (0..ty.words()).map(word).collect();
+                let value = ty.json(&words);
+                self.0
+                    .borrow_mut()
+                    .push(format!("publish {t} {at} {value}"));
+            }
         }
         const N: Metric<Counter> = Metric::new("n_total");
         const LEVEL: Metric<Gauge> = Metric::new("level");
         const SPREAD: Metric<Histogram> = Metric::new("spread");
         const WRAP: LogEvent = LogEvent::new("wrap");
+        const PAIR: Topic<[i8; 2]> = Topic::new("pair");
         let kept = Kept::default();
         let mut outs = One::default();
         let ins = two();
-        let t = Tick::new(3..4, 0, &ins, &mut outs).with_records(&kept);
+        let t = Tick::new(3..4, 7, &ins, &mut outs).with_records(&kept);
         t.metric(N).inc();
         t.metric(N).add(2);
         t.metric(LEVEL).set(0.5);
         t.metric(SPREAD).observe(9);
         t.log(WRAP, &[5, 1]);
+        t.telemetry(PAIR).publish(&[-1, 2]);
         assert_eq!(
             *kept.0.borrow(),
             [
@@ -861,7 +903,8 @@ mod tests {
                 "add n_total 2",
                 "set level 0.5",
                 "observe spread 9",
-                "log wrap 3 [5, 1]"
+                "log wrap 3 [5, 1]",
+                "publish pair 7 [-1,2]"
             ]
         );
         assert_eq!(SPREAD.kind(), MetricKind::Histogram);
@@ -869,5 +912,6 @@ mod tests {
         let t = Tick::new(3..4, 0, &ins, &mut outs);
         t.metric(N).inc();
         t.log(WRAP, &[]);
+        t.telemetry(PAIR).publish(&[0, 0]);
     }
 }

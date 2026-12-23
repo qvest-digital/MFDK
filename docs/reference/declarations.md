@@ -48,6 +48,9 @@ vocabulary does; a larger value does not encode. Floats, `HashMap`,
 type cannot have generic parameters. Its fields can use the containers
 in the table, such as `Vec<T>` and `Option<T>`.
 
+The value of a [telemetry topic](../concepts/telemetry.md) derives
+`Telemetry` instead and takes other field types.
+
 A signal state, the `self` of `process`, derives `Snapshot` instead.
 It has no vocabulary type: `Snapshot` copies the raw bytes of each
 field in declaration order, one `memcpy` per run of integers, floats or

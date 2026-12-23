@@ -42,12 +42,17 @@ fn apis() -> Vec<(String, Api)> {
     out
 }
 
-/// The examples' APIs, and one of a command without a description.
+/// The examples' APIs, and one of a command without a description and of
+/// telemetry topics.
 fn checked() -> Vec<(String, Api)> {
     let text = std::fs::read_to_string(root().join("examples/timecode/mfdk.descriptor.json"));
     let mut descriptor: Value = serde_json::from_str(&text.unwrap()).unwrap();
     let jam = descriptor["components"][0]["commands"]["jam"].as_object_mut();
     jam.unwrap().remove("description");
+    descriptor["telemetry"] = serde_json::json!({
+        "frame": {"type": "u64", "maxHz": 1},
+        "meters": {"type": {"struct": {"peak": "f32[2]", "rms": "f32[2]"}}, "maxHz": 50},
+    });
     let api = Api::new(
         &descriptor,
         "tcgen",

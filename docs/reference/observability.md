@@ -10,12 +10,14 @@ alert rules over the series ship as files.
 tick thread --- Report ring ---> supervisor -- counts, gauges --> registry --> GET /metrics
             \-- metric writes (atomics) ----------------------> registry
             \-- log records, Record ring --> supervisor --> logger --> stdout
+            \-- telemetry, a ring per topic --> supervisor --> view streams
 control threads ----------------------------------------------> logger --> stdout
 ```
 
-The tick thread neither allocates nor locks for either: a metric write is
-an atomic add or store, and a log record is a fixed-size `Record` pushed
-on a ring of 1024 that the supervisor drains every 10 ms.
+The tick thread neither allocates nor locks for any of them: a metric
+write is an atomic add or store, a log record is a fixed-size `Record`
+pushed on a ring of 1024 that the supervisor drains every 10 ms, and a
+[telemetry value](../concepts/telemetry.md) goes on its topic's ring.
 
 ## The ops listener
 
@@ -147,7 +149,7 @@ the contact age and clock offset of the peers.
 | commit window | `mfdk_output_commit_lateness_seconds`, per committed tick the margin of its commit above `M + K - X - tau`, the earliest commit with the margin M in force and the write-ahead X, less one tick period, on one ladder of 16 bounds from -0.4 to 4.8 tick periods, fixed in seconds at the lane's start, -8 to 96 ms at 50p; the edge moves with the timing in force; `mfdk_output_commit_lateness_min_seconds`, the least commit lateness, commit instant less T(i+1), over the last completed 60 s window of tick time, the measured E, NaN until one completes and again from a change of the timing in force |
 | input commit window | `mfdk_input_commit_lateness_min_seconds`, the least lateness of an input over the last completed 60 s window of its indices' ends, how late each became readable after its end as the arrival observer first sees it, below 0 for a writer ahead of the clock, NaN until a window completes; with `metrics.inputLatenessHistogram: true` configured, `mfdk_input_commit_lateness_seconds`, the same lateness on one ladder of 16 bounds from -64 to 128 ms. An input on another writer's flow so shows that writer's commit window ([probe](../../examples/probe)) |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
-| telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped; `mfdk_status_snapshot_age_seconds`, the age of the `/status` page at the scrape, NaN before the first page |
+| telemetry | log records suppressed or dropped, lane reports and telemetry values dropped, the function's records dropped; `mfdk_status_snapshot_age_seconds`, the age of the `/status` page at the scrape, NaN before the first page |
 | sign-in | `mfdk_auth_mode`; `mfdk_auth_requests_total` by method (`token` the static token, `bearer` another bearer token, `session` a browser session) and outcome, `ok` or `refused`: a request without a credential counts nowhere, a bearer that is no JWT counts under `token` where a static token is configured, and an open view stream is checked again every second and at each command, each check counting; `mfdk_auth_provider_up`, 1 while the issuer answered the last request to it without a server error, NaN before the first; `mfdk_auth_jwks_refresh_total` by outcome; `mfdk_auth_grace_requests_total`, the session checks admitted only by the [grace](http-api.md#browser-sign-in) |
 | commands | of the function's commands, counted by the replica that received each, so the sum over the replicas counts none twice; one whose client went away before it committed can count nowhere: `mfdk_command_total{command,outcome}`, how it ended: `applied`; `unchanged`, applied without a change; `failed`, refused or faulted by the function (one a later fault voids after it applied stays `applied`); `duplicate`, a resend; `rejected_auth`, no identity or role; `rejected_invalid`, refused before it was taken for any other reason; `late`, too late for what it asked; `not_applied`, cancelled, superseded, or answered so because it was not taken or not committed in time, also where it commits after that answer; and `mfdk_command_latency_seconds{stage}`, for those that asked to apply at once: `submit_to_commit`, from its receipt until this replica sees it committed; `commit_to_apply`, from there until its apply point; `apply_to_observed`, how far past both this replica saw its result, 0 where the reducer, which works ahead of the clock, had it before the apply point; and `end_to_end`, the sum of the three. They end at the result in the function's state, before the output that carries it is written. `mfdk_command_origin_total{origin}` counts what a replica took to the leader, and also cancels and the writes of NMOS, which have no outcome here. Of the log, so alike on every replica and not to be summed, each since the replica's start, not again for what a restart replays: `mfdk_command_voided_total{reason}`, admitted commands voided; `mfdk_command_restamps_total`, decisions that moved a late command to a later apply point; `mfdk_command_late_seconds`, how long after the instant it asked for a late command applied. `mfdk_command_pending`, admitted and not applied yet; `mfdk_command_enabled_digests{command}`, 1 while this build's version of the command is admitted, 0 while it is answered `command_unavailable` ([commands](../concepts/commands.md)) |
 | view streams | `mfdk_ui_connections`, the open [view streams](http-api.md#the-view-stream) of the command API; `mfdk_ui_resumes_total`, those resumed from the cursor their client held; `mfdk_ui_stream_resets_total` by cause: `ring`, a snapshot because the replica no longer held the client's cursor, and `send`, a stream dropped because its client took longer than 5 s to take a message |
@@ -212,8 +214,8 @@ and underscores. A histogram's buckets are the powers of 4 from 1 to
 4^15. The function's metrics export at most its series budget, 500
 unless `describe` declares one; a counter or gauge is one series, a
 histogram 19. A write to a name the function did not declare, a write
-of another kind, and a log record of an undeclared event are dropped
-and counted in `mfdk_function_records_dropped_total`; the first is
+of another kind, a log record of an undeclared event and a value of an
+undeclared telemetry topic are dropped and counted in `mfdk_function_records_dropped_total`; the first is
 logged as `function.records_dropped`. A tick a class-3 replica replays
 while it joins drops its writes and records without counting them.
 
@@ -272,7 +274,7 @@ runtime leaves it as the environment gives it.
 | `output.build_failed` | warn | such a lane's build was refused for the definitions its followed inputs give, and runs again: `tick`, the start tick it was built for, and `error` |
 | `output.taken_over` | warn | another writer already committed output data. `tick` is the proposed start and `first` the start selected at takeover. A later handoff can move it no earlier than `first`. |
 | `rt.records_dropped` | warn | the tick thread's ring was full |
-| `function.records_dropped` | warn | once, the first metric write or log record of the function that names nothing it declared |
+| `function.records_dropped` | warn | once, the first metric write, telemetry value or log record of the function that names nothing it declared |
 | `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |
 | `build_info.incomplete` | warn | the libmxl hash or the domain runtime key could not be read |
 | `replica.withdrawal` | info | the replica withdrew or resumed |
@@ -388,7 +390,7 @@ only the namespace of their PrometheusRule.
 | `MfdkAuthOff` | warning | the command API's sign-in is off, so every request that reaches it is the admin's |
 | `MfdkTokenRefused` | warning | a client presented a static token the instance does not hold in the last 10 min, such as one read before its Secret was replaced; have the client read the token again |
 | `MfdkNmosUnregistered` | warning | with IS-04 on, no replica of the release has been registered with an NMOS registry for 2 min; an instance whose network has no registry fires it too |
-| `MfdkTelemetryDropped` | warning | log records or lane reports were dropped in each 5 min window for 5 min |
+| `MfdkTelemetryDropped` | warning | log records, lane reports or telemetry values were dropped in each 5 min window for 5 min |
 | `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |

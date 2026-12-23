@@ -2,11 +2,13 @@
 //! from the descriptor: one channel, a message for each `type` a client
 //! or a replica sends, and the `ws` binding of its upgrade.
 
+use mfdk_describe::telemetry::TelemetryType;
 use serde_json::{Map, Value, json};
 
 use crate::activation::TIME_PATTERN;
 use crate::openapi::{CURSOR_PATTERN, closed};
 use crate::stream::{TOPICS, VERSION};
+use crate::telemetry::PREFIX;
 use crate::{IN_FLIGHT, MAX_KEY};
 
 /// The schema `closed` with the members `optional` it may hold too.
@@ -24,8 +26,17 @@ fn message(kind: &str, mut fields: Value, optional: Value) -> Value {
 }
 
 /// The document for a component whose OpenAPI document is `openapi`, with
-/// the request body schema of each of its commands.
-pub fn document(openapi: &Value, commands: &Map<String, Value>) -> Value {
+/// the request body schema of each of its commands and the declaration of
+/// each of its telemetry topics.
+pub fn document(
+    openapi: &Value,
+    commands: &Map<String, Value>,
+    telemetry: &Map<String, Value>,
+) -> Result<Value, String> {
+    let topics = telemetry.keys().map(|name| format!("{PREFIX}{name}"));
+    let topics: Vec<String> = topics.collect();
+    let offered = TOPICS.into_iter().chain(topics.iter().map(String::as_str));
+    let offered: Vec<&str> = offered.collect();
     let schema = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
     let text = json!({"type": "string"});
     let count = json!({"type": "integer", "minimum": 0});
@@ -54,7 +65,7 @@ pub fn document(openapi: &Value, commands: &Map<String, Value>) -> Value {
                 json!({"v": {"const": VERSION}}),
                 json!({
                     "resume": {"type": "string"},
-                    "topics": {"type": "array", "items": {"enum": TOPICS}},
+                    "topics": {"type": "array", "items": {"enum": offered}},
                 }),
             ),
         ),
@@ -95,6 +106,17 @@ pub fn document(openapi: &Value, commands: &Map<String, Value>) -> Value {
             json!({"oneOf": each.collect::<Vec<_>>()}),
         ));
     }
+    if !topics.is_empty() {
+        client.push((
+            "credit",
+            "Asks for n more messages of a telemetry topic",
+            message(
+                "credit",
+                json!({"topic": {"enum": topics}, "n": {"type": "integer", "minimum": 1}}),
+                json!({}),
+            ),
+        ));
+    }
     let change = closed(json!({"id": id, "applyAt": time, "key": pointers}));
     let remove = closed(json!({"id": id, "reason": {"type": ["string", "null"]}}));
     let mut pendings = message(
@@ -115,7 +137,7 @@ pub fn document(openapi: &Value, commands: &Map<String, Value>) -> Value {
         },
         "additionalProperties": false,
     });
-    let replica = vec![
+    let mut replica = vec![
         (
             "welcome",
             "Answers hello",
@@ -225,6 +247,23 @@ pub fn document(openapi: &Value, commands: &Map<String, Value>) -> Value {
             message("pong", json!({"t": {}}), json!({})),
         ),
     ];
+    if !topics.is_empty() {
+        let each = telemetry.iter().zip(&topics).map(|((name, decl), topic)| {
+            let ty = TelemetryType::parse(&decl["type"]);
+            let ty = ty.ok_or_else(|| format!("telemetry {name} has no type"))?;
+            Ok(message(
+                "telemetry",
+                json!({"topic": {"const": topic}, "slot": count, "t": time, "value": ty.schema()}),
+                json!({}),
+            ))
+        });
+        let each = each.collect::<Result<Vec<_>, String>>()?;
+        replica.push((
+            "telemetry",
+            "Topic telemetry: the newest value, at most at its rate and one per credit",
+            json!({"oneOf": each}),
+        ));
+    }
     let (mut messages, mut channel) = (Map::new(), Map::new());
     let mut add = |side: &str, each: Vec<(&str, &str, Value)>| -> Vec<Value> {
         let refs = each.into_iter().map(|(name, summary, payload)| {
@@ -243,7 +282,7 @@ pub fn document(openapi: &Value, commands: &Map<String, Value>) -> Value {
     let mut schemas = openapi["components"]["schemas"].clone();
     schemas.as_object_mut().map(|s| s.remove("State"));
     let channel_ref = json!({"$ref": "#/channels/stream"});
-    json!({
+    Ok(json!({
         "asyncapi": "3.0.0",
         "info": openapi["info"],
         "defaultContentType": "application/json",
@@ -261,5 +300,5 @@ pub fn document(openapi: &Value, commands: &Map<String, Value>) -> Value {
             "send": {"action": "send", "channel": channel_ref, "messages": send},
         },
         "components": {"messages": messages, "schemas": schemas},
-    })
+    }))
 }

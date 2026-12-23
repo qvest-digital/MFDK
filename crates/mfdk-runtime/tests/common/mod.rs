@@ -89,6 +89,7 @@ pub fn descriptor(class: &str) -> Value {
             "state": {"class": class, "maxBytes": MAX_STATE, "type": state_type()},
             "commands": commands,
         }],
+        "telemetry": {"meters": {"type": {"struct": {"peak": "f32[2]", "clips": "u32"}}, "maxHz": 60}},
     })
 }
 

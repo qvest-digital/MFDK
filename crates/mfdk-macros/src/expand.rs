@@ -846,6 +846,64 @@ pub fn snapshot(input: &DeriveInput) -> Result<TokenStream> {
     })
 }
 
+/// `#[derive(Telemetry)]`: the fields in the order of their names, as the
+/// descriptor's object holds them.
+pub fn telemetry(input: &DeriveInput) -> Result<TokenStream> {
+    no_generics(input)?;
+    let name = &input.ident;
+    let Data::Struct(syn::DataStruct {
+        fields: Fields::Named(fields),
+        ..
+    }) = &input.data
+    else {
+        return Err(Error::new(
+            name.span(),
+            "Telemetry derives on a struct with named fields",
+        ));
+    };
+    let krate = krate();
+    let k = quote!(#krate::telemetry);
+    let mut fields: Vec<_> = (fields.named.iter())
+        .map(|f| (f.ident.as_ref().expect("named"), &f.ty))
+        .collect();
+    fields.sort_by_key(|(ident, _)| attrs::wire(ident));
+    let types = fields.iter().map(|(ident, ty)| {
+        let wire = attrs::wire(ident);
+        quote_spanned!(ty.span()=> (
+            ::std::borrow::Cow::Borrowed(#wire),
+            <#ty as #k::Telemetry>::TYPE,
+        ))
+    });
+    let sizes = fields
+        .iter()
+        .map(|(_, ty)| quote!(<#ty as #k::Telemetry>::WORDS));
+    let words = fields.iter().map(|(ident, ty)| {
+        quote_spanned!(ty.span()=>
+            let words = <#ty as #k::Telemetry>::WORDS;
+            if i < words {
+                return <#ty as #k::Telemetry>::word(&self.#ident, i);
+            }
+            let i = i - words;
+        )
+    });
+    Ok(quote! {
+        #[automatically_derived]
+        impl #k::Telemetry for #name {
+            const TYPE: #k::TelemetryType = {
+                const FIELDS: &[#k::Field] = &[#(#types),*];
+                #k::TelemetryType::Struct(::std::borrow::Cow::Borrowed(FIELDS))
+            };
+            const WORDS: usize = 0 #(+ #sizes)*;
+
+            fn word(&self, i: usize) -> u64 {
+                #(#words)*
+                let _ = i;
+                0
+            }
+        }
+    })
+}
+
 /// `#[mfdk::function(name = "..", compute_version = N)]`.
 pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let mut name: Option<LitStr> = None;

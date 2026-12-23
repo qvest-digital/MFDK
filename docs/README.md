@@ -34,6 +34,8 @@ a part works; reference pages list what it holds.
   [Input state and source](concepts/mxl-io.md#input-state-and-source).
 - [Extensions and devices](concepts/extensions.md): hooks around the
   function's start and stop, metric families, and devices.
+- [Telemetry topics](concepts/telemetry.md): values `process` publishes
+  each tick, such as meters, and how the view stream sends them.
 - [Change classes](concepts/change-classes.md): what a change of each
   parameter class does to a running set.
 

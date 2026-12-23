@@ -33,6 +33,7 @@ pub mod problem;
 pub mod series;
 pub mod signin;
 pub mod stream;
+pub mod telemetry;
 pub mod token;
 pub mod ui;
 
@@ -361,6 +362,11 @@ pub struct Api {
     ui: Option<ui::Site>,
     streams: series::Streams,
     counted: series::Commands,
+    /// The highest rate of each telemetry topic the function declares.
+    telemetry: BTreeMap<String, u64>,
+    latest: telemetry::Latest,
+    /// The slot a telemetry message names.
+    slot: u32,
     /// Where audit records go.
     audit: fn(Value),
 }
@@ -392,7 +398,11 @@ impl Api {
             .find(|c| c["name"] == component)
             .ok_or_else(|| format!("no component {component}"))?;
         let (openapi, schemas) = openapi::document(descriptor, c)?;
-        let asyncapi = asyncapi::document(&openapi, &schemas);
+        let topics = descriptor["telemetry"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let asyncapi = asyncapi::document(&openapi, &schemas, &topics)?;
         let types = descriptor["types"].as_object().cloned().unwrap_or_default();
         let mut commands = BTreeMap::new();
         for (name, entry) in c["commands"].as_object().into_iter().flatten() {
@@ -419,7 +429,7 @@ impl Api {
                 },
             );
         }
-        let describe = openapi::describe(c, digest, &schemas);
+        let describe = openapi::describe(c, digest, &schemas, &topics);
         Ok(Api {
             documents: [&openapi, &asyncapi, &describe].map(|d| Bytes::from(d.to_string())),
             openapi,
@@ -429,6 +439,12 @@ impl Api {
             ui: None,
             streams: series::Streams::default(),
             counted: series::Commands::default(),
+            telemetry: topics
+                .iter()
+                .filter_map(|(name, t)| Some((name.clone(), t["maxHz"].as_u64()?)))
+                .collect(),
+            latest: telemetry::Latest::new(),
+            slot: 0,
             audit: |r| mfdk_obs::log::audit("command", r),
         })
     }
@@ -438,6 +454,14 @@ impl Api {
     pub fn reporting(mut self, streams: series::Streams, commands: series::Commands) -> Api {
         self.streams = streams;
         self.counted = commands;
+        self
+    }
+
+    /// Sends the declared telemetry topics on the view streams from
+    /// `latest`, as those of the engine of slot `slot`.
+    pub fn publishing(mut self, slot: u32, latest: telemetry::Latest) -> Api {
+        self.slot = slot;
+        self.latest = latest;
         self
     }
 

@@ -40,7 +40,7 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
 | `GET /api/v1/time` | the clock, the fence point, the stamping floor and the lead |
 | `GET /api/v1/replicas` | the set, its leader and each replica's slack |
-| `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema |
+| `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema, and the `telemetry` topics with their type and `maxHz` |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
 | `GET /` and every path not below `/api` or `/auth` | the function's [own UI](#a-functions-own-ui), where it declares one; `not_found` otherwise |
@@ -236,7 +236,8 @@ button.onclick = async () => {
   worker estimates the boundary from the welcome TAI clock and elapsed
   time since receipt. Network delay and browser scheduling affect
   display time. `pending` carries the current list. `command`, `commands`
-  and `status` carry the corresponding stream messages.
+  and `status` carry the corresponding stream messages. The module asks
+  for no telemetry topic.
 - `sync` names a snapshot or resume. After sync and every three
   seconds the worker reads `describe`. A changed descriptor digest
   raises `schemaChanged` even if the view stayed compatible. Changed
@@ -330,14 +331,18 @@ client                               replica
   cancel {id, target}             ->
                                   <-  ack {id, record, cursor?}              each answered
                                       | problem {id, problem}
+  credit {topic, n}               ->
+                                  <-  telemetry {topic, slot, t, value}  topic telemetry:<name>,
+                                                                         one per credit
   ping {t}                        ->
                                   <-  pong {t}
                                   <-  ping {t}                           every 5 s
   pong {t}                        ->
 ```
 
-- `topics` is a list of `view`, `status` and `pending`; `view` and
-  `status` when absent.
+- `topics` is a list of `view`, `status`, `pending` and
+  `telemetry:<name>` for each telemetry topic the function declares;
+  `view` and `status` when absent.
   `status` comes after `welcome` and again whenever it changes.
 - `status` names the `replica`. `contact` is `ok` while the replica
   hears a majority of the set and `lost` otherwise; `leader` says
@@ -395,6 +400,15 @@ client                               replica
   of a scheduled one comes after its `pending` `add`. A stream holds at
   most 64 calls unanswered, and the next is answered
   `too_many_in_flight`.
+- A [telemetry topic](../concepts/telemetry.md) named in `topics` is
+  sent only against credit: `credit` names the `topic` as `topics` does
+  and lets `n` more of its messages come, at least 1. A stream holds at
+  most 8 per topic, and more is cut to 8. A `telemetry` message uses one
+  up. It carries the `slot` in the set of the engine that computed it, 0
+  for a singleton, the start of its tick as `t`, in TAI, and the `value`,
+  with `null` for a float that is not finite. When the stream sends a
+  `snapshot` because it fell behind, the credit of every topic drops to
+  zero, so grant it again after each `snapshot`.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
   pings more often sees a lost link in its own time.
@@ -412,7 +426,7 @@ The extra space covers the stream fields.
 | 1013 | the replica serves its most streams, 192; try again after a pause |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
 | 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked; by session cookie, also an upgrade from another origin |
-| 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command` or `cancel` |
+| 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command`, `cancel` or `credit`, or a `credit` for a topic the `hello` did not name or without a positive `n` |
 | 4005 | the replica could not read its view, or departs |
 
 A request to `/api/v1/ws` that is no WebSocket upgrade is `malformed`.
@@ -565,7 +579,9 @@ binding: the messages a client sends under `client.<type>`, and those the
 replica sends under `replica.<type>`. `client.command` has one schema per
 command, its request body with `type`, `id` and `name`, and
 `replica.snapshot` holds the view as the `State` schema does. A function
-without commands has no `client.command`. The close codes and the order
+without commands has no `client.command`, and one without telemetry
+topics no `client.credit` and `replica.telemetry`; the latter has one
+schema per topic. The close codes and the order
 of the messages are [above](#the-view-stream).
 
 ## Identity and roles

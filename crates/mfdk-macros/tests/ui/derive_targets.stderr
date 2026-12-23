@@ -15,3 +15,9 @@ error: State derives on a struct or an enum
    |
 12 | pub union StateOnAUnion {
    |           ^^^^^^^^^^^^^
+
+error: Telemetry derives on a struct with named fields
+  --> tests/ui/derive_targets.rs:17:12
+   |
+17 | pub struct TelemetryOnATuple(f32);
+   |            ^^^^^^^^^^^^^^^^^
