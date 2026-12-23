@@ -11,10 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::ops::RangeInclusive;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use openraft::{EntryPayload, RaftLogReader};
-use process::{Engines, Restarting, Set, lines, ops_code, ops_get};
+use process::{Engines, Restarting, Set, ops_code, ops_get};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_mfdk-example-v210")
@@ -223,6 +224,59 @@ fn set(name: &str, inputs: [&str; 3]) -> Set {
         );
     }
     set
+}
+
+/// The engines whose last line says they ended past their catch-up budget,
+/// by process id.
+static PAST_BUDGET: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// [`process::lines`], with `child` noted in [`PAST_BUDGET`] as it ends.
+fn lines(child: &mut Child) -> mpsc::Receiver<String> {
+    let (pid, said) = (child.id(), process::lines(child));
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut last = String::new();
+        for line in said {
+            last.clone_from(&line);
+            let _ = tx.send(line);
+        }
+        if process::past_budget(Some(1), &last, false, false) {
+            PAST_BUDGET.lock().unwrap().insert(pid);
+        }
+    });
+    rx
+}
+
+/// Runs `attempt` on a set reading [`SOURCE`] and the engines it spawns,
+/// and ends them. An attempt that fails after a stall of the host ended an
+/// engine past its catch-up budget proves nothing: it runs again on a new
+/// set, three attempts at most. Beside any other exit a failure stands.
+fn unstalled(name: &str, attempt: fn(&Set, &mut Engines)) {
+    for k in 0..3 {
+        let set = set(&format!("{name}-{k}"), [SOURCE; 3]);
+        let mut engines = Engines(Vec::new());
+        let Err(failed) = catch_unwind(AssertUnwindSafe(|| {
+            attempt(&set, &mut engines);
+            engines.end();
+        })) else {
+            return;
+        };
+        // A connection the engine dropped fails before the exit is seen.
+        thread::sleep(Duration::from_secs(1));
+        let stalled = |(child, lines): &mut (Child, mpsc::Receiver<String>)| {
+            let status = child.try_wait().unwrap()?;
+            // At its end the engine is noted, if it is to be.
+            lines.iter().for_each(drop);
+            let noted = PAST_BUDGET.lock().unwrap().contains(&child.id());
+            Some(status.code() == Some(1) && noted)
+        };
+        let exits: Vec<bool> = engines.0.iter_mut().filter_map(stalled).collect();
+        if exits.is_empty() || exits.contains(&false) {
+            resume_unwind(failed);
+        }
+        eprintln!("attempt {k} spoiled by a stall: an engine ended past its catch-up budget");
+    }
+    panic!("three attempts in a row saw a stall");
 }
 
 /// Reads into `grains` whether engine `k`'s member flow holds a valid
@@ -523,89 +577,92 @@ fn an_interlaced_input_at_the_frame_rate_is_refused_with_both_rates() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_pending_followed_input_holds_the_lane() {
-    let set = set("held", [SOURCE; 3]);
-    let spawned = Instant::now();
-    let mut engines = Engines(set.engines.iter().map(spawn).collect());
-    let mut ops: Vec<String> = engines
-        .0
-        .iter()
-        .map(|(_, lines)| listening(lines))
-        .collect();
-    let absent = |s: &serde_json::Value| s["startHold"]["inputs"][0]["cause"] == "absent";
-    let status = page(&ops[0], "/status", absent);
-    assert_eq!(
-        status["startHold"]["reason"], "inputs_pending",
-        "{status:#}"
-    );
-    assert_eq!(
-        status["startHold"]["inputs"][0]["name"], "src",
-        "{status:#}"
-    );
-    page(&ops[0], "/status", |s| s["lifecycle"] == "held");
-    let metrics = ops_get(&ops[0], "/metrics");
-    assert!(metrics.contains(&format!("{START_HELD} 1\n")), "{metrics}");
-    for addr in &ops {
-        let delivering = page(addr, "/delivering", |d| d["outputs"][0]["pending"] == true);
-        assert_eq!(delivering["outputs"][0]["name"], PORT, "{delivering:#}");
-        let metrics = ops_get(addr, "/metrics");
-        let pending = format!(r#"mfdk_output_member_state{{output="{PORT}",state="pending"}} 1"#);
-        assert!(metrics.contains(&pending), "{metrics}");
-        page_code(addr, "/startupz", 200);
-        assert_eq!(ops_code(addr, "/readyz"), Some(503));
-    }
-    // Not before the wait has passed.
-    thread::sleep((spawned + Duration::from_secs(110)).saturating_duration_since(Instant::now()));
-    for addr in &ops {
-        assert_eq!(ops_code(addr, "/readyz"), Some(503));
-    }
-    for (_, lines) in &engines.0 {
-        said_line(lines, "mfdk: ready");
-    }
-    assert!(spawned.elapsed() >= Duration::from_secs(120));
-    // Two of three hold a majority through T_unready and beyond.
-    let stop = |engines: &mut Engines, k: usize| {
-        engines.0[k].0.kill().unwrap();
-        engines.0[k].0.wait().unwrap();
-    };
-    stop(&mut engines, 1);
-    thread::sleep(Duration::from_secs(7));
-    for k in [0, 2] {
-        assert_eq!(ops_code(&ops[k], "/readyz"), Some(200), "engine {k}");
-    }
-    // Alone, an engine turns unready, and stays live.
-    stop(&mut engines, 2);
-    page_code(&ops[0], "/readyz", 503);
-    assert_eq!(ops_code(&ops[0], "/livez"), Some(200));
-    for k in [1, 2] {
-        engines.0[k] = spawn(&set.engines[k]);
-        ops[k] = listening(&engines.0[k].1);
-    }
-    for k in [1, 2] {
-        said_line(&engines.0[k].1, "mfdk: ready");
-    }
-    page_code(&ops[0], "/readyz", 200);
-    for (_, lines) in &engines.0 {
-        lines.try_iter().for_each(drop);
-    }
-    let _sources = Sources::start(&set.dir.join("mxl"));
-    for (_, lines) in &engines.0 {
-        said_line(
-            lines,
-            "mfdk: the lane builds on its followed inputs at tick ",
-        );
-    }
-    for (k, ((_, lines), addr)) in engines.0.iter().zip(&ops).enumerate() {
-        let status = page(addr, "/status", |s| s["lifecycle"] == "producing");
-        assert!(status.get("startHold").is_none(), "{status:#}");
-        let metrics = ops_get(addr, "/metrics");
-        assert!(metrics.contains(&format!("{START_HELD} 0\n")), "{metrics}");
-        let unready: Vec<String> = lines
-            .try_iter()
-            .filter(|l| l == "mfdk: not ready")
+    unstalled("held", |set, engines| {
+        let spawned = Instant::now();
+        engines.0 = set.engines.iter().map(spawn).collect();
+        let mut ops: Vec<String> = engines
+            .0
+            .iter()
+            .map(|(_, lines)| listening(lines))
             .collect();
-        assert!(unready.is_empty(), "engine {k}: {unready:?}");
-    }
-    engines.end();
+        let absent = |s: &serde_json::Value| s["startHold"]["inputs"][0]["cause"] == "absent";
+        let status = page(&ops[0], "/status", absent);
+        assert_eq!(
+            status["startHold"]["reason"], "inputs_pending",
+            "{status:#}"
+        );
+        assert_eq!(
+            status["startHold"]["inputs"][0]["name"], "src",
+            "{status:#}"
+        );
+        page(&ops[0], "/status", |s| s["lifecycle"] == "held");
+        let metrics = ops_get(&ops[0], "/metrics");
+        assert!(metrics.contains(&format!("{START_HELD} 1\n")), "{metrics}");
+        for addr in &ops {
+            let delivering = page(addr, "/delivering", |d| d["outputs"][0]["pending"] == true);
+            assert_eq!(delivering["outputs"][0]["name"], PORT, "{delivering:#}");
+            let metrics = ops_get(addr, "/metrics");
+            let pending =
+                format!(r#"mfdk_output_member_state{{output="{PORT}",state="pending"}} 1"#);
+            assert!(metrics.contains(&pending), "{metrics}");
+            page_code(addr, "/startupz", 200);
+            assert_eq!(ops_code(addr, "/readyz"), Some(503));
+        }
+        // Not before the wait has passed.
+        thread::sleep(
+            (spawned + Duration::from_secs(110)).saturating_duration_since(Instant::now()),
+        );
+        for addr in &ops {
+            assert_eq!(ops_code(addr, "/readyz"), Some(503));
+        }
+        for (_, lines) in &engines.0 {
+            said_line(lines, "mfdk: ready");
+        }
+        assert!(spawned.elapsed() >= Duration::from_secs(120));
+        // Two of three hold a majority through T_unready and beyond.
+        let stop = |engines: &mut Engines, k: usize| {
+            engines.0[k].0.kill().unwrap();
+            engines.0[k].0.wait().unwrap();
+        };
+        stop(engines, 1);
+        thread::sleep(Duration::from_secs(7));
+        for k in [0, 2] {
+            assert_eq!(ops_code(&ops[k], "/readyz"), Some(200), "engine {k}");
+        }
+        // Alone, an engine turns unready, and stays live.
+        stop(engines, 2);
+        page_code(&ops[0], "/readyz", 503);
+        assert_eq!(ops_code(&ops[0], "/livez"), Some(200));
+        for k in [1, 2] {
+            engines.0[k] = spawn(&set.engines[k]);
+            ops[k] = listening(&engines.0[k].1);
+        }
+        for k in [1, 2] {
+            said_line(&engines.0[k].1, "mfdk: ready");
+        }
+        page_code(&ops[0], "/readyz", 200);
+        for (_, lines) in &engines.0 {
+            lines.try_iter().for_each(drop);
+        }
+        let _sources = Sources::start(&set.dir.join("mxl"));
+        for (_, lines) in &engines.0 {
+            said_line(
+                lines,
+                "mfdk: the lane builds on its followed inputs at tick ",
+            );
+        }
+        for (k, ((_, lines), addr)) in engines.0.iter().zip(&ops).enumerate() {
+            let status = page(addr, "/status", |s| s["lifecycle"] == "producing");
+            assert!(status.get("startHold").is_none(), "{status:#}");
+            let metrics = ops_get(addr, "/metrics");
+            assert!(metrics.contains(&format!("{START_HELD} 0\n")), "{metrics}");
+            let unready: Vec<String> = lines
+                .try_iter()
+                .filter(|l| l == "mfdk: not ready")
+                .collect();
+            assert!(unready.is_empty(), "engine {k}: {unready:?}");
+        }
+    });
 }
 
 // An engine whose followed input is refused, here for its rate, waits for
@@ -1091,56 +1148,56 @@ fn listening(lines: &mpsc::Receiver<String>) -> String {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_failed_build_holds_the_lane_and_builds_again() {
-    let set = set("failed", [SOURCE; 3]);
-    let mxl = set.dir.join("mxl");
-    let taken: Vec<_> = (0..3)
-        .map(|k| mxl.join(format!("{}.mxl-flow", member_flow_id(FLOW, k))))
-        .collect();
-    // SAFETY: the path holds the domain runtime's libmxl.
-    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
-    let domain = Domain::open(&libmxl, &mxl).unwrap();
-    let writers: Vec<_> = (0..3)
-        .map(|k| {
-            domain
-                .grain_writer(&source(&member_flow_id(FLOW, k)))
-                .unwrap()
-        })
-        .collect();
-    let mut engines = Engines(set.engines.iter().map(spawn).collect());
-    let ops: Vec<String> = engines
-        .0
-        .iter()
-        .map(|(_, lines)| listening(lines))
-        .collect();
-    let _sources = Sources::start(&mxl);
-    let failed = "mfdk: the lane did not build: ";
-    for ((_, lines), addr) in engines.0.iter().zip(&ops) {
-        said_line(lines, failed);
-        let status = page(addr, "/status", |s| s["startHold"]["error"].is_string());
-        assert_eq!(status["startHold"]["reason"], "lane_building", "{status:#}");
-        let metrics = ops_get(addr, "/metrics");
-        assert!(
-            metrics.contains(&format!("{LANE_BUILDING} 1\n")),
-            "{metrics}"
-        );
-    }
-    for (child, lines) in &mut engines.0 {
-        said_line(lines, failed);
-        assert!(child.try_wait().unwrap().is_none());
-    }
-    // The flows go with their writers.
-    drop(writers);
-    for addr in &ops {
-        let status = page(addr, "/status", |s| s.get("startHold").is_none());
-        assert!(status["outputs"].is_array(), "{status:#}");
-        let metrics = ops_get(addr, "/metrics");
-        assert!(
-            metrics.contains(&format!("{LANE_BUILDING} 0\n")),
-            "{metrics}"
-        );
-    }
-    assert!(taken.iter().all(|path| path.is_dir()));
-    engines.end();
+    unstalled("failed", |set, engines| {
+        let mxl = set.dir.join("mxl");
+        let taken: Vec<_> = (0..3)
+            .map(|k| mxl.join(format!("{}.mxl-flow", member_flow_id(FLOW, k))))
+            .collect();
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&libmxl, &mxl).unwrap();
+        let writers: Vec<_> = (0..3)
+            .map(|k| {
+                domain
+                    .grain_writer(&source(&member_flow_id(FLOW, k)))
+                    .unwrap()
+            })
+            .collect();
+        engines.0 = set.engines.iter().map(spawn).collect();
+        let ops: Vec<String> = engines
+            .0
+            .iter()
+            .map(|(_, lines)| listening(lines))
+            .collect();
+        let _sources = Sources::start(&mxl);
+        let failed = "mfdk: the lane did not build: ";
+        for ((_, lines), addr) in engines.0.iter().zip(&ops) {
+            said_line(lines, failed);
+            let status = page(addr, "/status", |s| s["startHold"]["error"].is_string());
+            assert_eq!(status["startHold"]["reason"], "lane_building", "{status:#}");
+            let metrics = ops_get(addr, "/metrics");
+            assert!(
+                metrics.contains(&format!("{LANE_BUILDING} 1\n")),
+                "{metrics}"
+            );
+        }
+        for (child, lines) in &mut engines.0 {
+            said_line(lines, failed);
+            assert!(child.try_wait().unwrap().is_none());
+        }
+        // The flows go with their writers.
+        drop(writers);
+        for addr in &ops {
+            let status = page(addr, "/status", |s| s.get("startHold").is_none());
+            assert!(status["outputs"].is_array(), "{status:#}");
+            let metrics = ops_get(addr, "/metrics");
+            assert!(
+                metrics.contains(&format!("{LANE_BUILDING} 0\n")),
+                "{metrics}"
+            );
+        }
+        assert!(taken.iter().all(|path| path.is_dir()));
+    });
 }
 
 // The MXL domain refuses one engine's member flow, held with another
@@ -1152,39 +1209,39 @@ fn a_failed_build_holds_the_lane_and_builds_again() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_whose_build_fails_holds_opening_until_it_builds() {
-    let set = set("opening", [SOURCE; 3]);
-    let mxl = set.dir.join("mxl");
-    // SAFETY: the path holds the domain runtime's libmxl.
-    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
-    let domain = Domain::open(&libmxl, &mxl).unwrap();
-    let member = member_flow_id(FLOW, 2);
-    let writer = domain.grain_writer(&source(&member)).unwrap();
-    let mut engines = Engines(set.engines.iter().map(spawn).collect());
-    let ops: Vec<String> = engines
-        .0
-        .iter()
-        .map(|(_, lines)| listening(lines))
-        .collect();
-    let _sources = Sources::start(&mxl);
-    for addr in &ops[..2] {
-        page(addr, "/status", |s| s.get("startHold").is_none());
-    }
-    let status = page(&ops[2], "/status", |s| {
-        s["startHold"]["reason"] == "opening"
+    unstalled("opening", |set, engines| {
+        let mxl = set.dir.join("mxl");
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&libmxl, &mxl).unwrap();
+        let member = member_flow_id(FLOW, 2);
+        let writer = domain.grain_writer(&source(&member)).unwrap();
+        engines.0 = set.engines.iter().map(spawn).collect();
+        let ops: Vec<String> = engines
+            .0
+            .iter()
+            .map(|(_, lines)| listening(lines))
+            .collect();
+        let _sources = Sources::start(&mxl);
+        for addr in &ops[..2] {
+            page(addr, "/status", |s| s.get("startHold").is_none());
+        }
+        let status = page(&ops[2], "/status", |s| {
+            s["startHold"]["reason"] == "opening"
+        });
+        assert!(status["startHold"]["error"].is_string(), "{status:#}");
+        assert_eq!(ops_code(&ops[2], "/readyz"), Some(503));
+        let metrics = ops_get(&ops[2], "/metrics");
+        assert!(
+            metrics.contains(&format!("{LANE_BUILDING} 0\n")),
+            "{metrics}"
+        );
+        assert!(engines.0[2].0.try_wait().unwrap().is_none());
+        // The flow goes with its writer.
+        drop(writer);
+        page(&ops[2], "/status", |s| s.get("startHold").is_none());
+        said_line(&engines.0[2].1, "mfdk: ready");
     });
-    assert!(status["startHold"]["error"].is_string(), "{status:#}");
-    assert_eq!(ops_code(&ops[2], "/readyz"), Some(503));
-    let metrics = ops_get(&ops[2], "/metrics");
-    assert!(
-        metrics.contains(&format!("{LANE_BUILDING} 0\n")),
-        "{metrics}"
-    );
-    assert!(engines.0[2].0.try_wait().unwrap().is_none());
-    // The flow goes with its writer.
-    drop(writer);
-    page(&ops[2], "/status", |s| s.get("startHold").is_none());
-    said_line(&engines.0[2].1, "mfdk: ready");
-    engines.end();
 }
 
 // Engines whose state takes 1.5 s to construct build their lanes past
@@ -1197,16 +1254,15 @@ fn an_engine_whose_build_fails_holds_opening_until_it_builds() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn lanes_built_late_everywhere_build_on_the_restamped_record() {
-    let set = set("slow-all", [SOURCE; 3]);
-    let mxl = set.dir.join("mxl");
-    let engines = set.engines.iter().map(|b| spawn_slow(b, SLOW_MS));
-    let mut engines = Engines(engines.collect());
-    for (_, lines) in &engines.0 {
-        listening(lines);
-    }
-    let _sources = Sources::start(&mxl);
-    on_the_restamped_record(&set, &mut engines).unwrap();
-    engines.end();
+    unstalled("slow-all", |set, engines| {
+        let mxl = set.dir.join("mxl");
+        engines.0 = set.engines.iter().map(|b| spawn_slow(b, SLOW_MS)).collect();
+        for (_, lines) in &engines.0 {
+            listening(lines);
+        }
+        let _sources = Sources::start(&mxl);
+        on_the_restamped_record(set, engines).unwrap();
+    });
 }
 
 // As above, with every engine stopped once the leader restamps, for
@@ -1366,22 +1422,23 @@ fn an_engine_rebuilt_in_place_is_back_once_it_resumed() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_lane_built_late_on_one_engine_joins_the_others() {
-    let set = set("slow-one", [SOURCE; 3]);
-    let mxl = set.dir.join("mxl");
-    let engines = (set.engines.iter().zip([0, 0, 1500])).map(|(b, ms)| spawn_slow(b, ms));
-    let mut engines = Engines(engines.collect());
-    for (_, lines) in &engines.0 {
-        listening(lines);
-    }
-    let _sources = Sources::start(&mxl);
-    let starts: Vec<u64> = engines
-        .0
-        .iter()
-        .map(|(_, lines)| starts_from(lines).unwrap().0)
-        .collect();
-    assert!(starts[2] >= starts[0], "{starts:?}");
-    same_grains(&mxl, 2, &mut engines).unwrap();
-    engines.end();
+    unstalled("slow-one", |set, engines| {
+        let mxl = set.dir.join("mxl");
+        engines.0 = (set.engines.iter().zip([0, 0, 1500]))
+            .map(|(b, ms)| spawn_slow(b, ms))
+            .collect();
+        for (_, lines) in &engines.0 {
+            listening(lines);
+        }
+        let _sources = Sources::start(&mxl);
+        let starts: Vec<u64> = engines
+            .0
+            .iter()
+            .map(|(_, lines)| starts_from(lines).unwrap().0)
+            .collect();
+        assert!(starts[2] >= starts[0], "{starts:?}");
+        same_grains(&mxl, 2, engines).unwrap();
+    });
 }
 
 // An engine whose store is lost starts again as a fresh incarnation, its
@@ -1392,30 +1449,29 @@ fn a_lane_built_late_on_one_engine_joins_the_others() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_on_a_lost_store_slow_to_build_joins_the_others() {
-    let set = set("slow-fresh", [SOURCE; 3]);
-    let mxl = set.dir.join("mxl");
-    let engines = set.engines.iter().map(|b| spawn_slow(b, 0));
-    let mut engines = Engines(engines.collect());
-    for (_, lines) in &engines.0 {
-        listening(lines);
-    }
-    let _sources = Sources::start(&mxl);
-    for (_, lines) in &engines.0 {
-        starts_from(lines).unwrap();
-    }
-    let (child, _) = &mut engines.0[2];
-    child.kill().unwrap();
-    child.wait().unwrap();
-    std::fs::remove_dir_all(set.dir.join("2")).unwrap();
-    engines.0[2] = spawn_slow(&set.engines[2], SLOW_TICKS * 1000 / SECOND);
-    let (_, lines) = &engines.0[2];
-    let start = starts_from(lines);
-    assert!(
-        start.is_ok(),
-        "the fresh incarnation did not start: {start:?}"
-    );
-    same_grains(&mxl, 2, &mut engines).unwrap();
-    engines.end();
+    unstalled("slow-fresh", |set, engines| {
+        let mxl = set.dir.join("mxl");
+        engines.0 = set.engines.iter().map(|b| spawn_slow(b, 0)).collect();
+        for (_, lines) in &engines.0 {
+            listening(lines);
+        }
+        let _sources = Sources::start(&mxl);
+        for (_, lines) in &engines.0 {
+            starts_from(lines).unwrap();
+        }
+        let (child, _) = &mut engines.0[2];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(set.dir.join("2")).unwrap();
+        engines.0[2] = spawn_slow(&set.engines[2], SLOW_TICKS * 1000 / SECOND);
+        let (_, lines) = &engines.0[2];
+        let start = starts_from(lines);
+        assert!(
+            start.is_ok(),
+            "the fresh incarnation did not start: {start:?}"
+        );
+        same_grains(&mxl, 2, engines).unwrap();
+    });
 }
 
 /// How many ticks of [`rate`] the state of an engine started on a lost

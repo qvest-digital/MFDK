@@ -779,6 +779,10 @@ fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
     assert!(past_budget(Some(75), resync, false, true));
     let budget = "mfdk: exit 1: tick 9 beyond the catch-up budget\n";
     assert!(past_budget(Some(1), budget, false, false));
+    // The line alone excuses no other end, a signal's included.
+    for code in [None, Some(0), Some(75)] {
+        assert!(!past_budget(code, budget, true, true), "{code:?}");
+    }
 }
 
 /// Grain `k` of `r`, copied, or `None` when it does not read. A view
