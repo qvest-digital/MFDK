@@ -89,8 +89,10 @@ certificate is dropped, whatever the TLS acceptor allows, and so is one
 that has not finished its handshake and `Hello` within 5 s. A failed
 accept, such as one out of file descriptors, is logged as
 `replica.accept_failed` and tried again after 100 ms. TCP keepalive
-probes a connection accepted here or by the contact listener once it is
-idle for 60 s, so one whose peer's host died is closed.
+probes every connection dialed or accepted, here and for the contact
+reports, once it is idle for 60 s, so one whose peer's host died is
+closed, after the probes the node's kernel is set to send. A joiner that
+waits for its donor's core on it then tries again.
 
 Messages are postcard. The `Hello` is a frame of a 4-byte
 little-endian length; every later frame is at most 4 MiB, a 4-byte

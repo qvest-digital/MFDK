@@ -581,8 +581,10 @@ pub(crate) async fn accept(
     Ok((stream, theirs))
 }
 
-/// Probes an accepted connection once it is idle for a minute, so one whose
-/// peer's host died without closing it ends and frees its descriptor.
+/// Probes a connection once it is idle for a minute, so one whose peer's
+/// host died without closing it ends: accepted, it frees its descriptor;
+/// dialed, it fails the calls that wait for an answer, such as one for a
+/// donor's core, which nothing else bounds.
 fn keep_alive(tcp: &TcpStream) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let options = [
@@ -1037,6 +1039,7 @@ async fn greet_target(
     addr: &str,
 ) -> io::Result<(client::TlsStream<TcpStream>, Hello)> {
     tcp.set_nodelay(true)?;
+    keep_alive(&tcp)?;
     let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
     let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -1305,7 +1308,6 @@ mod tests {
     // both options set, read back here from an accepted socket.
     #[tokio::test]
     async fn an_accepted_connection_is_probed_while_idle() {
-        use std::os::fd::AsRawFd;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         drop(TcpStream::connect(listener.local_addr().unwrap()).await);
         let (tcp, _) = listener.accept().await.unwrap();
@@ -1327,6 +1329,29 @@ mod tests {
         let (endpoint, _) = Endpoint::new(hello(1, WIRE), false);
         let accepted = accept(taken, &Arc::new(tls).into(), &endpoint).await;
         assert!(accepted.is_err());
+        assert_probed(&tcp);
+    }
+
+    // The far end of a call that waits for its answer sends nothing once
+    // its host is gone, and nothing is left to retransmit to it.
+    #[tokio::test]
+    async fn a_dialed_connection_is_probed_while_idle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let tcp = TcpStream::connect(&addr).await.unwrap();
+        let tcp = tcp.into_std().unwrap();
+        let taken = TcpStream::from_std(tcp.try_clone().unwrap()).unwrap();
+        // The peer closes, so the handshake fails; the options stay.
+        drop(listener.accept().await.unwrap());
+        let (endpoint, _) = Endpoint::new(hello(1, WIRE), false);
+        let greeted = greet_target(taken, &tls(), &endpoint, Target::Node(2), &addr).await;
+        assert!(greeted.is_err());
+        assert_probed(&tcp);
+    }
+
+    /// Asserts both options of [`keep_alive`] on `tcp`.
+    fn assert_probed(tcp: &std::net::TcpStream) {
+        use std::os::fd::AsRawFd;
         for (level, name, set) in [
             (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
             (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
@@ -1342,6 +1367,7 @@ mod tests {
             assert_eq!((r, value), (0, set));
         }
     }
+
     use tokio::io::AsyncWriteExt;
 
     /// Reads a frame of no epoch, as the far end of a connection.
