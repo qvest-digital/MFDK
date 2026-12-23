@@ -482,9 +482,10 @@ The query `?wait=observed` has the answer wait until the command is
 [on air](#waiting-for-the-output); any other value of `wait` is
 answered 400 `malformed`.
 
-[Admission](../concepts/commands.md#admission) retains records for
-15 minutes of stamping floor time. The shared 384 KiB limit can evict
-the oldest records sooner. A retry after expiry or eviction can run the
+[Admission](../concepts/commands.md#admission) retains the record
+of a command while it is pending and for 15 minutes of stamping floor
+time after it. The shared 384 KiB limit can evict the oldest records of
+ended commands sooner. A retry after expiry or eviction can run the
 command again. The [Rust client](#rust-client) never resends an attempted write.
 
 Without `Prefer: respond-async`, an immediate command is answered once

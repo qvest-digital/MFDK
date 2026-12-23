@@ -1803,6 +1803,7 @@ mod tests {
     // A scheduled command stays listed as pending on a replica that loads
     // its state from a snapshot, keyless or not, on an empty replica as on
     // one that ran before. One that ended meanwhile is listed on neither.
+    // The pending ones, 20 minutes ahead, stay listed 16 minutes on.
     #[test]
     fn a_loaded_state_lists_its_pending_commands() {
         use mfdk_replica::entry::Idem;
@@ -1810,10 +1811,11 @@ mod tests {
         use openraft::{CommittedLeaderId, LogId};
         let known = [("cut".to_owned(), [1; 32])];
         let new = || Commands::new(known.clone().into(), [0; 32], Decls::new());
-        let early = Stamp {
-            apply_at: 3 * S,
+        let at = |apply_at| Stamp {
+            apply_at,
             ..stamp()
         };
+        let (early, far, now) = (at(3 * S), at(1200 * S), 960 * S);
         let mut keyed = envelope(2, 1);
         keyed.idem = Some(Idem {
             iss: String::new(),
@@ -1823,8 +1825,8 @@ mod tests {
         });
         let bodies = [
             Body::EnableCommands(known.to_vec()),
-            Body::Commands(vec![(envelope(1, 1), stamp())]),
-            Body::Commands(vec![(keyed, stamp())]),
+            Body::Commands(vec![(envelope(1, 1), far)]),
+            Body::Commands(vec![(keyed, far)]),
             Body::Commands(vec![(envelope(3, 1), early)]),
         ];
         let (mut donor, mut live) = (new(), new());
@@ -1843,6 +1845,14 @@ mod tests {
         let snapshot = donor.encode();
         for mut c in [new(), live] {
             c.install(&snapshot, None).unwrap();
+            let entry = Entry {
+                e_ns: now,
+                floor_ns: now,
+                body: Body::Commands(vec![(envelope(4, 1), at(now))]),
+            };
+            let log_id = LogId::new(CommittedLeaderId::new(1, 1), 5);
+            c.apply(log_id, Some(&entry.encode().unwrap())).unwrap();
+            c.advance(now, |_| false, |_| vec![]);
             let route = Alone {
                 me: 1,
                 own: mpsc::channel(1).0,

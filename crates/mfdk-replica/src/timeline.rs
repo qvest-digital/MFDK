@@ -67,7 +67,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 12;
+pub const SNAPSHOT_FORMAT: u16 = 13;
 
 /// How many IS-12 writes a replica keeps the records of. A session reads
 /// its write's once it applied, and has one write under way.
@@ -130,8 +130,9 @@ pub struct Commands {
     /// one, they are dropped as they come.
     keep: bool,
     /// What this replica's log and timeline say of each keyless command
-    /// admission took, oldest first by the floor it was admitted at, kept
-    /// as long as admission keeps idempotency keys.
+    /// admission took. It is kept while the command waits, then as long
+    /// as admission keeps idempotency keys: `record_order` holds those
+    /// that ended, oldest first by the floor then.
     records: BTreeMap<CommandId, CommandRecord>,
     record_order: VecDeque<(u64, CommandId)>,
     record_bytes: u64,
@@ -943,7 +944,6 @@ impl Commands {
                 self.pending.insert(slot, cancel);
                 self.pending.extend(target);
             } else if let Some((at, t)) = target {
-                self.recall(&at, &t);
                 self.restamps.remove(&(at.1, at.2));
                 self.settle((cancel.id, Settled::Applied));
                 self.outcome((at.1, t.id, Admitted::Refused("cancelled")));
@@ -1587,7 +1587,12 @@ impl Commands {
 
     fn fate(&mut self, id: CommandId, fate: Fate) {
         match self.records.get_mut(&id) {
-            Some(r) => r.fate = Some(fate),
+            Some(r) => {
+                let ended = r.fate.replace(fate).is_none();
+                if ended && r.name != IS12 {
+                    self.record_order.push_back((self.admission.floor(), id));
+                }
+            }
             None => self.admission.settle(id, fate),
         }
     }
@@ -1622,9 +1627,10 @@ impl Commands {
     }
 
     /// Records the keyless command `envelope` admission took at log index
-    /// `index`, and lets go of those older than [`RETENTION`] behind the
-    /// floor or past [`KEY_BYTES`], as admission does with idempotency
-    /// keys. Of IS-12 writes it keeps the last [`IS12_RECORDS`].
+    /// `index`, and lets go of those of commands that ended more than
+    /// [`RETENTION`] behind the floor, or the oldest of them past
+    /// [`KEY_BYTES`]. One that waits stays: the pending set's bound holds
+    /// their number. Of IS-12 writes it keeps the last [`IS12_RECORDS`].
     /// Admission keeps a keyed command's record.
     fn remember(&mut self, index: u64, envelope: &Envelope, stamp: &Stamp) {
         if envelope.idem.is_some() {
@@ -1643,12 +1649,10 @@ impl Commands {
             return;
         }
         self.record_bytes += record.bytes();
-        let floor = self.admission.floor();
-        self.record_order.push_back((floor, envelope.id));
         if let Some(old) = self.records.insert(envelope.id, record) {
             self.record_bytes -= old.bytes();
         }
-        let limit = floor.saturating_sub(RETENTION);
+        let limit = self.admission.floor().saturating_sub(RETENTION);
         while let Some(&(at, id)) = self.record_order.front() {
             if at >= limit && self.record_bytes <= KEY_BYTES {
                 break;
@@ -1699,7 +1703,8 @@ impl Commands {
             }
             true
         });
-        self.record_order.retain(|(_, id)| records.contains_key(id));
+        let ended = |r: &CommandRecord| r.fate.is_some();
+        (self.record_order).retain(|(_, id)| records.get(id).is_some_and(ended));
         self.records = records;
         for (slot, envelope) in &pending {
             self.recall(slot, envelope);
@@ -2903,7 +2908,8 @@ pub(crate) mod tests {
             assert_eq!(c.record_of(id(2)), None);
             let bytes: u64 = c.records.values().map(CommandRecord::bytes).sum();
             assert_eq!(c.record_bytes, bytes);
-            assert_eq!(c.record_order.len(), c.records.len());
+            let ended = c.records.values().filter(|r| r.fate.is_some()).count();
+            assert_eq!(c.record_order.len(), ended);
         }
         assert_eq!(cold.record_of(id(1)), None);
         assert_eq!(live.record_of(id(1)).unwrap().fate, Some(Fate::Applied));
@@ -2925,20 +2931,6 @@ pub(crate) mod tests {
                 assert_eq!(fate, Some(Fate::Refused("cancelled".into())), "{i}");
             }
         }
-
-        // The records rebuilt keep to the bound on all of them.
-        let mut full = enabled();
-        let long = "n".repeat(1 << 10);
-        for i in 0..512u64 {
-            let (mut envelope, _) = command(0, None, 9 * S);
-            envelope.id = CommandId(u128::from(i).to_be_bytes());
-            envelope.name = long.clone();
-            full.pending.insert((9 * S, i, 0), envelope);
-        }
-        full.reload_records();
-        assert!(full.record_bytes <= KEY_BYTES);
-        assert_eq!(full.record_order.len(), full.records.len());
-        assert!(full.records.len() < 512);
     }
 
     // Voids by reason, restamps and how late a command applied count from
@@ -3055,14 +3047,80 @@ pub(crate) mod tests {
         }
     }
 
+    // A command 20 minutes ahead is listed and found by its id until its
+    // apply point, keyless or not, also once a retention passed since its
+    // admission and a full history went by. Then it applies, or a cancel
+    // took it out, and its record goes a retention later.
+    #[test]
+    fn a_command_far_ahead_keeps_its_record_until_it_ends() {
+        let id = |i: u8| CommandId([i; 16]);
+        let far = 1200 * S;
+        let mut c = enabled();
+        let commands = vec![
+            command(1, None, far),
+            command(2, Some("k2"), far),
+            command(3, None, far),
+            command(4, Some("k4"), far),
+        ];
+        c.apply(at(2), Some(&body(Body::Commands(commands))))
+            .unwrap();
+        let mut index = 3..;
+        let mut write = |c: &mut Commands, now: u64, commands| {
+            let entry = Entry {
+                e_ns: now,
+                floor_ns: now,
+                body: Body::Commands(commands),
+            };
+            let log_id = at(index.next().unwrap());
+            c.apply(log_id, Some(&entry.encode().unwrap())).unwrap();
+            c.advance(now, |_| false, |_| vec![]);
+        };
+        let kept = |c: &Commands| [1, 2, 3, 4].map(|i| c.record_of(id(i)).map(|r| r.fate));
+        // 16 minutes on, past more history than the bounds hold.
+        let now = S + RETENTION + 60 * S;
+        for i in 0..1000u64 {
+            for key in [None, Some(format!("{i:0900}"))] {
+                let (mut e, s) = command(9, key.as_deref(), now + i);
+                e.id = CommandId((u128::from(i) << 1 | u128::from(key.is_some())).to_be_bytes());
+                e.name = "cut".into();
+                write(&mut c, now + i, vec![(e, s)]);
+            }
+        }
+        assert_eq!(kept(&c), [const { Some(None) }; 4]);
+        let pending: Vec<_> = c.pending().map(|(_, e)| e.id).collect();
+        assert_eq!(pending, [1, 2, 3, 4].map(id));
+
+        let cancels = [3, 4].map(|target| {
+            let (mut e, s) = command(10 + target, None, now + S);
+            (e.name, e.digest, e.args) = (CANCEL.into(), [0; 32], vec![target; 16]);
+            (e, s)
+        });
+        write(&mut c, now + S, cancels.into());
+        write(&mut c, now + 2 * S, vec![]);
+        let cancelled = Some(Some(Fate::Refused("cancelled".into())));
+        let [_, _, three, four] = kept(&c);
+        assert_eq!([three, four], [cancelled.clone(), cancelled]);
+
+        write(&mut c, far + S, vec![]);
+        let applied = Some(Some(Fate::Applied));
+        assert_eq!(kept(&c)[..2], [applied.clone(), applied.clone()]);
+        // The cancelled ones go a retention after their cancel, the
+        // applied ones after their apply point.
+        write(&mut c, now + 3 * S + RETENTION, vec![command(5, None, far)]);
+        assert_eq!(kept(&c), [applied.clone(), applied, None, None]);
+        write(&mut c, far + 2 * S + RETENTION, vec![command(6, None, far)]);
+        assert_eq!(kept(&c), [None, None, None, None]);
+    }
+
     // Records go as idempotency keys do, once the floor is a retention
-    // past the one they were admitted at.
+    // past the one their command ended at.
     #[test]
     fn a_record_is_kept_for_the_retention() {
         let mut c = enabled();
         let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
         c.apply(at(2), Some(&one)).unwrap();
-        let floor_ns = S + crate::admission::RETENTION + 1;
+        c.advance(2 * S, |_| false, |_| vec![]);
+        let floor_ns = S + RETENTION + 1;
         let later = Entry {
             e_ns: S,
             floor_ns,
