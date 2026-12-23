@@ -586,3 +586,155 @@ fn a_committing_donor_commits_on_this_voters_key() {
     rounds(&mut cs, 42 * MS, 50 * MS, &[]);
     assert!(!cs[0].committing_donor(50 * MS), "built, not committing");
 }
+
+// A roll's committed departure explains the missing engine until its slot's
+// next incarnation is swapped in, and SPARED at most; no other departure
+// does, nor that of the witness.
+#[test]
+fn a_departed_slot_is_spared_until_its_swap() {
+    let engine = |v| v != 3;
+    let spared = |voter, class, committed| {
+        let mut c = mesh(Some(3)).remove(0);
+        let d = Departure {
+            apply_ns: 100 * MS,
+            ..departure(voter, class)
+        };
+        c.note_departure(id(4), d, committed);
+        c
+    };
+    for (class, one) in [
+        (Class::Roll, true),
+        (Class::Unknown, true),
+        (Class::Resync, false),
+        (Class::Eviction, false),
+    ] {
+        let c = spared(2, class, true);
+        assert_eq!(c.roll_departed(engine, 0), one, "{class:?}");
+        assert_eq!(c.roll_departed(engine, 100 * MS + SPARED - 1), one);
+        assert!(!c.roll_departed(engine, 100 * MS + SPARED), "{class:?}");
+        assert!(!spared(2, class, false).roll_departed(engine, 0));
+        assert!(!spared(3, class, true).roll_departed(engine, 0), "witness");
+    }
+    let mut c = spared(2, Class::Roll, true);
+    let mut swapped = Config::default();
+    let set = Fixed::from_slice(&[1, 4, 3]).unwrap();
+    swapped.sets.push(set).unwrap();
+    c.set_config(swapped, &[]);
+    assert!(!c.roll_departed(engine, 0), "swapped in");
+}
+
+// The fence covers what a majority echoed: with every report heard it
+// trails by a period, with one of two peers gone it goes on, and with both
+// gone it stays where it was.
+#[test]
+fn the_fence_covers_what_a_majority_echoed() {
+    let mut cs = mesh(None);
+    assert_eq!(cs[0].covered(0), None, "no echo yet");
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    let through = cs[0].covered(20 * MS).unwrap();
+    assert!(
+        (20 * MS - 2 * PERIOD..20 * MS).contains(&through),
+        "{through}"
+    );
+    rounds(&mut cs, 20 * MS + PERIOD, 40 * MS, &[3]);
+    assert!(cs[0].covered(40 * MS).unwrap() >= 40 * MS - 2 * PERIOD);
+    let before = cs[0].covered(40 * MS);
+    rounds(&mut cs, 40 * MS + PERIOD, 44 * MS, &[2, 3]);
+    assert_eq!(cs[0].covered(44 * MS), before);
+}
+
+// Each set of a joint configuration needs its own majority, and a voter
+// that reports a configuration this one does not hold yet counts in none.
+#[test]
+fn the_fence_covers_what_every_set_in_force_echoed() {
+    let heard = || {
+        let mut cs = mesh(None);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        cs
+    };
+    let later = |second: [NodeId; 3]| {
+        let mut c = Config {
+            id: Some(id(9)),
+            ..Config::default()
+        };
+        for set in [[1, 2, 3], second] {
+            c.sets.push(Fixed::from_slice(&set).unwrap()).unwrap();
+        }
+        c
+    };
+    let mut cs = heard();
+    assert!(cs[0].covered(20 * MS).is_some());
+    cs[0].set_config(later([1, 4, 5]), &[]);
+    assert_eq!(cs[0].covered(20 * MS), None, "4 and 5 echoed nothing");
+
+    let mut cs = heard();
+    for c in &mut cs[1..] {
+        c.set_config(later([1, 2, 3]), &[]);
+    }
+    rounds(&mut cs, 20 * MS + PERIOD, 30 * MS, &[]);
+    assert_eq!(cs[0].covered(30 * MS), None, "both name a later one");
+}
+
+// An engine's series read its place in the set: the lag goes on growing
+// once the evidence is gone, and each mismatch has its reason.
+#[test]
+fn an_engines_series_follow_its_contact() {
+    let registry = mfdk_obs::metrics::Registry::new();
+    let mut series = crate::series::Voter::register(&registry);
+    let mut read = |c: &Contact, now| {
+        series.sample(c, Some(3), now);
+        let page = registry.render();
+        move |name: &str| -> f64 {
+            let line = page.lines().find_map(|l| l.strip_prefix(name));
+            line.unwrap_or_else(|| panic!("no {name}"))
+                .trim()
+                .parse()
+                .unwrap()
+        }
+    };
+    const LAG: &str = "mfdk_replica_fence_lag_seconds ";
+    let mismatch = |of: &dyn Fn(&str) -> f64| {
+        ["key", "version", "config"]
+            .map(|r| of(&format!("mfdk_replica_compat_mismatch{{reason=\"{r}\"}} ")))
+    };
+    let mut cs = mesh(Some(3));
+    assert!(read(&cs[0], 0)(LAG).is_nan());
+    built(&mut cs);
+    cs[1].set_processed(Some(MS), Some(7 * MS));
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    let at = read(&cs[0], 20 * MS);
+    let lag = at(LAG);
+    assert!((0.0..=0.004).contains(&lag), "{lag}");
+    assert_eq!(at("mfdk_command_build_lead_seconds "), 0.007);
+    assert_eq!(at("mfdk_replica_roll_departed "), 0.0);
+    assert_eq!(mismatch(&at), [0.0; 3]);
+    // Nothing echoes from here on.
+    let later = read(&mesh(Some(3))[0], 1020 * MS)(LAG);
+    assert!((later - lag - 1.0).abs() < 1e-9, "{later}");
+
+    cs[1].set_config_hash([9; 32]);
+    let roll = departure(2, Class::Roll);
+    cs[0].note_departure(id(4), roll, true);
+    rounds(&mut cs, 20 * MS + PERIOD, 30 * MS, &[]);
+    let at = read(&cs[0], 30 * MS);
+    assert_eq!(at("mfdk_replica_roll_departed "), 1.0);
+    assert_eq!(mismatch(&at), [0.0, 0.0, 1.0]);
+
+    // Named under another key; then under this engine's, of other versions.
+    let mut named = |at, key, content| {
+        let versions = crate::report::Versions {
+            content,
+            ..Default::default()
+        };
+        let order = vec![1, 2];
+        let named = crate::baseline::Named {
+            order,
+            key,
+            versions,
+        };
+        let _ = cs[0].baselines.push(Order::new(at, &named, false));
+        mismatch(&read(&cs[0], 30 * MS))
+    };
+    assert_eq!(named(1, [5; 32], 0), [1.0, 0.0, 1.0]);
+    assert_eq!(named(2, [0; 32], 7), [0.0, 1.0, 1.0]);
+}

@@ -22,10 +22,11 @@ use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
 use mfdk_obs::{build_info, cgroup};
-use mfdk_replica::exchange::tai_now;
+use mfdk_replica::NodeId;
+use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
-use mfdk_replica::series::{Timeline, Transport};
+use mfdk_replica::series::{Peers, Timeline, Transport, Voter};
 use mfdk_rt::lane::{Fate, Reason, Report};
 use mfdk_rt::latest::{Reader, Writer, latest};
 use mfdk_rt::ring::{Consumer, Producer, ring};
@@ -228,6 +229,7 @@ struct Replica {
     lateness: Vec<Histogram>,
     peer_tls: pki::Watch,
     transport: Transport,
+    peers: Mutex<(Peers, Voter)>,
     /// By outcome.
     resyncs: Vec<(String, Counter)>,
 }
@@ -515,7 +517,8 @@ impl Obs {
             auth: mfdk_api::series::Auth::register(&r),
             streams: mfdk_api::series::Streams::register(&r),
             commands: mfdk_api::series::Commands::register(&r, &commands),
-            timeline: Timeline::register(&r),
+            // No verdict is given on the units of a singleton.
+            timeline: Timeline::register(&r, if replicated { &b.outputs } else { &[] }),
             nmos: (b.descriptor["nmos"]["is04"] == true).then(|| {
                 let is05 = b.descriptor["nmos"]["is05"] == true;
                 crate::nmos::Series::register(&r, is05)
@@ -1016,6 +1019,16 @@ impl Obs {
         }
     }
 
+    /// What the contact exchange measured by now, in a set whose witness
+    /// is `witness`.
+    pub fn contact(&self, exchange: &Exchange, witness: Option<NodeId>) {
+        let Some(r) = &self.replica else { return };
+        let mut of = r.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let (peers, voter) = &mut *of;
+        peers.sample(exchange);
+        exchange.with(|c, now| voter.sample(c, witness, now));
+    }
+
     /// What the replica's `store` holds against its bound.
     pub fn store(&self, store: &mfdk_replica::store::Store) {
         if let Some(r) = &self.replica {
@@ -1457,6 +1470,7 @@ impl Replica {
                 reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
             },
             transport: Transport::register(r, &b.peers),
+            peers: Mutex::new((Peers::register(r, b.peers.clone()), Voter::register(r))),
             resyncs: metrics::closed(metrics::spec(RESYNCS), "outcome")
                 .into_iter()
                 .map(|o| (o.clone(), r.counter(RESYNCS, &[("outcome", &o)])))
@@ -1856,7 +1870,7 @@ mod tests {
             let count_of = |ports, more| series(profile, ports, more, false);
             let base = count_of((0, 0), (2, 1));
             let per_peer = count_of((0, 0), (3, 1)) - base;
-            assert_eq!(per_peer, if profile == "singleton" { 0 } else { 6 });
+            assert_eq!(per_peer, if profile == "singleton" { 0 } else { 9 });
             assert_eq!(count_of((0, 0), (2, 2)) - base, 9, "per command");
             for (histogram, most) in [(false, 26), (true, 45)] {
                 let count = |i, o| series(profile, (i, o), (2, 1), histogram);

@@ -46,7 +46,7 @@ use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{events, log};
 use mfdk_obs::metrics::{Counter, Gauge, OneOf, Registry};
 use mfdk_obs::selfcheck;
-use mfdk_replica::contact::Timing;
+use mfdk_replica::contact::{Contact, Timing};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Kube;
 use mfdk_replica::pki;
@@ -185,6 +185,7 @@ struct Series {
     guard: Gauge,
     log_bytes: Gauge,
     late: Gauge,
+    roll_departed: Gauge,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
     rejoins: Vec<(&'static str, Counter)>,
@@ -242,6 +243,7 @@ impl Series {
             guard: r.gauge("mfdk_clock_guard_seconds", &[]),
             log_bytes: r.gauge("mfdk_witness_log_bytes", &[]),
             late: r.gauge("mfdk_witness_late", &[]),
+            roll_departed: r.gauge("mfdk_replica_roll_departed", &[]),
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             rejoins: (mfdk_replica::rejoin::CAUSES.iter())
@@ -277,6 +279,9 @@ impl Series {
         use openraft::ServerState;
         self.beat.inc();
         self.peers.sample(&w.exchange);
+        let spared = |c: &mut Contact, now| c.roll_departed(|v| v != w.id, now);
+        let departed = w.exchange.with(spared);
+        self.roll_departed.set(f64::from(u8::from(departed)));
         self.lifecycle.set(lifecycle);
         let m = w.raft.metrics().borrow().clone();
         let role = match m.state {

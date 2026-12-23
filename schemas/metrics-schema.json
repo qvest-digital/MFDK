@@ -324,7 +324,7 @@
       "unit": "seconds",
       "help": "p99.99 of how late the contact thread started a report over the last 300 s, NaN until measured",
       "labels": {},
-      "profiles": ["witness"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -334,7 +334,17 @@
       "unit": "seconds",
       "help": "Time since the peer's last report arrived directly, NaN before the first",
       "labels": {"peer": "slot"},
-      "profiles": ["witness"],
+      "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_rtt_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "p99.99 of the round trips of the reports to the peer over their window, what the contact window is computed from; NaN until measured and while the peer is out of contact",
+      "labels": {"peer": "slot"},
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -504,6 +514,46 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_fence_lag_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The clock less the newest instant a majority's echoes cover: a tick that ends later is fenced; it grows without a majority and is NaN before the first",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_verdicts_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Verdicts the leader committed on a unit of the output, as this replica applied them: agree, no engine differs; diverged, a majority outvoted the engines that differ; baseline, of two engines that differ the baseline's content holds; minority, engines differ and the content that holds has no majority of the engines",
+      "labels": {"output": "output", "verdict": ["agree", "diverged", "baseline", "minority"]},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_compat_mismatch",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while something of this replica does not match the set: key, its compatibility key, or version, the versions the key is built under, against the baseline named; config, its configuration against that of a replica it hears",
+      "labels": {"reason": ["key", "version", "config"]},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_roll_departed",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 from the commit of an engine's departure for a roll or an unknown cause until its slot's next incarnation is in the configuration, at most 5 min past its apply point",
+      "labels": {},
+      "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_restarted_empty_timestamp_seconds",
       "type": "gauge",
       "unit": "seconds",
@@ -559,7 +609,7 @@
       "unit": "seconds",
       "help": "The peer's clock less this voter's, NaN while the peer is out of contact",
       "labels": {"peer": "slot"},
-      "profiles": ["witness"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -806,6 +856,16 @@
       "help": "Commands admitted and not applied yet",
       "labels": {},
       "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_command_build_lead_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The lead a command that prepares a warm part gets for it: the slowest engine's p99.99 build time, 0 before one is measured",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
     },

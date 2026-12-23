@@ -2464,6 +2464,9 @@ where
                 });
                 verified = sample.verified;
                 obs.replica(sample);
+                let mut nodes = config.nodes();
+                let witness = nodes.find(|(_, n)| n.slot == mfdk_replica::witness::SLOT);
+                obs.contact(&r.exchange, witness.map(|(id, _)| *id));
                 obs.store(&r.store);
                 obs.membership(configuration.clone());
             }

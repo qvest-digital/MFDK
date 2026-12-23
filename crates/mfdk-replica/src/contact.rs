@@ -4201,4 +4201,57 @@ impl Contact {
             }
         }
     }
+
+    /// The p99.99 of the round trips of this voter's reports to `peer`
+    /// over their window, in ns: what [`Contact::measured_w`] takes the
+    /// largest of. `None` until measured.
+    pub fn round_trip(&self, peer: NodeId) -> Option<u64> {
+        self.peer(peer)?.rtt.p9999()
+    }
+
+    /// The newest instant the evidence of the fence covers at `now`
+    /// ([`Contact::passed`]): in every set of every configuration in force
+    /// a majority, this voter included, echoed a report it sent at or after
+    /// it. `None` without such a majority, or where this voter is no voter.
+    pub fn covered(&self, now: u64) -> Option<u64> {
+        let sent = |v: NodeId| {
+            if v == self.me {
+                return Some(now);
+            }
+            let echo = self.voter_echo(v, 0).filter(|_| !self.names_later(v))?;
+            Some(self.sent(&echo)?.at)
+        };
+        let of_set = |set: &Fixed<NodeId, { crate::report::MEMBERS }>| {
+            let through =
+                |t: &u64| 2 * set.iter().filter(|&&v| sent(v) >= Some(*t)).count() > set.len();
+            let at = set.iter().filter_map(|&v| sent(v)).filter(through).max();
+            at.filter(|_| set.contains(&self.me))
+        };
+        let sets = self.in_force(now, now)?.flat_map(|c| &c.sets);
+        sets.map(of_set).min().flatten()
+    }
+
+    /// Whether the slot of a voter `engine` holds for is spared at `now`: its
+    /// roll or unknown `Departure` committed, the newest configuration still
+    /// names it, and the departure applied less than [`SPARED`] ago.
+    pub fn roll_departed(&self, engine: impl Fn(NodeId) -> bool, now: u64) -> bool {
+        self.departures.iter().any(|(_, d, committed)| {
+            *committed
+                && matches!(d.class, Class::Roll | Class::Unknown)
+                && self.config.contains(d.voter)
+                && engine(d.voter)
+                && now < d.apply_ns.saturating_add(SPARED)
+        })
+    }
+
+    /// Whether the versions this voter's key is built under differ from
+    /// those of the naming in force at `t`; without either they do not.
+    pub fn other_versions(&self, t: u64) -> bool {
+        let named = self.baseline_at(t).map(|o| o.versions);
+        self.own.versions.is_some() && named.is_some() && self.own.versions != named
+    }
 }
+
+/// How long after its apply point a roll's departure explains the missing
+/// engine, in ns: a replacement that takes longer is missed.
+pub const SPARED: u64 = 300_000_000_000;

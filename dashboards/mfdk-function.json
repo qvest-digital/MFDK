@@ -549,6 +549,87 @@
           "legendFormat": "{{port}} late, s"
         }
       ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Fence lag",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 80
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_replica_fence_lag_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Peer round trip and clock offset",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 88
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod, peer) (mfdk_peer_rtt_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} to {{peer}}, s"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod, peer) (mfdk_clock_offset_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} to {{peer}} offset, s"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Unit verdicts and mismatches",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 88
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (output, verdict) (increase(mfdk_replica_verdicts_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "{{output}} {{verdict}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pod, reason) (mfdk_replica_compat_mismatch{namespace=\"$namespace\", release=\"$release\"}) == 1",
+          "legendFormat": "{{pod}} {{reason}} differs"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (pod) (mfdk_replica_roll_departed{namespace=\"$namespace\", release=\"$release\"}) == 1",
+          "legendFormat": "{{pod}} roll departed"
+        }
+      ]
     }
   ]
 }
