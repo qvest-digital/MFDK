@@ -1345,17 +1345,17 @@ fn the_leader_ranks_a_ready_engine_before_one_that_is_not() {
     }
 }
 
-// Engines of two keys, as amid a roll. While the StatefulSet's update
+// Two engines of two keys, as amid a roll, and a witness. While the StatefulSet's update
 // revision is none of theirs the leader keeps the key it named first, and
-// the engines of the other key withhold, each tick for the key alone.
+// the engine of the other key withholds, each tick for the key alone.
 // Once the update revision is the other key's, read through the API, the
-// leader names that key and its engines commit. When the one engine that
+// leader names that key and its engine commits. When the one engine that
 // commits a key departs, the leader names the other key before it leaves,
 // not once the key was gone for 3 s.
 #[test]
 fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine() {
-    let mut set = Set::new(3, false);
-    set.key = |k| [if k == 2 { 2 } else { 1 }; 32];
+    let mut set = Set::new(2, true);
+    set.key = |k| [k as u8 + 1; 32];
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let update = std::sync::Arc::new(std::sync::Mutex::new("tc-0".to_owned()));
     let read = update.clone();
@@ -1365,25 +1365,22 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
             let status = format!(r#""currentRevision":"tc-1","updateRevision":"{r}""#);
             (
                 200,
-                format!(r#"{{"spec":{{"replicas":3}},"status":{{{status}}}}}"#),
+                format!(r#"{{"spec":{{"replicas":2}},"status":{{{status}}}}}"#),
             )
         }
         _ => (404, String::new()),
     };
     let dir = set.path("");
     let (var, _requests) = common::api(&dir, &runtime, answer);
-    let revision = |k: usize| if k == 2 { "tc-2" } else { "tc-1" };
-    let replicas: Vec<Replica> = (0..3)
-        .map(|k| {
-            let more = |n: &str| match n {
-                "MFDK_REVISION" => Some(revision(k as usize).to_owned()),
-                _ => var(n),
-            };
-            set.engine_with(k, [7; 32], tai_now, set.marker.clone(), more)
-                .unwrap()
-        })
-        .collect();
-    formed(&replicas, &set.ids());
+    let revision = |k: usize| ["tc-1", "tc-2"][k];
+    let (replicas, _witness) = with_witness_of(&set, &runtime, |k| {
+        let more = |n: &str| match n {
+            "MFDK_REVISION" => Some(revision(k as usize).to_owned()),
+            _ => var(n),
+        };
+        set.engine_with(k, [7; 32], tai_now, set.marker.clone(), more)
+            .unwrap()
+    });
     let mut lanes = fences(&replicas);
     let named = || {
         let first = replicas[0].exchange.with(|c, now| c.baseline(now))?;
@@ -1418,7 +1415,7 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
         };
         until("no naming", &|_, _| named().is_some());
         let first = named().unwrap();
-        let of = |key: [u8; 32]| (0..3).map(move |k| (set.key)(k) == key);
+        let of = |key: [u8; 32]| (0..2).map(move |k| (set.key)(k) == key);
         let split = |key: [u8; 32], committed: &[bool], alone: &[bool]| {
             of(key).eq(committed.iter().copied()) && of(key).eq(alone.iter().map(|a| !a))
         };
@@ -1426,7 +1423,7 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
             until("the engines never split by key", &|c, a| split(first, c, a));
             assert_eq!(named(), Some(first), "handed over without a target");
         }
-        let other = (0..3).find(|&k| (set.key)(k) != first).unwrap();
+        let other = (0..2).find(|&k| (set.key)(k) != first).unwrap();
         // An input that only `other` failed to read: it could not have
         // committed the tick under any key.
         failed.set(std::array::from_fn(|k| 7 * u64::from(k == other as usize)));
@@ -1439,26 +1436,23 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
         until("no hand-over", &|c, a| {
             named() == Some(to) && split(to, c, a)
         });
-        *update.lock().unwrap() = revision(2).to_owned();
-        let alone = (set.key)(2);
-        until("no hand-over to one engine", &|c, a| {
-            named() == Some(alone) && split(alone, c, a)
+        *update.lock().unwrap() = revision(1).to_owned();
+        let last = (set.key)(1);
+        until("no hand-over to the last engine", &|c, a| {
+            named() == Some(last) && split(last, c, a)
         });
-        // Engine 2, the only one of its key, departs, and the update
-        // revision stays its own. The naming puts one of the others first,
-        // which commits; the other stays in shadow, since `decide` records
-        // no unit it computed there.
-        let mut drain = replicas[2].depart(|_| None, replicas[2].departure);
+        // Engine 1 departs, and the update revision stays its own.
+        let mut drain = replicas[1].depart(|_| None, replicas[1].departure);
         let (mut last, mut gap) = (Instant::now(), Duration::ZERO);
         let deadline = last + STUCK;
         loop {
-            let left = matches!(replicas[2].drain(&mut drain), Step::Leave(_));
+            let left = matches!(replicas[1].drain(&mut drain), Step::Leave(_));
             let committed = turn().0;
             if committed.contains(&true) {
                 gap = gap.max(last.elapsed());
                 last = Instant::now();
             }
-            if left && !committed[2] && committed.contains(&true) {
+            if left && !committed[1] && committed.contains(&true) {
                 break;
             }
             assert!(Instant::now() < deadline, "no engine took over: {gap:?}");
@@ -1608,8 +1602,17 @@ fn with_witness(
     set: &Set,
     runtime: &tokio::runtime::Runtime,
 ) -> (Vec<Replica>, mfdk_replica::witness::Witness) {
+    with_witness_of(set, runtime, |k| set.engine(k, [7; 32]).unwrap())
+}
+
+/// [`with_witness`] with the engine `engine` starts in each slot.
+fn with_witness_of(
+    set: &Set,
+    runtime: &tokio::runtime::Runtime,
+    engine: impl Fn(u32) -> Replica,
+) -> (Vec<Replica>, mfdk_replica::witness::Witness) {
     let mut witness = set.witness(runtime);
-    let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    let replicas: Vec<Replica> = (0..2).map(engine).collect();
     // The witness reports its group on the first turn after the log
     // arrives. The leader needs that report before promoting it.
     let deadline = Instant::now() + STUCK;

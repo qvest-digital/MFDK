@@ -350,10 +350,12 @@ The key the leader names:
 ```mermaid
 flowchart TD
   T{"a ready replica at the roll's target revision, of another key and versions equal or higher?"}
-  T -- "yes: one, or two in a set of five or more" --> N["name its top ready replica"]
+  T -- "yes: two, or one in a set of two engines" --> N["name its top ready replica"]
   T -- no --> D{"the last ready replica of the baseline's key departs, and a ready one of another key stays?"}
   D -- yes --> P["name that key, of the highest versions if several"]
-  D -- no --> K{"a live voter carries the baseline's key and versions?"}
+  D -- no --> B{"the baseline stalled or fell silent, no engine commits, and one of another key could?"}
+  B -- yes --> G["name that key: the output goes back"]
+  B -- no --> K{"a live voter carries the baseline's key and versions?"}
   K -- yes --> S["keep the baseline's key"]
   K -- "no, for 3 s" --> M["name the highest versions live"]
 ```
@@ -362,11 +364,11 @@ Each report carries a digest of the revision its sender's pod runs,
 `MFDK_REVISION`. While the engines' keys differ, the engine that leads
 reads the target, its StatefulSet's `status.updateRevision`, every 0.5 s
 (`replica::follow_target`), and forgets it once the keys agree or it no
-longer leads. The first ready replica of the new key is named as soon as
-it is ready, so a naming of the new key is in force before the last
-old-key replica leaves, whether the versions rose or stayed equal: a
-change of a `key` value, a `depth`, the NMOS projection version or the
-target triple raises none.
+longer leads. The new key is named as soon as two of its replicas are
+ready, or one in a set of two engines, so a naming of the new key is in
+force before the last old-key replica leaves, whether the versions rose
+or stayed equal: a change of a `key` value, the NMOS projection version
+or the target triple raises none.
 
 Without the target, outside a cluster or while the API does not answer
 (`replica.target_unread` in the log), the old key stays until its last
@@ -377,7 +379,7 @@ cause, the output passes to a ready replica of another key, of any
 revision and also of lower versions (`baseline::successor`): amid a
 revert or a second roll, in a drain of the node of the only replica that
 commits, and at the end of a roll back to lower versions. Of several
-keys, one with two ready replicas goes first from five engines on. The
+keys, one with two ready replicas goes first from three engines on. The
 leader stamps that naming first and the `Departure` once its log holds
 it:
 
@@ -396,10 +398,36 @@ S follows from the namings in the log (`Contact::switched`), so a new
 leader grants no earlier than the one that named. With no ready replica
 of another key the departure waits up to 1 s for one that may turn ready
 again ([Departures](departures.md#in-the-runtime)), and not at all
-without one. The output then stops until another key is named: so it
-does after a replica that alone commits is lost without a `Departure`,
-or its drain ends before one applies. The leader names another key once
-no live voter carried the baseline's key and versions for 3 s.
+without one.
+
+### Handing the output back
+
+The key named last can turn out to commit nothing: its replicas learned
+the naming or a command too late, diverged, or are gone without a
+`Departure`. Once the baseline stalled or fell silent and no engine
+commits, the leader names the key of an engine that could
+(`baseline::stand_in`), of any versions: one that stays before one that
+departs, then the key with the most of them. The output misses the ticks
+until that naming applies.
+
+An update of a whole set changes the content once, at one switch point,
+and leaves no gap. A revert after that changes it a second time. If the
+replicas of the update's key commit nothing each time they are named, it
+changes at each try. The output has a gap in these cases, with switch
+points up to 320 ms apart:
+
+| case | gap |
+|---|---|
+| the leader is lost around a naming | up to 1.1 s: 600 ms to the election, 100 ms to the next naming, 80 ms until it applies, 320 ms to the switch point |
+| the only replica that commits crashes | up to 0.62 s: 300 ms until its silence shows, 320 ms to the switch point |
+
+A replica that diverged meanwhile takes the state of the set again by a
+[resync](replication.md#restart-empty), also beside committing engines of
+the other key.
+
+Where no engine of another key could commit, the output stops until one
+can. If no baseline is named and no live voter carried the key in force
+for 3 s, the leader names the highest versions live.
 
 ### Where a key can switch
 
@@ -412,6 +440,34 @@ no live voter carried the baseline's key and versions for 3 s.
   and its [time to leave](departures.md) follows from it. A replicated
   instance with more than 60 s between two switch points
   (`depart::SWITCH_MAX`) is refused [at start](runtime.md).
+
+### One content to a tick
+
+Passing the output between keys adds no way to give a tick two contents,
+in whatever order namings, departures, resyncs and elections come:
+
+- The key of a tick follows from the log alone: the last naming that
+  applies by the outputs' last switch point. Two replicas that hold the
+  same namings find the same key, since rate and block of a domain with
+  an output enter the [config hash](../reference/descriptor.md#digests-and-keys)
+  and place the switch points. The replicas of any other key withhold the
+  tick. So it does not matter which key a leader names, when, or whether
+  the key named before still commits.
+- A replica that lacks a naming holds each tick it could apply to as
+  degraded. It commits none of them as equal to a tick of another key,
+  since the digest of what it lacks holds its own key, and by rank only
+  one of two replicas commits.
+- Each leader has the newest log of a majority, a diverged one and a
+  departing one too, so a hand-over between them drops no naming that
+  committed.
+- A fresh incarnation takes the namings with the leader's snapshot. It
+  commits after a naming that puts it first, or after a unit equal to
+  that of each committing replica of its key.
+- A late command that an engine in contact applied stands, since ticks
+  with it may be committed, unless that engine diverged before the
+  command's apply point and so withheld each of them. An engine that read
+  past the apply point without a command that stands diverges, and
+  withholds.
 
 ### Ready while withholding
 
@@ -506,6 +562,10 @@ otherwise                                -> restamp at the earliest point a deci
 
 A cancel is decided by its target instead, which a late command with a
 pending cancel waits for: see [cancel and locks](commands.md#cancel-and-locks).
+
+A voter that diverged before the command's apply point does not count as
+one that applied it. It withheld every tick that holds the command, and
+the command standing for it would diverge the sound engines that lack it.
 
 A later command is one later in the leader's log that applies after the
 late command's point, at or before the restamp point. Two keys overlap

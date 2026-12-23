@@ -3170,17 +3170,19 @@ mod tests {
         assert_eq!(voter(&l.depart(&Harness, &mut cs[0], &[], 1, now)), 2);
     }
 
-    // The leader hands the output over to engine 2, the first of its key,
-    // which departs before that naming is in the log. Its departure waits:
-    // granted at once, it would leave as the only one to commit.
+    // The leader hands the output over to the key of engines 2 and 3, and 2
+    // departs before that naming is in the log. Its departure waits: its
+    // apply point has to follow the switch point the naming sets.
     #[test]
     fn a_departure_waits_for_the_naming_in_flight() {
         use crate::contact::tests::naming;
         use crate::depart::Class;
         use crate::store::Change;
         let mut cs = three_hashes([7; 32]);
-        cs[1].set_identity([2; 32], Default::default(), [7; 32]);
-        cs[1].set_revision(2);
+        for c in &mut cs[1..] {
+            c.set_identity([2; 32], Default::default(), [7; 32]);
+            c.set_revision(2);
+        }
         for c in &mut cs {
             c.set_ready(true);
             c.follow(Change::Committed(&naming(&[1], 1, NOW, 1)), NOW - 100 * MS);
@@ -3205,7 +3207,8 @@ mod tests {
     // depart as engine 3, the only one that could follow, is not ready. One
     // that may be again in a moment holds the departure up to HOLD, one out
     // of contact up to LAPSE, and one that is not built, which cannot follow
-    // soon, not at all. A request it took back 300 ms before counts no time.
+    // soon, not at all. A request it took back 300 ms before counts no time,
+    // nor does one made in a term this leader led before.
     #[test]
     fn a_departure_waits_a_bounded_time_for_an_engine_that_may_follow() {
         use crate::contact::tests::naming;
@@ -3213,10 +3216,11 @@ mod tests {
         use crate::store::Change;
         let (early, asked) = (NOW + 20 * MS, NOW + 320 * MS);
         let step = 10 * MS;
-        for (what, built, cut, wait) in [
-            ("not ready", true, &[][..], HOLD),
-            ("silent", true, &[3][..], LAPSE),
-            ("not built", false, &[], 0),
+        for (what, built, cut, wait, leads_again) in [
+            ("not ready", true, &[][..], HOLD, false),
+            ("silent", true, &[3][..], LAPSE, false),
+            ("not built", false, &[], 0, false),
+            ("not ready, led again", true, &[], HOLD, true),
         ] {
             let mut cs = three_hashes([7; 32]);
             cs[1].set_identity([2; 32], Default::default(), [7; 32]);
@@ -3233,9 +3237,11 @@ mod tests {
                 let asks = now <= early || now + step > asked;
                 cs[1].depart(asks.then_some(Class::Eviction), false);
                 crate::contact::departures::exchange(&mut cs, now, cut);
+                let leads = built && (now <= early || !leads_again) || now >= asked;
+                let term = 1 + u64::from(leads_again && now >= asked);
                 if (now - NOW).is_multiple_of(step)
-                    && (built || now >= asked)
-                    && !l.depart(&Harness, &mut cs[0], &[], 1, now).is_empty()
+                    && leads
+                    && !l.depart(&Harness, &mut cs[0], &[], term, now).is_empty()
                 {
                     granted = now.checked_sub(asked);
                     break;
@@ -3288,6 +3294,24 @@ mod tests {
             panic!("{entries:?}");
         };
         assert_eq!((d.voter, d.apply_ns), (2, switch));
+        for c in &mut cs {
+            c.follow(Change::Committed(&logged), at);
+        }
+        // Past the switch it applies at its floor, as any other.
+        let late = switch + 100 * MS;
+        for now in (at + 2 * MS..=late).step_by(crate::contact::PERIOD as usize) {
+            for c in &mut cs {
+                c.set_processed(Some(now), None);
+            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
+        }
+        let entries = leader().depart(&Harness, &mut cs[0], &audio, 1, late);
+        assert_eq!(entries.len(), 1);
+        let Body::Departure(d) = &entries[0].body else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(d.apply_ns, entries[0].floor_ns);
+        assert!(d.apply_ns > late);
     }
 
     // Engines that read input 0's flow but report it unreadable: the
