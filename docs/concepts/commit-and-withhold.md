@@ -144,8 +144,9 @@ two contents in them:
   over a bad tick. A peer withdrawn for any cause is in doubt then, but
   one that learns the naming late, or that withdraws only after it
   applied, can commit through beside it on equal digests. So can one that
-  resumes on a unit at the same instant, or that the engine named first
-  does not hear, commit beside it. That lasts until a unit is compared.
+  resumes on a unit at the same instant, that the engine named first does
+  not hear, or whose reports trail the tick, as with ticks of 1 ms, commit
+  beside it. That lasts until a unit is compared.
 
 ## Evidence
 
