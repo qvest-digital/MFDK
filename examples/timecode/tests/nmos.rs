@@ -519,6 +519,38 @@ fn a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(reg: &Reg, name
     reg.steady(&id);
 }
 
+// A roll replaces the engines one at a time, so one of the new revision
+// that is evicted while the other rolls leaves the set running: neither
+// deletes the Node.
+fn an_eviction_during_a_roll_keeps_the_node(reg: &Reg, name: &str) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut set = Set::new(name, 2, true);
+    for b in &mut set.engines {
+        b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
+    }
+    // Engine 0's pod runs the revision before the update, engine 1's the
+    // update revision.
+    set.api(&runtime, "tc-2");
+    set.engines[1].set("MFDK_REVISION", "tc-2");
+    let _witness = set.witness(&runtime);
+    let mut run = Restarting::new(&set);
+    let id = self_id(env(&set.engines[0], "MFDK_NMOS_LISTEN"), || run.tend());
+    within(30, "the Node registered", || {
+        run.tend();
+        registered(reg, &id).is_some()
+    });
+    // An engine started again is back before the case goes on.
+    run.join_and_commit_alike(&[], 0);
+    for (k, class) in [(0, "roll, gated"), (1, "eviction")] {
+        sigterm(&run.engines.0[k].0);
+        let said = &run.engines.0[k].1;
+        wait_for(said, &format!("mfdk: departing: {class}"));
+        run.ended(k, Duration::from_secs(25));
+        present(reg, &id, k as u32);
+    }
+    reg.none_deleted();
+}
+
 /// The first tick that starts at or after the `activation_time` of the
 /// connection document `doc`, at 50 grains a second.
 fn activated(doc: &Value, mxl: &Mxl<'_>) -> u64 {
@@ -1112,6 +1144,12 @@ fn a_set_keeps_its_node_through_a_roll_and_a_kill_with_a_registry() {
 #[ignore = "needs the domain runtime"]
 fn a_two_plus_witness_set_keeps_its_node_with_a_fake_registry() {
     a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(&fake(), "nmos-2w-fake");
+}
+
+#[test]
+#[ignore = "needs the domain runtime"]
+fn an_eviction_during_a_roll_keeps_the_node_with_a_fake_registry() {
+    an_eviction_during_a_roll_keeps_the_node(&fake(), "nmos-evict");
 }
 
 #[test]

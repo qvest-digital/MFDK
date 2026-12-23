@@ -98,7 +98,8 @@ pub enum Class {
     /// Its StatefulSet is at zero replicas, or it or the booking is being
     /// deleted.
     Stop,
-    /// Every other engine voter reports departing, outside a roll.
+    /// Every other engine voter reports departing, none for a roll or a
+    /// resync.
     AllDeparting,
     /// The API did not answer within [`CLASSIFY_BUDGET`].
     Unknown,

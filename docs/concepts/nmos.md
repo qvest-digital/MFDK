@@ -351,7 +351,8 @@ documents.
 An engine that stops leading stops heartbeating without a DELETE.
 When the set stops (`stop` or `all departing`), it attempts a DELETE
 at every current registry after the last step completes. A roll keeps
-the Node registered. A stopped singleton leaves its Node to expire.
+the Node registered, also when an engine already replaced is evicted
+while another rolls. A stopped singleton leaves its Node to expire.
 
 The changed configuration hash requires a
 [fresh set](../guides/upgrade.md#a-running-set).
