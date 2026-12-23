@@ -71,6 +71,7 @@ fn flow(id: String, rate: Rate, essence: Essence) -> FlowDef {
         group_hint: "test:media".into(),
         lateness: Some((48 * MS as i64, 30 * MS as i64)),
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate,
         essence,
     }

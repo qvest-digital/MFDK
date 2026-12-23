@@ -39,12 +39,13 @@ pub enum Essence {
     Data { max_bytes: u32 },
 }
 
-/// The tags of an output's write lateness W, earliest commit E and
-/// content shift per input.
-const LATENESS_TAGS: [&str; 3] = [
+/// The tags of an output's write lateness W, earliest commit E, content
+/// shift per input, and whether its members are merged in order.
+const LATENESS_TAGS: [&str; 4] = [
     "urn:x-mfdk:write-lateness-ns",
     "urn:x-mfdk:earliest-commit-ns",
     "urn:x-mfdk:its-shift",
+    "urn:x-mfdk:ordered-merge",
 ];
 
 /// The definition of a flow a writer creates.
@@ -62,6 +63,9 @@ pub struct FlowDef {
     /// output at index i carries the input's content of index i - d.
     /// Tagged as `<port>=<d>` in byte-wise port order; no tag when empty.
     pub its_shift: Vec<(String, u64)>,
+    /// Whether the flow readers open is merged from the output's members in
+    /// member order, which may hold a grain back for the merge tolerance.
+    pub ordered_merge: bool,
     /// The rate of the flow's indices: grains, fields for interlaced
     /// video, or samples a second.
     pub rate: Rate,
@@ -80,6 +84,7 @@ impl FlowDef {
     ///     group_hint: "gain:out".into(),
     ///     lateness: Some((38_000_000, -10_000_000)),
     ///     its_shift: vec![("mics".into(), 480), ("cue".into(), 0)],
+    ///     ordered_merge: true,
     ///     rate: Rate::new(48000, 1).unwrap(),
     ///     essence: Essence::Audio { channels: 2 },
     /// };
@@ -88,6 +93,7 @@ impl FlowDef {
     /// assert!(json.contains(r#""urn:x-mfdk:write-lateness-ns":["38000000"]"#));
     /// assert!(json.contains(r#""urn:x-mfdk:earliest-commit-ns":["-10000000"]"#));
     /// assert!(json.contains(r#""urn:x-mfdk:its-shift":["cue=0","mics=480"]"#));
+    /// assert!(json.contains(r#""urn:x-mfdk:ordered-merge":["true"]"#));
     /// ```
     ///
     /// The `grain_rate` of interlaced video is the frame rate, half of
@@ -118,6 +124,7 @@ impl FlowDef {
             let shifts: Vec<String> = shifts.iter().map(|(p, d)| format!("{p}={d}")).collect();
             tags[LATENESS_TAGS[2]] = json!(shifts);
         }
+        tags[LATENESS_TAGS[3]] = json!([self.ordered_merge.to_string()]);
         let fields = match &self.essence {
             Essence::Video {
                 media_type,
@@ -183,6 +190,7 @@ impl FlowDef {
 ///     group_hint: "gain:out".into(),
 ///     lateness: Some((38_000_000, -10_000_000)),
 ///     its_shift: vec![],
+///     ordered_merge: false,
 ///     rate: Rate::new(48000, 1).unwrap(),
 ///     essence: Essence::Audio { channels: 2 },
 /// };
@@ -200,10 +208,26 @@ pub fn lateness(def: &str) -> Option<(i64, i64)> {
     Some((tag(LATENESS_TAGS[0])?, tag(LATENESS_TAGS[1])?))
 }
 
+/// Whether the flow of definition `def` may be merged in member order:
+/// always, unless [`FlowDef::ordered_merge`] says it is not.
+///
+/// ```
+/// use mfdk_mxl::flow::ordered_merge;
+/// let def = |tag| format!(r#"{{"tags": {{"urn:x-mfdk:ordered-merge": {tag}}}}}"#);
+/// assert!(!ordered_merge(&def(r#"["false"]"#)));
+/// assert!(ordered_merge(&def(r#"["true"]"#)));
+/// assert!(ordered_merge("{}"), "not a flow of the MFDK");
+/// ```
+pub fn ordered_merge(def: &str) -> bool {
+    let first = |def: Value| def["tags"][LATENESS_TAGS[3]] == json!(["false"]);
+    !serde_json::from_str(def).is_ok_and(first)
+}
+
 /// The top-level fields in which two flow documents differ, in name order.
 /// A document that is not a JSON object differs in every field. The write
-/// lateness, earliest commit and shift tags are left out: they describe
-/// the output's timing, not the flow, so a moved value is the same flow.
+/// lateness, earliest commit, shift and merge tags are left out: they
+/// describe the output's timing, not the flow, so a moved value is the
+/// same flow.
 pub fn differing_fields(ours: &str, theirs: &str) -> Vec<String> {
     let parse = |s: &str| match serde_json::from_str(s) {
         Ok(Value::Object(mut map)) => {
@@ -758,6 +782,7 @@ mod tests {
             group_hint: "f:out".into(),
             lateness: None,
             its_shift: Vec::new(),
+            ordered_merge: false,
             rate,
             essence,
         };
@@ -829,8 +854,8 @@ mod tests {
         assert_eq!(differing_fields(a, "[]"), ["frame_width", "id", "label"]);
     }
 
-    // The write lateness, earliest commit and shift tags describe the
-    // output's timing: a flow whose timing moved is the same flow.
+    // The write lateness, earliest commit, shift and merge tags describe
+    // the output's timing: a flow whose timing moved is the same flow.
     #[test]
     fn the_timing_tags_are_not_part_of_the_definition() {
         let flow = |lateness, shift: u64, group_hint: &str| {
@@ -840,6 +865,7 @@ mod tests {
                 group_hint: group_hint.into(),
                 lateness,
                 its_shift: vec![("in".into(), shift)],
+                ordered_merge: false,
                 rate: rate(50, 1),
                 essence: Essence::Data { max_bytes: 64 },
             }
@@ -849,6 +875,11 @@ mod tests {
         let measured = flow(Some((49_000_000, -1_000_000)), 2, "f:out");
         assert!(differing_fields(&ours, &measured).is_empty());
         assert!(differing_fields(&ours, &flow(None, 0, "f:out")).is_empty());
+        let mut merged: Value = serde_json::from_str(&ours).unwrap();
+        merged["tags"]["urn:x-mfdk:ordered-merge"] = json!(["true"]);
+        let merged = merged.to_string();
+        assert!(ordered_merge(&merged));
+        assert!(differing_fields(&ours, &merged).is_empty());
         assert_eq!(differing_fields(&ours, &flow(None, 0, "g:out")), ["tags"]);
     }
 
@@ -872,6 +903,7 @@ mod tests {
                 group_hint: format!("{label}:out"),
                 lateness,
                 its_shift: Vec::new(),
+                ordered_merge: false,
                 rate: rate(50, 1),
                 essence: video(width),
             }

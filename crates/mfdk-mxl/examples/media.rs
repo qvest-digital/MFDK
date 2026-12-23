@@ -111,6 +111,7 @@ fn source(domain: &Domain<'_>, clock: &Mxl<'_>, rate: Rate, step: u64, video: bo
         group_hint: "media:source".into(),
         lateness: Some((10_000_000, 0)),
         its_shift: vec![],
+        ordered_merge: false,
         rate,
         essence: if video {
             Essence::Video {

@@ -812,6 +812,7 @@ mod tests {
                 group_hint: format!("test:{name}"),
                 lateness: None,
                 its_shift: Vec::new(),
+                ordered_merge: false,
                 rate,
                 essence,
             },

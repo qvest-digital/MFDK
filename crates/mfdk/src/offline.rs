@@ -176,6 +176,7 @@ fn flow(essence: Essence, rate: Rate) -> String {
         group_hint: String::new(),
         lateness: None,
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate,
         essence,
     };

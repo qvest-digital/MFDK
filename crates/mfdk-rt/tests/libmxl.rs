@@ -125,6 +125,7 @@ fn video(id: String, width: u32, height: u32) -> FlowDef {
         group_hint: "test:video".into(),
         lateness: Some((48 * MS as i64, 30 * MS as i64)),
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate: rate(),
         essence: Essence::Video {
             media_type: "video/v210".into(),
@@ -2254,6 +2255,7 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
         group_hint: "test:audio".into(),
         lateness: Some((48 * MS as i64, 30 * MS as i64)),
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate,
         essence: Essence::Audio { channels: 1 },
     };
@@ -2405,6 +2407,7 @@ fn audio_output() -> OutputSpec {
             group_hint: "test:audio".into(),
             lateness: Some((48 * MS as i64, 30 * MS as i64)),
             its_shift: Vec::new(),
+            ordered_merge: false,
             rate: Rate::new(48000, 1).unwrap(),
             essence: Essence::Audio { channels: 1 },
         },

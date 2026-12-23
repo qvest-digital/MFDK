@@ -535,6 +535,7 @@ mod tests {
             group_hint: "test:in".into(),
             lateness: None,
             its_shift: Vec::new(),
+            ordered_merge: false,
             rate,
             essence,
         }

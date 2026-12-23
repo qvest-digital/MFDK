@@ -92,6 +92,7 @@ impl Sources {
                         group_hint: format!("source:{port}"),
                         lateness: None,
                         its_shift: Vec::new(),
+                        ordered_merge: false,
                         rate: rate(),
                         essence: Essence::Audio { channels: 1 },
                     };
@@ -217,6 +218,11 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
          identity=\"L3\",preference=\"\"}}"
     );
     assert_eq!(read(&info), 1.0);
+    // Nothing merges a singleton's flow, though this output's would be
+    // merged in order.
+    let def = b.dir.join(format!("mxl/{FLOW}.mxl-flow/flow_def.json"));
+    let def = std::fs::read_to_string(def).unwrap();
+    assert!(!mfdk_mxl::flow::ordered_merge(&def), "{def}");
 
     // An input connected to another flow names that one alone.
     let ((port, was, _), (_, now, _)) = (MEMBERS[1], MEMBERS[0]);

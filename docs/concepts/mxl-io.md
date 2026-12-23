@@ -323,9 +323,10 @@ channel count. The output's timing record is in its tags:
 | `urn:x-mfdk:write-lateness-ns` | `["<W>"]`: the starting W plus the raise allowance ([scheduler](scheduler.md)), in ns |
 | `urn:x-mfdk:earliest-commit-ns` | `["<E>"]`: the starting E, in ns |
 | `urn:x-mfdk:its-shift` | one `"<input port>=<d>"` per input, in byte-wise port order, d the input's content offset in its own index units; absent with no input |
+| `urn:x-mfdk:ordered-merge` | `["true"]` where the members of a replicated output are merged in member order, `["false"]` where the first to arrive is taken, or for a singleton, which nothing merges |
 
 W and E are decimal integer strings, `-` marking a negative one. A
-writer that finds its flow existing leaves all three out of the
+writer that finds its flow existing leaves all four out of the
 comparison, so a flow that differs only in them is taken over. A flow
 taken over keeps the definition it was created from, the other
 writer's W and E included, for as long as it exists.

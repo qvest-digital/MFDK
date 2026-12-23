@@ -355,6 +355,7 @@ mod tests {
             group_hint: "program:Video".into(),
             lateness: Some((20_000_000, 10_000_000)),
             its_shift: Vec::new(),
+            ordered_merge: false,
             rate: Rate::new(50, 1).unwrap(),
             essence: Essence::Video {
                 media_type: "video/v210".into(),

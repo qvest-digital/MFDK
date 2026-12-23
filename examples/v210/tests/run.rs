@@ -76,6 +76,7 @@ fn source(id: &str) -> FlowDef {
         group_hint: format!("source:{id}"),
         lateness: None,
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate: rate(),
         essence: Essence::Video {
             media_type: "video/v210".into(),

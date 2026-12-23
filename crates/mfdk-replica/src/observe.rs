@@ -750,13 +750,15 @@ pub struct Built {
     pub flows: Vec<Flow>,
 }
 
-/// Whether the flow definitions `a` and `b` name two flow ids.
-fn other_id(a: &str, b: &str) -> bool {
-    let id = |def| {
+/// Whether the flow definitions `a` and `b` of one digest differ in what
+/// that digest leaves out and a reader's timing depends on: the flow id, or
+/// the tags, which carry the write lateness and how members are merged.
+pub(crate) fn retimed(a: &str, b: &str) -> bool {
+    let read = |def| {
         let def: Option<serde_json::Value> = serde_json::from_str(def).ok();
-        def.and_then(|d| d["id"].as_str().map(str::to_owned))
+        def.map(|d| (d["id"].clone(), d["tags"].clone()))
     };
-    a != b && id(a) != id(b)
+    a != b && read(a) != read(b)
 }
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
@@ -1030,7 +1032,8 @@ impl Observed {
     ///   leader's definition of an input when its own flow has the digest
     ///   asked for; without it the entry carries the digest alone. A flow
     ///   of the same digest is entered again when `own` gives one of
-    ///   another id than the one in force, whose write lateness can differ,
+    ///   another id or other tags than the one in force, as its write
+    ///   lateness or its merge can differ and the margin floor with them,
     ///   or the one in force has none: a replica that starts while the
     ///   input is closed has the fill from the entry alone.
     ///
@@ -1078,7 +1081,7 @@ impl Observed {
                 last.is_none_or(|f| {
                     f.digest != *d
                         || own(input, *d).is_some_and(|new| {
-                            (f.definition.as_deref()).is_none_or(|old| other_id(old, &new))
+                            (f.definition.as_deref()).is_none_or(|old| retimed(old, &new))
                         })
                 })
             };
@@ -1970,10 +1973,10 @@ mod tests {
     }
 
     // A flow of the digest in force is entered again once the leader reads
-    // one of another id, as its write lateness can differ, and not for a
-    // definition that differs in anything else.
+    // one of another id or other tags, as its timing can differ, and not for
+    // a definition that differs in anything else.
     #[test]
-    fn a_flow_of_the_same_digest_and_another_id_is_entered_again() {
+    fn a_flow_of_the_same_digest_and_another_timing_is_entered_again() {
         let records = [(1, record(1, 140 * MS, 7))];
         let mut o = Observed::default();
         o.apply(&history(1, 140 * MS));
@@ -1982,6 +1985,8 @@ mod tests {
         assert_eq!(entries(r#"{"id": "a", "label": "x"}"#), []);
         let b = r#"{"id": "b"}"#;
         assert_eq!(entries(b), [flow(1, 7, Some(b), 9)]);
+        let tagged = r#"{"id": "a", "tags": {"t": ["1"]}}"#;
+        assert_eq!(entries(tagged), [flow(1, 7, Some(tagged), 9)]);
     }
 
     // Three engines counted: input 1's flow 7 is read by two, a majority,

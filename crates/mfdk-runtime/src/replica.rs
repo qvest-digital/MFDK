@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mfdk_mxl::flow::lateness;
+use mfdk_mxl::flow::{lateness, ordered_merge};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
 use mfdk_replica::baseline::{PAGE, Splice};
@@ -136,13 +136,13 @@ pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing
 /// The margin input `spec` requires reading a committed flow of
 /// definition `def`. Where the definition carries the upstream's write
 /// lateness W_U, the floor is `W_U + 2g + J_w + 2 ms + Tol` at the clock
-/// guard `g`. The definition does not say whether the upstream merges
-/// ordered, so the floor counts the tolerance an ordered merge has at
-/// the default skew budget, `Tol = max(skew / 2, 2 ms)`, 20 ms. The
-/// mirror and merge publish latencies are the upstream's to cover in
-/// the raise allowance its W carries. Otherwise it is the
-/// declared or booked floor, else the default. Either is less the input's
-/// content offset. A continuous input is read at its flow's rate, so
+/// guard `g`. Tol is the tolerance an ordered merge has at the default
+/// skew budget, `max(skew / 2, 2 ms)`, 20 ms, and 0 only where the
+/// definition says the upstream is not merged in order. The mirror and
+/// merge publish latencies are the upstream's to cover in the raise
+/// allowance its W carries. Otherwise it is the declared or booked floor,
+/// else the default. Either is less the input's content offset. A
+/// continuous input is read at its flow's rate, so
 /// without a definition it requires none; the set's starting margin
 /// counts it where its flow was there.
 pub fn input_floor(
@@ -162,7 +162,9 @@ pub fn input_floor(
         Some((w, _)) => {
             let upstream = Upstream {
                 w,
-                ordered_tolerance: Some((SKEW / 2).max(2 * MS)),
+                ordered_tolerance: def
+                    .is_some_and(ordered_merge)
+                    .then_some((SKEW / 2).max(2 * MS)),
                 ..Upstream::default()
             };
             let m = margin_floor(&upstream, g, J_W).unwrap_or(u64::MAX);
@@ -3025,6 +3027,7 @@ mod tests {
                 group_hint: "up:out".into(),
                 lateness,
                 its_shift: vec![],
+                ordered_merge: true,
                 rate,
                 essence,
             }
@@ -3095,6 +3098,71 @@ mod tests {
         let floor = |def| input_floor(&mic, def, (r50, 960), G_NS);
         assert_eq!(floor(Some(&audio)), tagged(54_200_000));
         assert_eq!(floor(None), Floor::default());
+        // The flow says how it is merged: 20 ms less unless in order.
+        let merged = |tag: serde_json::Value| {
+            let mut def: serde_json::Value = serde_json::from_str(&audio).unwrap();
+            def["tags"]["urn:x-mfdk:ordered-merge"] = tag;
+            input_floor(&mic, Some(&def.to_string()), (r50, 960), G_NS)
+        };
+        assert_eq!(merged(json!(["false"])), tagged(34_200_000));
+        assert_eq!(merged(json!(["true"])), tagged(54_200_000));
+    }
+
+    // An output that goes from a singleton to a replicated one keeps its
+    // flow id and media, so its digest: the leader enters its flow again all
+    // the same, once, and the margin floor follows, up at once and down when
+    // it is a singleton's again.
+    #[test]
+    fn a_flow_whose_merge_changes_moves_the_floor() {
+        use mfdk_mxl::flow::{Essence, FlowDef, Format, digest};
+        use mfdk_replica::observe::Observed;
+        let rate = Rate::new(50, 1).unwrap();
+        let def = |ordered_merge| {
+            FlowDef {
+                id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                label: "up".into(),
+                group_hint: "up:out".into(),
+                lateness: Some((30 * MS as i64, 0)),
+                its_shift: vec![],
+                ordered_merge,
+                rate,
+                essence: Essence::Data { max_bytes: 64 },
+            }
+            .to_json()
+        };
+        let spec = InputSpec {
+            name: "in".into(),
+            flow: "flow".into(),
+            format: Format::Data,
+            events: false,
+            rate,
+            offset: 0,
+            floor: None,
+            fill: mfdk_describe::describe::Fill::Repeat,
+            constant: vec![],
+            channels: 1,
+            frame: None,
+        };
+        let mut observed = Observed::default();
+        let steps = [(false, 44_200_000), (true, 64_200_000), (false, 44_200_000)];
+        for (at, (ordered, m)) in (1..).zip(steps) {
+            let own = def(ordered);
+            let record = mfdk_replica::report::InputRecord {
+                input: 0,
+                history_ns: 0,
+                flow: digest(&own),
+            };
+            let entries = |o: &Observed, at| {
+                let own = |_, d| (d == digest(&own)).then(|| own.clone());
+                o.input_entries(&[(1, record)], 1, own, at)
+            };
+            for body in entries(&observed, at) {
+                observed.apply(&body);
+            }
+            assert_eq!(entries(&observed, at), []);
+            let floor = |_, def: Option<&str>| input_floor(&spec, def, (rate, 1), G_NS);
+            assert_eq!(observed.floors(at, floor).tagged, m, "{ordered}");
+        }
     }
 
     // A turn waits at most one TURN for all its writes together: a second

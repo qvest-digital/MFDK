@@ -30,7 +30,7 @@ use crate::entry::{
     Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, IS05, IS12, Late,
     Stamp, Verdict, Void, When,
 };
-use crate::observe::{ClockJudge, Liveness, Observed};
+use crate::observe::{ClockJudge, Liveness, Observed, retimed};
 use crate::stamp::Lead;
 use crate::timeline::{Commands, Slot};
 
@@ -846,7 +846,8 @@ impl Leader {
     /// ([`Observed::input_entries`]), `own` giving this replica's
     /// definition of an input's flow of a digest. The flow of an input in
     /// `followed`, which an output takes its geometry from, is entered
-    /// only with its definition, and not again while it waits to apply.
+    /// only with its definition, and not again while it waits to apply
+    /// unless its flow id or tags changed.
     /// While no build is recorded ([`Observed::built`]) or the recorded
     /// one applies after the floor, it is stamped past the floor by the
     /// lead of the building flow's latest stamp, so that it applies after
@@ -923,16 +924,20 @@ impl Leader {
                 ..
             } if followed.contains(&input) => {
                 let schedule = observed.flow.get(&input);
-                let entered = schedule.and_then(|s| s.last()).map(|(_, f)| f.digest);
+                let entered = schedule.and_then(|s| s.last()).map(|(_, f)| f);
                 // Refused while the lane is unbuilt, the flow goes in without
                 // its definition: it is the input's flow, and the build waits
                 // for one that passes.
                 let def = definition?;
+                let again = entered.is_some_and(|f| {
+                    let old = f.definition.as_deref();
+                    f.digest == digest && !old.is_some_and(|old| retimed(old, &def))
+                });
                 if building && !settled {
                     return None;
                 }
                 let definition = (!unbuilt || passes(input, digest, &def)).then_some(def);
-                (entered != Some(digest)).then(|| {
+                (!again).then(|| {
                     let apply_ns = match latest {
                         _ if !building => warm.apply_at,
                         Some(at) => armed.max(self.lead.after(math, at)),
@@ -3244,7 +3249,8 @@ mod tests {
     }
 
     // Once the lane is built, a followed input's flow is stamped warm, a
-    // build lead after its floor, with no term's commit awaited.
+    // build lead after its floor, with no term's commit awaited. The same
+    // flow with another timing in its tags is entered once more.
     #[test]
     fn a_followed_inputs_flow_is_entered_warm_once_built() {
         use crate::observe::Observed;
@@ -3271,7 +3277,8 @@ mod tests {
         let period = crate::contact::PERIOD as usize;
         for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
             crate::contact::departures::exchange(&mut cs, now, &[]);
-            let own = |_, _| Some("def".to_string());
+            let retagged = now >= NOW + 150 * MS;
+            let own = |_, _| Some(format!(r#"{{"tags": {retagged}}}"#));
             for e in l.inputs(
                 &Harness,
                 &mut cs[0],
@@ -3287,17 +3294,17 @@ mod tests {
                 }
             }
         }
-        let [flow] = &entered[..] else {
-            panic!("{entered:?}");
-        };
-        let Body::InputFlow { apply_ns, .. } = flow.body else {
-            unreachable!()
-        };
-        let floor = flow.floor_ns;
-        assert!(
-            (floor + 30 * MS..floor + W_ARM_NS).contains(&apply_ns),
-            "{apply_ns}"
-        );
+        assert_eq!(entered.len(), 2, "{entered:?}");
+        for flow in entered {
+            let Body::InputFlow { apply_ns, .. } = flow.body else {
+                unreachable!()
+            };
+            let floor = flow.floor_ns;
+            assert!(
+                (floor + 30 * MS..floor + W_ARM_NS).contains(&apply_ns),
+                "{apply_ns}"
+            );
+        }
     }
 
     #[test]
