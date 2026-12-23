@@ -4,7 +4,7 @@
 //! included.
 
 use mfdk_replica::depart::Class;
-use mfdk_sim::{Case, Depart, Outcome, run};
+use mfdk_sim::{Case, Depart, MS, Outcome, run};
 
 fn safe(case: &Case) -> Outcome {
     let o = run(case);
@@ -43,6 +43,7 @@ fn a_rolled_follower_writes_until_its_apply_point_and_the_others_carry_on() {
 fn a_departing_leader_hands_over_by_silence_and_departs_under_the_next() {
     for seed in 0..4 {
         let mut case = Case::new(seed);
+        case.offsets = vec![0, 2 * MS as i64, -2 * MS as i64];
         case.departs = vec![depart(0, 500, Class::Eviction)];
         let o = safe(&case);
         assert_eq!(o.elections, 1, "seed {seed}: {o:?}");
@@ -113,16 +114,17 @@ fn a_roll_of_every_voter_departs_one_at_a_time_and_the_state_survives() {
     }
 }
 
-// At 2 + W an engine and the witness roll at once: the witness passes the
-// gate first, and the engine once the witness's replacement joined. The
+// At 2 + W the witness and an engine roll at once, the witness heard first: it
+// passes the gate first, and the engine once the witness's replacement joined. The
 // leader commits every tick throughout.
 #[test]
 fn at_2_plus_w_the_witness_rolls_first_and_the_engine_after_its_replacement() {
     for seed in 0..4 {
         let mut case = Case::new(seed);
         case.witness = true;
+        case.offsets = vec![0; 5];
         case.replace_ms = Some(200);
-        case.departs = vec![depart(1, 500, Class::Roll), depart(2, 500, Class::Roll)];
+        case.departs = vec![depart(1, 510, Class::Roll), depart(2, 500, Class::Roll)];
         let o = safe(&case);
         let witness = o.departed_ms[2].expect("the witness departed");
         let engine = o.departed_ms[1].expect("the engine departed");

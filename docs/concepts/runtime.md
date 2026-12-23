@@ -523,10 +523,17 @@ deleted and created again under a live release, or a replaced pod,
 finds the marker of its UID.
 
 The store keeps a restart record beside the Raft records: the
-incarnation, the highest epoch heard, and whether it held a group
-epoch. A restart record that cannot be decoded ends the start with
-exit 78. A store left with records but no restart record, by an exit in the
-middle of an emptying, is emptied as the start draws its incarnation.
+incarnation, the highest epoch heard, whether it held a group epoch, and
+the number of its newest process. Each start raises that number before
+its first report. It first takes an exclusive lock on the store, held
+until the process ends and released by the kernel if it dies: a second
+process on the same node ends with exit 78. The replica assumes that no
+other process uses the store: a network file system may keep the lock on
+each node apart, and a copy of the store has a lock of its own, so
+neither is detected. A restart record that cannot be decoded ends the
+start with exit 78. A store left with records but no restart record, by
+an exit in the middle of an emptying, is emptied as the start draws its
+incarnation.
 
 An `unbounded` joiner withholds ticks while its state is unbuilt.
 It takes a donor's signal state, replays ticks and hands the state to

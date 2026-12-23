@@ -277,6 +277,29 @@ fn written(run: &mut Restarting<'_>, dir: &Path, index: u64) {
     }
 }
 
+/// The log of engine `k`, which runs and holds its store: read from a copy.
+/// None while the engine writes it.
+fn log_of(set: &Set, k: usize) -> Vec<openraft::Entry<mfdk_replica::TypeConfig>> {
+    let copy = set.dir.join(format!("{k}.copy"));
+    let _ = fs::remove_dir_all(&copy);
+    fs::create_dir(&copy).unwrap();
+    let copied = fs::read_dir(set.dir.join(k.to_string())).and_then(|files| {
+        files.into_iter().try_for_each(|f| {
+            let f = f?;
+            fs::copy(f.path(), copy.join(f.file_name())).map(drop)
+        })
+    });
+    let store = copied.map_err(mfdk_replica::Error::from);
+    let Ok(mut store) = store.and_then(|()| Store::open(&copy, store_bound(1 << 20))) else {
+        return Vec::new();
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(store.try_get_log_entries(0..))
+        .unwrap_or_default()
+}
+
 /// Every unit verdict in the log of engine `k` that names a replica: the
 /// unit, the replicas named and the leader's stamp E, TAI ns.
 /// Read once the engine ended.
@@ -1264,35 +1287,27 @@ fn a_flow_entered_while_lanes_build_meets_the_started_lanes() {
 /// The apply points of the last restamp and of the second input flow in
 /// engine `k`'s log, once it holds both.
 fn entered(set: &Set, k: usize) -> (u64, u64) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
     let deadline = Instant::now() + STUCK;
     loop {
         assert!(
             Instant::now() < deadline,
             "engine {k}: no second input flow"
         );
-        // The engine may be writing its log: a read that fails is retried.
-        if let Ok(mut store) = Store::open(&set.dir.join(k.to_string()), store_bound(1 << 20)) {
-            let log = runtime
-                .block_on(store.try_get_log_entries(0..))
-                .unwrap_or_default();
-            let bodies = log.iter().filter_map(|e| match &e.payload {
-                EntryPayload::Normal(body) => Entry::decode(body).ok().map(|e| e.body),
-                _ => None,
-            });
-            let (mut restamp, mut flows) = (None, Vec::new());
-            for body in bodies {
-                match body {
-                    Body::Decide { .. } => restamp = body.apply_min().or(restamp),
-                    Body::InputFlow { apply_ns, .. } => flows.push(apply_ns),
-                    _ => {}
-                }
+        let log = log_of(set, k);
+        let bodies = log.iter().filter_map(|e| match &e.payload {
+            EntryPayload::Normal(body) => Entry::decode(body).ok().map(|e| e.body),
+            _ => None,
+        });
+        let (mut restamp, mut flows) = (None, Vec::new());
+        for body in bodies {
+            match body {
+                Body::Decide { .. } => restamp = body.apply_min().or(restamp),
+                Body::InputFlow { apply_ns, .. } => flows.push(apply_ns),
+                _ => {}
             }
-            if let (Some(restamp), Some(&flow)) = (restamp, flows.get(1)) {
-                return (restamp, flow);
-            }
+        }
+        if let (Some(restamp), Some(&flow)) = (restamp, flows.get(1)) {
+            return (restamp, flow);
         }
         thread::sleep(Duration::from_millis(50));
     }

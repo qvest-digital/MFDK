@@ -46,6 +46,55 @@ fn a_silence_stated_before_a_clock_step_back_voids_every_later_echo() {
     n.committed(&[1]);
 }
 
+/// 3 drops X and takes it in again `after` ns later.
+fn readded(c: &mut Contact, now: u64, after: u64) {
+    c.set_config(config(&[&[2, 3]]), &[]);
+    for t in (now..now + after).step_by(PERIOD as usize) {
+        c.period(t, |_, _| {});
+    }
+    c.set_config(config(&[C3]), &[]);
+}
+
+// Witness 3 echoed a report X sent past the fence point, on which X commits.
+// It drops its entry of X and makes a new one, which has heard nothing: it
+// states no silence of X that would let 2 commit through.
+#[test]
+fn an_entry_made_again_keeps_how_long_the_voter_was_heard() {
+    let mut n = Net::new(3, C3, 0);
+    n.cs[2].own.role = Role::Witness;
+    let drop = |n: &mut Net, ms: i64, t| {
+        if ms == 12 {
+            readded(&mut n.cs[2], t, 0);
+        }
+    };
+    let cut = |a: usize, b: usize, ms| a == 0 && (b == 1 && ms >= -24 || b == 2 && ms >= 10);
+    n.run(drop, cut, |_| 0);
+    n.committed(&[0]);
+}
+
+// What 3 told of X outlives the entry: for X alone at first, so that the
+// others' echoes still count, then for every voter.
+#[test]
+fn what_was_told_of_a_dropped_voter_counts_for_the_others_only_later() {
+    let told = |after| {
+        let mut n = Net::new(3, C3, 0);
+        n.run(|_, _, _| {}, |from, _, ms| from == 0 && ms >= 10, |_| 60);
+        let now = E + 60 * MS;
+        let c = &mut n.cs[2];
+        let x = c.peer(1).unwrap();
+        let (heard, silent) = (x.heard_through, x.silent_at);
+        assert!(heard == E + 8 * MS && silent == E + 58 * MS);
+        readded(c, now, after);
+        let x = c.peer(1).unwrap();
+        let floor = c.told_floor().unwrap();
+        let said = (x.heard_through.max(floor), x.silent_at.max(floor));
+        assert!(said >= (heard, silent), "{said:?}");
+        floor < E
+    };
+    assert!(told(0) && told(1_900 * MS));
+    assert!(!told(2_100 * MS));
+}
+
 // X's clock runs 900 ms ahead. 3 echoes the last report X sends on it,
 // which never reaches 2, and X's clock steps back. 3 restarts and forgets
 // the report. The tick ends 808 ms later: on X's clock before the step the
@@ -73,7 +122,7 @@ fn an_echo_of_a_report_sent_before_a_clock_step_passes_no_fence() {
                 10 => n.down[2] = true,
                 400 => {
                     n.down[2] = false;
-                    n.cs[2] = Contact::new(3, role, T);
+                    n.cs[2] = restarted(&n.cs[2]);
                     n.cs[2].set_config(config(&[C3]), &[]);
                 }
                 _ => {}
@@ -117,9 +166,9 @@ fn an_echo_of_an_earlier_process_passes_no_fence() {
         n.off[0] = 900 * MS as i64;
         let fast = n.clock(0, t0 - MS);
         n.cs[0].clock_step(fast);
-        let restart = |n: &mut Net, i: usize, role| {
+        let restart = |n: &mut Net, i: usize| {
             n.down[i] = false;
-            n.cs[i] = Contact::new(i as u64 + 1, role, T);
+            n.cs[i] = restarted(&n.cs[i]);
             let config = n.cs[1].config.clone();
             n.cs[i].set_config(config, &[]);
         };
@@ -130,10 +179,10 @@ fn an_echo_of_an_earlier_process_passes_no_fence() {
                 6 => n.down[0] = true,
                 300 => {
                     n.off[0] = 0;
-                    restart(&mut n, 0, Role::Engine);
+                    restart(&mut n, 0);
                 }
                 350 => n.down[2] = true,
-                600 => restart(&mut n, 2, role),
+                600 => restart(&mut n, 2),
                 _ => {}
             }
             n.round(t, |from, to| match (from, to) {
@@ -156,39 +205,28 @@ fn an_echo_of_an_earlier_process_passes_no_fence() {
     }
 }
 
-// Whether an echo came before the report it names was sent is judged by the
-// order of the two, not by the clock: it may read the same at both, or step
-// back in between.
+// 2 echoes a report X sent past the fence point, on which X commits. Then 2
+// restarts and never hears X again, and the witness never got that report.
+// 2 does not know what its earlier process echoed, so its own view of X's
+// silence counts for no tick whose fence point lies before its told floor.
 #[test]
-fn an_echo_that_came_before_its_report_was_sent_never_counts() {
-    for back in [0, 100 * MS] {
-        for before in [true, false] {
-            let mut cs = mesh(2);
-            cs[0].period(START, |_, _| {});
-            let seq = cs[0].seq + 1;
-            let mut report = None;
-            cs[1].period(START, |_, r| report = Some(r.clone()));
-            let mut report = report.unwrap();
-            report.echo = Some(Echo {
-                seq,
-                received_at: START,
-                silent_at: None,
-            });
-            let sent = START + MS - back;
-            if before {
-                cs[0].fold(&report, START + MS, START + MS);
-            }
-            if back > 0 {
-                cs[0].clock_step(sent);
-            }
-            cs[0].period(sent, |_, _| {});
-            assert_eq!(cs[0].seq, seq);
-            if !before {
-                cs[0].fold(&report, sent, sent);
-            }
-            assert_eq!(cs[0].voter_echo(2, 0).is_some(), !before, "{back}");
+fn a_restarted_voter_counts_no_silence_its_earlier_process_may_have_echoed() {
+    let mut n = Net::new(3, C3, 0);
+    n.cs[2].own.role = Role::Witness;
+    let restart = |n: &mut Net, ms: i64, _| {
+        if ms == -4 {
+            let config = n.cs[0].config.clone();
+            n.cs[1] = restarted(&n.cs[1]);
+            n.cs[1].set_config(config, &[]);
         }
-    }
+    };
+    let cut = |a: usize, b: usize, ms| match (a, b) {
+        (0, 2) => ms >= -10,
+        (0, 1) | (1, 0) => ms >= -4,
+        _ => false,
+    };
+    n.run(restart, cut, |_| 0);
+    n.committed(&[0]);
 }
 
 /// What happens to a voter between a silence it stated and a report of the
@@ -240,7 +278,7 @@ fn a_silence_once_stated_voids_every_later_echo() {
         match between {
             Between::Nothing => {}
             Between::Restart => {
-                cs[2] = Contact::new(3, Role::Engine, T);
+                cs[2] = restarted(&cs[2]);
                 cs[2].set_config(config(&[C3]), &[]);
             }
             Between::ClockBack => {
@@ -252,16 +290,15 @@ fn a_silence_once_stated_voids_every_later_echo() {
                 assert!(!cs[2].silent(1, now));
             }
             Between::Readded => {
-                cs[2].set_config(config(&[&[2, 3]]), &[]);
-                cs[2].set_config(config(&[C3]), &[]);
+                readded(&mut cs[2], now, 0);
             }
         }
         cs[2].fold(&under_way.unwrap(), now, now);
         let mut echo = None;
-        cs[2].period(now + MS / 2, |to, r| {
+        cs[2].period(now, |to, r| {
             echo = (to == 1).then(|| r.clone()).or(echo.take())
         });
-        let t = LAST.due + 2 * MS;
+        let t = LAST.due + 3 * PERIOD;
         cs[0].fold(&echo.unwrap(), t, t);
         let passed = cs[0].passed(LAST.start, LAST.end, LAST.due, t);
         assert!(!passed, "{between:?}");
@@ -304,7 +341,7 @@ fn undecided(old: Timing, new: Timing, late: u64, told: bool, lost: impl Fn(i64)
         }
         // Up to the change alone: X keeps it unresolved.
         for c in &mut n.cs {
-            c.forget_through(t.saturating_sub(20 * MS), t);
+            c.forget_through(t.saturating_sub(20 * MS));
         }
     }
     assert_eq!((n.cs[0].timing(end), n.cs[1].timing(end)), (old, new));
@@ -514,7 +551,7 @@ fn a_status_from_before_the_fence_point_is_no_evidence() {
             let config = n.cs[1].config.clone();
             n.off[0] = 0;
             n.done[0] = None;
-            n.cs[0] = Contact::new(1, Role::Engine, T);
+            n.cs[0] = restarted(&n.cs[0]);
             n.cs[0].set_config(config, &[]);
         }
     };
@@ -524,4 +561,92 @@ fn a_status_from_before_the_fence_point_is_no_evidence() {
     };
     n.run(&mut restart, cut, |i| if i == 0 { -100 } else { 0 });
     n.committed(&[0]);
+}
+
+// X's clock runs 900 ms ahead, steps back, and X restarts. V, which hears
+// nothing of the new process, still echoes the newest report of the one
+// before as X sends the report of the same number past the fence point: that
+// echo shows nothing of X's new reports, and 2 commits on X's silence.
+#[test]
+fn an_echo_of_the_same_number_of_an_earlier_process_passes_no_fence() {
+    for role in [Role::Engine, Role::Witness] {
+        let mut n = Net::new(3, C3, 0);
+        n.cs[2].own.role = role;
+        let t0 = START + 200 * MS;
+        for t in (START..t0).step_by(PERIOD as usize) {
+            n.round(t, |_, _| false);
+        }
+        n.off[0] = 900 * MS as i64;
+        let fast = n.clock(0, t0 - MS);
+        n.cs[0].clock_step(fast);
+        let tick = ending(t0 + 908 * MS);
+        let mut met = false;
+        for ms in (0..980).step_by(2) {
+            let t = t0 + ms * MS;
+            match ms {
+                6 => {
+                    n.off[0] = 0;
+                    n.cs[0].clock_step(t);
+                }
+                8 => n.down[0] = true,
+                700 => {
+                    n.down[0] = false;
+                    n.cs[0] = restarted(&n.cs[0]);
+                    let config = n.cs[1].config.clone();
+                    n.cs[0].set_config(config, &[]);
+                }
+                _ => {}
+            }
+            n.round(t, |from, to| match (from, to) {
+                (0, 1) => !(700..880).contains(&ms),
+                (0, 2) => ms != 6,
+                (2, 0) => ms > 910,
+                _ => false,
+            });
+            let echo = n.cs[0].peer(3).and_then(|p| p.last.as_ref()?.echo);
+            met |= t >= tick.end - T.w && echo.is_some_and(|e| e.seq == n.cs[0].seq);
+            if t + MS < tick.due {
+                continue;
+            }
+            for i in 0..if role == Role::Engine { 3 } else { 2 } {
+                n.decide(i, tick, t + MS);
+            }
+        }
+        assert!(met, "X reaches the number V echoes past the fence point");
+        assert!(commits(&n.done[1]), "{:?}", n.done);
+        assert!(!commits(&n.done[0]), "SPLIT {:?}", n.done);
+    }
+}
+
+// The witness, 3, states 1 silent, 2 commits on it, and 3 restarts with its clock set back
+// 16 ms, before the tick's end again. 1 hears the new process at once, and
+// 3 hears 1 again: the new process states no instant it held 1 silent at, so
+// its echo passes no fence.
+#[test]
+fn a_restart_with_the_clock_set_back_voids_no_stated_silence() {
+    let mut n = Net::new(3, C3, 0);
+    n.cs[2].own.role = Role::Witness;
+    let mut heard = false;
+    let restart = |n: &mut Net, ms: i64, t| {
+        if ms == 14 {
+            assert!(commits(&n.done[1]), "{:?}", n.done);
+            n.off[2] = -16 * MS as i64;
+            n.cs[2] = restarted(&n.cs[2]);
+            assert!(n.clock(2, t) < LAST.end);
+            let config = n.cs[1].config.clone();
+            n.cs[2].set_config(config, &[]);
+        }
+        let last = n.cs[0].peer(3).and_then(|p| p.last.as_ref());
+        let echo = last.filter(|r| r.process == 1).and_then(|r| r.echo);
+        heard |= ms <= 20 && echo.is_some();
+    };
+    let cut = |a: usize, b: usize, ms: i64| match (a, b) {
+        (0, 1) => ms >= -22,
+        (0, 2) => (-22..14).contains(&ms),
+        (1, 0) => ms >= 8,
+        _ => false,
+    };
+    n.run(restart, cut, |i| if i == 2 { 100 } else { 0 });
+    assert!(heard, "1 hears the new process before the bound");
+    n.committed(&[1]);
 }

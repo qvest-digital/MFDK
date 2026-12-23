@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mfdk_replica::state::State;
+use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
 use mfdk_replica::{Error, NodeId};
 use openraft::LogId;
 
@@ -81,5 +82,19 @@ impl<S: State> State for Shared<S> {
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.get().decode(bytes)
+    }
+}
+
+/// The store in `dir`, once the last task of a voter stopped on it let go of
+/// it.
+pub fn reopened(dir: &std::path::Path) -> Store {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match Store::open(dir, store_bound(DEFAULT_MAX_STATE)) {
+            Err(Error::StoreInUse) if std::time::Instant::now() < end => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            opened => return opened.unwrap(),
+        }
     }
 }

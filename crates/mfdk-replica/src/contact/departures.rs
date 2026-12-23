@@ -288,6 +288,7 @@ fn a_departed_voter_is_back_once_it_starts_again_on_its_store() {
         assert_eq!(cs[0].grant(80 * MS, &[]), [], "2 is out");
 
         cs[1] = Contact::new(2, Role::Engine, T);
+        cs[1].set_process(1);
         cs[1].set_config(config, &[]);
         built(&mut cs);
         rounds(&mut cs, 82 * MS, 100 * MS, &[]);
@@ -326,6 +327,7 @@ fn a_second_departure_passes_where_the_return_was_not_heard() {
 
     let config = cs[1].config.clone();
     cs[1] = Contact::new(2, Role::Engine, T);
+    cs[1].set_process(1);
     cs[1].set_config(config, &[]);
     commit(&mut cs[1]);
     cs[1].depart(Some(Class::Roll), true);

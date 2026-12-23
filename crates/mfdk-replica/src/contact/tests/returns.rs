@@ -104,6 +104,7 @@ fn history(case: Case) -> [Lane; 4] {
             n.cs.iter_mut().for_each(entry);
         } else if ms == case.back {
             n.cs[0] = Net::new(3, C3, 0).cs.remove(0);
+            n.cs[0].set_process(1);
             entry(&mut n.cs[0]);
             assert_eq!(n.cs[0].departure(), None);
         }

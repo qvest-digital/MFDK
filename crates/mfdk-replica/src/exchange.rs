@@ -30,6 +30,10 @@ use crate::{NodeId, Raft};
 /// the next, and a failed accept before the next.
 const REDIAL: Duration = Duration::from_millis(100);
 
+/// The clock readings of one wake whose bracket is too wide, one after the
+/// other.
+const READS: usize = 4;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -60,6 +64,21 @@ fn next_after(at: u64, now: u64) -> u64 {
         true => now.next_multiple_of(PERIOD),
         false => next,
     }
+}
+
+/// Reads the clock `tai` for `contact`, which notes a step of it, and again
+/// while the reading's bracket is too wide to tell ([`Contact::wake`]). Past
+/// [`READS`] the clock is not verified until the next wake.
+fn wake(contact: &mut Contact, tai: fn() -> u64) -> u64 {
+    let mut now = 0;
+    for _ in 0..READS {
+        let reading = mfdk_time::Reading::around(tai).expect("CLOCK_MONOTONIC_RAW");
+        now = reading.tai;
+        if contact.wake(reading) {
+            break;
+        }
+    }
+    now
 }
 
 /// Sleeps until the clock `tai` reads `at`, one period at most: a step of
@@ -207,7 +226,7 @@ struct Shared {
 pub struct Latest {
     pub node: NodeId,
     pub standing: Standing,
-    /// The seq of this replica's report it echoes.
+    /// The seq of the report of this replica's process it echoes.
     pub echoes: Option<u64>,
     /// How its newest configuration names this replica's slot.
     pub names: Names,
@@ -338,7 +357,8 @@ impl Exchange {
     /// periods of the contact thread.
     pub fn with<R>(&self, f: impl FnOnce(&mut Contact, u64) -> R) -> R {
         let mut contact = lock(&self.shared.contact);
-        f(&mut contact, (self.shared.tai)())
+        let now = wake(&mut contact, self.shared.tai);
+        f(&mut contact, now)
     }
 
     /// Feeds every entry `store` holds and every later change to its log
@@ -360,8 +380,13 @@ impl Exchange {
         store: &crate::store::Store,
         installed: impl Fn() -> crate::observe::Observed + Send + 'static,
     ) {
-        let shared = self.shared.clone();
+        // The exchange holds the store by its epochs: the store holding the
+        // exchange in turn would keep both, and the store's lock, for good.
+        let shared = Arc::downgrade(&self.shared);
         store.observe(move |change| {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
             let restored = matches!(change, crate::store::Change::Installed(_)).then(&installed);
             let mut contact = lock(&shared.contact);
             contact.follow(change, (shared.tai)());
@@ -491,17 +516,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
-        let monotonic_before = clock(libc::CLOCK_MONOTONIC);
-        let now = (shared.tai)();
-        // The witness runs no tick, so its clock is watched here; an
-        // engine's scheduler watches an engine's.
-        if witness {
-            contact.wake(mfdk_time::Reading {
-                monotonic_before,
-                tai: now,
-                monotonic_after: clock(libc::CLOCK_MONOTONIC),
-            });
-        }
+        let now = wake(&mut contact, shared.tai);
         contact.record_jitter(now.saturating_sub(next), now);
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         receive_reports(shared, &mut contact, inboxes, &mut frame[..], now);
@@ -744,7 +759,7 @@ fn take_report(
     Some(Latest {
         node,
         standing: report.standing,
-        echoes: report.echo.map(|e| e.seq),
+        echoes: contact.echoed(&report),
         names: report.names,
         config: report.config.id,
         at,
@@ -859,6 +874,7 @@ mod tests {
         a.set_standing(standing(Some(7)));
         let mut b = Contact::new(2, Role::Engine, TIMING);
         b.set_booking(&[1]);
+        b.long_verified();
         a.period(92 * MS, |to, r| {
             if to == 2 {
                 receive(&mut b, r, Some(7), 93 * MS);
@@ -937,24 +953,6 @@ mod tests {
     }
 
     #[test]
-    fn a_majority_of_the_old_set_alone_cannot_reopen_the_gate() {
-        let (mut a, mut b) = pair();
-        let mut joint = config(&[1, 2, 3]);
-        joint
-            .sets
-            .push(heapless::Vec::from_slice(&[1, 2, 3, 4, 5]).unwrap())
-            .unwrap();
-        b.set_config(joint, &[]);
-        b.set_standing(standing(Some(7)));
-        b.period(94 * MS, |to, r| {
-            if to == 1 {
-                receive(&mut a, r, Some(7), 95 * MS);
-            }
-        });
-        assert_eq!(quorum(&a), (false, false));
-    }
-
-    #[test]
     fn one_way_reports_cannot_restore_majority_contact() {
         let (mut a, mut b) = pair();
         b.set_config(config(&[1, 2, 3]), &[]);
@@ -984,6 +982,7 @@ mod tests {
             c.set_config(config(&[1, 3, 4]), &[2]);
             c.set_standing(standing(Some(7)));
             c.committed(id(24), 100 * MS, None, 70 * MS);
+            c.long_verified();
             c
         });
         learner.period(92 * MS, |to, r| {
@@ -995,6 +994,10 @@ mod tests {
                     assert_eq!(r.listed[0].log_id, id(24));
                     let latest = receive(&mut learner, r, None, 95 * MS);
                     assert_eq!(latest.echoes, Some(learner.seq()));
+                    let mut next = Contact::new(2, Role::Engine, TIMING);
+                    next.set_process(1);
+                    let latest = receive(&mut next, r, None, 95 * MS);
+                    assert_eq!(latest.echoes, None, "of the process before");
                 }
             });
         }

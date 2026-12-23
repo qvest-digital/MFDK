@@ -153,7 +153,7 @@ fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
     assert!(cs[1].ask_resync(40 * MS));
     rounds(&mut cs, 42 * MS, 60 * MS, &[]);
     assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
-    cs[1] = Contact::new(2, Role::Engine, T);
+    cs[1] = restarted(&cs[1]);
     cs[1].set_config(config(&[&[1, 2, 3]]), &[]);
     super::departures::built(&mut cs[1..2]);
     for c in &mut cs[..2] {
@@ -195,6 +195,7 @@ fn a_resync_waits_for_the_engines_to_roll() {
     let mut w = Contact::new(3, Role::Witness, T);
     w.set_config(config(&[&[1, 2, 3]]), &[]);
     w.set_revision(3);
+    w.set_process(1);
     cs[2] = w;
     rounds(&mut cs, 102 * MS, 120 * MS, &[]);
     assert_eq!(
@@ -364,15 +365,23 @@ fn a_group_of_one_is_not_ready_on_the_learners_it_hears() {
     assert!(cs[0].booked_majority(20 * MS));
 }
 
+/// The next process of `c`'s voter on its store.
+fn restarted(c: &Contact) -> Contact {
+    let mut next = Contact::new(c.me, c.own.role, T);
+    next.set_process(c.process + 1);
+    next
+}
+
 fn echo(c: &mut Contact, from: NodeId, seq: u64, now: u64) {
     c.period(now, |_, _| {});
     let mut r = report(from, seq, &[], None);
     r.config = c.config.clone();
     r.sent_at = now;
     r.echo = Some(Echo {
+        process: 0,
         seq: c.seq(),
         received_at: now,
-        silent_at: None,
+        silent_at: Some(0),
     });
     c.fold(&r, now, now);
 }
@@ -499,36 +508,6 @@ fn an_echo_from_a_voter_that_held_this_one_silent_after_due_minus_g_does_not_cou
     assert!(cs[0].passed(0, end, back + T.g, back + 10 * MS));
 }
 
-#[test]
-fn a_configuration_named_by_a_voter_heard_is_counted_too() {
-    // 1 has not stored the joint configuration that adds 4 and 5; 2 has.
-    let mut cs = mesh(3);
-    let joint = config(&[&[1, 2, 3], &[1, 2, 3, 4, 5]]);
-    cs[1].set_config(joint.clone(), &[]);
-    rounds(&mut cs, 0, DUE, &[]);
-    // No echo from 4 or 5: {1, 2, 3} of five is a majority, but 1
-    // counts the new set only through 2's report.
-    assert!(cs[0].passed(0, END, DUE, DUE));
-    let mut cs4 = mesh(3);
-    cs4[1].set_config(joint, &[]);
-    rounds(&mut cs4, 0, DUE, &[(1, 3)]);
-    // Echoes from {1, 2} only: a majority of {1, 2, 3}, not of the
-    // five.
-    assert!(!cs4[0].passed(0, END, DUE, DUE));
-}
-
-#[test]
-fn a_configuration_named_only_by_a_silent_voter_does_not_constrain() {
-    let mut cs = mesh(3);
-    cs[2].set_config(config(&[&[1, 2, 3], &[3, 4, 5]]), &[]);
-    rounds(&mut cs, 0, 2 * PERIOD, &[]);
-    rounds(&mut cs, 3 * PERIOD, DUE + T.silence(), &[(3, 1), (3, 2)]);
-    let now = DUE + T.silence();
-    assert!(cs[0].silent(3, now));
-    let end = now - 2 * PERIOD;
-    assert!(cs[0].passed(0, end, now, now));
-}
-
 // Every report carries what the restart rules read of its sender.
 #[test]
 fn a_report_carries_its_senders_standing() {
@@ -597,18 +576,27 @@ fn a_replaced_member_leaves_its_slot_to_the_replacement() {
 fn a_voter_restarted_on_its_store_is_heard_at_once() {
     let mut cs = mesh(3);
     rounds(&mut cs, 0, 100 * MS, &[]);
-    // 3 restarts 50 ms later: the same id, a new core.
+    // 3 restarts 50 ms later: the same id, a new core. Its clock may have been
+    // set meanwhile, so no exchange with the process before places it.
     let back = 150 * MS;
-    cs[2] = Contact::new(3, Role::Engine, T);
+    assert!(!cs[0].peer(3).unwrap().exchanges.is_empty());
+    cs[2] = restarted(&cs[2]);
     cs[2].set_config(config(&[&[1, 2, 3]]), &[]);
     // With 1 and 2 cut apart, each needs 3 for a majority.
     round(&mut cs, back, &[(1, 2)]);
     assert!(!cs[0].silent(3, back), "its first report counts");
+    assert!(cs[0].peer(3).unwrap().exchanges.is_empty());
     round(&mut cs, back + PERIOD, &[(1, 2)]);
     let end = back + 2 * PERIOD;
     let due = end + 10 * MS;
     assert!(cs[2].passed(0, end, due, back + PERIOD));
-    assert!(cs[0].passed(0, end, due, back + PERIOD));
+    // 3's echo counts for ticks due past what the process before it may
+    // have told.
+    let now = back + 3 * PERIOD;
+    rounds(&mut cs, back + 2 * PERIOD, now, &[(1, 2)]);
+    let later = back + 2 * PERIOD + 3 * T.g;
+    assert!(!cs[0].passed(0, end, later, now));
+    assert!(cs[0].passed(0, end, later + 1, now));
     // An echo of a report of the earlier process is no round trip.
     let mut stats = Stats::default();
     cs[2].stats(&mut stats);
@@ -922,7 +910,7 @@ fn a_stored_entry_is_listed_and_its_commit_followed() {
 fn an_entry_applied_and_forgotten_is_not_learned_again() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.committed(id(1, 5), A, None, 10 * MS);
-    c.forget_through(A, 11 * MS);
+    c.forget_through(A);
     c.fold(&report(2, 1, &[(id(1, 5), A)], None), 11 * MS, 11 * MS);
     assert_eq!(held(&c, id(1, 5)), None);
     // Above the commit index a listed entry is learned.
@@ -1677,17 +1665,78 @@ fn a_step_past_g_keeps_the_voter_unverified_while_it_lasts() {
     }
 }
 
-// The witness's contact thread runs the step detector at each wake:
-// TAI moving 10 ms against the monotonic clock between two wakes is a
-// step, which drops the exchanges; the same advance on both clocks is
-// none.
+/// A reading `width` ns wide.
+fn reading(monotonic_before: u64, tai: u64, width: u64) -> mfdk_time::Reading {
+    mfdk_time::Reading {
+        monotonic_before,
+        tai,
+        monotonic_after: monotonic_before + width,
+    }
+}
+
+// TAI jumps 2 ms ahead of the monotonic clock in each period, less than g/2.
+// Against the oldest exchange the clock is verified with the jumps add up to
+// a step. A clock that runs 500 ppm fast for a minute never steps: an
+// exchange places a peer for 1 s, also one whose echoes stopped.
+#[test]
+fn jumps_too_small_for_a_step_add_up() {
+    let run = |fast: &dyn Fn(u64) -> u64, periods: u64| {
+        let mut cs = mesh(3);
+        for i in 0..periods {
+            let mono = i * PERIOD;
+            let now = START + mono + fast(mono);
+            for c in &mut cs {
+                c.wake(reading(mono, now, 1_000));
+            }
+            let late = i > 1_000;
+            round(&mut cs, now, if late { &[(1, 3)] } else { &[] });
+        }
+        cs[0].stepped_at().is_some()
+    };
+    let jump = |mono: u64| (mono / PERIOD).saturating_sub(10) * 2 * MS;
+    assert!(!run(&jump, 12));
+    assert!(run(&jump, 13));
+    assert!(!run(&|mono| mono / 2_000, 30_000));
+}
+
+// The clock steps while its reading is preempted: the reading cannot tell,
+// so the clock is not verified until the next narrow one, which shows it.
+#[test]
+fn a_reading_too_wide_to_tell_a_step_unverifies_the_clock() {
+    let end = START + 10 * PERIOD;
+    for step in [0, 15 * MS] {
+        let mut cs = mesh(2);
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        assert!(cs[1].wake(reading(0, end, 1_000)) && cs[1].clock_verified(end));
+        assert!(!cs[1].wake(reading(MS, end + MS, 15 * MS)));
+        assert!(!cs[1].clock_verified(end + MS));
+        assert!(cs[1].wake(reading(20 * MS, end + 20 * MS - step, 1_000)));
+        assert_eq!(cs[1].stepped_at().is_some(), step > 0);
+        assert_eq!(cs[1].clock_offset(1).is_some(), step == 0);
+    }
+}
+
+// The clock steps back between the exchange that verifies it for the first
+// time and the next report. Unnoted, the instant from which this process
+// states a silence would lie before what the one before it echoed.
+#[test]
+fn a_step_before_the_first_verified_report_starts_nothing() {
+    let mut cs = mesh(2);
+    let end = START + 2 * PERIOD;
+    skewed(&mut cs, &[0, 0], START, end, 100_000);
+    cs[1].wake(reading(0, end, 1_000));
+    assert!(cs[1].clock_verified(end) && cs[1].started.is_none());
+    cs[1].wake(reading(PERIOD, end + PERIOD - 20 * MS, 1_000));
+    cs[1].period(end + PERIOD - 20 * MS, |_, _| {});
+    assert_eq!(cs[1].started, None);
+}
+
+// The contact thread takes a clock reading at each wake: TAI moving 10 ms
+// against the monotonic clock between two wakes is a step, which drops the
+// exchanges; the same advance on both clocks is none.
 #[test]
 fn a_wake_across_a_clock_step_drops_the_exchanges() {
-    let at = |mono: u64, tai: u64| mfdk_time::Reading {
-        monotonic_before: mono,
-        tai,
-        monotonic_after: mono + 1_000,
-    };
+    let at = |mono, tai| reading(mono, tai, 1_000);
     let end = START + 10 * PERIOD;
     for (jump, stepped) in [(0, false), (10 * MS, true)] {
         let mut cs = mesh(2);
@@ -2175,9 +2224,10 @@ fn measured(role: Role, rtt: u64) -> Contact {
         r.own.role = role;
         r.sent_at = now + MS;
         r.echo = Some(Echo {
+            process: 0,
             seq: i + 1,
             received_at: now + MS,
-            silent_at: None,
+            silent_at: Some(0),
         });
         c.fold(&r, now + rtt, now + rtt);
     }
@@ -2691,6 +2741,7 @@ fn a_withdrawn_voter_without_a_status_is_no_evidence() {
 #[test]
 fn silence_counts_from_a_majority_of_reports_at_or_after_the_due_time() {
     let mut cs = mesh(3);
+    cs.iter_mut().for_each(Contact::long_verified);
     rounds(&mut cs, 0, 2 * PERIOD, &[]);
     status(&mut cs[1], Kind::Held, 7, 2, &[]);
     let away = [(3, 1), (3, 2)];
@@ -2945,13 +2996,13 @@ fn an_applied_entry_stays_listed_to_a_voter_whose_commit_is_below_it() {
     cs[0].committed(id(1, 5), A, None, 10 * MS);
     cs[1].note_commit(id(1, 4));
     round(&mut cs, 30 * MS, &[]);
-    cs[0].forget_through(A, 30 * MS);
+    cs[0].forget_through(A);
     let mut listed = None;
     cs[0].period(32 * MS, |_, r| listed = Some(r.listed.clone()));
     assert_eq!(listed.unwrap()[0].log_id, id(1, 5));
     cs[1].note_commit(id(1, 5));
     round(&mut cs, 34 * MS, &[]);
-    cs[0].forget_through(A, 34 * MS);
+    cs[0].forget_through(A);
     assert_eq!(held(&cs[0], id(1, 5)), None);
 }
 
@@ -3514,7 +3565,7 @@ fn without_the_third(n: u64) -> Vec<Contact> {
             round(&mut cs, now, &[(1, 3), (2, 3)]);
         }
         for c in &mut cs {
-            c.forget_through(at, now);
+            c.forget_through(at);
         }
     }
     cs
@@ -3544,7 +3595,7 @@ fn entries_kept_for_a_voter_that_is_gone_leave_the_walked_ones() {
     for (seq, commit, left) in [(1, n - 10, 10), (2, n, 0)] {
         let now = (n + 100) * MS;
         cs[0].fold(&report(3, seq, &[], Some(id(1, commit))), now, now);
-        cs[0].forget_through(now, now);
+        cs[0].forget_through(now);
         let mut listed = 0;
         cs[0].period(now, |v, r| {
             if v == 3 {
@@ -3579,11 +3630,7 @@ fn a_witness_forgets_what_every_voter_committed() {
     cs[0] = Contact::new(1, Role::Witness, T);
     cs[0].set_config(config(&[&[1, 2]]), &[]);
     let wake = |c: &mut Contact, at: u64| {
-        c.wake(mfdk_time::Reading {
-            monotonic_before: at,
-            tai: at,
-            monotonic_after: at,
-        })
+        c.wake(reading(at, at, 0));
     };
     cs[0].committed(id(1, 5), A, None, 10 * MS);
     wake(&mut cs[0], A);

@@ -22,10 +22,14 @@
 //! whether the pod ever held a group epoch. Each is written before the
 //! voter reports it, so a container restart neither lowers a vote nor
 //! forgets an epoch.
+//!
+//! One process at a time runs on a store: it holds an exclusive `flock` on
+//! the directory for as long as a clone of its [`Store`] lives, and the
+//! kernel releases the lock of a process that dies.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
@@ -45,7 +49,7 @@ use crate::wire::{frame, unframe};
 use crate::{Error, Member, NodeId, TypeConfig};
 
 /// The one storage format of this build.
-const FORMAT: &str = "mfdk-replica-store 3\n";
+const FORMAT: &str = "mfdk-replica-store 4\n";
 
 const FORMAT_FILE: &str = "format";
 const CONFIG_FILE: &str = "config";
@@ -180,6 +184,9 @@ pub struct RestartRecord {
     pub held: bool,
     /// The rejoins by exit 75 this store's voters made, by cause.
     pub rejoins: BTreeMap<String, u64>,
+    /// The number of the newest process on this store, from 1: raised at
+    /// each open, under the store's lock and before the first report.
+    pub process: u64,
 }
 
 /// A voter's store. Clones share it.
@@ -191,6 +198,8 @@ pub struct Store {
 
 struct Inner {
     dir: PathBuf,
+    /// The directory, locked until this is closed.
+    _lock: File,
     bound: u64,
     /// The restart record, `None` before the first incarnation is drawn.
     record: Option<RestartRecord>,
@@ -228,7 +237,9 @@ impl Store {
     /// Opens the store in `dir`, creating an empty one if `dir` is empty or
     /// absent. A store of another format, or one whose records do not
     /// decode, is refused and left untouched. A record cut short at the end
-    /// of the log was never acknowledged and is dropped.
+    /// of the log was never acknowledged and is dropped. A store another
+    /// [`Store`] holds open, in this process or another, is refused with
+    /// exit 78 and left untouched.
     ///
     /// ```
     /// use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
@@ -244,6 +255,12 @@ impl Store {
     /// ```
     pub fn open(dir: &Path, bound: u64) -> Result<Store, Error> {
         fs::create_dir_all(dir)?;
+        let lock = File::open(dir)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::StoreInUse),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
         match fs::read(dir.join(FORMAT_FILE)) {
             Ok(found) if found == FORMAT.as_bytes() => {}
             Ok(found) => {
@@ -287,6 +304,7 @@ impl Store {
         };
         let mut inner = Inner {
             dir: dir.to_path_buf(),
+            _lock: lock,
             bound,
             record,
             epoch,
@@ -349,6 +367,9 @@ impl Store {
                 _ => {}
             }
         }
+        if inner.record.is_some() {
+            inner.update(|r| r.process += 1)?;
+        }
         Ok(Store {
             inner: Arc::new(Mutex::new(inner)),
             due: Arc::new(Notify::new()),
@@ -390,6 +411,13 @@ impl Store {
     /// The restart record, `None` before an incarnation was drawn.
     pub fn record(&self) -> Option<RestartRecord> {
         self.lock().record.clone()
+    }
+
+    /// The number of the process that opened the store: above that of every
+    /// process before it on the store, and 0 before the first incarnation
+    /// was drawn.
+    pub fn process(&self) -> u64 {
+        self.lock().record.as_ref().map_or(0, |r| r.process)
     }
 
     /// The group epoch the store's Raft records belong to; `None` on a
@@ -575,6 +603,7 @@ impl Store {
         let record = g.record.clone().unwrap_or_default();
         g.write_record(RestartRecord {
             identity: Some(drawn),
+            process: record.process.max(1),
             ..record
         })?;
         Ok(drawn)
@@ -1722,6 +1751,7 @@ mod tests {
             floor: Some(floor),
             held: true,
             rejoins: BTreeMap::new(),
+            process: 2,
         };
         assert_eq!(store.record(), Some(kept.clone()));
 
@@ -1733,9 +1763,43 @@ mod tests {
             identity: Some(id(2)),
             vote: None,
             floor: None,
+            process: 3,
             ..kept
         };
         assert_eq!(store.record(), Some(fresh));
+    }
+
+    // Each open is a process of its own number, above every one before it, an
+    // emptying in between included.
+    #[test]
+    fn each_open_raises_the_process_number() {
+        let dir = tempfile::tempdir().unwrap();
+        for (process, empties) in [(1, false), (2, true), (3, false), (4, false)] {
+            let store = Store::open(dir.path(), 1 << 20).unwrap();
+            store.identity(crate::fresh).unwrap();
+            assert_eq!(store.process(), process);
+            if empties {
+                store.empty().unwrap();
+            }
+        }
+    }
+
+    // A second process on a running voter's store would raise the number and
+    // write the log beside it: it is refused before it reads or writes.
+    #[test]
+    fn a_store_held_open_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.identity(crate::fresh).unwrap();
+        let clone = store.clone();
+        drop(store);
+        let before = files(dir.path());
+        let e = Store::open(dir.path(), 1 << 20).err().unwrap();
+        assert!(matches!(e, Error::StoreInUse), "{e}");
+        assert_eq!(e.exit_code(), 78);
+        assert_eq!(files(dir.path()), before);
+        drop(clone);
+        assert_eq!(Store::open(dir.path(), 1 << 20).unwrap().process(), 2);
     }
 
     // Records without the group epoch are a store that took an epoch and

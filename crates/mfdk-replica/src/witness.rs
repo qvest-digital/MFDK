@@ -342,6 +342,7 @@ impl Witness {
         let listener = TcpListener::from_std(p.listener)?;
         let server = serve(listener, p.acceptor.clone(), raft.clone(), endpoint.clone());
         let mut contact = Contact::new(id, Role::Witness, p.timing);
+        contact.set_process(store.process());
         contact.set_booked(p.peers.len() + 1);
         contact.restore(&timings.observed());
         let engines = p.peers.iter().map(|x| x.slot.clone());
@@ -537,6 +538,7 @@ mod tests {
             config,
             sent_at: now,
             echo: Some(crate::report::Echo {
+                process: 0,
                 seq: c.seq(),
                 received_at: now,
                 silent_at: None,

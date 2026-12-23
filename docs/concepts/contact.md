@@ -67,10 +67,10 @@ round trip and not of the period lateness.
 
 | field | content |
 |---|---|
-| `from`, `seq`, `sent_at` | the sender, its period on the TAI clock (above its last report's, across a restart too), its TAI send time |
-| `echo` | the addressee's newest report the sender has: its `seq`, when it arrived, and when the sender last held the addressee silent or counted it silent |
+| `from`, `process`, `seq`, `sent_at` | the sender, the number of its process (higher after each restart), its period counted from 1 in that process, its TAI send time |
+| `echo` | the addressee's newest report the sender has: its `process` and `seq`, when it arrived, and the latest instant at which the sender held the addressee silent or counted it silent, which never falls; none until the sender's clock was verified once |
 | `names` | how the sender's newest configuration names the addressee's slot: by the addressee's incarnation, as a voter or a learner; by another incarnation of the slot, as a voter in a half of a joint configuration that lost its majority as the sender heard it; or neither ([Replication](replication.md#restart-empty)) |
-| `silent` | the voters the sender holds silent, not heard for w + D, while its clock is verified; with each the send time of the newest report it received from it |
+| `silent` | the voters the sender holds silent, not heard for w + D, while its clock is verified; with each the latest send time of a report it received from it |
 | `committed` | the sender's commit index |
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w, and whether each changes the timing: at most 64, lowest apply point first |
@@ -99,29 +99,28 @@ falls silent. A new group may never reach the old log's commit index.
 ## The fence
 
 A voter R commits tick i, from T(i) to T(i+1) and due at due(i), only if
-in every set of every configuration it counts, a majority, R included,
+in every set of every configuration in force, a majority, R included,
 echoed a report R sent at or after T(i+1) - w. An echo does not count
-from a voter that held R silent at or after due(i) - g, nor from one that
+from a voter that held R silent at or after due(i) - g or that cannot
+tell yet, nor from one that
 names a configuration R's log does not hold yet, nor for a report R sent
-before a step of its clock. Nor does one that reached R before R sent
-the report of that seq: it echoes an earlier process of R, which used the
-seq on a clock that ran ahead.
+before a step of its clock. Nor does an echo of a report of an earlier
+process of R, which counted its reports from 1 as well.
 
 ```mermaid
 sequenceDiagram
   participant R as voter R
   participant V as voter V
-  R->>V: report seq 41, sent at t
-  V->>R: report echoing seq 41, with when V last held R silent
+  R->>V: report process 2, seq 41, sent at t
+  V->>R: report echoing process 2, seq 41, with when V last held R silent
   Note over R: V counts for a tick ending at or before t + w,<br/>unless V held R silent at or after due - g
 ```
 
-R counts the configurations in force for the tick, and every
-configuration named in a report from a voter R does not hold silent and
-that is a member of a configuration R already counts. In force are the
-newest configuration in R's log and each earlier one, until a later one
-was known committed at `T(i+1) - w - 2g`, with the largest w and g any
-timing of the set had. R has to be a voter in every set of those in
+In force for the tick are the newest configuration in R's log and each
+earlier one, until a later one was known committed at
+`T(i+1) - w - 2g`, with the largest w and g any timing of the set had.
+What another voter's report names adds none: a voter whose log is stuck
+holds up no one else. R has to be a voter in every set of those in
 force: a voter that joins commits its first tick, and one that leaves its
 last, while every other voter asks it for
 [evidence](commit-and-withhold.md#evidence).
@@ -136,10 +135,12 @@ new                                  +-------------------------------------
 
 R withholds the ticks that end within w + 2g after it took a snapshot,
 since it cannot tell which configurations came before the snapshot's.
-The instants at which a configuration was replaced move with a step of
-R's clock: a step keeps an earlier configuration in force up to g/2 + 2
-ms longer, and longer still where gaps of g/2 or more lay between two of
-R's report periods, each of which counts as one period.
+How long ago a configuration was replaced is counted on
+`CLOCK_MONOTONIC_RAW`, from R's first clock reading after the change,
+and taken off the TAI clock as the decision reads it, so a step of the TAI
+clock shortens nothing. R drops an earlier configuration a second and
+M + w + 2g after it was replaced, and withholds a tick it decides later
+than that and still needs it for.
 
 A voter outside its own newest configuration, and not a learner, sends no
 reports.
@@ -158,10 +159,27 @@ flowchart LR
 ```
 
 A report whose send time lies more than 1 s past the receiver's clock
-counts neither for the fence nor against a silence. A voter that has not
-heard a peer since it started states no silence until its clock is
-verified, and then takes the peer as heard up to 2g past that instant,
-since its earlier process may have echoed a report.
+counts neither for the fence nor against a silence.
+
+A voter may not know what it told before: an earlier process of it did, or
+an entry of a peer it dropped. So it keeps one instant for all its peers:
+2g past the first period its clock was verified in, never changed after.
+It says of no peer that it heard it, or held it silent, only before that
+instant. Until then it states no silence, and its echoes count for no
+fence. When it drops a peer it keeps what it told of it under the peer's
+id for 2 s, and a new entry of the peer starts from that. Then the instant
+rises to it for every peer, late enough to void no echo of theirs.
+
+```text
+process starts    first verified            2g later
+      |                 |                       |
+      +-- no silence ---+-- silences stated as heard up to here
+      +-- echoes void --+-- echoes void for ticks due up to g past here --+
+```
+
+The 2g in these rules takes two verified clocks to lie within 2g of each
+other, which the contact core does not enforce: it verifies each clock
+within g of a majority, and does not note a later jump of up to `g/2`.
 
 ## The apply deadline
 
@@ -317,7 +335,8 @@ until a case scripts a leader change. By default a voter's clock counts
 as within g while its offset from true time is, so the cases cover clock
 offsets up to 2g between voters; a case can take the contact core's own
 clock verification instead, under which a voter off by more than g
-withholds. The cases also cover stalls of the contact, the log, the
+withholds. Either way the echoes of a voter the core never verified count
+for no fence. The cases also cover stalls of the contact, the log, the
 commit path or the whole process from below w to 2 s, a follower cut off
 from both the reports and the log while it still decides ticks, a new
 term that overwrites an entry on the old leader, raises of w and g

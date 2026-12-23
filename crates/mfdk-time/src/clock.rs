@@ -54,8 +54,8 @@ impl ClockStatus {
     }
 }
 
-/// libmxl's clock read once, between two reads of `CLOCK_MONOTONIC`, all
-/// in ns.
+/// libmxl's clock read once, between two reads of `CLOCK_MONOTONIC_RAW`,
+/// which no time daemon slews, all in ns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading {
     pub monotonic_before: u64,
@@ -69,7 +69,7 @@ impl Reading {
     }
 
     /// `now`, the TAI clock as the caller reads it, called once between two
-    /// reads of `CLOCK_MONOTONIC`.
+    /// reads of `CLOCK_MONOTONIC_RAW`.
     pub fn around(now: impl FnOnce() -> u64) -> io::Result<Reading> {
         let monotonic_before = monotonic()?;
         let tai = now();
@@ -86,6 +86,27 @@ impl Reading {
         self.monotonic_after.saturating_sub(self.monotonic_before)
     }
 
+    /// The most the TAI clock can have moved against the monotonic one since
+    /// `earlier`, either way, in ns: what the two readings show and half of
+    /// each one's bracket.
+    ///
+    /// ```
+    /// use mfdk_time::Reading;
+    /// let at = |monotonic_before, tai, width| Reading {
+    ///     monotonic_before,
+    ///     tai,
+    ///     monotonic_after: monotonic_before + width,
+    /// };
+    /// assert_eq!(at(1_000, 700, 0).moved(&at(0, 0, 0)), 300);
+    /// assert_eq!(at(1_000, 1_020, 40).moved(&at(0, 0, 0)), 20);
+    /// ```
+    pub fn moved(&self, earlier: &Reading) -> u64 {
+        let tai = i128::from(self.tai) - i128::from(earlier.tai);
+        let shown = (tai - (self.midpoint() - earlier.midpoint())).unsigned_abs();
+        let unsure = (self.width() + earlier.width()) / 2;
+        u64::try_from(shown).map_or(u64::MAX, |s| s.saturating_add(unsure))
+    }
+
     fn midpoint(&self) -> i128 {
         (i128::from(self.monotonic_before) + i128::from(self.monotonic_after)) / 2
     }
@@ -97,7 +118,7 @@ fn monotonic() -> io::Result<u64> {
         tv_nsec: 0,
     };
     // SAFETY: `ts` is valid and writable for the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == -1 {
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) } == -1 {
         return Err(io::Error::last_os_error());
     }
     let ns = i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec);
@@ -128,7 +149,7 @@ pub fn sleep_monotonic(ns: u64) {
     {}
 }
 
-/// A step of the TAI clock against `CLOCK_MONOTONIC` between two wakes:
+/// A step of the TAI clock against `CLOCK_MONOTONIC_RAW` between two wakes:
 /// how far it jumped ahead or back, in ns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -147,7 +168,7 @@ pub struct Steps {
 
 impl Steps {
     /// Takes the reading of a wake. `allowance` is `min(tau, g/2)` on an
-    /// engine's scheduler and `g/2` on the witness, which runs no tick.
+    /// engine's scheduler.
     ///
     /// ```
     /// use mfdk_time::{Reading, Step, Steps};
@@ -158,7 +179,7 @@ impl Steps {
     /// };
     /// let mut steps = Steps::default();
     /// assert_eq!(steps.wake(at(0, 5_000_000), 3_000_000), None);
-    /// // 20 ms later on CLOCK_MONOTONIC, 30 ms later on CLOCK_TAI.
+    /// // 20 ms later on CLOCK_MONOTONIC_RAW, 30 ms later on CLOCK_TAI.
     /// let step = steps.wake(at(20_000_000, 35_000_000), 3_000_000);
     /// assert_eq!(step, Some(Step::Forward(10_000_000)));
     /// assert_eq!(steps.count(), 1);

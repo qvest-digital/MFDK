@@ -19,8 +19,8 @@ fn a_voter_off_by_more_than_g_withholds_and_the_others_commit() {
 }
 
 // Offsets of g from a middle voter, with the delay of every exchange on
-// top: no two clocks lie within g by the estimate, so nobody commits,
-// where taking each offset from true time commits throughout.
+// top: no two clocks lie within g by the estimate, so nobody commits. At
+// half of g they do.
 #[test]
 fn offsets_at_g_with_a_delay_on_top_verify_nobody() {
     let g = Case::new(0).timing.g as i64;
@@ -30,6 +30,6 @@ fn offsets_at_g_with_a_delay_on_top_verify_nobody() {
     let o = run(&case);
     assert!(o.conflicts.is_empty(), "{o:?}");
     assert_eq!(o.committed, 0, "{o:?}");
-    case.verify_clocks = false;
+    case.offsets = vec![0, g / 2, -g / 2];
     assert!(run(&case).committed > 0);
 }

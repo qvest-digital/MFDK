@@ -114,7 +114,8 @@ refuses anything.
 | `offset_is_current()` | `kernel_tai_offset_s` is 37 | the node places every index whole seconds away from a node at 37: 1850 frames at 50p |
 
 `Reading::read` brackets one read of libmxl's clock between two reads of
-`CLOCK_MONOTONIC`. `Steps::wake` reports a step when TAI moved against
+`CLOCK_MONOTONIC_RAW`. `Reading::moved` gives the most TAI can have moved
+against the monotonic clock between two readings. `Steps::wake` reports a step when TAI moved against
 the monotonic clock between two readings by more than an allowance plus
 the wider bracket; a slow read widens the bracket and is no step.
 

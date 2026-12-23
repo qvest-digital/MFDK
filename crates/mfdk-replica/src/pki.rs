@@ -520,9 +520,8 @@ pub fn tls(
 /// runtime and the witness always run seated. For a seated voter, a
 /// certificate that names a slot binds the peer to it: its `Hello` must
 /// carry a seat of our instance in that slot, from which its node id and
-/// the slot its `Hello` names derive. A certificate that names none
-/// passes only with a version 1 `Hello`, as a build before wire version 2
-/// sends during a roll. The next wire version drops that path.
+/// the slot its `Hello` names derive. A certificate that names none is
+/// refused.
 pub fn admit(ours: &Hello, cert: &CertificateDer<'_>, theirs: &Hello) -> io::Result<()> {
     let refuse = |why: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     let (_, parsed) = x509_parser::parse_x509_certificate(cert)
@@ -550,13 +549,7 @@ pub fn admit(ours: &Hello, cert: &CertificateDer<'_>, theirs: &Hello) -> io::Res
         return Ok(());
     };
     let Some(name) = names.first() else {
-        if theirs.wire.max < 2 && theirs.seat.is_none() {
-            return Ok(());
-        }
-        return refuse(format!(
-            "node {node} speaks wire version {} with a leaf that names no slot",
-            theirs.wire.max
-        ));
+        return refuse(format!("node {node} presents a leaf that names no slot"));
     };
     let Some(seat) = &theirs.seat else {
         return refuse(format!("node {node} presents {name} without a seat"));
@@ -597,7 +590,7 @@ mod tests {
 
     use super::*;
     use crate::NodeId;
-    use crate::wire::{Seat, WIRE, Wire};
+    use crate::wire::{Seat, WIRE};
 
     /// A P-256 key in SEC1 with its parameters and public key, as Helm's
     /// `genPrivateKey "ecdsa"` and OpenSSL write it. Throwaway, for tests.
@@ -809,25 +802,18 @@ mod tests {
         assert!(err.to_string().contains("names slot 1"), "{err}");
     }
 
-    // A seated voter admits a leaf that names no slot only from a build of
-    // wire version 1, during a roll. A voter without a seat binds nothing
-    // beyond its caller's TLS.
+    // A seated voter refuses a leaf that names no slot. A voter without a
+    // seat binds nothing beyond its caller's TLS.
     #[test]
-    fn a_leaf_naming_no_slot_passes_only_with_a_version_1_hello() {
+    fn a_leaf_naming_no_slot_passes_only_an_unseated_voter() {
         let key = KeyPair::generate().unwrap();
         let params = CertificateParams::new(vec!["peer.test".to_string()]).unwrap();
         let plain = params.self_signed(&key).unwrap().der().clone();
         let s0 = of(&seat("ns/set", "0", 3));
-        let v1 = Hello {
-            wire: Wire { min: 1, max: 1 },
-            ..hello(7, None)
-        };
-        admit(&s0, &plain, &v1).unwrap();
         for theirs in [hello(7, None), of(&seat("ns/set", "1", 5))] {
             let err = admit(&s0, &plain, &theirs).unwrap_err();
             assert!(err.to_string().contains("names no slot"), "{err}");
         }
-        admit(&hello(1, None), &plain, &v1).unwrap();
         admit(&hello(1, None), &plain, &hello(7, None)).unwrap();
     }
 
@@ -845,11 +831,7 @@ mod tests {
         )];
         params.subject_alt_names.clear();
         let broken = params.self_signed(&key).unwrap().der().clone();
-        let v1 = Hello {
-            wire: Wire { min: 1, max: 1 },
-            ..hello(7, None)
-        };
-        let err = admit(&of(&seat("ns/set", "0", 3)), &broken, &v1).unwrap_err();
+        let err = admit(&of(&seat("ns/set", "0", 3)), &broken, &hello(7, None)).unwrap_err();
         assert!(err.to_string().contains("SANs that fail to parse"), "{err}");
     }
 

@@ -31,9 +31,12 @@ fn without_faults_every_tick_commits() {
     }
 }
 
+// Two clocks 1.6g apart, each within g of the third by its own estimate, the
+// delay of the exchanges included: farther apart the core verifies neither,
+// and the echoes of a voter that never was count for no fence.
 #[test]
-fn clock_offsets_up_to_2g_never_commit_different_content() {
-    let g = Case::new(0).timing.g as i64;
+fn clocks_farther_than_g_apart_never_commit_different_content() {
+    let g = Case::new(0).timing.g as i64 * 4 / 5;
     let spreads = [[-g, g, 0], [g, -g, 0], [0, -g, g], [g, 0, -g]];
     let (mut committed, mut unresolved) = (0, 0);
     for seed in 0..12u64 {
@@ -407,6 +410,7 @@ fn a_witness_counts_in_the_fence_of_two_engines() {
     for seed in 0..4 {
         let mut case = Case::new(seed);
         case.witness = true;
+        case.offsets = vec![0, 2 * MS as i64, -2 * MS as i64];
         let o = safe(&case);
         assert_eq!(o.withheld_late, 0, "{o:?}");
         // One engine cut off from the other and the witness withholds.

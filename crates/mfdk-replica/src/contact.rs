@@ -70,16 +70,20 @@ const TIMINGS: usize = 16;
 /// The changes of timing a voter remembers a peer to have.
 const TIMED: usize = 4;
 
+/// How long a clock exchange places a peer's clock, on the monotonic clock
+/// in ns. The clocks drift apart by less than a step in it.
+const PLACED: u64 = 1_000_000_000;
+
+/// How long what this voter told of a peer it dropped is kept for the peer
+/// alone, in ns ([`Contact::told_floor`]): past it, a report the peer sent by
+/// then has arrived or counts no more ([`plausible`]).
+const DROPPED: u64 = 2_000_000_000;
+
 /// How long past M and the reach of a fence point
 /// ([`Contact::fence_reach`]) an earlier configuration is kept once a later one
 /// committed, in ns: longer than a tick is held. A tick held longer still
 /// is withheld ([`Contact::in_force`]).
 const EARLIER: u64 = 1_000_000_000;
-
-/// When a configuration was replaced: this voter's age then
-/// ([`Contact::age`]), which no clock step changes, and the instant on its
-/// clock.
-type Replaced = (u64, u64);
 
 /// Whether a report sent at `sent_at` that arrived at `received_at`, each
 /// on its own voter's clock, counts for the fence and against a silence.
@@ -192,6 +196,26 @@ impl Default for Stats {
 struct Exchange {
     offset: i64,
     rtt: u64,
+    /// This voter's clock reading when it sent the report.
+    at: Option<mfdk_time::Reading>,
+}
+
+/// A report this voter sent: its seq, its send time, and the clock reading
+/// it was sent on.
+#[derive(Clone, Copy)]
+struct Sent {
+    seq: u64,
+    at: u64,
+    reading: Option<mfdk_time::Reading>,
+}
+
+/// What this voter told of a peer it dropped, and its age then.
+#[derive(Clone, Copy)]
+struct Dropped {
+    id: NodeId,
+    heard_through: u64,
+    silent_at: u64,
+    age: u64,
 }
 
 /// A report outside this log can answer a restart vote and identify
@@ -210,18 +234,13 @@ struct Peer {
     last: Option<Report>,
     /// When `last` arrived.
     rx_at: u64,
-    /// The latest instant this replica held the peer silent, once it was
-    /// heard again.
-    silent_until: Option<u64>,
     /// The highest `sent_at` of a report of the peer that arrived, on the
-    /// peer's clock. Of a peer not heard since this entry was made, the
-    /// first period this voter's clock was verified plus 2g: an earlier
-    /// process of this voter may have echoed a report up to there. `None`
-    /// until then, and the peer's silence is not stated.
-    heard_through: Option<u64>,
-    /// The latest instant this voter stated the peer's silence, in a report
-    /// or by committing a tick through on it. It never falls.
-    stated: Option<u64>,
+    /// peer's clock; 0 for none.
+    heard_through: u64,
+    /// The latest instant at which this voter held the peer silent as it
+    /// built a report, or committed a tick through on its silence. It never
+    /// falls, also when this voter's clock steps back; 0 for none.
+    silent_at: u64,
     /// The highest echo counted as a round trip.
     echoed: u64,
     rtt: Window,
@@ -355,16 +374,18 @@ pub struct Contact {
     read: Option<u64>,
     config: Config,
     /// The configurations the log held before `config`, oldest first, each
-    /// with when a later one was known committed: until then it may still
-    /// be the set's. The fence and a silence count them for a while
-    /// ([`Contact::in_force`]).
-    earlier: Vec<(Config, Option<Replaced>)>,
-    /// The configurations in force up to this instant are not all known.
-    forgotten: Option<Replaced>,
-    /// How long this voter has run, in ns, by its report periods: never more
-    /// than it did, but for clock steps too small to be noted.
+    /// with this voter's age when a later one was known committed: until
+    /// then it may still be the set's. The fence and a silence count them
+    /// for a while ([`Contact::in_force`]). `u64::MAX` until the age is read
+    /// again, so none seems older than it is.
+    earlier: Vec<(Config, Option<u64>)>,
+    /// The configurations in force up to this age are not all known;
+    /// `u64::MAX` as in `earlier`.
+    forgotten: Option<u64>,
+    /// `CLOCK_MONOTONIC_RAW` as last read ([`Contact::wake`]), in ns: no step
+    /// of the TAI clock changes it.
     age: u64,
-    /// When the last report period ran.
+    /// When the last [`Contact::period`] ran.
     period_at: u64,
     learners: Ids,
     /// How the newest configuration names each addressee's slot, by the
@@ -373,12 +394,21 @@ pub struct Contact {
     /// The node ids of the other slots of the booking, members or not.
     booking: Ids,
     addressees: Ids,
+    /// The number of this voter's process.
+    process: u64,
     seq: u64,
     /// The seq of the last report sent before this voter's clock last
     /// stepped: an echo of it or of an earlier one spans the step.
     stepped_seq: u64,
     /// The seq and send time of each report sent, by seq modulo the length.
-    sent: Box<[(u64, u64); SENT]>,
+    sent: Box<[Sent; SENT]>,
+    /// The first period this voter's clock was verified plus 2g, never
+    /// changed after: an earlier process of this voter may have echoed a
+    /// report, or stated a silence, up to there.
+    started: Option<u64>,
+    /// The latest instant told of a peer dropped longer than [`DROPPED`] ago.
+    raised: u64,
+    dropped: Fixed<Dropped, { crate::report::HEARD }>,
     peers: Vec<Peer>,
     /// How many voters the booking holds, this one included.
     booked: usize,
@@ -464,8 +494,11 @@ pub struct Contact {
     /// How late each of this voter's inputs became readable after its
     /// tick, by input.
     arrivals: Vec<(u16, Window)>,
-    /// The step detector of this voter's clock, [`Contact::wake`].
-    steps: mfdk_time::Steps,
+    /// The last clock reading of [`Contact::wake`] with a narrow bracket.
+    reading: Option<mfdk_time::Reading>,
+    /// The last reading's bracket was too wide to tell whether the clock
+    /// stepped: it is not verified.
+    unsure: bool,
     /// The voters the log judged with a clock off the others'.
     clock_out: Ids,
     /// A digest of the revision this voter's pod runs.
@@ -535,9 +568,19 @@ impl Contact {
             names: Fixed::new(),
             booking: Ids::new(),
             addressees: Ids::new(),
+            process: 0,
             seq: 0,
             stepped_seq: 0,
-            sent: Box::new([(0, 0); SENT]),
+            sent: Box::new(
+                [Sent {
+                    seq: 0,
+                    at: 0,
+                    reading: None,
+                }; SENT],
+            ),
+            started: None,
+            raised: 0,
+            dropped: Fixed::new(),
             peers: Vec::with_capacity(crate::report::HEARD),
             booked: 1,
             known: Vec::with_capacity(KNOWN),
@@ -568,7 +611,8 @@ impl Contact {
             shadow: false,
             inputs: Fixed::new(),
             arrivals: Vec::with_capacity(INPUTS),
-            steps: mfdk_time::Steps::default(),
+            reading: None,
+            unsure: false,
             clock_out: Ids::new(),
             revision: None,
             standing: Standing::default(),
@@ -621,12 +665,22 @@ impl Contact {
         self.configure(config, &learners);
     }
 
+    /// Takes `age` as this voter's, and as when each configuration replaced
+    /// since the last call was.
+    fn grow_to(&mut self, age: u64) {
+        self.age = self.age.max(age);
+        let replaced = self.earlier.iter_mut().filter_map(|(_, u)| u.as_mut());
+        for at in replaced.chain(&mut self.forgotten) {
+            *at = (*at).min(self.age);
+        }
+    }
+
     /// Drops the earlier configurations replaced longer than `keep` ago.
     fn forget_configs(&mut self, keep: u64) {
         let past = self.age.saturating_sub(keep);
         let forgotten = &mut self.forgotten;
         self.earlier.retain(|&(_, until)| {
-            let goes = until.is_some_and(|u| u.0 < past);
+            let goes = until.is_some_and(|u| u < past);
             if goes {
                 *forgotten = until.max(*forgotten);
             }
@@ -666,11 +720,52 @@ impl Contact {
                 let _ = to.push(id);
             }
         }
+        for i in 0..self.peers.len() {
+            if !to.contains(&self.peers[i].id) {
+                self.drop_told(i);
+            }
+        }
         self.peers.retain(|p| to.contains(&p.id));
         for &id in &to {
             self.peer_mut(id);
         }
         self.addressees = to;
+    }
+
+    /// Keeps what this voter told of the peer at `i`, which leaves, for a new
+    /// entry of it.
+    fn drop_told(&mut self, i: usize) {
+        let p = &self.peers[i];
+        let told = Dropped {
+            id: p.id,
+            heard_through: p.heard_through,
+            silent_at: p.silent_at,
+            age: self.age,
+        };
+        if self.dropped.is_full() {
+            let oldest = self.dropped.remove(0);
+            self.raise_told(oldest);
+        }
+        let _ = self.dropped.push(told);
+    }
+
+    fn raise_told(&mut self, d: Dropped) {
+        self.raised = self.raised.max(d.heard_through).max(d.silent_at);
+    }
+
+    /// The instant below which this voter tells no peer how long it heard it
+    /// or that it held it silent, since it may not know: an earlier process
+    /// of it, or an entry it dropped, did. `None` until its clock was
+    /// verified once: it then states no silence, and its echoes count for no
+    /// fence.
+    fn told_floor(&self) -> Option<u64> {
+        Some(self.started?.max(self.raised))
+    }
+
+    /// This voter ran long before the test starts.
+    #[cfg(test)]
+    pub(crate) fn long_verified(&mut self) {
+        self.started = Some(0);
     }
 
     /// This voter departs, of `class` once classified; `gated` while it
@@ -1017,6 +1112,12 @@ impl Contact {
     /// A digest of the revision this voter's pod runs, for its reports.
     pub fn set_revision(&mut self, revision: u64) {
         self.revision = Some(revision);
+    }
+
+    /// The number of this voter's process, set before its first report
+    /// ([`crate::store::Store::process`]).
+    pub fn set_process(&mut self, process: u64) {
+        self.process = process;
     }
 
     /// The seq of the latest report it sent.
@@ -1509,16 +1610,6 @@ impl Contact {
         for p in &mut self.peers {
             p.exchanges.clear();
         }
-        // When a configuration was replaced was read on the clock before.
-        // The age since then may be too high: by the part of its report
-        // period that had run, which counts in full up to g/2, and by the
-        // period in which the clock stepped.
-        let slack = (self.largest.g / 2).max(PERIOD) + PERIOD;
-        let moments = self.earlier.iter_mut().filter_map(|(_, u)| u.as_mut());
-        for (age, at) in moments.chain(&mut self.forgotten) {
-            let since = (self.age - *age).saturating_sub(slack);
-            *at = now.saturating_sub(since);
-        }
     }
 
     /// The TAI instant after this voter's newest clock step, as its reports
@@ -1527,18 +1618,40 @@ impl Contact {
         self.own.stepped_at
     }
 
-    /// Takes the clock reading of a wake of the witness's contact thread:
-    /// the witness runs no tick, so a step of TAI against the monotonic
-    /// clock past `g/2` is a [`Contact::clock_step`] at the reading's TAI
-    /// instant. An engine's scheduler detects its steps. The entries
-    /// applied by then are forgotten here, as an engine forgets them at
-    /// each tick it decides ([`Contact::forget_through`]).
-    pub fn wake(&mut self, reading: mfdk_time::Reading) {
-        let g = self.timing(reading.tai).g;
-        if self.steps.wake(reading, g / 2).is_some() {
+    /// Takes this voter's clock reading before it decides a tick or builds a
+    /// report. TAI moved past `g/2` against the monotonic clock since the
+    /// last reading, or since the oldest exchange this voter's clock is
+    /// verified with, is a [`Contact::clock_step`] at the reading's TAI
+    /// instant: jumps too small to be one add up to one. False for a
+    /// reading whose bracket is wider than `g/2`: the clock is not verified
+    /// until a narrower one is taken.
+    ///
+    /// The witness runs no tick, so it forgets the entries applied by then
+    /// here, as an engine does at each tick it decides
+    /// ([`Contact::forget_through`]).
+    pub fn wake(&mut self, reading: mfdk_time::Reading) -> bool {
+        self.grow_to(reading.monotonic_before);
+        let most = self.timing(reading.tai).g / 2;
+        self.unsure = reading.width() > most;
+        if self.unsure {
+            return false;
+        }
+        let moved = |at: &mfdk_time::Reading| reading.moved(at) > most;
+        let mut stepped = self.reading.as_ref().is_some_and(moved);
+        for p in &mut self.peers {
+            p.exchanges.retain(|x| {
+                x.at.is_none_or(|at| reading.monotonic_before < at.monotonic_before + PLACED)
+            });
+            stepped |= p.exchanges.iter().filter_map(|x| x.at.as_ref()).any(moved);
+        }
+        if stepped {
             self.clock_step(reading.tai);
         }
-        self.forget_through(reading.tai, reading.tai);
+        self.reading = Some(reading);
+        if self.own.role == Role::Witness {
+            self.forget_through(reading.tai);
+        }
+        true
     }
 
     /// The offset of `peer`'s clock against this voter's, from the
@@ -1744,7 +1857,8 @@ impl Contact {
             v == self.me
                 || !self.silent(v, now) && self.peer(v).is_some_and(|p| self.within_guard(p, now))
         };
-        !self.config.sets.is_empty()
+        !self.unsure
+            && !self.config.sets.is_empty()
             && self
                 .config
                 .sets
@@ -2021,7 +2135,7 @@ impl Contact {
                 } else {
                     self.set_config(config, &learners);
                 }
-                self.forgotten = Some((self.age, now));
+                self.forgotten = Some(u64::MAX);
             }
             Change::Saved(last) => {
                 self.snapshot_index = Some(last.index);
@@ -2071,7 +2185,7 @@ impl Contact {
                 if let EntryPayload::Membership(_) = entry.payload {
                     for (config, until) in &mut self.earlier {
                         if config.id < Some(entry.log_id) {
-                            until.get_or_insert((self.age, now));
+                            until.get_or_insert(u64::MAX);
                         }
                     }
                 }
@@ -2433,9 +2547,10 @@ impl Contact {
         if let Some(p) = self.peer_mut(r.from) {
             p.restart = Some(RestartPeer {
                 echo: Echo {
+                    process: r.process,
                     seq: r.seq,
                     received_at: at,
-                    silent_at: Some(at),
+                    silent_at: None,
                 },
                 role: r.own.role,
                 config_hash: r.own.config_hash,
@@ -2453,13 +2568,13 @@ impl Contact {
         if report.from == self.me {
             return;
         }
-        let silence = self.timing(now).silence();
-        let sent_at = self.sent_at(report.echo.map_or(0, |e| e.seq));
+        let sent = report.echo.and_then(|e| self.sent(&e));
         let stepped_seq = self.stepped_seq;
         let Some(peer) = self.peer_mut(report.from) else {
             return;
         };
-        if peer.last.as_ref().is_some_and(|l| l.seq >= report.seq) {
+        let newest = peer.last.as_ref().map(|l| (l.process, l.seq));
+        if newest >= Some((report.process, report.seq)) {
             return;
         }
         for &slack in &report.slack {
@@ -2470,19 +2585,19 @@ impl Contact {
         let Some(peer) = self.peer_mut(report.from) else {
             return;
         };
-        if peer.silent(received_at, silence) {
-            peer.silent_until = Some(received_at);
-        }
-        if peer.stepped_at != report.own.stepped_at {
+        // The clock of an earlier process may have been set since.
+        if newest.is_some_and(|(process, _)| process != report.process)
+            || peer.stepped_at != report.own.stepped_at
+        {
             peer.stepped_at = report.own.stepped_at;
             peer.exchanges.clear();
         }
-        if let (Some(echo), Some(t1)) = (report.echo, sent_at)
+        if let (Some(echo), Some(t1)) = (report.echo, sent)
             && echo.seq > peer.echoed
         {
             // Four timestamps: sent here, received there, sent there,
             // received here.
-            let away = received_at.saturating_sub(t1);
+            let away = received_at.saturating_sub(t1.at);
             let held = report.sent_at.saturating_sub(echo.received_at);
             peer.rtt.record(away.saturating_sub(held), received_at);
             peer.echoed = echo.seq;
@@ -2494,7 +2609,7 @@ impl Contact {
             let after_peer = peer.stepped_at.is_none_or(|s| echo.received_at >= s);
             let consistent = report.sent_at >= echo.received_at && held <= away;
             if after_own && after_peer && consistent {
-                let offset = (i128::from(echo.received_at) - i128::from(t1)
+                let offset = (i128::from(echo.received_at) - i128::from(t1.at)
                     + i128::from(report.sent_at)
                     - i128::from(received_at))
                     / 2;
@@ -2504,19 +2619,16 @@ impl Contact {
                 let _ = peer.exchanges.push(Exchange {
                     offset: offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
                     rtt: away - held,
+                    at: t1.reading,
                 });
             }
         }
         peer.restart = None;
         peer.rx_at = received_at;
         if plausible(report.sent_at, received_at) {
-            peer.heard_through = peer.heard_through.max(Some(report.sent_at));
+            peer.heard_through = peer.heard_through.max(report.sent_at);
         }
-        let mut last = report.clone();
-        // One that came before this process sent the seq it names echoes a
-        // report of an earlier process, which a later send must not revive.
-        last.echo = last.echo.filter(|_| sent_at.is_some());
-        peer.last = Some(last);
+        peer.last = Some(report.clone());
         self.note_timed(report, received_at);
         let through = report.committed.map_or(0, |c| c.index);
         // One that departs again names no `Departure` committed: the process
@@ -2572,12 +2684,18 @@ impl Contact {
         }
     }
 
-    /// When this core sent report `seq`, while it is still in the ring. An
-    /// earlier process on the same store may have sent the seq as well, if
-    /// the clock was set back since.
-    fn sent_at(&self, seq: u64) -> Option<u64> {
-        let (sent, at) = self.sent[seq as usize % SENT];
-        (seq > 0 && sent == seq).then_some(at)
+    /// The seq of the report of this process that `report` echoes. One of an
+    /// earlier process on the same store counts for nothing here.
+    pub(crate) fn echoed(&self, report: &Report) -> Option<u64> {
+        let echo = report.echo.filter(|e| e.process == self.process);
+        echo.map(|e| e.seq)
+    }
+
+    /// The report `echo` names, if this process sent it, while it is still
+    /// in the ring.
+    fn sent(&self, echo: &Echo) -> Option<Sent> {
+        let sent = self.sent[echo.seq as usize % SENT];
+        (echo.process == self.process && echo.seq > 0 && sent.seq == echo.seq).then_some(sent)
     }
 
     fn peer(&self, id: NodeId) -> Option<&Peer> {
@@ -2588,15 +2706,16 @@ impl Contact {
         let i = match self.peers.iter().position(|p| p.id == id) {
             Some(i) => i,
             None if self.peers.len() < self.peers.capacity() => {
+                let told = self.dropped.iter().position(|d| d.id == id);
+                let told = told.map(|i| self.dropped.remove(i));
                 self.peers.push(Peer {
                     id,
                     slot: None,
                     restart: None,
                     last: None,
                     rx_at: 0,
-                    silent_until: None,
-                    heard_through: None,
-                    stated: None,
+                    heard_through: told.map_or(0, |d| d.heard_through),
+                    silent_at: told.map_or(0, |d| d.silent_at),
                     echoed: 0,
                     rtt: Window::new(BUCKET, 0),
                     exchanges: Fixed::new(),
@@ -2616,30 +2735,6 @@ impl Contact {
         self.peer(voter).is_none_or(|p| p.silent(now, silence))
     }
 
-    /// The configurations the fence counts at `now`: this voter's own and
-    /// every one named by a voter it does not hold silent and that is a
-    /// member of one already counted.
-    fn counted(&self, now: u64) -> Fixed<&Config, { crate::report::HEARD + 1 }> {
-        let mut counted: Fixed<&Config, { crate::report::HEARD + 1 }> = Fixed::new();
-        let _ = counted.push(&self.config);
-        loop {
-            let mut grew = false;
-            for p in &self.peers {
-                let Some(r) = &p.last else { continue };
-                if self.silent(p.id, now)
-                    || !counted.iter().any(|c| c.contains(p.id))
-                    || counted.iter().any(|c| **c == r.config)
-                {
-                    continue;
-                }
-                grew |= counted.push(&r.config).is_ok();
-            }
-            if !grew {
-                return counted;
-            }
-        }
-    }
-
     // A learner can report the log for catch-up. Only a voter can
     // supply an echo for a quorum, even across a membership change.
     fn voter_echo(&self, voter: NodeId, from: u64) -> Option<Echo> {
@@ -2655,8 +2750,8 @@ impl Contact {
     /// or after `from` and since its newest clock step.
     fn echo(&self, report: &Report, from: u64) -> Option<Echo> {
         report.echo.filter(|e| {
-            self.sent_at(e.seq)
-                .is_some_and(|s| s >= from && plausible(s, e.received_at))
+            self.sent(e)
+                .is_some_and(|s| s.at >= from && plausible(s.at, e.received_at))
                 && e.seq > self.stepped_seq
         })
     }
@@ -2684,14 +2779,19 @@ impl Contact {
     }
 
     /// The configurations of this voter's log a tick that ends at `end`
-    /// takes a majority of: the newest, and each earlier one until a later
-    /// one was known committed 2g before the earliest fence point another
-    /// voter may take for the tick. `None` when they are not all known.
-    fn in_force(&self, end: u64) -> Option<impl Iterator<Item = &Config> + Clone> {
+    /// takes a majority of, judged at `now`: the newest, and each earlier one
+    /// until a later one was known committed 2g before the earliest fence
+    /// point another voter may take for the tick. `None` when they are not
+    /// all known. How long ago that commit was is steady time, taken off the
+    /// clock as this decision reads it: a step of the clock between the two,
+    /// noted or not, moves the commit along with it.
+    fn in_force(&self, end: u64, now: u64) -> Option<impl Iterator<Item = &Config> + Clone> {
         let since = end.saturating_sub(self.fence_reach());
-        let known = self.forgotten.is_none_or(|(_, f)| f < since);
+        let age = self.age;
+        let counts = move |at: u64| now.saturating_sub(age.saturating_sub(at)) >= since;
+        let known = !self.forgotten.is_some_and(counts);
         let earlier = self.earlier.iter();
-        let earlier = earlier.filter(move |(_, until)| until.is_none_or(|(_, u)| u >= since));
+        let earlier = earlier.filter(move |(_, until)| until.is_none_or(counts));
         known.then(|| earlier.map(|(c, _)| c).chain([&self.config]))
     }
 
@@ -2735,13 +2835,12 @@ impl Contact {
     }
 
     /// Whether the tick from `start` to `end`, due at `due`, passed the
-    /// fence: in every set of every counted configuration, a majority, this
+    /// fence: in every set of every configuration in force, a majority, this
     /// voter included, echoed a report it sent at or after `end - w`. An
     /// echo from a voter that held this one silent at or after `due - g`
-    /// does not count, nor does one that names a configuration this voter's
-    /// log does not hold yet. The configurations of its own log count as
-    /// long as another voter may still count a silence under them, and it
-    /// has to be a voter in every set of theirs: the others ask no one else
+    /// does not count, nor does one that cannot tell, nor one that names a
+    /// configuration this voter's log does not hold yet. This voter has to
+    /// be a voter in every one of those sets: the others ask no one else
     /// what it did with the tick.
     ///
     /// A tick that passed is never committed otherwise: no majority can
@@ -2755,32 +2854,24 @@ impl Contact {
             !self.names_later(v)
                 && self
                     .voter_echo(v, from)
-                    .is_some_and(|e| e.silent_at.is_none_or(|s| s < void_from))
+                    .is_some_and(|e| e.silent_at.is_some_and(|s| s < void_from))
         };
-        let Some(mut own) = self.in_force(end) else {
+        let Some(own) = self.in_force(end, now) else {
             return false;
         };
-        let votes =
-            |c: &Config| !c.sets.is_empty() && c.sets.iter().all(|set| set.contains(&self.me));
-        let counted = self.counted(now);
-        let sets = own.clone().chain(counted.iter().copied());
-        own.all(votes)
-            && sets.flat_map(|c| &c.sets).all(|set| {
+        own.clone().all(|c| !c.sets.is_empty())
+            && own.flat_map(|c| &c.sets).all(|set| {
                 let yes = set.iter().filter(|&&v| v == self.me || echoed(v)).count();
-                2 * yes > set.len()
+                set.contains(&self.me) && 2 * yes > set.len()
             })
     }
 
-    /// A majority of every counted set, including this voter where
-    /// named, echoed a report sent within w of `now`.
+    /// A majority of every set of this voter's configuration, this voter
+    /// included where named, echoed a report sent within w of `now`.
     pub fn majority_contact(&self, now: u64) -> bool {
         let heard = |&&v: &&NodeId| self.in_contact(v, now);
         !self.config.sets.is_empty()
-            && self
-                .counted(now)
-                .iter()
-                .flat_map(|c| &c.sets)
-                .all(|set| 2 * set.iter().filter(heard).count() > set.len())
+            && (self.config.sets.iter()).all(|set| 2 * set.iter().filter(heard).count() > set.len())
     }
 
     /// Whether a majority of every set of this voter's configuration, this
@@ -3056,7 +3147,7 @@ impl Contact {
     pub fn evidence(&self, tick: &Tick, digest: u64, rank: u8, now: u64) -> Evidence {
         let mut silence = Ids::new();
         let mut seen = Ids::new();
-        let Some(configs) = self.in_force(tick.end) else {
+        let Some(configs) = self.in_force(tick.end, now) else {
             return Evidence::Wait;
         };
         let from = tick.end.saturating_sub(self.timing(tick.start).w);
@@ -3109,8 +3200,10 @@ impl Contact {
         let due = tick.due + (m - self.timing(tick.start).m);
         let holds = |v: NodeId| {
             if v == self.me {
-                let through = self.peer(voter).and_then(|p| p.heard_through);
-                return now >= due && self.silent(voter, now) && through.is_some_and(|s| s < from);
+                let told = self.peer(voter).zip(self.told_floor());
+                return now >= due
+                    && self.silent(voter, now)
+                    && told.is_some_and(|(p, floor)| p.heard_through.max(floor) < from);
             }
             let last = self.peer(v).and_then(|p| p.last.as_ref());
             last.is_some_and(|r| {
@@ -3118,7 +3211,7 @@ impl Contact {
                 r.sent_at >= due && r.silent.iter().any(stated)
             })
         };
-        let configs = self.in_force(tick.end);
+        let configs = self.in_force(tick.end, now);
         !self.config.sets.is_empty()
             && configs.is_some_and(|mut c| {
                 c.all(|c| {
@@ -3134,7 +3227,7 @@ impl Contact {
     /// `voters`: its later echoes to them say so.
     pub(crate) fn state_silence(&mut self, voters: &[NodeId], now: u64) {
         for p in self.peers.iter_mut().filter(|p| voters.contains(&p.id)) {
-            p.stated = p.stated.max(Some(now));
+            p.silent_at = p.silent_at.max(now);
         }
     }
 
@@ -3710,21 +3803,18 @@ impl Contact {
     }
 
     /// Drops the entries held in time with an apply point up to `t`, once
-    /// they are applied and every voter of the configurations counted at
-    /// `now`, this one included, reported a commit index at or above them.
+    /// they are applied and every voter of the configurations this voter's
+    /// log holds, this one included, reported a commit index at or above them.
     /// Until then a voter that lags is listed each one: the fence's quorum
     /// intersection needs the echoing voter's report to list what it
     /// stores, whatever this voter has decided. That holds for a silent
     /// voter too: it can come back, hear this voter and pass the fence
     /// before the log reaches it. Past 1024 entries kept so, the
     /// voter is told that some are left out instead.
-    pub fn forget_through(&mut self, t: u64, now: u64) {
+    pub fn forget_through(&mut self, t: u64) {
         let mut all = self.committed.map(|c| c.index);
-        for &v in self
-            .counted(now)
-            .iter()
-            .flat_map(|c| c.sets.iter().flatten())
-        {
+        let configs = self.earlier.iter().map(|(c, _)| c).chain([&self.config]);
+        for &v in configs.flat_map(|c| c.sets.iter().flatten()) {
             if v != self.me {
                 let theirs = self.peer(v).and_then(|p| p.last.as_ref()?.committed);
                 all = all.min(theirs.map(|c| c.index));
@@ -3808,8 +3898,15 @@ impl Contact {
     }
 
     /// Builds this period's report for every addressee and hands each to
-    /// `send`, then drops the slack records they carried.
+    /// `send`, then drops the slack records they carried. For a caller that
+    /// takes no clock reading ([`Contact::wake`]): this voter ages by the
+    /// time since its last period, or by one period over a gap of g/2 or
+    /// more, which may be a clock step.
     pub fn period(&mut self, now: u64, send: impl FnMut(NodeId, &Report)) {
+        let gap = now.checked_sub(self.period_at);
+        let gap = gap.filter(|&gap| gap < self.timing(now).g / 2);
+        self.period_at = now;
+        self.grow_to(self.age + gap.unwrap_or(PERIOD));
         self.exchange_period(now, false, send);
     }
 
@@ -3821,16 +3918,13 @@ impl Contact {
     ) {
         self.expire(now);
         let keep = self.kept(now);
-        // A gap of g/2 or more may be a clock step that is not noted yet.
-        let gap = now.checked_sub(self.period_at);
-        let gap = gap.filter(|&gap| gap < self.timing(now).g / 2);
-        self.age += gap.unwrap_or(PERIOD);
-        self.period_at = now;
         self.forget_configs(keep);
-        // The periods on the TAI clock, so a voter restarted on its store
-        // numbers its reports above those of its earlier process.
-        self.seq = (self.seq + 1).max(now / PERIOD + 1);
-        self.sent[self.seq as usize % SENT] = (self.seq, now);
+        self.seq += 1;
+        self.sent[self.seq as usize % SENT] = Sent {
+            seq: self.seq,
+            at: now,
+            reading: self.reading,
+        };
         self.jitter.advance(now);
         for p in &mut self.peers {
             p.rtt.advance(now);
@@ -3840,10 +3934,14 @@ impl Contact {
         }
         self.own.clock_verified = self.clock_verified(now);
         if self.own.clock_verified {
-            let unheard = now.saturating_add(2 * self.timing(now).g);
-            for p in &mut self.peers {
-                p.heard_through.get_or_insert(unheard);
-            }
+            let started = now.saturating_add(2 * self.timing(now).g);
+            self.started.get_or_insert(started);
+        }
+        while let Some(&d) = self.dropped.first()
+            && self.age > d.age + DROPPED
+        {
+            self.dropped.remove(0);
+            self.raise_told(d);
         }
         self.own.required_m = self
             .arrivals
@@ -3856,7 +3954,11 @@ impl Contact {
         let cap = self.timing(now);
         let window = now.saturating_add(cap.cap + cap.w);
 
+        for p in self.peers.iter_mut().filter(|p| p.silent(now, silence)) {
+            p.silent_at = p.silent_at.max(now);
+        }
         self.prepare_report(now, silence);
+        let told_floor = self.told_floor();
         let out = &mut *self.out;
         for &to in &self.addressees {
             let Some(p) = self.peers.iter().find(|p| p.id == to) else {
@@ -3864,13 +3966,11 @@ impl Contact {
             };
             let names = self.names.iter().find(|(id, _)| *id == to);
             out.names = names.map_or(Names::Unnamed, |&(_, n)| n);
-            let silent = p.silent(now, silence);
-            let silent_at = if silent { Some(now) } else { p.silent_until };
             out.echo = p.last.as_ref().map(|r| Echo {
+                process: r.process,
                 seq: r.seq,
                 received_at: p.rx_at,
-                // A silence stated before the clock stepped back stands.
-                silent_at: silent_at.max(p.stated),
+                silent_at: told_floor.map(|f| f.max(p.silent_at)),
             });
             if fresh {
                 out.echo = p.restart.as_ref().map(|r| r.echo);
@@ -4033,6 +4133,7 @@ impl Contact {
     fn prepare_report(&mut self, now: u64, silence: u64) {
         let out = &mut *self.out;
         out.from = self.me;
+        out.process = self.process;
         out.seq = self.seq;
         out.sent_at = now;
         out.committed = self.committed;
@@ -4058,12 +4159,12 @@ impl Contact {
         out.inputs.clone_from(&self.inputs);
         out.silent.clear();
         out.heard.clear();
-        for p in &mut self.peers {
+        let told_floor = self.told_floor().filter(|_| self.own.clock_verified);
+        let out = &mut *self.out;
+        for p in &self.peers {
             if p.silent(now, silence) {
-                // Stated on a verified clock alone: the echoes that repeat
-                // the instant fence the peer up to it.
-                if let (true, Some(heard_through)) = (self.own.clock_verified, p.heard_through) {
-                    p.stated = p.stated.max(Some(now));
+                if let Some(floor) = told_floor {
+                    let heard_through = p.heard_through.max(floor);
                     let _ = out.silent.push(Silent {
                         voter: p.id,
                         heard_through,

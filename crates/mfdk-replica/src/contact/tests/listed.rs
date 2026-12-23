@@ -143,7 +143,7 @@ fn a_voter_behind_a_peers_snapshot_withholds() {
             match by {
                 By::Install => cs[1].follow(Change::Installed(nine), healed),
                 By::Restart | By::Purged => {
-                    let mut c = Contact::new(2, Role::Engine, T);
+                    let mut c = restarted(&cs[1]);
                     c.set_config(config(&[&[1, 2, 3]]), &[]);
                     c.follow(Change::Saved(nine), healed);
                     if matches!(by, By::Restart) {
@@ -217,12 +217,12 @@ fn entries_past_the_kept_ones_withhold_instead_of_growing() {
             }
             round(&mut cs, now * 2, &[(1, 3), (2, 3)]);
             for c in &mut cs[..2] {
-                c.forget_through(now, now);
+                c.forget_through(now);
             }
         }
         let at = 2 * n * MS;
         for c in &mut cs[..2] {
-            c.forget_through(at - 1, at - 1);
+            c.forget_through(at - 1);
             assert_eq!(c.settled.len(), SETTLED);
         }
         assert!(cs[0].known().len() < 50);
@@ -265,7 +265,7 @@ fn a_voter_that_stores_what_a_peer_left_out_commits() {
             c.follow(Change::Committed(&command(9, at)), at - 30_500_000);
         }
         if restart {
-            cs[1] = Contact::new(2, Role::Engine, T);
+            cs[1] = restarted(&cs[1]);
             cs[1].set_config(config(&[&[1, 2, 3]]), &[]);
             cs[1].follow(Change::Saved(nine), at - 30 * MS);
         } else {

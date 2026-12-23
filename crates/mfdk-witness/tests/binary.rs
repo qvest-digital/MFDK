@@ -109,7 +109,8 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     let file = |name: &str| dir.join(name).display().to_string();
     let contact = TcpListener::bind("127.0.0.1:0").unwrap();
     let (one, witness) = (contact.local_addr().unwrap(), port::free());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mfdk-witness"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mfdk-witness"));
+    command
         .env_clear()
         .env("MFDK_CLUSTER_ID", "w")
         .env("MFDK_STORE", file("store"))
@@ -127,19 +128,9 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
         .env("MFDK_PEER_CA", file(""))
         .env("MFDK_PEER_HOST", "127.0.0.1")
         .env("MFDK_OPS_LISTEN", "127.0.0.1:0")
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let _running = Running(child, dir.clone());
-    let mut lines = BufReader::new(stdout).lines();
-    let addr = loop {
-        let line = lines.next().expect("the witness exited").unwrap();
-        let record: Value = serde_json::from_str(&line).unwrap();
-        if record["event"] == "ops.listening" {
-            break record["address"].as_str().unwrap().to_owned();
-        }
-    };
+        .stdout(Stdio::piped());
+    let mut running = Running(command.spawn().unwrap(), dir.clone());
+    let addr = started(&mut running.0);
     // Started once its store and log are open, which the first turn follows.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while get(&addr, "/startupz").0 != 200 || get(&addr, "/status").0 != 200 {
@@ -180,7 +171,7 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     // Each turn samples the peers: slot 1 has an age once it reports, slot
     // 2, which nobody runs, has none.
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let engine = runtime.block_on(engine(&dir, contact, witness));
+    let engine = runtime.block_on(engine(&dir, contact, witness.clone()));
     let age = |slot: &str| -> f64 {
         let metrics = get(&addr, "/metrics").1;
         let series = format!("mfdk_peer_contact_age_seconds{{peer=\"{slot}\"}} ");
@@ -197,7 +188,52 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(age("2").is_nan());
+
+    // A second process on the store of the running one is refused; one after
+    // it was killed is not. The engine has heard the first by then.
+    let heard = |after: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(l) = engine.latest().get("w")
+                && l.at > after
+            {
+                return l.at;
+            }
+            assert!(std::time::Instant::now() < deadline, "not heard");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    heard(0);
+    let out = command
+        .env("MFDK_CONTACT_LISTEN", "127.0.0.1:0")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(78), "{said}");
+    assert!(said.contains("another process runs on the store"), "{said}");
+    running.0.kill().unwrap();
+    running.0.wait().unwrap();
+    command.env("MFDK_CONTACT_LISTEN", &witness);
+    let before = heard(0);
+    running.0 = command.spawn().unwrap();
+    started(&mut running.0);
+    heard(before);
     drop(engine);
+}
+
+/// The ops address `witness` logs as it starts.
+fn started(witness: &mut Child) -> String {
+    let mut lines = BufReader::new(witness.stdout.take().unwrap()).lines();
+    loop {
+        let line = lines.next().expect("the witness exited").unwrap();
+        let record: Value = serde_json::from_str(&line).unwrap();
+        if record["event"] == "ops.listening" {
+            let addr = record["address"].as_str().unwrap().to_owned();
+            // Read on, so the pipe neither fills nor breaks.
+            std::thread::spawn(move || lines.for_each(drop));
+            return addr;
+        }
+    }
 }
 
 // The witness never runs unseated: an empty cluster id refuses its

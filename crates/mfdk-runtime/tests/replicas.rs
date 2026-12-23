@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, all_commit,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, again, all_commit,
     check_taken, connect, decide, decide_at, decide_computed, decide_from, decide_hashed, fences,
     fences_hashing, formed,
 };
@@ -708,19 +708,6 @@ fn timings(entries: &[LogEntry]) -> Vec<mfdk_replica::contact::Timing> {
     entries.iter().filter_map(timing).collect()
 }
 
-/// Starts engine `k` of `set` again, once the listeners of its last
-/// start closed.
-fn again(set: &Set, k: u32) -> Replica {
-    let deadline = Instant::now() + STUCK;
-    loop {
-        match set.engine(k, [7; 32]) {
-            Ok(r) => return r,
-            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Whether `r`'s log applied a `Restart`, and the starting timing then.
 fn restarted(r: &Replica) -> Option<Option<mfdk_replica::contact::Timing>> {
     let commands = r.commands.timeline().lock().unwrap();
@@ -734,7 +721,11 @@ fn again_with(set: &Set, k: u32, marker: impl Marker + Clone + Send + Sync + 'st
     loop {
         match set.engine_with(k, [7; 32], tai_now, marker.clone(), |_| None) {
             Ok(r) => return r,
-            Err(e) if e.message.contains("in use") && Instant::now() < deadline => {}
+            Err(e)
+                if ["in use", "another process runs"]
+                    .iter()
+                    .any(|w| e.message.contains(w))
+                    && Instant::now() < deadline => {}
             Err(e) => panic!("{}", e.message),
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1000,7 +991,14 @@ fn untimed(set: &mut Set) {
         for r in replicas {
             r.stop();
         }
-        let mut store = Store::open(&set.path("0"), store_bound(MAX_STATE)).unwrap();
+        let mut store = loop {
+            match Store::open(&set.path("0"), store_bound(MAX_STATE)) {
+                Err(mfdk_replica::Error::StoreInUse) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                opened => break opened.unwrap(),
+            }
+        };
         let entries = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
         if timings(&entries).is_empty() {
             return;

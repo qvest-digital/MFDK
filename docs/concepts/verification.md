@@ -41,15 +41,23 @@ reports its clock verified and is not [judged out](#clock-verdicts).
 ### Steps
 
 A scheduler, the tick thread in hard-rt and the clock thread in
-soft-rt, reads the TAI clock between two reads of `CLOCK_MONOTONIC` at
-each wake, and `Watch` compares each reading with the previous one
+soft-rt, reads the TAI clock between two reads of `CLOCK_MONOTONIC_RAW`,
+which no time daemon slews, at each wake, and `Watch` compares each reading with the previous one
 (`Steps::wake`). A step is a jump of TAI against the monotonic clock
 past the allowance, `min(tau, g/2)`, plus the wider of the two
 brackets. Every scheduler counts its steps in `ClockSteps`, a
 singleton's at the g its descriptor declares, and the runtime logs the
-count as it grows. The witness runs no tick: its contact thread reads
-the clock at each wake, once per report period, against `g/2`
-(`Contact::wake`).
+count as it grows.
+
+A voter, engine or witness, also reads its clock each time it takes its
+contact core: before it decides a tick and before it builds a report
+(`Contact::wake`). There a step is TAI moving more than `g/2` in all
+against the monotonic clock since the last reading or since the oldest
+exchange the clock is verified with, half of both brackets counted in, so
+jumps too small to be a step add up to one. An exchange counts for 1 s, in
+which the clocks drift apart by far less. A reading whose bracket is wider
+than `g/2` cannot tell: it is taken again, four times at most, and the
+clock is not verified until a narrower one is taken.
 
 ```text
 scheduler wake --step, count n--> ClockSteps --> decider: Contact::clock_step
