@@ -344,6 +344,25 @@ fn randoms(seeds: std::ops::Range<u64>, most: usize) {
     assert!(decisions > 0 && later > 0 && diverged > 0 && witness > 0);
 }
 
+// Every engine that carries state withheld a bad tick and is in shadow
+// beside a peer that committed, so only a naming its first engine learns in
+// time ends the silence. The first learns one of the usual lead late, time
+// and again: a later one waits longer.
+#[test]
+fn a_set_all_in_shadow_is_back_on_air_after_a_naming() {
+    let mut case = random(1_751);
+    case.class3 = Some(mfdk_sim::Class3 {
+        core: true,
+        prepared: 30 * MS,
+        speed: (3, 1),
+        history: 1_000 * MS,
+        snapshots: None,
+    });
+    let o = run(&case);
+    assert!(o.conflicts.is_empty(), "{:?}", o.conflicts);
+    assert!(o.gap_ms <= LONGEST, "dark for {} ms", o.gap_ms);
+}
+
 // A leader holds commands back past their apply point, and its snapshot is
 // installed before it decides them: they stand, since another engine applied
 // them. The installed voter lacks them as the leader does and withholds;

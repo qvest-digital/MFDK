@@ -102,9 +102,15 @@ What this costs:
   hashed whole once a second.
 - With the states of several engines in doubt, one commits by its rank, at
   equal ranks the lowest id, and the others stay in shadow until a unit
-  equals its unit, a naming puts one of them first, or they take the set's
-  state. If the one that commits stops meanwhile, the output is dark until
-  a naming, and a naming without a baseline ends no shadow.
+  equals its unit or a naming puts one of them first. In a set of three
+  or more a unit that differs from that of one peer alone diverges none of
+  them, so they do not take its state either: started again, one joins
+  from it.
+- If the engine that commits stops meanwhile, the output is dark until a
+  naming its first engine learned in time. A naming without a baseline ends
+  no shadow, and the next follows about 1 s later. Each naming made while
+  nobody commits applies later than the last
+  ([below](#the-rank-order)).
 
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.
@@ -247,8 +253,12 @@ first:     none named yet: a committing replica that reports a key,
            with none heard committing and no other named: the
            baseline, named again unchanged, since only a naming newer
            than its withdrawal resumes a voter; one diverged or gone
-           is never named again
-apply at:  the floor the entry is stamped at
+           is never named again; from the third naming in a row that
+           nobody commits after, any other candidate, on base or not
+apply at:  the floor the entry is stamped at; for each further naming in
+           a row made while no engine heard commits, 1, 3, then 7 leads
+           past it, so an engine slow to learn one learns the next in
+           time
 P:         per output, the first switch point at or after the apply
            point
 start:     the end of the first whole unit from P on every output,

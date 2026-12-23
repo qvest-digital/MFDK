@@ -756,8 +756,8 @@ impl Leader {
     }
 
     /// The `Baseline` to append at `now`, if the rank order or the key
-    /// changes ([`Naming::name`]). It is stamped at its floor, which is
-    /// its apply point; `splices` place each output's P and first unit
+    /// changes ([`Naming::name`]). It is stamped at its floor, and applies
+    /// there or [`Naming::backoff`] leads later; `splices` place each output's P and first unit
     /// for its start bound, and `target` is the digest of the revision a
     /// roll moves the engines to. Without an estimate E nothing is named.
     pub fn name(
@@ -779,7 +779,9 @@ impl Leader {
         });
         let mut candidates = contact.candidates(now);
         off_base(&mut candidates, self.with_base.as_deref());
-        let named = self.naming.name(&candidates, current, target, floor, now)?;
+        let wait = self.naming.backoff() * lead;
+        let apply = self.lead.floor(math, e + wait, floor);
+        let named = self.naming.name(&candidates, current, target, apply, now)?;
         contact.raise_floor(floor);
         Some(Entry {
             e_ns: e,
@@ -788,7 +790,7 @@ impl Leader {
                 order: named.order,
                 key: named.key,
                 versions: named.versions,
-                apply_ns: floor,
+                apply_ns: apply,
             },
         })
     }
