@@ -48,8 +48,6 @@ const RULES: &str = include_str!("../../../alerts/mfdk.rules.yaml");
 /// The dashboard the ConfigMap of `monitoring.dashboard` carries, the
 /// chart's `files/mfdk-function.json`.
 const DASHBOARD: &str = include_str!("../../../dashboards/mfdk-function.json");
-/// The StatefulSet annotation that holds how many ready pods the set needs.
-pub const READY_MIN: &str = "mfdk.qvest-digital.com/ready-min";
 /// The class readiness expression, true for a StatefulSet with at least
 /// its `ready-min` ready pods. The annotation is read through `string()`:
 /// an evaluator that binds the object as a dynamic value refuses `int()`

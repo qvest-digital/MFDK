@@ -1128,7 +1128,8 @@ impl Contact {
     /// This engine's config hash alone, for its reports, without a
     /// compatibility key or versions: [`Contact::version_mismatch`] then
     /// finds no mismatch.
-    pub fn set_config_hash(&mut self, config_hash: [u8; 32]) {
+    #[cfg(test)]
+    pub(crate) fn set_config_hash(&mut self, config_hash: [u8; 32]) {
         self.own.config_hash = Some(config_hash);
     }
 
@@ -3056,7 +3057,8 @@ impl Contact {
     /// Whether a tick holding apply points up to `t` is degraded at `now`
     /// by an entry this voter cannot resolve: one unresolved, or one a
     /// voter it hears could not list.
-    pub fn unresolved_through(&self, t: u64, now: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) fn unresolved_through(&self, t: u64, now: u64) -> bool {
         self.known
             .iter()
             .any(|k| k.held == Held::Unresolved && k.apply_ns <= t)

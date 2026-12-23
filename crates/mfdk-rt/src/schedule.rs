@@ -99,7 +99,7 @@ pub struct Schedule<M> {
     profile: Profile,
     /// The declared durations, which the write lateness is built from.
     floor: Timing,
-    /// The durations in force: the floor, or what [`Schedule::adapt`] set.
+    /// The durations in force: the floor, or what [`Schedule::set_margin`] set.
     timing: Timing,
     continuous: bool,
     budget: u64,
@@ -160,19 +160,6 @@ impl<M: IndexMath> Schedule<M> {
         // Every tick's instants are the end plus these durations.
         schedule.span(&floor).ok_or(Error::Overflow)?;
         Ok(schedule)
-    }
-
-    /// This schedule with a measured or adapted `margin` and a measured
-    /// wake `jitter` in force, neither below the floor. The instants move
-    /// with them; the write lateness stays at the floor.
-    pub fn adapt(self, margin: u64, jitter: u64) -> Result<Self, Error> {
-        let timing = Timing {
-            margin: margin.max(self.floor.margin),
-            jitter: jitter.max(self.floor.jitter),
-            ..self.floor
-        };
-        self.span(&timing).ok_or(Error::Overflow)?;
-        Ok(Schedule { timing, ..self })
     }
 
     /// Writes `ahead` ns ahead of the clock: a tick's due, earliest commit,
@@ -560,34 +547,6 @@ mod tests {
         assert!(ahead.times(first).unwrap().due >= NOW);
         assert!(ahead.times(first - 1).unwrap().due < NOW);
         assert_eq!(ahead.write_ahead(u64::MAX), Err(Error::Overflow));
-    }
-
-    // The flow tags carry the floor, and every replica writes the same
-    // document whatever it measured.
-    #[test]
-    fn measured_values_move_the_instants_never_the_write_lateness() {
-        for profile in [Profile::Singleton, Profile::Replicated] {
-            let s = schedule(rate(50, 1), 1, 2, profile);
-            let k = s.first_tick(NOW, 0).unwrap();
-            let t = s.times(k).unwrap();
-            let m = s.adapt(15 * MS, 3 * MS).unwrap();
-            assert_eq!(m.lateness(), s.lateness(), "{profile:?}");
-            let moved = m.times(k).unwrap();
-            assert_eq!(moved.due, t.due + 5 * MS);
-            let jitter = match profile {
-                Profile::Singleton => 3 * MS,
-                Profile::Replicated => 0,
-            };
-            assert_eq!(moved.bound, t.bound + 5 * MS + jitter);
-        }
-        let s = schedule(rate(50, 1), 1, 1, Profile::Singleton);
-        let k = s.first_tick(NOW, 0).unwrap();
-        assert_eq!(
-            s.adapt(0, 0).unwrap().times(k),
-            s.times(k),
-            "below the floor"
-        );
-        assert_eq!(s.adapt(u64::MAX, 0).unwrap_err(), Error::Overflow);
     }
 
     // A margin set higher or lower moves every instant from the due time on

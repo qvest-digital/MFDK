@@ -1571,7 +1571,6 @@ fn an_engine_hands_its_lane_the_margin_in_force_at_each_tick() {
             .all(|r| r.exchange.with(|c, _| c.timing(t(apply))) == raised)
     });
     let first = apply - 3;
-    assert!(replicas.iter().all(|r| r.margin_now() == TIMING.m));
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         let _stop = Stop(&stop);
@@ -1591,9 +1590,6 @@ fn an_engine_hands_its_lane_the_margin_in_force_at_each_tick() {
             }
         }
     });
-    // A joiner's read window takes the M in force once it applies.
-    wait("the raise applies", || tai_now() >= t(apply));
-    assert!(replicas.iter().all(|r| r.margin_now() == raised.m));
     for r in replicas {
         r.stop();
     }

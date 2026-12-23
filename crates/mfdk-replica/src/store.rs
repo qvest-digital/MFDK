@@ -474,7 +474,8 @@ impl Store {
 
     /// Whether a snapshot was refused because its state does not decode.
     /// openraft stops at the refused install; the replica then exits 78.
-    pub fn is_refused(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_refused(&self) -> bool {
         self.lock().refused
     }
 

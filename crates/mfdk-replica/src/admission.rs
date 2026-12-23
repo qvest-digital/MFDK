@@ -304,7 +304,8 @@ impl Admission {
     }
 
     /// Whether the command at `slot` holds a lock.
-    pub fn holds_lock(&self, slot: &Slot) -> bool {
+    #[cfg(test)]
+    pub(crate) fn holds_lock(&self, slot: &Slot) -> bool {
         self.locks.contains_key(slot)
     }
 

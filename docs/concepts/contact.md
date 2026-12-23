@@ -212,9 +212,9 @@ no other voter degrades alike. A report lists only what the sender's log
 holds: entries the log drops for a new leader's are no longer listed.
 Committing an entry, with an apply point or without, drops every other
 entry known at its index.
-`unresolved_through(t)` says whether ticks up to t hold an unresolved
-entry, reach the `unlisted_min` of a voter not held silent, or whether
-this voter's log lacks the `unlisted_through` of one.
+A tick is degraded from the apply point of an unresolved entry on, from
+the `unlisted_min` of a voter not held silent on, and where this voter's
+log lacks the `unlisted_through` of one.
 
 The fence is safe only if the voter that echoes lists each entry it stores
 and the other lacks. Where it cannot, it says so, and the other withholds:

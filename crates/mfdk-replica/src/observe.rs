@@ -467,33 +467,6 @@ pub fn majority(values: &[u64], voters: usize) -> Option<u64> {
         .find(|v| 2 * values.iter().filter(|x| *x == v).count() > voters)
 }
 
-/// A read window with two ticks of padding, `(catchup + 2) tau + M + |d|`.
-/// Returns `None` on overflow.
-pub fn read_window(catchup: u64, tau: u64, m: u64, offset: i64) -> Option<u64> {
-    catchup
-        .checked_add(2)?
-        .checked_mul(tau)?
-        .checked_add(m)?
-        .checked_add(offset.unsigned_abs())
-}
-
-/// An input whose committed history is shorter than a joining voter needs:
-/// its read window plus the resync budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HistoryShort {
-    pub input: u16,
-    /// The history the voter needs, in ns.
-    pub need: u64,
-    /// The committed history, in ns.
-    pub have: u64,
-}
-
-/// The readable history of a flow ring of `grain_count` grains: one grain
-/// is being written.
-pub fn readable_history(grain_count: u64, tau: u64) -> u64 {
-    grain_count.saturating_sub(1).saturating_mul(tau)
-}
-
 /// How long a clock verdict's cause holds before the leader enters it, and
 /// the least time between two entries of one uncommitted verdict.
 pub const CLOCK_HOLD_NS: u64 = 1_000 * MS;
@@ -1141,33 +1114,6 @@ impl Observed {
             }
         }
         entries
-    }
-
-    /// Checks the supplied windows against committed histories at `t`.
-    /// Returns the least spare history, or the first input short of its
-    /// window plus the resync budget. Unknown histories impose no bound.
-    /// The runtime checks each input separately so a short input can
-    /// take its declared fill while the others replay.
-    pub fn join_history(
-        &self,
-        t: u64,
-        windows: impl IntoIterator<Item = (u16, u64)>,
-    ) -> Result<u64, HistoryShort> {
-        let mut least = u64::MAX;
-        for (input, window) in windows {
-            let Some(have) = self.history_at(input, t) else {
-                continue;
-            };
-            // A window too large to add the budget to needs more than any
-            // history holds.
-            let need = window.checked_add(RESYNC_NS);
-            if need.is_none_or(|n| have < n) {
-                let need = need.unwrap_or(u64::MAX);
-                return Err(HistoryShort { input, need, have });
-            }
-            least = least.min(have - window);
-        }
-        Ok(least)
     }
 
     /// The `InputFlow` entry at log `index` gave `input` the flow of
@@ -2049,32 +1995,6 @@ mod tests {
         }
     }
 
-    // The window at catch-up 1, 50p, M 30 ms and d -5 ms is (1 + 2) 20 +
-    // 30 + 5 = 95 ms; a join needs it and 50 ms more. Input 2's 160 ms
-    // leaves the most, input 1's 145 ms the least: 50 ms. Below 145 ms the
-    // join is refused, naming 145 ms; an input never reported bounds
-    // nothing.
-    #[test]
-    fn a_join_needs_history_for_its_window_and_the_resync_budget() {
-        let window = read_window(1, TAU, 30 * MS, -5 * MS as i64).unwrap();
-        assert_eq!(window, 95 * MS);
-        assert_eq!(read_window(u64::MAX, TAU, 0, 0), None);
-        assert_eq!(readable_history(8, TAU), 140 * MS);
-        let mut o = Observed::default();
-        assert_eq!(o.join_history(0, [(1, window)]), Ok(u64::MAX));
-        o.apply(&history(1, 145 * MS));
-        o.apply(&history(2, 160 * MS));
-        assert_eq!(o.join_history(0, [(1, window), (2, window)]), Ok(50 * MS));
-        o.apply(&history(1, 145 * MS - 1));
-        let short = HistoryShort {
-            input: 1,
-            need: 145 * MS,
-            have: 145 * MS - 1,
-        };
-        assert_eq!(o.join_history(0, [(2, window), (1, window)]), Err(short));
-        assert_eq!(o.join_history(0, [(2, window), (3, window)]), Ok(65 * MS));
-    }
-
     // An activation brings its input up at its apply point, as what was
     // seen of the flow it leaves says nothing of the next; an observation
     // that applies at that very point stands, in whichever order a replica
@@ -2209,39 +2129,15 @@ mod tests {
         assert_eq!(least, [history_at(1, 130 * MS, 9)]);
     }
 
-    // A window too large to add the resync budget to needs more than any
-    // history holds.
-    #[test]
-    fn a_window_past_64_bits_refuses_the_join() {
-        let mut o = Observed::default();
-        o.apply(&history(1, u64::MAX));
-        let short = HistoryShort {
-            input: 1,
-            need: u64::MAX,
-            have: u64::MAX,
-        };
-        assert_eq!(o.join_history(0, [(1, u64::MAX)]), Err(short));
-        assert_eq!(
-            o.join_history(0, [(1, u64::MAX - RESYNC_NS)]),
-            Ok(RESYNC_NS)
-        );
-    }
-
-    // A larger history admits a join only from its apply point: before
-    // it, the smaller one in force refuses a window of 120 ms.
+    // A larger history counts only from its apply point: before it, the
+    // smaller one is in force.
     #[test]
     fn a_history_applies_from_its_apply_point() {
         let mut o = Observed::default();
         o.apply(&history(1, 145 * MS));
         o.apply(&history_at(1, 200 * MS, 100));
-        let window = [(1, 120 * MS)];
-        let short = HistoryShort {
-            input: 1,
-            need: 170 * MS,
-            have: 145 * MS,
-        };
-        assert_eq!(o.join_history(99, window), Err(short));
-        assert_eq!(o.join_history(100, window), Ok(80 * MS));
+        assert_eq!(o.history_at(1, 99), Some(145 * MS));
+        assert_eq!(o.history_at(1, 100), Some(200 * MS));
         o.prune(150);
         assert_eq!(o.history[&1], [(100, 200 * MS)]);
     }

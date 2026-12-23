@@ -1485,13 +1485,6 @@ impl Replica {
         })
     }
 
-    /// The set's margin M in force now, from the timing entries this
-    /// replica holds in time: the one a lane follows from the tick it
-    /// applies to, and a joiner's read window takes.
-    pub fn margin_now(&self) -> u64 {
-        self.exchange.with(|c, now| c.timing(now).m)
-    }
-
     /// Hands the core requests peers make of this replica to `cores`, for
     /// cores of at most `max` bytes.
     pub fn donate(&self, cores: mpsc::Sender<CoreCall>, max: usize) {
