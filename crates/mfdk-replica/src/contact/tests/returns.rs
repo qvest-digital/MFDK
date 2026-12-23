@@ -86,7 +86,10 @@ fn history(case: Case) -> [Lane; 4] {
     // Back, X looks at every tick whose commit bound may lie ahead.
     let again = first(case.back + case.replay - 20);
     let mut lanes = [first(0), again, first(0), first(0)];
+    // Stateless: a tick X committed clean leaves the others, which hold it
+    // degraded, as they were, so they commit the later ones through.
     let mut n = Net::new(3, C3, 0);
+    n.cs.iter_mut().for_each(|c| c.set_stateless(true));
     let departure = Departure {
         voter: 1,
         class: Class::Roll,
@@ -105,6 +108,7 @@ fn history(case: Case) -> [Lane; 4] {
         } else if ms == case.back {
             n.cs[0] = Net::new(3, C3, 0).cs.remove(0);
             n.cs[0].set_process(1);
+            n.cs[0].set_stateless(true);
             entry(&mut n.cs[0]);
             assert_eq!(n.cs[0].departure(), None);
         }
