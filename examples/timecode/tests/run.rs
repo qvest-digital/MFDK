@@ -1057,11 +1057,32 @@ fn an_engine_of_a_set_configured_to_write_ahead_is_refused() {
 // At 25p libmxl's default 200 ms ring, not the 280 ms the other tests
 // take, leaves a reference reader no room ahead of the clock, so a
 // configured write-ahead holds the start: the process writes nothing,
-// says why, shows the hold and ends clean on SIGTERM.
+// says why, shows the hold and ends clean on SIGTERM. Past the window its
+// heartbeat may stand still for, the probes find it started, alive and not
+// ready, on a first start and on one that takes its values from the marker.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_ring_too_short_for_the_write_ahead_holds_the_start() {
-    let mut b = Booking::new("ring-short");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let timing = mfdk_replica::contact::Timing {
+        w: 8_000_000,
+        g: 6_000_000,
+        d: 10_000_000,
+        m: 0,
+        cap: 100_000_000,
+    };
+    let marker = process::bootstrap(&timing, process::INSTANCE);
+    ring_short_held(&runtime, "ring-short", None);
+    ring_short_held(&runtime, "ring-short-marker", Some(marker));
+}
+
+fn ring_short_held(runtime: &tokio::runtime::Runtime, name: &str, marker: Option<String>) {
+    let mut b = Booking::new(name);
+    b.in_cluster(runtime, marker);
     fs::remove_file(b.dir.join("mxl/options.json")).unwrap();
     b.write(
         "parameters.json",
@@ -1086,7 +1107,14 @@ fn a_ring_too_short_for_the_write_ahead_holds_the_start() {
         held.ends_with("below the write-ahead 40000 us: not writing until stopped"),
         "{held}"
     );
-    let metrics = ops_get(&ops_addr(&said), "/metrics");
+    let ops = ops_addr(&said);
+    let window = Duration::from_nanos(mfdk_obs::health::SUPERVISOR_WINDOW_NS);
+    std::thread::sleep(window + Duration::from_secs(1));
+    for (path, code) in [("/startupz", 200), ("/livez", 200), ("/readyz", 503)] {
+        let (got, body) = process::ops_response(&ops, path).unwrap();
+        assert_eq!(got, code, "{name}: {path}: {body}");
+    }
+    let metrics = ops_get(&ops, "/metrics");
     for series in [
         "mfdk_replica_start_held{reason=\"ring_short\"} 1\n",
         "mfdk_lifecycle_state{state=\"starting\"} 1\n",

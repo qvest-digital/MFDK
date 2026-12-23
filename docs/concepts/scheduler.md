@@ -82,7 +82,8 @@ At 50p on libmxl's 200 ms ring (H = 180 ms) that is 47.8 ms with a
 with, so it is known before the first write. Where X exceeds an
 output's bound, the process writes nothing: it stays `starting` with
 `mfdk_replica_start_held{reason="ring_short"}` at 1, logs
-`replica.start_held`, and exits cleanly when stopped. X is never
+`replica.start_held`, and exits cleanly when stopped. While it waits
+`/startupz` and `/livez` answer 200 and `/readyz` 503. X is never
 lowered to fit. [`mfdk check`](../reference/check.md#history) prints the
 bound and the history each rate needs. Every input is read as it is
 written: no read mode follows a writer ahead of the clock.

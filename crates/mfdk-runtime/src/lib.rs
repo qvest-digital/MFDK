@@ -1846,7 +1846,27 @@ where
                 ),
                 json!({"reason": "ring_short", "output": name, "ring_ns": bound, "ahead_ns": ahead}),
             );
-            while wait_signal(signals, POLL).is_none() {}
+            // The wait for the inputs can have turned it ready, and a start on
+            // a restored marker reaches this hold without having started.
+            if obs.health.ready() {
+                obs.health.set_ready(false);
+                log(events::READINESS, "not ready", json!({"ready": false}));
+            }
+            obs.health.start(0);
+            let signal = loop {
+                obs.health.beat(Beat::Supervisor);
+                let clock = ClockStatus::read(&math).ok();
+                obs.publish_status(false, clock, 0, (threads.strict, threads.require_fifo));
+                if let Some(signal) = wait_signal(signals, PUBLISH) {
+                    break signal;
+                }
+            };
+            log(
+                events::SIGNAL,
+                &format!("signal {signal} while a short ring held the start"),
+                json!({"signal": signal}),
+            );
+            extensions.stop()?;
             return Ok(Exit::clean());
         }
     }
