@@ -712,7 +712,7 @@ impl Replica {
                 .ok_or_else(|| Exit::refused(format!("{n} is not set")))
         };
         let component = &s.descriptor["components"][0];
-        let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
+        let max_state = state_max(component)?;
         let mut keys = command_keys(component);
         let mut known = crate::replica::command_digests(s.descriptor);
         for name in &s.is05 {
@@ -1610,6 +1610,13 @@ fn hold_cap<M: IndexMath + Copy>(
         at.times(k)?.due,
         at.allowance(),
     ))
+}
+
+/// The largest encoded state `component` declares, in bytes.
+pub(crate) fn state_max(component: &Value) -> Result<u64, Exit> {
+    component["state"]["maxBytes"]
+        .as_u64()
+        .ok_or_else(|| Exit::refused("the state declares no maxBytes"))
 }
 
 /// The keys each command of `component` writes, by name: a command
@@ -3554,6 +3561,16 @@ mod tests {
         let list = peers(&w2, "0").unwrap();
         assert_eq!(slots(&list), ["1", "w"]);
         assert_eq!(list[1].log, "p-w.svc:9443");
+    }
+
+    // The store's bound counts the state's: taken as 0, it is too small
+    // for a snapshot of the state.
+    #[test]
+    fn a_state_without_a_bound_is_refused() {
+        assert_eq!(state_max(&json!({"state": {"maxBytes": 64}})).unwrap(), 64);
+        let e = state_max(&json!({"state": {}})).unwrap_err();
+        assert_eq!(e.code, crate::exit::REFUSED, "{}", e.message);
+        assert_eq!(e.message, "the state declares no maxBytes");
     }
 
     // A set starts at w 8 ms and the descriptor's clock guard, 6 ms when it

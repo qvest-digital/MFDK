@@ -1428,10 +1428,7 @@ where
     // state, constructed before any start tick is chosen as the live
     // reducer's is.
     let at = {
-        let max_bytes = component["state"]["maxBytes"]
-            .as_u64()
-            .and_then(|b| usize::try_from(b).ok())
-            .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
+        let max_bytes = replica::state_max(component)? as usize;
         let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
         (max_bytes, domain, rate, block)
     };
