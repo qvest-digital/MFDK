@@ -2,7 +2,8 @@
 //! raises: no two engine voters commit one tick with different content.
 
 use mfdk_replica::contact::{Held, Timing};
-use mfdk_sim::{Case, Cut, Elect, MS, Outcome, Part, Raise, Stall, run};
+use mfdk_sim::{Case, Cut, Elect, MS, Name, Outcome, Part, Raise, Rng, Stall, run};
+use mfdk_time::Rate;
 
 fn safe(case: &Case) -> Outcome {
     let o = run(case);
@@ -295,7 +296,7 @@ fn an_entry_a_new_term_overwrote_is_never_held_in_time() {
 }
 
 #[test]
-fn a_raise_of_w_applies_at_its_floor() {
+fn a_raise_of_w_withholds_no_tick() {
     for seed in 0..4 {
         let mut case = Case::new(seed);
         case.extra_ticks = 0;
@@ -309,6 +310,72 @@ fn a_raise_of_w_applies_at_its_floor() {
         let o = safe(&case);
         assert_eq!((o.withheld_late, o.unresolved), (0, 0), "{o:?}");
     }
+}
+
+// Ticks of 10 ms. w rises from 8 to 44 ms at 480 ms, and a command logged
+// after the raise applies at 470 ms. 0's and 1's clocks are 2g behind 2's.
+// 1's log stalls until shortly before the command's deadline, so its
+// reports to 2 do not list it. 2 hears neither the leader nor its log, and
+// goes deaf before 1's log runs on. It withholds the ticks before the raise
+// and is named the baseline about where it applies: it passes the fence of
+// the tick there by the wide w. Were 0 and 1 to judge the command by the
+// narrow w alone, they would commit that tick with it.
+#[test]
+fn a_command_logged_after_a_raise_and_applying_before_it_splits_no_tick() {
+    let mut split = vec![];
+    let mut deaf_committed = 0;
+    for seed in 0..60 {
+        let mut r = Rng::new(seed);
+        let mut case = Case::new(seed);
+        case.rate = Rate::new(100, 1).unwrap();
+        case.lead_ticks = 8;
+        case.every = 10_000 * MS;
+        case.run_ms = 700;
+        let g = case.timing.g as i64;
+        case.offsets = vec![-g, -g, g];
+        case.name = Some(Name {
+            at_ms: r.range(396, 404),
+            first: 2,
+        });
+        case.raises = vec![Raise {
+            at_ms: 406,
+            to: Timing {
+                w: 44 * MS,
+                ..case.timing
+            },
+        }];
+        case.stamps = vec![(414, 470)];
+        case.cuts = [(0, 2), (2, 0)]
+            .map(|(from, to)| Cut {
+                from,
+                to,
+                at_ms: 412,
+                len: 150 * MS,
+            })
+            .to_vec();
+        let resumed = r.range(446, 453);
+        let deaf = resumed - r.range(0, 2);
+        case.stalls = [
+            (1, Part::Control, 412, resumed),
+            (2, Part::Control, 412, 560),
+            (2, Part::Contact, deaf, 560),
+        ]
+        .map(|(voter, part, at_ms, until)| Stall {
+            voter,
+            part,
+            at_ms,
+            len: (until - at_ms) * MS,
+        })
+        .to_vec();
+        let o = run(&case);
+        let by = o.committers.get(&48);
+        deaf_committed += u64::from(by.is_some_and(|c| c.contains(&2)));
+        if !o.conflicts.is_empty() {
+            split.push((seed, o.conflicts));
+        }
+    }
+    assert!(split.is_empty(), "{} split: {split:?}", split.len());
+    assert!(deaf_committed > 0, "2 commits the tick in no run");
 }
 
 // A voter whose clock is off by more than the set's g stays starting

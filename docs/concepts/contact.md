@@ -169,6 +169,11 @@ An entry with apply point A has its apply deadline at A - (w + 2g) on
 the replica's own TAI clock. Each update first turns every awaited entry
 whose deadline has passed unresolved, and only then takes the new
 knowledge, so a commit learned at the deadline never counts as in time.
+Nor does one learned after the reducer read a tick from A on, which lacks
+the entry: a clock step of at most g/2 back is not noted and can put the
+deadline ahead again. A read made while a restored entry awaits its commit
+takes nothing and does not count: the engine still
+[replays its log](reducer.md#replaying-the-log-at-a-start).
 A report counts at its arrival, or at its fold if that is later.
 
 ```mermaid
@@ -176,7 +181,7 @@ stateDiagram-v2
   [*] --> Awaited: learned before its deadline
   [*] --> Unresolved: learned at or after its deadline
   Awaited --> InTime: committed in the own log before the deadline
-  Awaited --> Unresolved: deadline passed
+  Awaited --> Unresolved: deadline passed, or the tick at A read
 ```
 
 An entry is held in time only once this voter's own log committed it,
@@ -220,14 +225,28 @@ the install. What they lack is settled by the snapshot, so nothing
 unresolved would degrade them.
 
 A change of w or g in the log applies from its apply point, once the
-voter stores it and holds it in time. Each entry is judged under the
-timing in force at its own apply point and index; an entry after a
-change, in apply point and then index, under the new values. While a
-change is not settled, an entry is held in time only by the earlier of
-its deadlines before and after that change, and so is the change itself.
-Under the later one, a voter could hold an entry in time that its reducer
-had already read the tick without, or that a peer on the other values
-fenced the tick without.
+voter stores it and holds it in time. An entry is judged by the earliest
+of its deadlines under
+
+- the timing in force at its own apply point and index;
+- each change before it, in apply point and then index, that is not
+  settled, and the change it makes itself;
+- each change logged before it that applies after it, settled or not.
+
+Under a later deadline, a voter could hold an entry in time that its
+reducer had already read the tick without, or that a peer on the other
+values fenced the tick without. The last case needs no late voter. The
+leader stamps a change one lead cap ahead, so entries logged after it
+apply before it:
+
+```
+log order    c, then e
+time order   A(e), then A(c), then a tick S that holds e
+```
+
+A peer cut off just before e was logged can pass the fence of S by the w
+of c. Were e judged by the w before c alone, this voter could take e in
+after that and commit S with it.
 
 A change held unresolved stands once the leader decides it. The voter
 then takes it from its apply point on. A voter that has not stored the
@@ -301,11 +320,12 @@ clock verification instead, under which a voter off by more than g
 withholds. The cases also cover stalls of the contact, the log, the
 commit path or the whole process from below w to 2 s, a follower cut off
 from both the reports and the log while it still decides ticks, a new
-term that overwrites an entry on the old leader, raises of w and g at
-the floor, a witness, and a cut of one report link. Each voter decides
-its ticks with `withhold::step`, so the cases cover commit through as
-well. Each asserts that no two voters commit one tick with different
-content.
+term that overwrites an entry on the old leader, raises of w and g
+stamped as the runtime stamps them, with commands logged after a raise
+that apply before it, a witness, and a cut of one report link. Each voter
+decides its ticks with `withhold::step`, so the cases cover commit
+through as well. Each asserts that no two voters commit one tick with
+different content.
 
 Further cases change the number of voters through a joint configuration
 in the log, with one of them stopping at any step of it, and lower w.

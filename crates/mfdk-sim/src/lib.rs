@@ -227,11 +227,21 @@ pub struct Input {
     pub crashes: Vec<(usize, u64)>,
 }
 
-/// A change of timing the leader stamps at its floor.
+/// A change of timing the leader stamps as the runtime's does: to apply one
+/// lead cap past its clock, with its clock as the floor, so an entry logged
+/// after it can apply before it.
 #[derive(Clone, Copy, Debug)]
 pub struct Raise {
     pub at_ms: u64,
     pub to: Timing,
+}
+
+/// A baseline the leader names at its floor at this true time, ms after
+/// the start: engine voter `first`, before the others.
+#[derive(Clone, Copy, Debug)]
+pub struct Name {
+    pub at_ms: u64,
+    pub first: usize,
 }
 
 /// A change of the engine voters from the first [`Case::voters`] to the
@@ -265,6 +275,7 @@ pub struct Case {
     pub stalls: Vec<Stall>,
     pub cuts: Vec<Cut>,
     pub raises: Vec<Raise>,
+    pub name: Option<Name>,
     pub elect: Option<Elect>,
     pub resize: Option<Resize>,
     pub install: Option<Install>,
@@ -330,6 +341,7 @@ impl Case {
             stalls: vec![],
             cuts: vec![],
             raises: vec![],
+            name: None,
             elect: None,
             resize: None,
             install: None,
@@ -596,6 +608,7 @@ struct Sim<'a> {
     floor: u64,
     next_stamp: u64,
     raises: Vec<Raise>,
+    name: Option<Name>,
     explicit: Vec<(LogId<NodeId>, CommandId)>,
     /// A baseline is named from now on.
     named: bool,
@@ -945,12 +958,12 @@ impl Sim<'_> {
         v.contact.estimate(v.local(self.t)).unwrap_or(0)
     }
 
-    /// Stamps a change of timing at the floor.
+    /// Stamps a change of timing.
     fn change(&mut self, timing: Timing) {
-        let floor_ns = self.raise_floor();
+        let floor_ns = self.voters[self.leader].local(self.t);
         let body = Body::Timing {
             timing,
-            apply_ns: floor_ns,
+            apply_ns: floor_ns + self.case.timing.cap.max(timing.cap),
         };
         self.append(Some(Logged {
             e_ns: self.e_ns(),
@@ -958,6 +971,26 @@ impl Sim<'_> {
             body,
         }));
         self.out.entries += 1;
+        self.replicate();
+    }
+
+    /// Names engine voter `first` the baseline at the floor.
+    fn name_first(&mut self, first: usize) {
+        let mut order = self.config.clone();
+        order.retain(|&v| self.voter_role(v) == Role::Engine);
+        order.sort_by_key(|&v| v != first);
+        let floor_ns = self.raise_floor();
+        let body = Body::Baseline {
+            order: order.iter().map(|&v| v as NodeId + 1).collect(),
+            key: KEY,
+            versions: Default::default(),
+            apply_ns: floor_ns,
+        };
+        self.append(Some(Logged {
+            e_ns: self.e_ns(),
+            floor_ns,
+            body,
+        }));
         self.replicate();
     }
 
@@ -1083,12 +1116,11 @@ impl Sim<'_> {
             if now < start - voter.contact.timing(start).guard() {
                 return;
             }
-            let own = voter.contact.last_committed().map_or(0, |l| l.index);
-            let open: Vec<u64> = voter.contact.unresolved_here().collect();
+            let entries = voter.contact.read(start);
             let state = &mut voter.state;
             voter.commands.advance(
                 start,
-                |index| index > own || open.contains(&index),
+                |index| entries.holds_back(index),
                 |due| {
                     for (_, e) in due {
                         *state = mix(*state, u128::from_le_bytes(e.id.0) as u64);
@@ -1381,6 +1413,9 @@ impl Sim<'_> {
             let r = self.raises.remove(i);
             self.change(r.to);
         }
+        if let Some(n) = self.name.take_if(|n| start >= n.at_ms * MS) {
+            self.name_first(n.first);
+        }
         while let Some(&(at, apply)) = case.stamps.get(self.explicit.len()) {
             if start < at * MS {
                 break;
@@ -1628,6 +1663,9 @@ impl Sim<'_> {
 const SET: &str = "set";
 const DIGEST: [u8; 32] = [1; 32];
 
+/// The compatibility key every engine voter reports.
+const KEY: [u8; 32] = [1; 32];
+
 /// A command timeline before the first entry, with [`SET`] enabled.
 fn commands() -> Commands {
     let known = BTreeMap::from([(SET.to_owned(), DIGEST)]);
@@ -1684,7 +1722,7 @@ fn config_of(voters: &[usize]) -> Config {
 fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
     let mut contact = Contact::new(v as NodeId + 1, role, case.timing);
     if role == Role::Engine {
-        contact.set_identity([1; 32], Default::default(), [0; 32]);
+        contact.set_identity(KEY, Default::default(), [0; 32]);
         contact.set_built(true, false);
     }
     let g = case.timing.g;
@@ -1765,6 +1803,7 @@ pub fn run(case: &Case) -> Outcome {
         floor: 0,
         next_stamp: ORIGIN,
         raises: case.raises.clone(),
+        name: case.name,
         explicit: vec![],
         named: false,
         lost: None,

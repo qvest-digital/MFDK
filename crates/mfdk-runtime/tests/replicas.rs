@@ -3517,7 +3517,7 @@ fn audio_recovery(skip: bool) {
 fn the_ticks_behind_a_waiting_one_are_reported_held() {
     use mfdk_replica::contact::Tick;
 
-    let set = Set::new(3, false);
+    let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut lanes = fences(&replicas);
