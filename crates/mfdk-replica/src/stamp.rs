@@ -323,6 +323,42 @@ mod tests {
         }
     }
 
+    // One entry stored 60 ms late raises the lead to its cap, and it stays
+    // there until the entry left the history and a lower lead would have
+    // done for as long again.
+    #[test]
+    fn one_late_entry_holds_the_lead_at_its_cap_for_over_twenty_minutes() {
+        let mut l = Lead::new(&Harness, rate(50, 1), 30 * MS);
+        let on_time = |l: &mut Lead, index, now| {
+            let stamp = l.stamp(
+                &Harness,
+                l.floor(&Harness, now, 0),
+                0,
+                When::Immediate,
+                false,
+                1,
+            );
+            l.stamped(index, now, &stamp, 0, now);
+            // Stored 20 ms after its stamp, it has the rest as slack.
+            (stamp.apply_at - now) as i64 - 20 * MS as i64
+        };
+        on_time(&mut l, 0, T0);
+        l.record(2, 0, -60 * MS as i64, T0);
+        let cap = l.cap;
+        assert_eq!(l.ns(), cap);
+        let mut fell = None;
+        for s in 1..3_600 {
+            let now = T0 + s * 1_000 * MS;
+            let slack = on_time(&mut l, s, now);
+            l.record(2, s, slack, now);
+            l.advance(now);
+            if l.ns() < cap && fell.is_none() {
+                fell = Some(s / 60);
+            }
+        }
+        assert_eq!(fell, Some(21), "minutes");
+    }
+
     // At 50 fps a least lead of 64 ms has a cap of 84 ms; lowered to 24 ms,
     // the cap is 50 ms and the lead falls to it at once.
     #[test]
