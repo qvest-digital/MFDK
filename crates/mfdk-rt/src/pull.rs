@@ -530,6 +530,10 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         };
         let result = match result {
             Ok(outcome) => {
+                // One that waited for its params ran past the wait.
+                if pending.withheld != Some(Reason::Preparation) {
+                    lane.ran(tick, &times, now, pending.done);
+                }
                 pending.outcome = outcome;
                 pending.digest = lane.digest(tick);
                 Ok(())

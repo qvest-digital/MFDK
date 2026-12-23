@@ -157,6 +157,28 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_tick_load_ratio",
+      "type": "histogram",
+      "unit": "ratio",
+      "help": "How long a tick took from its wake to the end of its process, in tick periods",
+      "labels": {"output": "output"},
+      "buckets": [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5, 2, 4, 8],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_tick_wake_late_ratio",
+      "type": "histogram",
+      "unit": "ratio",
+      "help": "How long after the instant its inputs are due a tick began to run, in tick periods",
+      "labels": {"output": "output"},
+      "buckets": [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 4, 8],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_input_reopens_total",
       "type": "counter",
       "unit": "",
@@ -167,13 +189,33 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_input_ticks_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Computed ticks by what they took of the input: used, its content; filled, its fill, as the set has the input down; failed, a read of this replica that failed",
+      "labels": {"input": "input", "decision": ["used", "filled", "failed"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_input_reopen_reasons_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Times an input read a flow the opener opened again, by why it asked: absent, it read no flow; flow_invalid, the flow's data file was replaced; stalled, its head stopped and its data file was replaced",
+      "labels": {"reason": ["absent", "flow_invalid", "stalled"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_input_state",
       "type": "gauge",
       "unit": "",
-      "help": "1 for the input's state from the tick the lane took it at: live, filled, disabled while its receiver is switched off, refused or unconfigured",
+      "help": "1 for the input's state at its newest tick: filled, disabled while its receiver is switched off, refused or unconfigured as the set has it, else what the tick's read found: live, waiting for a first flow, late where the writer had not reached the tick, or lost",
       "labels": {
         "input": "input",
-        "state": ["live", "filled", "disabled", "refused", "unconfigured"]
+        "state": ["live", "waiting", "late", "lost", "filled", "disabled", "refused", "unconfigured"]
       },
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",

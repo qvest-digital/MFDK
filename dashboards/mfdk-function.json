@@ -662,6 +662,60 @@
           "legendFormat": "raised for {{peer}}"
         }
       ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Tick load and late wakes, p99, ticks",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 96
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (pod, output, le) (rate(mfdk_tick_load_ratio_bucket{namespace=\"$namespace\", release=\"$release\"}[5m])))",
+          "legendFormat": "{{pod}} {{output}} load"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (pod, output, le) (rate(mfdk_tick_wake_late_ratio_bucket{namespace=\"$namespace\", release=\"$release\"}[5m])))",
+          "legendFormat": "{{pod}} {{output}} wake late"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Input ticks not used",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 104
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod, input, decision) (rate(mfdk_input_ticks_total{namespace=\"$namespace\", release=\"$release\", decision!=\"used\"}[5m]))",
+          "legendFormat": "{{pod}} {{input}} {{decision}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (reason) (increase(mfdk_input_reopen_reasons_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "reopened, {{reason}}"
+        }
+      ]
     }
   ]
 }

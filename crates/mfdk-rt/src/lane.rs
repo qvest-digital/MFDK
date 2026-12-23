@@ -170,8 +170,12 @@ pub enum Report {
         rate: Rate,
         found: Found,
     },
-    /// Input `input` reads a flow the opener opened again.
-    Reopen { input: usize },
+    /// Input `input` reads a flow the opener opened again, for `reason`.
+    Reopen { input: usize, reason: Reopened },
+    /// Tick `tick` ran, for its commit: its wake read the clock `late` ns
+    /// after the instant its inputs are due, and `process` was done `load`
+    /// ns after that. It comes ahead of the tick's own report.
+    Ran { tick: u64, late: u64, load: u64 },
     /// A singleton's margin rose to `margin` ns for input `input`, opened
     /// at its flow's rate ([`InputSpec::margin`]).
     Margin { input: usize, margin: u64 },
@@ -179,6 +183,18 @@ pub enum Report {
     /// floor plus the raise allowance: the margin rose only to there, and
     /// the input fills while late (`margin_ceiling`).
     MarginCeiling { input: usize, margin: u64 },
+}
+
+/// Why an input asked the opener for a flow it then opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopened {
+    /// The input read no flow: none was there when it was opened.
+    Absent,
+    /// The flow's data file was replaced ([`Failure::FlowInvalid`]).
+    Invalid,
+    /// The flow's head did not move for the stall time, and its data file
+    /// was replaced.
+    Stalled,
 }
 
 /// What a tick found of an input.
@@ -507,6 +523,8 @@ pub(crate) struct Input<'d, 'l> {
     asked: bool,
     /// No request goes to the opener before this instant.
     next_ask: u64,
+    /// Why it asks, kept past the detach that comes before the flow opens.
+    why: Reopened,
     /// The apply point of the route the input reads by ([`Route::at`]).
     at: u64,
     /// The readers opened ahead, each for the route from an apply point
@@ -563,6 +581,7 @@ impl<'d, 'l> Input<'d, 'l> {
             committed_rate: None,
             asked: false,
             next_ask: 0,
+            why: Reopened::Absent,
             at: 0,
             ahead: VecDeque::with_capacity(AHEAD),
             repoll: false,
@@ -827,6 +846,7 @@ impl<'d, 'l> Input<'d, 'l> {
             None => (None, None),
             Some(Route { at, flow }) => {
                 (self.at, self.repoll, self.next_ask) = (at, true, 0);
+                self.why = Reopened::Absent;
                 let old = std::mem::replace(&mut self.spec.flow, flow.unwrap_or_default());
                 (self.detach().map(Spent::Reader), Some(Spent::Flow(old)))
             }
@@ -2038,7 +2058,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             lane_outputs.push(output);
             scratch.push(slots);
         }
-        let (reports, ring_rx) = ring(REPORTS * (1 + lanes_inputs.len()));
+        let (reports, ring_rx) = ring(REPORTS * (2 + lanes_inputs.len()));
         let (clock_reports, clock_rx) = ring(REPORTS);
         let (handed, handed_rx) = ring(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -2530,7 +2550,9 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 Answer::Opened(o) if input.reader.is_some() => [Some(Spent::Opened(o)), None, None],
                 Answer::Opened(o) => {
                     self.attach(i, o, now);
-                    self.report(Report::Reopen { input: i });
+                    let why = &mut self.inputs[i].why;
+                    let reason = std::mem::replace(why, Reopened::Absent);
+                    self.report(Report::Reopen { input: i, reason });
                     continue;
                 }
             };
@@ -2591,8 +2613,21 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                     .is_ok()
             {
                 input.asked = true;
+                match head {
+                    None => {}
+                    Some(Err(Failure::FlowInvalid)) => input.why = Reopened::Invalid,
+                    Some(_) => input.why = Reopened::Stalled,
+                }
             }
         }
+    }
+
+    /// Reports that tick `tick` ran from the reading `woke` to `done`
+    /// ([`Report::Ran`]).
+    pub(crate) fn ran(&mut self, tick: u64, times: &Times, woke: u64, done: u64) {
+        let late = woke.saturating_sub(times.due);
+        let load = done.saturating_sub(woke);
+        self.report(Report::Ran { tick, late, load });
     }
 
     /// The digest of the inputs whose read failed or that repeat a grain at

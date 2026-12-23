@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use mfdk_api::telemetry::{Latest, Published};
 use mfdk_describe::telemetry::TelemetryType;
 use mfdk_describe::tick::{InputState, Records};
+use mfdk_mxl::read::Failure;
 use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
@@ -27,7 +28,7 @@ use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::series::{Peers, Timeline, Transport, Voter};
-use mfdk_rt::lane::{Fate, Reason, Report};
+use mfdk_rt::lane::{Fate, Found, Reason, Reopened, Report};
 use mfdk_rt::latest::{Reader, Writer, latest};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
@@ -81,6 +82,8 @@ struct Output {
     member: OneOf,
     write_failures: Counter,
     withheld: Option<OneCounter>,
+    load: Histogram,
+    wake_late: Histogram,
     commit: CommitWindow,
     /// The end of its newest committed tick, TAI ns; 0 before one.
     head: AtomicU64,
@@ -170,7 +173,13 @@ struct Input {
     name: String,
     /// Its state from the tick the lane took its change at.
     source: OneOf,
+    /// The state the set gave it, which `/status` shows.
+    given: Mutex<&'static str>,
+    /// That state, and for a live input what its last read found.
     state: OneOf,
+    /// Whether a read was good since the start.
+    read: AtomicBool,
+    decisions: OneCounter,
     /// Its committed flow's readable history and the upstream's earliest
     /// commit, in ns, once committed.
     history: Mutex<(Option<u64>, Option<i64>)>,
@@ -272,6 +281,7 @@ pub struct Obs {
     supervisor_beat: Counter,
     outputs: Vec<Output>,
     reopens: Vec<Counter>,
+    reopen_reasons: OneCounter,
     inputs: Vec<Input>,
     /// Input changes not yet in force, in the order queued: input, state
     /// and the tick they apply from.
@@ -454,6 +464,7 @@ impl Obs {
             supervisor_beat: beat("supervisor"),
             outputs,
             reopens,
+            reopen_reasons: OneCounter::new(&r, "mfdk_input_reopen_reasons_total", &[], "reason"),
             inputs,
             changes: Mutex::default(),
             committed,
@@ -616,7 +627,7 @@ impl Obs {
             .map(|i| {
                 let (history, earliest) = *i.history.lock().unwrap_or_else(|e| e.into_inner());
                 let mut v =
-                    json!({"name": i.name, "state": i.state.get(), "floorSource": i.source.get()});
+                    json!({"name": i.name, "state": i.given(), "floorSource": i.source.get()});
                 if let Some(h) = history {
                     v["historyNs"] = h.into();
                 }
@@ -731,8 +742,8 @@ impl Obs {
                 }
             };
             match (state(&hold), state(&held)) {
-                (Some(now), _) => i.state.set(now),
-                (None, Some(_)) => i.state.set("live"),
+                (Some(now), _) => i.give(now),
+                (None, Some(_)) => i.give("live"),
                 (None, None) => {}
             }
         }
@@ -802,14 +813,7 @@ impl Obs {
     pub fn report(&self, report: &Report) {
         match *report {
             Report::Tick { tick, fate, .. } => {
-                let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-                while let Some(&(input, state, _)) = changes.front().filter(|c| c.2 <= tick) {
-                    changes.pop_front();
-                    if let Some(i) = self.inputs.get(input) {
-                        i.state.set(state);
-                    }
-                }
-                drop(changes);
+                self.input_states(tick);
                 self.tick_beat.inc();
                 self.health.beat(Beat::Tick);
                 let (outcome, member) = match fate {
@@ -857,22 +861,52 @@ impl Obs {
                     o.member.set("stopped");
                 }
             }
-            Report::Reopen { input } => {
+            Report::Reopen { input, reason } => {
                 if let Some(c) = self.reopens.get(input) {
                     c.inc();
+                }
+                self.reopen_reasons.inc(match reason {
+                    Reopened::Absent => "absent",
+                    Reopened::Invalid => "flow_invalid",
+                    Reopened::Stalled => "stalled",
+                });
+            }
+            Report::Ran { late, load, .. } => {
+                for o in &self.outputs {
+                    o.wake_late.observe(late as f64 / self.tick_ns as f64);
+                    o.load.observe(load as f64 / self.tick_ns as f64);
+                }
+            }
+            Report::Read {
+                input, tick, found, ..
+            } => {
+                self.input_states(tick);
+                if let Some(i) = self.inputs.get(input) {
+                    i.found(found);
                 }
             }
             Report::MarginCeiling { .. } => {
                 self.raise_refused.inc();
                 self.raise_capped.set(1.0);
             }
-            Report::Gap { .. } | Report::Margin { .. } | Report::Read { .. } => {}
+            Report::Gap { .. } | Report::Margin { .. } => {}
+        }
+    }
+
+    /// Takes the inputs' changes of state up to tick `tick`.
+    fn input_states(&self, tick: u64) {
+        let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(input, state, _)) = changes.front().filter(|c| c.2 <= tick) {
+            changes.pop_front();
+            if let Some(i) = self.inputs.get(input) {
+                i.give(state);
+            }
         }
     }
 
     /// Whether an input is filled or refused at the tick reported last.
     pub fn input_filled(&self) -> bool {
-        let state = |i: &Input| matches!(i.state.get(), Some("filled" | "refused"));
+        let state = |i: &Input| matches!(i.given(), "filled" | "refused");
         self.inputs.iter().any(state)
     }
 
@@ -1404,6 +1438,8 @@ impl Output {
             failed: AtomicBool::new(false),
             head_offset: r.gauge("mfdk_output_head_offset_ratio", &l),
             write_failures: r.counter("mfdk_output_write_failures_total", &l),
+            load: r.histogram("mfdk_tick_load_ratio", &l),
+            wake_late: r.histogram("mfdk_tick_wake_late_ratio", &l),
             withheld: replicated
                 .then(|| OneCounter::new(r, "mfdk_replica_withheld_ticks_total", &l, "reason")),
             commit: CommitWindow::new(
@@ -1417,6 +1453,36 @@ impl Output {
     }
 }
 impl Input {
+    /// Takes `state` as the set's.
+    fn give(&self, state: &'static str) {
+        *self.given.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        self.state.set(state);
+    }
+
+    /// The state the set gave it last.
+    fn given(&self) -> &'static str {
+        *self.given.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What a tick's read found, of the state in force at the tick.
+    fn found(&self, found: Found) {
+        let live = self.given() == "live";
+        let (decision, state) = match found {
+            Found::Good => ("used", "live"),
+            _ if !live => ("filled", ""),
+            Found::NoFlow if !self.read.load(Ordering::Relaxed) => ("failed", "waiting"),
+            Found::Failed(Failure::Late | Failure::TooEarly) => ("failed", "late"),
+            _ => ("failed", "lost"),
+        };
+        self.decisions.inc(decision);
+        if found == Found::Good {
+            self.read.store(true, Ordering::Relaxed);
+        }
+        if live {
+            self.state.set(state);
+        }
+    }
+
     fn register(r: &Registry, name: &str) -> Self {
         let state = r.one_of("mfdk_input_state", &[("input", name)], "state");
         state.set("live");
@@ -1424,6 +1490,9 @@ impl Input {
             name: name.to_owned(),
             source: r.one_of("mfdk_input_floor_source", &[("input", name)], "source"),
             state,
+            given: Mutex::new("live"),
+            read: AtomicBool::new(false),
+            decisions: OneCounter::new(r, "mfdk_input_ticks_total", &[("input", name)], "decision"),
             history: Mutex::default(),
             offset: {
                 let offset = r.gauge("mfdk_input_offset_seconds", &[("input", name)]);
@@ -1837,7 +1906,7 @@ mod tests {
         let b = Booking {
             descriptor: &d,
             profile: "lockstep",
-            slot: 0,
+            slot: 1,
             key: String::new(),
             config_hash: None,
             peers: vec!["0".into(), "2".into()],
@@ -1890,7 +1959,7 @@ mod tests {
             let per_peer = count_of((0, 0), (3, 1)) - base;
             assert_eq!(per_peer, if profile == "singleton" { 0 } else { 10 });
             assert_eq!(count_of((0, 0), (2, 2)) - base, 9, "per command");
-            for (histogram, most) in [(false, 26), (true, 45)] {
+            for (histogram, most) in [(false, 32), (true, 51)] {
                 let count = |i, o| series(profile, (i, o), (2, 1), histogram);
                 let base = count(0, 0);
                 let per_input = count(1, 0) - base;
@@ -1899,14 +1968,14 @@ mod tests {
                     let n = count(i, o);
                     assert_eq!(n, base + i * per_input + o * per_output);
                     assert!(
-                        n <= 300 + 66 * o + most * i,
+                        n <= 300 + 104 * o + most * i,
                         "{profile}, {i} in, {o} out: {n}, {base} + {per_input}/in + {per_output}/out"
                     );
                 }
                 // The histogram, 16 buckets, +Inf, sum and count, only
                 // where the parameters ask for it.
                 let without = count_of((1, 0), (2, 1)) - count_of((0, 0), (2, 1));
-                assert_eq!(without, if profile == "singleton" { 13 } else { 26 });
+                assert_eq!(without, if profile == "singleton" { 19 } else { 32 });
                 assert_eq!(
                     per_input,
                     without + if histogram { 19 } else { 0 },
@@ -1986,7 +2055,8 @@ mod tests {
         o.report(&tick(Fate::Late));
         o.report(&tick(Fate::Withheld(Reason::Halted)));
         o.report(&tick(Fate::Filled(Reason::Late)));
-        o.report(&Report::Reopen { input: 0 });
+        let reason = Reopened::Stalled;
+        o.report(&Report::Reopen { input: 0, reason });
         o.report(&Report::WriteFailed {
             output: 0,
             tick: 3,
@@ -2010,6 +2080,10 @@ mod tests {
         assert_eq!(v(&format!("{withheld}\"halted\"}}")), 1.0);
         assert_eq!(v(&format!("{withheld}\"late\"}}")), 0.0);
         assert_eq!(v("mfdk_input_reopens_total{input=\"in\"}"), 1.0);
+        for (reason, n) in [("absent", 0.0), ("flow_invalid", 0.0), ("stalled", 1.0)] {
+            let s = format!("mfdk_input_reopen_reasons_total{{reason=\"{reason}\"}}");
+            assert_eq!(v(&s), n, "{reason}");
+        }
         assert_eq!(v("mfdk_output_write_failures_total{output=\"out\"}"), 1.0);
         assert_eq!(
             v("mfdk_output_member_state{output=\"out\",state=\"withheld\"}"),
@@ -2020,6 +2094,73 @@ mod tests {
             0.0
         );
         assert_eq!(v("mfdk_rt_heartbeat_total{thread=\"tick\"}"), 4.0);
+    }
+
+    // A tick of 20 ms whose step took 15 ms, woken 1 ms late.
+    #[test]
+    fn a_ticks_load_and_wake_count_in_ticks() {
+        let o = obs("lockstep");
+        let (late, load) = (1_000_000, 15_000_000);
+        o.report(&Report::Ran {
+            tick: 1,
+            late,
+            load,
+        });
+        let text = o.registry.render();
+        for (name, ratio) in [("load", 0.75), ("wake_late", 0.05)] {
+            let v = |s| {
+                value(
+                    &text,
+                    &format!("mfdk_tick_{name}_ratio_{s}{{output=\"out\"}}"),
+                )
+            };
+            assert_eq!((v("sum"), v("count")), (ratio, 1.0), "{name}");
+        }
+    }
+
+    // What the ticks found of an input, in the state the set gave it from
+    // its tick on: a read of a tick the change covers is judged by it.
+    #[test]
+    fn an_inputs_reads_count_by_what_the_tick_took() {
+        let o = obs("singleton");
+        let status = |o: &Obs| o.status()["inputs"][0]["state"].clone();
+        let read = |tick, found| {
+            o.report(&Report::Read {
+                input: 0,
+                tick,
+                from: tick,
+                to: tick + 1,
+                rate: mfdk_time::Rate::new(50, 1).unwrap(),
+                found,
+            });
+            let text = o.registry.render();
+            let line = |l: &&str| l.starts_with("mfdk_input_state{") && l.ends_with(" 1");
+            let state = text.lines().find(line).unwrap_or_default();
+            let state = state.split("state=\"").nth(1).unwrap_or_default();
+            let counts = ["used", "filled", "failed"].map(|d| {
+                let s = format!("mfdk_input_ticks_total{{input=\"in\",decision=\"{d}\"}}");
+                value(&text, &s)
+            });
+            (state.split('"').next().unwrap().to_owned(), counts)
+        };
+        let at = |state: &str, counts| (state.to_owned(), counts);
+        assert_eq!(read(1, Found::NoFlow), at("waiting", [0.0, 0.0, 1.0]));
+        assert_eq!(read(2, Found::Good), at("live", [1.0, 0.0, 1.0]));
+        let late = Found::Failed(Failure::Late);
+        assert_eq!(read(3, late), at("late", [1.0, 0.0, 2.0]));
+        let invalid = Found::Failed(Failure::Invalid);
+        assert_eq!(read(4, invalid), at("lost", [1.0, 0.0, 3.0]));
+        assert_eq!(read(5, Found::NoFlow), at("lost", [1.0, 0.0, 4.0]));
+        let fill = mfdk_describe::describe::Fill::Black;
+        o.input_change(0, InputState::Filled(fill), false, 7);
+        assert_eq!(read(6, late), at("late", [1.0, 0.0, 5.0]));
+        assert!(!o.input_filled());
+        assert_eq!(read(7, late), at("filled", [1.0, 1.0, 5.0]));
+        assert!(o.input_filled());
+        o.input_change(0, InputState::Live, false, 8);
+        assert_eq!(read(8, late), at("late", [1.0, 1.0, 6.0]));
+        assert_eq!(status(&o), "live", "the set's state");
+        assert_eq!(read(9, Found::Good), at("live", [2.0, 1.0, 6.0]));
     }
 
     // A set-up step keeps its worst outcome over the threads that ran it.
@@ -2293,7 +2434,7 @@ mod tests {
             let b = Booking {
                 descriptor: &d,
                 profile,
-                slot: 0,
+                slot: 1,
                 key: key.clone(),
                 peers: vec!["0".into(), "2".into()],
                 config_hash: (profile != "singleton").then(|| "cd".repeat(32)),
