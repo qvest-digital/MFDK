@@ -64,19 +64,68 @@ sequenceDiagram
   Note over Q: withholds the tick, withdraws
 ```
 
-## Suspect ticks
+## Bad ticks and carried state
+
+A tick is bad when a read of it failed or repeated a grain, an entry it
+needs was unresolved, its result is suspect, it ran without the denormal
+mode, or it was read before the engine installed a snapshot. A function
+that carries state from tick to tick (class-3) keeps what a bad tick
+took. Its next ticks read what the peers read, and have the same digest,
+but can have other content: a digest covers what a tick read, not the
+state it ran on.
+
+```mermaid
+stateDiagram-v2
+    [*] --> commits
+    commits --> apart: withheld a bad tick,<br/>or one a peer committed<br/>under another digest
+    apart --> apart: no peer commits:<br/>commits through by rank alone
+    apart --> shadow: saw a peer commit
+    shadow --> commits: a whole unit equal,<br/>or a naming puts it first
+    shadow --> diverged: a whole unit differs<br/>from a majority's
+    diverged --> shadow: takes the set's state
+    apart --> commits: a whole unit equal,<br/>or a naming puts it first
+```
+
+A class-3 engine that withheld a bad tick counts its state as possibly
+wrong (`Contact::missed`). Until it resumes, it holds its ticks under a
+digest no peer has (`Contact::apart`), so no peer's commit is evidence for
+its own, nor its commit for a peer's. A tick it had already
+[reported held](#evidence) before it knew of the bad one carries the digest
+a peer may have committed it on, so the engine withholds that one. Beside a peer that commits it goes
+into [shadow](joins.md#shadow). Only a whole unit begun after the bad tick
+or a naming takes it out.
+
+What this costs:
+
+- An engine with a right state stays out until the first whole unit too: a
+  tick or a page where every unit is hashed whole, up to 1 s for video
+  hashed whole once a second.
+- With the states of several engines in doubt, one commits by its rank, at
+  equal ranks the lowest id, and the others stay in shadow until a unit
+  equals its unit, a naming puts one of them first, or they take the set's
+  state. If the one that commits stops meanwhile, the output is dark until
+  a naming, and a naming without a baseline ends no shadow.
+
+A class-1 engine carries nothing, so its next tick is right again: it
+withholds the bad tick and commits through on equal digests after it.
 
 A tick the runtime withholds itself, done after its bound or computed
-without its params or the denormal mode, is not handed to the fence. Where
-its result is also suspect, a state carried from tick to tick keeps what
-the tick took. The next tick the fence is handed therefore names the end of
-the newest suspect tick, and a replica that never decided that one
-withdraws from there, as if it had withheld it. The first whole unit begun
-after it then decides: equal to its peers', the replica commits again;
-different, it diverges and withholds until it takes the set's state. Until
-that comparison it can commit through on evidence, like any withdrawn
-replica. A failed read in a tick the runtime withholds itself is not named
-this way.
+without its params or the denormal mode, is not handed to the fence. The
+next tick that is names the end of the newest bad tick before it, and an
+engine that never decided that one counts it as withheld.
+
+The comparison needs a hash. A class-3 function whose outputs are all L2
+leaves shadow [unverified](joins.md#shadow), so its engine can then commit
+from a wrong state.
+
+Two cases are not covered, and a class-3 set can still commit a tick with
+two contents in them:
+
+- an engine withheld a good tick for another cause, such as lateness, while
+  a peer committed it from a bad read;
+- a naming puts first an engine whose state differs, as after a resync,
+  while a peer is withdrawn over good ticks alone: neither has a sign of
+  the difference, and their digests are equal.
 
 ## Evidence
 
@@ -86,7 +135,9 @@ evidence: also one that left and may have committed the tick before. A
 voter gives evidence when it:
 
 - withheld the tick;
-- holds the tick at a lower rank;
+- holds the tick at a lower rank, or, for an engine whose state is
+  [in doubt](#bad-ticks-and-carried-state), at the same rank under a
+  higher id;
 - holds or committed it with an equal digest;
 - is silent: a majority of every such set, this voter included, held it
   silent in reports sent at or after the tick's due time, and none of
@@ -158,7 +209,8 @@ the fields.
 A withheld tick withdraws the replica from that tick's start on, on
 every output. So does a commit through that counted this replica's
 silence, which it also withholds. Withdrawn, a replica commits only
-through on evidence. It resumes after a whole
+through on evidence, and after a [bad tick](#bad-ticks-and-carried-state)
+a class-3 one only by its rank. It resumes after a whole
 [unit](verification.md#unit-hashes) that started past
 its last withheld tick hashes equal to every peer that committed it
 ([verification](verification.md)), or where a committed rank order

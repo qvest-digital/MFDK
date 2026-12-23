@@ -267,6 +267,8 @@ struct Status {
     index: u64,
     kind: Kind,
     digest: u64,
+    /// What [`Contact::apart`] was when the status was set.
+    apart: u64,
     rank: u8,
     silence: Ids,
     /// Past this instant every other voter has decided the tick.
@@ -476,6 +478,12 @@ pub struct Contact {
     /// ticks of outputs of different tick lengths start apart; past
     /// [`UNITS`] outputs, one allocates.
     withheld_end: Vec<(u16, u64)>,
+    /// The end of the newest tick this voter's state may hold other than
+    /// the set's ([`Contact::missed`]), 0 once it resumed: no unit begun
+    /// before it, of any output, resumes the voter.
+    missed_end: u64,
+    /// The component carries nothing from tick to tick.
+    stateless: bool,
     /// The units this voter, withdrawn or in shadow, decided before it
     /// recorded them or before a peer that committed them reported them,
     /// as (output, tick, unit, committers), oldest first. The committers
@@ -607,6 +615,8 @@ impl Contact {
             joined: None,
             building: Vec::new(),
             withheld_end: Vec::with_capacity(UNITS),
+            missed_end: 0,
+            stateless: false,
             awaited: Fixed::new(),
             shadow: false,
             inputs: Fixed::new(),
@@ -1141,6 +1151,12 @@ impl Contact {
         }
     }
 
+    /// Whether the component carries nothing from tick to tick, so that no
+    /// tick it withheld can make a later one wrong.
+    pub fn set_stateless(&mut self, stateless: bool) {
+        self.stateless = stateless;
+    }
+
     pub fn set_estimate(&mut self, estimate: Option<u64>) {
         self.estimate = estimate;
     }
@@ -1484,9 +1500,10 @@ impl Contact {
     fn compare_on(&self, output: u16, unit: Unit, committers: &[NodeId]) -> crate::verify::Resume {
         match self.own_unit(output, unit.index) {
             Some(own)
-                if self
-                    .withheld_end(output)
-                    .map_or(!self.shadow, |e| unit.start >= e) =>
+                if unit.start >= self.missed_end
+                    && self
+                        .withheld_end(output)
+                        .map_or(!self.shadow, |e| unit.start >= e) =>
             {
                 crate::verify::resume(own, self.records_of(committers, output, unit.index))
             }
@@ -3000,23 +3017,32 @@ impl Contact {
         self.branch.take()
     }
 
-    /// Moves [`Contact::withheld_end`] of `output` up to `end`.
-    fn withheld_until(&mut self, output: u16, end: u64) {
-        match self.withheld_end.iter_mut().find(|(o, _)| *o == output) {
-            Some((_, e)) => *e = (*e).max(end),
-            None => self.withheld_end.push((output, end)),
+    /// Counts a tick that ended at `end`, and that this voter withheld, as
+    /// one whose result is not the set's: a state carried from tick to tick
+    /// can hold it on. The voter is withdrawn from `end` on, no unit begun
+    /// before resumes it, and until it resumes no digest of its ticks equals
+    /// a peer's ([`Contact::apart`]). Nothing to a stateless component.
+    pub fn missed(&mut self, end: u64) {
+        if !self.stateless {
+            self.withdraw(end);
+            self.missed_end = self.missed_end.max(end);
         }
     }
 
-    /// Counts a tick that ended at `end`, and that [`crate::withhold::step`]
-    /// never saw, as withheld on each of `outputs`: its result is not the
-    /// set's, and a state may carry it on. The voter is withdrawn from `end`
-    /// on, and no unit begun before resumes it.
-    pub fn missed(&mut self, outputs: u16, end: u64) {
-        self.withdraw(end);
-        if !self.shadow {
-            (0..outputs).for_each(|o| self.withheld_until(o, end));
+    /// What a digest of this voter's ticks is combined with (xor) while its
+    /// state may differ from the set's since [`Contact::missed`], 0 while
+    /// it does not: a digest covers what a tick read, not the state it ran
+    /// on.
+    pub fn apart(&self) -> u64 {
+        match self.missed_end {
+            0 => 0,
+            _ => mix(0, self.me),
         }
+    }
+
+    /// Whether a peer's newest report shows `tick` committed.
+    pub fn committed_by_peer(&self, tick: &Tick) -> bool {
+        !self.committers(tick.output, tick.index).is_empty()
     }
 
     /// Records this voter's status of `tick` for its reports until
@@ -3035,14 +3061,21 @@ impl Contact {
             index: tick.index,
             kind,
             digest,
+            apart: self.held_apart(tick).unwrap_or(self.apart()),
             rank,
             silence,
             until,
         };
-        if !self.shadow && kind == Kind::Withheld {
-            self.withheld_until(tick.output, tick.end);
-        } else if self.shadow && self.withheld_end(tick.output).is_none() {
-            self.withheld_end.push((tick.output, tick.start));
+        let bound = self
+            .withheld_end
+            .iter_mut()
+            .find(|(o, _)| *o == tick.output);
+        match bound {
+            Some((_, e)) if !self.shadow && kind == Kind::Withheld => *e = (*e).max(tick.end),
+            Some(_) => {}
+            None if self.shadow => self.withheld_end.push((tick.output, tick.start)),
+            None if kind == Kind::Withheld => self.withheld_end.push((tick.output, tick.end)),
+            None => {}
         }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
         match self.ticks.iter_mut().find(same) {
@@ -3090,14 +3123,17 @@ impl Contact {
     /// withheld there completes `units`, a unit on every output, each
     /// computed whole in shadow and after its state was established
     /// ([`Contact::established`]). A unit is whole in shadow once it
-    /// started at or after `Contact::withheld_end`. Whether it left.
+    /// started at or after `Contact::withheld_end` and the last
+    /// [`Contact::missed`]. Whether it left.
     pub fn leave_shadow_unverified(
         &mut self,
         mut units: impl Iterator<Item = (u16, Option<Unit>)>,
     ) -> bool {
         let whole = |(o, u): (u16, Option<Unit>)| {
             u.is_some_and(|u| {
-                self.withheld_end(o).is_some_and(|e| u.start >= e) && self.established(u.start)
+                u.start >= self.missed_end
+                    && self.withheld_end(o).is_some_and(|e| u.start >= e)
+                    && self.established(u.start)
             })
         };
         let leave = self.shadow && units.all(whole);
@@ -3117,6 +3153,7 @@ impl Contact {
     pub fn resume(&mut self) {
         if !self.diverged {
             self.own.withdrawn = None;
+            self.missed_end = 0;
             self.shadow = false;
             self.awaited.clear();
             self.shadow_units.clear();
@@ -3153,7 +3190,8 @@ impl Contact {
     /// voter gives evidence when it:
     ///
     /// - withheld the tick;
-    /// - holds it at a lower rank;
+    /// - holds it at a lower rank, or to a voter whose state may be wrong
+    ///   ([`Contact::apart`]) at the same rank under a higher id;
     /// - holds or committed it with an equal digest;
     /// - is silent: a majority of every set of each configuration in force
     ///   for the tick, this voter included, held it silent in reports sent
@@ -3206,7 +3244,8 @@ impl Contact {
                     if last.is_some_and(|r| self.echo(r, from).is_some())
                         && (run.kind == Kind::Withheld
                             || run.digest == digest
-                            || run.rank > rank) =>
+                            || run.rank > rank
+                            || self.apart() != 0 && run.rank == rank && v > self.me) =>
                 {
                     continue;
                 }
@@ -3744,6 +3783,12 @@ impl Contact {
     /// The rank this voter holds `tick` at: the one it was first held with.
     pub(crate) fn held_rank(&self, tick: &Tick) -> Option<u8> {
         self.held_status(tick).map(|s| s.rank)
+    }
+
+    /// The [`Contact::apart`] this voter holds `tick` under: that of when it
+    /// was first held.
+    pub(crate) fn held_apart(&self, tick: &Tick) -> Option<u64> {
+        self.held_status(tick).map(|s| s.apart)
     }
 
     fn held_status(&self, tick: &Tick) -> Option<&Status> {

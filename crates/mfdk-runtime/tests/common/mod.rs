@@ -564,9 +564,7 @@ pub fn decide_from(
         withhold: end + TIMING.d + TIMING.w,
     };
     let (decided, allocations) = decide_at(fences, tick, times, digests);
-    for (((_, _, exchange), hash), _) in
-        fences.iter().zip(hashes).zip(&decided).filter(|(_, c)| **c)
-    {
+    for (k, ((_, _, exchange), hash)) in fences.iter().zip(hashes).enumerate() {
         let record = UnitRecord {
             output: 0,
             unit: tick,
@@ -574,7 +572,12 @@ pub fn decide_from(
             fingerprint: 1,
             whole: true,
         };
-        exchange.with(|c, _| c.record_unit(record));
+        exchange.with(|c, _| match decided[k] {
+            true => c.record_unit(record),
+            // Taken in shadow alone, as of a tick only shadow withheld.
+            false if digests[k] == 0 => c.record_shadow_unit(record),
+            false => {}
+        });
     }
     (decided, allocations)
 }
@@ -744,6 +747,16 @@ pub fn decide_computed(
     grain: &[u8],
     digests: [u64; 3],
 ) -> (Vec<bool>, u64) {
+    decide_apart(lanes, tick, [grain; 3], digests)
+}
+
+/// As [`decide_computed`], each engine with a grain of its own.
+pub fn decide_apart(
+    lanes: &mut [Lane],
+    tick: u64,
+    grains: [&[u8]; 3],
+    digests: [u64; 3],
+) -> (Vec<bool>, u64) {
     let start = tai_now() + 20 * MS;
     let end = start + 20 * MS;
     let times = Times {
@@ -755,16 +768,16 @@ pub fn decide_computed(
         withhold: end + TIMING.d + TIMING.w,
     };
     let (committed, mut allocations) = decide_at(lanes, tick, times, digests);
-    let (hash, whole) = DATA.grain(0, tick, false, grain).unwrap();
-    let record = UnitRecord {
-        output: 0,
-        unit: tick,
-        hash,
-        fingerprint: 0,
-        whole,
-    };
-    for ((fence, _, exchange), &c) in lanes.iter_mut().zip(&committed) {
+    for (((fence, _, exchange), &c), grain) in lanes.iter_mut().zip(&committed).zip(grains) {
         if c {
+            let (hash, whole) = DATA.grain(0, tick, false, grain).unwrap();
+            let record = UnitRecord {
+                output: 0,
+                unit: tick,
+                hash,
+                fingerprint: 0,
+                whole,
+            };
             exchange.with(|x, _| x.record_unit(record));
         } else {
             allocations += rt(|| fence.withheld(tick, 0, Content::Grain(grain))).1;

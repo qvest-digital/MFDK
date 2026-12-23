@@ -250,10 +250,12 @@ pub struct Held {
     pub digest: u64,
     /// False for `Suspect`: equal digests of nothing prove nothing.
     pub may_commit_through: bool,
-    /// The end of the newest `Suspect` tick up to this one, 0 before the
-    /// first. One the runtime withheld, late or without its params, is
-    /// never handed over, yet a state carried from tick to tick holds what
-    /// it took: the fence then counts it as withheld by the replica.
+    /// The end of the newest tick before this one that was `Suspect`, had
+    /// an input whose read failed or that repeated a grain, or ran without
+    /// the denormal mode, 0 before the first. One the runtime withheld,
+    /// late or without its params, is never handed over, yet a state
+    /// carried from tick to tick holds what it took: the fence then counts
+    /// it as withheld by the replica.
     pub suspect: u64,
 }
 
@@ -2779,40 +2781,41 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         self.report(Report::Ran { tick, late, load });
     }
 
-    /// The `outcome` of tick `tick`, suspect if a grain it used went bad by
-    /// now ([`Input::outlived`]). Every tick `process` ran for passes here,
-    /// whatever withholds it, so the next one handed to the fence tells of a
-    /// suspect one ([`Held::suspect`]).
+    /// The digest of the inputs whose read failed or that repeat a grain at
+    /// computed tick `tick` ([`failed_digest`]), and its `outcome`, suspect
+    /// if a grain it used went bad by now ([`Input::outlived`]). `mode`:
+    /// `process` ran in the denormal mode. Every tick `process` ran for
+    /// passes here, whatever withholds it, so the next one handed to the
+    /// fence tells of one a state can be wrong from ([`Held::suspect`]).
     pub(crate) fn outlived(
         &mut self,
         tick: u64,
         mut outcome: Outcome,
+        mode: bool,
         clock: &impl Clock,
-    ) -> Outcome {
+    ) -> (u64, Outcome) {
+        let digest = failed_digest(&self.inputs);
         let (math, now) = (self.schedule.math(), clock.now());
         for input in &self.inputs {
             if input.outlived(math, now) {
                 outcome = Outcome::Suspect("an input's grain was written over");
             }
         }
-        if matches!(outcome, Outcome::Suspect(_)) {
+        if digest != 0 || !mode || matches!(outcome, Outcome::Suspect(_)) {
             self.suspect = self.schedule.times(tick).map_or(self.suspect, |t| t.end);
         }
-        outcome
+        (digest, outcome)
     }
 
-    /// The digest of the inputs whose read failed or that repeat a grain at
-    /// computed tick `tick` ([`failed_digest`]), and its `outcome` as
-    /// [`Lane::outlived`] leaves it; reports what the tick found of each
-    /// input.
+    /// [`Lane::outlived`]; reports what the tick found of each input.
     pub(crate) fn digest(
         &mut self,
         tick: u64,
         outcome: Outcome,
+        mode: bool,
         clock: &impl Clock,
     ) -> (u64, Outcome) {
-        let digest = failed_digest(&self.inputs);
-        let outcome = self.outlived(tick, outcome, clock);
+        let (digest, outcome) = self.outlived(tick, outcome, mode, clock);
         for i in 0..self.inputs.len() {
             let input = &self.inputs[i];
             self.report(Report::Read {

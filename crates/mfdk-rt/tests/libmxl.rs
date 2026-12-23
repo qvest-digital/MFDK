@@ -941,6 +941,17 @@ enum Beside {
     Fpenv,
 }
 
+/// What leaves the state of the function wrong from tick 1 on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wrong {
+    /// The grain it used was written over meanwhile.
+    Outlived,
+    /// The source skipped the grain, so its read failed.
+    Failed,
+    /// Nothing but the denormal mode.
+    Mode,
+}
+
 /// Each tick the fence was handed, and [`Held::suspect`] of it.
 struct Asked(Arc<Mutex<Vec<(u64, u64)>>>);
 
@@ -974,8 +985,9 @@ impl<F: Fn(u64) + Send + Sync> Clock for Driven<F> {
     }
 }
 
-// A state carried from tick to tick keeps the bad grain of tick 1 whatever
-// else withholds the tick, and the fence decides only ticks computed in
+// A state carried from tick to tick keeps the bad grain of tick 1, or the
+// fill of its failed read, or what it computed without the denormal mode,
+// whatever else withholds the tick, and the fence decides only ticks computed in
 // time, with params and in the denormal mode. So the next tick it is
 // handed names the end of tick 1, on every host. An audio lane, which reads
 // no grains, has its function call tick 1 suspect.
@@ -993,13 +1005,19 @@ fn the_fence_learns_of_a_suspect_tick_whatever_withholds_it() {
             ("pull", true, false),
             ("pull-audio", true, true),
         ] {
-            learns_of_a_suspect_tick(host, pulled, audio, beside);
+            learns_of_a_suspect_tick(host, pulled, audio, beside, Wrong::Outlived);
         }
+    }
+    for (host, pulled) in [("hard", false), ("pull", true)] {
+        for beside in [Beside::Late, Beside::Preparation] {
+            learns_of_a_suspect_tick(host, pulled, false, beside, Wrong::Failed);
+        }
+        learns_of_a_suspect_tick(host, pulled, false, Beside::Fpenv, Wrong::Mode);
     }
 }
 
-fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Beside) {
-    let name = format!("told-{host}-{beside:?}");
+fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Beside, wrong: Wrong) {
+    let name = format!("told-{host}-{beside:?}-{wrong:?}");
     let libmxl = libmxl();
     let math = Mxl::new(&libmxl);
     let dir = domain_dir(&libmxl, &name);
@@ -1018,7 +1036,7 @@ fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Besid
     let reader = domain.reader(INPUT, Format::Video, rate()).unwrap();
     let ring = reader.depth().unwrap() + 1;
     drop(reader);
-    for i in 0..5 {
+    for i in (0..5).filter(|i| (*i, wrong) != (1, Wrong::Failed)) {
         source.commit(first + i);
     }
     let covered = match beside {
@@ -1060,7 +1078,9 @@ fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Besid
             content(t, Format::Video, false).unwrap();
         }
         if tick == 1 {
-            source.commit(first + 1 + ring);
+            if wrong == Wrong::Outlived {
+                source.commit(first + 1 + ring);
+            }
             match beside {
                 Beside::Late => clock.sleep_until(bad.bound + MS, 20 * MS),
                 Beside::Fpenv => mfdk_rt::fpenv::clear(),
@@ -1110,10 +1130,11 @@ fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Besid
     let asked = asked.lock().unwrap();
     assert_eq!(asked[0], (first, 0), "{name}");
     let next = asked.iter().find(|(tick, _)| *tick > first + 1);
-    assert_eq!(next.map(|n| n.1), Some(bad.end), "{name}: {asked:?}");
-    // In time, tick 1 is handed over and names its own end.
+    // A tick after it can be bad too: its newest is named.
+    assert!(next.is_some_and(|n| n.1 >= bad.end), "{name}: {asked:?}");
+    // In time, tick 1 is handed over; it names none before it.
     let own = asked.iter().find(|(tick, _)| *tick == first + 1);
-    let named = (beside == Beside::Nothing).then_some(bad.end);
+    let named = (beside == Beside::Nothing).then_some(0);
     assert_eq!(own.map(|o| o.1), named, "{name}: {asked:?}");
 }
 

@@ -235,10 +235,10 @@ fn compute<P, M: IndexMath>(
     lane.next = tick + 1;
     if unprepared {
         lane.unprepared = None;
-        lane.outlived(tick, outcome, clock);
+        lane.outlived(tick, outcome, mode, clock);
         return Ok(true);
     }
-    let (digest, outcome) = lane.digest(tick, outcome, clock);
+    let (digest, outcome) = lane.digest(tick, outcome, mode, clock);
     let replicated = lane.schedule.profile() == Profile::Replicated;
     let done = clock.now();
     lane.ran(tick, &times, now, done);
@@ -249,7 +249,7 @@ fn compute<P, M: IndexMath>(
         withheld: (replicated && !mode).then_some(Reason::Fpenv),
         digest,
         done,
-        suspect: lane.suspect,
+        suspect,
     });
     Ok(true)
 }

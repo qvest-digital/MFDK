@@ -519,7 +519,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             unrecorded(tick, &e);
         }
         drop(call);
-        if !(mode && fpenv::is_set()) && lane.schedule.profile() == Profile::Replicated {
+        let mode = mode && fpenv::is_set();
+        if !mode && lane.schedule.profile() == Profile::Replicated {
             withheld = withheld.or(Some(Reason::Fpenv));
         }
         let mut pending = Pending {
@@ -537,8 +538,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 if pending.withheld != Some(Reason::Preparation) {
                     lane.ran(tick, &times, now, pending.done);
                 }
-                (pending.digest, pending.outcome) = lane.digest(tick, outcome, self.clock);
-                pending.suspect = lane.suspect;
+                (pending.digest, pending.outcome) = lane.digest(tick, outcome, mode, self.clock);
                 Ok(())
             }
             Err(_) => {

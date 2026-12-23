@@ -303,7 +303,7 @@ withheld by a replica and written as each output's fill by a singleton,
 its input is reported as a failed read, and no later tick repeats the
 grain. A replica whose tick was also withheld for another reason, such as
 being late, still learns of it
-([Commit and withhold](commit-and-withhold.md#suspect-ticks)). A replay ends
+([Commit and withhold](commit-and-withhold.md#bad-ticks-and-carried-state)). A replay ends
 its attempt as `replay_too_slow` instead
 ([Joins](joins.md#the-replay-thread-and-the-hand-off)).
 

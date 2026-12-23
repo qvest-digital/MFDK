@@ -1788,6 +1788,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
     if role == Role::Engine {
         contact.set_identity(KEY, Default::default(), [0; 32]);
         contact.set_built(true, false);
+        contact.set_stateless(case.class3.is_none());
     }
     let g = case.timing.g;
     let offset = case

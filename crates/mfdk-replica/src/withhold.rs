@@ -16,6 +16,16 @@
 //! Ticks are decided in order, and while one waits the later ones that
 //! would be held are reported held already ([`hold_ahead`]).
 //!
+//! A digest covers what a tick read, not the state it ran on. A voter of a
+//! component that carries state, which withheld a tick with a digest, a
+//! `Suspect` one, one a peer committed under another digest, one it read
+//! before it installed a snapshot, or one its runtime names
+//! ([`Contact::missed`]), therefore holds its ticks under a digest no peer
+//! has ([`Contact::apart`]) until it resumes: it commits through by rank
+//! alone, never beside a peer that commits, and goes into shadow once it
+//! sees one that did. A tick it held ahead before then went out under a
+//! digest its peers may share, so it withholds that one.
+//!
 //! ```text
 //! fenced --(passed, not degraded)--> committed
 //! fenced --(passed, degraded)------> held --(evidence)--> committed through
@@ -139,7 +149,8 @@ pub enum Branch {
     Shadow,
     /// Withheld: read before the voter installed a snapshot.
     Outdated,
-    /// Withheld: the voter's clock is unverified, or the tick halted.
+    /// Withheld: the voter's clock is unverified, the tick halted, or it was
+    /// held before the voter missed an earlier one ([`Contact::missed`]).
     Unproven,
     /// Withheld: first looked at past its commit bound.
     Late,
@@ -197,7 +208,10 @@ fn degraded(contact: &Contact, c: &Computed, now: u64) -> u64 {
 fn cause(contact: &Contact, c: &Computed) -> Option<Branch> {
     let t = &c.tick;
     let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
-    let unproven = !c.clock_verified || c.halted;
+    // Held ahead before the voter knew its state may be wrong, the tick was
+    // reported under a digest a peer may have committed it on.
+    let unmarked = contact.apart() != 0 && contact.held_apart(t) == Some(0);
+    let unproven = !c.clock_verified || c.halted || unmarked;
     let causes = [
         (departed, Branch::Departed),
         (contact.named_at(t), Branch::Named),
@@ -233,7 +247,7 @@ pub fn hold_ahead(contact: &mut Contact, c: &Computed, now: u64) {
     {
         return;
     }
-    let digest = degraded(contact, c, now);
+    let digest = degraded(contact, c, now) ^ contact.apart();
     if !clean(contact, c, digest) && contact.reports_held(t, digest, c.rank) {
         let until = hold_cap(&timing, t.due, c.k);
         contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
@@ -262,7 +276,6 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // the content it holds.
     // Its rank stays as well: a peer may have committed on it.
     let held = contact.held(t);
-    let digest = held.unwrap_or_else(|| degraded(contact, c, now));
     let rank = contact.held_rank(t).unwrap_or(c.rank);
     // Another voter committed a tick through on this voter's silence:
     // committing since before it, this voter withdraws, and it withholds
@@ -273,6 +286,10 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if contact.named_from(t.start) {
         contact.resume();
     }
+    // A state that may differ from the set's makes equal inputs no evidence
+    // of equal content: under a digest of its own, only its rank commits it.
+    let apart = contact.held_apart(t).unwrap_or(contact.apart());
+    let digest = held.unwrap_or_else(|| degraded(contact, c, now) ^ apart);
     // Withdrawn or in shadow, the voter compares the unit this tick
     // completes with the peers that committed it: equal, it resumes from
     // the next unit's boundary; different, its content is not the set's.
@@ -327,6 +344,17 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     let (decision, branch) = match decision {
         Decision::Withheld => {
             contact.withdraw(t.start);
+            // Its inputs, entries or result were bad, a peer committed the
+            // tick from others, or it was read before a snapshot: its state
+            // may differ from here on.
+            let other = matches!(branch, Branch::Evidence | Branch::Outdated);
+            if digest != apart || !c.may_commit_through || other {
+                contact.missed(t.end);
+            }
+            // Only a unit it computes in shadow can show it equal again.
+            if contact.apart() != 0 && contact.committed_by_peer(t) {
+                contact.set_shadow(true);
+            }
             (Decision::Withheld, branch)
         }
         _ if mismatch => (Decision::Withheld, Branch::Mismatch),
@@ -811,8 +839,7 @@ mod tests {
     // 1 withheld tick 0 with its clock unverified, so it withdrew. Tick 1
     // completes a whole unit, which 2 and 3 commit with hash 5: 1 commits
     // it through and resumes with hash 5, diverges with another, and stays
-    // withdrawn on a unit that started before tick 0 ended. So it does when
-    // it never stepped tick 0, a suspect one, and was told of it.
+    // withdrawn on a unit that started before tick 0 ended.
     #[test]
     fn a_withdrawn_replica_resumes_on_a_whole_unit_equal_to_the_committers() {
         use crate::report::UnitRecord;
@@ -822,22 +849,13 @@ mod tests {
             (6, 20 * MS, Some(Decision::Withheld), None),
             (5, 10 * MS, through, Some(Some(0))),
         ];
-        let missed = cases.clone().map(|(hash, start, decided, withdrawn)| {
-            let from = withdrawn.map(|w: Option<u64>| w.map(|_| TICK.end));
-            (hash, start, decided, from, true)
-        });
-        let stepped = cases.map(|(h, s, d, w)| (h, s, d, w, false));
-        for (hash, unit_start, decided, withdrawn, missed) in stepped.into_iter().chain(missed) {
+        for (hash, unit_start, decided, withdrawn) in cases {
             let mut cs = in_contact();
             let unverified = Computed {
                 clock_verified: false,
                 ..computed(0)
             };
-            if missed {
-                cs[0].missed(1, TICK.end);
-            } else {
-                step(&mut cs[0], &unverified, TICK.due);
-            }
+            step(&mut cs[0], &unverified, TICK.due);
             let next = Computed {
                 tick: Tick {
                     index: 1,
@@ -1786,5 +1804,348 @@ mod tests {
         cs[0].note_departure(id, d, true);
         let decided = step(&mut cs[0], &computed(0), TICK.due);
         assert_eq!(decided, Some(Decision::Committed), "started again");
+    }
+
+    /// How tick 1, which leaves engine 1 a state its peers do not hold,
+    /// ended there.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Bad {
+        /// Its lane withheld the tick, and the next one told of it.
+        Told,
+        /// A failed read, handed to the fence in time.
+        Failed,
+        /// A suspect result, handed to the fence in time.
+        Suspect,
+        /// As `Told`, on an engine withdrawn before it over a good tick:
+        /// it holds ticks ahead while the one before the bad one waits for
+        /// the committers' reports.
+        Withdrawn,
+        /// As `Failed`, with no peer's report of the tick before it expired.
+        Unheard,
+        /// As `Failed`, in shadow, while the good unit before it waits for
+        /// the committers' reports.
+        Shadow,
+        /// Suspect on every engine, each with other bytes.
+        Everywhere,
+        /// As `Everywhere`, with no rank order in force.
+        Unranked,
+        /// A failed read committed through by rank, its peers withdrawn.
+        Outranked,
+        /// As `Told` and as `Suspect`, but the bytes were the right ones.
+        ToldRight,
+        SuspectRight,
+    }
+
+    /// Three engines at `rate` whose content is a state that folds what
+    /// each tick read, or with `stateless` what the tick read alone. In
+    /// tick 1 engine 1 read a fill. 1 s and 10 ticks, one report round
+    /// every 2 ms. One unit a second is hashed whole, or `all` of them.
+    /// Per tick, who committed what.
+    fn folded(
+        bad: Bad,
+        (num, den): (u64, u64),
+        all: bool,
+        stateless: bool,
+    ) -> std::vec::Vec<std::vec::Vec<(NodeId, u64)>> {
+        use crate::report::UnitRecord;
+        let start = |i: u64| i * 1_000 * MS * den / num;
+        let second = num.div_ceil(den);
+        let ticks = second + 10;
+        let mut cs = mesh();
+        for c in &mut cs {
+            c.set_built(true, false);
+            c.set_stateless(stateless);
+        }
+        cs[0].set_shadow(bad == Bad::Shadow);
+        if bad == Bad::Withdrawn {
+            cs[0].withdraw(0);
+        }
+        let (mut state, mut next) = ([0u64; 3], [0u64; 3]);
+        let mut out = vec![vec![]; ticks as usize];
+        let everywhere = matches!(bad, Bad::Everywhere | Bad::Unranked);
+        let suspect = everywhere || matches!(bad, Bad::Suspect | Bad::SuspectRight);
+        let right = matches!(bad, Bad::ToldRight | Bad::SuspectRight);
+        let told = matches!(bad, Bad::Told | Bad::ToldRight | Bad::Withdrawn);
+        // Tick 1 is due 10 ms after its end and expires 18 ms later.
+        let deaf = match bad {
+            Bad::Unheard => start(1)..start(2) + 30 * MS,
+            Bad::Shadow => start(1)..start(2) + 12 * MS,
+            Bad::Withdrawn => start(1) + 11 * MS..start(2) + 16 * MS,
+            _ => 0..0,
+        };
+        for now in (0..start(ticks) + 40 * MS).step_by(PERIOD as usize) {
+            let cut: &[_] = match deaf.contains(&now) {
+                true => &[(2, 1), (3, 1)],
+                false => &[],
+            };
+            round(&mut cs, now, cut);
+            for i in 0..3 {
+                let wrong = |index| index == 1 && (i == 0 || everywhere);
+                let computed = |index| Computed {
+                    tick: Tick {
+                        index,
+                        start: start(index),
+                        end: start(index + 1),
+                        due: start(index + 1) + 10 * MS,
+                        ..TICK
+                    },
+                    digest: if wrong(index) && !suspect { 7 } else { 0 },
+                    may_commit_through: !(wrong(index) && suspect),
+                    rank: if bad == Bad::Unranked { 0 } else { i as u8 },
+                    unit: Some(Unit::at(index, start(index))),
+                    boundary: start(index),
+                    ..computed(0)
+                };
+                while next[i] < ticks && now >= start(next[i] + 1) + 10 * MS {
+                    let (index, wrong) = (next[i], wrong(next[i]));
+                    let read = if wrong && !right {
+                        90 + i as u64
+                    } else {
+                        index + 1
+                    };
+                    let folded = crate::contact::mix(if stateless { 0 } else { state[i] }, read);
+                    if wrong && told {
+                        (state[i], next[i]) = (folded, 2);
+                        continue;
+                    }
+                    if index == 2 && i == 0 && told {
+                        cs[0].missed(start(2));
+                    }
+                    if index == 1 && i > 0 && bad == Bad::Outranked {
+                        cs[i].withdraw(start(1));
+                    }
+                    cs[i].set_processed(Some(start(index + 1)), None);
+                    let Some(d) = step(&mut cs[i], &computed(index), now) else {
+                        let handed = |l: &u64| !(told && i == 0 && *l == 1);
+                        for later in (index + 1..ticks.min(index + 32)).filter(handed) {
+                            hold_ahead(&mut cs[i], &computed(later), now);
+                        }
+                        break;
+                    };
+                    (state[i], next[i]) = (folded, index + 1);
+                    let unit = UnitRecord {
+                        output: 0,
+                        unit: index,
+                        hash: folded,
+                        fingerprint: 1,
+                        whole: all || index.is_multiple_of(second),
+                    };
+                    if d != Decision::Withheld {
+                        cs[i].record_unit(unit);
+                        out[index as usize].push((i as NodeId + 1, folded));
+                    } else if !wrong {
+                        cs[i].record_shadow_unit(unit);
+                    }
+                }
+            }
+        }
+        assert_eq!(next, [ticks; 3]);
+        out
+    }
+
+    const RATES: [(u64, u64); 3] = [(25, 1), (50, 1), (60_000, 1_001)];
+
+    /// No tick goes out with two contents, and with one engine apart both
+    /// others commit every tick. Of ticks of 1 ms, 18 are due while a bad
+    /// one waits for its hold end, and their engine is late for some.
+    fn no_split(bad: Bad) {
+        for rate in RATES.into_iter().chain([(1_000, 1)]) {
+            for all in [true, false] {
+                let ticks = folded(bad, rate, all, false);
+                for (tick, out) in ticks.iter().enumerate() {
+                    let least = match bad {
+                        Bad::Everywhere | Bad::Unranked if tick == 1 => 0,
+                        Bad::Everywhere | Bad::Unranked if rate.0 == 1_000 && tick < 40 => 0,
+                        Bad::Everywhere | Bad::Unranked | Bad::Outranked => 1,
+                        _ => 2,
+                    };
+                    assert!(out.len() >= least, "{bad:?} {rate:?} tick {tick}: {out:?}");
+                    assert!(
+                        out.iter().all(|c| c.1 == out[0].1),
+                        "{bad:?} {rate:?} {all}: tick {tick} split: {out:x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // An engine whose state holds a fill its peers did not take never
+    // commits beside them, though every later tick of it reads what theirs
+    // read, whichever way its bad tick ended.
+    #[test]
+    fn a_state_apart_after_a_tick_it_was_told_of_commits_nothing() {
+        no_split(Bad::Told);
+    }
+
+    #[test]
+    fn a_state_apart_after_a_failed_read_commits_nothing() {
+        no_split(Bad::Failed);
+    }
+
+    #[test]
+    fn a_state_apart_after_a_suspect_tick_commits_nothing() {
+        no_split(Bad::Suspect);
+    }
+
+    // A tick held ahead before the engine knew of its bad one was reported
+    // under the peers' digest, on which they may have committed it.
+    #[test]
+    fn a_state_apart_commits_no_tick_it_held_ahead_of_the_bad_one() {
+        no_split(Bad::Withdrawn);
+    }
+
+    #[test]
+    fn a_state_apart_commits_nothing_though_no_peer_was_heard_to_commit() {
+        no_split(Bad::Unheard);
+    }
+
+    #[test]
+    fn a_unit_from_before_the_bad_tick_resumes_no_state_apart() {
+        no_split(Bad::Shadow);
+    }
+
+    // A tick read before a snapshot lacks what the snapshot brought, though
+    // no digest says so: a state carried on keeps that.
+    #[test]
+    fn a_tick_read_before_a_snapshot_leaves_the_state_apart() {
+        for stateless in [false, true] {
+            let mut cs = in_contact();
+            let c = &mut cs[0];
+            c.set_stateless(stateless);
+            c.installed(openraft::LogId::default(), TICK.due);
+            assert_eq!(step(c, &computed(0), TICK.due), Some(Decision::Withheld));
+            assert_eq!(c.take_branch(), Some(Branch::Outdated));
+            assert_eq!(c.apart() == 0, stateless);
+        }
+    }
+
+    // Held ahead by an engine in doubt, a tick carries the digest no peer
+    // has. One held ahead before the doubt keeps the digest peers may have
+    // counted on, and is withheld.
+    #[test]
+    fn a_tick_held_ahead_never_counts_as_equal_to_a_state_apart() {
+        for before in [false, true] {
+            let mut cs = in_contact();
+            for c in &mut cs {
+                c.withdraw(0);
+            }
+            if before {
+                hold_ahead(&mut cs[2], &computed(0), TICK.due);
+            }
+            cs[2].missed(TICK.end);
+            for c in &mut cs {
+                hold_ahead(c, &computed(0), TICK.due);
+            }
+            let digest = if before { 0 } else { cs[2].apart() };
+            assert_eq!(cs[2].held(&TICK), Some(digest));
+            round(&mut cs, TICK.due, &[]);
+            let decided = step(&mut cs[2], &computed(0), TICK.due + PERIOD);
+            assert_eq!(decided, before.then_some(Decision::Withheld));
+        }
+    }
+
+    // The mark alone puts no engine back in doubt: a clean tick held under
+    // it that expires after the engine resumed leaves the state as it is.
+    #[test]
+    fn a_tick_held_in_doubt_that_expires_after_a_resume_brings_no_doubt() {
+        let mut cs = in_contact();
+        let c = &mut cs[2];
+        c.missed(TICK.end);
+        assert_eq!(step(c, &computed(0), TICK.due), None);
+        c.resume();
+        assert_eq!(step(c, &computed(0), TICK.due + PERIOD), None);
+        let decided = step(c, &computed(0), HOLD_END);
+        assert_eq!(decided, Some(Decision::Withheld));
+        assert_eq!(c.take_branch(), Some(Branch::Expired));
+        assert_eq!(c.apart(), 0);
+    }
+
+    // Before any rank order every rank is 0. Of two engines that hold a tick
+    // at one rank, the lower id commits it if its state is in doubt, on a
+    // report that echoes one it sent past the fence point.
+    #[test]
+    fn at_equal_ranks_a_state_apart_commits_before_higher_ids_only() {
+        let through = Evidence::Through(Ids::new());
+        for (me, apart, deaf, expected) in [
+            (0, true, false, through),
+            (0, false, false, Evidence::Wait),
+            (0, true, true, Evidence::Wait),
+            (1, true, false, Evidence::Wait),
+        ] {
+            let mut cs = mesh();
+            let mut now = 0;
+            while now <= TICK.due {
+                let cut = deaf && now >= TICK.end - T.w;
+                round(&mut cs, now, if cut { &[(1, 2), (1, 3)] } else { &[] });
+                now += PERIOD;
+            }
+            for c in &mut cs {
+                c.set_status(&TICK, Kind::Held, 7, 1, Ids::new(), u64::MAX);
+            }
+            round(&mut cs, now, if deaf { &[(1, 2), (1, 3)] } else { &[] });
+            if apart {
+                cs[me].missed(TICK.end);
+            }
+            let evidence = cs[me].evidence(&TICK, 9, 1, now);
+            assert_eq!(evidence, expected, "{me} {apart} {deaf}");
+        }
+    }
+
+    // With every state apart, one engine commits by its rank and the others
+    // follow none of it: the set stays on air without a split.
+    #[test]
+    fn of_states_all_apart_the_first_ranked_commits_alone() {
+        no_split(Bad::Everywhere);
+        no_split(Bad::Unranked);
+    }
+
+    // Two engines that withheld a tick their peer committed from a fill do not
+    // hold its state, and commit nothing beside it.
+    #[test]
+    fn a_state_apart_from_that_of_a_lone_committer_commits_nothing() {
+        no_split(Bad::Outranked);
+    }
+
+    // An engine whose bad tick left its state right shows it by the first
+    // whole unit begun after that tick, and commits again.
+    #[test]
+    fn an_engine_whose_state_is_right_after_all_commits_again() {
+        for bad in [Bad::ToldRight, Bad::SuspectRight] {
+            for rate in RATES {
+                for all in [true, false] {
+                    let ticks = folded(bad, rate, all, false);
+                    let whole = if all {
+                        3
+                    } else {
+                        rate.0.div_ceil(rate.1) as usize
+                    };
+                    for (tick, out) in ticks.iter().enumerate() {
+                        let settled = tick < 1 || tick > whole + 2;
+                        let expected = if settled { 3 } else { 2 };
+                        assert!(
+                            out.len() >= expected,
+                            "{bad:?} {rate:?} {all} {tick}: {out:?}"
+                        );
+                        assert!(out.iter().all(|c| c.1 == out[0].1), "{bad:?}: {out:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    // A component that carries nothing computes the next tick as its peers
+    // do, so its engine commits every tick but the bad one.
+    #[test]
+    fn a_stateless_engine_withholds_its_bad_tick_alone() {
+        for bad in [Bad::Told, Bad::Failed, Bad::Suspect] {
+            for rate in RATES {
+                let ticks = folded(bad, rate, false, true);
+                for (tick, out) in ticks.iter().enumerate() {
+                    let expected = if tick == 1 { 2 } else { 3 };
+                    assert_eq!(out.len(), expected, "{bad:?} {rate:?} tick {tick}");
+                    assert!(out.iter().all(|c| c.1 == out[0].1), "{bad:?} {out:?}");
+                }
+            }
+        }
     }
 }
