@@ -6,13 +6,13 @@ mod metrics;
 
 use std::collections::BTreeMap;
 
-use common::{SECRET, TestIssuer};
+use common::{SECRET, TestIssuer, pass};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{HeaderMap, Method, Response, Uri, header};
 use metrics::{checks, series};
 use mfdk_api::Authenticator;
-use mfdk_api::issuer::Issuer;
+use mfdk_api::issuer::{Issuer, KEEP, REFETCH};
 use mfdk_api::signin::{
     Keyring, LOGIN_COOKIE, MAX_RETURN, RENEW_LEEWAY, SESSION_COOKIE, Session, SignIn,
 };
@@ -430,6 +430,62 @@ async fn an_issuer_outage_keeps_a_session_serving_for_the_grace() {
     let p = who(&a, Method::GET, headers(&[&held], &[])).await;
     assert_eq!(p.unwrap().sub, "u1");
     assert_eq!((grace(), checks(&exported, "session")), (1.0, (1.0, 1.0)));
+}
+
+// Without a good answer with the issuer's keys for an hour, a sign-in
+// answers that the issuer cannot be reached, and a session past its ID
+// token serves for the grace. Its refresh token, which serves once, is not
+// spent: the session is renewed once the keys are back.
+#[tokio::test]
+async fn without_the_issuers_keys_no_token_is_spent() {
+    let ti = TestIssuer::start().await;
+    let a = replica(&ti);
+    ti.set_lifetime(-30);
+    let session = sign_in(&ti, &a).await;
+    ti.empty();
+    pass(KEEP * 2).await;
+    let (login, callback) = start(&ti, &a, "/ui").await;
+    let r = get(&a, &callback, &[&login]).await;
+    assert_eq!((r.status().as_u16(), set(&r).len()), (503, 0));
+    assert_eq!(body(r).await["code"], "issuer_unreachable");
+    let r = get(&a, "/auth/session", &[&session]).await;
+    assert_eq!(r.status(), 200);
+    let held = set(&r)[SESSION_COOKIE].0.clone();
+    let p = who(&a, Method::GET, headers(&[&held], &[])).await;
+    assert!(p.is_some(), "the grace");
+    ti.up();
+    ti.set_lifetime(300);
+    ti.set_roles(&["fn-viewer"]);
+    pass(REFETCH).await;
+    let r = get(&a, "/auth/session", &[&held]).await;
+    assert_eq!((r.status().as_u16(), set(&r).len()), (200, 1));
+    assert_eq!(body(r).await["role"], "viewer", "renewed");
+}
+
+// Sign-ins of strangers, who need no token, ask the issuer for its
+// discovery document no more often than its keys are fetched: not at all
+// while one is held, and once an interval before the first answer.
+#[tokio::test]
+async fn sign_ins_in_an_outage_do_not_ask_the_issuer_each() {
+    let ti = TestIssuer::start().await;
+    let (a, new) = (replica(&ti), replica(&ti));
+    sign_in(&ti, &a).await;
+    ti.down();
+    pass(KEEP * 2).await;
+    let token = format!("Bearer {}", ti.token("k1"));
+    let bearer = headers(&[], &[("authorization", &token)]);
+    assert!(who(&a, Method::GET, bearer).await.is_none());
+    for (a, status, asked) in [(&a, 302, 0), (&new, 503, 1)] {
+        let before = ti.docs();
+        let logins = (0..50).map(|_| get(a, "/auth/login", &[]));
+        for r in futures_util::future::join_all(logins).await {
+            assert_eq!(r.status(), status);
+        }
+        assert_eq!(ti.docs() - before, asked);
+    }
+    ti.up();
+    pass(REFETCH).await;
+    assert_eq!(get(&new, "/auth/login", &[]).await.status(), 302);
 }
 
 // The instance token serves beside sign-in on one instance: its bearer,

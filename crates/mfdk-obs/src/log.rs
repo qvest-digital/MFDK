@@ -130,6 +130,8 @@ pub mod events {
     pub const COMMAND_API_FULL: Event = event("command_api.full", Warn);
     pub const AUDIT: Event = event("audit", Info);
     pub const AUTH_ISSUER_FAILED: Event = event("auth.issuer_failed", Warn);
+    pub const AUTH_NO_KEYS: Event = event("auth.no_keys", Error);
+    pub const AUTH_ISSUER_RECOVERED: Event = event("auth.issuer_recovered", Info);
     pub const AUTH_OFF: Event = event("auth.off", Warn);
     pub const AUTH_SESSION_KEYS_FAILED: Event = event("auth.session_keys_failed", Warn);
     pub const AUTH_REFUSED: Event = event("auth.refused", Info);
@@ -211,6 +213,8 @@ pub mod events {
         COMMAND_API_FULL,
         AUDIT,
         AUTH_ISSUER_FAILED,
+        AUTH_NO_KEYS,
+        AUTH_ISSUER_RECOVERED,
         AUTH_OFF,
         AUTH_SESSION_KEYS_FAILED,
         AUTH_REFUSED,

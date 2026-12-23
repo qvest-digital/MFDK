@@ -324,7 +324,9 @@ runtime leaves it as the environment gives it.
 | `command_api.accept_failed` | warn | the command API could not accept a connection; it retries after 100 ms |
 | `command_api.full` | warn | the command API refused a connection or a view stream because it serves its most; at most once per 10 s for each; `limit`, `connections` or `streams`, and `max` |
 | `audit` | info | a request to the command API, a connection PATCH that wrote or a write applied over IS-12, its principal and outcome; `kind` is `audit` and no rate limit applies |
-| `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
+| `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held verify for 1 h after the last good answer; once as it starts failing; `error` |
+| `auth.no_keys` | error | the issuer gave no good answer with its keys within 1 h, or none yet, so every token of it is refused; once as it starts; `error` |
+| `auth.issuer_recovered` | info | the issuer's keys are fetched again after either |
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
 | `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
 | `auth.refused` | info | a command request without a valid identity; `method` and `target` |

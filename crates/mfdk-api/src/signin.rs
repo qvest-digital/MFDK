@@ -35,6 +35,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
 use crate::issuer::{Issuer, bearer, now};
+use crate::oidc::Invalid;
 use crate::{Answer, Authenticator, HeaderMap, Problem, not_allowed, problem};
 
 pub const LOGIN_COOKIE: &str = "__Host-mfdk_login";
@@ -261,6 +262,17 @@ fn refused(detail: &str, cookies: &[String]) -> Response<Full<Bytes>> {
     )
 }
 
+const NO_KEYS: &str = "no answer with the issuer's keys yet, or none within an hour";
+
+/// The answer to a sign-in or a renewal whose `token` is refused for `e`;
+/// without the issuer's keys no cookie is cleared.
+fn unverified(token: &str, e: Invalid, cookies: &[String]) -> Response<Full<Bytes>> {
+    match e {
+        Invalid::NoKeys => unreachable(NO_KEYS.into()),
+        e => refused(&format!("{token}: {e:?}"), cookies),
+    }
+}
+
 fn unreachable(detail: String) -> Response<Full<Bytes>> {
     problem(&Problem::new("issuer_unreachable").detail(detail))
 }
@@ -460,17 +472,15 @@ impl SignIn {
             Err(Exchange::Unreachable(e)) => return unreachable(e),
         };
         let id_token = tokens["id_token"].as_str().unwrap_or_default();
-        let Ok(id) = self
-            .issuer
-            .verify_id(id_token, &field(&login["nonce"]))
-            .await
-        else {
-            return refused("the ID token does not verify", &clear);
+        let nonce = field(&login["nonce"]);
+        let id = match self.issuer.verify_id(id_token, &nonce).await {
+            Ok(id) => id,
+            Err(e) => return unverified("the ID token", e, &clear),
         };
         let access = tokens["access_token"].as_str().unwrap_or_default();
         let p = match self.issuer.verify(access).await {
             Ok(p) => p,
-            Err(e) => return refused(&format!("the access token: {e:?}"), &clear),
+            Err(e) => return unverified("the access token", e, &clear),
         };
         let now = now();
         let name = ["name", "preferred_username", "sub"]
@@ -514,11 +524,18 @@ impl SignIn {
         if now >= renew_by {
             let refresh = s["refresh"].as_str().unwrap_or_default().to_owned();
             let grant = [("grant_type", "refresh_token"), ("refresh_token", &refresh)];
-            match self.exchange(&grant).await {
+            // The refresh token serves once: without keys to verify the
+            // tokens it brings, it is kept.
+            let renewed = match self.issuer.has_keys().await {
+                true => self.exchange(&grant).await,
+                false => Err(Exchange::Unreachable(NO_KEYS.into())),
+            };
+            match renewed {
                 Ok(tokens) => {
                     let access = tokens["access_token"].as_str().unwrap_or_default();
-                    let Ok(p) = self.issuer.verify(access).await else {
-                        return refused("the renewed access token does not verify", &clear);
+                    let p = match self.issuer.verify(access).await {
+                        Ok(p) => p,
+                        Err(e) => return unverified("the renewed access token", e, &clear),
                     };
                     let signed_in = s["signed_in"].as_u64().unwrap_or(now);
                     let lifetime = tokens["expires_in"].as_u64().unwrap_or_default();

@@ -622,6 +622,31 @@ async fn a_write_without_an_identity_is_refused() {
     );
 }
 
+// A client that hangs up while its token waits for the issuer's keys does
+// not end their fetch: the next request finds them.
+#[tokio::test]
+async fn a_client_that_hangs_up_does_not_end_the_fetch_of_the_keys() {
+    use tokio::io::AsyncWriteExt;
+    let ti = common::TestIssuer::start().await;
+    let issuer = mfdk_api::issuer::Issuer::new(ti.settings(), &ti.trust).unwrap();
+    let (addr, _) = start_as(Fake::default(), Arc::new(issuer)).await;
+    ti.slow(Duration::from_millis(500));
+    let bearer = format!("Bearer {}", ti.token("k1"));
+    let mut gone = TcpStream::connect(&addr).await.unwrap();
+    let get = format!("GET /api/v1/state HTTP/1.1\r\nhost: a\r\nauthorization: {bearer}\r\n\r\n");
+    gone.write_all(get.as_bytes()).await.unwrap();
+    let asked = async {
+        while ti.fetches() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(DEADLINE, asked).await.unwrap();
+    drop(gone);
+    let auth = [("authorization", bearer.as_str())];
+    let r = call(&addr, "GET", "/api/v1/state", &auth, "").await;
+    assert_eq!((r.status, ti.fetches()), (StatusCode::OK, 1));
+}
+
 // With sign-in off every answer says so, a problem included; with it on,
 // none does.
 #[tokio::test]
