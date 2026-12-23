@@ -608,6 +608,57 @@ fn a_pending_followed_input_holds_the_lane() {
     engines.end();
 }
 
+// An engine whose followed input is refused, here for its rate, waits for
+// its lane. The others lost their stores and form a new group, which it
+// leaves its own for: it exits to start again, though no lane runs.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_waiting_for_its_lane_takes_its_replicas_exit() {
+    let set = set("lane-wait", [SOURCE; 3]);
+    let _sources = Sources::of(&set.dir.join("mxl"), AHEAD, |id| FlowDef {
+        rate: Rate::new(50, 1).unwrap(),
+        ..source(id)
+    });
+    let mut engines = Engines(set.engines.iter().map(spawn).collect());
+    for (_, lines) in &engines.0 {
+        page(&listening(lines), "/status", |s| {
+            s["startHold"]["inputs"][0]["cause"] == "refused"
+        });
+    }
+    // Its group names both others: they are the majority it loses.
+    let named = |line: String| line.matches(" names This ").count() == 2;
+    while !named(engines.0[0].1.recv_timeout(STUCK).unwrap()) {}
+    for k in [1, 2] {
+        let child = &mut engines.0[k].0;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_dir_all(set.dir.join(k.to_string())).unwrap();
+    }
+    for k in [1, 2] {
+        engines.0[k] = spawn(&set.engines[k]);
+    }
+    let deadline = Instant::now() + STUCK;
+    let mut said = vec![];
+    let status = loop {
+        if let Some(status) = engines.0[0].0.try_wait().unwrap() {
+            break status;
+        }
+        // The restart rules can end one of the others first, for its pod to
+        // start it again.
+        for k in [1, 2] {
+            if engines.0[k].0.try_wait().unwrap().is_some() {
+                engines.0[k] = spawn(&set.engines[k]);
+            }
+        }
+        for (k, (_, lines)) in engines.0.iter().enumerate() {
+            said.extend(lines.try_iter().map(|line| format!("{k}: {line}")));
+        }
+        assert!(Instant::now() < deadline, "it runs on: {said:#?}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status.code(), Some(75));
+}
+
 /// An engine of `b`, its records read on a thread of their own.
 fn spawn(b: &process::Booking) -> (std::process::Child, mpsc::Receiver<String>) {
     // Not `Set::spawn`, which waits for the member flows a held lane does

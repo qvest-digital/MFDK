@@ -1318,8 +1318,6 @@ where
         .or(single.as_ref().map(|s| &s.commands))
         .cloned()
         .ok_or_else(|| Exit::error("no log of one"))?;
-    // A singleton's journal that failed in the build loop, its exit.
-    let mut journal_failed: Option<Exit> = None;
     // A lane whose outputs follow inputs builds where the entry applies
     // that applies the last of their flows to pass, alike on every
     // replica. Until then a replica runs its leader and the arrival
@@ -1414,27 +1412,19 @@ where
             let waits = waits.then_some(started);
             let wait = AtomicBool::new(false);
             let built = thread::scope(|s| {
+                let mut control = Control::new(&wait);
                 let (path, watched, libmxl, wait) =
                     (booking.domain.as_path(), &watched, &libmxl, &wait);
                 let (r, logged) = (replica.as_ref(), &logged);
-                s.spawn(move || {
-                    let r = (r.map(|(r, _)| r), logged);
-                    observe(
-                        libmxl,
-                        path,
-                        watched,
-                        (rate, block, tau),
-                        r,
-                        obs,
-                        seen_store,
-                        wait,
-                    )
-                });
+                control.spawn(s, ARRIVALS, move || {
+                    let (at, r) = ((rate, block, tau), (r.map(|(r, _)| r), logged));
+                    observe(libmxl, path, watched, at, r, obs, seen_store, wait)
+                })?;
                 if let Some((r, t)) = r {
                     let (led, splices, followed) = (&led, &splices, &followed);
                     let leading: (_, _, &[u16], Passes<'_>) =
                         (tick_rate, t.lead_min(), followed, &passes);
-                    s.spawn(move || r.lead(led, splices, leading, wait));
+                    control.spawn(s, "leader", move || r.lead(led, splices, leading, wait))?;
                 }
                 let owned = |(at, defs): (u64, Vec<&str>)| {
                     (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
@@ -1442,7 +1432,12 @@ where
                 let (mut told, mut published) = (Vec::new(), None::<Instant>);
                 let built = loop {
                     if let Some(signal) = wait_signal(signals, POLL) {
-                        break Err(signal);
+                        let line = format!("signal {signal} before the lane was built");
+                        log(events::SIGNAL, &line, json!({"signal": signal}));
+                        break Err(Exit::clean());
+                    }
+                    if let Some(exit) = control.stopped(r.map(|(r, _)| r)) {
+                        break Err(exit);
                     }
                     obs.health.beat(Beat::Supervisor);
                     let built = match r {
@@ -1452,8 +1447,7 @@ where
                             let now = math.now();
                             let log = single.as_mut().expect("a singleton has its log");
                             if let Err(e) = log.observe(&seen, now, now) {
-                                journal_failed = Some(e);
-                                break Err(libc::SIGTERM);
+                                break Err(e);
                             }
                             let observed = log.observed();
                             inputs::build_at(&observed, &followed, passes).map(owned)
@@ -1540,21 +1534,11 @@ where
             });
             match built {
                 Ok(built) => Some(built),
-                Err(_) if journal_failed.is_some() => {
-                    extensions.stop()?;
-                    return Ok(journal_failed.take().expect("checked"));
-                }
-                Err(signal) => {
-                    log(
-                        events::SIGNAL,
-                        &format!("signal {signal} before the lane was built"),
-                        json!({"signal": signal}),
-                    );
+                Err(exit) => {
                     if let Some((r, _)) = replica {
                         r.stop();
                     }
-                    extensions.stop()?;
-                    return Ok(Exit::clean());
+                    return Ok(with_extensions(exit, extensions.stop()));
                 }
             }
         };
@@ -1923,7 +1907,7 @@ where
     // reads.
     let ended = thread::scope(|s| {
         // The control plane's threads, each until the stop.
-        let mut control = Control(Vec::new());
+        let mut control = Control::new(&stop);
         if let Some(decider) = decider.as_mut() {
             let (stop, math) = (&stop, &math);
             let spawned = control.spawn(s, "fence", move || {
@@ -2249,7 +2233,7 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r), &stop) {
+            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return threads.refused.get().cloned().unwrap_or(stopped);
@@ -2611,8 +2595,16 @@ where
     if let Some((r, _)) = replica {
         r.stop();
     }
-    extensions.stop()?;
-    Ok(ended)
+    Ok(with_extensions(ended, extensions.stop()))
+}
+
+/// The process's exit once the lane `ended` and its extensions stopped: a
+/// failure of theirs only where the lane's end names none.
+fn with_extensions(ended: Exit, extensions: Result<(), Exit>) -> Exit {
+    match extensions {
+        Err(e) if ended.code == CLEAN => e,
+        _ => ended,
+    }
 }
 
 /// The arrival observer until `stop`. It measures how late each input
@@ -2683,11 +2675,20 @@ fn observe(
 
 /// A replica's control threads, each running until the stop: one that
 /// ends before it stops the replica, as `the <name> thread ended`.
-/// Dropped, it joins them, so the scope raises no panic of theirs again
-/// and the process keeps its exit code.
-struct Control<'s>(Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>);
+/// Dropped, it sets the stop and joins them, so none outlives a start that
+/// failed, the scope raises no panic of theirs again and the process keeps
+/// its exit code.
+struct Control<'s> {
+    stop: &'s AtomicBool,
+    threads: Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>,
+}
 
 impl<'s> Control<'s> {
+    fn new(stop: &'s AtomicBool) -> Control<'s> {
+        let threads = Vec::new();
+        Control { stop, threads }
+    }
+
     /// Runs `body` on a thread named `name`.
     fn spawn<'e>(
         &mut self,
@@ -2699,17 +2700,19 @@ impl<'s> Control<'s> {
             .name(name.into())
             .spawn_scoped(s, body)
             .map_err(|e| Exit::error(format!("the {name} thread: {e}")))?;
-        self.0.push((name, h));
+        self.threads.push((name, h));
         Ok(())
     }
 
     /// Whether the thread named `name` runs.
     fn runs(&self, name: &str) -> bool {
-        self.0.iter().any(|(n, h)| *n == name && !h.is_finished())
+        self.threads
+            .iter()
+            .any(|(n, h)| *n == name && !h.is_finished())
     }
 
     /// The exit `replica`'s log stopped with, or else, joined, the first
-    /// control thread that ended before `stop` was set: each runs until
+    /// control thread that ended before the stop was set: each runs until
     /// the stop, so one that ended before it panicked, and its ticks would
     /// otherwise be withheld unseen. The exit is the one it panicked with,
     /// if any, else `the <name> thread ended`, 1. Once the lane or a
@@ -2717,15 +2720,15 @@ impl<'s> Control<'s> {
     /// lane's exit names the cause instead. The stop is read after the
     /// threads are looked at, so a thread seen ended with the stop still
     /// unset ended before it.
-    fn stopped(&mut self, replica: Option<&replica::Replica>, stop: &AtomicBool) -> Option<Exit> {
+    fn stopped(&mut self, replica: Option<&replica::Replica>) -> Option<Exit> {
         if let Some(exit) = replica.and_then(replica::Replica::stopped) {
             return Some(exit);
         }
-        let at = self.0.iter().position(|(_, h)| h.is_finished())?;
-        if stop.load(Ordering::Acquire) {
+        let at = self.threads.iter().position(|(_, h)| h.is_finished())?;
+        if self.stop.load(Ordering::Acquire) {
             return None;
         }
-        let (name, h) = self.0.swap_remove(at);
+        let (name, h) = self.threads.swap_remove(at);
         // A thread that found an invariant broken panics with its exit.
         let exit = h.join().err().and_then(|p| p.downcast::<Exit>().ok());
         Some(exit.map_or_else(|| Exit::error(format!("the {name} thread ended")), |e| *e))
@@ -2734,7 +2737,8 @@ impl<'s> Control<'s> {
 
 impl Drop for Control<'_> {
     fn drop(&mut self) {
-        for (_, h) in self.0.drain(..) {
+        self.stop.store(true, Ordering::Release);
+        for (_, h) in self.threads.drain(..) {
             let _ = h.join();
         }
     }
@@ -3507,6 +3511,40 @@ mod tests {
     use mfdk_time::Harness;
     use serde_json::json;
 
+    // A control thread that could not be started ends the start with the
+    // others already running: dropped, the control plane stops them.
+    #[test]
+    fn a_dropped_control_plane_stops_its_threads() {
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            let mut control = Control::new(&stop);
+            let stop = &stop;
+            let (done, ended) = std::sync::mpsc::channel();
+            control
+                .spawn(s, "looping", move || {
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                        thread::sleep(POLL);
+                    }
+                    done.send(stop.load(Ordering::Acquire)).unwrap();
+                })
+                .unwrap();
+            drop(control);
+            assert!(ended.recv().unwrap(), "joined without a stop");
+        });
+    }
+
+    // The code that ended the lane outlives a stop hook that failed, which
+    // names the exit of a clean end alone.
+    #[test]
+    fn a_failed_extension_stop_keeps_the_exit_of_the_lane() {
+        let failed = || Err(Exit::error("extension a: stop"));
+        let lane = Exit::new(FOREIGN_WRITER, "another writer");
+        assert_eq!(with_extensions(lane, failed()).code, FOREIGN_WRITER);
+        assert_eq!(with_extensions(Exit::clean(), failed()).code, 1);
+        assert_eq!(with_extensions(Exit::clean(), Ok(())).code, CLEAN);
+    }
+
     // A replica's /readyz turns ready only in contact with a majority of
     // the booked voters, and is held through T_unready once established: a
     // lost majority or a not ready turn shorter than that keeps it in the
@@ -3700,7 +3738,7 @@ mod tests {
     fn a_control_thread_that_ends_ends_the_process() {
         let stop = AtomicBool::new(false);
         let exit = thread::scope(|s| {
-            let mut control = Control(Vec::new());
+            let mut control = Control::new(&stop);
             let spin = || {
                 while !stop.load(Ordering::Acquire) {
                     thread::yield_now()
@@ -3713,7 +3751,7 @@ mod tests {
             control.spawn(s, "leader", leader).unwrap();
             control.spawn(s, "fence", || panic!("the decider")).unwrap();
             let exit = loop {
-                if let Some(exit) = control.stopped(None, &stop) {
+                if let Some(exit) = control.stopped(None) {
                     break exit;
                 }
                 thread::yield_now();
@@ -3731,13 +3769,13 @@ mod tests {
     fn a_control_thread_that_panics_with_an_exit_ends_the_process_with_it() {
         let stop = AtomicBool::new(false);
         let exit = thread::scope(|s| {
-            let mut control = Control(Vec::new());
+            let mut control = Control::new(&stop);
             let broken = || std::panic::panic_any(Exit::new(crate::exit::INVARIANT, "broken"));
             control.spawn(s, "donor", broken).unwrap();
             // The deadline only ends a stuck test.
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                if let Some(exit) = control.stopped(None, &stop) {
+                if let Some(exit) = control.stopped(None) {
                     break exit;
                 }
                 assert!(Instant::now() < deadline, "the thread runs on");
@@ -3792,7 +3830,7 @@ mod tests {
     fn a_control_thread_that_ends_on_the_lanes_stop_is_not_the_cause() {
         let stop = AtomicBool::new(false);
         thread::scope(|s| {
-            let mut control = Control(Vec::new());
+            let mut control = Control::new(&stop);
             let fence = || {
                 while !stop.load(Ordering::Acquire) {
                     thread::yield_now()
@@ -3802,11 +3840,11 @@ mod tests {
             stop.store(true, Ordering::Release);
             // The deadline only ends a stuck test.
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !control.0.iter().all(|(_, h)| h.is_finished()) {
+            while !control.threads.iter().all(|(_, h)| h.is_finished()) {
                 assert!(Instant::now() < deadline, "the thread runs on");
                 thread::yield_now();
             }
-            assert!(control.stopped(None, &stop).is_none());
+            assert!(control.stopped(None).is_none());
         });
     }
 
