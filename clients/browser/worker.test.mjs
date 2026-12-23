@@ -1,12 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+// Node ids as the API's document types them. Unquoted, one past 2^53 is
+// rounded by JSON.parse.
+const document = JSON.parse(readFileSync(new URL(
+    "../../crates/mfdk-api/tests/golden/timecode-tcgen.asyncapi.json", import.meta.url)));
+const nodeId = document.components.messages["replica.status"].payload.properties.replica;
+const wire = m => {
+    const text = JSON.stringify(m);
+    return nodeId.type === "string" ? text : text.replace(/"replica":"(\d+)"/, '"replica":$1');
+};
 
 const available = { type: "status", contact: "ok", commands: "available" };
 const lost = { ...available, contact: "lost" };
 
 // Exercise the worker's real handlers and timers. Closing a silent
 // socket never completes until the test supplies a close event.
-async function start(t, standby = true) {
+async function start(t, standby = true, ids = ["1", "2"]) {
     t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
     const sockets = [], events = [];
     globalThis.performance = { now: Date.now };
@@ -22,11 +33,11 @@ async function start(t, standby = true) {
         send(text) { this.sent.push(JSON.parse(text)); }
         close() { this.readyState = 2; }
         end(code = 1001) { this.close(); this.onclose({ code }); }
-        receive(m) { this.onmessage({ data: JSON.stringify(m) }); }
+        receive(m) { this.onmessage({ data: wire(m) }); }
         sync(replica, cursor = "a") {
             this.onopen();
             this.receive({ type: "welcome", v: 1, replica, tai: "0:0" });
-            this.receive(available);
+            this.receive({ ...available, replica });
             this.receive({ type: "snapshot", cursor, view: { x: cursor }, pending: [],
                 commands: { jam: { enabled: true } } });
         }
@@ -37,8 +48,8 @@ async function start(t, standby = true) {
     };
     await import("./worker.js?" + encodeURIComponent(t.name));
     onmessage({ data: { base: "/api/v1", standby } });
-    sockets[0].sync(1);
-    if (standby) sockets[1].sync(2);
+    sockets[0].sync(ids[0]);
+    if (standby) sockets[1].sync(ids[1]);
     await new Promise(resolve => setImmediate(resolve));
     const issue = () => onmessage({ data: { id: "action", name: "jam", args: {} } });
     const views = () => events.filter(m => m.type === "view").map(m => m.detail.view.x);
@@ -62,7 +73,7 @@ for (const position of ["behind", "equal", "ahead", "future"]) {
             const replacement = sockets[2];
             replacement.onopen();
             assert.equal(replacement.sent[0].resume, "b");
-            replacement.receive({ type: "welcome", v: 1, replica: 3 });
+            replacement.receive({ type: "welcome", v: 1, replica: "3" });
             replacement.receive(available);
             replacement.receive({ type: "resume", from: "b", pending: [], commands: {} });
             replacement.delta("c");
@@ -71,13 +82,22 @@ for (const position of ["behind", "equal", "ahead", "future"]) {
     });
 }
 
+test("ids that differ in the last digit name two engines", async t => {
+    const ids = ["17293822569102704641", "17293822569102704642"];
+    const { sockets: [a, b], events } = await start(t, true, ids);
+    assert.equal(b.readyState, 1);
+    a.end();
+    const named = events.filter(m => m.type === "status" && m.detail.replica);
+    assert.deepEqual(named.map(m => m.detail.replica), ids);
+});
+
 test("a missing close handshake cannot stall recovery or replay a write", async t => {
     const { sockets, events, issue, tick } = await start(t, false);
     issue();
     tick(750);
     assert.equal(events.find(m => m.id === "action")?.result.status, "unknown");
     tick(150);
-    sockets[1].sync(2);
+    sockets[1].sync("2");
     sockets[0].end();
     tick(200);
     assert.equal(sockets.length, 2);
@@ -160,14 +180,14 @@ test("the search for a standby goes on until another engine answers", async t =>
         }
         waits.push(waited);
         sockets.at(-1).onopen();
-        sockets.at(-1).receive({ type: "welcome", v: 1, replica: 1 });
+        sockets.at(-1).receive({ type: "welcome", v: 1, replica: "1" });
     }
     assert.ok(waits.slice(10).every(ms => ms >= 15000), "back-off: " + waits);
     for (let waited = 0; waited <= 30000 && sockets.length < 43; waited += 50) {
         sockets[0].receive({ type: "pong" });
         tick(50);
     }
-    sockets[42].sync(2);
+    sockets[42].sync("2");
     sockets[0].end();
     // The standby takes over, and the search for the next one starts.
     assert.equal(sockets[42].readyState, 1);

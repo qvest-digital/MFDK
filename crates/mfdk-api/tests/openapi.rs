@@ -107,6 +107,42 @@ fn each_examples_stream_document_is_valid_asyncapi_3_0() {
     }
 }
 
+// A node id is a 64-bit hash, which a browser rounds when it comes as a
+// JSON number: no schema of a field that names nodes takes one.
+#[test]
+fn no_node_id_is_typed_as_a_number() {
+    fn walk<'a>(v: &'a Value, found: &mut Vec<(&'a str, &'a Value)>) {
+        for (name, schema) in v["properties"].as_object().into_iter().flatten() {
+            if ["replica", "leader", "voters", "learners"].contains(&name.as_str()) {
+                found.push((name, schema));
+            }
+        }
+        match v {
+            Value::Object(o) => o.values().for_each(|v| walk(v, found)),
+            Value::Array(a) => a.iter().for_each(|v| walk(v, found)),
+            _ => {}
+        }
+    }
+    let id = u64::MAX;
+    for (name, api) in checked() {
+        let mut found = Vec::new();
+        walk(&api.openapi()["paths"]["/api/v1/replicas"], &mut found);
+        walk(&api.asyncapi()["components"]["messages"], &mut found);
+        let mut names: Vec<&str> = found.iter().map(|(n, _)| *n).collect();
+        names.sort();
+        let want = [
+            "leader", "leader", "learners", "replica", "replica", "replica", "voters",
+        ];
+        assert_eq!(names, want, "{name}");
+        for (field, schema) in found {
+            let schema = jsonschema::draft202012::new(schema).unwrap();
+            for number in [serde_json::json!(id), serde_json::json!([id])] {
+                assert!(!schema.is_valid(&number), "{name}: {field} takes {number}");
+            }
+        }
+    }
+}
+
 #[test]
 fn each_examples_document_matches_its_golden_file() {
     let bless = std::env::var_os("MFDK_BLESS").is_some_and(|v| v == "1");

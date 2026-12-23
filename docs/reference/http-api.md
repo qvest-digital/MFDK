@@ -39,15 +39,16 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
 | `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
 | `GET /api/v1/time` | the clock, the fence point, the stamping floor and the lead |
-| `GET /api/v1/replicas` | the set, its leader and each replica's slack |
+| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied` |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema, and the `telemetry` topics with their type and `maxHz` |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
 | `GET /` and every path not below `/api` or `/auth` | the function's [own UI](#a-functions-own-ui), where it declares one; `not_found` otherwise |
 
-A command id is 32 lowercase hex digits. A query value with a percent
-escape that is not two hex digits, or that is not UTF-8 once decoded, is
-`malformed`.
+A command id is 32 lowercase hex digits. A node id is a 64-bit number,
+written in decimal as a string: most are above 2^53, where a JSON number
+loses digits in a browser. A query value with a percent escape that is
+not two hex digits, or that is not UTF-8 once decoded, is `malformed`.
 
 ## The view
 
@@ -344,12 +345,13 @@ client                               replica
   `telemetry:<name>` for each telemetry topic the function declares;
   `view` and `status` when absent.
   `status` comes after `welcome` and again whenever it changes.
-- `status` names the `replica`. `contact` is `ok` while the replica
-  hears a majority of the set and `lost` otherwise; `leader` says
-  whether it leads and `halted` whether it is halted. `commands` is
-  `available` while a leader is known, and `unavailable` with `reason`
-  `no_leader` otherwise. `leaving` turns `true` once the replica
-  departs; within 1 s it closes every stream 1001.
+- `welcome` and `status` name the `replica` by its node id. In `status`,
+  `contact` is `ok` while the replica hears a majority of the set and
+  `lost` otherwise; `leader` says whether it leads and `halted` whether
+  it is halted. `commands` is `available` while a leader is known, and
+  `unavailable` with `reason` `no_leader` otherwise. `leaving` turns
+  `true` once the replica departs; within 1 s it closes every stream
+  1001.
 - A `snapshot` is the answer of `GET /api/v1/state`. A `delta` carries
   the cursor of the view it makes, its boundary as `applyAt`, the RFC
   6902 `add`, `remove` and `replace` operations that turn the view
@@ -406,9 +408,10 @@ client                               replica
   most 8 per topic, and more is cut to 8. A `telemetry` message uses one
   up. It carries the `slot` in the set of the engine that computed it, 0
   for a singleton, the start of its tick as `t`, in TAI, and the `value`,
-  with `null` for a float that is not finite. When the stream sends a
-  `snapshot` because it fell behind, the credit of every topic drops to
-  zero, so grant it again after each `snapshot`.
+  with `null` for a float that is not finite and a decimal string for a
+  `u64` or `i64`. When the stream sends a `snapshot` because it fell
+  behind, the credit of every topic drops to zero, so grant it again
+  after each `snapshot`.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
   pings more often sees a lost link in its own time.

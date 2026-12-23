@@ -79,7 +79,7 @@ impl Connection {
     fn accept(&mut self, m: &Value, cursor: &mut Option<String>) -> Result<(), Error> {
         match m["type"].as_str() {
             Some("welcome") if m["v"] == 1 && self.replica.is_none() => {
-                self.replica = Some(m["replica"].as_u64().ok_or("missing replica")?);
+                self.replica = Some(m["replica"].as_str().ok_or("missing replica")?.parse()?);
             }
             _ if self.replica.is_none() => return Err("expected v1 welcome".into()),
             Some("snapshot" | "resume") => {

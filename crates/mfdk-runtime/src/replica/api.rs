@@ -399,14 +399,14 @@ impl Route for Group {
     fn replicas(&self) -> Value {
         let m = self.raft.metrics().borrow().clone();
         let membership = m.membership_config.membership();
-        let voters: Vec<NodeId> = membership.voter_ids().collect();
-        let learners: Vec<NodeId> = membership.learner_ids().collect();
+        let voters = membership.voter_ids().map(|id| id.to_string());
+        let learners = membership.learner_ids().map(|id| id.to_string());
         json!({
-            "replica": self.me,
-            "leader": m.current_leader,
+            "replica": self.me.to_string(),
+            "leader": m.current_leader.map(|id| id.to_string()),
             "term": m.current_term,
-            "voters": voters,
-            "learners": learners,
+            "voters": voters.collect::<Vec<_>>(),
+            "learners": learners.collect::<Vec<_>>(),
             "applied": m.last_applied.map(|l| l.index),
         })
     }
@@ -417,7 +417,7 @@ impl Route for Group {
             .exchange
             .with(|c, now| (c.majority_contact(now), c.departs()));
         let mut status = json!({
-            "replica": self.me,
+            "replica": self.me.to_string(),
             "contact": if heard { "ok" } else { "lost" },
             "leader": known == Some(self.me),
             "commands": "available",
@@ -457,10 +457,10 @@ impl Route for Alone {
 
     fn replicas(&self) -> Value {
         json!({
-            "replica": self.me,
-            "leader": self.me,
+            "replica": self.me.to_string(),
+            "leader": self.me.to_string(),
             "term": 1,
-            "voters": [self.me],
+            "voters": [self.me.to_string()],
             "learners": [],
             "applied": self.applied.load(Ordering::Relaxed),
         })
@@ -469,7 +469,7 @@ impl Route for Alone {
     // A singleton is its own majority and leader, and never departs.
     fn status(&self) -> Value {
         json!({
-            "replica": self.me,
+            "replica": self.me.to_string(),
             "contact": "ok",
             "leader": true,
             "commands": "available",
@@ -1294,7 +1294,7 @@ impl<R: Route> Backend for Served<R> {
     }
 
     fn welcome(&self) -> Value {
-        json!({"replica": self.route.me(), "tai": format_time((self.tai)())})
+        json!({"replica": self.route.me().to_string(), "tai": format_time((self.tai)())})
     }
 
     fn status(&self) -> Value {

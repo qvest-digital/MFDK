@@ -6,7 +6,7 @@ use mfdk_describe::telemetry::TelemetryType;
 use serde_json::{Map, Value, json};
 
 use crate::activation::TIME_PATTERN;
-use crate::openapi::{CURSOR_PATTERN, closed};
+use crate::openapi::{CURSOR_PATTERN, NODE_PATTERN, closed};
 use crate::stream::{TOPICS, VERSION};
 use crate::telemetry::PREFIX;
 use crate::{IN_FLIGHT, MAX_KEY};
@@ -44,6 +44,7 @@ pub fn document(
     let key = json!({"type": "string", "minLength": 1, "maxLength": MAX_KEY});
     let cursor = json!({"type": "string", "pattern": CURSOR_PATTERN});
     let time = json!({"type": "string", "pattern": TIME_PATTERN});
+    let node = json!({"type": "string", "pattern": NODE_PATTERN});
     let pointers = json!({"type": "array", "items": text});
     let pending = closed(json!({
         "id": id, "name": text, "args": {}, "applyAt": time, "key": pointers,
@@ -143,7 +144,7 @@ pub fn document(
             "Answers hello",
             message(
                 "welcome",
-                json!({"v": {"const": VERSION}, "replica": count, "tai": time}),
+                json!({"v": {"const": VERSION}, "replica": node, "tai": time}),
                 json!({}),
             ),
         ),
@@ -153,7 +154,7 @@ pub fn document(
             message(
                 "status",
                 json!({
-                    "replica": count,
+                    "replica": node,
                     "contact": {"enum": ["ok", "lost"]},
                     "leader": {"type": "boolean"},
                     "halted": {"type": "boolean"},

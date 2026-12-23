@@ -195,7 +195,7 @@ impl Backend for Fake {
     }
 
     fn welcome(&self) -> Value {
-        json!({"replica": 1, "tai": "1:0"})
+        json!({"replica": "1", "tai": "1:0"})
     }
 
     fn admission(&self, pending: bool) -> Admission {
@@ -213,7 +213,7 @@ impl Backend for Fake {
     fn status(&self) -> Value {
         let leaving = self.leaving.load(Ordering::Relaxed);
         json!({
-            "replica": 1, "contact": "ok", "leader": true, "halted": false,
+            "replica": "1", "contact": "ok", "leader": true, "halted": false,
             "commands": "available", "leaving": leaving,
         })
     }
@@ -223,7 +223,10 @@ impl Backend for Fake {
     }
 
     fn replicas(&self) -> Value {
-        json!({"leader": 1})
+        json!({
+            "replica": "1", "leader": "1", "term": 1, "voters": ["1"],
+            "learners": [], "applied": null,
+        })
     }
 }
 
@@ -1145,7 +1148,7 @@ async fn a_stream_sends_a_snapshot_then_each_change() {
     let mut ws = stream(&addr, json!({"type": "hello", "v": 1})).await;
     assert_eq!(
         next(&mut ws).await,
-        json!({"type": "welcome", "v": 1, "replica": 1, "tai": "1:0"})
+        json!({"type": "welcome", "v": 1, "replica": "1", "tai": "1:0"})
     );
     assert_eq!(next(&mut ws).await["type"], "status");
     assert_eq!(

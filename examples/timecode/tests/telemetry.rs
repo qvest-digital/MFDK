@@ -162,7 +162,7 @@ fn two(b: &Booking, api: &str, slot: usize) -> Vec<Value> {
                 let (s, ns) = m["t"].as_str().unwrap().split_once(':').unwrap();
                 let tick = s.parse::<u64>().unwrap() * 50 + ns.parse::<u64>().unwrap() / 20_000_000;
                 assert_eq!(m["slot"], slot, "{m}");
-                let value = json!({"tick": tick, "level": [0.5, null]});
+                let value = json!({"tick": tick.to_string(), "level": [0.5, null]});
                 assert_eq!(m["value"], value, "{m}");
                 got.push(m);
             }

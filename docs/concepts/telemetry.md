@@ -32,7 +32,10 @@ The value is `bool`, an integer of 8 to 64 bits, `f32`, `f64`, a fixed
 array of one of them, or a `Copy` struct of such values that derives
 `Telemetry`. A struct is one value: its fields are of the same tick, and a
 client receives it as an object,
-`{"peak": [0.5, 0.25], "rms": [0.2, 0.1]}`. `max_hz` is the highest rate
+`{"peak": [0.5, 0.25], "rms": [0.2, 0.1]}`. A `u64` or `i64` arrives as a
+decimal string, also inside an array or a struct, since a browser rounds
+a JSON number above 2^53. A function that wants a number a browser can
+compute with publishes `u32`, `i32` or `f64`. `max_hz` is the highest rate
 a stream sends the topic at, 25 unless given and 60 at most. The C ABI
 cannot declare or publish a topic.
 

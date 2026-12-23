@@ -130,11 +130,6 @@ function open(s) {
     ws.onmessage = ({ data }) => {
         if (detached || s.retired || ws.readyState !== WebSocket.OPEN) return;
         const m = JSON.parse(data);
-        // Replica ids are u64. Preserve identity beyond Number.MAX_SAFE_INTEGER.
-        if (m.type === "welcome") {
-            m.replica = JSON.parse(data, (key, value, context) =>
-                key === "replica" ? context?.source ?? String(value) : value).replica;
-        }
         if (m.type === "ping") return ws.send(JSON.stringify({ type: "pong", t: m.t }));
         if (m.type === "pong") {
             s.pong = now();
