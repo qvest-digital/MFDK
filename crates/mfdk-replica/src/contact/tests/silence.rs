@@ -341,7 +341,7 @@ fn undecided(old: Timing, new: Timing, late: u64, told: bool, lost: impl Fn(i64)
         }
         // Up to the change alone: X keeps it unresolved.
         for c in &mut n.cs {
-            c.forget_through(t.saturating_sub(20 * MS), t);
+            c.forget_through(t.saturating_sub(20 * MS));
         }
     }
     assert_eq!((n.cs[0].timing(end), n.cs[1].timing(end)), (old, new));

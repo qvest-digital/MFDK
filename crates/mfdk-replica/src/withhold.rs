@@ -350,7 +350,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             _ => {}
         }
     }
-    contact.forget_through(t.start, now);
+    contact.forget_through(t.start);
     Some(decision)
 }
 

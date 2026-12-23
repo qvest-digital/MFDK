@@ -217,12 +217,12 @@ fn entries_past_the_kept_ones_withhold_instead_of_growing() {
             }
             round(&mut cs, now * 2, &[(1, 3), (2, 3)]);
             for c in &mut cs[..2] {
-                c.forget_through(now, now);
+                c.forget_through(now);
             }
         }
         let at = 2 * n * MS;
         for c in &mut cs[..2] {
-            c.forget_through(at - 1, at - 1);
+            c.forget_through(at - 1);
             assert_eq!(c.settled.len(), SETTLED);
         }
         assert!(cs[0].known().len() < 50);

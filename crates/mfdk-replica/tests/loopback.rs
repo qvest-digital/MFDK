@@ -1640,10 +1640,9 @@ async fn a_followed_store_feeds_stored_and_committed_entries_to_the_contact_core
     // Forgotten only once every voter reports it committed.
     until("every voter forgets it", || {
         (1..=3).all(|i| {
-            let now = mfdk_replica::exchange::tai_now();
             contacts
                 .of(i)
-                .with(|c, _| c.forget_through(tai + TIMING.cap, now));
+                .with(|c, _| c.forget_through(tai + TIMING.cap));
             known(i).is_empty()
         })
     })

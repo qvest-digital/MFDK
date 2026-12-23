@@ -121,27 +121,68 @@ fn a_voter_two_configurations_behind_holds_no_tick() {
     n.committed(&[3]);
 }
 
-// X's clock is 5 ms ahead and 2's 5 ms behind. 4 and 5 echo X's report from
-// past its fence point and only then store the change, which 2 knows
-// committed at -11 on its own clock, before the tick's fence point.
-#[test]
-fn a_configuration_counts_2g_past_the_fence_point() {
+/// X's clock is 5 ms ahead and 2's 5 ms behind. 4 and 5 echo X's report from
+/// past its fence point and only then store the change, which 2 knows
+/// committed at -11 on its own clock, before the tick's fence point.
+///
+/// With `late`, 2's clock is 30 ms further behind until it steps at -4: 2
+/// takes the step only `late.0` ms after, at the instant it took place if
+/// `late.1` and else at its clock by then, and decides in that same round.
+fn left_out_at_the_fence(late: Option<(i64, bool)>) -> Net {
     let mut n = Net::new(5, C5, 0);
-    n.off = vec![5 * MS as i64, -5 * MS as i64, 0, 0, 0];
-    let change = |n: &mut Net, ms, t| match ms {
-        -8 => n.log(&[1, 2, 3, 4], &member(2, &[C5, C3], &[]), false, t),
-        -6 => {
-            n.log(&[1, 2], &member(2, &[C5, C3], &[]), true, t);
-            n.log(&[1, 2], &member(3, &[C3], &[]), true, t);
+    let behind = if late.is_some() { -35 } else { -5 };
+    n.cs[1].long_verified();
+    n.off = vec![5 * MS as i64, behind * MS as i64, 0, 0, 0];
+    let mut stepped = 0;
+    let change = |n: &mut Net, ms, t| {
+        match ms {
+            -8 => n.log(&[1, 2, 3, 4], &member(2, &[C5, C3], &[]), false, t),
+            -6 => {
+                n.log(&[1, 2], &member(2, &[C5, C3], &[]), true, t);
+                n.log(&[1, 2], &member(3, &[C3], &[]), true, t);
+            }
+            -4 => {
+                n.off[1] = -5 * MS as i64;
+                stepped = n.clock(1, t);
+            }
+            _ => {}
         }
-        _ => {}
+        if let Some((delay, noted)) = late
+            && ms == -4 + delay
+        {
+            let now = n.clock(1, t);
+            n.cs[1].clock_step(if noted { stepped } else { now });
+        }
     };
     let cut = |a: usize, b: usize, ms| {
         a == 0 && (ms >= -10 || b < 3 && ms >= -16) || b == 0 && (ms >= -8 || a < 3 && ms >= -16)
     };
-    n.run(change, cut, |_| 0);
+    let turn = late.map_or(0, |(delay, _)| delay - 4);
+    n.run(change, cut, |i| if i == 1 { turn } else { 0 });
+    n
+}
+
+#[test]
+fn a_configuration_counts_2g_past_the_fence_point() {
+    let n = left_out_at_the_fence(None);
     assert!(commits(&n.done[0]), "{:?}", n.done);
     assert!(!commits(&n.done[1]), "SPLIT {:?}", n.done);
+}
+
+// A decision can run many ms after a clock step, or after the step was
+// noted. The age of the change is taken off the clock the decision reads,
+// so neither delay shortens how long the five count.
+#[test]
+fn a_step_taken_late_leaves_a_replaced_configuration_in_force() {
+    let mut split = Vec::new();
+    for late in (0..=20).step_by(2).flat_map(|d| [(d, false), (d, true)]) {
+        let n = left_out_at_the_fence(Some(late));
+        assert!(commits(&n.done[0]), "{late:?} {:?}", n.done);
+        if commits(&n.done[1]) {
+            split.push(late);
+        }
+    }
+    assert!(split.is_empty(), "SPLIT (delay in ms, noted) {split:?}");
 }
 
 // 2's clock runs 30 ms behind when it learns that the set grew, and steps
@@ -192,10 +233,10 @@ fn a_snapshot_does_not_tell_the_configurations_before_its_own() {
 }
 
 /// The voter sets of each configuration in force at `c` for a tick that
-/// ends at `end`.
-fn in_force(c: &Contact, end: u64) -> Option<Vec<Vec<Vec<NodeId>>>> {
+/// ends at `end`, judged at `now`.
+fn in_force(c: &Contact, end: u64, now: u64) -> Option<Vec<Vec<Vec<NodeId>>>> {
     let sets = |c: &Config| c.sets.iter().map(|s| s.to_vec()).collect();
-    Some(c.in_force(end)?.map(sets).collect())
+    Some(c.in_force(end, now)?.map(sets).collect())
 }
 
 // A configuration counts until a later one was known committed 2g before
@@ -216,12 +257,12 @@ fn a_configuration_counts_until_a_later_one_committed() {
     c.period(START + 5_000 * MS, |_, _| {});
     let late = E + 5_000 * MS;
     assert_eq!(
-        in_force(c, late),
+        in_force(c, late, late),
         Some(vec![old.clone(), joint.clone()]),
         "not committed"
     );
     c.follow(Change::Truncated(2), START);
-    assert_eq!(in_force(c, late), Some(vec![old.clone()]));
+    assert_eq!(in_force(c, late, late), Some(vec![old.clone()]));
     let two = member(2, &[C5, C3], &[]);
     let two = openraft::Entry {
         log_id: id(2, 2),
@@ -236,12 +277,14 @@ fn a_configuration_counts_until_a_later_one_committed() {
         ..member(3, &[C3], &[])
     };
     c.follow(Change::Stored(&three), at);
-    assert_eq!(in_force(c, E), Some(vec![old, joint.clone(), new.clone()]));
-    assert_eq!(in_force(c, E + 1), Some(vec![joint, new]));
+    c.period(at, |_, _| {});
+    let three = vec![old, joint.clone(), new.clone()];
+    assert_eq!(in_force(c, E, at), Some(three));
+    assert_eq!(in_force(c, E + 1, at), Some(vec![joint, new]));
     let keep = c.kept(at) + 4 * MS;
-    pass(c, at, keep);
-    assert_eq!(in_force(c, E), None);
-    assert!(in_force(c, E + 1).is_some());
+    let now = pass(c, at, keep);
+    assert_eq!(in_force(c, E, now), None);
+    assert!(in_force(c, E + 1, now).is_some());
 }
 
 // The log can hold a later configuration than the snapshot it installs.
@@ -255,9 +298,10 @@ fn a_snapshot_below_the_newest_configuration_leaves_it() {
     let stored = openraft::StoredMembership::new(Some(id(1, 2)), m);
     let c = &mut n.cs[0];
     c.follow(Change::Configured(&stored), START);
+    c.period(START, |_, _| {});
     assert_eq!(c.config.id, Some(id(1, 3)));
     let sets = vec![vec![C5.to_vec()], vec![C5.to_vec(), C3.to_vec()]];
-    assert_eq!(in_force(c, E), Some(sets));
+    assert_eq!(in_force(c, E, START), Some(sets));
 }
 
 // 4 started, and heard nothing from X, before 3, which it replaces, had
@@ -298,16 +342,38 @@ fn a_shrink_with_every_voter_alive_loses_no_held_tick() {
 
 /// Lets `ns` pass at `c`, a report every period, from `from` on its clock.
 fn pass(c: &mut Contact, from: u64, ns: u64) -> u64 {
-    for t in (from..from + ns).step_by(PERIOD as usize) {
+    for t in (from..=from + ns).step_by(PERIOD as usize) {
         c.period(t, |_, _| {});
     }
     from + ns
 }
 
+/// A voter whose log went from C5 to C3, both committed, the second
+/// `gap` after the reading (`mono`, `tai`) of its clock.
+fn replaced(timing: Timing, mono: u64, tai: u64, gap: u64) -> Contact {
+    let mut c = Contact::new(1, Role::Engine, timing);
+    for (index, set, at) in [(1, C5, tai), (2, C3, tai + gap)] {
+        let entry = member(index, &[set], &[]);
+        c.follow(Change::Stored(&entry), at);
+        c.follow(Change::Committed(&entry), at);
+        if index == 1 {
+            c.wake(reading(mono, tai, 0));
+        }
+    }
+    c
+}
+
+fn both() -> Option<Vec<Vec<Vec<NodeId>>>> {
+    Some(vec![vec![C5.to_vec()], vec![C3.to_vec()]])
+}
+
+fn newest() -> Option<Vec<Vec<Vec<NodeId>>>> {
+    Some(vec![vec![C3.to_vec()]])
+}
+
 // A clock step moves when a configuration was replaced along with the
-// clock, however far it steps, how often, and however many reports leave on
-// the new clock before the step is noted: the configurations before stay in
-// force as long as without it, g/2 + 2 ms at most longer a step.
+// clock, however far it steps and how often: the configurations before stay
+// in force exactly as long as without it.
 #[test]
 fn a_clock_step_moves_when_a_configuration_was_replaced() {
     let wide = Timing {
@@ -315,84 +381,96 @@ fn a_clock_step_moves_when_a_configuration_was_replaced() {
         g: 1_000 * MS,
         ..T
     };
-    let (both, newest) = (
-        Some(vec![vec![C5.to_vec()], vec![C3.to_vec()]]),
-        Some(vec![vec![C3.to_vec()]]),
-    );
     for timing in [T, wide] {
-        let reach = timing.w + 2 * timing.g;
         for step in [-30_000, -600, 600, 30_000_i64] {
-            let mut c = Contact::new(1, Role::Engine, timing);
-            for (index, set) in [(1, C5), (2, C3)] {
-                let entry = member(index, &[set], &[]);
-                c.follow(Change::Stored(&entry), 100_000 * MS);
-                c.follow(Change::Committed(&entry), 100_000 * MS);
+            let (mut mono, mut tai) = (7 * MS, 100_000 * MS);
+            let mut c = replaced(timing, mono, tai, 0);
+            c.wake(reading(mono, tai, 0));
+            for _ in 0..2 {
+                mono += 50 * MS;
+                tai = (tai + 50 * MS)
+                    .checked_add_signed(step * MS as i64)
+                    .unwrap();
+                c.wake(reading(mono, tai, 0));
             }
-            let mut t = pass(&mut c, 100_000 * MS, 100 * MS);
-            for unnoted in [0, 6 * MS] {
-                t = t.checked_add_signed(step * MS as i64).unwrap();
-                t = pass(&mut c, t, unnoted);
-                c.clock_step(t);
-            }
-            let replaced = t - 106 * MS;
-            assert_eq!(in_force(&c, replaced + reach), both, "{step} ms");
-            let longer = timing.g / 2 + 3 * MS;
-            assert_eq!(in_force(&c, replaced + reach + longer), newest);
+            let last = tai - 100 * MS + timing.guard();
+            assert_eq!(in_force(&c, last, tai), both(), "{step} ms");
+            assert_eq!(in_force(&c, last + 1, tai), newest(), "{step} ms");
             // Dropped by now, and out of reach on any clock.
-            let keep = c.kept(t) + 10 * MS;
-            t = pass(&mut c, t, keep);
+            let keep = c.kept(tai) + 10 * MS;
+            c.wake(reading(mono + keep, tai + keep, 0));
+            c.exchange_period(tai + keep, false, |_, _| {});
             assert!(c.earlier.is_empty());
-            assert_eq!(in_force(&c, replaced + reach), None);
-            c.clock_step(t - 30_000 * MS);
-            assert_eq!(in_force(&c, t - 30_000 * MS), newest, "{step} ms");
+            assert_eq!(in_force(&c, last, tai + keep), None);
+            let back = tai + keep - 30_000 * MS;
+            c.wake(reading(mono + keep, back, 0));
+            assert_eq!(in_force(&c, back, back), newest(), "{step} ms");
         }
     }
 }
 
-// A configuration is replaced just before a report period that runs late.
-// The whole gap, up to g/2, counts as time since: a clock step must not
-// take that for time the configuration was already out of force.
+// A configuration is replaced between two readings of the clock, which a
+// starved host takes only now and then. It counts as replaced at the later
+// one: taken for the earlier, it would leave force too soon by the gap.
 #[test]
-fn a_clock_step_shortens_no_configuration_by_a_late_period() {
-    for g in [6, 10, 20, 50, 200] {
-        let timing = Timing { g: g * MS, ..T };
-        let mut c = Contact::new(1, Role::Engine, timing);
-        let follow = |c: &mut Contact, index, set, t| {
-            let entry = member(index, &[set], &[]);
-            c.follow(Change::Stored(&entry), t);
-            c.follow(Change::Committed(&entry), t);
-        };
-        follow(&mut c, 1, C5, START);
-        c.period(START, |_, _| {});
-        let late = START + g * MS / 2 - 1;
-        follow(&mut c, 2, C3, late);
-        c.period(late, |_, _| {});
-        let stepped = late + 30_000 * MS;
-        c.clock_step(stepped);
-        let both = Some(vec![vec![C5.to_vec()], vec![C3.to_vec()]]);
-        assert_eq!(in_force(&c, stepped + timing.guard()), both, "g {g} ms");
+fn a_configuration_replaced_between_two_readings_counts_from_the_later() {
+    for gap in [1, 3, 900, 30_000].map(|ms| ms * MS) {
+        let (mono, tai) = (7 * MS, 100_000 * MS);
+        let mut c = replaced(T, mono, tai, gap);
+        let at = tai + gap;
+        assert_eq!(in_force(&c, at + T.guard(), at), both(), "gap {gap}");
+        c.wake(reading(mono + gap, at, 0));
+        // 30 s on, the clock stepped back 5 s.
+        let now = at + 25_000 * MS;
+        c.wake(reading(mono + gap + 30_000 * MS, now, 0));
+        let last = now - 30_000 * MS + T.guard();
+        assert_eq!(in_force(&c, last, now), both(), "gap {gap}");
+        assert_eq!(in_force(&c, last + 1, now), newest(), "gap {gap}");
     }
 }
 
-// A starved host runs a report period only now and then. The time between
-// two still counts, so a step brings back no configuration replaced long ago.
+// A voter keeps an earlier configuration for a while only. A tick it could
+// still judge before is withheld once the one it needs is gone.
 #[test]
-fn a_clock_step_counts_the_periods_that_did_not_run() {
-    let mut c = Contact::new(1, Role::Engine, w(250));
-    for (index, set) in [(1, C5), (2, C3)] {
-        let entry = member(index, &[set], &[]);
-        c.follow(Change::Stored(&entry), START);
-        c.follow(Change::Committed(&entry), START);
+fn a_tick_decided_after_its_configuration_was_dropped_passes_no_fence() {
+    let mut n = Net::new(5, C5, 0);
+    let change = |n: &mut Net, ms, t| {
+        if ms == -4 {
+            n.log(&[0, 1, 2, 3, 4], &member(2, &[C5, C3], &[]), true, t);
+            n.log(&[0, 1, 2, 3, 4], &member(3, &[C3], &[]), true, t);
+        }
+    };
+    n.run(change, |_, _, _| false, |_| 0);
+    assert!(commits(&n.done[0]), "{:?}", n.done);
+    let passed = |n: &Net, now| n.cs[0].passed(LAST.start, LAST.end, LAST.due, now);
+    let mut t = E + 60 * MS;
+    let gone = E + n.cs[0].kept(E) + 2 * PERIOD;
+    while t < gone {
+        assert!(passed(&n, t) || n.cs[0].earlier.is_empty(), "{t}");
+        n.round(t, |_, _| false);
+        t += PERIOD;
     }
-    c.period(START, |_, _| {});
-    let gap = T.g / 2 - 1;
-    let after = START + 100 * gap;
-    for t in (START..=after).step_by(gap as usize) {
-        c.period(t, |_, _| {});
-    }
-    let stepped = after + 30_000 * MS;
-    c.clock_step(stepped);
-    assert_eq!(in_force(&c, stepped), Some(vec![vec![C3.to_vec()]]));
+    assert!(n.cs[0].earlier.is_empty());
+    assert!(!passed(&n, t));
+}
+
+// The set shrinks from five to three. 3 never learns of it, 2 is gone and
+// so are 4 and 5, which left: 1 and 3 are a majority of the three, the only
+// configuration still in force. That 3 names the five holds up nothing.
+#[test]
+fn a_voter_whose_log_is_stuck_holds_no_old_configuration_in_force() {
+    let mut n = Net::new(5, C5, 0);
+    let change = |n: &mut Net, ms, t| match ms {
+        -120 => {
+            n.log(&[0, 1], &member(2, &[C5, C3], &[]), true, t);
+            n.log(&[0, 1], &member(3, &[C3], &[]), true, t);
+        }
+        -80 => (n.down[1], n.down[3], n.down[4]) = (true, true, true),
+        _ => {}
+    };
+    n.run(change, |_, _, _| false, |_| 0);
+    n.committed(&[0]);
+    assert!(n.cs[0].majority_contact(E + 60 * MS));
 }
 
 // Every change, however many, leaves the next tick past its reach to the
@@ -407,8 +485,11 @@ fn earlier_configurations_drop_out_after_every_change() {
         c.follow(Change::Stored(&entry), at);
         c.follow(Change::Committed(&entry), at + MS);
         c.period(at + 2 * MS, |_, _| {});
-        let past = at + 2 * MS + T.w + 2 * T.g;
-        assert_eq!(in_force(&c, past), Some(vec![vec![set.to_vec()]]));
+        let past = at + 2 * MS + T.guard() + 1;
+        assert_eq!(
+            in_force(&c, past, at + 2 * MS),
+            Some(vec![vec![set.to_vec()]])
+        );
     }
     pass(&mut c, START + 5_000 * MS, 2_000 * MS);
     assert!(c.earlier.is_empty());
@@ -484,7 +565,7 @@ fn a_fence_point_reaches_back_by_the_largest_timing_another_voter_may_follow() {
     c.committed(id(1, 3), START + 120 * MS, Some(T), START);
     let late = START + 5_000 * MS;
     c.note_commit(id(1, 3));
-    c.forget_through(late, late);
+    c.forget_through(late);
     assert!(c.known().is_empty());
     assert_eq!(c.timing(late), T);
     assert_eq!(c.fence_reach(), w(60).guard());
@@ -502,7 +583,6 @@ fn an_earlier_configuration_is_kept_past_a_long_m() {
     let new = member(3, &[C3], &[]);
     c.follow(Change::Stored(&new), START);
     c.follow(Change::Committed(&new), START);
-    pass(&mut c, START, m);
-    let both = vec![vec![C5.to_vec()], vec![C3.to_vec()]];
-    assert_eq!(in_force(&c, START), Some(both));
+    let now = pass(&mut c, START, m);
+    assert_eq!(in_force(&c, START, now), both());
 }

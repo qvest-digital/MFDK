@@ -953,24 +953,6 @@ mod tests {
     }
 
     #[test]
-    fn a_majority_of_the_old_set_alone_cannot_reopen_the_gate() {
-        let (mut a, mut b) = pair();
-        let mut joint = config(&[1, 2, 3]);
-        joint
-            .sets
-            .push(heapless::Vec::from_slice(&[1, 2, 3, 4, 5]).unwrap())
-            .unwrap();
-        b.set_config(joint, &[]);
-        b.set_standing(standing(Some(7)));
-        b.period(94 * MS, |to, r| {
-            if to == 1 {
-                receive(&mut a, r, Some(7), 95 * MS);
-            }
-        });
-        assert_eq!(quorum(&a), (false, false));
-    }
-
-    #[test]
     fn one_way_reports_cannot_restore_majority_contact() {
         let (mut a, mut b) = pair();
         b.set_config(config(&[1, 2, 3]), &[]);

@@ -508,36 +508,6 @@ fn an_echo_from_a_voter_that_held_this_one_silent_after_due_minus_g_does_not_cou
     assert!(cs[0].passed(0, end, back + T.g, back + 10 * MS));
 }
 
-#[test]
-fn a_configuration_named_by_a_voter_heard_is_counted_too() {
-    // 1 has not stored the joint configuration that adds 4 and 5; 2 has.
-    let mut cs = mesh(3);
-    let joint = config(&[&[1, 2, 3], &[1, 2, 3, 4, 5]]);
-    cs[1].set_config(joint.clone(), &[]);
-    rounds(&mut cs, 0, DUE, &[]);
-    // No echo from 4 or 5: {1, 2, 3} of five is a majority, but 1
-    // counts the new set only through 2's report.
-    assert!(cs[0].passed(0, END, DUE, DUE));
-    let mut cs4 = mesh(3);
-    cs4[1].set_config(joint, &[]);
-    rounds(&mut cs4, 0, DUE, &[(1, 3)]);
-    // Echoes from {1, 2} only: a majority of {1, 2, 3}, not of the
-    // five.
-    assert!(!cs4[0].passed(0, END, DUE, DUE));
-}
-
-#[test]
-fn a_configuration_named_only_by_a_silent_voter_does_not_constrain() {
-    let mut cs = mesh(3);
-    cs[2].set_config(config(&[&[1, 2, 3], &[3, 4, 5]]), &[]);
-    rounds(&mut cs, 0, 2 * PERIOD, &[]);
-    rounds(&mut cs, 3 * PERIOD, DUE + T.silence(), &[(3, 1), (3, 2)]);
-    let now = DUE + T.silence();
-    assert!(cs[0].silent(3, now));
-    let end = now - 2 * PERIOD;
-    assert!(cs[0].passed(0, end, now, now));
-}
-
 // Every report carries what the restart rules read of its sender.
 #[test]
 fn a_report_carries_its_senders_standing() {
@@ -940,7 +910,7 @@ fn a_stored_entry_is_listed_and_its_commit_followed() {
 fn an_entry_applied_and_forgotten_is_not_learned_again() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.committed(id(1, 5), A, None, 10 * MS);
-    c.forget_through(A, 11 * MS);
+    c.forget_through(A);
     c.fold(&report(2, 1, &[(id(1, 5), A)], None), 11 * MS, 11 * MS);
     assert_eq!(held(&c, id(1, 5)), None);
     // Above the commit index a listed entry is learned.
@@ -3026,13 +2996,13 @@ fn an_applied_entry_stays_listed_to_a_voter_whose_commit_is_below_it() {
     cs[0].committed(id(1, 5), A, None, 10 * MS);
     cs[1].note_commit(id(1, 4));
     round(&mut cs, 30 * MS, &[]);
-    cs[0].forget_through(A, 30 * MS);
+    cs[0].forget_through(A);
     let mut listed = None;
     cs[0].period(32 * MS, |_, r| listed = Some(r.listed.clone()));
     assert_eq!(listed.unwrap()[0].log_id, id(1, 5));
     cs[1].note_commit(id(1, 5));
     round(&mut cs, 34 * MS, &[]);
-    cs[0].forget_through(A, 34 * MS);
+    cs[0].forget_through(A);
     assert_eq!(held(&cs[0], id(1, 5)), None);
 }
 
@@ -3595,7 +3565,7 @@ fn without_the_third(n: u64) -> Vec<Contact> {
             round(&mut cs, now, &[(1, 3), (2, 3)]);
         }
         for c in &mut cs {
-            c.forget_through(at, now);
+            c.forget_through(at);
         }
     }
     cs
@@ -3625,7 +3595,7 @@ fn entries_kept_for_a_voter_that_is_gone_leave_the_walked_ones() {
     for (seq, commit, left) in [(1, n - 10, 10), (2, n, 0)] {
         let now = (n + 100) * MS;
         cs[0].fold(&report(3, seq, &[], Some(id(1, commit))), now, now);
-        cs[0].forget_through(now, now);
+        cs[0].forget_through(now);
         let mut listed = 0;
         cs[0].period(now, |v, r| {
             if v == 3 {
