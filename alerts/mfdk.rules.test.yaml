@@ -397,9 +397,9 @@ tests:
           - exp_labels: {severity: warning, namespace: a, release: r, input: in}
       - {eval_time: 4m, alertname: MfdkInputRefused, exp_alerts: []}
   # A lost input alerts after a minute, naming the input, and clears once
-  # it reads again, and so does one that a single engine cannot read; one
-  # lost for 30 s, a live one, a refused one and one whose receiver is
-  # switched off do not.
+  # it reads again, and so do one that a single engine no longer reads
+  # and one it never read; one lost for 30 s, a live one, a refused one
+  # and one whose receiver is switched off do not.
   - interval: 15s
     input_series:
       - series: 'mfdk_input_state{namespace="a", release="r", pod="r-0", input="off", state="filled"}'
@@ -414,6 +414,8 @@ tests:
         values: '1x18'
       - series: 'mfdk_input_state{namespace="a", release="r", pod="r-1", input="lone", state="lost"}'
         values: '1x8 0x10'
+      - series: 'mfdk_input_state{namespace="a", release="r", pod="r-1", input="never", state="waiting"}'
+        values: '1x8 0x10'
       - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="in", state="filled"}'
         values: '0x18'
       - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="in", state="live"}'
@@ -427,6 +429,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r, input: in}
           - exp_labels: {severity: warning, namespace: a, release: r, input: lone}
+          - exp_labels: {severity: warning, namespace: a, release: r, input: never}
       - {eval_time: 4m, alertname: MfdkInputLost, exp_alerts: []}
   # The leader r-0's margin stays at the ceiling for 2m, then the lead
   # moves to r-1, whose requirement fits, and r-0 keeps its last value.

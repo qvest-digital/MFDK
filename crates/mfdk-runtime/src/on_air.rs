@@ -106,10 +106,12 @@ impl OnAir {
     }
 
     /// When the lane committed the first tick the apply point `at` took
-    /// effect in, `Some(None)` where it withheld it; `None` before.
+    /// effect in, `Some(None)` where it withheld it; `None` before. The
+    /// pull host's two threads report apart, so ticks come out of order.
     pub(crate) fn settled(&self, at: u64) -> Option<Option<u64>> {
         let ticks = self.ticks();
-        ticks.iter().find(|(s, _)| *s >= at).map(|(_, w)| *w)
+        let from = ticks.iter().filter(|(s, _)| *s >= at);
+        from.min_by_key(|(s, _)| *s).map(|(_, w)| *w)
     }
 
     /// This replica's lane committed the tick starting at `start`.
@@ -307,6 +309,9 @@ mod tests {
         }
         let settled = [0, 1, 3, 5].map(|k| member.settled(start(first + k)));
         assert_eq!(settled, [Some(Some(0)), Some(None), Some(Some(4)), None]);
+        member.settle(start(first + 7), Some(7));
+        member.settle(start(first + 6), None);
+        assert_eq!(member.settled(start(first + 6)), Some(None));
         for k in 0..SETTLED as u64 {
             member.settle(start(first + 5 + k), None);
         }

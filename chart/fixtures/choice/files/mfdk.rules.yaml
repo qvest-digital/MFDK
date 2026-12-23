@@ -1,7 +1,8 @@
 # Alert and recording rules over the series of
-# schemas/metrics-schema.json. Each alert aggregates by namespace and release, the labels the chart's
-# ServiceMonitor gives every series, and carries a severity;
-# docs/reference/observability.md says what each means.
+# schemas/metrics-schema.json. Each alert aggregates by namespace and
+# release, the labels the chart's ServiceMonitor gives every series, and
+# carries a severity; docs/reference/observability.md says what each
+# means.
 groups:
   - name: mfdk
     rules:
@@ -322,12 +323,12 @@ groups:
         for: 1m
         labels: {severity: warning}
       # An input whose flow is not read: the set reads its fill, or this
-      # engine's own reads fail. While a start is held for its inputs, no
+      # engine's own reads fail or have found no flow since its start. While a start is held for its inputs, no
       # tick runs; MfdkStartHeld covers a hold that lasts.
       - alert: MfdkInputLost
         expr: |
           max by (namespace, release, input) (
-            mfdk_input_state{state=~"filled|lost"} == 1
+            mfdk_input_state{state=~"filled|lost|waiting"} == 1
             unless on (namespace, release, pod)
             mfdk_replica_start_held{reason="inputs_pending"} == 1
           )
