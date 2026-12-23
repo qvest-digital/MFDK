@@ -1800,6 +1800,72 @@ mod tests {
         assert!(oldest >= 100, "{oldest}");
     }
 
+    // A scheduled command stays listed as pending on a replica that loads
+    // its state from a snapshot, keyless or not, on an empty replica as on
+    // one that ran before. One that ended meanwhile is listed on neither.
+    #[test]
+    fn a_loaded_state_lists_its_pending_commands() {
+        use mfdk_replica::entry::Idem;
+        use mfdk_replica::state::State;
+        use openraft::{CommittedLeaderId, LogId};
+        let known = [("cut".to_owned(), [1; 32])];
+        let new = || Commands::new(known.clone().into(), [0; 32], Decls::new());
+        let early = Stamp {
+            apply_at: 3 * S,
+            ..stamp()
+        };
+        let mut keyed = envelope(2, 1);
+        keyed.idem = Some(Idem {
+            iss: String::new(),
+            sub: String::new(),
+            key: "k".into(),
+            payload: [0; 32],
+        });
+        let bodies = [
+            Body::EnableCommands(known.to_vec()),
+            Body::Commands(vec![(envelope(1, 1), stamp())]),
+            Body::Commands(vec![(keyed, stamp())]),
+            Body::Commands(vec![(envelope(3, 1), early)]),
+        ];
+        let (mut donor, mut live) = (new(), new());
+        for (index, body) in (1..).zip(bodies) {
+            let entry = Entry {
+                e_ns: 1,
+                floor_ns: 1,
+                body,
+            };
+            let at = LogId::new(CommittedLeaderId::new(1, 1), index);
+            for c in [&mut donor, &mut live] {
+                c.apply(at, Some(&entry.encode().unwrap())).unwrap();
+            }
+        }
+        donor.advance(4 * S, |_| false, |_| vec![]);
+        let snapshot = donor.encode();
+        for mut c in [new(), live] {
+            c.install(&snapshot, None).unwrap();
+            let route = Alone {
+                me: 1,
+                own: mpsc::channel(1).0,
+                applied: Arc::new(AtomicU64::new(0)),
+            };
+            let served = Served::new(
+                route,
+                Live::new(c),
+                (&json!({"u32": {}}), &serde_json::Map::new()),
+                (Decls::new(), known.to_vec()),
+                || 1,
+                Fixed::default(),
+            )
+            .unwrap();
+            let ids = [1, 2].map(|i| CommandId([i; 16]));
+            let pending = served.admission(true).pending;
+            assert_eq!(pending.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+            let listed = served.records(Some("scheduled"), None);
+            assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+            assert!(ids.iter().all(|id| served.record(*id).is_some()));
+        }
+    }
+
     // The Connection API's commands are no command of the function: a
     // client finds none listed, enabled or pending.
     #[test]

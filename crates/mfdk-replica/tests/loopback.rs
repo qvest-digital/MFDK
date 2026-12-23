@@ -2396,8 +2396,8 @@ async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
 // A voter started from a snapshot answers for the commands admitted
 // before it. A keyed command's record rides the snapshot with its key and
 // what became of it, so the voter reads it and takes a resend under the
-// key as its duplicate. A keyless one has no record there until a cancel
-// takes it out, and the cancel that does is applied.
+// key as its duplicate. A keyless one still scheduled has a record there
+// too, made from the command, and a cancel takes it out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_voter_started_from_a_snapshot_answers_for_earlier_commands() {
     use mfdk_replica::admission::Admitted;
@@ -2469,11 +2469,10 @@ async fn a_voter_started_from_a_snapshot_answers_for_earlier_commands() {
         );
         let second = state.record_of(id(2)).expect("the scheduled keyed command");
         assert_eq!((second.fate, second.apply_at), (None, 6 + hour));
-        assert_eq!(
-            state.record_of(id(3)),
-            None,
-            "a keyless record is a voter's own"
-        );
+        let third = state
+            .record_of(id(3))
+            .expect("the scheduled keyless command");
+        assert_eq!((third.fate, third.apply_at), (None, 7 + hour));
     }
 
     let cancel = Request {
@@ -2523,9 +2522,7 @@ async fn a_voter_started_from_a_snapshot_answers_for_earlier_commands() {
         assert!(outcomes.iter().any(took), "{outcomes:?}");
         state.advance(5 * S, |_| false, |_| vec![]);
         assert_eq!(state.record_of(id(5)).unwrap().fate, Some(Fate::Applied));
-        let target = state
-            .record_of(id(3))
-            .expect("kept once the cancel took it");
+        let target = state.record_of(id(3)).expect("kept past its cancel");
         assert_eq!(target.fate, Some(Fate::Refused("cancelled".into())));
         assert_eq!((target.name.as_str(), target.apply_at), ("cut", 7 + hour));
     }

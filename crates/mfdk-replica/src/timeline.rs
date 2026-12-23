@@ -96,7 +96,7 @@ pub struct Commands {
     /// of the last fault Void, 0 before any.
     changed: u64,
     /// The targets of cancels pending in the snapshot installed last that
-    /// had left without applying: a snapshot carries no records.
+    /// had left without applying: a snapshot carries no keyless records.
     gone: BTreeSet<CommandId>,
     /// Each change since [`Commands::take_changes`], kept from
     /// [`Commands::keep_changes`] on.
@@ -943,23 +943,8 @@ impl Commands {
                 self.pending.insert(slot, cancel);
                 self.pending.extend(target);
             } else if let Some((at, t)) = target {
-                let restamps = self.restamps.remove(&(at.1, at.2));
-                // A target admitted before this replica's state was
-                // installed has no record here: it is kept from its
-                // envelope, its lead and lateness unknown.
-                if self.record_of(t.id).is_none() {
-                    let stamp = Stamp {
-                        apply_at: at.0,
-                        floor: 0,
-                        lead: 0,
-                        late_by: 0,
-                        term: 0,
-                    };
-                    self.remember(at.1, &t, &stamp);
-                    if let Some(r) = self.records.get_mut(&t.id) {
-                        r.restamps = restamps.unwrap_or(0).into();
-                    }
-                }
+                self.recall(&at, &t);
+                self.restamps.remove(&(at.1, at.2));
                 self.settle((cancel.id, Settled::Applied));
                 self.outcome((at.1, t.id, Admitted::Refused("cancelled")));
             } else {
@@ -1675,6 +1660,53 @@ impl Commands {
         }
     }
 
+    /// Records the keyless command `envelope` waiting at `slot` from the
+    /// envelope, its lead and lateness unknown, where no record is kept.
+    fn recall(&mut self, slot: &Slot, envelope: &Envelope) {
+        if self.record_of(envelope.id).is_some() {
+            return;
+        }
+        let stamp = Stamp {
+            apply_at: slot.0,
+            floor: 0,
+            lead: 0,
+            late_by: 0,
+            term: 0,
+        };
+        self.remember(slot.1, envelope, &stamp);
+        let restamps = self.restamps(slot).into();
+        if let Some(r) = self.records.get_mut(&envelope.id) {
+            r.restamps = restamps;
+        }
+    }
+
+    /// Brings the keyless records in line with a state just loaded: each
+    /// command pending there has one that says so, and one that ended
+    /// unseen, its record still waiting, has none.
+    fn reload_records(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let slots: BTreeMap<_, _> = pending.iter().map(|(s, e)| (e.id, s)).collect();
+        let mut records = std::mem::take(&mut self.records);
+        records.retain(|id, r| {
+            if let Some(slot) = slots.get(id) {
+                r.late_by += slot.0.saturating_sub(r.apply_at);
+                r.apply_at = slot.0;
+                r.restamps = self.restamps(slot).into();
+                r.fate = None;
+            } else if r.fate.is_none() {
+                self.record_bytes -= r.bytes();
+                return false;
+            }
+            true
+        });
+        self.record_order.retain(|(_, id)| records.contains_key(id));
+        self.records = records;
+        for (slot, envelope) in &pending {
+            self.recall(slot, envelope);
+        }
+        self.pending = pending;
+    }
+
     /// What became of each command since the last call, in the order it
     /// was recorded, not in log order: admission's answer when its entry
     /// applies; an expiry or a refusal by `reduce` when its tick is
@@ -1856,6 +1888,7 @@ impl State for Commands {
         self.hold = None;
         self.flight = None;
         self.resets += 1;
+        self.reload_records();
         Ok(())
     }
 
@@ -2818,6 +2851,94 @@ pub(crate) mod tests {
         assert_eq!(c.record_of(id).unwrap().fate, Some(Fate::Applied));
         assert!(c.take_outcomes().is_empty());
         assert!(c.take_settled().is_empty());
+    }
+
+    // A loaded state says which commands wait. Each has a record there,
+    // keyless or not, on an empty replica as on one that already kept
+    // records: moved to where the state holds it, waiting again where this
+    // replica had applied it. A keyless command that ended in between
+    // leaves no record that says it waits, and one whose end was seen keeps
+    // its record.
+    #[test]
+    fn a_loaded_state_has_a_record_of_each_pending_command() {
+        let id = |i: u8| CommandId([i; 16]);
+        let mut live = enabled();
+        let commands = vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+            command(4, Some("k"), 9 * S),
+            command(5, None, 9 * S),
+        ];
+        let mut donor = enabled();
+        let late = body(Body::Commands(vec![command(3, None, 4 * S)]));
+        for c in [&mut live, &mut donor] {
+            let entry = body(Body::Commands(commands.clone()));
+            c.apply(at(2), Some(&entry)).unwrap();
+            c.apply(at(3), Some(&late)).unwrap();
+        }
+        // The donor saw 1 and 2 end, and 3 moved; the live replica saw 1
+        // end and applied 5 early.
+        live.advance(S, |_| false, |_| vec![]);
+        live.settle((id(5), Settled::Applied));
+        donor.advance(5 * S, |index| index == 3, |_| vec![]);
+        let decide = body(Body::Decide {
+            index: 3,
+            verdicts: vec![Verdict::Restamp {
+                apply_ns: 7 * S,
+                count: 1,
+            }],
+        });
+        donor.apply(at(4), Some(&decide)).unwrap();
+
+        let mut cold = known();
+        // An empty replica knows no entry of 3 but the one that moved it.
+        for (c, of_three) in [(&mut cold, 4), (&mut live, 3)] {
+            c.install(&donor.encode(), Some(at(4))).unwrap();
+            let waiting = [(3, of_three, 7 * S, 1), (4, 2, 9 * S, 0), (5, 2, 9 * S, 0)];
+            for (i, index, apply_at, restamps) in waiting {
+                let r = c.record_of(id(i)).unwrap();
+                let said = (r.index, r.apply_at, r.restamps, r.fate);
+                assert_eq!(said, (index, apply_at, restamps, None), "{i}");
+            }
+            assert_eq!(c.record_of(id(2)), None);
+            let bytes: u64 = c.records.values().map(CommandRecord::bytes).sum();
+            assert_eq!(c.record_bytes, bytes);
+            assert_eq!(c.record_order.len(), c.records.len());
+        }
+        assert_eq!(cold.record_of(id(1)), None);
+        assert_eq!(live.record_of(id(1)).unwrap().fate, Some(Fate::Applied));
+        assert_eq!(live.record_of(id(3)).unwrap().late_by, 3 * S);
+
+        // A cancel of one rebuilt, and of the keyed one, says so in its
+        // record.
+        for c in [&mut cold, &mut live] {
+            for (index, target) in [(5, 3), (6, 4)] {
+                let (mut cancel, stamp) = command(10 + target, None, 6 * S);
+                (cancel.name, cancel.digest) = (CANCEL.into(), [0; 32]);
+                cancel.args = vec![target; 16];
+                let cancel = body(Body::Commands(vec![(cancel, stamp)]));
+                c.apply(at(index), Some(&cancel)).unwrap();
+            }
+            c.advance(6 * S, |_| false, |_| vec![]);
+            for i in [3, 4] {
+                let fate = c.record_of(id(i)).unwrap().fate;
+                assert_eq!(fate, Some(Fate::Refused("cancelled".into())), "{i}");
+            }
+        }
+
+        // The records rebuilt keep to the bound on all of them.
+        let mut full = enabled();
+        let long = "n".repeat(1 << 10);
+        for i in 0..512u64 {
+            let (mut envelope, _) = command(0, None, 9 * S);
+            envelope.id = CommandId(u128::from(i).to_be_bytes());
+            envelope.name = long.clone();
+            full.pending.insert((9 * S, i, 0), envelope);
+        }
+        full.reload_records();
+        assert!(full.record_bytes <= KEY_BYTES);
+        assert_eq!(full.record_order.len(), full.records.len());
+        assert!(full.records.len() < 512);
     }
 
     // Voids by reason, restamps and how late a command applied count from

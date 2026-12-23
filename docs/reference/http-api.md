@@ -11,8 +11,8 @@ takes a command to the leader and follows it to its answer, as
 replica keeps the records, each once it applied the entry that
 admitted the command, so any one answers for any command it applied;
 a command reads 404 on a replica that has not applied that entry yet,
-and a keyless one admitted before a replica started from a snapshot
-reads 404 there. A client that reads 404 from another replica right
+and a keyless one that ended before the state a replica loaded from a
+snapshot reads 404 there, unless that replica saw it end. A client that reads 404 from another replica right
 after a 202 retries the read, or reads from the replica that answered
 the 202. `MFDK_AUTH_MODE` says who may use it ([Identity and
 roles](#identity-and-roles)).
@@ -716,7 +716,7 @@ refused write or PATCH is an `nmos.write_refused` event instead.
 | `late_by`, `restamps` | how late it was stamped, how often it was restamped |
 | `reason` | why it failed or was voided |
 | `idem` | the idempotency key it was sent under |
-| `revision` | the log index of the entry that admitted it |
+| `revision` | the log index of the entry that admitted it; in a record [made from a snapshot](../concepts/commands.md), of the one that moved it last, if any did |
 | `cancellable_until` | its apply point less the lead it was stamped with: an estimate |
 
 A command voided or cancelled before it applied is answered 200 with
