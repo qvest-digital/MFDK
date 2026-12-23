@@ -98,17 +98,15 @@ though no report says so. When a replica is lost while the others hold
 their ticks degraded, they withhold those due within `w + M` of its last
 report that it did not report itself, M the margin in force.
 
-Both rules hold for one process of a replica, and assume two things of
-the next one, which no code enforces:
-
-- An engine that stops after it reported a tick held or withheld past
-  the tick's fence point is not back before the tick's commit bound,
-  `w + M + K + D` after that point; K is one tick at depth 2. Back
-  earlier, it could commit the tick clean while the others count the
-  status of the process before.
-- An engine that restarts after its clock was set back reaches no report
-  seq that another voter still echoes from the process before. Such an
-  echo would pass the fence for the new report.
+Both rules hold for one process of a replica, and assume one thing of
+the next one, which the contact core does not enforce: it decides no tick
+that the process before it committed, held or withheld past the tick's
+fence point until the others stopped holding it,
+`w + M + K + D + w + 2g` after that point; K is one tick at depth 2. Back
+earlier, it could commit clean a tick the others count as withheld, or
+withhold one the process before committed, which the others count as
+evidence. The runtime's first tick is due at least 50 ms after its start,
+which keeps this unless the clock was set back in between.
 
 A voter that does not know yet that a change of w or M committed decides
 by the values before it. After such a change the later due time and the

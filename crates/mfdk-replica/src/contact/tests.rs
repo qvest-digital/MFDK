@@ -153,7 +153,7 @@ fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
     assert!(cs[1].ask_resync(40 * MS));
     rounds(&mut cs, 42 * MS, 60 * MS, &[]);
     assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
-    cs[1] = Contact::new(2, Role::Engine, T);
+    cs[1] = restarted(&cs[1]);
     cs[1].set_config(config(&[&[1, 2, 3]]), &[]);
     super::departures::built(&mut cs[1..2]);
     for c in &mut cs[..2] {
@@ -195,6 +195,7 @@ fn a_resync_waits_for_the_engines_to_roll() {
     let mut w = Contact::new(3, Role::Witness, T);
     w.set_config(config(&[&[1, 2, 3]]), &[]);
     w.set_revision(3);
+    w.set_process(1);
     cs[2] = w;
     rounds(&mut cs, 102 * MS, 120 * MS, &[]);
     assert_eq!(
@@ -364,12 +365,20 @@ fn a_group_of_one_is_not_ready_on_the_learners_it_hears() {
     assert!(cs[0].booked_majority(20 * MS));
 }
 
+/// The next process of `c`'s voter on its store.
+fn restarted(c: &Contact) -> Contact {
+    let mut next = Contact::new(c.me, c.own.role, T);
+    next.set_process(c.process + 1);
+    next
+}
+
 fn echo(c: &mut Contact, from: NodeId, seq: u64, now: u64) {
     c.period(now, |_, _| {});
     let mut r = report(from, seq, &[], None);
     r.config = c.config.clone();
     r.sent_at = now;
     r.echo = Some(Echo {
+        process: 0,
         seq: c.seq(),
         received_at: now,
         silent_at: Some(0),
@@ -597,13 +606,16 @@ fn a_replaced_member_leaves_its_slot_to_the_replacement() {
 fn a_voter_restarted_on_its_store_is_heard_at_once() {
     let mut cs = mesh(3);
     rounds(&mut cs, 0, 100 * MS, &[]);
-    // 3 restarts 50 ms later: the same id, a new core.
+    // 3 restarts 50 ms later: the same id, a new core. Its clock may have been
+    // set meanwhile, so no exchange with the process before places it.
     let back = 150 * MS;
-    cs[2] = Contact::new(3, Role::Engine, T);
+    assert!(!cs[0].peer(3).unwrap().exchanges.is_empty());
+    cs[2] = restarted(&cs[2]);
     cs[2].set_config(config(&[&[1, 2, 3]]), &[]);
     // With 1 and 2 cut apart, each needs 3 for a majority.
     round(&mut cs, back, &[(1, 2)]);
     assert!(!cs[0].silent(3, back), "its first report counts");
+    assert!(cs[0].peer(3).unwrap().exchanges.is_empty());
     round(&mut cs, back + PERIOD, &[(1, 2)]);
     let end = back + 2 * PERIOD;
     let due = end + 10 * MS;
@@ -2242,6 +2254,7 @@ fn measured(role: Role, rtt: u64) -> Contact {
         r.own.role = role;
         r.sent_at = now + MS;
         r.echo = Some(Echo {
+            process: 0,
             seq: i + 1,
             received_at: now + MS,
             silent_at: Some(0),

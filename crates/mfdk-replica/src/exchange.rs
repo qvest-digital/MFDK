@@ -226,7 +226,7 @@ struct Shared {
 pub struct Latest {
     pub node: NodeId,
     pub standing: Standing,
-    /// The seq of this replica's report it echoes.
+    /// The seq of the report of this replica's process it echoes.
     pub echoes: Option<u64>,
     /// How its newest configuration names this replica's slot.
     pub names: Names,
@@ -380,8 +380,13 @@ impl Exchange {
         store: &crate::store::Store,
         installed: impl Fn() -> crate::observe::Observed + Send + 'static,
     ) {
-        let shared = self.shared.clone();
+        // The exchange holds the store by its epochs: the store holding the
+        // exchange in turn would keep both, and the store's lock, for good.
+        let shared = Arc::downgrade(&self.shared);
         store.observe(move |change| {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
             let restored = matches!(change, crate::store::Change::Installed(_)).then(&installed);
             let mut contact = lock(&shared.contact);
             contact.follow(change, (shared.tai)());
@@ -754,7 +759,7 @@ fn take_report(
     Some(Latest {
         node,
         standing: report.standing,
-        echoes: report.echo.map(|e| e.seq),
+        echoes: contact.echoed(&report),
         names: report.names,
         config: report.config.id,
         at,
@@ -1007,6 +1012,10 @@ mod tests {
                     assert_eq!(r.listed[0].log_id, id(24));
                     let latest = receive(&mut learner, r, None, 95 * MS);
                     assert_eq!(latest.echoes, Some(learner.seq()));
+                    let mut next = Contact::new(2, Role::Engine, TIMING);
+                    next.set_process(1);
+                    let latest = receive(&mut next, r, None, 95 * MS);
+                    assert_eq!(latest.echoes, None, "of the process before");
                 }
             });
         }

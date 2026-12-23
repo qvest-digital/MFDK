@@ -376,6 +376,8 @@ pub struct Contact {
     /// The node ids of the other slots of the booking, members or not.
     booking: Ids,
     addressees: Ids,
+    /// The number of this voter's process.
+    process: u64,
     seq: u64,
     /// The seq of the last report sent before this voter's clock last
     /// stepped: an echo of it or of an earlier one spans the step.
@@ -547,6 +549,7 @@ impl Contact {
             names: Fixed::new(),
             booking: Ids::new(),
             addressees: Ids::new(),
+            process: 0,
             seq: 0,
             stepped_seq: 0,
             sent: Box::new(
@@ -1080,6 +1083,12 @@ impl Contact {
     /// A digest of the revision this voter's pod runs, for its reports.
     pub fn set_revision(&mut self, revision: u64) {
         self.revision = Some(revision);
+    }
+
+    /// The number of this voter's process, set before its first report
+    /// ([`crate::store::Store::process`]).
+    pub fn set_process(&mut self, process: u64) {
+        self.process = process;
     }
 
     /// The seq of the latest report it sent.
@@ -2487,6 +2496,7 @@ impl Contact {
         if let Some(p) = self.peer_mut(r.from) {
             p.restart = Some(RestartPeer {
                 echo: Echo {
+                    process: r.process,
                     seq: r.seq,
                     received_at: at,
                     silent_at: None,
@@ -2507,12 +2517,13 @@ impl Contact {
         if report.from == self.me {
             return;
         }
-        let sent = self.sent(report.echo.map_or(0, |e| e.seq));
+        let sent = report.echo.and_then(|e| self.sent(&e));
         let stepped_seq = self.stepped_seq;
         let Some(peer) = self.peer_mut(report.from) else {
             return;
         };
-        if peer.last.as_ref().is_some_and(|l| l.seq >= report.seq) {
+        let newest = peer.last.as_ref().map(|l| (l.process, l.seq));
+        if newest >= Some((report.process, report.seq)) {
             return;
         }
         for &slack in &report.slack {
@@ -2523,7 +2534,10 @@ impl Contact {
         let Some(peer) = self.peer_mut(report.from) else {
             return;
         };
-        if peer.stepped_at != report.own.stepped_at {
+        // The clock of an earlier process may have been set since.
+        if newest.is_some_and(|(process, _)| process != report.process)
+            || peer.stepped_at != report.own.stepped_at
+        {
             peer.stepped_at = report.own.stepped_at;
             peer.exchanges.clear();
         }
@@ -2563,11 +2577,7 @@ impl Contact {
         if plausible(report.sent_at, received_at) {
             peer.heard_through = peer.heard_through.max(report.sent_at);
         }
-        let mut last = report.clone();
-        // One that came before this process sent the seq it names echoes a
-        // report of an earlier process, which a later send must not revive.
-        last.echo = last.echo.filter(|_| sent.is_some());
-        peer.last = Some(last);
+        peer.last = Some(report.clone());
         self.note_timed(report, received_at);
         let through = report.committed.map_or(0, |c| c.index);
         // One that departs again names no `Departure` committed: the process
@@ -2623,12 +2633,18 @@ impl Contact {
         }
     }
 
-    /// The report `seq` this core sent, while it is still in the ring. An
-    /// earlier process on the same store may have sent the seq as well, if
-    /// the clock was set back since.
-    fn sent(&self, seq: u64) -> Option<Sent> {
-        let sent = self.sent[seq as usize % SENT];
-        (seq > 0 && sent.seq == seq).then_some(sent)
+    /// The seq of the report of this process that `report` echoes. One of an
+    /// earlier process on the same store counts for nothing here.
+    pub(crate) fn echoed(&self, report: &Report) -> Option<u64> {
+        let echo = report.echo.filter(|e| e.process == self.process);
+        echo.map(|e| e.seq)
+    }
+
+    /// The report `echo` names, if this process sent it, while it is still
+    /// in the ring.
+    fn sent(&self, echo: &Echo) -> Option<Sent> {
+        let sent = self.sent[echo.seq as usize % SENT];
+        (echo.process == self.process && echo.seq > 0 && sent.seq == echo.seq).then_some(sent)
     }
 
     fn peer(&self, id: NodeId) -> Option<&Peer> {
@@ -2707,7 +2723,7 @@ impl Contact {
     /// or after `from` and since its newest clock step.
     fn echo(&self, report: &Report, from: u64) -> Option<Echo> {
         report.echo.filter(|e| {
-            self.sent(e.seq)
+            self.sent(e)
                 .is_some_and(|s| s.at >= from && plausible(s.at, e.received_at))
                 && e.seq > self.stepped_seq
         })
@@ -3881,9 +3897,7 @@ impl Contact {
         self.age += gap.unwrap_or(PERIOD);
         self.period_at = now;
         self.forget_configs(keep);
-        // The periods on the TAI clock, so a voter restarted on its store
-        // numbers its reports above those of its earlier process.
-        self.seq = (self.seq + 1).max(now / PERIOD + 1);
+        self.seq += 1;
         self.sent[self.seq as usize % SENT] = Sent {
             seq: self.seq,
             at: now,
@@ -3931,6 +3945,7 @@ impl Contact {
             let names = self.names.iter().find(|(id, _)| *id == to);
             out.names = names.map_or(Names::Unnamed, |&(_, n)| n);
             out.echo = p.last.as_ref().map(|r| Echo {
+                process: r.process,
                 seq: r.seq,
                 received_at: p.rx_at,
                 silent_at: told_floor.map(|f| f.max(p.silent_at)),
@@ -4096,6 +4111,7 @@ impl Contact {
     fn prepare_report(&mut self, now: u64, silence: u64) {
         let out = &mut *self.out;
         out.from = self.me;
+        out.process = self.process;
         out.seq = self.seq;
         out.sent_at = now;
         out.committed = self.committed;

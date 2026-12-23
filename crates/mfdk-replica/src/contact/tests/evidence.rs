@@ -182,7 +182,7 @@ fn a_snapshot_does_not_tell_the_configurations_before_its_own() {
                 unreachable!()
             };
             let stored = openraft::StoredMembership::new(Some(grown.log_id), m);
-            n.cs[2] = Contact::new(3, Role::Engine, T);
+            n.cs[2] = restarted(&n.cs[2]);
             n.cs[2].follow(Change::Configured(&stored), t);
         }
     };
@@ -446,7 +446,7 @@ fn a_snapshot_tells_the_highest_w_another_voter_may_follow() {
                 unreachable!()
             };
             let stored = openraft::StoredMembership::new(Some(new.log_id), m);
-            n.cs[0] = Contact::new(1, Role::Engine, T);
+            n.cs[0] = restarted(&n.cs[0]);
             n.cs[0].follow(Change::Installed(new.log_id), t);
             n.cs[0].follow(Change::Configured(&stored), t);
             n.cs[0].restore(&observed);

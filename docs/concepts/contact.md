@@ -67,8 +67,8 @@ round trip and not of the period lateness.
 
 | field | content |
 |---|---|
-| `from`, `seq`, `sent_at` | the sender, its period on the TAI clock (above its last report's, across a restart too), its TAI send time |
-| `echo` | the addressee's newest report the sender has: its `seq`, when it arrived, and the latest instant at which the sender held the addressee silent or counted it silent, which never falls; none until the sender's clock was verified once |
+| `from`, `process`, `seq`, `sent_at` | the sender, the number of its process (higher after each restart), its period counted from 1 in that process, its TAI send time |
+| `echo` | the addressee's newest report the sender has: its `process` and `seq`, when it arrived, and the latest instant at which the sender held the addressee silent or counted it silent, which never falls; none until the sender's clock was verified once |
 | `names` | how the sender's newest configuration names the addressee's slot: by the addressee's incarnation, as a voter or a learner; by another incarnation of the slot, as a voter in a half of a joint configuration that lost its majority as the sender heard it; or neither ([Replication](replication.md#restart-empty)) |
 | `silent` | the voters the sender holds silent, not heard for w + D, while its clock is verified; with each the latest send time of a report it received from it |
 | `committed` | the sender's commit index |
@@ -104,16 +104,15 @@ echoed a report R sent at or after T(i+1) - w. An echo does not count
 from a voter that held R silent at or after due(i) - g or that cannot
 tell yet, nor from one that
 names a configuration R's log does not hold yet, nor for a report R sent
-before a step of its clock. Nor does one that reached R before R sent
-the report of that seq: it echoes an earlier process of R, which used the
-seq on a clock that ran ahead.
+before a step of its clock. Nor does an echo of a report of an earlier
+process of R, which counted its reports from 1 as well.
 
 ```mermaid
 sequenceDiagram
   participant R as voter R
   participant V as voter V
-  R->>V: report seq 41, sent at t
-  V->>R: report echoing seq 41, with when V last held R silent
+  R->>V: report process 2, seq 41, sent at t
+  V->>R: report echoing process 2, seq 41, with when V last held R silent
   Note over R: V counts for a tick ending at or before t + w,<br/>unless V held R silent at or after due - g
 ```
 

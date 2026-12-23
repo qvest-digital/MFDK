@@ -18,7 +18,7 @@ use mfdk_replica::net::{Endpoint, Epochs, Network, serve};
 use mfdk_replica::rejoin::Rejoin;
 use mfdk_replica::report::Role;
 use mfdk_replica::state::StateMachine;
-use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
+use mfdk_replica::store::Store;
 use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::{Error, Member, NodeId, Raft};
 use openraft::ServerState;
@@ -90,7 +90,7 @@ struct Slot {
 
 impl Slot {
     fn store(&self) -> Store {
-        Store::open(self.dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap()
+        common::reopened(self.dir.path())
     }
 
     /// The node id and member of the incarnation `store` names, drawn if
@@ -248,8 +248,10 @@ impl Set {
             true => Role::Engine,
             false => Role::Witness,
         };
+        let mut contact = Contact::new(id, role, TIMING);
+        contact.set_process(store.process());
         let exchange = Exchange::start(
-            Contact::new(id, role, TIMING),
+            contact,
             raft.clone(),
             peers,
             std::net::TcpListener::bind(&slot.contact).unwrap(),

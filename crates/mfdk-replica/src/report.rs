@@ -56,9 +56,11 @@ pub enum Names {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub from: NodeId,
-    /// The sender's period: the periods on its TAI clock, or one above its
-    /// last report's if that is not higher. One value per period for every
-    /// peer, and higher after a restart than before it.
+    /// The number of the sender's process ([`crate::store::Store::process`]):
+    /// higher after a restart than before it.
+    pub process: u64,
+    /// The sender's period, counted from 1 in each process. One value per
+    /// period for every peer.
     pub seq: u64,
     /// The sender's TAI clock when it built the report, in ns.
     pub sent_at: u64,
@@ -220,6 +222,8 @@ pub struct Ballot {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Echo {
+    /// The process and seq of the echoed report.
+    pub process: u64,
     pub seq: u64,
     /// When the echoed report arrived, on the echoing voter's clock.
     pub received_at: u64,
@@ -411,9 +415,11 @@ pub(crate) fn full() -> Report {
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {
         from: u64::MAX,
+        process: u64::MAX,
         seq: u64::MAX,
         sent_at: u64::MAX,
         echo: Some(Echo {
+            process: u64::MAX,
             seq: u64::MAX,
             received_at: u64::MAX,
             silent_at: Some(u64::MAX),
@@ -533,7 +539,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_473, 839));
+        assert_eq!((len, MAX_REPORT - len), (12_493, 819));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 
@@ -557,6 +563,7 @@ mod tests {
         // fields before it end.
         let head = (
             r.from,
+            r.process,
             r.seq,
             r.sent_at,
             r.echo,

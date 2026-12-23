@@ -13,6 +13,8 @@ pub enum Error {
     /// A complete record of the store does not decode. The store is left as
     /// it is.
     StoreUnreadable { file: &'static str, offset: u64 },
+    /// Another process runs on the store. The store is left as it is.
+    StoreInUse,
     /// A write would take the store past its bound. Nothing of it was
     /// written.
     StoreFull { bound: u64, needed: u64 },
@@ -62,6 +64,7 @@ impl Error {
         match self {
             Error::StoreFormat { .. }
             | Error::StoreUnreadable { .. }
+            | Error::StoreInUse
             | Error::NoCommonWire { .. }
             | Error::StateUndecodable(_)
             | Error::EntryUndecodable(_)
@@ -83,6 +86,7 @@ impl fmt::Display for Error {
             Error::StoreUnreadable { file, offset } => {
                 write!(f, "store file {file} does not decode at byte {offset}")
             }
+            Error::StoreInUse => write!(f, "another process runs on the store"),
             Error::StoreFull { bound, needed } => {
                 write!(f, "store_full: {needed} bytes needed, bound {bound}")
             }

@@ -10,6 +10,7 @@ use std::time::Duration;
 use mfdk_replica::pki;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    SanType,
 };
 use tempfile::TempDir;
 use tokio_rustls::rustls::crypto::ring;
@@ -49,7 +50,12 @@ impl Ca {
     /// A TLS acceptor and connector that present a leaf of this CA and
     /// accept only peers holding one.
     pub fn tls(&self) -> (TlsAcceptor, TlsConnector) {
-        self.tls_with(true)
+        self.tls_with(true, None)
+    }
+
+    /// As [`Ca::tls`], the leaf naming its slot by the URI SAN `uri`.
+    pub fn tls_as(&self, uri: &str) -> (TlsAcceptor, TlsConnector) {
+        self.tls_with(true, Some(uri))
     }
 
     /// The TLS of the voter of `slot` in the instance `cluster` as the
@@ -79,9 +85,11 @@ impl Ca {
 
     /// As [`Ca::tls`]; without `client_auth`, the acceptor asks for no
     /// client certificate and the connector presents none.
-    pub fn tls_with(&self, client_auth: bool) -> (TlsAcceptor, TlsConnector) {
+    pub fn tls_with(&self, client_auth: bool, uri: Option<&str>) -> (TlsAcceptor, TlsConnector) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let uri = uri.map(|u| SanType::URI(u.try_into().unwrap()));
+        params.subject_alt_names.extend(uri);
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,

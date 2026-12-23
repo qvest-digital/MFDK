@@ -381,7 +381,7 @@ mod tests {
 
         let current = sm.get_current_snapshot().await.unwrap().unwrap();
         assert_eq!(current.meta, meta(50));
-        drop(sm);
+        drop((sm, late));
         let mut sm = StateMachine::new(open(dir.path()), Count::default()).unwrap();
         assert_eq!(sm.applied_state().await.unwrap().0, Some(at(50)));
         assert_eq!(sm.state.0, 50);

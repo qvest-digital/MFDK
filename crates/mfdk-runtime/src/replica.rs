@@ -862,6 +862,7 @@ impl Replica {
         let built = Arc::new(AtomicBool::new(!unbounded));
         let target = s.replica.engines as usize + usize::from(s.replica.witness);
         let mut contact = Contact::new(id, Role::Engine, timing);
+        contact.set_process(store.process());
         contact.set_booked(target);
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command

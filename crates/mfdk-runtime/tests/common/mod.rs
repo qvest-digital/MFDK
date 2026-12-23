@@ -414,6 +414,19 @@ pub fn pki(dir: &Path) {
     fs::write(kept.join("ca.key"), ca.key().serialize_pem()).unwrap();
 }
 
+/// Starts engine `k` of `set` again, once its last start closed its
+/// listeners and let go of its store.
+pub fn again(set: &Set, k: u32) -> Replica {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        match set.engine(k, [7; 32]) {
+            Ok(r) => return r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Waits up to [`STUCK`] for a leader that applied a configuration of
 /// one half, `voters`. A joint configuration names both halves' voters
 /// but still needs its old half's majority: one that grows a set from

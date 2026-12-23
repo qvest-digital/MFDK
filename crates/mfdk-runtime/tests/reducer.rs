@@ -15,7 +15,7 @@ use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, defaults, derives, enable,
     entry, timeline,
 };
-use common::{MS, STUCK, Set, TIMING, all_commit, decide_from, fences, formed};
+use common::{MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed};
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
 use mfdk_describe::tick::Outcome;
@@ -1050,7 +1050,7 @@ fn a_command_above_a_snapshot_is_not_decided_again_after_a_set_restart() {
     for r in replicas.drain(..) {
         r.stop();
     }
-    let first = set.engine(0, [7; 32]).unwrap();
+    let first = again(&set, 0);
     let timing = first
         .commands
         .timeline()
@@ -1070,7 +1070,7 @@ fn a_command_above_a_snapshot_is_not_decided_again_after_a_set_restart() {
         first.exchange.with(|c, _| c.note_commit(below));
         let ahead = 2 * W_ARM_NS;
         assert!(withholds(&mut rx, ahead), "the command's is not");
-        replicas.extend((1..3).map(|k| set.engine(k, [7; 32]).unwrap()));
+        replicas.extend((1..3).map(|k| again(&set, k)));
         let known = |r: &Replica| {
             let of = |c: &mut Contact, _| (c.last_committed(), c.unresolved_here().count());
             let (committed, unresolved) = r.exchange.with(of);

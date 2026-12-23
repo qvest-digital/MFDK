@@ -44,7 +44,7 @@ The receiving replica turns the request into an envelope
 
 The replica hands the envelope to the leader: to its own leader's
 queue, or over the wire to the leader it knows, on the control
-connection, when that leader speaks wire version 2 or later.
+connection.
 The command prompts a leader turn within 100 ms. If the leader can
 [stamp commands](commit-and-withhold.md#the-leaders-turn), it stamps or refuses the
 command and answers before writing the entry. A replica that does

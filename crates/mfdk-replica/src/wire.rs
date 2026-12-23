@@ -36,16 +36,10 @@ pub const MAX_FRAME: usize = 4 << 20;
 /// The snapshot and core chunk size on the transfer channel.
 pub const SNAPSHOT_CHUNK: usize = 1 << 20;
 
-/// The wire versions this build speaks. A build speaks its own version and
-/// the one before it, so a roll may cross one version and no more. Version
-/// 2 adds [`Call::Command`] and appends the [`Seat`] to `Hello`. Version 3
-/// drops version 1, and with it the leaf that names no slot
-/// ([`crate::pki::admit`]).
-pub const WIRE: Wire = Wire { min: 1, max: 2 };
-
-/// The first wire version with [`Call::Command`]: a build before it drops
-/// the connection at the call.
-pub const COMMAND_WIRE: u16 = 2;
+/// The wire versions this build speaks. Version 3 numbers the processes of a
+/// voter in its reports and their echoes, without which the fence proves
+/// nothing over a restart, so this build speaks no version before it.
+pub const WIRE: Wire = Wire { min: 3, max: 3 };
 
 /// An inclusive range of wire versions.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
