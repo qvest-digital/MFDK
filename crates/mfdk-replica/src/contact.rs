@@ -2494,7 +2494,11 @@ impl Contact {
     /// state, so a voter that diverged no longer is; it stays withdrawn
     /// until it resumes.
     ///
-    /// Three things this relies on the caller for:
+    /// Four things this relies on the caller for:
+    /// - the snapshot's state can be past the ticks withheld here, where the
+    ///   clock of the replica it came from is ahead: the caller withholds
+    ///   each tick that starts before the boundary of that state
+    ///   ([`crate::timeline::Commands::product`]), which it cannot compute;
     /// - a snapshot carries no signal state, so a function that keeps one
     ///   reports its state not built ([`Contact::set_built`]) until the
     ///   signal state is handed over; reported built earlier, it may be
