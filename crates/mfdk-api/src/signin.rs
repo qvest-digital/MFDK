@@ -784,7 +784,8 @@ mod tests {
     }
 
     // A cookie too large for a browser drops the refresh token and lasts
-    // SESSION_TTL from now, even long after sign-in.
+    // SESSION_TTL from now, even long after sign-in, but at most to
+    // MAX_SESSION after it.
     #[test]
     fn an_oversized_cookie_lasts_from_now() {
         let a = cut_off();
@@ -797,6 +798,10 @@ mod tests {
         assert!(s["refresh"].is_null());
         assert!(s["ends"].as_u64().unwrap() >= now + SESSION_TTL);
         assert!(!cookie.contains("Max-Age=0;") && !cookie.ends_with("Max-Age=0"));
+        s["signed_in"] = json!(now + 60 - MAX_SESSION);
+        s["refresh"] = json!("r".repeat(MAX_COOKIE));
+        a.seal_session(&mut s).unwrap();
+        assert_eq!(s["ends"], now + 60);
     }
 
     #[test]

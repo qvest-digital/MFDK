@@ -644,12 +644,13 @@ mod tests {
     }
 
     // A key no token verifies with is not held: an answer of such keys alone
-    // would take the place of good ones.
+    // would take the place of good ones. The good key after it is held.
     #[test]
     fn keys_that_verify_no_token_are_left_out() {
         let bytes = |n: usize| URL_SAFE_NO_PAD.encode(vec![0xff; n]);
         let (n, x32, x48) = (bytes(256), bytes(32), bytes(48));
-        let held = |k: Value| !Keys::parse(&json!({ "keys": [k] })).is_empty();
+        let ok = json!({"kty": "EC", "crv": "P-256", "x": x32, "y": x32});
+        let held = |k: &Value| Keys::parse(&json!({ "keys": [k, ok] })).0.len();
         for good in [
             json!({"kty": "RSA", "n": n, "e": "AQAB"}),
             json!({"kty": "RSA", "n": bytes(1024), "e": "Aw"}),
@@ -658,7 +659,7 @@ mod tests {
             json!({"kty": "EC", "crv": "P-384", "x": x48, "y": x48}),
             json!({"kty": "OKP", "crv": "Ed25519", "x": x32}),
         ] {
-            assert!(held(good.clone()), "{good}");
+            assert_eq!(held(&good), 2, "{good}");
         }
         for bad in [
             json!({"kty": "RSA", "use": "enc", "n": n, "e": "AQAB"}),
@@ -678,7 +679,7 @@ mod tests {
             json!({"kty": "EC", "crv": "P-384", "x": x32, "y": x32}),
             json!({"kty": "OKP", "crv": "Ed25519", "x": "AA"}),
         ] {
-            assert!(!held(bad.clone()), "{bad}");
+            assert_eq!(held(&bad), 1, "{bad}");
         }
     }
 }
