@@ -355,10 +355,10 @@ each step after its own 300 s ([Scheduler](scheduler.md)). While an
 engine voter is not heard, no lower w or M is entered: the lowering is
 due again after another 300 s
 ([Evidence](commit-and-withhold.md#evidence)). D is
-`min(10 ms, tau - w)` for video and 10 ms for audio; the lead cap is
-`max(50 ms, c + w + 2g + M + tau)` in whole ticks, at least two, with
-`c = 4 ms`. A `Timing` entry applies from its apply point once the voter
-holds it in time.
+`min(10 ms, tau - w)` for video and 10 ms for audio. The lead cap is
+`max(50 ms, c + w + 2g + M + tau)` with `c = 4 ms`; the entry carries it
+in whole ticks, at least two. A `Timing` entry applies from its apply
+point once the voter holds it in time.
 
 ### Margin floor
 
@@ -371,14 +371,15 @@ cross-node hop and q the merge publish latency.
 The leader computes each input's floor from the definition its
 committed `InputFlow` entry carries, so every replica reads one value:
 W_U is that definition's `urn:x-mfdk:write-lateness-ns` tag, signed.
-The definition does not say whether U merges ordered, so the floor
-counts the tolerance an ordered merge has at the default skew budget,
-20 ms. m and q are U's to cover in the raise allowance its W carries,
-and the skew term applies to no input: the descriptor has no key that
-marks one as an input that must not degrade. Where the entry carries
-its digest alone, or the definition no tag, the floor is the input's
-`floorMs`, else two input periods and at least 12 ms. Either is less
-the input's content offset in input periods.
+U's tolerance is the one an ordered merge has at the default skew
+budget, 20 ms. It counts unless the definition's
+`urn:x-mfdk:ordered-merge` tag is `false`, as for an output merged by
+first arrival and for a singleton's. m and q are U's to cover in the
+raise allowance its W carries, and the skew term applies to no input:
+the descriptor has no key that marks one as an input that must not
+degrade. Where the entry carries its digest alone, or the definition no
+tag, the floor is the input's `floorMs`, else two input periods and at
+least 12 ms. Either is less the input's content offset in input periods.
 
 When an `InputFlow` commits, the leader enters a timing that raises M
 to the largest floor of the flow each input reads and those scheduled
@@ -389,6 +390,12 @@ The rest is refused, and counted in
 `mfdk_replica_raise_capped` only for a floor from the tag. A lowering
 of M after 300 s below the requirement stops at these floors, and a
 floor at the M in force cancels it.
+
+The raise is a [`Timing`](#timing) entry. An engine that does not hold
+it by its apply deadline holds it unresolved: its ticks from the apply
+point on are [degraded](commit-and-withhold.md#one-tick) by that entry,
+so none it read by the lower margin is committed beside one read by the
+higher.
 
 For example, raising M from 4 to 6 ms moves the read from 4 to 6 ms
 after tick end on both [hosts](scheduler.md#threads-and-rings) from
@@ -418,7 +425,10 @@ enters, from the records of the engines it counts:
 - `InputHistory`, the least history over the engines, when it differs
   from the one in force at the entry's apply point;
 - `InputFlow`, the digest more than half of the counted engines report,
-  when it differs from the last committed digest. An engine counted
+  when it differs from the last committed digest. The digest leaves the
+  flow id and the tags out, so the same digest is entered again when
+  either changed in the leader's own definition, as for an upstream that
+  went from a singleton to a replicated output. An engine counted
   without a record of the input counts against every digest.
 
 ```mermaid

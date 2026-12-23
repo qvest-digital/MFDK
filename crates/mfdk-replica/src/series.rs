@@ -1,14 +1,17 @@
 //! What a voter measures of its peers, as series of its registry: its own
 //! send jitter, and per peer slot the age of the last report heard
-//! directly, the offset of the peer's clock, the reports sent to it and
-//! the handshakes that failed.
+//! directly, the round trip of its own reports, the offset of the peer's
+//! clock, the reports sent to it and the handshakes that failed.
 
 use std::io;
 
 use mfdk_obs::metrics::{self, Counter, Gauge, Histogram, Registry};
 use tokio_rustls::rustls::{self, AlertDescription};
 
+use crate::NodeId;
+use crate::contact::Contact;
 use crate::exchange::Exchange;
+use crate::stamp;
 
 /// The series of a voter's contact exchange, one of each per peer slot.
 pub struct Peers {
@@ -22,6 +25,7 @@ struct Peer {
     /// so the age goes on growing.
     heard: Option<u64>,
     age: Gauge,
+    rtt: Gauge,
     offset: Gauge,
 }
 
@@ -39,6 +43,7 @@ impl Peers {
                 .into_iter()
                 .map(|slot| Peer {
                     age: unmeasured("mfdk_peer_contact_age_seconds", &[("peer", &slot)]),
+                    rtt: unmeasured("mfdk_peer_rtt_seconds", &[("peer", &slot)]),
                     offset: unmeasured("mfdk_clock_offset_seconds", &[("peer", &slot)]),
                     heard: None,
                     slot,
@@ -55,6 +60,7 @@ impl Peers {
             for p in &mut self.peers {
                 let l = latest.get(&p.slot);
                 let offset = l.and_then(|l| c.clock_offset(l.node)).map(|(o, _)| o);
+                p.rtt.set(seconds(l.and_then(|l| c.round_trip(l.node))));
                 p.take(l.map(|l| l.at), offset, now);
             }
         });
@@ -72,6 +78,85 @@ impl Peer {
     }
 }
 
+/// Where an engine stands in its set: how far its fence is behind, what of
+/// it does not match the set, and what it holds of the others.
+pub struct Voter {
+    fence_lag: Gauge,
+    /// The newest instant [`Contact::covered`] gave, kept while it gives
+    /// none, so the lag goes on growing.
+    covered: Option<u64>,
+    mismatch: Vec<(String, Gauge)>,
+    roll_departed: Gauge,
+    build_lead: Gauge,
+    lead: Gauge,
+    lead_cap: Gauge,
+    /// By the engine's slot.
+    raised: Vec<(String, Counter)>,
+    /// One tick of the set's reference rate, in ns.
+    tick_ns: u64,
+}
+
+impl Voter {
+    /// Registers the series in a set of the engines in `slots` that ticks
+    /// every `tick_ns`.
+    pub fn register(r: &Registry, slots: &[String], tick_ns: u64) -> Voter {
+        const RAISED: &str = "mfdk_replica_apply_lead_raised_total";
+        const MISMATCH: &str = "mfdk_replica_compat_mismatch";
+        let fence_lag = r.gauge("mfdk_replica_fence_lag_seconds", &[]);
+        fence_lag.set(f64::NAN);
+        let lead = r.gauge("mfdk_replica_apply_lead_seconds", &[]);
+        lead.set(f64::NAN);
+        Voter {
+            fence_lag,
+            covered: None,
+            mismatch: metrics::closed(metrics::spec(MISMATCH), "reason")
+                .into_iter()
+                .map(|v| (v.clone(), r.gauge(MISMATCH, &[("reason", &v)])))
+                .collect(),
+            roll_departed: r.gauge("mfdk_replica_roll_departed", &[]),
+            build_lead: r.gauge("mfdk_command_build_lead_seconds", &[]),
+            lead,
+            lead_cap: r.gauge("mfdk_replica_apply_lead_cap_seconds", &[]),
+            raised: (slots.iter())
+                .map(|s| (s.clone(), r.counter(RAISED, &[("peer", s)])))
+                .collect(),
+            tick_ns,
+        }
+    }
+
+    /// Takes what `c` holds at `now`; `witness` is the set's witness.
+    pub fn sample(&mut self, c: &Contact, witness: Option<NodeId>, now: u64) {
+        self.covered = c.covered(now).or(self.covered);
+        let lag = self.covered.map(|t| now.saturating_sub(t));
+        self.fence_lag.set(seconds(lag));
+        for (reason, g) in &self.mismatch {
+            let differs = match reason.as_str() {
+                "key" => c.version_mismatch(now),
+                "version" => c.other_versions(now),
+                _ => c.config_mismatch(now),
+            };
+            g.set(f64::from(u8::from(differs)));
+        }
+        let departed = c.roll_departed(|v| Some(v) != witness, now);
+        self.roll_departed.set(f64::from(u8::from(departed)));
+        self.build_lead.set(seconds(Some(c.build_lead(now))));
+        let cap = stamp::cap(c.largest_from(now).lead_min(), self.tick_ns);
+        self.lead_cap.set(seconds(Some(cap)));
+    }
+
+    /// The lead this replica stamps with, `None` while it does not lead.
+    pub fn leads(&self, lead: Option<u64>) {
+        self.lead.set(seconds(lead));
+    }
+
+    /// The slack the engine in `slot` reported raised the lead `n` times.
+    pub fn raised(&self, slot: &str, n: u64) {
+        if let Some((_, c)) = self.raised.iter().find(|(s, _)| s == slot) {
+            c.add(n);
+        }
+    }
+}
+
 /// What the log says of the commands it carries, counted by every replica
 /// that applies it.
 #[derive(Clone, Default)]
@@ -80,10 +165,19 @@ pub struct Timeline {
     voided: Vec<(String, Counter)>,
     restamps: Counter,
     late: Option<Histogram>,
+    /// Per output, by what the leader found of a unit.
+    verdicts: Vec<Vec<(String, Counter)>>,
 }
 
 impl Timeline {
-    pub fn register(r: &Registry) -> Timeline {
+    /// Registers the series, of the outputs `outputs` in their order.
+    pub fn register(r: &Registry, outputs: &[&str]) -> Timeline {
+        const VERDICTS: &str = "mfdk_replica_verdicts_total";
+        let found = metrics::closed(metrics::spec(VERDICTS), "verdict");
+        let of = |output: &&str| {
+            let counter = |v: &String| r.counter(VERDICTS, &[("output", output), ("verdict", v)]);
+            found.iter().map(|v| (v.clone(), counter(v))).collect()
+        };
         const VOIDED: &str = "mfdk_command_voided_total";
         let reasons = metrics::closed(metrics::spec(VOIDED), "reason");
         Timeline {
@@ -92,12 +186,30 @@ impl Timeline {
                 .collect(),
             restamps: r.counter("mfdk_command_restamps_total", &[]),
             late: Some(r.histogram("mfdk_command_late_seconds", &[])),
+            verdicts: outputs.iter().map(of).collect(),
         }
     }
 
     /// An admitted command was refused with `code`.
     pub(crate) fn refused(&self, code: &str) {
         if let Some((_, c)) = self.voided.iter().find(|(reason, _)| reason == code) {
+            c.inc();
+        }
+    }
+
+    /// The leader's verdict on a unit of output `output` committed:
+    /// `diverged` engines computed other content than the `agreed` ones,
+    /// which `majority` says decides for the set.
+    pub(crate) fn judged(&self, output: u16, diverged: usize, agreed: usize, majority: bool) {
+        let verdict = match (diverged, majority) {
+            (0, _) => "agree",
+            (_, false) => "minority",
+            _ if agreed > diverged => "diverged",
+            // Of two engines that differ the baseline's content wins.
+            _ => "baseline",
+        };
+        let of = self.verdicts.get(usize::from(output)).into_iter().flatten();
+        for (_, c) in of.filter(|(v, _)| v == verdict) {
             c.inc();
         }
     }
@@ -263,7 +375,7 @@ mod tests {
     fn every_reason_a_command_is_voided_for_has_its_series() {
         use crate::decide::Stage;
         use crate::entry::Void;
-        let timeline = Timeline::register(&Registry::new());
+        let timeline = Timeline::register(&Registry::new(), &[]);
         let voids = [Void::Late, Void::Superseded, Void::ActivationLate].map(Void::reason);
         let faults = [Stage::Reduce, Stage::Derive, Stage::Process].map(Stage::reason);
         for reason in voids.into_iter().chain(faults) {

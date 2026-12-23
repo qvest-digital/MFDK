@@ -1592,19 +1592,15 @@ where
                 cap.unwrap_or((u32::MAX, u32::MAX)),
             ))
         };
-        let mut outputs = outputs(
+        let outputs = outputs(
             &booking.descriptor,
             &booking.values,
             &booking.outputs,
+            booking.replica.as_ref().map(|r| r.slot),
             rate,
             constant,
             committed,
         )?;
-        if let Some(r) = &booking.replica {
-            for o in &mut outputs {
-                o.def.id = member_flow_id(&o.def.id, r.slot);
-            }
-        }
         // The essences of the outputs that follow each input, which its later
         // flows keep.
         let essences: Vec<Vec<Essence>> = watched
@@ -2421,6 +2417,7 @@ where
             }
             in_force = Some(timing);
             let mut verified = true;
+            let mut applying = false;
             let mut voters = Vec::new();
             let mut configuration = Value::Null;
             if let Some((r, _)) = &replica {
@@ -2467,7 +2464,11 @@ where
                     raise_capped: r.raise_capped.load(Ordering::Relaxed),
                 });
                 verified = sample.verified;
+                applying = (r.exchange).with(|c, _| c.behind(m.last_applied));
                 obs.replica(sample);
+                let mut nodes = config.nodes();
+                let witness = nodes.find(|(_, n)| n.slot == mfdk_replica::witness::SLOT);
+                obs.contact(&r.exchange, witness.map(|(id, _)| *id));
                 obs.store(&r.store);
                 obs.membership(configuration.clone());
             }
@@ -2513,6 +2514,7 @@ where
                 is_ready,
                 was_withdrawn,
                 verified,
+                applying,
             ));
             if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
                 published = Some(Instant::now());
@@ -2528,12 +2530,12 @@ where
                     obs.input_reads(usize::from(i), reads, offset);
                 }
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
-                let outputs: Vec<Value> = booking
-                    .outputs
-                    .iter()
-                    .map(|o| {
+                let outputs: Vec<Value> = (0..)
+                    .zip(&booking.outputs)
+                    .map(|(i, o)| {
                         let command = routes::command("sender", &o.name);
                         let on = routes::written_at(logged.get().observed(), &command, now);
+                        obs.output_off(i, !on);
                         json!({"name": o.name, "newestWritten": settled.newest.filter(|_| on),
                                "atClock": is_ready, "disabled": !on})
                     })
@@ -3063,14 +3065,16 @@ fn port_hint(
 }
 
 /// The output specs of a booking: each booked output's flow, a family
-/// member's from its family's entry, its geometry resolved from the
-/// booking's config, or for a geometry that follows an input from the
+/// member's from its family's entry, the member of engine slot `slot` or
+/// that of a singleton, which no merge reads, its geometry resolved from
+/// the booking's config, or for a geometry that follows an input from the
 /// definition and frame cap `committed` gives for it; `constant` gives a
 /// constant fill's content.
 fn outputs<'c>(
     descriptor: &Value,
     values: &Value,
     booked: &[Booked],
+    slot: Option<u32>,
     rate: Rate,
     constant: impl Fn(Port<'_>) -> Vec<u8>,
     committed: impl Fn(&str) -> Option<(&'c str, (u32, u32))>,
@@ -3117,11 +3121,12 @@ fn outputs<'c>(
         specs.push(OutputSpec {
             name: name.clone(),
             def: FlowDef {
-                id: id.clone(),
+                id: slot.map_or_else(|| id.clone(), |slot| member_flow_id(id, slot)),
                 label: format!("{function} {name}"),
                 group_hint: port_hint(out, name, &mut hints)?,
                 lateness: None,
                 its_shift: Vec::new(),
+                ordered_merge: slot.is_some() && descriptor::preference(out) == "Ordered",
                 rate,
                 essence,
             },
@@ -3305,6 +3310,7 @@ fn lane_lifecycle(
     ready: bool,
     withdrawn: bool,
     verified: bool,
+    applying: bool,
 ) -> &'static str {
     match current {
         Some("draining") => "draining",
@@ -3312,6 +3318,7 @@ fn lane_lifecycle(
         _ if ready => "producing",
         _ if withdrawn => "fence_held",
         _ if !verified => "clock_unverified",
+        _ if applying => "applying",
         _ => "starting",
     }
 }
@@ -3403,21 +3410,35 @@ mod tests {
     fn restart_wait_ends_on_membership_even_before_readiness() {
         let waiting = Some("restart_wait");
         assert_eq!(
-            lane_lifecycle(waiting, false, true, false, true),
+            lane_lifecycle(waiting, false, true, false, true, true),
             "restart_wait"
         );
         assert_eq!(
-            lane_lifecycle(waiting, true, false, false, true),
+            lane_lifecycle(waiting, true, false, false, true, false),
             "starting"
         );
         assert_eq!(
-            lane_lifecycle(waiting, true, true, false, true),
+            lane_lifecycle(waiting, true, true, false, true, false),
             "producing"
         );
         assert_eq!(
-            lane_lifecycle(Some("draining"), true, true, false, true),
+            lane_lifecycle(Some("draining"), true, true, false, true, true),
             "draining"
         );
+    }
+
+    // A replica behind the newest commit it knows says so while it is
+    // neither ready nor held back by its clock or a withdrawal.
+    #[test]
+    fn a_start_behind_the_log_is_applying() {
+        let state = |ready, withdrawn, verified, applying| {
+            lane_lifecycle(Some("starting"), true, ready, withdrawn, verified, applying)
+        };
+        assert_eq!(state(false, false, true, true), "applying");
+        assert_eq!(state(false, false, true, false), "starting");
+        assert_eq!(state(true, false, true, true), "producing");
+        assert_eq!(state(false, true, true, true), "fence_held");
+        assert_eq!(state(false, false, false, true), "clock_unverified");
     }
 
     #[test]
@@ -3792,6 +3813,7 @@ mod tests {
                 group_hint: "out:audio".into(),
                 lateness: None,
                 its_shift: Vec::new(),
+                ordered_merge: true,
                 rate,
                 essence: Essence::Audio { channels: 1 },
             },
@@ -4394,7 +4416,10 @@ mod tests {
     fn output_members_take_their_family_entry() {
         let rate = Rate::new(50, 1).unwrap();
         let booked = [booked("out", 0), booked("aux-0", 1), booked("aux-1", 1)];
-        let specs = outputs(&ported(), &json!({}), &booked, rate, content, |_| None).unwrap();
+        let specs = outputs(&ported(), &json!({}), &booked, None, rate, content, |_| {
+            None
+        })
+        .unwrap();
         let names: Vec<_> = specs
             .iter()
             .map(|o| (o.name.as_str(), o.def.id.as_str()))
@@ -4436,7 +4461,15 @@ mod tests {
             "colorspace": "BT709", "transfer": "SDR"});
         let specs = |num, den| {
             let rate = Rate::new(num, den).unwrap();
-            outputs(&d, &json!({}), &[booked("out", 0)], rate, content, |_| None)
+            outputs(
+                &d,
+                &json!({}),
+                &[booked("out", 0)],
+                None,
+                rate,
+                content,
+                |_| None,
+            )
         };
         assert!(specs(50, 1).is_ok() && specs(60_000, 1001).is_ok());
         let refused = specs(25, 1).unwrap_err();
@@ -4445,6 +4478,24 @@ mod tests {
             "output out: geometry: grain_rate is 25/1, expected 50/1 or 60000/1001 fields a second"
         );
         assert!(specs(60, 1).is_err());
+    }
+
+    // An L3 video or data output is merged from the first member to
+    // arrive, any other in order, and a singleton's by nothing: a reader
+    // that counted the merge tolerance there would read 20 ms late.
+    #[test]
+    fn an_output_flow_says_whether_its_merge_is_ordered() {
+        let rate = Rate::new(50, 1).unwrap();
+        let ordered = |identity: &str, slot| {
+            let mut d = ported();
+            d["components"][0]["outputs"][0]["identity"] = identity.into();
+            let booked = [booked("out", 0)];
+            let specs = outputs(&d, &json!({}), &booked, slot, rate, content, |_| None).unwrap();
+            mfdk_mxl::flow::ordered_merge(&specs[0].def.to_json())
+        };
+        assert!(!ordered("L3", Some(1)));
+        assert!(ordered("L2", Some(1)));
+        assert!(!ordered("L2", None));
     }
 
     // The member flows publish the write lateness at the starting values
@@ -4498,6 +4549,7 @@ mod tests {
             group_hint: "up:out".into(),
             lateness: None,
             its_shift: vec![],
+            ordered_merge: false,
             rate: Rate::new(48_000, 1).unwrap(),
             essence: Essence::Audio { channels: 1 },
         };
@@ -4537,6 +4589,7 @@ mod tests {
                 group_hint: "up:out".into(),
                 lateness: Some((w, 0)),
                 its_shift: vec![],
+                ordered_merge: true,
                 rate,
                 essence: Essence::Data { max_bytes: 64 },
             }
@@ -4584,6 +4637,7 @@ mod tests {
                 group_hint: "up:out".into(),
                 lateness,
                 its_shift: vec![],
+                ordered_merge: true,
                 rate: Rate::new(50, 1).unwrap(),
                 essence: Essence::Data { max_bytes: 64 },
             }

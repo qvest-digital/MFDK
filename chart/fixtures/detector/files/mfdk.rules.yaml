@@ -88,6 +88,76 @@ groups:
       - alert: MfdkReplicaDiverged
         expr: max by (namespace, release) (max_over_time(mfdk_replica_diverged[5m])) == 1
         labels: {severity: critical}
+      # kube-state-metrics: fewer engines commit an output than its
+      # StatefulSet has replicas, less the slot a roll's departure took
+      # out and the engines that withhold because they run another
+      # compatibility key than the set, as each does for a part of a roll
+      # to a new one. An engine that is gone has no series, and one that
+      # withholds for another cause counts 0. An output whose members are
+      # all pending or disabled does what was asked. A singleton exports
+      # no departed slot, so it never counts.
+      #
+      # Critical where those that commit are no majority of the rest: a
+      # commit counts 2, an engine left out 1. An engine that opens its
+      # lane is left out here too, unless its slot is still the departed
+      # one. With every engine gone no output has a series, and only the
+      # witness <set>-w-<k> still tells of the set, once it applied what
+      # an engine started the set with.
+      - alert: MfdkSetDegraded
+        expr: |
+          max by (namespace, release, output) (
+            sum by (namespace, release, statefulset, output) (
+              label_replace(
+                2 * mfdk_output_member_state{state="committing"}
+                or mfdk_output_member_state{state="pending"}
+                  unless on (namespace, release) mfdk_replica_roll_departed == 1
+                or mfdk_output_member_state{state=~"withheld|fenced"}
+                  and on (namespace, pod) mfdk_replica_compat_mismatch{reason="key"} == 1,
+                "statefulset", "$1", "pod", "(.+)-[0-9]+")
+            )
+            <= on (namespace, statefulset) group_left ()
+            (
+              max by (namespace, statefulset) (kube_statefulset_replicas)
+              - on (namespace, statefulset)
+              max by (namespace, statefulset) (
+                label_replace(mfdk_replica_roll_departed, "statefulset", "$1", "pod", "(.+)-[0-9]+")
+              )
+            )
+          )
+          and on (namespace, release, output)
+          mfdk_output_member_state{state=~"committing|withheld|fenced|stopped"} == 1
+          or max by (namespace, release) (
+            label_replace(
+              mfdk_replica_applied_index > 0 and on (namespace, pod) mfdk_witness_log_bytes,
+              "statefulset", "$1", "pod", "(.+)-w-[0-9]+")
+            unless on (namespace, statefulset)
+            label_replace(mfdk_replica_apply_lead_cap_seconds, "statefulset", "$1", "pod", "(.+)-[0-9]+")
+          )
+        for: 1m
+        labels: {severity: critical}
+      - alert: MfdkSetDegraded
+        expr: |
+          max by (namespace, release, output) (
+            sum by (namespace, release, statefulset, output) (
+              label_replace(
+                mfdk_output_member_state{state="committing"}
+                or mfdk_output_member_state{state=~"withheld|fenced"}
+                  and on (namespace, pod) mfdk_replica_compat_mismatch{reason="key"} == 1,
+                "statefulset", "$1", "pod", "(.+)-[0-9]+")
+            )
+            < on (namespace, statefulset) group_left ()
+            (
+              max by (namespace, statefulset) (kube_statefulset_replicas)
+              - on (namespace, statefulset)
+              max by (namespace, statefulset) (
+                label_replace(mfdk_replica_roll_departed, "statefulset", "$1", "pod", "(.+)-[0-9]+")
+              )
+            )
+          )
+          and on (namespace, release, output)
+          mfdk_output_member_state{state=~"committing|withheld|fenced|stopped"} == 1
+        for: 5m
+        labels: {severity: warning}
       - alert: MfdkRollStuck
         # A StatefulSet of the release that kube-state-metrics shows with
         # pods short of its update revision.
@@ -119,6 +189,39 @@ groups:
             (0.5 * mfdk_clock_guard_seconds > 0)
           ) > 0
         for: 2m
+        labels: {severity: warning}
+      # The echoes of a majority reach the replica far too late, or not at
+      # all: it withholds what ends past them.
+      - alert: MfdkFenceHeld
+        expr: |
+          max by (namespace, release) (
+            mfdk_replica_fence_lag_seconds > 2 * mfdk_replica_apply_lead_cap_seconds
+          ) > 0
+        for: 1m
+        labels: {severity: warning}
+      # The lead is NaN on a replica that does not lead. One late entry
+      # holds it at its cap for 21 min.
+      - alert: MfdkApplyLeadAtCap
+        expr: |
+          max by (namespace, release) (
+            mfdk_replica_apply_lead_seconds >= mfdk_replica_apply_lead_cap_seconds
+          ) > 0
+        for: 30m
+        labels: {severity: warning}
+      # A command waits for the lead, at most its cap, for the commit and
+      # for the tick grid, and one with a warm part for the build lead on
+      # top. A singleton has no lead and no cap.
+      - alert: MfdkCommandLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (namespace, release, le) (
+            rate(mfdk_command_latency_seconds_bucket{stage="end_to_end"}[5m])
+          ))
+          > on (namespace, release)
+          (
+            2 * max by (namespace, release) (mfdk_replica_apply_lead_cap_seconds)
+            + max by (namespace, release) (mfdk_command_build_lead_seconds)
+          )
+        for: 5m
         labels: {severity: warning}
       - alert: MfdkCpuThrottled
         expr: sum by (namespace, release) (rate(mfdk_process_cpu_throttled_seconds_total[5m])) > 0

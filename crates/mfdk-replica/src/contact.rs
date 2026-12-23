@@ -1184,19 +1184,41 @@ impl Contact {
     /// leader on its own still stamps, and, once it built its state, while
     /// no other that built its own does, so that the leader stamps past what
     /// the only full state processed while an engine joins.
+    ///
+    /// While this voter's own counts, E is at least `t - M`, where a tick
+    /// that is due at `t` ends, `t` being `now` on the most advanced clock
+    /// of this voter and the counted engines: the newest processed end is up
+    /// to a tick old, and a command stamped from it, or from a clock behind
+    /// an engine's, would have that much less time to reach that engine. Two
+    /// verified clocks lie within 2g of each other, so no more is added. M
+    /// is the one in force at `t`, so [`largest_from`] counts it from E on
+    /// and a floor of E and the least lead stays `c + w + 2g` past `t`,
+    /// whatever changes of timing lie between. A set
+    /// halted by a fault keeps its processed ends: E runs one lead cap past
+    /// them, no further, for a timeline holds what E passed.
+    ///
+    /// [`largest_from`]: Contact::largest_from
     pub fn estimate(&self, now: u64) -> Option<u64> {
         let peers = self
             .peers
             .iter()
             .filter(|p| !self.clock_out.contains(&p.id))
             .filter(|p| !self.silent(p.id, now))
-            .filter_map(|p| Some((p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
-            .filter(|(own, _)| own.role == Role::Engine && own.clock_verified)
-            .filter_map(|(own, age)| Some((own.processed?.saturating_add(age), own.built)));
-        let alone = peers.clone().all(|(_, built)| self.own.built && !built);
+            .filter_map(|p| Some((p.id, p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
+            .filter(|(_, own, _)| own.role == Role::Engine && own.clock_verified)
+            .filter_map(|(id, own, age)| Some((id, own.processed?.saturating_add(age), own.built)));
+        let alone = peers.clone().all(|(.., built)| self.own.built && !built);
         let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
         let own = self.own.processed.filter(|_| counted || alone);
-        peers.map(|(end, _)| end).max().max(own)
+        let e = peers.clone().map(|(_, end, _)| end).max().max(own)?;
+        if !counted && !alone {
+            return Some(e);
+        }
+        let offsets = peers.filter_map(|(id, ..)| self.clock_offset(id));
+        let ahead = offsets.map(|(o, _)| o).max().unwrap_or(0).max(0) as u64;
+        let now = now + ahead.min(2 * self.timing(now).g);
+        let t = self.timing(now);
+        Some(e.max(now.saturating_sub(t.m).min(e.saturating_add(t.cap))))
     }
 
     /// Whether every counted engine, this voter included, processed past
@@ -3773,6 +3795,12 @@ impl Contact {
         reported.chain(self.committed).max()
     }
 
+    /// Whether a log applied through `applied` lacks a commit this voter
+    /// knows.
+    pub fn behind(&self, applied: Option<LogId<NodeId>>) -> bool {
+        self.known_commit() > applied
+    }
+
     /// The last entry of the newest snapshot `voter` reported holding,
     /// read from its own report.
     pub fn snapshot_index(&self, voter: NodeId) -> Option<u64> {
@@ -4179,4 +4207,57 @@ impl Contact {
             }
         }
     }
+
+    /// The p99.99 of the round trips of this voter's reports to `peer`
+    /// over their window, in ns: what [`Contact::measured_w`] takes the
+    /// largest of. `None` until measured.
+    pub fn round_trip(&self, peer: NodeId) -> Option<u64> {
+        self.peer(peer)?.rtt.p9999()
+    }
+
+    /// The newest instant the evidence of the fence covers at `now`
+    /// ([`Contact::passed`]): in every set of every configuration in force
+    /// a majority, this voter included, echoed a report it sent at or after
+    /// it. `None` without such a majority, or where this voter is no voter.
+    pub fn covered(&self, now: u64) -> Option<u64> {
+        let sent = |v: NodeId| {
+            if v == self.me {
+                return Some(now);
+            }
+            let echo = self.voter_echo(v, 0).filter(|_| !self.names_later(v))?;
+            Some(self.sent(&echo)?.at)
+        };
+        let of_set = |set: &Fixed<NodeId, { crate::report::MEMBERS }>| {
+            let through =
+                |t: &u64| 2 * set.iter().filter(|&&v| sent(v) >= Some(*t)).count() > set.len();
+            let at = set.iter().filter_map(|&v| sent(v)).filter(through).max();
+            at.filter(|_| set.contains(&self.me))
+        };
+        let sets = self.in_force(now, now)?.flat_map(|c| &c.sets);
+        sets.map(of_set).min().flatten()
+    }
+
+    /// Whether the slot of a voter `engine` holds for is spared at `now`: its
+    /// roll or unknown `Departure` committed, the newest configuration still
+    /// names it, and the departure applied less than [`SPARED`] ago.
+    pub fn roll_departed(&self, engine: impl Fn(NodeId) -> bool, now: u64) -> bool {
+        self.departures.iter().any(|(_, d, committed)| {
+            *committed
+                && matches!(d.class, Class::Roll | Class::Unknown)
+                && self.config.contains(d.voter)
+                && engine(d.voter)
+                && now < d.apply_ns.saturating_add(SPARED)
+        })
+    }
+
+    /// Whether the versions this voter's key is built under differ from
+    /// those of the naming in force at `t`; without either they do not.
+    pub fn other_versions(&self, t: u64) -> bool {
+        let named = self.baseline_at(t).map(|o| o.versions);
+        self.own.versions.is_some() && named.is_some() && self.own.versions != named
+    }
 }
+
+/// How long after its apply point a roll's departure explains the missing
+/// engine, in ns: a replacement that takes longer is missed.
+pub const SPARED: u64 = 300_000_000_000;

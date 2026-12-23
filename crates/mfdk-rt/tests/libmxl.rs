@@ -33,7 +33,7 @@ use mfdk_rt::fault::{self, Armed, Cause, Id, InCall, Record, Stage};
 use mfdk_rt::host::{Class3, Class3Step};
 use mfdk_rt::lane::{
     Content, Error, Fate, Fence, Found, Held, InputSpec, Lane, OutputSpec, POLL_NS, REPORTS,
-    Reason, Report, Reports, Stop,
+    Reason, Reopened, Report, Reports, Stop,
 };
 use mfdk_rt::params::{Change, Feeder, Flow, Margin, Route, Slot, feed};
 use mfdk_rt::replay::{Attempt, End, History, Log};
@@ -125,6 +125,7 @@ fn video(id: String, width: u32, height: u32) -> FlowDef {
         group_hint: "test:video".into(),
         lateness: Some((48 * MS as i64, 30 * MS as i64)),
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate: rate(),
         essence: Essence::Video {
             media_type: "video/v210".into(),
@@ -2254,6 +2255,7 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
         group_hint: "test:audio".into(),
         lateness: Some((48 * MS as i64, 30 * MS as i64)),
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate,
         essence: Essence::Audio { channels: 1 },
     };
@@ -2405,6 +2407,7 @@ fn audio_output() -> OutputSpec {
             group_hint: "test:audio".into(),
             lateness: Some((48 * MS as i64, 30 * MS as i64)),
             its_shift: Vec::new(),
+            ordered_merge: false,
             rate: Rate::new(48000, 1).unwrap(),
             essence: Essence::Audio { channels: 1 },
         },
@@ -2956,7 +2959,16 @@ fn a_pull_lane_hands_out_each_tick_at_its_due_under_the_margin_in_force() {
             let first = handed[0].0;
             let changes = margins(first, schedule.tick_ns());
             let want = runs_under(schedule, &changes, first, 9);
-            (handed, want, fates(reports))
+            let (mut fates, mut ran) = (vec![], vec![]);
+            while let Some(report) = reports.pop() {
+                match report {
+                    Report::Tick { tick, fate, .. } => fates.push((tick, fate)),
+                    Report::Ran { tick, .. } => ran.push(tick),
+                    _ => {}
+                }
+            }
+            assert_eq!(ran, every(first, 9), "each run is reported");
+            (handed, want, fates)
         },
     );
     assert_eq!(handed, want);
@@ -3854,7 +3866,8 @@ fn the_opener_opens_a_late_flow_once() {
         s.spawn(|| opener::run(end, &stop));
         let clock = Virtual::new(start, |_| {
             while let Some(report) = reports.pop() {
-                if let Report::Reopen { .. } = report {
+                if let Report::Reopen { reason, .. } = report {
+                    assert_eq!(reason, Reopened::Absent);
                     reopened.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -3907,7 +3920,10 @@ fn an_absent_audio_input_opens_at_its_flows_rate() {
                 input: 0,
                 margin: 12 * MS
             },
-            Report::Reopen { input: 0 }
+            Report::Reopen {
+                input: 0,
+                reason: Reopened::Absent
+            }
         ]
     );
     // Held where the supervisor reads it each turn, with or without the
@@ -3934,7 +3950,10 @@ fn a_singleton_margin_rises_no_further_than_its_allowance() {
                 input: 0,
                 margin: 11 * MS
             },
-            Report::Reopen { input: 0 }
+            Report::Reopen {
+                input: 0,
+                reason: Reopened::Absent
+            }
         ]
     );
     assert_eq!(margin, 11 * MS);
@@ -4164,11 +4183,11 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
         feed.join().unwrap();
         stop.store(true, Ordering::Release);
         assert_eq!(run.join().unwrap(), Stop::Stopped);
-        let (mut fates, mut reopened) = (vec![], 0);
+        let (mut fates, mut reopened) = (vec![], vec![]);
         while let Some(report) = reports.pop() {
             match report {
                 Report::Tick { tick, fate, .. } => fates.push((tick, fate)),
-                Report::Reopen { .. } => reopened += 1,
+                Report::Reopen { reason, .. } => reopened.push(reason),
                 Report::Read {
                     input: 0,
                     tick,
@@ -4186,7 +4205,11 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
         (fates, reopened)
     });
     assert!(!writing.load(Ordering::Acquire));
-    assert_eq!(reopened, 2, "opened when it appeared and when recreated");
+    assert_eq!(
+        reopened,
+        [Reopened::Absent, Reopened::Stalled],
+        "opened when it appeared and when recreated"
+    );
     // Each computed tick says what it found: nothing while the flow is
     // gone and the reader still held, the grains again well past the reopen.
     let found = |ticks: std::ops::Range<u64>| {
@@ -5764,6 +5787,51 @@ fn the_reports_of_each_input_leave_room_for_as_many_ticks() {
     }
     assert!(settled >= ticks - 1, "{settled} of {ticks}");
     assert_eq!(reports.dropped(), 0);
+}
+
+// A tick reports how late its wake read the clock and how long the step
+// took from there: one that takes 23 ms of a 20 ms tick makes the next wake
+// 3 ms late.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_tick_reports_its_load_and_how_late_it_woke() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "ran");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (inputs, outputs) = (vec![input(Fill::None)], vec![output(Fill::None)]);
+    let (mut lane, mut reports, _end) =
+        Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None).unwrap();
+    let stop = AtomicBool::new(false);
+    let until = schedule.times(first + 4).unwrap().due;
+    let clock = Virtual::new(start, |now| stop.store(now >= until, Ordering::Release));
+    let step = |k, t: &mut Tick<'_>, p: &u8| {
+        let load = if k == first + 1 { 23 * MS } else { 4 * MS };
+        clock.now.fetch_add(load, Ordering::SeqCst);
+        copy(t, p)
+    };
+    hard::run(&mut lane, step, &clock, &stop);
+    let mut ran = vec![];
+    while let Some(report) = reports.pop() {
+        if let Report::Ran { tick, late, load } = report {
+            ran.push((tick - first, late, load));
+        }
+    }
+    // The grid's instants are whole ns, a tick start apart by up to 1.
+    let near = |a: u64, b: u64| a.abs_diff(b) <= 1;
+    assert!(ran.len() >= 3, "{ran:?}");
+    for ((tick, late, load), (t, l, d)) in
+        (ran.into_iter()).zip([(0, 0, 4 * MS), (1, 0, 23 * MS), (2, 3 * MS, 4 * MS)])
+    {
+        assert!(
+            tick == t && near(late, l) && load == d,
+            "{tick}: {late} {load}"
+        );
+    }
 }
 
 // The silence of the first committed flow has the samples of its rate at

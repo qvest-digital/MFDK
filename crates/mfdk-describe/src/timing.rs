@@ -215,7 +215,7 @@ const ORDERED_NS: u64 = 20_000_000;
 /// use mfdk_describe::timing::Latency;
 ///
 /// // 50/1 video at the 10 ms bound of compute, reading a flow merged by
-/// // first arrival: c + w + 2g + M is 59.2 ms, a lead of three ticks.
+/// // first arrival: the lead c + w + 2g + M is 59.2 ms.
 /// let video = Latency {
 ///     rate: Rational::new(50, 1),
 ///     block: 1,
@@ -226,7 +226,7 @@ const ORDERED_NS: u64 = 20_000_000;
 /// };
 /// let margin = video.upstream_margin(false);
 /// assert_eq!(margin, 35_200_000);
-/// assert_eq!(video.press_to_commit(margin, true), 90_000_000);
+/// assert_eq!(video.press_to_commit(margin, true), 89_200_000);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Latency {
@@ -270,7 +270,7 @@ impl Latency {
 
     /// From the leader accepting an immediate command to the commit of the
     /// first tick carrying it, at margin `margin`: `L + tau + K + C`, L
-    /// being `c + w + 2g + M` in whole ticks. A singleton has no w and no
+    /// being `c + w + 2g + M`. A singleton has no w and no
     /// g. Up to one tick of grid alignment, and the build lead of a
     /// command that has one, come on top.
     pub fn press_to_commit(&self, margin: u64, replicated: bool) -> u64 {
@@ -278,13 +278,9 @@ impl Latency {
             true => CONTACT_WINDOW_NS as u64 + 2 * self.guard,
             false => 0,
         };
-        let lead = u128::from(COMMIT_NS + contact) + u128::from(margin);
-        let tick = u128::from(self.block)
-            * 1_000_000_000
-            * u128::from(self.rate.denominator.unsigned_abs());
-        let ticks = (lead * u128::from(self.rate.numerator.unsigned_abs())).div_ceil(tick);
-        let ticks = u64::try_from(ticks).unwrap_or(u64::MAX).saturating_add(1);
-        self.periods(ticks.saturating_mul(self.block))
+        margin
+            .saturating_add(COMMIT_NS + contact)
+            .saturating_add(self.periods(self.block))
             .saturating_add(self.allowance())
             .saturating_add(self.compute)
     }
@@ -671,9 +667,8 @@ mod tests {
 
     // The latency from a press to the first commit carrying it, reading a
     // generator's output merged by first arrival or in order, at the
-    // compute bound of depth 1. The ticks are the domain's, so each rate
-    // rounds the lead on its own grid, and a tighter clock guard shortens
-    // the margin as well as the lead.
+    // compute bound of depth 1. The lead is the same at every rate, and a
+    // tighter clock guard shortens the margin as well as the lead.
     #[test]
     fn press_to_commit_follows_the_rate_the_merge_and_the_guard() {
         const MS: u64 = 1_000_000;
@@ -694,16 +689,16 @@ mod tests {
         // Tenths of a ms: margin and press-to-commit, first arrival then
         // ordered.
         let cases = [
-            (video(25, 1, 10 * MS, 6), [352, 1300], [552, 1300]),
-            (video(50, 1, 10 * MS, 6), [352, 900], [552, 1100]),
-            (video(60_000, 1001, 8_683_333, 6), [339, 921], [539, 1088]),
-            (video(25, 1, 10 * MS, 1), [252, 900], [452, 1300]),
-            (video(50, 1, 10 * MS, 1), [252, 700], [452, 900]),
-            (video(60_000, 1001, 8_683_333, 1), [239, 754], [439, 921]),
-            (audio(48, MS, 6), [352, 620], [552, 820]),
-            (audio(256, 5_333_333, 6), [352, 747], [552, 907]),
-            (audio(48, MS, 1), [252, 420], [452, 620]),
-            (audio(256, 5_333_333, 1), [252, 533], [452, 747]),
+            (video(25, 1, 10 * MS, 6), [352, 1092], [552, 1292]),
+            (video(50, 1, 10 * MS, 6), [352, 892], [552, 1092]),
+            (video(60_000, 1001, 8_683_333, 6), [339, 833], [539, 1033]),
+            (video(25, 1, 10 * MS, 1), [252, 892], [452, 1092]),
+            (video(50, 1, 10 * MS, 1), [252, 692], [452, 892]),
+            (video(60_000, 1001, 8_683_333, 1), [239, 633], [439, 833]),
+            (audio(48, MS, 6), [352, 612], [552, 812]),
+            (audio(256, 5_333_333, 6), [352, 699], [552, 899]),
+            (audio(48, MS, 1), [252, 412], [452, 612]),
+            (audio(256, 5_333_333, 1), [252, 499], [452, 699]),
         ];
         for (latency, first, ordered) in cases {
             for (is_ordered, figures) in [(false, first), (true, ordered)] {
@@ -722,10 +717,10 @@ mod tests {
             ..video(50, 1, 10 * MS, 6)
         };
         assert_eq!(deep.upstream_margin(false), 55_200_000);
-        assert_eq!(deep.press_to_commit(35_200_000, true), 110 * MS);
-        // A singleton waits for no peer: 39.2 ms of lead is two ticks.
+        assert_eq!(deep.press_to_commit(35_200_000, true), 109_200_000);
+        // A singleton waits for no peer: its lead is 39.2 ms.
         let alone = video(50, 1, 10 * MS, 6);
-        assert_eq!(alone.press_to_commit(35_200_000, false), 70 * MS);
+        assert_eq!(alone.press_to_commit(35_200_000, false), 69_200_000);
     }
 
     // A line for each kind of mode the profile offers; the margin is that
@@ -751,13 +746,13 @@ mod tests {
             [
                 line(
                     "singleton",
-                    "70.0 ms after a first-arrival upstream (margin 35.2 ms), \
-                     90.0 ms after an ordered one (margin 55.2 ms)"
+                    "69.2 ms after a first-arrival upstream (margin 35.2 ms), \
+                     89.2 ms after an ordered one (margin 55.2 ms)"
                 ),
                 line(
                     "replicated",
-                    "90.0 ms after a first-arrival upstream (margin 35.2 ms), \
-                     110.0 ms after an ordered one (margin 55.2 ms)"
+                    "89.2 ms after a first-arrival upstream (margin 35.2 ms), \
+                     109.2 ms after an ordered one (margin 55.2 ms)"
                 ),
             ]
         );
@@ -765,13 +760,13 @@ mod tests {
             report(json!({"guardMs": 1}), json!(["2w"]), json!([offset(1)])),
             [line(
                 "replicated",
-                "50.0 ms after a first-arrival upstream (margin 5.2 ms), \
-                     70.0 ms after an ordered one (margin 25.2 ms)"
+                "49.2 ms after a first-arrival upstream (margin 5.2 ms), \
+                     69.2 ms after an ordered one (margin 25.2 ms)"
             )]
         );
         assert_eq!(
             report(Value::Null, json!(["singleton"]), json!([])),
-            [line("singleton", "50.0 ms, no inputs")]
+            [line("singleton", "34.0 ms, no inputs")]
         );
     }
 

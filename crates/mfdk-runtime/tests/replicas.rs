@@ -1753,10 +1753,10 @@ fn margins(r: &Replica) -> Vec<u64> {
 // A committed input flow whose definition publishes the upstream's write
 // lateness W = 20 ms raises M to W + 2g + J_w + 2 ms plus an ordered
 // merge's 20 ms, 44.2 ms at g = 1 ms: the leader enters it as a timing
-// entry, which every engine applies. A second flow publishing 100 ms
-// needs 124.2 ms, past the
-// allowance: W stays within the starting value plus 50 ms, so M enters
-// up to 50 ms and the rest is refused and counted once.
+// entry, which every engine applies. The first flow, not merged in order,
+// needs 20 ms less, 24.2 ms. A third publishing 100 ms needs 124.2 ms,
+// past the allowance: W stays within the starting value plus 50 ms, so M
+// enters up to 50 ms and the rest is refused and counted once.
 #[test]
 fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
     let mut set = Set::new(3, false);
@@ -1767,20 +1767,22 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
         .enable_time()
         .build()
         .unwrap();
-    let flow = |w_ms: i64| {
+    let flow = |w_ms: i64, ordered_merge| {
         let def = mfdk_mxl::flow::FlowDef {
             id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
             label: "up".into(),
             group_hint: "up:out".into(),
             lateness: Some((w_ms * 1_000_000, 0)),
             its_shift: vec![],
+            ordered_merge,
             rate: common::rate(),
             essence: mfdk_mxl::flow::Essence::Data { max_bytes: 64 },
-        };
+        }
+        .to_json();
         let body = Body::InputFlow {
             input: 0,
-            digest: w_ms as u64,
-            definition: Some(def.to_json()),
+            digest: mfdk_mxl::flow::digest(&def),
+            definition: Some(def),
             apply_ns: tai_now(),
         };
         Entry {
@@ -1798,8 +1800,12 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    for (w, m) in [(20, 44_200_000), (100, 50 * MS)] {
-        let entry = flow(w);
+    for (w, ordered, m) in [
+        (20, false, 24_200_000),
+        (20, true, 44_200_000),
+        (100, true, 50 * MS),
+    ] {
+        let entry = flow(w, ordered);
         let deadline = Instant::now() + STUCK;
         while !replicas
             .iter()
@@ -4951,7 +4957,13 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
             });
         }
     };
+    // An engine that holds an entry unresolved keeps its state until the
+    // leader's decision: moved past a command's apply point, it diverges
+    // without a command that stands, and with one the leader moves.
     let reduce = |r: &Replica| {
+        if r.exchange.with(|c, _| c.unresolved_here().next().is_some()) {
+            return;
+        }
         let mut c = r.commands.timeline().lock().unwrap();
         c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
     };
@@ -5015,9 +5027,16 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
     replicas.remove(k).stop();
     replicas.insert(k, again(&set, k as u32));
     lanes.insert(k, fences(&replicas[k..=k]).remove(0));
+    let (_, logged) = replicas[led].horizon();
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
         let closed = |r: &Replica| {
+            // A reducer takes nothing before its log is replayed. A state
+            // moved past the command's apply point before the log gave the
+            // command diverges at the decision that it stands.
+            if r.horizon().1 < logged {
+                return false;
+            }
             reduce(r);
             let commands = r.commands.timeline().lock().unwrap();
             let port = commands.observed().connections.get(RECEIVER);
@@ -5034,7 +5053,11 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
             if decide(&mut lanes, tick, digests).0[k] {
                 break;
             }
-            assert!(Instant::now() < deadline, "never commits under {digests:?}");
+            assert!(
+                Instant::now() < deadline,
+                "never commits under {digests:?}: {:?}",
+                lanes[k].1.branch(0)
+            );
         }
     });
     for r in replicas {

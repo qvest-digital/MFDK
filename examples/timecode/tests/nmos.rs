@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -673,20 +674,43 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     let answers = survivors.map(|k| {
         let ops = listener(&run.said[k as usize]).unwrap();
         let page = ops_read(&ops, "/delivering");
-        (senders(&apis[k as usize]), page, ops_code(&ops, "/readyz"))
+        let pages = (page, ops_read(&ops, "/metrics"));
+        (senders(&apis[k as usize]), pages, ops_code(&ops, "/readyz"))
     });
     // Read before the answers are judged: one that ended gave none.
     run.tend_but(1);
     if spoiled(&run) {
         return false;
     }
-    for (k, (sender, page, ready)) in survivors.iter().zip(answers) {
+    let mut leads = vec![];
+    for (k, (sender, (page, metrics), ready)) in survivors.iter().zip(answers) {
         let sender = &sender.unwrap()[0];
         assert_eq!(sender["subscription"]["active"], false, "engine {k}");
         let page: Value = serde_json::from_str(&page.unwrap()).unwrap();
         assert_eq!(page["outputs"][0]["disabled"], true, "{page}");
+        let name = page["outputs"][0]["name"].as_str().unwrap();
+        let disabled = format!(r#"mfdk_output_member_state{{output="{name}",state="disabled"}} 1"#);
+        let metrics = metrics.unwrap();
+        assert!(metrics.contains(&disabled), "engine {k}");
+        // The supervisor samples the contact core: the fence has evidence.
+        let read = |name| -> f64 {
+            let line = metrics.lines().find_map(|l| l.strip_prefix(name));
+            line.unwrap().trim().parse().unwrap()
+        };
+        let lag = read("mfdk_replica_fence_lag_seconds ");
+        assert!((0.0..1.0).contains(&lag), "engine {k}: {lag}");
+        leads.push(read("mfdk_replica_apply_lead_seconds "));
         assert_eq!(ready, Some(200), "engine {k}");
     }
+    assert!(
+        leads.iter().any(|&l| l > 0.0),
+        "no leader's lead: {leads:?}"
+    );
+    // Without the domain's id engine 1 stays unready, and commands go on
+    // committing, so it is seen behind the log.
+    let def_path = set.dir.join("mxl/domain_def.json");
+    let def = std::fs::read(&def_path).unwrap();
+    std::fs::remove_file(&def_path).unwrap();
     // Started again until it is ready: a stalled host can end a start past
     // its catch-up budget, and an engine that decides ticks before its log
     // holds the leader's decision on the deactivation diverges and resyncs.
@@ -696,6 +720,27 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     let out = lines(&mut child);
     run.engines.0[1] = (child, out);
     run.said[1].clear();
+    let until = Instant::now() + Duration::from_secs(60);
+    let (mut applying, over) = (false, AtomicBool::new(false));
+    thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(Ordering::Relaxed) && Instant::now() < until {
+                let off = r#"{"master_enable":false,"activation":{"mode":"activate_immediate"}}"#;
+                let _ = request("PATCH", &apis[2], &staged, off);
+            }
+        });
+        while !applying && Instant::now() < until && !spoiled(&run) {
+            run.tend();
+            let page = listener(&run.said[1]).and_then(|a| ops_read(&a, "/metrics").ok());
+            applying = page.is_some_and(|p| p.contains("state=\"applying\"} 1"));
+        }
+        over.store(true, Ordering::Relaxed);
+    });
+    if spoiled(&run) {
+        return false;
+    }
+    assert!(applying, "engine 1 never seen applying");
+    std::fs::write(&def_path, def).unwrap();
     let ready_by = Instant::now() + Duration::from_secs(120);
     while listener(&run.said[1]).is_none_or(|a| ops_code(&a, "/readyz") != Some(200)) {
         assert!(Instant::now() < ready_by, "engine 1 not ready while off");
@@ -705,6 +750,10 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
             return false;
         }
     }
+    let ok = "mfdk_nmos_activations_total{kind=\"immediate\",outcome=\"ok\"}";
+    let taken =
+        |run: &Restarting<'_>, k: usize| process::series(&listener(&run.said[k]).unwrap(), ok);
+    let before_on = taken(&run, 2);
     let (status, on) = patch(
         &apis[2],
         r#"{"master_enable":true,"activation":{"mode":"activate_immediate"}}"#,
@@ -717,11 +766,10 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     }
     // The engine asked counts the activation; how late the scheduled one
     // was, each knows from the log.
-    for (k, asked) in [(0, 0.0), (2, 1.0)] {
+    for (k, asked) in [(0, 0.0), (2, before_on + 1.0)] {
         let ops = listener(&run.said[k]).unwrap();
         let read = |name: &str| process::series(&ops, name);
-        let ok = "mfdk_nmos_activations_total{kind=\"immediate\",outcome=\"ok\"}";
-        assert_eq!(read(ok), asked, "engine {k}");
+        assert_eq!(taken(&run, k), asked, "engine {k}");
         let late = "mfdk_nmos_activation_late_seconds{port=\"sender.timecode\"}";
         assert!(read(late) >= 0.0, "engine {k}: {}", read(late));
     }

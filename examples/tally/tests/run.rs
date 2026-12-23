@@ -152,6 +152,7 @@ fn source(path: &Path, ready: Sender<()>, stop: Receiver<()>) {
             group_hint: "source:cues".into(),
             lateness: None,
             its_shift: Vec::new(),
+            ordered_merge: false,
             rate: rate(),
             essence: Essence::Data { max_bytes: 4096 },
         })
@@ -191,6 +192,7 @@ fn merge(path: &Path, stop: Receiver<()>) {
             group_hint: "merged:tally".into(),
             lateness: None,
             its_shift: Vec::new(),
+            ordered_merge: false,
             rate: rate(),
             essence: Essence::Data { max_bytes: 4096 },
         })

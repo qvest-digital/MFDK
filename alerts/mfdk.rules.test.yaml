@@ -456,8 +456,8 @@ tests:
       - {eval_time: 4m, alertname: MfdkMarginCeiling, exp_alerts: []}
   # r-1 withholds fenced and s-1 withheld for 2m while a peer commits.
   # j-1 joins, fenced for 30 s. No replica of w commits. c-1 is cut off,
-  # its clock unverified. In h, h-0's lane is not built, its state the one
-  # it registered, and h-1 withholds.
+  # its clock unverified. In h, h-0 commits before it is ready, and h-1
+  # withholds.
   - interval: 15s
     input_series:
       - series: 'mfdk_output_member_state{namespace="a", release="r", pod="r-0", output="o", state="committing"}'
@@ -762,3 +762,535 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 6m, alertname: MfdkNmosUnregistered, exp_alerts: []}
+  # Two of three engines of w commit, its third is opening, its lane
+  # pending; one of three of c commits and the others are gone. Every
+  # member of n withholds. In p no lane is built, in d the sender is
+  # switched off, and s is a singleton that withholds. b runs two engines
+  # and has lost one, and so has t, whose component is named mix-w.
+  - interval: 15s
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="w"}'
+        values: '3x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="w", pod="w-0"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-1", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-2", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="w", pod="w-2", output="o", state="pending"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="c"}'
+        values: '3x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="c", pod="c-0"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="c", pod="c-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="n"}'
+        values: '3x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="n", pod="n-0"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="n", pod="n-0", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="n", pod="n-0", output="o", state="withheld"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="n", pod="n-1", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="n", pod="n-1", output="o", state="withheld"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="n", pod="n-2", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="n", pod="n-2", output="o", state="withheld"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="p"}'
+        values: '3x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="p", pod="p-0"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="p", pod="p-0", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="p", pod="p-0", output="o", state="pending"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="p", pod="p-1", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="p", pod="p-1", output="o", state="pending"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="p", pod="p-2", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="p", pod="p-2", output="o", state="pending"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="d"}'
+        values: '3x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="d", pod="d-0"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="d", pod="d-0", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="d", pod="d-0", output="o", state="disabled"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="d", pod="d-1", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="d", pod="d-1", output="o", state="disabled"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="d", pod="d-2", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="d", pod="d-2", output="o", state="disabled"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="s"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="s", pod="s-0", output="o", state="committing"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="s", pod="s-0", output="o", state="withheld"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="b"}'
+        values: '2x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="b", pod="b-0"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="b", pod="b-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="t-mix-w"}'
+        values: '2x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="t", pod="t-mix-w-0"}'
+        values: '0x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="t", pod="t-mix-w-0", output="o", state="committing"}'
+        values: '1x80'
+    alert_rule_test:
+      - {eval_time: 45s, alertname: MfdkSetDegraded, exp_alerts: []}
+      - eval_time: 1m15s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: c, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: n, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: b, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: t, output: o}
+      - eval_time: 4m45s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: c, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: n, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: b, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: t, output: o}
+      - eval_time: 5m15s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: w, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: c, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: n, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: b, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: t, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: c, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: n, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: b, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: t, output: o}
+  # Rolls, a slot out from its departure at 1m until its replacement is in
+  # at 2m30s, which commits 30 s later. Nothing fires in e, of two engines,
+  # nor in f, of three. In g, of three, and i, of five, another engine is
+  # lost at 1m30s; in l, of two, the engine left withholds from 1m30s to
+  # 4m. In m the replacement never comes, so its slot is spared for 5 min.
+  - interval: 15s
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="e"}'
+        values: '2x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="e", pod="e-0"}'
+        values: '0x4 1x5 0x70'
+      - series: 'mfdk_output_member_state{namespace="a", release="e", pod="e-1", output="o", state="committing"}'
+        values: '1x4 stale _x4 0x1 1x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="e", pod="e-1", output="o", state="pending"}'
+        values: '0x4 stale _x4 1x1 0x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="e", pod="e-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="f"}'
+        values: '3x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="f", pod="f-0"}'
+        values: '0x4 1x5 0x70'
+      - series: 'mfdk_output_member_state{namespace="a", release="f", pod="f-2", output="o", state="committing"}'
+        values: '1x4 stale _x4 0x1 1x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="f", pod="f-2", output="o", state="pending"}'
+        values: '0x4 stale _x4 1x1 0x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="f", pod="f-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="f", pod="f-1", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="g"}'
+        values: '3x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="g", pod="g-0"}'
+        values: '0x4 1x5 0x70'
+      - series: 'mfdk_output_member_state{namespace="a", release="g", pod="g-2", output="o", state="committing"}'
+        values: '1x4 stale _x4 0x1 1x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="g", pod="g-2", output="o", state="pending"}'
+        values: '0x4 stale _x4 1x1 0x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="g", pod="g-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="g", pod="g-1", output="o", state="committing"}'
+        values: '1x5 stale'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="i"}'
+        values: '5x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="i", pod="i-0"}'
+        values: '0x4 1x5 0x70'
+      - series: 'mfdk_output_member_state{namespace="a", release="i", pod="i-4", output="o", state="committing"}'
+        values: '1x4 stale _x4 0x1 1x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="i", pod="i-4", output="o", state="pending"}'
+        values: '0x4 stale _x4 1x1 0x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="i", pod="i-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="i", pod="i-1", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="i", pod="i-2", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="i", pod="i-3", output="o", state="committing"}'
+        values: '1x5 stale'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="l"}'
+        values: '2x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="l", pod="l-0"}'
+        values: '0x4 1x5 0x70'
+      - series: 'mfdk_output_member_state{namespace="a", release="l", pod="l-1", output="o", state="committing"}'
+        values: '1x4 stale _x4 0x1 1x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="l", pod="l-1", output="o", state="pending"}'
+        values: '0x4 stale _x4 1x1 0x68'
+      - series: 'mfdk_output_member_state{namespace="a", release="l", pod="l-0", output="o", state="committing"}'
+        values: '1x5 0x9 1x64'
+      - series: 'mfdk_output_member_state{namespace="a", release="l", pod="l-0", output="o", state="withheld"}'
+        values: '0x5 1x9 0x64'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="m"}'
+        values: '2x80'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="m", pod="m-0"}'
+        values: '0x4 1x19 0x55'
+      - series: 'mfdk_output_member_state{namespace="a", release="m", pod="m-0", output="o", state="committing"}'
+        values: '1x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="m", pod="m-1", output="o", state="committing"}'
+        values: '1x4 stale'
+    alert_rule_test:
+      - {eval_time: 2m15s, alertname: MfdkSetDegraded, exp_alerts: []}
+      - eval_time: 2m45s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: g, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: l, output: o}
+      - {eval_time: 5m, alertname: MfdkSetDegraded, exp_alerts: []}
+      - eval_time: 7m30s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: m, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: g, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: i, output: o}
+  # Rolls in which a replacement opens its lane 1 min after its slot's
+  # departure at 1m and is in the set 30 s later, 2 min before its first
+  # tick; the next slot departs at 5m, the last of three at 9m. In x and
+  # v, of three and two engines, the replicas of the new key withhold until
+  # the last of the old one is out; in y those of the old key do from the
+  # new key's first commit. In u, of three, a second engine is lost at
+  # 4m30s, before its turn.
+  - interval: 15s
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="x"}'
+        values: '3x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-2", output="o", state="committing"}'
+        values: '1x3 stale _x3 0x29 1x33'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-2", output="o", state="fenced"}'
+        values: '0x3 stale _x3 0x9 1x19 0x33'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-2", output="o", state="pending"}'
+        values: '0x3 stale _x3 1x9 0x53'
+      - series: 'mfdk_replica_compat_mismatch{namespace="a", release="x", pod="x-2", reason="key"}'
+        values: '0x3 stale _x3 0x9 1x19 0x33'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="x", pod="x-2"}'
+        values: '0x3 stale _x3 1x1 0x9 1x5 0x9 1x5 0x29'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-1", output="o", state="committing"}'
+        values: '1x19 stale _x3 0x13 1x33'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-1", output="o", state="fenced"}'
+        values: '0x19 stale _x3 0x9 1x3 0x33'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-1", output="o", state="pending"}'
+        values: '0x19 stale _x3 1x9 0x37'
+      - series: 'mfdk_replica_compat_mismatch{namespace="a", release="x", pod="x-1", reason="key"}'
+        values: '0x19 stale _x3 0x9 1x3 0x33'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="x", pod="x-1"}'
+        values: '0x3 1x5 0x9 stale _x3 1x1 0x9 1x5 0x29'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-0", output="o", state="committing"}'
+        values: '1x35 stale _x3 0x9 1x21'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-0", output="o", state="withheld"}'
+        values: '0x35 stale _x3 0x31'
+      - series: 'mfdk_output_member_state{namespace="a", release="x", pod="x-0", output="o", state="pending"}'
+        values: '0x35 stale _x3 1x9 0x21'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="x", pod="x-0"}'
+        values: '0x3 1x5 0x9 1x5 0x9 stale _x3 1x1 0x29'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="y"}'
+        values: '3x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-2", output="o", state="committing"}'
+        values: '1x3 stale _x3 0x9 1x53'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-2", output="o", state="withheld"}'
+        values: '0x3 stale _x3 0x63'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-2", output="o", state="pending"}'
+        values: '0x3 stale _x3 1x9 0x53'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="y", pod="y-2"}'
+        values: '0x3 stale _x3 1x1 0x9 1x5 0x9 1x5 0x29'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-1", output="o", state="committing"}'
+        values: '1x17 0x1 stale _x3 0x9 1x37'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-1", output="o", state="withheld"}'
+        values: '0x17 1x1 stale _x3 0x47'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-1", output="o", state="pending"}'
+        values: '0x19 stale _x3 1x9 0x37'
+      - series: 'mfdk_replica_compat_mismatch{namespace="a", release="y", pod="y-1", reason="key"}'
+        values: '0x17 1x1 stale _x3 0x47'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="y", pod="y-1"}'
+        values: '0x3 1x5 0x9 stale _x3 1x1 0x9 1x5 0x29'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-0", output="o", state="committing"}'
+        values: '1x17 0x17 stale _x3 0x9 1x21'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-0", output="o", state="withheld"}'
+        values: '0x17 1x17 stale _x3 0x31'
+      - series: 'mfdk_output_member_state{namespace="a", release="y", pod="y-0", output="o", state="pending"}'
+        values: '0x35 stale _x3 1x9 0x21'
+      - series: 'mfdk_replica_compat_mismatch{namespace="a", release="y", pod="y-0", reason="key"}'
+        values: '0x17 1x17 stale _x3 0x31'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="y", pod="y-0"}'
+        values: '0x3 1x5 0x9 1x5 0x9 stale _x3 1x1 0x29'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="v"}'
+        values: '2x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="v", pod="v-1", output="o", state="committing"}'
+        values: '1x3 stale _x3 0x13 1x49'
+      - series: 'mfdk_output_member_state{namespace="a", release="v", pod="v-1", output="o", state="withheld"}'
+        values: '0x3 stale _x3 0x9 1x3 0x49'
+      - series: 'mfdk_output_member_state{namespace="a", release="v", pod="v-1", output="o", state="pending"}'
+        values: '0x3 stale _x3 1x9 0x53'
+      - series: 'mfdk_replica_compat_mismatch{namespace="a", release="v", pod="v-1", reason="key"}'
+        values: '0x3 stale _x3 0x9 1x3 0x49'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="v", pod="v-1"}'
+        values: '0x3 stale _x3 1x1 0x9 1x5 0x45'
+      - series: 'mfdk_output_member_state{namespace="a", release="v", pod="v-0", output="o", state="committing"}'
+        values: '1x19 stale _x3 0x9 1x37'
+      - series: 'mfdk_output_member_state{namespace="a", release="v", pod="v-0", output="o", state="withheld"}'
+        values: '0x19 stale _x3 0x47'
+      - series: 'mfdk_output_member_state{namespace="a", release="v", pod="v-0", output="o", state="pending"}'
+        values: '0x19 stale _x3 1x9 0x37'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="v", pod="v-0"}'
+        values: '0x3 1x5 0x9 stale _x3 1x1 0x45'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="u"}'
+        values: '3x80'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-2", output="o", state="committing"}'
+        values: '1x3 stale _x3 0x63'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-2", output="o", state="withheld"}'
+        values: '0x3 stale _x3 0x9 1x53'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-2", output="o", state="pending"}'
+        values: '0x3 stale _x3 1x9 0x53'
+      - series: 'mfdk_replica_compat_mismatch{namespace="a", release="u", pod="u-2", reason="key"}'
+        values: '0x3 stale _x3 0x9 1x53'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="u", pod="u-2"}'
+        values: '0x3 stale _x3 1x1 0x61'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-1", output="o", state="committing"}'
+        values: '1x17 stale _x53'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-1", output="o", state="withheld"}'
+        values: '0x17 stale _x53'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-1", output="o", state="pending"}'
+        values: '0x17 stale _x53'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="u", pod="u-1"}'
+        values: '0x3 1x5 0x7 stale _x53'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-0", output="o", state="committing"}'
+        values: '1x71'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-0", output="o", state="withheld"}'
+        values: '0x71'
+      - series: 'mfdk_output_member_state{namespace="a", release="u", pod="u-0", output="o", state="pending"}'
+        values: '0x71'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="u", pod="u-0"}'
+        values: '0x3 1x5 0x61'
+    alert_rule_test:
+      - {eval_time: 2m30s, alertname: MfdkSetDegraded, exp_alerts: []}
+      - {eval_time: 3m45s, alertname: MfdkSetDegraded, exp_alerts: []}
+      - {eval_time: 4m45s, alertname: MfdkSetDegraded, exp_alerts: []}
+      - eval_time: 6m15s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: u, output: o}
+      - eval_time: 8m30s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: u, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: u, output: o}
+      - eval_time: 10m15s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: u, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: u, output: o}
+      - eval_time: 12m30s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: u, output: o}
+          - exp_labels: {severity: warning, namespace: a, release: u, output: o}
+  # Both members of j are fenced, and another writer took both flows of k.
+  - interval: 15s
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="j"}'
+        values: '2x20'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="j", pod="j-0"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="j", pod="j-0", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="j", pod="j-0", output="o", state="fenced"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="j", pod="j-1", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="j", pod="j-1", output="o", state="fenced"}'
+        values: '1x20'
+      - series: 'kube_statefulset_replicas{namespace="a", statefulset="k"}'
+        values: '2x20'
+      - series: 'mfdk_replica_roll_departed{namespace="a", release="k", pod="k-0"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="k", pod="k-0", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="k", pod="k-0", output="o", state="stopped"}'
+        values: '1x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="k", pod="k-1", output="o", state="committing"}'
+        values: '0x20'
+      - series: 'mfdk_output_member_state{namespace="a", release="k", pod="k-1", output="o", state="stopped"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 1m15s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: j, output: o}
+          - exp_labels: {severity: critical, namespace: a, release: k, output: o}
+  # Both engines of r are gone from 2m on and its witness reports; q keeps
+  # one. The engines of h come 4 min after its witness.
+  # t has no witness but a component named mix-w.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_witness_log_bytes{namespace="a", release="r", pod="r-mix-w-0"}'
+        values: '4096x40'
+      - series: 'mfdk_replica_applied_index{namespace="a", release="r", pod="r-mix-w-0"}'
+        values: '90+1x40'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="r", pod="r-mix-0"}'
+        values: '0.1x7 stale'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="r", pod="r-mix-1"}'
+        values: '0.1x7 stale'
+      - series: 'mfdk_witness_log_bytes{namespace="a", release="q", pod="q-mix-w-0"}'
+        values: '4096x40'
+      - series: 'mfdk_replica_applied_index{namespace="a", release="q", pod="q-mix-w-0"}'
+        values: '90+1x40'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="q", pod="q-mix-0"}'
+        values: '0.1x7 stale'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="q", pod="q-mix-1"}'
+        values: '0.1x40'
+      - series: 'mfdk_witness_log_bytes{namespace="a", release="h", pod="h-mix-w-0"}'
+        values: '4096x40'
+      - series: 'mfdk_replica_applied_index{namespace="a", release="h", pod="h-mix-w-0"}'
+        values: '0x15 90+1x24'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="h", pod="h-mix-0"}'
+        values: '_x16 0.1x24'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="h", pod="h-mix-1"}'
+        values: '_x16 0.1x24'
+      - series: 'mfdk_replica_applied_index{namespace="a", release="t", pod="t-mix-w-0"}'
+        values: '90+1x40'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="t", pod="t-mix-w-0"}'
+        values: '0.1x40'
+    alert_rule_test:
+      - {eval_time: 2m45s, alertname: MfdkSetDegraded, exp_alerts: []}
+      - eval_time: 3m15s
+        alertname: MfdkSetDegraded
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: r}
+  # The fence of r-1 lags by more than twice the cap of 0.1 s for 3 min;
+  # that of q lags by 0.15 s.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '0.1x40'
+      - series: 'mfdk_replica_fence_lag_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '0.01x40'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="r", pod="r-1"}'
+        values: '0.1x40'
+      - series: 'mfdk_replica_fence_lag_seconds{namespace="a", release="r", pod="r-1"}'
+        values: '0.01x3 0.3x12 0.01x24'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="q", pod="q-0"}'
+        values: '0.1x40'
+      - series: 'mfdk_replica_fence_lag_seconds{namespace="a", release="q", pod="q-0"}'
+        values: '0.15x40'
+    alert_rule_test:
+      - {eval_time: 1m30s, alertname: MfdkFenceHeld, exp_alerts: []}
+      - eval_time: 2m15s
+        alertname: MfdkFenceHeld
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 6m, alertname: MfdkFenceHeld, exp_alerts: []}
+  # r's leader stamps with the cap for 35 min, that of p for the 21 min
+  # one late entry holds it there; q's stays a tick below it.
+  - interval: 1m
+    input_series:
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '0.1x50'
+      - series: 'mfdk_replica_apply_lead_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '0.08 0.1x34 0.08x14'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="q", pod="q-0"}'
+        values: '0.1x50'
+      - series: 'mfdk_replica_apply_lead_seconds{namespace="a", release="q", pod="q-0"}'
+        values: '0.08x50'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="p", pod="p-0"}'
+        values: '0.1x50'
+      - series: 'mfdk_replica_apply_lead_seconds{namespace="a", release="p", pod="p-0"}'
+        values: '0.08 0.1x20 0.08x28'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: MfdkApplyLeadAtCap, exp_alerts: []}
+      - eval_time: 32m
+        alertname: MfdkApplyLeadAtCap
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 40m, alertname: MfdkApplyLeadAtCap, exp_alerts: []}
+  # At a cap of 0.06 s the commands of r take 0.2 to 0.3 s, with 0.15 s to
+  # build a warm part, and those of q 0.06 to 0.08 s with none; b is as
+  # slow as r and takes 0.2 s to build. s is a singleton, as slow as r and
+  # without a lead.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '0.06x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="r", pod="r-0", stage="end_to_end", le="0.06"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="r", pod="r-0", stage="end_to_end", le="0.08"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="r", pod="r-0", stage="end_to_end", le="0.2"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="r", pod="r-0", stage="end_to_end", le="0.3"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="r", pod="r-0", stage="end_to_end", le="+Inf"}'
+        values: '0+1x60'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="q", pod="q-0"}'
+        values: '0.06x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.06"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.08"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.2"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.3"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="+Inf"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="s", pod="s-0", stage="end_to_end", le="0.06"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="s", pod="s-0", stage="end_to_end", le="0.08"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="s", pod="s-0", stage="end_to_end", le="0.2"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="s", pod="s-0", stage="end_to_end", le="0.3"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="s", pod="s-0", stage="end_to_end", le="+Inf"}'
+        values: '0+1x60'
+      - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="b", pod="b-0"}'
+        values: '0.06x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="b", pod="b-0", stage="end_to_end", le="0.06"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="b", pod="b-0", stage="end_to_end", le="0.08"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="b", pod="b-0", stage="end_to_end", le="0.2"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="b", pod="b-0", stage="end_to_end", le="0.3"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="b", pod="b-0", stage="end_to_end", le="+Inf"}'
+        values: '0+1x60'
+      - series: 'mfdk_command_build_lead_seconds{namespace="a", release="b", pod="b-0"}'
+        values: '0.2x60'
+      - series: 'mfdk_command_build_lead_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '0.15x60'
+      - series: 'mfdk_command_build_lead_seconds{namespace="a", release="q", pod="q-0"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 4m45s, alertname: MfdkCommandLatencyHigh, exp_alerts: []}
+      - eval_time: 6m
+        alertname: MfdkCommandLatencyHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}

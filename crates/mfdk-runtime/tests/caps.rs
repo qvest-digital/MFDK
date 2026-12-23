@@ -16,6 +16,7 @@ fn flow(essence: Essence) -> Value {
         group_hint: mfdk_nmos::caps::hint(&json!({"kind":kind,"group":"mix"}), "out").unwrap(),
         lateness: None,
         its_shift: vec![],
+        ordered_merge: false,
         rate: Rate::new(hz, 1).unwrap(),
         essence,
     };

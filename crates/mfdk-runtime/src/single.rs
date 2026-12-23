@@ -477,7 +477,7 @@ impl Single {
         }
         for entry in turn.into_iter().flat_map(|t| t.entries) {
             match self.write(&entry) {
-                Ok(index) => leader.written(math, index, &entry, now),
+                Ok(index) => leader.written(index, &entry, now),
                 Err(e) => {
                     written = Err(e);
                     break;

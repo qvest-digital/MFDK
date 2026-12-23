@@ -2059,7 +2059,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
             let body = entry.encode().unwrap();
             let written = within("the write", v[0].raft.client_write(body)).await;
             let index = written.unwrap().log_id.index;
-            leader.written(&Harness, index, entry, tai_now());
+            leader.written(index, entry, tai_now());
             for voter in &v {
                 voter
                     .raft

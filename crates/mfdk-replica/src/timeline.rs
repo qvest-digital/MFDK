@@ -1747,6 +1747,19 @@ impl State for Commands {
                 }
             }
             body => {
+                if let (
+                    Some(series),
+                    Body::UnitVerdict {
+                        output,
+                        diverged,
+                        agreed,
+                        majority,
+                        ..
+                    },
+                ) = (self.series(), &body)
+                {
+                    series.judged(*output, diverged.len(), agreed.len(), *majority);
+                }
                 self.observed.apply(&body);
                 if let Body::InputFlow {
                     input,
@@ -2783,7 +2796,7 @@ pub(crate) mod tests {
             let r = mfdk_obs::metrics::Registry::new();
             let mut c = enabled();
             c.keep_outcomes(false);
-            c.report_to(crate::series::Timeline::register(&r), since);
+            c.report_to(crate::series::Timeline::register(&r, &[]), since);
             let three = (1..=4).map(|id| command(id, None, S)).collect();
             c.apply(at(2), Some(&body(Body::Commands(three)))).unwrap();
             c.advance(2 * S, |index| index == 2, |_| vec![]);
@@ -2823,6 +2836,44 @@ pub(crate) mod tests {
         assert_eq!(counted(&page(3 * S + 1)), [0.0; 6]);
     }
 
+    // What the leader found of a unit counts once, for its output, and not
+    // again from a replayed log.
+    #[test]
+    fn a_units_verdict_counts_for_its_output() {
+        let counted = |since, (diverged, agreed, majority): (&[u64], &[u64], bool)| {
+            let r = mfdk_obs::metrics::Registry::new();
+            let mut c = enabled();
+            c.report_to(crate::series::Timeline::register(&r, &["a", "b"]), since);
+            let verdict = body(Body::UnitVerdict {
+                output: 1,
+                unit: 9,
+                diverged: diverged.to_vec(),
+                agreed: agreed.to_vec(),
+                majority,
+            });
+            c.apply(at(2), Some(&verdict)).unwrap();
+            let page = r.render();
+            let lines = page
+                .lines()
+                .filter(|l| l.starts_with("mfdk_replica_verdicts_total{"));
+            let counts = lines.filter(|l| !l.ends_with(" 0")).map(str::to_owned);
+            counts.collect::<Vec<_>>()
+        };
+        for (found, verdict) in [
+            ((&[][..], &[1, 2, 3][..], true), "agree"),
+            ((&[], &[1, 2], false), "agree"),
+            ((&[3], &[1, 2], true), "diverged"),
+            ((&[2], &[1], true), "baseline"),
+            ((&[2, 3], &[1], false), "minority"),
+            ((&[3], &[1, 2], false), "minority"),
+        ] {
+            let one =
+                format!("mfdk_replica_verdicts_total{{output=\"b\",verdict=\"{verdict}\"}} 1");
+            assert_eq!(counted(S, found), [one], "{found:?}");
+            assert_eq!(counted(100 * S, found), [""; 0], "replayed");
+        }
+    }
+
     // The reducer gets to a replayed command after later entries raised
     // the floor past the start: it applied before it all the same.
     #[test]
@@ -2830,7 +2881,7 @@ pub(crate) mod tests {
         for (since, count) in [(S, 1), (S + 1, 0)] {
             let r = mfdk_obs::metrics::Registry::new();
             let mut c = enabled();
-            c.report_to(crate::series::Timeline::register(&r), since);
+            c.report_to(crate::series::Timeline::register(&r, &[]), since);
             let (envelope, stamp) = command(1, None, S);
             let late = Stamp {
                 late_by: 5,

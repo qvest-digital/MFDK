@@ -812,6 +812,7 @@ fn a_grain_copied_while_its_slot_opens_again_reads_as_none() {
         group_hint: "copied:out".into(),
         lateness: None,
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate,
         essence: Essence::Data { max_bytes: 4096 },
     };

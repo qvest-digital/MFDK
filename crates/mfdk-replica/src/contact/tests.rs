@@ -1794,17 +1794,20 @@ fn a_peer_at_another_tai_offset_is_not_within_g() {
 #[test]
 fn e_counts_only_engines_whose_clock_is_verified() {
     let mut cs = mesh(3);
-    cs[0].set_processed(Some(100 * MS), None);
-    cs[1].set_processed(Some(104 * MS), None);
-    cs[2].set_processed(Some(90 * MS), None);
+    cs[0].set_processed(Some(START + 100 * MS), None);
+    cs[1].set_processed(Some(START + 104 * MS), None);
+    cs[2].set_processed(Some(START + 90 * MS), None);
     let offsets = [0, 13 * MS as i64, 0];
     skewed(&mut cs, &offsets, START, START + 5 * PERIOD, 100_000);
     let now = START + 5 * PERIOD;
-    assert_eq!(cs[0].estimate(now), Some(100 * MS));
+    assert_eq!(cs[0].estimate(now), Some(START + 100 * MS));
     let mut cs = mesh(3);
-    cs[1].set_processed(Some(104 * MS), None);
+    cs[1].set_processed(Some(START + 104 * MS), None);
     skewed(&mut cs, &[0, 0, 0], START, START + 5 * PERIOD, 100_000);
-    assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+    assert_eq!(
+        cs[0].estimate(now),
+        Some(START + 104 * MS + PERIOD - 100_000)
+    );
 }
 
 fn unit(unit: u64, hash: u64) -> UnitRecord {
@@ -2123,10 +2126,13 @@ fn a_voter_judged_off_the_clocks_leaves_e() {
         }
     };
     let mut cs = mesh(2);
-    cs[1].set_processed(Some(104 * MS), None);
+    cs[1].set_processed(Some(START + 104 * MS), None);
     skewed(&mut cs, &[0, 0], START, START + 5 * PERIOD, 100_000);
     let now = START + 5 * PERIOD;
-    assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+    assert_eq!(
+        cs[0].estimate(now),
+        Some(START + 104 * MS + PERIOD - 100_000)
+    );
     cs[0].follow(Change::Committed(&verdict(true)), now);
     assert_eq!(cs[0].estimate(now), None);
     cs[0].follow(Change::Committed(&verdict(false)), now);
@@ -2141,12 +2147,12 @@ fn a_voter_judged_off_the_clocks_leaves_e() {
 #[test]
 fn the_leaders_own_end_counts_only_while_its_clock_does() {
     let now = START + 5 * PERIOD;
-    let theirs = 104 * MS + PERIOD - 100_000;
-    let own = 124 * MS;
+    let theirs = START + 104 * MS + PERIOD - 100_000;
+    let own = START + 124 * MS;
     let with = |off: i64, built: bool| {
         let mut cs = mesh(3);
         cs[0].set_processed(Some(own), None);
-        cs[1].set_processed(Some(104 * MS), None);
+        cs[1].set_processed(Some(START + 104 * MS), None);
         cs[1].set_built(built, false);
         skewed(&mut cs, &[off, 0, 0], START, now, 100_000);
         cs
@@ -2172,6 +2178,99 @@ fn the_leaders_own_end_counts_only_while_its_clock_does() {
     });
     assert!(cs[0].clock_verified(now));
     assert_eq!(cs[0].estimate(now), Some(theirs));
+}
+
+// The leader alone has its state built, so its end counts though its clock
+// runs up to 1 s behind the engines' and is unverified. E is ahead of its
+// own clock's by 2g at most, the furthest two verified clocks lie apart.
+#[test]
+fn a_clock_far_behind_adds_no_more_than_two_verified_ones_lie_apart() {
+    let now = START + 100 * PERIOD;
+    let t = Timing { m: 30 * MS, ..T };
+    for off in [0, 5 * MS as i64, 1_000 * MS as i64] {
+        let mut cs: std::vec::Vec<Contact> = (1..=3)
+            .map(|me| Contact::new(me, Role::Engine, t))
+            .collect();
+        for (i, c) in cs.iter_mut().enumerate() {
+            c.set_config(config(&[&[1, 2, 3]]), &[]);
+            c.set_built(i == 0, false);
+            c.set_processed(Some(now - 40 * MS), None);
+        }
+        skewed(&mut cs, &[0, off, off], START, now, 100_000);
+        let ahead = cs[0].estimate(now).unwrap() - (now - t.m);
+        assert!(ahead <= 2 * t.g, "clock {off} ns behind: {ahead} ns");
+        assert_eq!(ahead > 0, off > 0, "clock {off} ns behind");
+    }
+}
+
+// The engines' last end is 70 ms old when the next tick is due after
+// another 40 ms, at 25 ticks a second. E is where the tick due now ends, so
+// a floor stays c + w + 2g ahead of the clock over a raise and a lowering
+// of M. A leader whose own end does not count adds nothing of its own, and
+// a halted set's E stops at the lead cap past its end.
+#[test]
+fn e_is_no_older_than_the_margin() {
+    let now = START + 5 * PERIOD;
+    let small = Timing { m: 30 * MS, ..T };
+    let large = Timing { m: 60 * MS, ..T };
+    let at = |from: Timing, change: Option<(u64, Timing)>, off: i64, end: u64| {
+        let mut cs: std::vec::Vec<Contact> = (1..=3)
+            .map(|me| Contact::new(me, Role::Engine, from))
+            .collect();
+        for c in &mut cs {
+            c.set_config(config(&[&[1, 2, 3]]), &[]);
+        }
+        cs[0].set_processed(Some(end), None);
+        cs[1].set_processed(Some(end), None);
+        if let Some((apply, to)) = change {
+            cs[0].stored(id(1, 7), apply, Some(to), 0);
+            cs[0].committed(id(1, 7), apply, Some(to), 0);
+        }
+        skewed(&mut cs, &[off, 0, 0], START, now, 100_000);
+        let now = now.saturating_add_signed(off);
+        let e = cs[0].estimate(now).unwrap();
+        (e, e + cs[0].largest_from(e).lead_min())
+    };
+    let ahead = crate::observe::COMMIT_NS + T.guard();
+    let end = now - 70 * MS;
+    assert_eq!(at(small, None, 0, end), (now - small.m, now + ahead));
+    for (from, to) in [(small, large), (large, small)] {
+        for back in [10, 45, 65] {
+            let (_, floor) = at(from, Some((now - back * MS, to)), 0, end);
+            assert!(floor >= now + ahead, "{from:?} {back}: {floor}");
+        }
+    }
+    let theirs = end + PERIOD - 100_000;
+    assert_eq!(at(small, None, OFF, end).0, theirs, "its clock is off");
+    let halted = now - 1_000 * MS;
+    let (e, _) = at(small, None, 0, halted);
+    assert_eq!(e, halted + PERIOD - 100_000 + T.cap);
+}
+
+// A tick is due first on the most advanced clock: E is where that tick
+// ends, so an engine ahead of the leader has as long to take a command as
+// one at its clock. A clock behind the leader's adds nothing, nor does one
+// that is not verified.
+#[test]
+fn e_follows_the_most_advanced_clock() {
+    let now = START + 5 * PERIOD;
+    let m = 30 * MS;
+    let e = |offsets: [i64; 3]| {
+        let mut cs: std::vec::Vec<Contact> = (1..=3)
+            .map(|me| Contact::new(me, Role::Engine, Timing { m, ..T }))
+            .collect();
+        for c in &mut cs {
+            c.set_config(config(&[&[1, 2, 3]]), &[]);
+            c.set_processed(Some(now - 70 * MS), None);
+        }
+        skewed(&mut cs, &offsets, START, now, 100_000);
+        cs[0].estimate(now)
+    };
+    let ms = MS as i64;
+    assert_eq!(e([0, 0, 0]), Some(now - m));
+    assert_eq!(e([0, 5 * ms, -3 * ms]), Some(now + 5 * MS - m));
+    assert_eq!(e([0, -5 * ms, -3 * ms]), Some(now - m));
+    assert_eq!(e([0, OFF, 0]), Some(now - m), "its clock is off");
 }
 
 // A timing entry held in time changes the timing from its apply point.

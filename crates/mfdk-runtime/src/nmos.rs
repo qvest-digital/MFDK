@@ -1639,6 +1639,7 @@ mod tests {
                 group_hint: "out:Audio".into(),
                 lateness: Some((5_000, -2_000)),
                 its_shift: vec![("in".into(), 3)],
+                ordered_merge: false,
                 rate: mfdk_time::Rate::new(48_000, 1).unwrap(),
                 essence: Essence::Audio { channels: 2 },
             },

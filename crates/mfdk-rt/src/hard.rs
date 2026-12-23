@@ -237,13 +237,15 @@ fn compute<P, M: IndexMath>(
     }
     let digest = lane.digest(tick);
     let replicated = lane.schedule.profile() == Profile::Replicated;
+    let done = clock.now();
+    lane.ran(tick, &times, now, done);
     lane.pending.push_back(Pending {
         tick,
         times,
         outcome,
         withheld: (replicated && !mode).then_some(Reason::Fpenv),
         digest,
-        done: clock.now(),
+        done,
     });
     Ok(true)
 }

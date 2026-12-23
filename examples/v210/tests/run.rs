@@ -76,6 +76,7 @@ fn source(id: &str) -> FlowDef {
         group_hint: format!("source:{id}"),
         lateness: None,
         its_shift: Vec::new(),
+        ordered_merge: false,
         rate: rate(),
         essence: Essence::Video {
             media_type: "video/v210".into(),
@@ -546,6 +547,9 @@ fn a_pending_followed_input_holds_the_lane() {
     for addr in &ops {
         let delivering = page(addr, "/delivering", |d| d["outputs"][0]["pending"] == true);
         assert_eq!(delivering["outputs"][0]["name"], PORT, "{delivering:#}");
+        let metrics = ops_get(addr, "/metrics");
+        let pending = format!(r#"mfdk_output_member_state{{output="{PORT}",state="pending"}} 1"#);
+        assert!(metrics.contains(&pending), "{metrics}");
         page_code(addr, "/startupz", 200);
         assert_eq!(ops_code(addr, "/readyz"), Some(503));
     }

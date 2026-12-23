@@ -62,6 +62,7 @@ impl Source {
                 group_hint: "source:ahead".into(),
                 lateness: None,
                 its_shift: Vec::new(),
+                ordered_merge: false,
                 rate: rate(),
                 essence: Essence::Video {
                     media_type: "video/v210".into(),
