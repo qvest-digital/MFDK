@@ -70,7 +70,7 @@ round trip and not of the period lateness.
 | `from`, `process`, `seq`, `sent_at` | the sender, the number of its process (higher after each restart), its period counted from 1 in that process, its TAI send time |
 | `echo` | the addressee's newest report the sender has: its `process` and `seq`, when it arrived, and the latest instant at which the sender held the addressee silent or counted it silent, which never falls; none until the sender's clock was verified once |
 | `names` | how the sender's newest configuration names the addressee's slot: by the addressee's incarnation, as a voter or a learner; by another incarnation of the slot, as a voter in a half of a joint configuration that lost its majority as the sender heard it; or neither ([Replication](replication.md#restart-empty)) |
-| `silent` | the voters the sender holds silent, not heard for w + D, while its clock is verified; with each the latest send time of a report it received from it |
+| `silent` | the voters the sender holds silent, not heard for w + D and up to 2 ms of M more, while its clock is verified; with each the latest send time of a report it received from it |
 | `committed` | the sender's commit index |
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w, and whether each changes the timing: at most 64, lowest apply point first |

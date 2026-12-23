@@ -66,7 +66,7 @@ ms, so the log passes it by what the leader appends within that time.
 witness leads
   and an engine in contact needs entries below its log start
       (openraft asked to send it a snapshot, which is declined)
-  and every other engine voter is held silent (not heard for w + D)
+  and every other engine voter is held silent (not heard for w + D + min(M, 2 ms))
 -> no engine holds the state at the log start:
    empty the store, exit 70 log_stranded
 -> next start: no incarnation recorded, a fresh one is drawn

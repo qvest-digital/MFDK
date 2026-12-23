@@ -2443,6 +2443,22 @@ fn input_records_travel_in_reports() {
     assert_eq!(cs[0].input_records(0), [(2, record)]);
 }
 
+// A voter lost just before a tick's fence point, w before its end, is held
+// silent by the tick's bound, M + D past it, whatever M is. With 2 ms of M
+// or more that leaves a stalled voter 2 ms longer to report again.
+#[test]
+fn a_silence_takes_up_to_2_ms_of_the_margin() {
+    let at = |m| Timing {
+        w: 6 * MS,
+        g: 6 * MS,
+        d: 10 * MS,
+        m,
+        cap: 80 * MS,
+    };
+    let of = [0, MS, 2 * MS, 33 * MS].map(|m| at(m).silence());
+    assert_eq!(of, [16 * MS, 17 * MS, 18 * MS, 18 * MS]);
+}
+
 // A report carries one port's record, each port's in turn. A voter holds a
 // peer's newest of each port it has itself, for two seconds past the last
 // one that arrived.

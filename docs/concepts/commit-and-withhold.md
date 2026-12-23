@@ -59,7 +59,7 @@ sequenceDiagram
   Note over R,Q: due + K: R and L passed the fence, entry e unresolved on both
   R->>L: report, status held, digest d
   L->>R: report, status held, digest d
-  Note over Q: stalled: no report for w + D, the last sent before end - w
+  Note over Q: stalled: no report for w + D + min(M, 2 ms), the last sent before end - w
   R->>L: report: Q silent, sent at or after due
   L->>R: report: Q silent, sent at or after due
   Note over R: L holds with digest d, Q silent by a majority

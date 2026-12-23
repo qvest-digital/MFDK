@@ -32,6 +32,10 @@ pub const PERIOD: u64 = 1_000_000;
 /// ([`Contact::required_w`]), in ns: two periods and 2 ms.
 pub const LEAST_WINDOW: u64 = 2 * PERIOD + 2_000_000;
 
+/// How much of the margin a voter is waited for before it is held silent,
+/// in ns: a voter held silent in error withholds the ticks due meanwhile.
+const PATIENCE: u64 = 2_000_000;
+
 /// How long a peer's record of an NMOS port counts after it arrived, ns.
 /// A restart shorter than this is no engine lost to a monitor.
 pub const PORT_HELD: u64 = 2_000_000_000;
@@ -150,9 +154,11 @@ impl Timing {
         }
     }
 
-    /// A voter not heard for this long is held silent.
+    /// A voter not heard for this long is held silent: w + D, and up to
+    /// [`PATIENCE`] of M more. A voter lost just before a tick's fence point
+    /// is so still held silent by the tick's bound, `M + D` past its end.
     pub fn silence(&self) -> u64 {
-        self.w + self.d
+        self.w + self.d + self.m.min(PATIENCE)
     }
 }
 
