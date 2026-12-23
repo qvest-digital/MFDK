@@ -1638,20 +1638,29 @@ mod tests {
         let follow = |c: &mut Contact, index, entry: &Entry| {
             c.follow(crate::store::Change::Committed(&raft(index, entry)), at);
         };
-        follow(&mut cs[0], 1, &naming(&[3, 2, 1], PENDING));
+        let pending = [(&[2, 3, 1], PENDING - 1), (&[3, 2, 1], PENDING)];
+        let pending = pending.map(|(order, at)| naming(order, at));
+        follow(&mut cs[0], 1, &pending[0]);
+        follow(&mut cs[0], 2, &pending[1]);
         let next = leader()
             .name(&Harness, &mut cs[0], &[], None, at)
             .expect("nothing is in force yet");
         assert!(next.floor_ns < PENDING, "commands do not wait");
-        follow(&mut cs[0], 2, &next);
+        assert_eq!(cs[0].floor(), Some(next.floor_ns));
+        follow(&mut cs[0], 3, &next);
         let mut state = crate::observe::Observed::default();
-        for e in [&naming(&[3, 2, 1], PENDING), &next] {
+        for e in pending.iter().chain([&next]) {
             state.apply(&e.body);
         }
         cs[1].restore(&state);
         let late = 2 * PENDING;
         assert_eq!(cs[0].baseline(late), Some(1));
         assert_eq!(cs[1].baseline(late), Some(1));
+        // Nor before the floor, where that is the later one.
+        cs[2].raise_floor(PENDING);
+        let entry = leader().name(&Harness, &mut cs[2], &[], None, at).unwrap();
+        assert!(entry.floor_ns >= PENDING);
+        assert_eq!(entry.body.apply_min(), Some(entry.floor_ns));
     }
 
     // Engine 1 is the baseline and the leader, and falls silent. Engine

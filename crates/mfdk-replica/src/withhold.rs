@@ -2100,8 +2100,8 @@ mod tests {
     // A naming is stamped while no engine commits, and one can resume on a
     // unit before it applies. The engine named first then stays in shadow,
     // since it would commit another state beside that one: a peer that
-    // withdrew or hangs, or a stateless component, holds it back from
-    // nothing.
+    // withdrew, hangs or is silent, or a stateless component, holds it back
+    // from nothing.
     #[test]
     fn an_engine_named_first_stays_in_shadow_beside_a_peer_that_commits() {
         let at = 40 * MS;
@@ -2112,11 +2112,13 @@ mod tests {
             due: 70 * MS,
             ..TICK
         };
-        for (stateless, processed, withdrawn, resumes) in [
-            (false, Some(at), None, false),
-            (true, Some(at), None, true),
-            (false, Some(at - 1), None, true),
-            (false, Some(at), Some(at), true),
+        let first = TICK.due + PERIOD;
+        for (stateless, processed, withdrawn, heard, resumes) in [
+            (false, Some(at), None, tick.due, false),
+            (true, Some(at), None, tick.due, true),
+            (false, Some(at - 1), None, tick.due, true),
+            (false, Some(at), Some(at), tick.due, true),
+            (false, Some(at), None, first, true),
         ] {
             let mut cs = in_contact();
             cs[0].set_built(true, false);
@@ -2125,20 +2127,23 @@ mod tests {
                 cs[0].withdraw(w);
             }
             for now in (TICK.due..=tick.due).step_by(PERIOD as usize) {
-                round(&mut cs, now, &[]);
+                let cut: &[_] = if now > heard { &[(1, 3)] } else { &[] };
+                round(&mut cs, now, cut);
             }
             let c = &mut cs[2];
             c.set_stateless(stateless);
             c.withdraw(at);
             c.set_shadow(true);
-            let named = crate::contact::tests::naming(&[3, 1, 2], 0, at, 7);
-            c.follow(crate::store::Change::Committed(&named), 0);
+            for (order, at, index) in [([1, 2, 3], 0, 6), ([3, 1, 2], at, 7)] {
+                let named = crate::contact::tests::naming(&order, 0, at, index);
+                c.follow(crate::store::Change::Committed(&named), 0);
+            }
             let computed = Computed {
                 tick,
                 ..computed(0)
             };
             step(c, &computed, tick.due);
-            let case = format!("{stateless} {processed:?} {withdrawn:?}");
+            let case = format!("{stateless} {processed:?} {withdrawn:?} {heard}");
             assert_eq!(!c.shadow(), resumes, "{case}");
             // Nor does it resume there once the peer stops.
             assert!(!c.named_from(at), "{case}");
