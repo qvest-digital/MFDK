@@ -1815,8 +1815,9 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    // c times 100 like TIMING, so a naming is known committed before its
-    // apply deadline also when a runner stalls the leader.
+    // The leader cuts this to a tick above the least lead of the timing in
+    // force, or to the lead cap: a command that every engine of a loaded
+    // host is to know in time asks for a later apply point.
     let lead_min = 100 * COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
@@ -3959,11 +3960,15 @@ fn check_view_cursor(restamp: bool) {
     let (at, applied) = leading(&replicas, || {
         committing(&mut fences, &mut tick);
         let api = replicas[0].api.unwrap();
-        // Keep the first deadline ahead of the live leader while the
-        // test drives the reducers through both boundaries.
+        // Two seconds ahead of its apply deadline, w + 2g before its apply
+        // point. The least lead leaves the commit a few ms: on a loaded host
+        // one engine can commit it late, and it diverges once the leader
+        // decides that the command stands. A restamped one stays ahead of
+        // the live leader while the test drives the reducers through both
+        // boundaries.
         let soon = json!({"args": {"to": 5}, "activation": {
             "mode": "activate_scheduled_relative",
-            "requested_time": if restamp { "60:0" } else { "1:0" }
+            "requested_time": if restamp { "60:0" } else { "6:0" }
         }})
         .to_string();
         let deadline = Instant::now() + STUCK;
@@ -4326,7 +4331,11 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         leading(&replicas, || {
             committing(&mut fences, &mut tick);
             let api = replicas[0].api.unwrap();
-            let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "1:0"}}"#;
+            // Two seconds ahead of its apply deadline, w + 2g before its apply
+            // point. The least lead leaves the commit a few ms: on a loaded
+            // host one engine can commit it late, and it diverges once the
+            // leader decides that the command stands.
+            let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "6:0"}}"#;
             let deadline = Instant::now() + STUCK;
             let record = loop {
                 let (status, body) = match &mut over {
