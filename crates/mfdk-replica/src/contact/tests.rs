@@ -2310,6 +2310,42 @@ fn input_records_travel_in_reports() {
     assert_eq!(cs[0].input_records(0), [(2, record)]);
 }
 
+// A report carries one port's record, each port's in turn. A voter holds a
+// peer's newest of each port it has itself, for two seconds past the last
+// one that arrived.
+#[test]
+fn port_records_travel_one_a_report_and_expire() {
+    let mut cs = mesh(2);
+    let record = |port, count| PortRecord {
+        port,
+        counts: [count, 0, 0],
+        ..PortRecord::default()
+    };
+    cs[0].set_ports(vec![record(7, 0), record(8, 0)]);
+    cs[1].set_ports(vec![record(7, 1), record(8, 2), record(9, 3)]);
+    let held = |cs: &[Contact], now| {
+        let mut held = cs[0].port_records(now);
+        held.sort_by_key(|(_, r)| r.port);
+        held
+    };
+    round(&mut cs, 0, &[]);
+    assert!(held(&cs, 0).len() < 2);
+    for i in 1..3 {
+        round(&mut cs, i * PERIOD, &[]);
+    }
+    assert_eq!(
+        held(&cs, 2 * PERIOD),
+        [(2, record(7, 1)), (2, record(8, 2))]
+    );
+    cs[1].set_ports(vec![record(7, 4), record(8, 5), record(9, 6)]);
+    for i in 3..6 {
+        round(&mut cs, i * PERIOD, &[]);
+    }
+    let now = 5 * PERIOD;
+    assert_eq!(held(&cs, now), [(2, record(7, 4)), (2, record(8, 5))]);
+    assert_eq!(held(&cs, now + PORT_HELD), []);
+}
+
 /// `rtt` round trips from 1 to a peer of `role`, and as many periods of
 /// jitter.
 fn measured(role: Role, rtt: u64) -> Contact {

@@ -1017,7 +1017,7 @@
       "name": "mfdk_nmos_monitor_status",
       "type": "gauge",
       "unit": "",
-      "help": "The status this process's BCP-008 monitor of the port reports in each domain: 0 inactive or not used, 1 healthy, 2 partially healthy, 3 unhealthy. Exported with IS-12 on",
+      "help": "The status this process's BCP-008 monitor of the port reports in each domain, in a set merged over its engines: 0 inactive or not used, 1 healthy, 2 partially healthy, 3 unhealthy. Exported with IS-12 on",
       "labels": {
         "port": "port",
         "domain": ["overall", "link", "connection", "transmission", "external_synchronization", "stream", "essence"]

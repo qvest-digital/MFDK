@@ -952,10 +952,11 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         .iter()
         .find(|m| m["classId"] == json!([1, 2, 2, 2]));
     let oid = monitor.unwrap()["oid"].as_u64().unwrap();
-    // Every engine judges its own writes and clock. The clock's status is
-    // set by a judgement, and past the reporting delay only the lane's
-    // reports keep the transmission from "nothing committed": healthy, or
-    // on a host that stalls the failed commit of a tick withheld.
+    // Every engine reports the set. The clock's status is set by a
+    // judgement, all links are up only once each engine hears the others'
+    // records, and past the reporting delay only the lanes' reports keep the
+    // transmission from "nothing committed": healthy, or on a host that
+    // stalls the failed commit of a tick withheld.
     let judged = |k: usize| {
         let mut ws = ncp(&nmos(k));
         [(3, 1), (4, 1), (4, 4), (4, 5), (4, 7), (4, 11)].map(|(level, index)| {
@@ -994,8 +995,10 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     for k in 0..3 {
         within(10, "a sender that commits", || reported(k));
     }
-    // Every failed commit a monitor counts is a tick its engine withheld,
+    // Every failed commit the monitors count is a tick an engine withheld,
     // no write failed, and most ticks were committed.
+    let mut withheld_by_all = 0.0;
+    let mut failed_in_set = 0.0f64;
     for (k, addr) in run.said.iter().filter_map(ops).enumerate() {
         let counters = call(&mut ncp(&nmos(k)), oid, (4, 1), json!({}))["value"].clone();
         let errors = counters.as_array().unwrap().iter();
@@ -1006,11 +1009,16 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         assert_eq!(statuses.count(), 5, "engine {k}");
         let sum = |series| total(&addr, series);
         assert_eq!(sum("mfdk_output_write_failures_total{"), 0.0, "engine {k}");
-        assert!(failed <= sum(withheld), "engine {k}: {failed}");
+        withheld_by_all += sum(withheld);
+        failed_in_set = failed_in_set.max(failed);
         // An engine started again counts from 0.
         let (w, t) = (formed.iter().find(|f| f.2 == addr)).map_or((0.0, 0.0), |f| (f.0, f.1));
         let (withheld, ticks) = (sum(withheld) - w, sum(ticks) - t);
         assert!(withheld < ticks / 2.0, "engine {k}: {withheld} of {ticks}");
+    }
+    // The set's counters keep what an engine counted before it restarted.
+    if run.exits.is_empty() {
+        assert!(failed_in_set <= withheld_by_all, "{failed_in_set}");
     }
     let counters = call(&mut a, oid, (4, 1), json!({}))["value"].clone();
     assert_eq!(counters.as_array().unwrap().len(), 3, "{counters}");

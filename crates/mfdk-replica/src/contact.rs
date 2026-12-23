@@ -18,8 +18,8 @@ use crate::decide::Seen;
 use crate::depart::{Class, Departing, Departure};
 use crate::observe::{Requirement, required_margin};
 use crate::report::{
-    Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Names, Own, RUNS, Report, Role,
-    Run, SLACK, Silent, Slack, Standing, UNITS, UnitRecord,
+    Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Names, Own, PortRecord, RUNS,
+    Report, Role, Run, SLACK, Silent, Slack, Standing, UNITS, UnitRecord,
 };
 use crate::store::Change;
 use crate::withhold::{Branch, Unit};
@@ -31,6 +31,10 @@ pub const PERIOD: u64 = 2_000_000;
 /// The least w any voter's measurements require
 /// ([`Contact::required_w`]), in ns: two periods and 2 ms.
 pub const LEAST_WINDOW: u64 = 2 * PERIOD + 2_000_000;
+
+/// How long a peer's record of an NMOS port counts after it arrived, ns.
+/// A restart shorter than this is no engine lost to a monitor.
+pub const PORT_HELD: u64 = 2_000_000_000;
 
 /// Reports whose send time stays known for echoes: 2 s of periods.
 const SENT: usize = 1024;
@@ -256,6 +260,9 @@ struct Peer {
     /// The newest changes of timing the peer reported it follows, by their
     /// key in [`Contact::timings`], and when it first did.
     timed: Fixed<((u64, u64), u64), TIMED>,
+    /// Its newest record of each NMOS port this voter has too, and when it
+    /// arrived.
+    ports: Vec<(u64, PortRecord)>,
 }
 
 impl Peer {
@@ -503,6 +510,10 @@ pub struct Contact {
     shadow: bool,
     /// This voter's view of each input, for its reports.
     inputs: Fixed<InputRecord, INPUTS>,
+    /// This voter's record of each of its NMOS ports, and the one its next
+    /// report carries.
+    ports: Vec<PortRecord>,
+    port_turn: usize,
     /// How late each of this voter's inputs became readable after its
     /// tick, by input.
     arrivals: Vec<(u16, Window)>,
@@ -624,6 +635,8 @@ impl Contact {
             awaited: Fixed::new(),
             shadow: false,
             inputs: Fixed::new(),
+            ports: Vec::new(),
+            port_turn: 0,
             arrivals: Vec::with_capacity(INPUTS),
             reading: None,
             unsure: false,
@@ -1831,6 +1844,28 @@ impl Contact {
         self.inputs = inputs.iter().take(INPUTS).copied().collect();
     }
 
+    /// Sets this voter's record of every NMOS port it has. Each report
+    /// carries one, each port's in turn.
+    pub fn set_ports(&mut self, records: std::vec::Vec<PortRecord>) {
+        for p in &mut self.peers {
+            p.ports.reserve(records.len().saturating_sub(p.ports.len()));
+        }
+        self.ports = records;
+    }
+
+    /// The records of this voter's NMOS ports that the other engines
+    /// reported within the last [`PORT_HELD`], by voter.
+    pub fn port_records(&self, now: u64) -> std::vec::Vec<(NodeId, PortRecord)> {
+        let of = |p: &Peer| {
+            let fresh = |(at, _): &&(u64, PortRecord)| now.saturating_sub(*at) < PORT_HELD;
+            let held = p.ports.iter().filter(fresh);
+            let id = p.id;
+            held.map(move |(_, r)| (id, r.clone()))
+                .collect::<std::vec::Vec<_>>()
+        };
+        self.peers.iter().flat_map(of).collect()
+    }
+
     /// The timing requirement of each engine counted at `now`, by voter;
     /// a witness requires none.
     pub fn requirements(&self, now: u64) -> std::vec::Vec<(NodeId, Requirement)> {
@@ -2647,6 +2682,8 @@ impl Contact {
         }
         let sent = report.echo.and_then(|e| self.sent(&e));
         let stepped_seq = self.stepped_seq;
+        let ours =
+            (report.port.as_ref()).is_some_and(|n| self.ports.iter().any(|r| r.port == n.port));
         let Some(peer) = self.peer_mut(report.from) else {
             return;
         };
@@ -2706,6 +2743,16 @@ impl Contact {
             peer.heard_through = peer.heard_through.max(report.sent_at);
         }
         peer.last = Some(report.clone());
+        if let Some(new) = &report.port {
+            let at = peer.ports.iter().position(|(_, r)| r.port == new.port);
+            match at {
+                Some(i) => peer.ports[i] = (received_at, new.clone()),
+                None if ours && peer.ports.len() < peer.ports.capacity() => {
+                    peer.ports.push((received_at, new.clone()))
+                }
+                None => {}
+            }
+        }
         self.note_timed(report, received_at);
         let through = report.committed.map_or(0, |c| c.index);
         // One that departs again names no `Departure` committed: the process
@@ -2798,6 +2845,7 @@ impl Contact {
                     exchanges: Fixed::new(),
                     stepped_at: None,
                     timed: Fixed::new(),
+                    ports: Vec::with_capacity(self.ports.len()),
                 });
                 self.peers.len() - 1
             }
@@ -4313,6 +4361,8 @@ impl Contact {
         runs(&mut self.ticks, &mut out.status);
         out.units.clone_from(&self.units);
         out.inputs.clone_from(&self.inputs);
+        self.port_turn = (self.port_turn + 1) % self.ports.len().max(1);
+        out.port = self.ports.get(self.port_turn).cloned();
         out.silent.clear();
         out.heard.clear();
         let told_floor = self.told_floor().filter(|_| self.own.clock_verified);

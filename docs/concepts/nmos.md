@@ -389,7 +389,7 @@ Each monitor touches its IS-04 Receiver or Sender. The class manager
 answers from the MS-05-02 and monitoring feature set models embedded
 at build time. The device manager names the function as manufacturer
 and product, its compute version as revision. The monitors report what
-the engine [observes of its ports](#status-monitors).
+the engines [observe of their ports](#status-monitors).
 
 Workers are declared with `d.nmos_worker("<role>")`, or
 `mfdk_d_nmos_worker` in C, which needs IS-04 and IS-12, and appear in
@@ -408,7 +408,7 @@ IS-12 and cannot load the library refuses the start, exit 78.
 
 | status | reports |
 |---|---|
-| `linkStatus` | whether the MXL domain's directory is there, also of an inactive port |
+| `linkStatus` | whether the MXL domain's directory is there, also of an inactive port; in a set, whether each engine is and reaches it |
 | `connectionStatus` of a receiver | whether its flow delivers, and units that were missing, lost or late |
 | `transmissionStatus` of a sender | whether its ticks are committed. A withheld tick and a failed write are errors: a withheld one reads `1 failed commit: 1 write_error`, or `flow flow_error` where it was the last before the judgement |
 | `externalSynchronizationStatus` | in a set, whether the engine's clock is verified; not used by a singleton. `synchronizationSourceId` is null in a set, whose source the engine does not know, and `internal` on a singleton |
@@ -439,16 +439,55 @@ counters, transitions and messages over, unless a controller set
 `autoResetCountersAndMessages` to false; one that switches it off leaves
 them. A restarted engine takes the activation in force from the log.
 
-Each engine exports the statuses of its monitors as
+Each engine exports the statuses it reports as
 [`mfdk_nmos_monitor_status`](../reference/observability.md#metrics).
 
-The statuses, messages, transitions and counters are each engine's own
-and start over with its process. In a set a session reads those of the
-engine it reached: two engines can answer differently, and an engine that
-withholds its ticks reports its senders unhealthy while its peers write
-them. A counter reset, the reporting delay and
-`autoResetCountersAndMessages` go through the log and hold on every
-engine.
+#### In a set
+
+The Node names one engine, the registrar, and a controller's session moves
+with it. Every engine reports the statuses of the set, not its own:
+
+```text
+each engine: judges its own port once a second
+      |  level, cause and counts, in the contact reports
+      v
+every engine: merges the engines' records half a second later
+      |
+      +-> statuses, messages: alike on each
+      +-> transitions, counters: one engine counts, the others adopt
+```
+
+The engines cover for each other as redundant interfaces do. Each status
+is healthy while every engine's is, partially healthy while at least one
+engine's is, and otherwise that of the best engine. The message names the
+engines at fault.
+
+| state of the set | `connectionStatus`, `transmissionStatus` | `linkStatus` | message |
+|---|---|---|---|
+| one engine without input | partially healthy | all up | `engine 1: ` and what its library says |
+| every engine without input | unhealthy | all up | each engine's |
+| one engine down, or restarting for longer than 2 s | what the others report | some down | `engine 1: does not report` |
+| a roll | what the engines that run report | some down for each engine away, then all up after `statusReportingDelay` | as above |
+| another engine leads | no change | no change | no change |
+
+Expected are the engines that vote; the witness has no ports and counts
+in nothing. An engine within its reporting delay after its start or an
+activation does not count towards a status yet. An engine cut off from
+the others reports what it can tell: itself, and the others' links down.
+
+- Counters are the sum over the engines: a unit that three engines miss
+  counts three times, one that another engine had still counts once.
+- One engine counts, the one of the lowest replica id past its reporting
+  delay. The others take over its totals ten times a second, so a
+  controller that moves to another engine, or to one just restarted,
+  reads on from the same values. What was counted in the last moments
+  before an engine is lost can be missing.
+- The totals are in memory: they start over when every engine stops at
+  once.
+- A counter reset and an activation start the totals over on every engine.
+- The merge knows no single unit. Engines that all miss some unit in the
+  same second read unhealthy, also where each missed another one and the
+  set has them all.
 
 ### IS-12 writes
 

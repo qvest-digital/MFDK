@@ -2474,6 +2474,7 @@ where
             let mut verified = true;
             let mut applying = false;
             let mut voters = Vec::new();
+            let mut engines = Vec::new();
             let mut configuration = Value::Null;
             if let Some((r, _)) = &replica {
                 r.read_inputs(read_inputs);
@@ -2490,6 +2491,10 @@ where
                 let m = r.raft.metrics().borrow().clone();
                 let config = m.membership_config.membership();
                 voters = config.voter_ids().collect::<Vec<_>>();
+                engines = (config.nodes())
+                    .filter(|(id, n)| n.slot != mfdk_replica::witness::SLOT && voters.contains(id))
+                    .map(|(id, n)| (*id, n.slot.clone()))
+                    .collect();
                 let halves = config
                     .get_joint_config()
                     .iter()
@@ -2530,6 +2535,14 @@ where
             clock_verified = replica.as_ref().map(|_| verified);
             if let Some(m) = &monitors {
                 m.turn(schedule.tick_ns(), now, clock_verified);
+                if let Some((r, _)) = &replica {
+                    m.share(now, &engines, |own| {
+                        r.exchange.with(|c, at| {
+                            c.set_ports(own);
+                            (c.me(), c.port_records(at))
+                        })
+                    });
+                }
             }
             let clock = ClockStatus::read(&math).ok();
             obs.sample(obs::Sample {

@@ -83,6 +83,7 @@ round trip and not of the period lateness.
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
 | `unresolved` | log indices of the entries sender holds unresolved: at most 64 |
 | `standing` | what the restart rules read of the sender: its incarnation's start, group epoch, vote while it may vote by rule 4, whether its pod held a group epoch, whether it leads within its quorum and over a voter majority of the instance, and whether it is its group's Raft leader ([Replication](replication.md#restart-empty)) |
+| `port` | the sender's newest record of one NMOS port, each port's in turn: what its [status monitor](nmos.md#in-a-set) judged, its counts and the set's totals as it holds them |
 
 Every field has a fixed capacity. A report is at most 13 KiB: the
 frame header of the log's channels, length and group epoch
