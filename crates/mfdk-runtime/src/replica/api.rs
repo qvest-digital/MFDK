@@ -10,6 +10,8 @@
 //!        refused, locked, a duplicate -> its answer
 //!   -> scheduled, or asked to answer at once: the record (202)
 //!   -> otherwise the reducer's result: the record (200 or 422)
+//!   -> applied, asked to wait for the output: once its flow holds the
+//!      tick (200), or 2 s later without it (202)
 //! ```
 //!
 //! A record is kept by the replica that received its command, for the
@@ -1179,6 +1181,25 @@ impl<R: Route> Backend for Served<R> {
         }
         let followed = self.follow(id, |r| r.fate.is_some()).await;
         Ok(followed.map_or(record, |(r, _)| to_record(id, &r)))
+    }
+
+    /// Follows the command of `record` until it was refused, or the
+    /// outputs' flows hold a tick at or after its apply point.
+    async fn observed(&self, record: Record) -> (Record, bool) {
+        let on_air = self.commands.on_air();
+        let _waiting = on_air.wait();
+        let done = |r: &CommandRecord| match r.fate {
+            None => false,
+            Some(Fate::Refused(_)) => true,
+            Some(_) => on_air.through() >= r.apply_at,
+        };
+        match self.follow(record.id, done).await {
+            Some((r, done)) => {
+                let applied = !matches!(r.fate, Some(Fate::Refused(_)));
+                (to_record(record.id, &r), done && applied)
+            }
+            None => (record, false),
+        }
     }
 
     /// Takes a cancel of `target` to the log and waits for it to take

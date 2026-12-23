@@ -13,6 +13,8 @@
 //!   -> preempt with that role       403 forbidden
 //!   -> Backend::submit -> record    202 scheduled, 200 applied or unchanged,
 //!                                   422 refused_at_apply or expired
+//!   -> wait=observed, not scheduled: Backend::observed
+//!                                   200 on air, 202 not yet
 //!                    -> problem     its status
 //! ```
 //!
@@ -249,6 +251,13 @@ pub trait Backend: Send + Sync + 'static {
         request: Request,
         respond_async: bool,
     ) -> impl Future<Output = Result<Record, Problem>> + Send;
+
+    /// Follows the command of `record` until the output flow consumers
+    /// read holds the tick that carries its effect: its record then, and
+    /// `true`. `false` for one that was refused, or is still not on air
+    /// 2 s later. Not called for one that is still scheduled, so a wait
+    /// never lasts until an instant its sender chose.
+    fn observed(&self, record: Record) -> impl Future<Output = (Record, bool)> + Send;
 
     /// Cancels command `id`, sent by `principal` under the idempotency
     /// key `key`, and answers with the target's record.
@@ -680,6 +689,7 @@ impl Api {
         audit: &mut Option<Audit>,
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
+        let wait = param(req.uri().query().unwrap_or_default(), "wait");
         let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
             None => None,
             Some(Ok(k)) if !k.is_empty() && k.len() <= MAX_KEY => Some(k.to_owned()),
@@ -722,6 +732,11 @@ impl Api {
             self.counted.refused(target, p);
             problem(p)
         };
+        let observe = match wait.as_ref().map(Option::as_deref) {
+            Ok(None) => false,
+            Ok(Some("observed")) => true,
+            _ => return problem(&malformed("wait")),
+        };
         let respond_async = req
             .headers()
             .get_all("prefer")
@@ -750,9 +765,21 @@ impl Api {
             Ok(record) => record,
             Err(p) => return problem(&p),
         };
+        let (record, observed) = match observe {
+            true if record.status == Status::Scheduled => (record, Some(false)),
+            true => {
+                let (record, observed) = backend.observed(record).await;
+                (record, Some(observed))
+            }
+            false => (record, None),
+        };
+        let mut body = record.json();
+        if let Some(observed) = observed {
+            body["observed"] = json!(observed);
+        }
         // It was taken, so what became of it is counted where it applies.
         let refused = |code| {
-            let mut p = Problem::new(code).with("record", record.json());
+            let mut p = Problem::new(code).with("record", body.clone());
             if let Some(reason) = &record.reason {
                 p = p.detail(reason.clone());
             }
@@ -760,11 +787,12 @@ impl Api {
         };
         let status = match record.status {
             Status::Scheduled => 202,
+            Status::Applied | Status::Unchanged if observed == Some(false) => 202,
             Status::Failed => return refused("refused_at_apply"),
             Status::Expired => return refused("expired"),
             _ => 200,
         };
-        let mut response = json_response(status, &record.json());
+        let mut response = json_response(status, &body);
         let location = format!("/api/v1/commands/{}", id_string(record.id));
         if let Ok(location) = header::HeaderValue::from_str(&location) {
             response.headers_mut().insert(header::LOCATION, location);

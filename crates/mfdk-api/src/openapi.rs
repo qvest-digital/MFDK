@@ -167,7 +167,10 @@ pub(crate) fn closed(properties: Value) -> Value {
 fn command(name: &str, entry: &Value, schema: Value) -> Value {
     let mut responses = Map::new();
     responses.insert("200".into(), record_response("Applied or unchanged"));
-    responses.insert("202".into(), record_response("Scheduled"));
+    responses.insert(
+        "202".into(),
+        record_response("Scheduled, or not on air yet"),
+    );
     responses.extend(problems(&[
         "malformed",
         "unauthenticated",
@@ -192,6 +195,7 @@ fn command(name: &str, entry: &Value, schema: Value) -> Value {
         "parameters": [
             {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 256}},
             {"name": "Prefer", "in": "header", "schema": {"const": "respond-async"}},
+            {"name": "wait", "in": "query", "schema": {"const": "observed"}},
         ],
         "requestBody": {
             "required": true,
@@ -347,6 +351,7 @@ pub fn document(
                     "idem": {"type": "string"},
                     "revision": {"type": "integer"},
                     "cancellable_until": {"type": "string", "pattern": TIME_PATTERN},
+                    "observed": {"type": "boolean"},
                 },
                 "required": ["id", "name", "status", "activation"],
             },

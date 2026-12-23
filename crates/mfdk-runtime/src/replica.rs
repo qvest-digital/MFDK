@@ -96,6 +96,7 @@ mod view;
 
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
+use crate::on_air::OnAir;
 use crate::start;
 use crate::verifier::Shadow;
 
@@ -183,7 +184,7 @@ pub use mfdk_describe::timing::guard;
 /// committed entries to them, and the reducer thread, which takes them
 /// out as their apply points pass.
 #[derive(Clone)]
-pub struct Live(Arc<Mutex<Commands>>, Arc<Mutex<Fingerprints>>);
+pub struct Live(Arc<Mutex<Commands>>, Arc<Mutex<Fingerprints>>, Arc<OnAir>);
 
 // Only ticks that applied commands take space. An older unit outside
 // the retained range has no reliable fingerprint and is skipped.
@@ -212,7 +213,11 @@ impl Fingerprints {
 
 impl Live {
     pub(crate) fn new(commands: Commands) -> Live {
-        Live(Arc::new(Mutex::new(commands)), Arc::default())
+        Live(
+            Arc::new(Mutex::new(commands)),
+            Arc::default(),
+            Arc::default(),
+        )
     }
 
     pub(crate) fn remember(&self, tick: u64, digest: u64) {
@@ -250,6 +255,11 @@ impl Live {
 
     pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How far the outputs are on air, for the requests that wait for it.
+    pub fn on_air(&self) -> &OnAir {
+        &self.2
     }
 
     /// The timeline itself, which the reducer locks only to take commands

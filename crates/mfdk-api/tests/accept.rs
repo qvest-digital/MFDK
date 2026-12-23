@@ -22,6 +22,9 @@ impl Backend for Clock {
     async fn submit(&self, _: Request, _: bool) -> Result<Record, Problem> {
         unreachable!()
     }
+    async fn observed(&self, _: Record) -> (Record, bool) {
+        unreachable!()
+    }
     async fn cancel(
         &self,
         _: CommandId,

@@ -69,6 +69,9 @@
           "name": {
             "type": "string"
           },
+          "observed": {
+            "type": "boolean"
+          },
           "reason": {
             "type": "string"
           },
@@ -483,6 +486,13 @@
             "schema": {
               "const": "respond-async"
             }
+          },
+          {
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "const": "observed"
+            }
           }
         ],
         "requestBody": {
@@ -570,7 +580,7 @@
                 }
               }
             },
-            "description": "Scheduled"
+            "description": "Scheduled, or not on air yet"
           },
           "400": {
             "content": {
@@ -832,6 +842,13 @@
             "schema": {
               "const": "respond-async"
             }
+          },
+          {
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "const": "observed"
+            }
           }
         ],
         "requestBody": {
@@ -919,7 +936,7 @@
                 }
               }
             },
-            "description": "Scheduled"
+            "description": "Scheduled, or not on air yet"
           },
           "400": {
             "content": {
@@ -1179,6 +1196,13 @@
             "schema": {
               "const": "respond-async"
             }
+          },
+          {
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "const": "observed"
+            }
           }
         ],
         "requestBody": {
@@ -1257,7 +1281,7 @@
                 }
               }
             },
-            "description": "Scheduled"
+            "description": "Scheduled, or not on air yet"
           },
           "400": {
             "content": {

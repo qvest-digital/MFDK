@@ -1063,6 +1063,9 @@
           "name": {
             "type": "string"
           },
+          "observed": {
+            "type": "boolean"
+          },
           "reason": {
             "type": "string"
           },

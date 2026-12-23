@@ -101,6 +101,9 @@ impl Backend for Engine {
             cancellable_until: None,
         })
     }
+    async fn observed(&self, _: Record) -> (Record, bool) {
+        unreachable!()
+    }
     async fn cancel(
         &self,
         _: CommandId,

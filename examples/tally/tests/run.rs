@@ -53,7 +53,10 @@ fn page(addr: &str) {
     );
 }
 
-fn map_cue(addr: &str) {
+/// Maps cue 7 to tally 3 and waits for the output flow consumers read:
+/// whether that flow carries it, and the TAI instant it applied at. Each
+/// call sends the same command.
+fn map_cue(addr: &str) -> (bool, u64) {
     let deadline = Instant::now() + LIMIT;
     let body = r#"{"args":{"cue":7,"tally":3}}"#;
     loop {
@@ -61,7 +64,7 @@ fn map_cue(addr: &str) {
         stream.set_read_timeout(Some(LIMIT)).unwrap();
         write!(
             stream,
-            "POST /api/v1/commands/map_cue HTTP/1.1\r\n\
+            "POST /api/v1/commands/map_cue?wait=observed HTTP/1.1\r\n\
              host: api\r\nconnection: close\r\nidempotency-key: map7\r\n\
              content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
             body.len()
@@ -70,7 +73,19 @@ fn map_cue(addr: &str) {
         let mut reply = String::new();
         stream.read_to_string(&mut reply).unwrap();
         match reply.split_whitespace().nth(1) {
-            Some("200" | "202") => return,
+            Some(status @ ("200" | "202")) => {
+                let (_, record) = reply.split_once("\r\n\r\n").unwrap();
+                let record: serde_json::Value = serde_json::from_str(record).unwrap();
+                if record["status"] == "scheduled" && Instant::now() < deadline {
+                    continue;
+                }
+                assert_eq!(record["status"], "applied", "{record}");
+                assert_eq!(record["observed"], status == "200", "{record}");
+                let at = record["activation"]["activation_time"].as_str().unwrap();
+                let (s, ns) = at.split_once(':').unwrap();
+                let at = s.parse::<u64>().unwrap() * 1_000_000_000 + ns.parse::<u64>().unwrap();
+                return (status == "200", at);
+            }
             Some("409" | "503") if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(50))
             }
@@ -160,6 +175,42 @@ fn source(path: &Path, ready: Sender<()>, stop: Receiver<()>) {
     }
 }
 
+/// Writes the flow consumers read in the domain at `path` as a merge of
+/// the set would, from engine 0's member flow, until `stop` closes.
+fn merge(path: &Path, stop: Receiver<()>) {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&lib, path).unwrap();
+    let member = domain
+        .reader(&member_flow_id(FLOW, 0), Format::Data, rate())
+        .unwrap();
+    let mut writer = domain
+        .grain_writer(&FlowDef {
+            id: FLOW.into(),
+            label: "merged".into(),
+            group_hint: "merged:tally".into(),
+            lateness: None,
+            its_shift: Vec::new(),
+            rate: rate(),
+            essence: Essence::Data { max_bytes: 4096 },
+        })
+        .unwrap();
+    let mut done = member.head().unwrap();
+    while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(2)) {
+        for index in done + 1..=member.head().unwrap() {
+            let mut grain = writer.open(index).unwrap();
+            match member.grain(index) {
+                Ok(from) => {
+                    grain.payload()[..from.payload.len()].copy_from_slice(from.payload);
+                    grain.commit().unwrap();
+                }
+                Err(_) => grain.commit_invalid().unwrap(),
+            }
+            done = index;
+        }
+    }
+}
+
 fn io() -> String {
     serde_json::json!([
         {"direction":"Input","port":"cues","type":"MxlFlow","id":SOURCE},
@@ -168,7 +219,8 @@ fn io() -> String {
     .to_string()
 }
 
-// A singleton starts on a path of its own, which serves the UI too.
+// A singleton starts on a path of its own, which serves the UI too, and
+// answers a command that waits for the output once its flow holds the tick.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_singleton_serves_its_page() {
@@ -197,6 +249,13 @@ fn a_singleton_serves_its_page() {
             thread::sleep(Duration::from_millis(20));
         }
         page(&addr);
+        let (observed, at) = map_cue(&addr);
+        assert!(observed);
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&lib, &b.dir.join("mxl")).unwrap();
+        let out = domain.reader(FLOW, Format::Data, rate()).unwrap();
+        assert!(out.head().unwrap() >= Mxl::new(&lib).index_at(rate(), at));
     });
 }
 
@@ -244,7 +303,15 @@ fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
         let (engines, _) = set.start();
         let before = agree(&dir, 0, false);
         page(&addr);
-        map_cue(&addr);
+        // The engines read the merged flow, not their member flows, which
+        // carry the command before the merged one is there.
+        let (observed, _) = map_cue(&addr);
+        assert!(!observed, "answered from the engine's own commits");
+        let (merging, rx) = mpsc::channel();
+        scope.spawn(move || merge(path, rx));
+        let (observed, _) = map_cue(&addr);
+        assert!(observed);
+        drop(merging);
         agree(&dir, before + 1, true);
         // A fresh voter can reduce past the map command while it is
         // unresolved. If the command then stands, that voter must resync.

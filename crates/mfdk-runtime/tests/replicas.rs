@@ -3712,6 +3712,64 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
     }
 }
 
+// A command sent to a follower that waits for the output is answered once
+// the flow consumers read holds its tick at the follower, whichever
+// replica committed it; without that, as while every tick is withheld, it
+// is answered 202, applied. With no majority it is refused 503 and does
+// not wait.
+#[test]
+fn a_replica_answers_a_waiting_command_once_its_merged_flow_holds_it() {
+    let set = Set::new(3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    let body = r#"{"args": {"to": 3}}"#;
+    let path = "/api/v1/commands/set?wait=observed";
+    let at = leading(&replicas, || {
+        committing(&mut fences, &mut tick);
+        let at = (leader(&replicas) + 1) % 3;
+        let follower = &replicas[at];
+        let (api, air) = (follower.api.unwrap(), follower.commands.on_air());
+        // Sends the command, commits and reduces ticks until it is
+        // answered, and puts the ticks up to now on air if `merged`.
+        let mut send = |key: &'static str, merged: bool| {
+            let sent = std::thread::spawn(move || keyed(api, "POST", path, body, Some(key)));
+            while !sent.is_finished() {
+                committing(&mut fences, &mut tick);
+                for r in &replicas {
+                    reduce_to_now(r, |_| Vec::new());
+                }
+                if merged {
+                    air.reached(tai_now());
+                }
+            }
+            sent.join().unwrap()
+        };
+        let (status, record) = settled(|| send("w1", true), || ());
+        assert_eq!(
+            (status, &record["observed"]),
+            (200, &json!(true)),
+            "{record}"
+        );
+        let (status, record) = settled(|| send("w2", false), || ());
+        assert_eq!(
+            (status, &record["observed"]),
+            (202, &json!(false)),
+            "{record}"
+        );
+        assert_ne!(record["status"], "scheduled", "{record}");
+        at
+    });
+    let follower = replicas.swap_remove(at);
+    for r in replicas {
+        r.stop();
+    }
+    let (status, problem) = keyed(follower.api.unwrap(), "POST", path, body, Some("w3"));
+    assert_eq!((status, &problem["code"]), (503, &json!("not_applied")));
+    follower.stop();
+}
+
 // A connection staged through one replica is every replica's. A scheduled
 // activation answers 202 and locks the port everywhere until another
 // replica cancels it. An immediate one answers 200 once it applied, and

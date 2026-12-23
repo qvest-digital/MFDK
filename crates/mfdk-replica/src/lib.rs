@@ -11,7 +11,6 @@
 //! acknowledges.
 
 pub mod admission;
-pub mod answer;
 pub mod baseline;
 pub mod contact;
 pub mod decide;
