@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use mfdk_time::longest_window;
+
 use crate::NodeId;
 use crate::contact::{Contact, Timing};
 use crate::entry::{Body, Entry, Is12, Verdict, size};
@@ -88,9 +90,11 @@ impl From<Timing> for Requirement {
 /// The timing for w, g and M at tick period `tau`: D is `min(10 ms,
 /// tau - w)` for video and 10 ms for audio, and the lead cap is
 /// `max(50 ms, lead_min + tau)` in whole ticks and at least two, with
-/// `lead_min = c + w + 2g + M`. `None` on overflow or a zero `tau`.
+/// `lead_min = c + w + 2g + M`. `None` on overflow, a zero `tau` or a w past
+/// [`longest_window`]: the engines would first look at ticks past their
+/// commit bound, and withhold them.
 pub fn derive(r: Requirement, tau: u64, video: bool) -> Option<Timing> {
-    if tau == 0 {
+    if tau == 0 || r.w > longest_window(tau, !video) {
         return None;
     }
     let d = mfdk_time::hold(tau, r.w, !video);
@@ -114,14 +118,15 @@ pub fn derive(r: Requirement, tau: u64, video: bool) -> Option<Timing> {
 pub struct Observation {
     /// The timing to enter, when it changes.
     pub to: Option<Timing>,
-    /// The engine voters whose requirement fails the set's checks, or has
-    /// no timing at all: each cannot take part, and its requirement is
-    /// alarmed.
+    /// The engine voters whose requirement is alarmed: one that fails the
+    /// set's checks, or has no timing at all, which enters nothing, or one
+    /// of a w past [`longest_window`], which enters up to there.
     pub exceeds: Vec<NodeId>,
     /// The raise the requirements ask for moves the write lateness past
     /// the starting one plus the raise allowance: it enters up to there
     /// and the rest is refused (`margin_ceiling`). A floor from the
-    /// booking or the default alone enters up to there uncounted.
+    /// booking or the default alone enters up to there uncounted. True too
+    /// while an engine is listed in `exceeds`.
     pub capped: bool,
 }
 
@@ -241,6 +246,9 @@ impl Timings {
     /// the audio hold ring, the skew budget and `2g + J_w` within the
     /// merge tolerance.
     ///
+    /// A w past [`longest_window`] is taken as that one, and its engine
+    /// listed as exceeding: every tick keeps a hold it is decided in.
+    ///
     /// The requirements are taken in the order of what they add to the
     /// lead, least first, and each one the checks still allow on top of
     /// those taken counts. Every other engine is listed as exceeding: it
@@ -275,14 +283,21 @@ impl Timings {
         let mut counted = self.floor.max(m(floors.tagged));
         let mut target = counted.max(m(floors.untagged));
         let mut exceeds = Vec::new();
-        for (v, r) in engines {
+        let longest = longest_window(self.tau, !self.video);
+        for (v, asked) in engines {
+            let r = Requirement {
+                w: asked.w.min(longest),
+                ..asked
+            };
             let next = target.max(r);
             if derive(held.max(next)).is_some_and(|t| fits(&t)) {
                 target = next;
                 counted = counted.max(r);
-            } else {
-                exceeds.push(v);
+                if r == asked {
+                    continue;
+                }
             }
+            exceeds.push(v);
         }
         exceeds.sort_unstable();
         let (raised, capped) = self.within(held, held.max(target));
@@ -317,8 +332,8 @@ impl Timings {
         };
         Observation {
             to,
+            capped: counted || !exceeds.is_empty(),
             exceeds,
-            capped: counted,
         }
     }
 }
@@ -1332,7 +1347,7 @@ mod tests {
     // At the floor M + D + w is 4 + 10 + 8 = 22 ms, so the allowance lets
     // it reach 32 ms. A raise past that enters up to it, w first: the set
     // runs on at the capped values, never held. A w raise shrinks D, so
-    // with w at 18 ms (D 2 ms) M reaches 12 ms. Once capped nothing more
+    // with w at 17 ms (D 3 ms) M reaches 12 ms. Once capped nothing more
     // enters, and a requirement within the allowance enters whole.
     #[test]
     fn a_raise_past_the_allowance_enters_up_to_it() {
@@ -1352,14 +1367,14 @@ mod tests {
         assert!(m.capped);
         assert_eq!(m.to.map(|t| (t.m, t.w)), Some((14 * MS, 8 * MS)));
         let both = Requirement {
-            w: 18 * MS,
+            w: 17 * MS,
             m: 20 * MS,
             ..FLOOR
         };
         let wm = t.observe(Some(current), &late(both), Floors::default(), |_| true, 0);
         assert_eq!(
             wm.to.map(|t| (t.m, t.d, t.w)),
-            Some((12 * MS, 2 * MS, 18 * MS))
+            Some((12 * MS, 3 * MS, 17 * MS))
         );
         let at_cap = t.observe(wm.to, &late(both), Floors::default(), |_| true, 0);
         assert_eq!((at_cap.to, at_cap.capped), (None, true));
@@ -1417,6 +1432,40 @@ mod tests {
         let fast = derive(Requirement::default(), MS, false).unwrap();
         assert_eq!(fast.cap, 50 * MS);
         assert_eq!(derive(FLOOR, 0, true), None);
+    }
+
+    // A w that leaves a video tick less than the least hold enters up to the
+    // longest that leaves it, whether it was measured just above or past the
+    // tick, and its engine is alarmed. The allowance does not stop such a w
+    // where D + w is a whole tick from the start, as at 60 Hz and above.
+    #[test]
+    fn a_window_past_the_longest_enters_up_to_it() {
+        for tau in [40 * MS, 20 * MS, 16_683_333, 8_333_333] {
+            let floor = Requirement {
+                w: mfdk_time::starting_window(tau, false),
+                ..FLOOR
+            };
+            let current = derive(floor, tau, true).unwrap();
+            let longest = tau - mfdk_time::MIN_HOLD_NS;
+            let raise = |w| {
+                let mut t = Timings::new(floor, tau, true, 1, 50 * MS);
+                let high = [(1, floor), (2, Requirement { w, ..floor })];
+                let seen = t.observe(Some(current), &high, Floors::default(), |_| true, 0);
+                let in_force = seen.to.unwrap_or(current);
+                ((in_force.w, in_force.d), seen.exceeds, seen.capped)
+            };
+            let entered = (longest, mfdk_time::MIN_HOLD_NS);
+            assert_eq!(raise(longest), (entered, vec![], false));
+            for w in [longest + 1, tau - 1, tau, tau + 4 * MS] {
+                assert_eq!(raise(w), (entered, vec![2], true));
+            }
+            let past = Requirement {
+                w: longest + 1,
+                ..floor
+            };
+            assert_eq!(derive(past, tau, true), None);
+            assert_eq!(derive(past, tau, false).unwrap().d, 10 * MS);
+        }
     }
 
     #[test]
@@ -1653,7 +1702,7 @@ mod tests {
         let refused = Observation {
             to: None,
             exceeds: vec![2],
-            capped: false,
+            capped: true,
         };
         assert_eq!(
             t.observe(Some(current), &high, Floors::default(), fits, 0),
@@ -1679,7 +1728,7 @@ mod tests {
     fn an_engine_past_the_checks_costs_only_its_own_slot() {
         let mut t = Timings::new(FLOOR, TAU, true, 1, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
-        let fits = |t: &Timing| t.w <= 20 * MS;
+        let fits = |t: &Timing| t.w <= 16 * MS;
         let required = [
             (
                 3,

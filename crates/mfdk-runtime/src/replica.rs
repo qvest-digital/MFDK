@@ -53,7 +53,7 @@ use mfdk_mxl::flow::{lateness, ordered_merge};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
 use mfdk_replica::baseline::{PAGE, Splice};
-use mfdk_replica::contact::{Contact, Tick, Timing};
+use mfdk_replica::contact::{Contact, LEAST_WINDOW, Tick, Timing};
 use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
@@ -84,7 +84,7 @@ use mfdk_rt::halt::{HaltView, Halts};
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec, continuous_rate};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::Schedule;
-use mfdk_time::{IndexMath, Rate};
+use mfdk_time::{IndexMath, Rate, starting_window};
 use openraft::{EntryPayload, LogId, RaftLogReader, RaftMetrics, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -109,8 +109,6 @@ pub const REMEDY: (Duration, Duration) = (
 );
 const MS: u64 = 1_000_000;
 
-/// The contact window w a set starts with, before measurements raise it.
-pub const W_NS: u64 = 8 * MS;
 /// The clock guard g a descriptor declares by default.
 pub const G_NS: u64 = mfdk_describe::timing::GUARD_NS;
 /// How often the leader takes its turn, and the longest a turn waits on
@@ -125,12 +123,13 @@ const SKEW: u64 = 40 * MS;
 /// fence and its decider.
 const IN_FLIGHT: usize = 64;
 
-/// The timing a set starts with: w from the table, g from the descriptor,
-/// the margin `m`, at tick period `tau`. It is the first timing entry the
-/// leader enters, and what the contact core and the schedule hold before.
+/// The timing a set starts with: w from [`starting_window`], g from the
+/// descriptor, the margin `m`, at tick period `tau`. It is the first timing
+/// entry the leader enters, and what the contact core and the schedule hold
+/// before. `None` where the tick leaves less than [`LEAST_WINDOW`].
 pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing> {
-    let g = guard(descriptor);
-    timing_for(Requirement { w: W_NS, g, m }, tau, video)
+    let (w, g) = (starting_window(tau, !video), guard(descriptor));
+    timing_for(Requirement { w, g, m }, tau, video).filter(|t| t.w >= LEAST_WINDOW)
 }
 
 /// The margin input `spec` requires reading a committed flow of
@@ -3514,6 +3513,23 @@ mod tests {
         let declared = json!({"clock": {"guardMs": 3}, "components": [{}]});
         assert_eq!(floor(&declared, 0, 20 * MS, true).unwrap().g, 3 * MS);
         assert_eq!(floor(&none, 0, 16 * MS, true).unwrap().d, 8 * MS);
+    }
+
+    // At 120 a second 8 ms leave a video tick a third of a millisecond: the
+    // set starts at the longest w that leaves the least hold instead. A tick
+    // that leaves less than any engine requires has no timing. Audio holds
+    // a tick 10 ms at any w.
+    #[test]
+    fn a_short_video_tick_starts_at_a_shorter_window() {
+        let at = |tau, video| {
+            let t = floor(&json!({"components": [{}]}), 0, tau, video)?;
+            Some((t.w, t.d))
+        };
+        assert_eq!(at(8_333_333, true), Some((6_083_333, 2_250_000)));
+        assert_eq!(at(10_250_000, true), Some((8 * MS, 2_250_000)));
+        assert_eq!(at(8_250_000, true), Some((6 * MS, 2_250_000)));
+        assert_eq!(at(8_249_999, true), None);
+        assert_eq!(at(MS, false), Some((8 * MS, 10 * MS)));
     }
 
     /// A marker another start creates, carrying `0`, between this start's

@@ -355,7 +355,11 @@ each step after its own 300 s ([Scheduler](scheduler.md)). While an
 engine voter is not heard, no lower w or M is entered: the lowering is
 due again after another 300 s
 ([Evidence](commit-and-withhold.md#evidence)). D is
-`min(10 ms, tau - w)` for video and 10 ms for audio. The lead cap is
+`min(10 ms, tau - w)` for video and data and 10 ms for audio. A tick
+first looked at past its hold is withheld, so for video and data w stays
+at or below `tau - 2.25 ms`, which leaves D at least 2.25 ms at any rate. An
+engine that requires a longer w gets that much, and
+`mfdk_replica_raise_capped` is 1 meanwhile. The lead cap is
 `max(50 ms, c + w + 2g + M + tau)` with `c = 4 ms`; the entry carries it
 in whole ticks, at least two. A `Timing` entry applies from its apply
 point once the voter holds it in time.

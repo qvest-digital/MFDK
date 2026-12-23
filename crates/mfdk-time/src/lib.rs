@@ -204,6 +204,33 @@ impl IndexMath for Mxl<'_> {
 /// The longest hold D, in ns.
 pub const MAX_HOLD_NS: u64 = 10_000_000;
 
+/// The least hold D of a discrete domain, in ns. A tick is withheld as late
+/// when the thread that decides it first looks at it past its hold. Three
+/// engines on one host under normal load lose ticks at 1 ms. At 1.5 ms, from
+/// 25 to 120 ticks a second, they lose one only where the host itself runs a
+/// lane later than that. Half of 1.5 ms on top is the margin.
+pub const MIN_HOLD_NS: u64 = 2_250_000;
+
+/// The contact window w a set starts with, in ns, where the tick is long
+/// enough for it.
+pub const WINDOW_NS: u64 = 8_000_000;
+
+/// The longest contact window w of a domain at tick period `tau`, in ns:
+/// what [`MIN_HOLD_NS`] leaves of a tick of a discrete domain, video and
+/// data. A continuous domain's hold takes nothing from w, so it has none.
+pub fn longest_window(tau: u64, continuous: bool) -> u64 {
+    match continuous {
+        true => u64::MAX,
+        false => tau.saturating_sub(MIN_HOLD_NS),
+    }
+}
+
+/// The contact window w a set at tick period `tau` starts with, in ns:
+/// [`WINDOW_NS`], or [`longest_window`] where that is shorter.
+pub fn starting_window(tau: u64, continuous: bool) -> u64 {
+    WINDOW_NS.min(longest_window(tau, continuous))
+}
+
 /// The hold D of a domain at tick period `tau` with contact window `w`, in
 /// ns: 10 ms for a continuous domain, audio, and `min(10 ms, tau - w)` for
 /// a discrete one, video and data.

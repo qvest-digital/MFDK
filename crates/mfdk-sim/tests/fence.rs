@@ -449,3 +449,41 @@ fn a_commit_known_from_reports_alone_is_never_held_in_time() {
     assert_eq!(o.explicit[1][0], Some(Held::Unresolved), "{o:?}");
     assert!(o.committed_by[1] < o.committed_by[2], "{o:?}");
 }
+
+// An engine measures a w that leaves less of a video tick than an engine
+// needs to look at it in its hold, or none. Entered as measured, the engines
+// that look at their ticks every 600 us would withhold them as late for as
+// long as it is in force. The leader enters the longest w that keeps the
+// least hold, and the set stays on air.
+#[test]
+fn a_window_measured_up_to_a_tick_and_past_it_keeps_the_set_on_air() {
+    use mfdk_replica::observe::{Floors, Requirement, Timings, derive};
+    for rate in [(25, 1), (50, 1), (60_000, 1_001), (120, 1)] {
+        let mut case = Case::new(1);
+        case.rate = mfdk_time::Rate::new(rate.0, rate.1).unwrap();
+        case.look = 600_000;
+        let tau = case.tau();
+        case.lead_ticks = (60 * MS).div_ceil(tau);
+        case.offsets = vec![0; 3];
+        let floor = Requirement {
+            w: mfdk_time::starting_window(tau, false),
+            g: 6 * MS,
+            m: case.timing.m,
+        };
+        case.timing = derive(floor, tau, true).unwrap();
+        for w in [tau - 50_000, tau, tau + 4 * MS] {
+            let measured = Requirement { w, ..floor };
+            let mut timings = Timings::new(floor, tau, true, 1, 50 * MS);
+            let required = [(1, floor), (2, measured), (3, floor)];
+            let seen =
+                timings.observe(Some(case.timing), &required, Floors::default(), |_| true, 0);
+            assert!(seen.capped, "{rate:?}, {w}");
+            case.raises = (seen.to.into_iter())
+                .map(|to| Raise { at_ms: 500, to })
+                .collect();
+            let o = safe(&case);
+            assert!(o.gap_ms <= 100, "{rate:?}, {w}: {o:?}");
+            assert_eq!(o.withheld_late, 0, "{rate:?}, {w}: {o:?}");
+        }
+    }
+}

@@ -75,7 +75,7 @@ H - max(2 tau, 12 ms) - D - catch-up - x - 50 ms,   at least 0
 ```
 
 of a reference reader at the domain's tick period tau: D = `min(10 ms,
-tau - w)` for video and 10 ms for audio, with the table's w of 8 ms, x = `2g + J_w` with the clock
+tau - w)` for video and 10 ms for audio, with the [starting w](runtime.md#replicas), x = `2g + J_w` with the clock
 guard g and the writer jitter J_w of 0.2 ms, and the catch-up budget.
 At 50p on libmxl's 200 ms ring (H = 180 ms) that is 47.8 ms with a
 6 ms guard, and 105.8 ms for audio at 1 ms blocks. H comes from the ring the writer created or opened the flow

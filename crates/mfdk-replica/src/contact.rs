@@ -28,6 +28,10 @@ use crate::{Member, NodeId};
 /// The report period p, in ns.
 pub const PERIOD: u64 = 2_000_000;
 
+/// The least w any voter's measurements require
+/// ([`Contact::required_w`]), in ns: two periods and 2 ms.
+pub const LEAST_WINDOW: u64 = 2 * PERIOD + 2_000_000;
+
 /// Reports whose send time stays known for echoes: 2 s of periods.
 const SENT: usize = 1024;
 
@@ -4005,11 +4009,7 @@ impl Contact {
             .filter_map(|p| p.rtt.p9999())
             .max()?;
         let jitter = self.jitter.p9999()?;
-        Some(
-            (2 * PERIOD + 2_000_000)
-                .saturating_add(rtt)
-                .saturating_add(jitter),
-        )
+        Some(LEAST_WINDOW.saturating_add(rtt).saturating_add(jitter))
     }
 
     pub fn stats(&self, into: &mut Stats) {

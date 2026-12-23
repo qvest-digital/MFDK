@@ -19,12 +19,11 @@
 //! [`Latency`] derives a domain's command latency from its declaration,
 //! which the descriptor test prints.
 
-use mfdk_time::{Rate, hold};
+use mfdk_time::{Rate, hold, starting_window};
 use serde_json::{Map, Value, json};
 
 use crate::codec;
 use crate::declare::Rational;
-use crate::descriptor::CONTACT_WINDOW_NS;
 use crate::vocab::{Field, IntKind, Type};
 
 /// The group's name among a booking's parameters.
@@ -249,6 +248,11 @@ impl Latency {
         u64::try_from(ns).unwrap_or(u64::MAX)
     }
 
+    /// The contact window w a set starts with.
+    fn window(&self) -> u64 {
+        starting_window(self.periods(self.block), !self.discrete)
+    }
+
     /// The compute allowance K, `(depth - 1) tau`.
     fn allowance(&self) -> u64 {
         self.periods(self.block.saturating_mul(u64::from(self.depth.max(1) - 1)))
@@ -260,7 +264,7 @@ impl Latency {
     /// `W_U + 2g + J_w + 2 ms`, plus 20 ms for an `ordered` merge, where
     /// `W_U = Y + M_U + K + D + w`.
     pub fn upstream_margin(&self, ordered: bool) -> u64 {
-        let window = CONTACT_WINDOW_NS as u64;
+        let window = self.window();
         let hold = hold(self.periods(self.block), window, !self.discrete);
         let raise = u64::from(RAISE_MS) * 1_000_000;
         let lateness = (raise + ARRIVAL_NS + hold + window).saturating_add(self.allowance());
@@ -275,7 +279,7 @@ impl Latency {
     /// command that has one, come on top.
     pub fn press_to_commit(&self, margin: u64, replicated: bool) -> u64 {
         let contact = match replicated {
-            true => CONTACT_WINDOW_NS as u64 + 2 * self.guard,
+            true => self.window() + 2 * self.guard,
             false => 0,
         };
         margin
@@ -461,7 +465,7 @@ impl History {
         let catch_up = catch_up_budget(rate, block, audio)?.checked_mul(tau)?;
         let reader = Reader {
             tau,
-            w: CONTACT_WINDOW_NS as u64,
+            w: starting_window(tau, audio),
             g: guard,
             jitter: WRITE_JITTER_NS,
             catch_up,
@@ -692,6 +696,7 @@ mod tests {
             (video(25, 1, 10 * MS, 6), [352, 1092], [552, 1292]),
             (video(50, 1, 10 * MS, 6), [352, 892], [552, 1092]),
             (video(60_000, 1001, 8_683_333, 6), [339, 833], [539, 1033]),
+            (video(120, 1, 300_000, 2), [175, 403], [375, 603]),
             (video(25, 1, 10 * MS, 1), [252, 892], [452, 1092]),
             (video(50, 1, 10 * MS, 1), [252, 692], [452, 892]),
             (video(60_000, 1001, 8_683_333, 1), [239, 633], [439, 833]),
@@ -795,6 +800,10 @@ mod tests {
         // 11 grains at 59.94p, 10 readable, 166.8 ms, of which a reader
         // takes 120.9.
         assert_eq!(us(video(60000, 1001, 6 * MS), DEFAULT_HISTORY_NS), 45_899);
+        // 24 grains at 120p, 23 readable, 191.6 ms, of which a reader takes
+        // two ticks of 8.3 ms, the least hold of 2.25 ms, two ticks of catch-up,
+        // 12.2 and 50 ms.
+        assert_eq!(us(video(120, 1, 6 * MS), DEFAULT_HISTORY_NS), 93_883);
         // 280 ms serves the rates below 50p.
         assert_eq!(us(video(25, 1, 6 * MS), 280 * MS), 47_800);
         assert_eq!(us(video(25, 1, MS), 280 * MS), 57_800);

@@ -245,8 +245,9 @@ fn rates_of(
     Ok((default, rates))
 }
 
-/// The contact window w the admission checks take, in nanoseconds.
-pub const CONTACT_WINDOW_NS: i128 = 8_000_000;
+/// The contact window w the admission checks take, in nanoseconds: the
+/// longest a set starts with.
+pub const CONTACT_WINDOW_NS: i128 = mfdk_time::WINDOW_NS as i128;
 /// The longest hold D, in nanoseconds.
 pub const MAX_HOLD_NS: i128 = mfdk_time::MAX_HOLD_NS as i128;
 

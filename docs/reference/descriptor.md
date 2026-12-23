@@ -345,7 +345,7 @@ it scaled linearly. The checks use these durations:
   tick period, C the scaled compute time, J the wake jitter, K the
   delay to earliest commit and D the hold after that.
 - [Contact](../concepts/contact.md#the-fence): w is the 8 ms contact
-  window.
+  window, also where a set of a shorter tick starts below it.
 - The domain table below gives the latency bound b and fence time f.
 
 | Check | Holds when | Refused at |

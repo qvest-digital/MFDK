@@ -192,11 +192,12 @@ impl<M: IndexMath> Schedule<M> {
     }
 
     /// The reference reader [`ring_bound`] takes at this tick period, with
-    /// contact window `w`, clock guard `g` and writer jitter `jitter`.
+    /// contact window `w` or the longest its tick leaves, clock guard `g`
+    /// and writer jitter `jitter`.
     pub fn reader(&self, w: u64, g: u64, jitter: u64) -> Reader {
         Reader {
             tau: self.tick_ns,
-            w,
+            w: w.min(mfdk_time::longest_window(self.tick_ns, self.continuous)),
             g,
             jitter,
             catch_up: self.catch_up_ns(),
@@ -514,6 +515,11 @@ mod tests {
         let slow = schedule(rate(25, 1), 1, 1, Profile::Singleton);
         let at25 = ring_bound(160 * MS, slow.reader(8 * MS, 6 * MS, 200 * us));
         assert_eq!(at25, 0);
+        // A tick at 120 a second leaves no w of 8 ms.
+        let fast = schedule(rate(120, 1), 1, 1, Profile::Singleton);
+        let longest = mfdk_time::longest_window(fast.tick_ns, false);
+        assert_eq!(fast.reader(8 * MS, 6 * MS, 200 * us).w, longest);
+        assert!(longest < 8 * MS);
         // Audio at 1 ms blocks holds its 10 ms although its tick is
         // shorter than w: 105.8 ms of 200 readable.
         let audio = schedule(rate(48000, 1), 48, 1, Profile::Singleton);

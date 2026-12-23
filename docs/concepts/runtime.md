@@ -420,36 +420,41 @@ tick thread: fence --wait-free ring--> fence thread
                                        recorded as processed
 ```
 
-The set's timing starts at w 8 ms, the descriptor's clock guard g, 6 ms
-by default, and the starting margin M, with D taken from the tick
-period. At the set's first start slot 0 reads every input's flow
-first, waiting up to 120 s for one not there yet, its start held
-`inputs_pending` meanwhile: M is the largest floor of the inputs
-([Margin floor](verification.md#margin-floor)), a followed input still
-absent then taking none and any other absent input its configured or
-default floor. Slot 0 creates the bootstrap marker carrying that
+The set's timing starts at a contact window w of 8 ms, the descriptor's
+clock guard g, 6 ms by default, and the starting margin M, with D taken
+from the tick period. A video or data tick below 10.25 ms starts at a w
+of `tau - 2.25 ms`, which leaves D its least 2.25 ms: 6.08 ms at 120 a
+second. Every engine computes it from the configured rate and block
+alone. One of a tick below 8.25 ms is refused, as it leaves less than
+the 6 ms of w any engine requires. An engine requires those 6 ms plus
+the round trip and its jitter, so at 120 a second, where w can rise no
+further, `MfdkMarginCeiling` is normally on. At the set's first start slot 0 reads
+every input's flow first, waiting up to 120 s for one not there yet, its
+start held `inputs_pending` meanwhile: M is the largest floor of the
+inputs ([Margin floor](verification.md#margin-floor)), a followed input
+still absent then taking none and any other absent input its configured
+or default floor. Slot 0 creates the bootstrap marker carrying that
 timing, enters it as the first timing entry and adds no learner before
-it is in the log. Every start takes the starting timing from the
-log, and waits for it, before its schedule and member flows exist: its
-member flows publish W and E from it, its lane starts at the margin in
-force, and the leader's raises and lowerings are bounded by it. Its
-log stopping meanwhile, for a refused write or by the restart rules,
-ends the start with the log's exit. A `Restart` enters the marker's
-timing again: none forms while the marker is unread or carries none.
-Where the marker is absent, as it always is outside a cluster, where
-no marker outlives the process, the leader reads the inputs as a
-first start does, without waiting for a flow, creates the marker
-carrying what they gave and enters that, under the cause
-`first_start`, for which no timestamp is exported and no alert fires.
-A restamp enters the starting timing its `Restart` entered, whichever
-leader restamps it. Slot 0 restarted before its first turn enters the
-marker's timing as the first timing entry, and none while the marker
-is unread.
-An engine that could not read the marker at its start reads it again
-2 s after each read; a read the API does not answer ends at the 10 s
-request timeout, so reads are up to 12 s apart. A tick's hold is D and
-its window w. A [margin change](verification.md#margin-floor) moves
-the lane's read time from the tick where the change takes effect.
+it is in the log. Every start takes the starting timing from the log,
+and waits for it, before its schedule and member flows exist: its member
+flows publish W and E from it, its lane starts at the margin in force,
+and the leader's raises and lowerings are bounded by it. Its log
+stopping meanwhile, for a refused write or by the restart rules, ends
+the start with the log's exit. A `Restart` enters the marker's timing
+again: none forms while the marker is unread or carries none. Where the
+marker is absent, as it always is outside a cluster, where no marker
+outlives the process, the leader reads the inputs as a first start does,
+without waiting for a flow, creates the marker carrying what they gave
+and enters that, under the cause `first_start`, for which no timestamp
+is exported and no alert fires. A restamp enters the starting timing its
+`Restart` entered, whichever leader restamps it. Slot 0 restarted before
+its first turn enters the marker's timing as the first timing entry, and
+none while the marker is unread. An engine that could not read the
+marker at its start reads it again 2 s after each read; a read the API
+does not answer ends at the 10 s request timeout, so reads are up to 12
+s apart. A tick's hold is D and its window w. A [margin
+change](verification.md#margin-floor) moves the lane's read time from
+the tick where the change takes effect.
 
 The fence on the tick thread hands each tick to the fence thread and
 takes its answer, over two wait-free rings, so it neither allocates nor
