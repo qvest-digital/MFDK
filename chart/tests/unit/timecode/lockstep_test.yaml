@@ -64,6 +64,19 @@ tests:
       - equal:
           path: spec
           value:
+            output: {flowID: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b, domain: d1}
+            members:
+              - {flowID: 62f5ff9a-ea32-52b7-a860-675db9301c2d, domain: d1}
+              - {flowID: 0c78667a-25d1-509b-8b2f-b2d096569238, domain: d1}
+              - {flowID: d0a05e12-23a0-5fce-a95c-38887ffee1fd, domain: d1}
+            preference: FirstArrival
+  - it: names no domain in the set on the primary MXL domain
+    set: {mxl: {domainName: ""}}
+    documentSelector: {path: kind, value: MxlFlowRedundancySet}
+    asserts:
+      - equal:
+          path: spec
+          value:
             output: {flowID: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}
             members:
               - flowID: 62f5ff9a-ea32-52b7-a860-675db9301c2d

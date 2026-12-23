@@ -51,11 +51,12 @@ use crate::entry::{
 use crate::observe::{PROPERTY_BYTES, VALUE_BYTES, activates};
 use crate::timeline::{CommandRecord, Fate, Slot};
 
-/// How long, in stamping-floor time, a dedup record is kept.
+/// How long, in stamping-floor time, a dedup record is kept past its
+/// command's apply point.
 pub const RETENTION: u64 = 15 * 60 * 1_000_000_000;
 
 /// The most bytes the dedup records encode to, keys included; past it
-/// the oldest go first.
+/// the oldest go first, those of commands far ahead last.
 pub const KEY_BYTES: u64 = 384 << 10;
 
 /// The most bytes of a refusal code a dedup record keeps; one longer is
@@ -81,7 +82,7 @@ pub fn bounds() -> std::collections::BTreeMap<String, u64> {
         ("keyBytes", KEY_BYTES),
         ("pendingBytes", PENDING_BYTES),
         ("propertyBytes", PROPERTY_BYTES as u64),
-        ("retentionNs", RETENTION),
+        ("retentionPastApplyNs", RETENTION),
         ("valueBytes", VALUE_BYTES as u64),
     ]
     .into_iter()
@@ -112,13 +113,15 @@ type Key = (String, String, String);
 struct Record {
     id: CommandId,
     payload: [u8; 32],
-    floor: u64,
+    /// The floor its retention counts from: its command's apply point, or
+    /// the floor the command was admitted or taken off the timeline at.
+    since: u64,
     /// What became of the command, so every replica, one started from a
     /// snapshot too, answers for it alike. Its key is the record's.
     command: CommandRecord,
 }
 
-/// The dedup records by sequence number, oldest first, and each one's
+/// The dedup records by sequence number, in log order, and each one's
 /// sequence number by its key and by its command's id. Only the records
 /// are encoded, so a snapshot holds each key once; decoding rebuilds the
 /// indices.
@@ -130,6 +133,9 @@ struct Dedup {
     keys: BTreeMap<Key, u64>,
     #[serde(skip)]
     ids: BTreeMap<CommandId, u64>,
+    /// Each record's `since` and sequence number: the order they retire in.
+    #[serde(skip)]
+    ages: BTreeSet<(u64, u64)>,
 }
 
 impl<'de> Deserialize<'de> for Dedup {
@@ -137,7 +143,13 @@ impl<'de> Deserialize<'de> for Dedup {
         let records = BTreeMap::<u64, (Key, Record)>::deserialize(d)?;
         let keys = records.iter().map(|(s, (k, _))| (k.clone(), *s)).collect();
         let ids = records.iter().map(|(s, (_, r))| (r.id, *s)).collect();
-        Ok(Dedup { records, keys, ids })
+        let ages = records.iter().map(|(s, (_, r))| (r.since, *s)).collect();
+        Ok(Dedup {
+            records,
+            keys,
+            ids,
+            ages,
+        })
     }
 }
 
@@ -245,12 +257,21 @@ impl Admission {
 
     /// A decision moved the keyed command `id` to `at`.
     pub(crate) fn restamped(&mut self, id: CommandId, at: u64) {
+        self.revise(id, at, |command| command.restamp(at));
+    }
+
+    /// Changes the record of the keyed command `id`, its retention counted
+    /// from `since` on.
+    fn revise(&mut self, id: CommandId, since: u64, change: impl FnOnce(&mut CommandRecord)) {
         let Some(&seq) = self.dedup.ids.get(&id) else {
             return;
         };
         let (key, r) = self.dedup.records.get_mut(&seq).expect("indexed");
         let before = record_size(seq, key, r);
-        r.command.restamp(at);
+        self.dedup.ages.remove(&(r.since, seq));
+        r.since = since;
+        self.dedup.ages.insert((since, seq));
+        change(&mut r.command);
         self.record_bytes = self.record_bytes - before + record_size(seq, key, r);
     }
 
@@ -333,6 +354,8 @@ impl Admission {
                 self.pending_bytes += lock_size(&to, &lock);
                 self.locks.insert(to, lock);
             }
+        } else {
+            self.revise(id, self.floor, |_| ());
         }
     }
 
@@ -373,6 +396,7 @@ impl Admission {
                     self.pending_bytes -= lock_size(&slot, &lock);
                 }
                 self.released.insert(cancel, (slot, id, timeline));
+                self.revise(id, self.floor, |_| ());
             }
         }
         let e = (self.e, 0, 0);
@@ -508,27 +532,29 @@ impl Admission {
         let record = Record {
             id,
             payload,
-            floor: self.floor,
+            since: self.floor.max(command.apply_at),
             command,
         };
         self.record_bytes += record_size(self.seq, &key, &record);
         self.dedup.keys.insert(key.clone(), self.seq);
         self.dedup.ids.insert(id, self.seq);
+        self.dedup.ages.insert((record.since, self.seq));
         self.dedup.records.insert(self.seq, (key, record));
         self.retire();
     }
 
-    /// Drops the records whose entry's floor lies more than
-    /// [`RETENTION`] below the highest, and the oldest past
-    /// [`KEY_BYTES`].
+    /// Drops the records whose retention began more than [`RETENTION`]
+    /// below the highest floor, and the oldest past [`KEY_BYTES`]. A
+    /// command far ahead goes last, and the records of a full pending set,
+    /// at most [`PENDING_BYTES`] of commands, fit.
     fn retire(&mut self) {
         let limit = self.floor.saturating_sub(RETENTION);
-        while let Some((_, (_, oldest))) = self.dedup.records.first_key_value() {
-            let old = oldest.floor < limit;
-            if !old && self.record_bytes <= KEY_BYTES {
+        while let Some(&(since, seq)) = self.dedup.ages.first() {
+            if since >= limit && self.record_bytes <= KEY_BYTES {
                 return;
             }
-            let (seq, (key, r)) = self.dedup.records.pop_first().expect("a first record");
+            self.dedup.ages.pop_first();
+            let (key, r) = self.dedup.records.remove(&seq).expect("indexed");
             self.dedup.keys.remove(&key);
             self.dedup.ids.remove(&r.id);
             self.record_bytes -= record_size(seq, &key, &r);
@@ -705,11 +731,11 @@ pub(crate) mod tests {
         assert_eq!(a.admit(5, &unkeyed, &NONE).unwrap()[0].1, Admitted::Yes);
     }
 
-    // Retention counts in stamping-floor time, not in apply points: an
-    // entry scheduled far ahead retires nothing, and the record of an
-    // entry stamped 15 min below the highest floor is gone.
+    // Retention counts in stamping-floor time: an entry scheduled far
+    // ahead retires nothing, and the record of a command is gone once the
+    // floor is 15 min past its apply point.
     #[test]
-    fn retention_counts_in_the_stamping_floor_not_in_apply_points() {
+    fn retention_counts_the_stamping_floor_past_the_apply_point() {
         let mut a = enabled();
         a.admit(
             2,
@@ -724,7 +750,7 @@ pub(crate) mod tests {
             a.admit(4, &resend, &NONE).unwrap()[0].1,
             Admitted::Duplicate(_)
         ));
-        let later = S + RETENTION + 1;
+        let later = 2 * S + RETENTION + 1;
         let again = commands(later, vec![(envelope(4, Some("k"), 7), later + S)]);
         assert_eq!(a.admit(5, &again, &NONE).unwrap()[0].1, Admitted::Yes);
     }
@@ -893,6 +919,52 @@ pub(crate) mod tests {
             a.admit(4, &newest, &NONE).unwrap()[0].1,
             Admitted::Duplicate(_)
         ));
+    }
+
+    // A full pending set far ahead keeps every record while a full history
+    // passes, and the records stay within their bound. Cancelled, the
+    // commands are history like any other and make room.
+    #[test]
+    fn a_full_history_leaves_the_records_of_pending_commands() {
+        let mut a = enabled();
+        let far = 1200 * S;
+        let id = |i: u64| CommandId((1 + u128::from(i)).to_be_bytes());
+        let mut index = 2;
+        let mut admit = |a: &mut Admission, i, key: String, floor, at| {
+            let mut e = envelope(0, Some(&key), 0);
+            e.id = id(i);
+            index += 1;
+            a.admit(index, &commands(floor, vec![(e, at)]), &NONE)
+                .unwrap()[0]
+                .1
+        };
+        let mut count = 0;
+        while admit(&mut a, count, format!("{count:x}"), S, far) == Admitted::Yes {
+            count += 1;
+        }
+        assert!(count > 1000, "{count}");
+        let history = |a: &mut Admission,
+                       admit: &mut dyn FnMut(&mut Admission, u64, String, u64, u64) -> Admitted,
+                       from: u64| {
+            for i in from..from + 600 {
+                let floor = S + i * LEAD;
+                // E is past it, so the full pending set has room.
+                let key = format!("{i:01000}");
+                let admitted = admit(a, 1 << 20 | i, key, floor, floor - LEAD - 1);
+                assert_eq!(admitted, Admitted::Yes);
+                assert!(a.record_bytes <= KEY_BYTES);
+            }
+        };
+        history(&mut a, &mut admit, 1);
+        assert!((0..count).all(|i| a.record_of(id(i)).is_some()));
+        assert!(a.record_of(id(1 << 20 | 1)).is_none());
+        assert!(a.record_of(id(1 << 20 | 600)).is_some());
+        let slots: Vec<_> = a.pending().copied().collect();
+        for slot in slots {
+            a.decided(&slot, None);
+        }
+        history(&mut a, &mut admit, 601);
+        assert!((0..count).all(|i| a.record_of(id(i)).is_none()));
     }
 
     #[test]

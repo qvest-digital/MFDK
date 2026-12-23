@@ -450,8 +450,13 @@ An L3 output other than audio takes `FirstArrival`, every other output
 2 (D + w + 2g + J) ms rounded up to 0.1 ms: D is 10, or for video at
 most the grain period less 8, at the slowest rate an instance can run the
 domain at, where D is largest; w is 8; g is the descriptor's clock guard,
-6 by default; J is 0.2. An output on a domain other than
-`mxl.domainName` is refused.
+6 by default; J is 0.2.
+
+The output and its members carry `mxl.domainName` as their domain. Leave
+it empty for the platform's primary domain, also where that domain has a
+name: the set names the primary domain by leaving the domain out. A set's
+output that names a domain other than `mxl.domainName` is refused; with
+`mxl.domainName` empty the output's own `domain` is not checked.
 
 ## Refusals
 
@@ -464,7 +469,8 @@ A render fails, naming the cause, when
 - a StatefulSet of the release runs another mode;
 - `resources.cpu` is set beside hard-rt capabilities;
 - neither `mxl.csi.enabled` nor `mxl.volume` names the MXL domain;
-- an output port matches no output, or names another MXL domain;
+- in a set, an output port matches no output, or names a domain other
+  than a non-empty `mxl.domainName`;
 - the route host label is longer than 63 characters, or the route has
   neither `ingress.hostname` nor `ingress.clusterDomain`;
 - with `networkPolicy.enabled`, `networkPolicy.nmosFrom` is empty while

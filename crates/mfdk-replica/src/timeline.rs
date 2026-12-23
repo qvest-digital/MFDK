@@ -67,7 +67,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 12;
+pub const SNAPSHOT_FORMAT: u16 = 13;
 
 /// How many IS-12 writes a replica keeps the records of. A session reads
 /// its write's once it applied, and has one write under way.
@@ -96,7 +96,7 @@ pub struct Commands {
     /// of the last fault Void, 0 before any.
     changed: u64,
     /// The targets of cancels pending in the snapshot installed last that
-    /// had left without applying: a snapshot carries no records.
+    /// had left without applying: a snapshot carries no keyless records.
     gone: BTreeSet<CommandId>,
     /// Each change since [`Commands::take_changes`], kept from
     /// [`Commands::keep_changes`] on.
@@ -130,8 +130,9 @@ pub struct Commands {
     /// one, they are dropped as they come.
     keep: bool,
     /// What this replica's log and timeline say of each keyless command
-    /// admission took, oldest first by the floor it was admitted at, kept
-    /// as long as admission keeps idempotency keys.
+    /// admission took. It is kept while the command waits, then as long
+    /// as admission keeps idempotency keys: `record_order` holds those
+    /// that ended, oldest first by the floor then.
     records: BTreeMap<CommandId, CommandRecord>,
     record_order: VecDeque<(u64, CommandId)>,
     record_bytes: u64,
@@ -148,6 +149,8 @@ pub struct Commands {
     /// The log index of the entry applied last, or of the last entry of
     /// the snapshot installed since.
     applied: u64,
+    /// The log index of the last entry of the snapshot installed last.
+    installed: u64,
     /// The state from before each tick that applied commands, oldest
     /// first, until the tick is processed or a fault on it is decided.
     kept: Vec<Kept>,
@@ -658,6 +661,7 @@ impl Commands {
             flight: None,
             resets: 0,
             applied: 0,
+            installed: 0,
         }
     }
 
@@ -703,7 +707,9 @@ impl Commands {
     /// index stays until the leader decides it: a tick from its apply point
     /// is computed without it. So does one `reduce` faulted on. A command
     /// whose apply point lies past its `expires` leaves without applying,
-    /// `expired`. While a fault on a tick ahead of the state awaits its
+    /// `expired`. The hold can be older than the snapshot installed last: of
+    /// the entries that snapshot holds, only those its replica held back are
+    /// held back here. While a fault on a tick ahead of the state awaits its
     /// verdict, the take goes no further than that tick, so its state
     /// before it is kept. Once its verdicts resumed it, the take reaches
     /// into the hold they started only at the hold's end, the latest A_v
@@ -718,8 +724,10 @@ impl Commands {
         unresolved: impl Fn(u64) -> bool,
     ) -> Vec<(Slot, Envelope)> {
         self.cancel();
-        let unresolved =
-            |i: u64| !self.stands.contains(&i) && (unresolved(i) || self.taken_over.contains(&i));
+        let unresolved = |i: u64| {
+            !self.stands.contains(&i)
+                && (i > self.installed && unresolved(i) || self.taken_over.contains(&i))
+        };
         let through = match &self.hold {
             Some(h) if h.from <= through && through < h.until => through.min(self.through),
             _ => through,
@@ -936,23 +944,7 @@ impl Commands {
                 self.pending.insert(slot, cancel);
                 self.pending.extend(target);
             } else if let Some((at, t)) = target {
-                let restamps = self.restamps.remove(&(at.1, at.2));
-                // A target admitted before this replica's state was
-                // installed has no record here: it is kept from its
-                // envelope, its lead and lateness unknown.
-                if self.record_of(t.id).is_none() {
-                    let stamp = Stamp {
-                        apply_at: at.0,
-                        floor: 0,
-                        lead: 0,
-                        late_by: 0,
-                        term: 0,
-                    };
-                    self.remember(at.1, &t, &stamp);
-                    if let Some(r) = self.records.get_mut(&t.id) {
-                        r.restamps = restamps.unwrap_or(0).into();
-                    }
-                }
+                self.restamps.remove(&(at.1, at.2));
                 self.settle((cancel.id, Settled::Applied));
                 self.outcome((at.1, t.id, Admitted::Refused("cancelled")));
             } else {
@@ -1595,7 +1587,12 @@ impl Commands {
 
     fn fate(&mut self, id: CommandId, fate: Fate) {
         match self.records.get_mut(&id) {
-            Some(r) => r.fate = Some(fate),
+            Some(r) => {
+                let ended = r.fate.replace(fate).is_none();
+                if ended && r.name != IS12 {
+                    self.record_order.push_back((self.admission.floor(), id));
+                }
+            }
             None => self.admission.settle(id, fate),
         }
     }
@@ -1630,9 +1627,10 @@ impl Commands {
     }
 
     /// Records the keyless command `envelope` admission took at log index
-    /// `index`, and lets go of those older than [`RETENTION`] behind the
-    /// floor or past [`KEY_BYTES`], as admission does with idempotency
-    /// keys. Of IS-12 writes it keeps the last [`IS12_RECORDS`].
+    /// `index`, and lets go of those of commands that ended more than
+    /// [`RETENTION`] behind the floor, or the oldest of them past
+    /// [`KEY_BYTES`]. One that waits stays: the pending set's bound holds
+    /// their number. Of IS-12 writes it keeps the last [`IS12_RECORDS`].
     /// Admission keeps a keyed command's record.
     fn remember(&mut self, index: u64, envelope: &Envelope, stamp: &Stamp) {
         if envelope.idem.is_some() {
@@ -1651,12 +1649,10 @@ impl Commands {
             return;
         }
         self.record_bytes += record.bytes();
-        let floor = self.admission.floor();
-        self.record_order.push_back((floor, envelope.id));
         if let Some(old) = self.records.insert(envelope.id, record) {
             self.record_bytes -= old.bytes();
         }
-        let limit = floor.saturating_sub(RETENTION);
+        let limit = self.admission.floor().saturating_sub(RETENTION);
         while let Some(&(at, id)) = self.record_order.front() {
             if at >= limit && self.record_bytes <= KEY_BYTES {
                 break;
@@ -1666,6 +1662,54 @@ impl Commands {
                 self.record_bytes -= old.bytes();
             }
         }
+    }
+
+    /// Records the keyless command `envelope` waiting at `slot` from the
+    /// envelope, its lead and lateness unknown, where no record is kept.
+    fn recall(&mut self, slot: &Slot, envelope: &Envelope) {
+        if self.record_of(envelope.id).is_some() {
+            return;
+        }
+        let stamp = Stamp {
+            apply_at: slot.0,
+            floor: 0,
+            lead: 0,
+            late_by: 0,
+            term: 0,
+        };
+        self.remember(slot.1, envelope, &stamp);
+        let restamps = self.restamps(slot).into();
+        if let Some(r) = self.records.get_mut(&envelope.id) {
+            r.restamps = restamps;
+        }
+    }
+
+    /// Brings the keyless records in line with a state just loaded: each
+    /// command pending there has one that says so, and one that ended
+    /// unseen, its record still waiting, has none.
+    fn reload_records(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let slots: BTreeMap<_, _> = pending.iter().map(|(s, e)| (e.id, s)).collect();
+        let mut records = std::mem::take(&mut self.records);
+        records.retain(|id, r| {
+            if let Some(slot) = slots.get(id) {
+                r.late_by += slot.0.saturating_sub(r.apply_at);
+                r.apply_at = slot.0;
+                r.restamps = self.restamps(slot).into();
+                r.fate = None;
+            } else if r.fate.is_none() {
+                self.record_bytes -= r.bytes();
+                return false;
+            }
+            true
+        });
+        let ended = |r: &CommandRecord| r.fate.is_some();
+        (self.record_order).retain(|(_, id)| records.get(id).is_some_and(ended));
+        self.records = records;
+        for (slot, envelope) in &pending {
+            self.recall(slot, envelope);
+        }
+        self.pending = pending;
     }
 
     /// What became of each command since the last call, in the order it
@@ -1849,12 +1893,14 @@ impl State for Commands {
         self.hold = None;
         self.flight = None;
         self.resets += 1;
+        self.reload_records();
         Ok(())
     }
 
     fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
         self.decode(bytes)?;
         self.applied = last.map_or(0, |id| id.index);
+        self.installed = self.applied;
         Ok(())
     }
 }
@@ -2562,6 +2608,31 @@ pub(crate) mod tests {
         }
     }
 
+    // A take whose hold is older than an install, the first or a second,
+    // holds back of the snapshot's entries the one its replica held back,
+    // and of those after it all the hold names.
+    #[test]
+    fn a_hold_older_than_an_install_gives_way_to_the_snapshots() {
+        let one = |id, a| body(Body::Commands(vec![command(id, None, a)]));
+        let mut donor = enabled();
+        let mut c = enabled();
+        donor.apply(at(2), Some(&one(1, 2 * S))).unwrap();
+        donor.advance(3 * S, |i| i == 2, |_| vec![1]);
+        for last in [3, 5] {
+            let a = last * S + S;
+            donor.apply(at(last), Some(&one(last as u8, a))).unwrap();
+            c.install(&donor.encode(), Some(at(last))).unwrap();
+            for c in [&mut donor, &mut c] {
+                let after = one(last as u8 + 1, a);
+                c.apply(at(last + 1), Some(&after)).unwrap();
+            }
+            let due = c.advance(a, |i| i >= 2, |_| vec![1]);
+            assert_eq!(due.iter().map(|(s, _)| s.1).collect::<Vec<_>>(), [last]);
+            assert_eq!(c.observed().held_back, [(2, 2 * S), (last + 1, a)].into());
+            donor.advance(a, |i| i == 2, |_| vec![1]);
+        }
+    }
+
     // A command commits after its apply point, and the snapshot is taken
     // before the next take.
     #[test]
@@ -2787,6 +2858,81 @@ pub(crate) mod tests {
         assert!(c.take_settled().is_empty());
     }
 
+    // A loaded state says which commands wait. Each has a record there,
+    // keyless or not, on an empty replica as on one that already kept
+    // records: moved to where the state holds it, waiting again where this
+    // replica had applied it. A keyless command that ended in between
+    // leaves no record that says it waits, and one whose end was seen keeps
+    // its record.
+    #[test]
+    fn a_loaded_state_has_a_record_of_each_pending_command() {
+        let id = |i: u8| CommandId([i; 16]);
+        let mut live = enabled();
+        let commands = vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+            command(4, Some("k"), 9 * S),
+            command(5, None, 9 * S),
+        ];
+        let mut donor = enabled();
+        let late = body(Body::Commands(vec![command(3, None, 4 * S)]));
+        for c in [&mut live, &mut donor] {
+            let entry = body(Body::Commands(commands.clone()));
+            c.apply(at(2), Some(&entry)).unwrap();
+            c.apply(at(3), Some(&late)).unwrap();
+        }
+        // The donor saw 1 and 2 end, and 3 moved; the live replica saw 1
+        // end and applied 5 early.
+        live.advance(S, |_| false, |_| vec![]);
+        live.settle((id(5), Settled::Applied));
+        donor.advance(5 * S, |index| index == 3, |_| vec![]);
+        let decide = body(Body::Decide {
+            index: 3,
+            verdicts: vec![Verdict::Restamp {
+                apply_ns: 7 * S,
+                count: 1,
+            }],
+        });
+        donor.apply(at(4), Some(&decide)).unwrap();
+
+        let mut cold = known();
+        // An empty replica knows no entry of 3 but the one that moved it.
+        for (c, of_three) in [(&mut cold, 4), (&mut live, 3)] {
+            c.install(&donor.encode(), Some(at(4))).unwrap();
+            let waiting = [(3, of_three, 7 * S, 1), (4, 2, 9 * S, 0), (5, 2, 9 * S, 0)];
+            for (i, index, apply_at, restamps) in waiting {
+                let r = c.record_of(id(i)).unwrap();
+                let said = (r.index, r.apply_at, r.restamps, r.fate);
+                assert_eq!(said, (index, apply_at, restamps, None), "{i}");
+            }
+            assert_eq!(c.record_of(id(2)), None);
+            let bytes: u64 = c.records.values().map(CommandRecord::bytes).sum();
+            assert_eq!(c.record_bytes, bytes);
+            let ended = c.records.values().filter(|r| r.fate.is_some()).count();
+            assert_eq!(c.record_order.len(), ended);
+        }
+        assert_eq!(cold.record_of(id(1)), None);
+        assert_eq!(live.record_of(id(1)).unwrap().fate, Some(Fate::Applied));
+        assert_eq!(live.record_of(id(3)).unwrap().late_by, 3 * S);
+
+        // A cancel of one rebuilt, and of the keyed one, says so in its
+        // record.
+        for c in [&mut cold, &mut live] {
+            for (index, target) in [(5, 3), (6, 4)] {
+                let (mut cancel, stamp) = command(10 + target, None, 6 * S);
+                (cancel.name, cancel.digest) = (CANCEL.into(), [0; 32]);
+                cancel.args = vec![target; 16];
+                let cancel = body(Body::Commands(vec![(cancel, stamp)]));
+                c.apply(at(index), Some(&cancel)).unwrap();
+            }
+            c.advance(6 * S, |_| false, |_| vec![]);
+            for i in [3, 4] {
+                let fate = c.record_of(id(i)).unwrap().fate;
+                assert_eq!(fate, Some(Fate::Refused("cancelled".into())), "{i}");
+            }
+        }
+    }
+
     // Voids by reason, restamps and how late a command applied count from
     // the instant on the counting starts at, so a log replayed after a
     // restart counts nothing again.
@@ -2901,14 +3047,80 @@ pub(crate) mod tests {
         }
     }
 
+    // A command 20 minutes ahead is listed and found by its id until its
+    // apply point, keyless or not, also once a retention passed since its
+    // admission and a full history went by. Then it applies, or a cancel
+    // took it out, and its record goes a retention later.
+    #[test]
+    fn a_command_far_ahead_keeps_its_record_until_it_ends() {
+        let id = |i: u8| CommandId([i; 16]);
+        let far = 1200 * S;
+        let mut c = enabled();
+        let commands = vec![
+            command(1, None, far),
+            command(2, Some("k2"), far),
+            command(3, None, far),
+            command(4, Some("k4"), far),
+        ];
+        c.apply(at(2), Some(&body(Body::Commands(commands))))
+            .unwrap();
+        let mut index = 3..;
+        let mut write = |c: &mut Commands, now: u64, commands| {
+            let entry = Entry {
+                e_ns: now,
+                floor_ns: now,
+                body: Body::Commands(commands),
+            };
+            let log_id = at(index.next().unwrap());
+            c.apply(log_id, Some(&entry.encode().unwrap())).unwrap();
+            c.advance(now, |_| false, |_| vec![]);
+        };
+        let kept = |c: &Commands| [1, 2, 3, 4].map(|i| c.record_of(id(i)).map(|r| r.fate));
+        // 16 minutes on, past more history than the bounds hold.
+        let now = S + RETENTION + 60 * S;
+        for i in 0..1000u64 {
+            for key in [None, Some(format!("{i:0900}"))] {
+                let (mut e, s) = command(9, key.as_deref(), now + i);
+                e.id = CommandId((u128::from(i) << 1 | u128::from(key.is_some())).to_be_bytes());
+                e.name = "cut".into();
+                write(&mut c, now + i, vec![(e, s)]);
+            }
+        }
+        assert_eq!(kept(&c), [const { Some(None) }; 4]);
+        let pending: Vec<_> = c.pending().map(|(_, e)| e.id).collect();
+        assert_eq!(pending, [1, 2, 3, 4].map(id));
+
+        let cancels = [3, 4].map(|target| {
+            let (mut e, s) = command(10 + target, None, now + S);
+            (e.name, e.digest, e.args) = (CANCEL.into(), [0; 32], vec![target; 16]);
+            (e, s)
+        });
+        write(&mut c, now + S, cancels.into());
+        write(&mut c, now + 2 * S, vec![]);
+        let cancelled = Some(Some(Fate::Refused("cancelled".into())));
+        let [_, _, three, four] = kept(&c);
+        assert_eq!([three, four], [cancelled.clone(), cancelled]);
+
+        write(&mut c, far + S, vec![]);
+        let applied = Some(Some(Fate::Applied));
+        assert_eq!(kept(&c)[..2], [applied.clone(), applied.clone()]);
+        // The cancelled ones go a retention after their cancel, the
+        // applied ones after their apply point.
+        write(&mut c, now + 3 * S + RETENTION, vec![command(5, None, far)]);
+        assert_eq!(kept(&c), [applied.clone(), applied, None, None]);
+        write(&mut c, far + 2 * S + RETENTION, vec![command(6, None, far)]);
+        assert_eq!(kept(&c), [None, None, None, None]);
+    }
+
     // Records go as idempotency keys do, once the floor is a retention
-    // past the one they were admitted at.
+    // past the one their command ended at.
     #[test]
     fn a_record_is_kept_for_the_retention() {
         let mut c = enabled();
         let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
         c.apply(at(2), Some(&one)).unwrap();
-        let floor_ns = S + crate::admission::RETENTION + 1;
+        c.advance(2 * S, |_| false, |_| vec![]);
+        let floor_ns = S + RETENTION + 1;
         let later = Entry {
             e_ns: S,
             floor_ns,

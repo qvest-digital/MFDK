@@ -68,10 +68,14 @@ record is part of its dedup record, kept with its key and in every
 snapshot, so a replica that starts from one answers for it too. Its
 fate counts as the largest one, a refusal code of 24 bytes, so every
 engine retires keys at the same entry; a longer code is kept as
-`failed`. A keyless command's record is the replica's own, kept as
-long, 15 minutes behind the floor and within 384 KiB, and a replica
-that starts from a snapshot holds none from before it until a cancel
-takes the command out. The [command
+`failed`. A keyless command's record is the replica's own, in no
+snapshot. It stays while the command is pending, then until the floor is
+15 minutes past where the command ended, and past 384 KiB the oldest
+that ended go first. A replica that loads one makes the record of each keyless
+command pending in it from the command, with its restamps; a record it
+already had keeps its lead and lateness, else they read 0. It drops the
+record of one that ended in between, since the snapshot does not say
+how. The [command
 HTTP API](../reference/http-api.md) of any replica serves it once that
 replica applied the entry, answers a resend under the same key with it,
 and follows a command to its fate until its apply point, moved by each
@@ -152,11 +156,18 @@ alike.
 | Pending commands past 256 KiB with their slots and locks | rejected: `schedule_full` |
 | Otherwise | admitted |
 
-- A dedup record is kept for 15 minutes of floor time, and the records
-  take at most 384 KiB with their keys, the oldest retiring first. A
-  record is so kept for `min(15 min, 384 KiB / (record bytes x record
-  rate))`. Floor time, not apply points: a command scheduled far ahead
-  retires nothing.
+- A dedup record is kept until the floor is 15 minutes past its
+  command's apply point, or past the cancel or void that took the command
+  out. The records take at most 384 KiB with their keys, the oldest by
+  that count retiring first. After its command a record is so kept for
+  `min(15 min, B / (record bytes x record rate))`, where B is the 384 KiB
+  less the records of the pending commands, about 170 KiB with a full
+  set. Floor time: a command scheduled far ahead retires nothing by its
+  apply point.
+- A command scheduled far ahead keeps its record, keyed or not, however
+  full the history is. The 256 KiB of the pending set bound how many
+  there are: past it a command is refused `schedule_full`. The records of
+  a full set fit in the 384 KiB.
 - A command is pending from its admission until the highest E the log
   recorded passes its apply point, whether it was stamped at the floor
   or ahead of it. The leader refuses one that would not fit before it

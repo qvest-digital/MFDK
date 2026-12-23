@@ -157,8 +157,8 @@ tests:
       - equal:
           path: spec.members
           value:
-            - flowID: 62f5ff9a-ea32-52b7-a860-675db9301c2d
-            - flowID: 0c78667a-25d1-509b-8b2f-b2d096569238
+            - {flowID: 62f5ff9a-ea32-52b7-a860-675db9301c2d, domain: d1}
+            - {flowID: 0c78667a-25d1-509b-8b2f-b2d096569238, domain: d1}
   - it: lets an engine replace a stuck peer and read the marker
     documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
