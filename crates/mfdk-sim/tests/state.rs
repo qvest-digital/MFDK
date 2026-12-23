@@ -85,9 +85,9 @@ fn the_others_commit_on_once_an_engine_stops() {
 }
 
 // At 1 ms, a leader stops with an entry stored but not committed. Every
-// tick from the entry on needs the other engine's status, and reports go
-// every 2 ms. A voter reports the later ticks held while the oldest one
-// waits, so the two others keep up and the output goes on.
+// tick from the entry on needs the other engine's status, and a report
+// may take longer than a tick. A voter reports the later ticks held while
+// the oldest one waits, so the two others keep up and the output goes on.
 #[test]
 fn a_leader_lost_with_an_open_entry_leaves_a_1_ms_output_running() {
     for seed in [1, 2, 8, 11] {

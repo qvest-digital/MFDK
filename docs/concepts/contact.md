@@ -1,7 +1,7 @@
 # Contact and the fence
 
 Every voter sends every other member of its configuration a contact
-report each period p = 2 ms. The reports, not the log, decide whether a
+report each period p = 1 ms. The reports, not the log, decide whether a
 voter may commit a tick and whether it knew an entry in time. The code
 is in `mfdk-replica`: `report` (the codec), `contact` (the core),
 `exchange` (its threads) and `quorum` (the quorum gate).

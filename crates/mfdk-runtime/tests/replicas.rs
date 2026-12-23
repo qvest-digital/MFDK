@@ -3349,7 +3349,7 @@ fn offset_tai() -> u64 {
 }
 
 // A step that leaves a replica's clock more than g from its peers keeps
-// its ticks fenced for as long as the offset lasts, far past the 64
+// its ticks fenced for as long as the offset lasts, far past the 128
 // report periods an estimate draws on: fresh exchanges place it outside
 // g, so its decider never releases the fence, and a tick it decides is
 // withheld for the clock. Back within g after a second step, the fence is
@@ -3378,7 +3378,7 @@ fn a_step_past_g_fences_the_ticks_while_it_lasts() {
         for off in [2 * TIMING.g as i64, -2 * TIMING.g as i64] {
             OFF.store(off, Ordering::Relaxed);
             steps.step(offset_tai());
-            let lasts = Instant::now() + Duration::from_nanos(4 * 64 * PERIOD);
+            let lasts = Instant::now() + Duration::from_nanos(4 * 128 * PERIOD);
             while Instant::now() < lasts {
                 for (_, decider, _) in &mut fences {
                     decider.turn(&mfdk_time::Harness);

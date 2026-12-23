@@ -298,7 +298,7 @@ broke:
      group epoch (or slot 0 with the marker and every other slot heard)
      adds an increment in [1, 2^32] to the highest epoch heard. A vote
      for another live proposal prevents this. If the group does not
-     form within 10 to 20 report periods, the engine proposes again
+     form within 20 to 40 report periods, the engine proposes again
      above every epoch heard.
    - **Vote.** An empty replica votes only upwards, for the highest
      proposal heard directly from its proposer and above every other

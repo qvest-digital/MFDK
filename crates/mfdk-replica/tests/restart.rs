@@ -43,7 +43,7 @@ const TIMING: Timing = Timing {
     cap: 8000 * MS,
 };
 
-// 30,000 report periods. It only ends a stuck test: every step waits,
+// 60,000 report periods. It only ends a stuck test: every step waits,
 // polled each period, on a state the set reaches, never on a duration,
 // and a slow host takes more periods to reach the same state.
 const WAIT: Duration = Duration::from_secs(60);

@@ -26,7 +26,7 @@ use crate::withhold::{Branch, Unit};
 use crate::{Member, NodeId};
 
 /// The report period p, in ns.
-pub const PERIOD: u64 = 2_000_000;
+pub const PERIOD: u64 = 1_000_000;
 
 /// The least w any voter's measurements require
 /// ([`Contact::required_w`]), in ns: two periods and 2 ms.
@@ -37,7 +37,7 @@ pub const LEAST_WINDOW: u64 = 2 * PERIOD + 2_000_000;
 pub const PORT_HELD: u64 = 2_000_000_000;
 
 /// Reports whose send time stays known for echoes: 2 s of periods.
-const SENT: usize = 1024;
+const SENT: usize = 2048;
 
 /// Entries known at once without allocating: the pending set and one
 /// report's listing.
@@ -66,7 +66,7 @@ const BUCKET: u64 = 50_000;
 const ARRIVAL_BUCKET: u64 = 1_000_000;
 
 /// The clock exchanges kept per peer for its offset estimate.
-const EXCHANGES: usize = 64;
+const EXCHANGES: usize = 128;
 
 /// The rank orders held at once: the first naming of each key a snapshot
 /// keeps, and as many reorderings after them.
@@ -1852,7 +1852,7 @@ impl Contact {
     }
 
     /// The offset of `peer`'s clock against this voter's, from the
-    /// exchange of lowest round trip among its last 64, and that
+    /// exchange of lowest round trip among its last 128, and that
     /// exchange's one-way delay, half its round trip.
     pub fn clock_offset(&self, peer: NodeId) -> Option<(i64, u64)> {
         let p = self.peer(peer)?;
