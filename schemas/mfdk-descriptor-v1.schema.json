@@ -201,6 +201,7 @@
   },
   "$defs": {
     "telemetryType": {
+      "description": "A client receives a u64 or i64 as a decimal string, any other integer as a number.",
       "oneOf": [
         {"type": "string", "pattern": "^(bool|[ui](8|16|32|64)|f32|f64)(\\[[1-9][0-9]*\\])?$"},
         {

@@ -28,7 +28,8 @@ fn a_struct_reads_back_from_its_words() {
             clips: -3,
             r#in: true,
         },
-        aux: u64::MAX,
+        // A TAI time in ns, which a double cannot hold.
+        aux: 1_766_102_437_123_456_789,
     };
     let declared = json!({"struct": {
         "aux": "u64",
@@ -40,10 +41,10 @@ fn a_struct_reads_back_from_its_words() {
     let words: Vec<u64> = (0..ty.words()).map(|i| desk.word(i)).collect();
     // By field name, a negative integer sign-extended, a float its bits.
     let (half, nan) = (0.5f32.to_bits().into(), f32::NAN.to_bits().into());
-    assert_eq!(words, [u64::MAX, -3i64 as u64, 1, half, nan]);
+    assert_eq!(words, [desk.aux, -3i64 as u64, 1, half, nan]);
     assert_eq!((Bus::WORDS, Desk::WORDS), (4, 5));
     let value = json!({
-        "aux": u64::MAX,
+        "aux": "1766102437123456789",
         "main": {"clips": -3, "in": true, "rms": [0.5, null]},
     });
     assert_eq!(ty.json(&words), value);
@@ -55,5 +56,8 @@ fn a_struct_reads_back_from_its_words() {
         *other.pointer_mut(pointer).unwrap() = json!("x");
         assert!(!schema.is_valid(&other), "{other}");
     }
-    assert!(!schema.is_valid(&json!({"aux": 1})));
+    let mut number = value.clone();
+    number["aux"] = json!(desk.aux);
+    assert!(!schema.is_valid(&number), "{number}");
+    assert!(!schema.is_valid(&json!({"aux": "1"})));
 }

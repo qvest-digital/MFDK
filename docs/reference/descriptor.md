@@ -210,8 +210,9 @@ accepts.
 A telemetry topic's `type` is a scalar, `bool`, `u8` to `u64`, `i8` to
 `i64`, `f32` or `f64`, a fixed array of one, such as `f32[2]`, or a
 struct of these, such as `{"struct": {"peak": "f32[2]", "clips": "u32"}}`;
-`maxHz` is 1 to 60. [Telemetry topics](../concepts/telemetry.md) says
-how a function declares and publishes one.
+`maxHz` is 1 to 60. A client receives a `u64` or `i64` as a decimal
+string. [Telemetry topics](../concepts/telemetry.md) says how a function
+declares and publishes one.
 
 ### Checks
 

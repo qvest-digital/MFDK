@@ -41,7 +41,8 @@ macro_rules! scalars {
                 }
             }
 
-            /// The JSON of the scalar whose word is `word`.
+            /// The JSON of the scalar whose word is `word`. A 64-bit integer
+            /// is a decimal string: a browser rounds a number above 2^53.
             fn json(self, word: u64) -> Value {
                 match self {
                     $(Scalar::$variant => json!($from(word)),)*
@@ -75,11 +76,11 @@ scalars! {
     U8 u8 "u8", u64::from, |w| w as u8;
     U16 u16 "u16", u64::from, |w| w as u16;
     U32 u32 "u32", u64::from, |w| w as u32;
-    U64 u64 "u64", |v| v, |w| w;
+    U64 u64 "u64", |v| v, |w: u64| w.to_string();
     I8 i8 "i8", |v| v as u64, |w| w as i8;
     I16 i16 "i16", |v| v as u64, |w| w as i16;
     I32 i32 "i32", |v| v as u64, |w| w as i32;
-    I64 i64 "i64", |v| v as u64, |w| w as i64;
+    I64 i64 "i64", |v| v as u64, |w| (w as i64).to_string();
     F32 f32 "f32", |v| u64::from(f32::to_bits(v)), |w| f32::from_bits(w as u32);
     F64 f64 "f64", f64::to_bits, f64::from_bits;
 }
@@ -91,10 +92,10 @@ impl Scalar {
         match self {
             Scalar::Bool => json!({"type": "boolean"}),
             Scalar::F32 | Scalar::F64 => json!({"type": ["number", "null"]}),
-            Scalar::U8 | Scalar::U16 | Scalar::U32 | Scalar::U64 => {
-                json!({"type": "integer", "minimum": 0})
-            }
-            Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 => json!({"type": "integer"}),
+            Scalar::U8 | Scalar::U16 | Scalar::U32 => json!({"type": "integer", "minimum": 0}),
+            Scalar::I8 | Scalar::I16 | Scalar::I32 => json!({"type": "integer"}),
+            Scalar::U64 => json!({"type": "string", "pattern": "^[0-9]{1,20}$"}),
+            Scalar::I64 => json!({"type": "string", "pattern": "^-?[0-9]{1,19}$"}),
         }
     }
 }
@@ -278,11 +279,20 @@ mod tests {
         assert_eq!(sent([u8::MAX, 0]), ("u8[2]".into(), json!([255, 0])));
         assert_eq!(sent(u16::MAX), ("u16".into(), json!(u16::MAX)));
         assert_eq!(sent(u32::MAX), ("u32".into(), json!(u32::MAX)));
-        assert_eq!(sent(u64::MAX), ("u64".into(), json!(u64::MAX)));
+        assert_eq!(
+            sent(u64::MAX),
+            ("u64".into(), json!("18446744073709551615"))
+        );
         assert_eq!(sent([i8::MIN, -1]), ("i8[2]".into(), json!([-128, -1])));
         assert_eq!(sent(i16::MIN), ("i16".into(), json!(i16::MIN)));
         assert_eq!(sent(i32::MIN), ("i32".into(), json!(i32::MIN)));
-        assert_eq!(sent(i64::MIN), ("i64".into(), json!(i64::MIN)));
+        assert_eq!(
+            sent(i64::MIN),
+            ("i64".into(), json!("-9223372036854775808"))
+        );
+        let ends = [i64::MAX, -1];
+        let text = json!(["9223372036854775807", "-1"]);
+        assert_eq!(sent(ends), ("i64[2]".into(), text));
         let floats = [0.5f32, -2.0, f32::NEG_INFINITY];
         assert_eq!(sent(floats), ("f32[3]".into(), json!([0.5, -2.0, null])));
         assert_eq!(sent(0.1f64), ("f64".into(), json!(0.1)));

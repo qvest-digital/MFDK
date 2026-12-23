@@ -408,9 +408,10 @@ client                               replica
   most 8 per topic, and more is cut to 8. A `telemetry` message uses one
   up. It carries the `slot` in the set of the engine that computed it, 0
   for a singleton, the start of its tick as `t`, in TAI, and the `value`,
-  with `null` for a float that is not finite. When the stream sends a
-  `snapshot` because it fell behind, the credit of every topic drops to
-  zero, so grant it again after each `snapshot`.
+  with `null` for a float that is not finite and a decimal string for a
+  `u64` or `i64`. When the stream sends a `snapshot` because it fell
+  behind, the credit of every topic drops to zero, so grant it again
+  after each `snapshot`.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
   pings more often sees a lost link in its own time.
