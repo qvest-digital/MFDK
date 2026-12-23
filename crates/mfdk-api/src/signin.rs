@@ -555,9 +555,10 @@ impl SignIn {
                     cookies.push(c);
                 }
                 // The issuer is down: the session serves on, API requests
-                // included, until the grace ends.
+                // included, until the grace ends, within the session's end.
                 Err(Exchange::Unreachable(_)) if now < inner_exp + RENEW_GRACE => {
-                    s["grace_until"] = json!(inner_exp + RENEW_GRACE);
+                    let ends = s["ends"].as_u64().unwrap_or_default();
+                    s["grace_until"] = json!((inner_exp + RENEW_GRACE).min(ends));
                     let Some(c) = self.seal_session(&mut s) else {
                         return problem(&Problem::new("internal").detail("no session key"));
                     };
@@ -736,27 +737,33 @@ mod tests {
         SignIn::new(issuer, Session::default(), keyring(&["k"]))
     }
 
-    // The grace ends RENEW_GRACE after the ID token's expiry, however often
-    // it is taken, and also for a cookie it makes too large to keep its
-    // refresh token.
+    // The grace ends RENEW_GRACE after the ID token's expiry, or with the
+    // session if that is earlier, however often it is taken, and also for a
+    // cookie it makes too large to keep its refresh token.
     #[tokio::test]
     async fn the_grace_ends_a_fixed_time_after_the_expiry() {
         let a = cut_off();
         let aad = a.aad("session");
         let sealed = |s: &Value| a.keys.lock().unwrap().seal(&aad, s).unwrap();
         let expired = now() - 600;
-        let grace = json!(expired + RENEW_GRACE);
-        let session = |name: usize| {
+        let full = expired + RENEW_GRACE;
+        let session = |name: usize, ends: u64| {
             json!({
                 "sid": "s", "name": "n".repeat(name), "refresh": "r", "roles": [],
-                "inner_exp": expired, "signed_in": expired, "ends": now() + SESSION_TTL,
+                "inner_exp": expired, "signed_in": expired, "ends": ends,
             })
         };
+        let later = now() + SESSION_TTL;
         let largest = (0..MAX_COOKIE)
-            .rfind(|n| sealed(&session(*n)).len() <= MAX_COOKIE)
+            .rfind(|n| sealed(&session(*n, later)).len() <= MAX_COOKIE)
             .unwrap();
-        for (name, renewable) in [(1, true), (largest, false)] {
-            let mut cookie = format!("{SESSION_COOKIE}={}", sealed(&session(name)));
+        for (name, ends, grace, renewable) in [
+            (1, later, full, true),
+            (largest, later, full, false),
+            (largest, full - 60, full - 60, false),
+        ] {
+            let grace = json!(grace);
+            let mut cookie = format!("{SESSION_COOKIE}={}", sealed(&session(name, ends)));
             for _ in 0..2 {
                 let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
                 let r = a.current(&headers).await;
