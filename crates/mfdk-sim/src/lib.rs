@@ -383,6 +383,20 @@ impl Case {
         Harness.time_of(self.rate, self.index(i))
     }
 
+    /// The digest voter `v` holds tick `i` with. `grain`, the last grain it
+    /// read before, becomes the one it holds at `i`.
+    fn digest(&self, v: usize, i: u64, grain: &mut Option<u64>) -> u64 {
+        if let Some(o) = &self.outage {
+            let late = i + 1 == o.from && !o.reached.contains(&v);
+            if late || (o.from..o.until).contains(&i) {
+                return mix(1, grain.map_or(0, |g| g + 1));
+            }
+            *grain = Some(i);
+        }
+        let missed = |o: &Input| o.missed.contains(&(v, i));
+        u64::from(self.input.as_ref().is_some_and(missed))
+    }
+
     fn block(&self) -> Option<u64> {
         self.input.as_ref().and_then(|i| i.block)
     }
@@ -1580,14 +1594,8 @@ impl Sim<'_> {
                 None if case.class3.is_some() => signal,
                 None => state,
             };
-            let mut digest = u64::from(missed);
-            if let Some(o) = &case.outage {
-                let late = i + 1 == o.from && !o.reached.contains(&v);
-                if late || (o.from..o.until).contains(&i) {
-                    digest = mix(1, voter.grain.map_or(0, |g| g + 1));
-                } else {
-                    voter.grain = Some(i);
-                }
+            let digest = case.digest(v, i, &mut voter.grain);
+            if case.outage.is_some() {
                 content = mix(content, voter.grain.map_or(0, |g| g + 1));
             }
             let absolute = case.index(i);
@@ -1597,6 +1605,10 @@ impl Sim<'_> {
                 voter.contact.record_unit(unit(absolute, content));
             }
             let completed = case.completes(i);
+            let rank = |contact: &Contact, start| match case.outage {
+                Some(_) => v as u8,
+                None => contact.rank(start),
+            };
             let computed = Computed {
                 tick: Tick {
                     output: 0,
@@ -1608,10 +1620,7 @@ impl Sim<'_> {
                 k: 0,
                 digest,
                 may_commit_through: true,
-                rank: match case.outage {
-                    Some(_) => v as u8,
-                    None => voter.contact.rank(start),
-                },
+                rank: rank(&voter.contact, start),
                 halted: false,
                 diverged: voter.commands.diverged(),
                 clock_verified: if case.verify_clocks {
@@ -1626,13 +1635,13 @@ impl Sim<'_> {
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
                 // As the runtime's decider does with the ticks it was handed.
+                let mut grain = voter.grain;
                 for j in voter.reads.range(i + 1..).map(|(&j, _)| j) {
                     let (start, end) = (case.start(j), case.start(j + 1));
                     let due = end + voter.contact.timing(start).m;
                     if now < due + case.compute {
                         break;
                     }
-                    let missed = |o: &Input| o.missed.contains(&(v, j));
                     let switch = splice(case).switch_at(case.index(j));
                     let later = Computed {
                         tick: Tick {
@@ -1642,8 +1651,8 @@ impl Sim<'_> {
                             due,
                             ..computed.tick
                         },
-                        digest: u64::from(case.input.as_ref().is_some_and(missed)),
-                        rank: voter.contact.rank(start),
+                        digest: case.digest(v, j, &mut grain),
+                        rank: rank(&voter.contact, start),
                         unit: None,
                         boundary: Harness.time_of(case.rate, switch),
                         ..computed
