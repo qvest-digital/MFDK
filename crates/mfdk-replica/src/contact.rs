@@ -267,6 +267,9 @@ struct Peer {
     /// Its newest record of each NMOS port this voter has too, and when it
     /// arrived.
     ports: Vec<(u64, PortRecord)>,
+    /// How far it had processed as it first reported itself diverged, `None`
+    /// while it does not: it withholds every later tick.
+    diverged_from: Option<u64>,
     /// How far it had processed as a report first showed an entry decided
     /// that it had held unresolved: the decision can diverge it on its next
     /// tick.
@@ -466,6 +469,8 @@ pub struct Contact {
     /// The function state differs from what the log decided: every tick
     /// is withheld until a resync.
     diverged: bool,
+    /// How far it had processed as it diverged, as [`Peer::diverged_from`].
+    diverged_from: Option<u64>,
     /// A decision contradicted the command timeline, as the last tick
     /// decided found it: only a resync replaces that state.
     contradicted: bool,
@@ -636,6 +641,7 @@ impl Contact {
             jitter: Window::new(BUCKET, 0),
             ticks: Vec::with_capacity(TICKS),
             diverged: false,
+            diverged_from: None,
             contradicted: false,
             settling: None,
             diverged_by: None,
@@ -2686,6 +2692,7 @@ impl Contact {
 
     fn undiverge(&mut self) {
         self.diverged = false;
+        self.diverged_from = None;
         self.diverged_by = None;
         self.own.diverged = false;
         self.awaited.clear();
@@ -2778,6 +2785,8 @@ impl Contact {
         if plausible(report.sent_at, received_at) {
             peer.heard_through = peer.heard_through.max(report.sent_at);
         }
+        let processed = report.own.processed.unwrap_or(u64::MAX);
+        peer.diverged_from = (report.own.diverged).then(|| peer.diverged_from.unwrap_or(processed));
         if peer.last.as_ref().is_some_and(|l| {
             let mut held = l.unresolved.iter();
             held.any(|i| !report.unresolved.contains(i))
@@ -2888,6 +2897,7 @@ impl Contact {
                     stepped_at: None,
                     timed: Fixed::new(),
                     ports: Vec::with_capacity(self.ports.len()),
+                    diverged_from: None,
                     settling: None,
                 });
                 self.peers.len() - 1
@@ -3308,6 +3318,8 @@ impl Contact {
     pub fn diverge(&mut self) {
         self.withdraw(0);
         self.diverged = true;
+        let processed = self.own.processed.unwrap_or(u64::MAX);
+        self.diverged_from.get_or_insert(processed);
         self.own.diverged = true;
         self.awaited.clear();
         self.shadow_units.clear();
@@ -3476,9 +3488,14 @@ impl Contact {
     /// entry at `index`, does not hold it unresolved and processed past
     /// `apply_ns`: its function state holds the entry's commands. A report
     /// whose unresolved list is full counts for nothing, since it may
-    /// leave the entry out.
+    /// leave the entry out. Nor does an engine that diverged before
+    /// `apply_ns`: it withheld every tick that holds the commands, and an
+    /// entry that stood for it would diverge the sound engines that hold it
+    /// unresolved, the last one too.
     pub fn applied_by_some(&self, index: u64, apply_ns: u64, now: u64) -> bool {
-        let own = self.committed.is_some_and(|c| c.index >= index)
+        let lost = |diverged_from: Option<u64>| diverged_from.is_some_and(|p| p < apply_ns);
+        let own = !lost(self.diverged_from)
+            && self.committed.is_some_and(|c| c.index >= index)
             && self.own.processed.is_some_and(|p| p >= apply_ns)
             && !self
                 .known
@@ -3487,7 +3504,7 @@ impl Contact {
         own || self
             .peers
             .iter()
-            .filter(|p| !self.silent(p.id, now))
+            .filter(|p| !self.silent(p.id, now) && !lost(p.diverged_from))
             .filter_map(|p| p.last.as_ref())
             .any(|r| {
                 r.own.role == Role::Engine

@@ -315,6 +315,34 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     assert!(cs[2].rebuild(40 * MS));
 }
 
+// Entry 9 applies at 100 ms, 2 held it in time and 1 did not. Where 2
+// diverged before that point, no tick with the entry went out, and it does
+// not stand for 2. Where 2 diverged after it, one may have.
+#[test]
+fn an_engine_that_diverged_before_an_entry_applied_does_not_count() {
+    let (a, nine) = (100 * MS, id(1, 9));
+    for (diverges, counts) in [(90 * MS, false), (110 * MS, true)] {
+        let mut cs = mesh(3);
+        super::departures::built(&mut cs);
+        cs[1].committed(nine, a, None, 0);
+        for now in (0..=120 * MS).step_by(PERIOD as usize) {
+            for c in &mut cs {
+                c.set_processed(Some(now), None);
+            }
+            if now == diverges {
+                cs[1].diverge();
+            }
+            if now == a + PERIOD {
+                cs[0].committed(nine, a, None, now);
+            }
+            rounds(&mut cs, now, now, &[]);
+        }
+        for c in &cs[..2] {
+            assert_eq!(c.applied_by_some(9, a, 120 * MS), counts, "{}", c.me);
+        }
+    }
+}
+
 // A lone voter can have a majority in its current group. Readiness
 // requires contact with two of three or three of five configured voters.
 #[test]
