@@ -2464,7 +2464,7 @@ where
                     raise_capped: r.raise_capped.load(Ordering::Relaxed),
                 });
                 verified = sample.verified;
-                applying = (r.exchange).with(|c, _| c.known_commit() > m.last_applied);
+                applying = (r.exchange).with(|c, _| c.behind(m.last_applied));
                 obs.replica(sample);
                 let mut nodes = config.nodes();
                 let witness = nodes.find(|(_, n)| n.slot == mfdk_replica::witness::SLOT);

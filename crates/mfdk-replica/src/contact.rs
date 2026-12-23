@@ -3795,6 +3795,12 @@ impl Contact {
         reported.chain(self.committed).max()
     }
 
+    /// Whether a log applied through `applied` lacks a commit this voter
+    /// knows.
+    pub fn behind(&self, applied: Option<LogId<NodeId>>) -> bool {
+        self.known_commit() > applied
+    }
+
     /// The last entry of the newest snapshot `voter` reported holding,
     /// read from its own report.
     pub fn snapshot_index(&self, voter: NodeId) -> Option<u64> {

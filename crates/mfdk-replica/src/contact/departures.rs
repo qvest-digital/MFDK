@@ -742,3 +742,21 @@ fn an_engines_series_follow_its_contact() {
     assert_eq!(named(1, [5; 32], 0), [1.0, 0.0, 1.0]);
     assert_eq!(named(2, [0; 32], 7), [0.0, 1.0, 1.0]);
 }
+
+// A voter that starts on its log is behind from the first report that
+// names a newer commit, its own log's included, until it applied that one.
+#[test]
+fn a_log_is_behind_the_newest_commit_a_peer_reports() {
+    let mut cs = mesh(None);
+    assert!(!cs[0].behind(None), "no commit known");
+    let blank = openraft::Entry::<crate::TypeConfig> {
+        log_id: id(6),
+        payload: openraft::EntryPayload::Blank,
+    };
+    cs[1].follow(Change::Committed(&blank), 0);
+    assert!(!cs[0].behind(None), "not reported yet");
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].behind(None));
+    assert!(cs[0].behind(Some(id(5))));
+    assert!(!cs[0].behind(Some(id(6))));
+}
