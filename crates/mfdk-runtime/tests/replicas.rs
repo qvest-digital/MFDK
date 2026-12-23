@@ -4957,7 +4957,13 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
             });
         }
     };
+    // An engine that holds an entry unresolved keeps its state until the
+    // leader's decision: moved past a command's apply point, it diverges
+    // without a command that stands, and with one the leader moves.
     let reduce = |r: &Replica| {
+        if r.exchange.with(|c, _| c.unresolved_here().next().is_some()) {
+            return;
+        }
         let mut c = r.commands.timeline().lock().unwrap();
         c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
     };
@@ -5021,9 +5027,16 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
     replicas.remove(k).stop();
     replicas.insert(k, again(&set, k as u32));
     lanes.insert(k, fences(&replicas[k..=k]).remove(0));
+    let (_, logged) = replicas[led].horizon();
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
         let closed = |r: &Replica| {
+            // A reducer takes nothing before its log is replayed. A state
+            // moved past the command's apply point before the log gave the
+            // command diverges at the decision that it stands.
+            if r.horizon().1 < logged {
+                return false;
+            }
             reduce(r);
             let commands = r.commands.timeline().lock().unwrap();
             let port = commands.observed().connections.get(RECEIVER);
@@ -5040,7 +5053,11 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
             if decide(&mut lanes, tick, digests).0[k] {
                 break;
             }
-            assert!(Instant::now() < deadline, "never commits under {digests:?}");
+            assert!(
+                Instant::now() < deadline,
+                "never commits under {digests:?}: {:?}",
+                lanes[k].1.branch(0)
+            );
         }
     });
     for r in replicas {
