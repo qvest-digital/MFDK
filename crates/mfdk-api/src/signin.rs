@@ -354,13 +354,15 @@ impl SignIn {
 
     /// The cookie of session `s`. A cookie larger than [`MAX_COOKIE`]
     /// drops the refresh token and lasts [`SESSION_TTL`] from now, within
-    /// [`MAX_SESSION`] of sign-in.
+    /// [`MAX_SESSION`] of sign-in, and in its grace no longer than that.
     fn seal_session(&self, s: &mut Value) -> Option<String> {
         let keys = self.keys.lock().unwrap();
         let aad = self.aad("session");
         let mut sealed = keys.seal(&aad, s)?;
         if sealed.len() > MAX_COOKIE {
-            let ends = (now() + SESSION_TTL).min(s["signed_in"].as_u64()? + MAX_SESSION);
+            let ends = (now() + SESSION_TTL)
+                .min(s["signed_in"].as_u64()? + MAX_SESSION)
+                .min(s["grace_until"].as_u64().unwrap_or(u64::MAX));
             s["refresh"] = Value::Null;
             s["ends"] = json!(ends);
             s["inner_exp"] = json!(ends);
@@ -724,16 +726,61 @@ mod tests {
         assert!(ring.seal("ctx", &json!(1)).unwrap().starts_with("key-10a."));
     }
 
+    /// A replica whose issuer refuses every connection.
+    fn cut_off() -> SignIn {
+        let settings = crate::oidc::Settings {
+            issuer: "https://127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        let issuer = Issuer::new(settings, b"").unwrap();
+        SignIn::new(issuer, Session::default(), keyring(&["k"]))
+    }
+
+    // The grace ends RENEW_GRACE after the ID token's expiry, however often
+    // it is taken, and also for a cookie it makes too large to keep its
+    // refresh token.
+    #[tokio::test]
+    async fn the_grace_ends_a_fixed_time_after_the_expiry() {
+        let a = cut_off();
+        let aad = a.aad("session");
+        let sealed = |s: &Value| a.keys.lock().unwrap().seal(&aad, s).unwrap();
+        let expired = now() - 600;
+        let grace = json!(expired + RENEW_GRACE);
+        let session = |name: usize| {
+            json!({
+                "sid": "s", "name": "n".repeat(name), "refresh": "r", "roles": [],
+                "inner_exp": expired, "signed_in": expired, "ends": now() + SESSION_TTL,
+            })
+        };
+        let largest = (0..MAX_COOKIE)
+            .rfind(|n| sealed(&session(*n)).len() <= MAX_COOKIE)
+            .unwrap();
+        for (name, renewable) in [(1, true), (largest, false)] {
+            let mut cookie = format!("{SESSION_COOKIE}={}", sealed(&session(name)));
+            for _ in 0..2 {
+                let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
+                let r = a.current(&headers).await;
+                assert_eq!(r.status(), 200);
+                let Some(set) = r.headers().get(header::SET_COOKIE) else {
+                    break;
+                };
+                cookie = set.to_str().unwrap().split(';').next().unwrap().to_owned();
+            }
+            let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
+            let s = a.session_of(&headers).unwrap();
+            assert_eq!(s["grace_until"], grace);
+            assert_eq!(s["refresh"].is_string(), renewable);
+            if !renewable {
+                assert_eq!((&s["ends"], &s["inner_exp"]), (&grace, &grace));
+            }
+        }
+    }
+
     // A cookie too large for a browser drops the refresh token and lasts
     // SESSION_TTL from now, even long after sign-in.
     #[test]
     fn an_oversized_cookie_lasts_from_now() {
-        let settings = crate::oidc::Settings {
-            issuer: "https://issuer.test".into(),
-            ..Default::default()
-        };
-        let issuer = Issuer::new(settings, b"").unwrap();
-        let a = SignIn::new(issuer, Session::default(), keyring(&["k"]));
+        let a = cut_off();
         let now = now();
         let mut s = json!({
             "signed_in": now - 9 * 3600, "ends": now + 3600, "inner_exp": now + 300,

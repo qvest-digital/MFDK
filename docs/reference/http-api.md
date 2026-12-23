@@ -686,7 +686,8 @@ token, answers 200 with the session as it
 stands before the expiry, and ends the session after it. A session ends
 by the issuer's refresh lifetime, else 12 h, and at most 7 days after
 sign-in; a cookie above 3800 bytes drops its refresh token and lasts 8
-h. A replica remembers 65536 sessions signed out on it; another replica
+h, or only to the end of those 15 minutes when it passes the limit in
+them. A replica remembers 65536 sessions signed out on it; another replica
 stops a signed-out session once its renewal fails and its ID token
 expired.
 
