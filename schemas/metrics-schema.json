@@ -391,6 +391,36 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_apply_lead_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The lead this replica stamps commands with as the leader, NaN while it does not lead",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_apply_lead_cap_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The most the apply lead rises to with the timing in force",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_apply_lead_raised_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Times the slack the engine reported raised the apply lead, counted by the leader it was reported to",
+      "labels": {"peer": "slot"},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_store_bytes",
       "type": "gauge",
       "unit": "bytes",

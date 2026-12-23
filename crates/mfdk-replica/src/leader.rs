@@ -997,6 +997,11 @@ impl Leader {
     pub fn lead(&self) -> &Lead {
         &self.lead
     }
+
+    /// [`Lead::take_raises`] of its lead.
+    pub fn take_raises(&mut self) -> std::collections::BTreeMap<crate::NodeId, u64> {
+        self.lead.take_raises()
+    }
 }
 
 /// The log index, input, digest and apply point of the flow the entry at

@@ -680,7 +680,7 @@ fn the_fence_covers_what_every_set_in_force_echoed() {
 #[test]
 fn an_engines_series_follow_its_contact() {
     let registry = mfdk_obs::metrics::Registry::new();
-    let mut series = crate::series::Voter::register(&registry);
+    let mut series = crate::series::Voter::register(&registry, &["0".into(), "1".into()], 50 * MS);
     let mut read = |c: &Contact, now| {
         series.sample(c, Some(3), now);
         let page = registry.render();
@@ -706,6 +706,10 @@ fn an_engines_series_follow_its_contact() {
     let lag = at(LAG);
     assert!((0.0..=0.004).contains(&lag), "{lag}");
     assert_eq!(at("mfdk_command_build_lead_seconds "), 0.007);
+    // The least lead of T is above 50 ms less a tick.
+    let cap = (T.lead_min() + 50 * MS) as f64 / 1e9;
+    assert_eq!(at("mfdk_replica_apply_lead_cap_seconds "), cap);
+    assert!(at("mfdk_replica_apply_lead_seconds ").is_nan(), "no leader");
     assert_eq!(at("mfdk_replica_roll_departed "), 0.0);
     assert_eq!(mismatch(&at), [0.0; 3]);
     // Nothing echoes from here on.

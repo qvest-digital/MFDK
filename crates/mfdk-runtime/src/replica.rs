@@ -1105,6 +1105,9 @@ impl Replica {
             if let Some((_, cause)) = gated.into_iter().find(|(gated, _)| *gated) {
                 let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
                 self.intake.gate(leader.as_mut().map(|(_, l)| l), cause);
+                if let Some(obs) = crate::obs::get() {
+                    obs.apply_lead(None, &[]);
+                }
                 continue;
             }
             let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
@@ -1232,6 +1235,14 @@ impl Replica {
                     )
                 })
             });
+            if let Some(obs) = crate::obs::get() {
+                let raises = leader.take_raises();
+                let slots = m.membership_config.nodes();
+                let raises: Vec<_> = slots
+                    .filter_map(|(id, n)| Some((n.slot.as_str(), *raises.get(id)?)))
+                    .collect();
+                obs.apply_lead(Some(leader.lead().ns()), &raises);
+            }
             for (id, why) in turn.iter().flat_map(|t| &t.refused) {
                 self.intake.answer(*id, Err(Forward::Refused(*why)));
             }

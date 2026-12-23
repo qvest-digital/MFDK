@@ -1029,6 +1029,18 @@ impl Obs {
         exchange.with(|c, now| voter.sample(c, witness, now));
     }
 
+    /// The lead the replica stamps commands with, `None` while it does not
+    /// lead, and how often each engine's slack raised it since the last call,
+    /// by slot.
+    pub fn apply_lead(&self, lead: Option<u64>, raises: &[(&str, u64)]) {
+        let Some(r) = &self.replica else { return };
+        let of = r.peers.lock().unwrap_or_else(|e| e.into_inner());
+        of.1.leads(lead);
+        for (slot, n) in raises {
+            of.1.raised(slot, *n);
+        }
+    }
+
     /// What the replica's `store` holds against its bound.
     pub fn store(&self, store: &mfdk_replica::store::Store) {
         if let Some(r) = &self.replica {
@@ -1470,7 +1482,13 @@ impl Replica {
                 reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
             },
             transport: Transport::register(r, &b.peers),
-            peers: Mutex::new((Peers::register(r, b.peers.clone()), Voter::register(r))),
+            peers: {
+                let mut engines = b.peers.clone();
+                engines.push(b.slot.to_string());
+                engines.retain(|s| s != mfdk_replica::witness::SLOT);
+                let voter = Voter::register(r, &engines, b.tick_ns);
+                Mutex::new((Peers::register(r, b.peers.clone()), voter))
+            },
             resyncs: metrics::closed(metrics::spec(RESYNCS), "outcome")
                 .into_iter()
                 .map(|o| (o.clone(), r.counter(RESYNCS, &[("outcome", &o)])))
@@ -1870,7 +1888,7 @@ mod tests {
             let count_of = |ports, more| series(profile, ports, more, false);
             let base = count_of((0, 0), (2, 1));
             let per_peer = count_of((0, 0), (3, 1)) - base;
-            assert_eq!(per_peer, if profile == "singleton" { 0 } else { 9 });
+            assert_eq!(per_peer, if profile == "singleton" { 0 } else { 10 });
             assert_eq!(count_of((0, 0), (2, 2)) - base, 9, "per command");
             for (histogram, most) in [(false, 26), (true, 45)] {
                 let count = |i, o| series(profile, (i, o), (2, 1), histogram);
@@ -2042,6 +2060,25 @@ mod tests {
             value(&text, "mfdk_rt_heartbeat_total{thread=\"supervisor\"}"),
             2.0
         );
+    }
+
+    // The leader's lead, and whose slack raised it; NaN once it leads no
+    // more, while the counts stay.
+    #[test]
+    fn the_apply_lead_is_the_leaders() {
+        let o = obs("lockstep");
+        let lead = || value(&o.registry.render(), "mfdk_replica_apply_lead_seconds");
+        assert!(lead().is_nan());
+        o.apply_lead(Some(41_000_000), &[("0", 1), ("2", 3)]);
+        assert_eq!(lead(), 0.041);
+        o.apply_lead(None, &[]);
+        assert!(lead().is_nan());
+        let text = o.registry.render();
+        let raised = |slot| {
+            let series = format!("mfdk_replica_apply_lead_raised_total{{peer=\"{slot}\"}}");
+            value(&text, &series)
+        };
+        assert_eq!((raised(0), raised(2)), (1.0, 3.0));
     }
 
     // A replica exports when its peer CA and its leaf expire and counts

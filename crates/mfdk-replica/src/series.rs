@@ -11,6 +11,7 @@ use tokio_rustls::rustls::{self, AlertDescription};
 use crate::NodeId;
 use crate::contact::Contact;
 use crate::exchange::Exchange;
+use crate::stamp;
 
 /// The series of a voter's contact exchange, one of each per peer slot.
 pub struct Peers {
@@ -87,13 +88,24 @@ pub struct Voter {
     mismatch: Vec<(String, Gauge)>,
     roll_departed: Gauge,
     build_lead: Gauge,
+    lead: Gauge,
+    lead_cap: Gauge,
+    /// By the engine's slot.
+    raised: Vec<(String, Counter)>,
+    /// One tick of the set's reference rate, in ns.
+    tick_ns: u64,
 }
 
 impl Voter {
-    pub fn register(r: &Registry) -> Voter {
+    /// Registers the series in a set of the engines in `slots` that ticks
+    /// every `tick_ns`.
+    pub fn register(r: &Registry, slots: &[String], tick_ns: u64) -> Voter {
+        const RAISED: &str = "mfdk_replica_apply_lead_raised_total";
         const MISMATCH: &str = "mfdk_replica_compat_mismatch";
         let fence_lag = r.gauge("mfdk_replica_fence_lag_seconds", &[]);
         fence_lag.set(f64::NAN);
+        let lead = r.gauge("mfdk_replica_apply_lead_seconds", &[]);
+        lead.set(f64::NAN);
         Voter {
             fence_lag,
             covered: None,
@@ -103,6 +115,12 @@ impl Voter {
                 .collect(),
             roll_departed: r.gauge("mfdk_replica_roll_departed", &[]),
             build_lead: r.gauge("mfdk_command_build_lead_seconds", &[]),
+            lead,
+            lead_cap: r.gauge("mfdk_replica_apply_lead_cap_seconds", &[]),
+            raised: (slots.iter())
+                .map(|s| (s.clone(), r.counter(RAISED, &[("peer", s)])))
+                .collect(),
+            tick_ns,
         }
     }
 
@@ -122,6 +140,20 @@ impl Voter {
         let departed = c.roll_departed(|v| Some(v) != witness, now);
         self.roll_departed.set(f64::from(u8::from(departed)));
         self.build_lead.set(seconds(Some(c.build_lead(now))));
+        let cap = stamp::cap(c.largest_from(now).lead_min(), self.tick_ns);
+        self.lead_cap.set(seconds(Some(cap)));
+    }
+
+    /// The lead this replica stamps with, `None` while it does not lead.
+    pub fn leads(&self, lead: Option<u64>) {
+        self.lead.set(seconds(lead));
+    }
+
+    /// The slack the engine in `slot` reported raised the lead `n` times.
+    pub fn raised(&self, slot: &str, n: u64) {
+        if let Some((_, c)) = self.raised.iter().find(|(s, _)| s == slot) {
+            c.add(n);
+        }
     }
 }
 

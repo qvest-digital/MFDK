@@ -80,8 +80,16 @@ pub struct Lead {
     /// The lead of each entry stamped in this term, and when.
     stamped: BTreeMap<u64, (u64, u64)>,
     capped: Option<NodeId>,
+    /// The rises not taken yet, by the replica whose slack asked for them.
+    raised: BTreeMap<NodeId, u64>,
     lower_since: Option<u64>,
     fell_at: u64,
+}
+
+/// The cap of the lead of a set whose least lead is `lead_min` and whose
+/// tick is `tau`, in ns.
+pub fn cap(lead_min: u64, tau: u64) -> u64 {
+    CAP_MIN.max(lead_min + tau)
 }
 
 impl Lead {
@@ -102,6 +110,7 @@ impl Lead {
             window: BTreeMap::new(),
             stamped: BTreeMap::new(),
             capped: None,
+            raised: BTreeMap::new(),
             lower_since: None,
             fell_at: 0,
         };
@@ -114,13 +123,19 @@ impl Lead {
     /// minute, as it does from its slack.
     pub fn least(&mut self, lead_min: u64) {
         self.min = lead_min;
-        self.cap = CAP_MIN.max(lead_min + self.tau);
+        self.cap = cap(lead_min, self.tau);
         self.lead = self.lead.max(self.min).min(self.cap);
     }
 
     /// The lead in ns.
     pub fn ns(&self) -> u64 {
         self.lead
+    }
+
+    /// How often the slack of each replica raised the lead since the last
+    /// call.
+    pub fn take_raises(&mut self) -> BTreeMap<NodeId, u64> {
+        std::mem::take(&mut self.raised)
     }
 
     /// The replica whose slack holds the lead at its cap, if it is there.
@@ -152,7 +167,11 @@ impl Lead {
         let sample = at.entry(bucket).or_insert((0, from));
         *sample = (sample.0 + 1, from);
         let (needed, by) = self.needed();
-        self.lead = self.lead.max(needed).min(self.cap);
+        let lead = self.lead.max(needed).min(self.cap);
+        if lead > self.lead {
+            *self.raised.entry(by.unwrap_or(from)).or_default() += 1;
+        }
+        self.lead = lead;
         self.capped = by.filter(|_| needed > self.cap);
     }
 
@@ -412,6 +431,12 @@ mod tests {
         // An entry of another term counts for nothing.
         l.record(3, 9, -50 * MS as i64, 0);
         assert_eq!(l.ns(), 41 * MS);
+        // More slack than that raises nothing; less does, for its replica.
+        l.record(2, 1, 5 * MS as i64, 0);
+        l.record(2, 1, 0, 0);
+        assert_eq!(l.ns(), 42 * MS);
+        assert_eq!(l.take_raises(), BTreeMap::from([(2, 1), (3, 1)]));
+        assert!(l.take_raises().is_empty(), "taken");
     }
 
     #[test]

@@ -630,6 +630,38 @@
           "legendFormat": "{{pod}} roll departed"
         }
       ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Apply lead against its cap",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 96
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (pod) (mfdk_replica_apply_lead_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}}, s"
+        },
+        {
+          "refId": "B",
+          "expr": "max(mfdk_replica_apply_lead_cap_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "cap, s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (peer) (increase(mfdk_replica_apply_lead_raised_total{namespace=\"$namespace\", release=\"$release\"}[5m]))",
+          "legendFormat": "raised for {{peer}}"
+        }
+      ]
     }
   ]
 }
