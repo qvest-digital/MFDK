@@ -264,7 +264,7 @@ first:     none named yet: a committing replica that reports a key,
 apply at:  the floor the entry is stamped at; for each further naming in
            a row made while no engine heard commits, 1, 3, then 7 leads
            past it, so an engine slow to learn one learns the next in
-           time
+           time; never before a naming logged earlier
 P:         per output, the first switch point at or after the apply
            point
 start:     the end of the first whole unit from P on every output,

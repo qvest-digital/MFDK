@@ -3503,6 +3503,11 @@ impl Contact {
         (*o.ids.first()? != self.me).then_some(o.at)
     }
 
+    /// The latest apply point of the namings this voter knows, 0 for none.
+    pub fn last_naming(&self) -> u64 {
+        self.baselines.iter().map(|o| o.at).max().unwrap_or(0)
+    }
+
     fn baseline_at(&self, t: u64) -> Option<&Order> {
         self.baselines.iter().rev().find(|o| o.at <= t)
     }

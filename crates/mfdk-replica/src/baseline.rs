@@ -129,6 +129,11 @@ impl Candidate {
     }
 }
 
+/// Whether no engine of `candidates` is heard committing.
+fn dark(candidates: &[Candidate]) -> bool {
+    !candidates.iter().any(|c| c.heard && c.committing)
+}
+
 /// The order to name: the candidates that may be named, best first.
 pub fn order(candidates: &[Candidate]) -> Vec<NodeId> {
     let mut named: Vec<_> = candidates.iter().filter(|c| c.eligible()).collect();
@@ -227,9 +232,12 @@ impl Naming {
     /// for the first made while no engine heard commits, then 1, 3 and 7.
     /// With every engine in shadow only a naming its first engine learns in
     /// time ends that, and one that learned the last late would learn the
-    /// next late too.
-    pub fn backoff(&self) -> u64 {
-        (1 << self.unheeded.min(3)) - 1
+    /// next late too. None either while one of `candidates` commits.
+    pub fn backoff(&self, candidates: &[Candidate]) -> u64 {
+        match dark(candidates) {
+            true => (1 << self.unheeded.min(3)) - 1,
+            false => 0,
+        }
     }
 
     /// The naming to stamp at `now` for the apply point `apply`, if it
@@ -251,7 +259,7 @@ impl Naming {
         if current.is_none() && candidates.len() <= 1 {
             return None;
         }
-        let dark = !candidates.iter().any(|c| c.heard && c.committing);
+        let dark = dark(candidates);
         if !dark {
             self.unheeded = 0;
         }
@@ -938,13 +946,15 @@ mod tests {
         };
         let mut n = Naming::default();
         for (k, leads) in (1..).zip([0, 1, 3, 7, 7]) {
-            assert_eq!(n.backoff(), leads);
+            assert_eq!(n.backoff(&[ready(1)]), leads);
             let now = 2 * k * INFLIGHT;
             assert!(n.name(&[ready(1)], Some(stalled), None, now, now).is_some());
         }
+        assert_eq!(n.backoff(&[committing(1)]), 0, "at once");
         let now = 20 * INFLIGHT;
-        n.name(&[committing(1)], Some(current(&base)), None, now, now);
-        assert_eq!(n.backoff(), 0);
+        let heard = [ready(1), committing(2)];
+        assert!(n.name(&heard, Some(stalled), None, now, now).is_some());
+        assert_eq!(n.backoff(&[ready(1)]), 0);
     }
 
     // A naming of the baseline again equals the one in force from the

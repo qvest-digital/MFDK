@@ -757,7 +757,8 @@ impl Leader {
 
     /// The `Baseline` to append at `now`, if the rank order or the key
     /// changes ([`Naming::name`]). It is stamped at its floor, and applies
-    /// there or [`Naming::backoff`] leads later; `splices` place each output's P and first unit
+    /// there or [`Naming::backoff`] leads later, and no earlier than one
+    /// before it; `splices` place each output's P and first unit
     /// for its start bound, and `target` is the digest of the revision a
     /// roll moves the engines to. Without an estimate E nothing is named.
     pub fn name(
@@ -779,8 +780,12 @@ impl Leader {
         });
         let mut candidates = contact.candidates(now);
         off_base(&mut candidates, self.with_base.as_deref());
-        let wait = self.naming.backoff() * lead;
-        let apply = self.lead.floor(math, e + wait, floor);
+        let wait = self.naming.backoff(&candidates) * lead;
+        // An earlier leader's naming can apply past the floor. One logged
+        // after it applies no earlier: of two, every engine follows the
+        // last logged, and a snapshot keeps them by apply point.
+        let least = floor.max(contact.last_naming());
+        let apply = self.lead.floor(math, e + wait, least);
         let named = self.naming.name(&candidates, current, target, apply, now)?;
         contact.raise_floor(floor);
         Some(Entry {
@@ -1577,6 +1582,76 @@ mod tests {
         let current = cs[0].current(&Harness, &[video], lead, apply_ns);
         assert_eq!(current.map(|(n, ..)| n.order), Some(order));
         assert_eq!(namings, 1, "named again in flight");
+    }
+
+    // With every engine withdrawn the first naming applies at its floor and
+    // the next, once that one is known lost, a lead past it.
+    #[test]
+    fn a_second_naming_nobody_heeds_applies_a_lead_past_its_floor() {
+        let mut cs = three_hashes([7; 32]);
+        let mut l = leader();
+        for (at, leads) in [(NOW + 20 * MS, 0), (NOW + 5 * S, 1)] {
+            for c in &mut cs {
+                c.withdraw(0);
+                c.set_processed(Some(at), None);
+            }
+            for now in (at..=at + 10 * MS).step_by(crate::contact::PERIOD as usize) {
+                crate::contact::departures::exchange(&mut cs, now, &[]);
+            }
+            let at = at + 10 * MS;
+            let entry = l.name(&Harness, &mut cs[0], &[], None, at).unwrap();
+            let Body::Baseline { apply_ns, .. } = entry.body else {
+                panic!("{entry:?}");
+            };
+            // On the grid of 20 ms, as the floor is.
+            let least = entry.e_ns + (1 + leads) * l.lead().ns();
+            assert!((least..least + 20 * MS).contains(&apply_ns), "{apply_ns}");
+            assert_eq!(apply_ns == entry.floor_ns, leads == 0);
+        }
+    }
+
+    // An earlier leader's naming applies several leads past the floor when
+    // another leader names. Were the later one to apply first, an engine
+    // that followed the log would keep to it, and one restored from a
+    // snapshot, which holds namings by apply point, would turn to the
+    // earlier one at its apply point.
+    #[test]
+    fn a_new_leaders_naming_applies_no_earlier_than_the_one_pending() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+        const PENDING: u64 = NOW + 500 * MS;
+        let mut cs = three_hashes([7; 32]);
+        let at = NOW + 10 * MS;
+        let naming = |order: &[crate::NodeId], apply_ns| Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Baseline {
+                order: order.to_vec(),
+                key: [1; 32],
+                versions: Default::default(),
+                apply_ns,
+            },
+        };
+        let raft = |index, entry: &Entry| openraft::Entry::<crate::TypeConfig> {
+            log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        };
+        let follow = |c: &mut Contact, index, entry: &Entry| {
+            c.follow(crate::store::Change::Committed(&raft(index, entry)), at);
+        };
+        follow(&mut cs[0], 1, &naming(&[3, 2, 1], PENDING));
+        let next = leader()
+            .name(&Harness, &mut cs[0], &[], None, at)
+            .expect("nothing is in force yet");
+        assert!(next.floor_ns < PENDING, "commands do not wait");
+        follow(&mut cs[0], 2, &next);
+        let mut state = crate::observe::Observed::default();
+        for e in [&naming(&[3, 2, 1], PENDING), &next] {
+            state.apply(&e.body);
+        }
+        cs[1].restore(&state);
+        let late = 2 * PENDING;
+        assert_eq!(cs[0].baseline(late), Some(1));
+        assert_eq!(cs[1].baseline(late), Some(1));
     }
 
     // Engine 1 is the baseline and the leader, and falls silent. Engine
