@@ -475,7 +475,7 @@ jobs:
         run: >-
           cargo test --locked -p mfdk-example-timecode -p mfdk-example-count
           -p mfdk-example-stubdev -p mfdk-example-gain -p mfdk-example-v210
-          -p mfdk-example-probe -p mfdk-example-tally --test run
+          -p mfdk-example-probe -p mfdk-example-tally --test run --test telemetry
           -- --include-ignored --test-threads=1
 
       - name: Dry run
