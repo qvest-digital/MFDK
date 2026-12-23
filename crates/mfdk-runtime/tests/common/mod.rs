@@ -150,6 +150,8 @@ impl Set {
     /// minutes ahead, past the end of any test.
     pub fn unled() -> Set {
         let mut set = Set::new(3, false);
+        // Slot 0 stamps the entry from its first read of the inputs.
+        set.starting.cap = 600_000 * MS;
         set.local = |_| Timing {
             cap: 600_000 * MS,
             ..TIMING

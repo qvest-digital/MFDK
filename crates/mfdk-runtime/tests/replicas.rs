@@ -3136,6 +3136,27 @@ fn a_shadow_voter_hashes_no_tick_it_computed_degraded() {
     assert!(!named_first(&lanes[s], replicas[s].id));
 }
 
+// A set no leader's turn decides for stamps its first timing entry past the
+// end of any test. One stamped a lead cap of [`TIMING`] ahead splits the set
+// for good on a loaded host: the engines that commit it late degrade every
+// tick from its apply point on, and the others do not.
+#[test]
+fn an_unled_sets_first_timing_entry_applies_past_the_test() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let deadline = Instant::now() + STUCK;
+    let at = loop {
+        let first = |r: &Replica| r.exchange.with(|c, _| Some(c.known().first()?.apply_ns));
+        if let Some(at) = first(&replicas[0]) {
+            break at;
+        }
+        assert!(Instant::now() < deadline, "no timing entry");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(at > tai_now() + 300_000 * MS);
+}
+
 // A voter whose outputs are all L2 has no hash to resume on. In shadow it
 // withholds the first tick, a whole grain computed there, leaves shadow
 // unverified at once, and commits the next tick. The set first commits
