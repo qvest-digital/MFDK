@@ -1215,6 +1215,53 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "applied": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "leader": {
+                      "pattern": "^[0-9]{1,20}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "learners": {
+                      "items": {
+                        "pattern": "^[0-9]{1,20}$",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "replica": {
+                      "pattern": "^[0-9]{1,20}$",
+                      "type": "string"
+                    },
+                    "term": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "voters": {
+                      "items": {
+                        "pattern": "^[0-9]{1,20}$",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "applied",
+                    "leader",
+                    "learners",
+                    "replica",
+                    "term",
+                    "voters"
+                  ],
                   "type": "object"
                 }
               }

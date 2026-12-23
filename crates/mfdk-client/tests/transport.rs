@@ -23,7 +23,7 @@ async fn scripted(codes: Vec<u16>) -> Client {
                 } else {
                     json!({"type":"snapshot","cursor":"a"})
                 };
-                for event in [json!({"type":"welcome","v":1,"replica":1}), sync] {
+                for event in [json!({"type":"welcome","v":1,"replica":"1"}), sync] {
                     ws.send(Message::text(event.to_string())).await.unwrap();
                 }
                 if code == 0 {
@@ -104,7 +104,7 @@ async fn interrupted_delta_sequence_applies_each_change_once() {
             let hello: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
             assert_eq!(hello["resume"].as_str(), from);
             ws.send(Message::text(
-                json!({"type":"welcome","v":1,"replica":1}).to_string(),
+                json!({"type":"welcome","v":1,"replica":"1"}).to_string(),
             ))
             .await
             .unwrap();

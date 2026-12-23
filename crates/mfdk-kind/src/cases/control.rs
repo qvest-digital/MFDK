@@ -48,8 +48,9 @@ pub(super) fn failover(
         let path = format!("/api/v1/namespaces/{ns}/pods/{pod}:8080/proxy/api/v1/replicas");
         let body = cluster.kubectl(&["get", "--raw", &path]).map_err(|e| e.0)?;
         let id = serde_json::from_str::<Value>(&body)?["replica"]
-            .as_u64()
-            .ok_or("missing engine id")?;
+            .as_str()
+            .ok_or("missing engine id")?
+            .parse::<u64>()?;
         ids.insert(id, pod);
     }
     let mut proxy = Proxy(
@@ -187,7 +188,7 @@ async fn slow_standby_search_keeps_the_serving_connection_live() {
                     tokio::time::sleep(Duration::from_secs(1)).await
                 }
                 for m in [
-                    json!({"type":"welcome","v":1,"replica":replica}),
+                    json!({"type":"welcome","v":1,"replica":replica.to_string()}),
                     json!({"type":"snapshot","cursor":"a"}),
                 ] {
                     ws.send(Message::text(m.to_string())).await.unwrap();

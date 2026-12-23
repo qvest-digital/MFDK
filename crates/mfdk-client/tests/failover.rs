@@ -138,10 +138,10 @@ impl Backend for Engine {
         self.steps()
     }
     fn welcome(&self) -> Value {
-        json!({"replica":self.0})
+        json!({"replica":self.0.to_string()})
     }
     fn status(&self) -> Value {
-        json!({"replica":self.0,"leaving":false})
+        json!({"replica":self.0.to_string(),"leaving":false})
     }
     fn time(&self) -> Value {
         json!({})
@@ -254,7 +254,7 @@ async fn lost_reply_resumes_on_another_engine_under_one_identity() {
         "activation":{"mode":"activate_scheduled_relative","requested_time":"1:0"}}))
         .unwrap();
     assert_eq!(expect(&mut c, "unknown").await["id"], key);
-    assert_eq!(expect(&mut c, "welcome").await["replica"], 2);
+    assert_eq!(expect(&mut c, "welcome").await["replica"], "2");
     expect(&mut c, "status").await;
     assert_eq!(expect(&mut c, "resume").await["from"], FROM);
     expect(&mut c, "delta").await;

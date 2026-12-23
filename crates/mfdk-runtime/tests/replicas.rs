@@ -4318,6 +4318,20 @@ fn a_stream_status_names_contact_commands_and_leaving() {
             "{m}"
         );
     }
+    // Every node id is written in decimal as a string, as the document says.
+    let api = replicas[0].api.unwrap();
+    let (_, page) = http(api, "GET", "/api/v1/replicas", "");
+    let (_, openapi) = http(api, "GET", "/api/v1/openapi.json", "");
+    let schema = &openapi["paths"]["/api/v1/replicas"]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"];
+    let schema = jsonschema::draft202012::new(schema).unwrap();
+    assert!(schema.is_valid(&page), "{page}");
+    let ids: BTreeSet<String> = set.ids().iter().map(|id| id.to_string()).collect();
+    let voters = page["voters"].as_array().unwrap().iter();
+    let voters: BTreeSet<String> = voters.map(|v| v.as_str().unwrap().into()).collect();
+    assert_eq!(voters, ids);
+    assert_eq!(page["replica"], replicas[0].id.to_string());
+    assert!(ids.contains(page["leader"].as_str().unwrap()), "{page}");
     replicas[2].exchange.with(|c, _| c.depart(None, false));
     until(&mut streams[2], "leaving", &|m| m["leaving"] == true);
     assert_eq!(status(&mut streams[2]), json!({"close": 1001}));
@@ -4325,7 +4339,7 @@ fn a_stream_status_names_contact_commands_and_leaving() {
         r.stop();
     }
     let m = until(&mut streams[0], "contact lost", &|m| m["contact"] == "lost");
-    assert_eq!(m["replica"], replicas[0].id);
+    assert_eq!(m["replica"], replicas[0].id.to_string());
 }
 
 // Every replica streams one view under one cursor, and the change a
@@ -4425,9 +4439,9 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     };
     let view = &["view"][..];
     let mut streams: Vec<_> = replicas.iter().map(|r| open(r, None, view)).collect();
-    let mut first = Vec::new();
+    let (mut first, mut welcomes) = (Vec::new(), Vec::new());
     for ws in &mut streams {
-        assert_eq!(next(ws)["type"], "welcome");
+        welcomes.push(next(ws));
         let snapshot = next(ws);
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
         let at = Cursor::parse(snapshot["cursor"].as_str().unwrap())
@@ -4441,6 +4455,9 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         first.push(snapshot["cursor"].clone());
     }
     assert!(first.iter().all(|c| *c == first[0]), "{first:?}");
+    let named: Vec<&Value> = welcomes.iter().map(|w| &w["replica"]).collect();
+    let ids: Vec<Value> = replicas.iter().map(|r| json!(r.id.to_string())).collect();
+    assert_eq!(named, ids.iter().collect::<Vec<_>>());
     let mut fences = fences(&replicas);
     let mut tick = 0;
     // Sends a command that `reduce` turns `before` into `after` with, over

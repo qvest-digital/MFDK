@@ -308,7 +308,7 @@ pub trait Backend: Send + Sync + 'static {
     /// The clock, the fence point, the stamping floor and the lead.
     fn time(&self) -> Value;
 
-    /// The set, its leader and each replica's slack.
+    /// The set and its leader, each node id in decimal as a string.
     fn replicas(&self) -> Value;
 }
 

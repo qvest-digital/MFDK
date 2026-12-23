@@ -26,6 +26,10 @@ pub const STATUSES: &[&str] = &[
 /// How a [`Cursor`](crate::Cursor) is written.
 pub(crate) const CURSOR_PATTERN: &str = "^[0-9a-f]{48}$";
 
+/// How a node id is written: in decimal and as a string, since a JSON
+/// reader that takes numbers as doubles rounds one above 2^53.
+pub(crate) const NODE_PATTERN: &str = "^[0-9]{1,20}$";
+
 /// The problems every read can answer with.
 const READ: [&str; 2] = ["unauthenticated", "forbidden"];
 
@@ -300,10 +304,18 @@ pub fn document(
         json!({"$ref": "#/components/schemas/State"});
     paths.insert("/api/v1/state".into(), state);
     paths.insert("/api/v1/time".into(), read("The clock and the floor", &[]));
-    paths.insert(
-        "/api/v1/replicas".into(),
-        read("The set and its leader", &[]),
-    );
+    let node = json!({"type": "string", "pattern": NODE_PATTERN});
+    let nodes = json!({"type": "array", "items": node});
+    let mut replicas = read("The set and its leader", &[]);
+    replicas["get"]["responses"]["200"]["content"]["application/json"]["schema"] = closed(json!({
+        "replica": node,
+        "leader": {"type": ["string", "null"], "pattern": NODE_PATTERN},
+        "term": {"type": "integer", "minimum": 0},
+        "voters": nodes,
+        "learners": nodes,
+        "applied": {"type": ["integer", "null"], "minimum": 0},
+    }));
+    paths.insert("/api/v1/replicas".into(), replicas);
     paths.insert("/api/v1/describe".into(), read("The commands", &[]));
     paths.insert("/api/v1/openapi.json".into(), read("This document", &[]));
     paths.insert(

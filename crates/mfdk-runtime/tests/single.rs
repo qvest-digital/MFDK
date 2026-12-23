@@ -352,6 +352,11 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     assert_eq!(first.params(first.first), 0, "the first tick precedes it");
     let after = first.first + 100;
     assert_eq!(first.params(after), 5);
+    // It is its own set, its node id in decimal as a string.
+    let (_, set) = request(first.api, "GET", "/api/v1/replicas", "", "");
+    let me = &set["replica"];
+    assert!(me.as_str().unwrap().parse::<u64>().is_ok(), "{set}");
+    assert_eq!((&set["leader"], &set["voters"]), (me, &json!([me])));
     first.end();
     assert!(dir.path().join("journal").metadata().unwrap().len() > 0);
 
