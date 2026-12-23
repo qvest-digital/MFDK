@@ -218,7 +218,7 @@ fn degraded(contact: &Contact, c: &Computed, now: u64) -> u64 {
 }
 
 /// Why the voter withholds `c` whatever the others' statuses say.
-fn cause(contact: &Contact, c: &Computed) -> Option<Branch> {
+fn cause(contact: &Contact, c: &Computed, now: u64) -> Option<Branch> {
     let t = &c.tick;
     let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
     // Held ahead before the voter knew its state may be wrong, the tick was
@@ -229,7 +229,7 @@ fn cause(contact: &Contact, c: &Computed) -> Option<Branch> {
         (departed, Branch::Departed),
         (contact.named_at(t), Branch::Named),
         (contact.diverged(), Branch::Diverged),
-        (contact.shadow(), Branch::Shadow),
+        (contact.shadowed(now), Branch::Shadow),
         (contact.outdated(t.start), Branch::Outdated),
         (unproven, Branch::Unproven),
     ];
@@ -255,7 +255,7 @@ pub fn hold_ahead(contact: &mut Contact, c: &Computed, now: u64) {
     if !(from..from + timing.d).contains(&now)
         || c.diverged
         || contact.held(t).is_some()
-        || cause(contact, c).is_some()
+        || cause(contact, c, now).is_some()
         || !contact.passed(t.start, t.end, t.due, now)
     {
         return;
@@ -323,7 +323,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if contact.named_from(t.start) && !contact.leaves_naming(t.start, now) {
         contact.resume();
     } else if let Some(at) = contact.named_other_from(t.start) {
-        contact.missed(at);
+        contact.missed_naming(at);
     }
     // A state that may differ from the set's makes equal inputs no evidence
     // of equal content: under a digest of its own, only its rank commits it.
@@ -349,7 +349,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         contact.diverge();
     }
     let held = held.is_some();
-    let (decision, branch) = if let Some(b) = cause(contact, c) {
+    let (decision, branch) = if let Some(b) = cause(contact, c, now) {
         (Decision::Withheld, b)
     } else if !held && now >= bound {
         // First looked at past its commit bound: too late to commit,
@@ -366,6 +366,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             Evidence::Wait
         };
         match evidence {
+            // A state in doubt (`apart` is not 0) goes on air here as it
+            // is: the engine keeps its own memory, not a fresh one.
             Evidence::Through(silence) => {
                 contact.state_silence(&silence, now);
                 (Decision::Through(silence), Branch::Through)
@@ -1086,6 +1088,9 @@ mod tests {
     fn joiner_beside(recorded: impl Fn(u64) -> Option<u64>, ticks: u64) -> Option<u64> {
         use crate::report::UnitRecord;
         let mut cs = in_contact();
+        for c in &mut cs {
+            c.set_built(true, false);
+        }
         cs[0].set_built(false, false);
         let missing = Computed {
             diverged: true,
@@ -1315,6 +1320,26 @@ mod tests {
         assert_eq!(cs[0].withdrawn(), None);
     }
 
+    // A naming from before a state was taken says nothing of that state, so
+    // only one that comes later ends its shadow.
+    #[test]
+    fn a_naming_known_before_a_state_was_taken_does_not_end_its_shadow() {
+        use crate::store::Change;
+        for (known_before, shadow) in [(true, true), (false, false)] {
+            let mut cs = in_contact();
+            let order = naming(&[1], 0, 40 * MS, 7);
+            if known_before {
+                cs[0].follow(Change::Committed(&order), 0);
+                cs[0].took_state();
+            } else {
+                cs[0].took_state();
+                cs[0].follow(Change::Committed(&order), 0);
+            }
+            step(&mut cs[0], &at_tick(2), at_tick(2).tick.due);
+            assert_eq!(cs[0].shadow(), shadow, "known before: {known_before}");
+        }
+    }
+
     // A voter whose key differs from the baseline's withholds every tick
     // of an output from the output's first switch point at or after the
     // naming's apply point, without withdrawing, and commits again from
@@ -1447,7 +1472,10 @@ mod tests {
         // The naming applies at tick 5; the join is done at tick 5 or 6.
         for (joined, leaves) in [(0, 5), (6 * 20 * MS, 6)] {
             let mut cs = mismatched();
-            cs[0].set_built(true, false);
+            for c in &mut cs {
+                c.set_built(true, false);
+            }
+            cs[0].took_state();
             cs[0].set_joined(joined);
             for c in &mut cs {
                 c.follow(Change::Committed(&naming(&[3, 1], 1, 100 * MS, 8)), 0);
@@ -1467,7 +1495,7 @@ mod tests {
                 let d = step(&mut cs[0], &k, done);
                 if d == Some(Decision::Withheld) {
                     let unit = Some(Unit::at(i, k.tick.start));
-                    cs[0].leave_shadow_unverified([(0, unit)].into_iter());
+                    cs[0].leave_shadow_unverified(done, [(0, unit)].into_iter());
                 }
                 decided.push((i, d, cs[0].shadow()));
             }
@@ -2297,19 +2325,22 @@ mod tests {
     // from nothing.
     #[test]
     fn an_engine_named_first_stays_in_shadow_beside_a_peer_that_commits() {
-        let at = 40 * MS;
+        let at = 60 * MS;
         let tick = Tick {
-            index: 2,
+            index: 3,
             start: at,
-            end: 60 * MS,
-            due: 70 * MS,
+            end: 80 * MS,
+            due: 90 * MS,
             ..TICK
         };
         let first = TICK.due + PERIOD;
+        // Short ticks wait for their decision, so a report trails them.
+        let trailing = at - 2 * (T.silence() + T.g);
         for (stateless, processed, withdrawn, heard, resumes) in [
             (false, Some(at), None, tick.due, false),
             (true, Some(at), None, tick.due, true),
-            (false, Some(at - 1), None, tick.due, true),
+            (false, Some(trailing), None, tick.due, false),
+            (false, Some(trailing - 1), None, tick.due, true),
             (false, Some(at), Some(at), tick.due, true),
             (false, Some(at), None, first, true),
         ] {
@@ -2340,6 +2371,62 @@ mod tests {
             assert_eq!(!c.shadow(), resumes, "{case}");
             // Nor does it resume there once the peer stops.
             assert!(!c.named_from(at), "{case}");
+        }
+    }
+
+    // Engine 3 withheld a clean tick for another cause. Reports that show it
+    // committed under another digest put its state in doubt, one under the
+    // same digest does not, nor any about a tick from before it resumed.
+    #[test]
+    fn a_tick_a_peer_committed_from_other_reads_puts_the_state_in_doubt() {
+        for (digest, resumed, stateless, doubt) in [
+            (7, false, false, true),
+            (0, false, false, false),
+            (7, true, false, false),
+            (7, false, true, false),
+        ] {
+            let mut cs = in_contact();
+            cs[2].set_stateless(stateless);
+            let status = |c: &mut Contact, kind, digest| {
+                c.set_status(&TICK, kind, digest, 0, Ids::new(), u64::MAX);
+            };
+            status(&mut cs[2], Kind::Withheld, 0);
+            cs[2].withdraw(TICK.start);
+            if resumed {
+                cs[2].resume();
+            }
+            status(&mut cs[0], Kind::Committed, digest);
+            round(&mut cs, TICK.due + PERIOD, &[]);
+            let case = format!("{digest} {resumed} {stateless}");
+            assert_eq!(cs[2].apart() != 0, doubt, "{case}");
+        }
+    }
+
+    // An engine in shadow over a bad tick leaves the output to a peer that
+    // commits, and to one whose state is not in doubt. Beside peers in doubt
+    // too, or silent, it commits through by its rank, with no naming.
+    #[test]
+    fn a_state_in_doubt_leaves_shadow_only_while_no_better_one_is_heard() {
+        for (kind, digest, heard, shadowed) in [
+            (Kind::Committed, 7, true, true),
+            (Kind::Withheld, 0, true, true),
+            (Kind::Withheld, 7, true, false),
+            (Kind::Committed, 7, false, false),
+        ] {
+            let mut cs = in_contact();
+            for c in &mut cs {
+                c.set_built(true, false);
+            }
+            cs[0].set_status(&TICK, kind, digest, 0, Ids::new(), u64::MAX);
+            cs[1].set_status(&TICK, Kind::Withheld, 8, 0, Ids::new(), u64::MAX);
+            let from = TICK.due + PERIOD;
+            round(&mut cs, from, &[]);
+            let c = &mut cs[2];
+            c.missed(TICK.end);
+            c.set_shadow(true);
+            let now = from + if heard { 0 } else { T.silence() + 1 };
+            let case = format!("{kind:?} {digest} {heard}");
+            assert_eq!(c.shadowed(now), shadowed, "{case}");
         }
     }
 

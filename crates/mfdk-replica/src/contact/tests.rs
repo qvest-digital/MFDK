@@ -2487,27 +2487,30 @@ fn an_unverified_voter_leaves_shadow_at_a_unit_whole_there_once_joined() {
     };
     let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
     c.set_shadow(true);
-    assert!(!c.leave_shadow_unverified(at(first.start)), "none reported");
+    assert!(
+        !c.leave_shadow_unverified(0, at(first.start)),
+        "none reported"
+    );
     c.set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
     assert!(
-        !c.leave_shadow_unverified(at(first.start - 1)),
+        !c.leave_shadow_unverified(0, at(first.start - 1)),
         "begun before"
     );
-    assert!(!c.leave_shadow_unverified([(1, Some(Unit::at(0, first.start)))].into_iter()));
+    assert!(!c.leave_shadow_unverified(0, [(1, Some(Unit::at(0, first.start)))].into_iter()));
     assert!(
-        !c.leave_shadow_unverified([(0, None)].into_iter()),
+        !c.leave_shadow_unverified(0, [(0, None)].into_iter()),
         "no unit"
     );
     c.set_joined(first.start + 1);
     assert!(
-        !c.leave_shadow_unverified(at(first.start)),
+        !c.leave_shadow_unverified(0, at(first.start)),
         "before the join"
     );
     assert!(c.shadow());
-    assert!(c.leave_shadow_unverified(at(first.start + 1)));
+    assert!(c.leave_shadow_unverified(0, at(first.start + 1)));
     assert!(!c.shadow());
     assert!(
-        !c.leave_shadow_unverified(at(first.start + 1)),
+        !c.leave_shadow_unverified(0, at(first.start + 1)),
         "outside shadow"
     );
 }
@@ -2534,17 +2537,17 @@ fn an_unverified_voter_leaves_shadow_on_no_unit_begun_before_a_hand_off() {
         c.set_joined(first.start);
         if missing {
             assert!(
-                !c.leave_shadow_unverified(at(first.start)),
+                !c.leave_shadow_unverified(0, at(first.start)),
                 "joined missing its state"
             );
         }
         c.took_state();
         c.set_joined(first.start + 2 * MS);
         assert!(
-            !c.leave_shadow_unverified(at(first.start + MS)),
+            !c.leave_shadow_unverified(0, at(first.start + MS)),
             "begun before the hand-off, missing {missing}"
         );
-        assert!(c.leave_shadow_unverified(at(first.start + 2 * MS)));
+        assert!(c.leave_shadow_unverified(0, at(first.start + 2 * MS)));
     }
     // A state no longer built drops the join.
     let mut cs = mesh(1);
@@ -2572,28 +2575,55 @@ fn an_unverified_joiner_leaves_shadow_at_its_first_whole_unit_once_joined() {
     c.took_state();
     assert!(c.shadow(), "a hand-off puts it in shadow");
     c.set_joined(TICK.end + MS);
-    assert!(!c.leave_shadow_unverified(at(TICK.start)), "begun before");
-    assert!(!c.leave_shadow_unverified(at(TICK.end)), "before the join");
-    assert!(c.leave_shadow_unverified(at(TICK.end + MS)));
+    assert!(
+        !c.leave_shadow_unverified(0, at(TICK.start)),
+        "begun before"
+    );
+    assert!(
+        !c.leave_shadow_unverified(0, at(TICK.end)),
+        "before the join"
+    );
+    assert!(c.leave_shadow_unverified(0, at(TICK.end + MS)));
     assert!(!c.shadow());
     assert_eq!(c.withdrawn(), None);
 }
 
-// Already in shadow, a voter told of a bad tick leaves it unverified only
-// at a unit begun after that tick.
+// Already in shadow, a voter told of a bad tick never leaves it unverified:
+// after a unit begun past that tick it diverges, to take the state of a
+// peer that commits. One that just took a state leaves.
 #[test]
-fn an_unverified_voter_told_of_a_bad_tick_waits_for_a_unit_after_it() {
-    let mut cs = mesh(1);
-    let c = &mut cs[0];
+fn an_unverified_voter_told_of_a_bad_tick_takes_the_state_of_a_committer() {
     let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
-    c.set_built(true, false);
-    c.set_joined(0);
-    c.set_shadow(true);
-    c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
-    c.missed(TICK.end);
-    assert_eq!(c.withdrawn(), Some(TICK.end));
-    assert!(!c.leave_shadow_unverified(at(TICK.start)), "begun before");
-    assert!(c.leave_shadow_unverified(at(TICK.end)));
+    for (commits, taken) in [(true, false), (false, false), (true, true)] {
+        let mut cs = mesh(2);
+        for c in &mut cs {
+            c.set_identity([1; 32], Default::default(), [0; 32]);
+            c.set_built(true, false);
+        }
+        if commits {
+            cs[1].set_processed(Some(TICK.end), None);
+        }
+        let mut sent = vec![];
+        cs[1].period(TICK.due, |to, r| sent.push((to, r.clone())));
+        let c = &mut cs[0];
+        for (_, r) in sent.iter().filter(|(to, _)| *to == 1) {
+            c.fold(r, TICK.due, TICK.due);
+        }
+        c.set_shadow(true);
+        c.missed(TICK.end);
+        if taken {
+            c.took_state();
+        }
+        c.set_joined(0);
+        c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        let case = format!("{commits} {taken}");
+        if !taken {
+            assert!(!c.leave_shadow_unverified(TICK.due, at(TICK.start)));
+            assert!(!c.diverged(), "{case}: begun before");
+        }
+        let left = c.leave_shadow_unverified(TICK.due, at(TICK.end));
+        assert_eq!((left, c.diverged()), (taken, commits && !taken), "{case}");
+    }
 }
 
 // A hash of a tick withheld in shadow is compared to resume the voter
@@ -3557,6 +3587,39 @@ pub(crate) fn naming(
         log_id: id(1, index),
         payload: EntryPayload::Normal(e.encode().unwrap()),
     }
+}
+
+// Three leaders name one after another for the apply point of the first:
+// engine 3, then 1, then 3 again. An engine that followed the log and one
+// restored from a snapshot, pruned or not, both take the last.
+#[test]
+fn a_naming_logged_again_for_one_apply_point_counts_last() {
+    let at = 40 * MS;
+    let mut followed = Contact::new(1, Role::Engine, T);
+    let mut state = crate::observe::Observed::default();
+    for (index, order) in [[3, 1, 2], [1, 2, 3], [3, 1, 2]].iter().enumerate() {
+        let entry = naming(order, 7, at, index as u64 + 1);
+        followed.follow(Change::Committed(&entry), 0);
+        let EntryPayload::Normal(body) = &entry.payload else {
+            panic!("{entry:?}");
+        };
+        state.apply(&crate::entry::Entry::decode(body).unwrap().body);
+    }
+    for pruned in [false, true] {
+        if pruned {
+            state.prune(at);
+        }
+        let mut restored = Contact::new(2, Role::Engine, T);
+        restored.restore(&state);
+        assert_eq!(restored.baseline(at), Some(3), "pruned {pruned}");
+    }
+    assert_eq!(followed.baseline(at), Some(3));
+    // One that followed the log past the snapshot keeps the last too.
+    followed.restore(&state);
+    let last = naming(&[2, 1, 3], 7, at, 4);
+    followed.follow(Change::Committed(&last), 0);
+    followed.restore(&state);
+    assert_eq!(followed.baseline(at), Some(2));
 }
 
 fn keyed(order: &[NodeId], key: u8, at: u64) -> openraft::Entry<crate::TypeConfig> {

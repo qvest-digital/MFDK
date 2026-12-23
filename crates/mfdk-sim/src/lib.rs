@@ -39,8 +39,9 @@
 //! equal to the committers'.
 //!
 //! A case can make the component class 3: each engine also folds every
-//! tick's state into a signal state, which its units and content hash, and
-//! which no snapshot holds. The installing voter then takes a core from
+//! tick's state, and the grain it read, into a signal state, which its
+//! units and content hash, and which no snapshot holds. The installing
+//! voter then takes a core from
 //! the donor its contact core names and hands off once a modelled replay
 //! caught up, judged at the case's speed under the real join budget. A
 //! case can give the joiner's own snapshots a steady period: one that
@@ -241,6 +242,10 @@ pub struct Input {
     /// The reads that failed, by voter and tick. A voter computes such a
     /// tick from a fill, degraded, and alike on every voter.
     pub missed: Vec<(usize, u64)>,
+    /// The ticks whose result is suspect, by voter and tick: a grain went
+    /// bad while the voter used it, so it computed from other bytes than
+    /// any peer.
+    pub suspect: Vec<(usize, u64)>,
     /// The voters that stop with no departure, and are not replaced, each
     /// from this true time, ms after the start.
     pub crashes: Vec<(usize, u64)>,
@@ -377,6 +382,8 @@ pub struct Case {
     pub replace_ms: Option<u64>,
     pub input: Option<Input>,
     pub roll: Option<Roll>,
+    /// The output has no hash: no unit of it is recorded or compared.
+    pub unhashed: bool,
     /// The output's tick rate.
     pub rate: Rate,
     pub timing: Timing,
@@ -457,6 +464,7 @@ impl Case {
             replace_ms: None,
             input: None,
             roll: None,
+            unhashed: false,
             rate: Rate::new(50, 1).unwrap(),
             timing,
             compute: 0,
@@ -572,6 +580,9 @@ pub struct Outcome {
     /// (tick, voter, voter) for every tick two voters committed with
     /// different content.
     pub conflicts: Vec<(u64, usize, usize)>,
+    /// Class 3: the ticks that ran on another signal state than the one
+    /// the output's last committed tick left, or after a tick uncommitted.
+    pub jumps: Vec<u64>,
     /// Each voter's held state of every explicit stamp, in stamp order.
     pub explicit: Vec<Vec<Option<Held>>>,
     /// From each press to the first commit of a tick that shows it, in ns;
@@ -800,7 +811,9 @@ struct Sim<'a> {
     presses: Vec<(CommandId, Option<u64>)>,
     /// The leader's core, for its decisions and the presses.
     core: Leader,
-    contents: BTreeMap<u64, (usize, u64)>,
+    /// Per tick first committed: the voter, the content, and the signal
+    /// state it ran on.
+    contents: BTreeMap<u64, (usize, u64, u64)>,
     install: Option<Install>,
     installed: Option<usize>,
     /// The log indices of the configurations a [`Resize`] entered.
@@ -975,7 +988,8 @@ impl Sim<'_> {
             }
             return;
         };
-        if self.t < from {
+        // The hand-off waits until the voter asks for a tick past the core's.
+        if self.t < from || self.voters[v].next_tick <= k0 {
             return;
         }
         let voter = &mut self.voters[v];
@@ -991,7 +1005,7 @@ impl Sim<'_> {
                 .fold(core, |s, (_, &x)| mix(s, x));
             voter.states.clear();
             voter.join = None;
-            voter.contact.set_built(true, false);
+            voter.contact.took_state();
             self.out.handoffs += 1;
             self.out.handoff_ms = Some((self.t - ORIGIN) / MS);
             return;
@@ -2034,7 +2048,6 @@ impl Sim<'_> {
                 false => state,
             };
             let joining = voter.join.is_some();
-            let signal = mix(voter.signal, state);
             let missed = |o: &Input| o.missed.contains(&(v, i));
             let missed = case.input.as_ref().is_some_and(missed);
             let fed = match (&case.input, missed) {
@@ -2042,22 +2055,32 @@ impl Sim<'_> {
                 (Some(_), true) => mix(voter.fed, u64::MAX),
                 (Some(_), false) => mix(voter.fed, i),
             };
-            let mut content = match case.input {
-                Some(_) => mix(state, fed),
+            let digest = case.digest(v, i, &mut voter.grain);
+            let grain = voter.grain.map_or(0, |g| g + 1);
+            let suspect = |o: &Input| o.suspect.contains(&(v, i));
+            let suspect = case.input.as_ref().is_some_and(suspect);
+            // What the tick computes from: the commands' state and its read.
+            let taken = match (&case.input, &case.outage) {
+                (Some(_), _) if suspect => mix(state, u64::MAX - 1 - v as u64),
+                (Some(_), _) if missed => mix(state, u64::MAX),
+                (Some(_), _) => mix(state, i),
+                (_, Some(_)) => mix(state, grain),
+                _ => state,
+            };
+            let before = voter.signal;
+            let signal = mix(before, taken);
+            let content = match case.input {
                 None if case.roll.is_some() => {
                     mix(state, u64::from(computes(case.roll, voter.key)))
                 }
-                None if case.class3.is_some() => signal,
-                None => state,
+                _ if case.class3.is_some() => signal,
+                Some(_) => mix(state, fed),
+                None => taken,
             };
-            let digest = case.digest(v, i, &mut voter.grain);
             let digest = voter.commands.digest(start, digest);
-            if case.outage.is_some() {
-                content = mix(content, voter.grain.map_or(0, |g| g + 1));
-            }
             let absolute = case.index(i);
             let boundary = Harness.time_of(case.rate, splice(case).switch_at(absolute));
-            if !case.hands_over() && digest == 0 && voter.unit <= i && !joining {
+            if !case.hands_over() && !case.unhashed && digest == 0 && voter.unit <= i && !joining {
                 voter.unit = i + 1;
                 voter.contact.record_unit(unit(absolute, content));
             }
@@ -2077,7 +2100,7 @@ impl Sim<'_> {
                 k: 0,
                 digest,
                 read: voter.commands.read_at(start),
-                may_commit_through: true,
+                may_commit_through: !suspect,
                 rank: rank(&voter.contact, start),
                 // As the runtime's reducer: the state installed is past it.
                 halted: start < voter.loaded_at || voter.commands.halts(start),
@@ -2088,10 +2111,18 @@ impl Sim<'_> {
                     !voter.starting
                 },
                 unit: completed
-                    .filter(|_| !joining)
+                    .filter(|_| !joining && !case.unhashed)
                     .map(|(u, first)| withhold::Unit::at(u, Harness.time_of(case.rate, first))),
                 boundary,
             };
+            // As the runtime's decider does where no output is hashed.
+            if case.unhashed && !joining {
+                let contact = &mut voter.contact;
+                contact.set_joined(now);
+                if contact.withdrawn().is_some() && !contact.diverged() {
+                    contact.set_shadow(true);
+                }
+            }
             let decision = match i < voter.decided {
                 true => Some(Decision::Withheld),
                 false => withhold::step(&mut voter.contact, &computed, now),
@@ -2118,6 +2149,7 @@ impl Sim<'_> {
                         read: voter.commands.read_at(start),
                         rank: rank(&voter.contact, start),
                         halted: start < voter.loaded_at || voter.commands.halts(start),
+                        may_commit_through: true,
                         unit: None,
                         boundary: Harness.time_of(case.rate, switch),
                         ..computed
@@ -2130,7 +2162,7 @@ impl Sim<'_> {
             // The function's state advances at every tick, whatever became
             // of its output.
             if joining {
-                voter.states.insert(i, state);
+                voter.states.insert(i, taken);
             } else {
                 voter.signal = signal;
             }
@@ -2138,7 +2170,14 @@ impl Sim<'_> {
             voter.next_tick += 1;
             voter.decided = voter.decided.max(i + 1);
             voter.fed = fed;
-            if case.hands_over() {
+            if case.unhashed {
+                let unit = completed
+                    .map(|(u, first)| withhold::Unit::at(u, Harness.time_of(case.rate, first)));
+                if decision == Decision::Withheld && !joining {
+                    let units = std::iter::once((0, unit));
+                    voter.contact.leave_shadow_unverified(now, units);
+                }
+            } else if case.hands_over() {
                 let contact = &mut voter.contact;
                 let commits = decision != Decision::Withheld;
                 if commits || contact.shadow() && !contact.version_mismatch(start) {
@@ -2178,7 +2217,7 @@ impl Sim<'_> {
             if matches!(&decision, Decision::Through(s) if !s.is_empty()) {
                 self.out.through += 1;
             }
-            if case.outage.is_some() && digest != 0 {
+            if case.outage.is_some() && !case.unhashed && digest != 0 {
                 voter.contact.record_unit(unit(absolute, content));
             }
             self.out.committed += 1;
@@ -2195,10 +2234,10 @@ impl Sim<'_> {
                 self.out.after_install += 1;
             }
             match self.contents.get(&i) {
-                Some(&(other, s)) if s != content => self.out.conflicts.push((i, other, v)),
+                Some(&(other, s, _)) if s != content => self.out.conflicts.push((i, other, v)),
                 Some(_) => {}
                 None => {
-                    self.contents.insert(i, (v, content));
+                    self.contents.insert(i, (v, content, before));
                     if case.roll.is_some() {
                         let key = computes(case.roll, voter.key);
                         self.out.keys.insert(case.index(i), key);
@@ -2457,6 +2496,13 @@ pub fn run(case: &Case) -> Outcome {
     for at in (sim.contents.keys().map(|&i| case.start(i))).chain([end]) {
         sim.out.gap_ms = sim.out.gap_ms.max(at.saturating_sub(last) / MS);
         last = at;
+    }
+    if case.class3.is_some() {
+        let ticks = || sim.contents.iter();
+        let jumps = ticks()
+            .zip(ticks().skip(1))
+            .filter(|((i, a), (j, b))| *i + 1 != **j || a.1 != b.2);
+        sim.out.jumps = jumps.map(|(_, (&j, _))| j).collect();
     }
     sim.out.leader = sim.leader;
     sim.out

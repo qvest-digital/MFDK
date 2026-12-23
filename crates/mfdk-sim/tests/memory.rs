@@ -1,0 +1,149 @@
+//! A function that carries state from tick to tick, on engines that missed
+//! different reads: the set stays on air with one content, and every
+//! engine commits again with equal state.
+
+use mfdk_sim::{Case, Class3, Input, MS, Outcome, Rng, run};
+use mfdk_time::Rate;
+
+/// Video at 50 fps, and audio at 1 ms of 48 samples.
+const OUTPUTS: [Option<u64>; 2] = [None, Some(48)];
+
+/// Two engines and a witness, or three engines, on clocks within g.
+/// `edit` gets the input, the number of engines and the ticks of a time.
+fn case(
+    seed: u64,
+    block: Option<u64>,
+    engines: usize,
+    edit: impl Fn(&mut Input, usize, &dyn Fn(u64) -> u64),
+) -> Case {
+    let mut case = Case::new(seed);
+    let g = case.timing.g;
+    let mut rng = Rng::new(!seed);
+    case.offsets = (0..case.voters)
+        .map(|_| rng.range(0, g) as i64 - g as i64 / 2)
+        .collect();
+    if block.is_some() {
+        case.rate = Rate::new(1000, 1).unwrap();
+    }
+    case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+    case.every = 1_000_000 * MS;
+    case.witness = engines == 2;
+    case.resync_ms = Some(300);
+    case.run_ms = 4_500;
+    case.class3 = Some(Class3 {
+        core: true,
+        prepared: 30 * MS,
+        speed: (3, 1),
+        history: 1_000 * MS,
+        snapshots: None,
+    });
+    let mut input = Input {
+        block,
+        ..Input::default()
+    };
+    let tau = case.tau();
+    edit(&mut input, engines, &|ms| ms * MS / tau);
+    case.input = Some(input);
+    case
+}
+
+/// The longest run of ticks from 200 ms on that nobody committed, in ms,
+/// and whether all `engines` commit every tick of the last 500 ms.
+fn measure(case: &Case, o: &Outcome, engines: usize) -> (u64, bool) {
+    let ticks = |ms: u64| ms * MS / case.tau();
+    let by = |t: u64| o.committers.get(&t).map_or(0, Vec::len);
+    let (mut dark, mut longest) = (0, 0);
+    for t in ticks(200)..ticks(case.run_ms - 100) {
+        dark = if by(t) == 0 { dark + 1 } else { 0 };
+        longest = longest.max(dark);
+    }
+    let last = ticks(case.run_ms - 600)..ticks(case.run_ms - 100);
+    let full = last.into_iter().all(|t| by(t) == engines);
+    (longest * case.tau() / MS, full)
+}
+
+/// Runs `edit` on both outputs and both sets over a few seeds: no tick has
+/// two contents, none is dark for more than `dark` ms, the content jumps at
+/// most `jumps` times, and all engines but `lost` commit at the end.
+fn recovers(
+    (dark, jumps, lost): (u64, usize, usize),
+    unhashed: bool,
+    edit: impl Fn(&mut Input, usize, &dyn Fn(u64) -> u64),
+) {
+    for block in OUTPUTS {
+        for engines in [3, 2] {
+            for seed in 0..6 {
+                let mut case = case(seed, block, engines, &edit);
+                case.unhashed = unhashed;
+                let o = run(&case);
+                let what = format!("{block:?}, {engines} engines, seed {seed}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts.first());
+                let (longest, full) = measure(&case, &o, engines - lost);
+                assert!(longest <= dark, "{what}: dark for {longest} ms");
+                let after = o.jumps.iter().filter(|&&t| t * case.tau() > 400 * MS);
+                let after = after.count();
+                assert!(after <= jumps, "{what}: {after} jumps: {:?}", o.jumps);
+                assert!(full, "{what}: an engine stays out");
+            }
+        }
+    }
+}
+
+/// Each of the first `n` engines misses a read, 40 ms after the one before.
+fn scattered(input: &mut Input, n: usize, tick: &dyn Fn(u64) -> u64) {
+    input.missed = (0..n).map(|v| (v, tick(800 + 40 * v as u64))).collect();
+}
+
+// The last engine to miss a read is on air alone. The others take its
+// state, whatever they missed.
+#[test]
+fn engines_that_missed_different_reads_all_commit_again() {
+    for missing in 1..=3 {
+        recovers((0, 0, 0), false, |input, n, tick| {
+            scattered(input, n.min(missing), tick);
+        });
+    }
+}
+
+// A grain went bad under every engine at once, on each with other bytes.
+// One goes on with the state it has, and the others take it.
+#[test]
+fn a_set_whose_every_state_is_in_doubt_is_on_air_at_once() {
+    recovers((20, 1, 0), false, |input, n, tick| {
+        input.suspect = (0..n).map(|v| (v, tick(800))).collect();
+    });
+}
+
+// The engine on air stops before, while and after the others take its state.
+#[test]
+fn an_engine_lost_during_the_repair_leaves_the_output_to_another() {
+    for at in [900, 1_150, 1_250, 1_400] {
+        for lost in 0..2 {
+            recovers((60, 3, 1), false, |input, n, tick| {
+                scattered(input, n, tick);
+                input.crashes = vec![(lost, at)];
+            });
+        }
+    }
+}
+
+// Every engine misses a read each 90 to 110 ms for 1.5 s, less than a
+// repair takes. The set recovers once that ends.
+#[test]
+fn reads_missed_faster_than_a_repair_split_nothing() {
+    recovers((60, usize::MAX, 0), false, |input, n, tick| {
+        for v in 0..n {
+            let every = 90 + 10 * v as u64;
+            input
+                .missed
+                .extend((0..1_500 / every).map(|k| (v, tick(800 + k * every))));
+        }
+    });
+}
+
+// No unit shows an engine without a hashed output its state equal, so one
+// that missed a read takes the state of a peer that commits.
+#[test]
+fn engines_without_a_hash_take_the_state_on_air() {
+    recovers((0, 0, 0), true, scattered);
+}

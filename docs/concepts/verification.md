@@ -241,6 +241,8 @@ boundary. Different from one, it diverges only when the peers it
 compared with agree with each other and are a strict majority of the
 configured engines, or, in a set of two engines, when the one is the
 baseline in force at that unit and a committed verdict agreed with it.
+In shadow, an engine of a function that carries state diverges from one
+peer alone too, if that one is not withdrawn: what is on air is the set's.
 Short of that it stays withdrawn, and no equal unit resumes it in the
 same comparison: a single peer that is itself wrong, while the others
 are withdrawn, diverges nobody. A sampled video hash never
@@ -289,6 +291,9 @@ the log applied through the known commit and the voter's key in force.
 A skipped tick invalidates the page it falls in. A class-3 hand-off
 starts the join again. The voter commits from the
 tick after it leaves shadow.
+A class-3 voter that [missed a tick](commit-and-withhold.md#bad-ticks-and-carried-state)
+since it joined diverges there instead, once a peer commits whose state it
+can take.
 
 Each time the supervisor looks at the lane, every 10 ms, it logs
 `replica.withdrawal`, `withdrawn` or `resumed`, when the replica withdrew or

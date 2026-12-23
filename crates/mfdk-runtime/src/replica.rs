@@ -2916,7 +2916,7 @@ impl Decider {
                             .filter(|u| u.start >= self.clean_from),
                     )
                 });
-                contact.leave_shadow_unverified(units);
+                contact.leave_shadow_unverified(now, units);
             }
             divergence = contact.diverged().then(|| contact.diverged_by());
             Some(now)

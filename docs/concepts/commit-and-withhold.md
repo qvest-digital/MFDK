@@ -82,51 +82,57 @@ state it ran on.
 ```mermaid
 stateDiagram-v2
     [*] --> commits
-    commits --> apart: withheld a bad tick,<br/>or one a peer committed<br/>under another digest
-    apart --> apart: no peer commits:<br/>commits through by rank alone
-    apart --> shadow: saw a peer commit
-    shadow --> commits: a whole unit equal,<br/>or a naming puts it first
-    shadow --> diverged: a whole unit differs<br/>from a majority's
+    commits --> doubt: withheld a bad tick,<br/>or one a peer committed<br/>under another digest
+    doubt --> doubt: hears no better engine:<br/>commits through by rank alone
+    doubt --> shadow: saw a peer commit
+    shadow --> doubt: hears no better engine
+    shadow --> commits: a whole unit equal,<br/>or a new naming puts it first
+    shadow --> diverged: a whole unit differs<br/>from the one on air
     diverged --> shadow: takes the set's state
-    apart --> commits: a whole unit equal,<br/>or a naming puts it first
+    doubt --> commits: a new naming puts it first
 ```
 
-A class-3 engine that withheld a bad tick counts its state as possibly
-wrong (`Contact::missed`). Until it resumes, it holds its ticks under a
-digest no peer has (`Contact::apart`), so no peer's commit is evidence for
-its own, nor its commit for a peer's. A tick it had already
-[reported held](#evidence) before it knew of the bad one carries the digest
-a peer may have committed it on, so the engine withholds that one. Beside a peer that commits it goes
-into [shadow](joins.md#shadow). Only a whole unit begun after the bad tick
-or a naming takes it out.
+A class-3 engine that withheld a bad tick counts its state as in doubt
+(`Contact::missed`). So does one that withheld a tick for any other cause,
+such as lateness, once a report shows it committed under another digest,
+and one that took a state from a donor and has not compared a unit yet.
+Until it resumes, it holds its ticks under a digest no peer has
+(`Contact::apart`), so no peer's commit is evidence for its own, nor its
+commit for a peer's. A tick it had already [reported held](#evidence)
+before it knew of the bad one carries the digest a peer may have committed
+it on, so the engine withholds that one.
 
-What this costs:
+The state on air is the set's. The engines in doubt come back with it:
 
-- An engine with a right state stays out until the first whole unit too: a
-  tick or a page where every unit is hashed whole, up to 1 s for video
-  hashed whole once a second.
-- With the states of several engines in doubt, one commits by its rank, at
-  equal ranks the lowest id, and the others stay in shadow until a unit
-  equals its unit or a naming puts one of them first. In a set of three
-  or more a unit that differs from that of one peer alone diverges none of
-  them, so they do not take its state either: started again, one joins
-  from it.
-- If the engine that commits stops meanwhile, the output is dark until a
-  naming its first engine learned in time. A naming without a baseline ends
-  no shadow, and the next follows about 1 s later. Each naming made while
-  nobody commits applies later than the last
-  ([below](#the-rank-order)).
+- Beside a peer that commits, an engine in doubt goes into
+  [shadow](joins.md#shadow) and compares the first whole unit begun after
+  the bad tick. Equal, it commits again. Different, it diverges, also where
+  that peer is the only one that commits, and takes that peer's state as a
+  [joiner](joins.md#a-class-3-join) does, one engine at a time.
+- With every state in doubt, one engine commits by its rank, at equal ranks
+  the lowest id, from the state it has. The content can jump there once.
+  The next naming puts that engine first, which ends its doubt, and the
+  others then take its state.
+- An engine in shadow over a doubt commits by its rank again once it hears
+  no better engine (`Contact::shadowed`): none that reports a tick
+  committed, and none whose state is not in doubt. If the engine on air
+  stops, the output is dark until its silence counts, not until a naming.
 
-A naming can also end the shadow of an engine whose state is wrong. A
-class-3 engine withdrawn when a naming that puts another first applies
-therefore counts its state as possibly wrong too, whatever it withheld:
-it commits by its rank alone, and goes into shadow once a peer commits.
+What this costs: an engine with a right state stays out until the first
+whole unit too, up to 1 s for video hashed whole once a second. Reads missed
+more often than that keep an engine out, since no unit is whole.
+
+A naming resumes the engine it puts first without a comparison. A class-3
+engine withdrawn when a naming that puts another first applies is therefore
+in doubt too. A naming an engine knew before it took a state never resumes
+it.
 
 A naming is stamped while no engine is heard committing, and one can
 resume on a unit before it applies, or commit unheard by the leader. The
 class-3 engine named first then stays out, as if it had learned the naming
 late, where it hears that engine commit (`Contact::leaves_naming`): it
-resumes on a unit, or at a later naming.
+resumes on a unit, or at a later naming. The newest report of an engine not
+held silent can trail the tick by `2 (w + D + g)`, and counts up to that.
 
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.
@@ -136,22 +142,26 @@ without its params or the denormal mode, is not handed to the fence. The
 next tick that is names the end of the newest bad tick before it, and an
 engine that never decided that one counts it as withheld.
 
-The comparison needs a hash. A class-3 function whose outputs are all L2
-leaves shadow [unverified](joins.md#shadow), so its engine can then commit
-from a wrong state.
+The comparison needs a hash. An engine of a class-3 function whose outputs
+are all L2 has none, so after a bad tick it always diverges and takes the
+state of a peer that commits.
 
-Two cases are not covered, and a class-3 set can still commit a tick with
-two contents in them:
+Known limits, in which a class-3 set can still commit a tick with two
+contents, until a unit is compared:
 
-- an engine withheld a good tick for another cause, such as lateness, while
-  a peer committed it from a bad read;
-- a naming resumes the engine it puts first unverified, also from shadow
-  over a bad tick. A peer withdrawn for any cause is in doubt then, but
-  one that learns the naming late, or that withdraws only after it
-  applied, can commit through beside it on equal digests. So can one that
-  resumes on a unit at the same instant, that the engine named first does
-  not hear, or whose reports trail the tick, as with ticks of 1 ms, commit
-  beside it. That lasts until a unit is compared.
+- An engine in doubt committed by its rank while a good one was held silent,
+  and the good one hears of those ticks only after their statuses left the
+  reports. It then commits through beside the others on equal digests. The
+  reports carry what was known in time; nothing in them says later that the
+  content changed.
+- A naming resumes the engine it puts first unverified. One that does not
+  hear the engine that commits, over a link that loses reports, commits
+  beside it.
+- An output of L2 alone has no comparison that ends such a split.
+
+A state that holds garbage, such as a filter fed a grain that went bad
+while it was read, is carried on when every state is in doubt: it leaves
+the output as fast as the function forgets its input.
 
 ## Evidence
 
@@ -270,7 +280,9 @@ first:     none named yet: a committing replica that reports a key,
            once it stalled: the same; it stalled when it withheld for
            a cause from the apply point, or when a counted replica
            processed past the start bound while it committed nothing
-           with none heard committing and no other named: the
+           with none heard committing: the engine whose newest tick is
+           committed all the same, by its rank, in the first two
+           namings in a row; with none, and no other named: the
            baseline, named again unchanged, since only a naming newer
            than its withdrawal resumes a voter; one diverged or gone
            is never named again; from the third naming in a row that
