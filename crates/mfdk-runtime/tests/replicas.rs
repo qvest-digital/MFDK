@@ -1824,6 +1824,73 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
     }
 }
 
+// Two engines raise g to 2.1 s while the third is stopped: they hold the raise
+// in time, the third starts again, learns it past its deadline and holds it
+// unresolved. Until a leader decides the raise, the third follows the timing
+// before it. The two are kept from the lead, and the third decides, itself
+// withdrawn and with the raise unresolved: every engine then commits again, on
+// one timing.
+#[test]
+fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
+    let mut set = Set::new(3, false);
+    set.raise = Some(50 * MS);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    replicas.pop().unwrap().stop();
+    replicas[0].exchange.with(|c, _| c.declare_guard(2100 * MS));
+    let raised = |replicas: &[Replica]| {
+        let g = |r: &Replica| r.exchange.with(|c, now| c.timing(now).g);
+        replicas.iter().all(|r| g(r) == 2100 * MS)
+    };
+    let deadline = Instant::now() + STUCK;
+    while !raised(&replicas) {
+        assert!(Instant::now() < deadline, "{}", states(&replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    replicas.push(again(&set, 2));
+    formed(&replicas, &set.ids());
+    let behind = || {
+        let unresolved = || {
+            replicas[2]
+                .exchange
+                .with(|c, _| c.unresolved_here().count())
+        };
+        let deadline = Instant::now() + STUCK;
+        while unresolved() == 0 {
+            assert!(Instant::now() < deadline, "{}", states(&replicas));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    behind();
+    for k in [0, 1] {
+        replicas[k].raft.runtime_config().elect(false);
+    }
+    replicas[0].raft.runtime_config().tick(false);
+    let deadline = Instant::now() + STUCK;
+    while leader(&replicas) != 2 {
+        assert!(Instant::now() < deadline, "{}", states(&replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut lanes = fences(&replicas);
+    decide(&mut lanes, 0, [0; 3]);
+    assert!(replicas[2].exchange.with(|c, _| c.withdrawn().is_some()));
+    behind();
+    leading(&replicas, || {
+        let mut tick = 1;
+        let deadline = Instant::now() + STUCK;
+        while !raised(&replicas) {
+            assert!(Instant::now() < deadline, "{}", states(&replicas));
+            decide(&mut lanes, tick, [0; 3]);
+            tick += 1;
+        }
+        all_commit(&mut lanes, tick);
+    });
+    drop(lanes);
+    for r in replicas {
+        r.stop();
+    }
+}
+
 /// Runs `f` with each replica's leader thread taking its turns.
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();

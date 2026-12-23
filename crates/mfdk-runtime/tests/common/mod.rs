@@ -299,7 +299,9 @@ impl Set {
                 };
                 let spec = data_input();
                 let at = move |_, def: Option<&str>| input_floor(&spec, def, (rate(), 1), MS);
-                let observer = move |_| Timings::new(floor, 20 * MS, true, 1, raise);
+                // The hold of an audio domain: one of video, a tick less w,
+                // is none at the w here.
+                let observer = move |_| Timings::new(floor, 20 * MS, false, 1, raise);
                 (Box::new(observer), Box::new(at))
             }
         };
