@@ -4,7 +4,9 @@
 
 use mfdk_replica::baseline::INFLIGHT;
 use mfdk_replica::contact::{Held, Timing};
-use mfdk_sim::{Cancel, Case, Cut, Elect, Install, MS, Outcome, Part, Raise, Rng, Stall, run};
+use mfdk_sim::{
+    Cancel, Case, Cut, Elect, Install, MS, Name, Outcome, Part, Raise, Rng, Stall, run,
+};
 use mfdk_time::Rate;
 
 fn safe(case: &Case) -> Outcome {
@@ -408,6 +410,37 @@ fn a_snapshot_taken_right_after_a_late_restamp_splits_no_tick() {
         }
     }
     assert!(decisions > 0);
+}
+
+// 1 holds a command back past another. It stands, so 1 diverges, and at
+// 858 ms, the leader by then, installs 0's snapshot. 2 installs 1's within
+// 4 ms, and a naming ends its shadow at once. 1's clock is 5 ms ahead of 2's:
+// it had read up to 5 ticks past those 2 withholds, before its own install.
+// 2 commits none of them with that content.
+#[test]
+fn a_snapshot_of_a_voter_that_just_installed_one_splits_no_tick() {
+    for (seed, at_ms) in (0..3).flat_map(|s| (859..863).map(move |at| (s, at))) {
+        let mut case = quiet(seed, (1_000, 1));
+        case.offsets = vec![-5 * MS as i64, 5 * MS as i64, 0];
+        case.stamps = vec![(480, 545), (500, 540)];
+        case.stalls = vec![stall(1, Part::Commit, 498, 60)];
+        case.elect = Some(Elect {
+            at_ms: 700,
+            voters: vec![1, 2, 0],
+        });
+        case.name = Some(Name {
+            at_ms: 800,
+            first: 2,
+        });
+        case.install = Some(Install {
+            voter: 2,
+            at_ms,
+            len: 0,
+        });
+        case.run_ms = 1_100;
+        let o = safe(&case);
+        assert!(o.diverged == 1 && o.after_install > 0, "{o:?}");
+    }
 }
 
 #[test]

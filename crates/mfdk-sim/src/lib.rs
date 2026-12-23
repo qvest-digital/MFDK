@@ -33,7 +33,8 @@
 //! where it is one: it takes the state, the commands applied and those
 //! still pending, and its contact core settles every entry the snapshot
 //! covers. It decides no tick while it installs, then resumes in shadow at
-//! that engine's next tick. Every engine hashes its state at each tick as
+//! that engine's next tick, and withholds each one before the boundary the
+//! state it took was reduced through. Every engine hashes its state at each tick as
 //! a whole unit, so the installed voter ends shadow on the first unit
 //! equal to the committers'.
 //!
@@ -564,6 +565,8 @@ struct Voter {
     /// the commands taken, hashed in order.
     next_read: u64,
     state: u64,
+    /// The boundary the state installed last was reduced through.
+    loaded_at: u64,
     /// The state each tick was read with, until it is decided.
     reads: BTreeMap<u64, u64>,
     /// Every entry it held unresolved.
@@ -720,8 +723,14 @@ impl Sim<'_> {
         let log: Vec<_> = (donor.log.range(..=last.index))
             .map(|(&i, e)| (i, e.clone()))
             .collect();
-        let (snapshot, reads) = (donor.commands.encode(), donor.reads.clone());
-        let (next_tick, next_read) = (donor.next_tick, donor.next_read);
+        // The state is the one at the donor's last boundary, whose tick is
+        // read from it. What the donor held for that tick can be older: read
+        // before an install of its own.
+        let next_read = donor.next_read.saturating_sub(1);
+        let reads: Vec<_> = (donor.reads.range(..next_read))
+            .map(|(&i, &read)| (i, read))
+            .collect();
+        let (snapshot, next_tick) = (donor.commands.encode(), donor.next_tick);
         let (state, fed) = (donor.state, donor.fed);
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
@@ -734,6 +743,7 @@ impl Sim<'_> {
             voter.reads.entry(i).or_insert(read);
         }
         (voter.state, voter.next_read) = (state, next_read);
+        voter.loaded_at = voter.commands.product().0;
         voter.fed = fed;
         voter.hashed.clear();
         voter.next_tick = next_tick;
@@ -1621,7 +1631,8 @@ impl Sim<'_> {
                 digest,
                 may_commit_through: true,
                 rank: rank(&voter.contact, start),
-                halted: false,
+                // As the runtime's reducer: the state installed is past it.
+                halted: start < voter.loaded_at,
                 diverged: voter.commands.diverged(),
                 clock_verified: if case.verify_clocks {
                     voter.contact.clock_verified(now)
@@ -1653,6 +1664,7 @@ impl Sim<'_> {
                         },
                         digest: case.digest(v, j, &mut grain),
                         rank: rank(&voter.contact, start),
+                        halted: start < voter.loaded_at,
                         unit: None,
                         boundary: Harness.time_of(case.rate, switch),
                         ..computed
@@ -1825,6 +1837,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         contradicted: false,
         starting: offset.unsigned_abs() > g,
         installing: 0,
+        loaded_at: 0,
         unit: 0,
         grain: None,
         signal: 0,
