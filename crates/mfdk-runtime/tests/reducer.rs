@@ -670,7 +670,11 @@ fn schedule() -> Schedule<Harness> {
 
 /// A three-engine set, formed, its leader and the leader's term.
 fn set() -> (Set, Vec<Replica>, usize, u64) {
-    let set = Set::new(3, false);
+    form(Set::new(3, false))
+}
+
+/// As [`set`], with the engines of `set`.
+fn form(set: Set) -> (Set, Vec<Replica>, usize, u64) {
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let leader = replicas
@@ -1103,7 +1107,7 @@ fn a_command_above_a_snapshot_is_not_decided_again_after_a_set_restart() {
 // the others commit with it.
 #[test]
 fn an_engine_whose_log_stalls_never_commits_a_tick_without_a_command_its_peers_applied() {
-    let (_set, replicas, leader, term) = set();
+    let (_set, replicas, leader, term) = form(Set::unled());
     let runtime = current_thread();
     let stalled = (leader + 1) % 3;
     let mut lanes = fences(&replicas);
