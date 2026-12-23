@@ -38,10 +38,10 @@ pub enum Cmd {
     Set { to: u32 },
     #[mfdk(name = "add", keys = ["/value"], affects = [OUT])]
     Add { by: u32 },
-    /// Waits in `reduce` at [`REDUCE`] for `at` 0 and at [`RETAKE`] for
-    /// 2, panics in `reduce` for 3, aborts the process in `reduce` for 5,
-    /// leaves a state whose `derive` aborts it for 6, and for any other
-    /// one whose `derive` waits at [`DERIVE`].
+    /// Waits in `reduce` at [`REDUCE`] for `at` 0, at [`RETAKE`] for 2 and
+    /// at [`REORDER`] for 7, panics in `reduce` for 3, aborts the process
+    /// in `reduce` for 5, leaves a state whose `derive` aborts it for 6,
+    /// and for any other one whose `derive` waits at [`DERIVE`].
     #[mfdk(name = "park", keys = ["/value"], affects = [OUT])]
     Park { at: u32 },
 }
@@ -60,6 +60,7 @@ pub struct Gate {
 pub static REDUCE: Gate = Gate::new();
 pub static DERIVE: Gate = Gate::new();
 pub static RETAKE: Gate = Gate::new();
+pub static REORDER: Gate = Gate::new();
 
 impl Gate {
     const fn new() -> Gate {
@@ -155,6 +156,7 @@ impl Component for Counter {
             Cmd::Park { at: 3 } => panic!("reduce faults on park 3"),
             Cmd::Park { at: 5 } => std::process::abort(),
             Cmd::Park { at: 6 } => s.value = ABORTS,
+            Cmd::Park { at: 7 } => REORDER.wait(),
             Cmd::Park { .. } => s.value = PARKED,
         }
         Ok(())

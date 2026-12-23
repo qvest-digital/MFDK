@@ -2570,6 +2570,31 @@ pub(crate) mod tests {
         }
     }
 
+    // A take whose hold is older than an install, the first or a second,
+    // holds back of the snapshot's entries the one its replica held back,
+    // and of those after it all the hold names.
+    #[test]
+    fn a_hold_older_than_an_install_gives_way_to_the_snapshots() {
+        let one = |id, a| body(Body::Commands(vec![command(id, None, a)]));
+        let mut donor = enabled();
+        let mut c = enabled();
+        donor.apply(at(2), Some(&one(1, 2 * S))).unwrap();
+        donor.advance(3 * S, |i| i == 2, |_| vec![1]);
+        for last in [3, 5] {
+            let a = last * S + S;
+            donor.apply(at(last), Some(&one(last as u8, a))).unwrap();
+            c.install(&donor.encode(), Some(at(last))).unwrap();
+            for c in [&mut donor, &mut c] {
+                let after = one(last as u8 + 1, a);
+                c.apply(at(last + 1), Some(&after)).unwrap();
+            }
+            let due = c.advance(a, |i| i >= 2, |_| vec![1]);
+            assert_eq!(due.iter().map(|(s, _)| s.1).collect::<Vec<_>>(), [last]);
+            assert_eq!(c.observed().held_back, [(2, 2 * S), (last + 1, a)].into());
+            donor.advance(a, |i| i == 2, |_| vec![1]);
+        }
+    }
+
     // A command commits after its apply point, and the snapshot is taken
     // before the next take.
     #[test]

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{
-    Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, defaults, derives, enable,
-    entry, timeline,
+    Cmd, Config, Counter, DERIVE, REDUCE, REORDER, RETAKE, commands, commit, defaults, derives,
+    enable, entry, timeline,
 };
 use common::{MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed};
 use mfdk_describe::describe::{Domain, Fill};
@@ -403,6 +403,40 @@ fn an_install_after_the_read_keeps_the_apply_order_of_the_log() {
     }
     assert!(!c.lock().unwrap().diverged() && !contact.diverged());
     assert_eq!(params, followed[5..]);
+}
+
+// The same with the install while `reduce` runs: the tick is taken again
+// with what was read before it.
+#[test]
+fn an_install_while_reduce_runs_keeps_the_apply_order_of_the_log() {
+    let entries = [
+        commands(
+            0,
+            1,
+            &[(Cmd::Park { at: 7 }, t(5)), (Cmd::Add { by: 1 }, t(5))],
+        ),
+        commands(0, 1, &[(Cmd::Set { to: 5 }, t(4))]),
+    ];
+    let donor = holding(&entries);
+    let snapshot = donor.lock().unwrap().encode();
+    let c = holding(&entries[..1]);
+    let (mut r, mut rx) = reducer(&c);
+    let id = LogId::new(CommittedLeaderId::new(1, 1), 3);
+    let params = std::thread::scope(|s| {
+        let open = REORDER.opener();
+        let stepped = s.spawn(|| {
+            let mut params = run(&mut r, &mut rx, &c, 0..6, |i| i > 2);
+            params.extend(run(&mut r, &mut rx, &c, 6..8, |_| false));
+            params
+        });
+        wait("the reduce parks", || REORDER.parked() >= 1);
+        c.lock().unwrap().install(&snapshot, Some(id)).unwrap();
+        drop(open);
+        stepped.join().unwrap()
+    });
+    let (mut d, mut drx) = reducer(&donor);
+    let followed = run(&mut d, &mut drx, &donor, 0..8, |_| false);
+    assert_eq!(params[5..], followed[5..]);
 }
 
 // An entry this replica holds unresolved, its commit known only after
