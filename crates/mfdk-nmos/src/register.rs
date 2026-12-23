@@ -21,7 +21,7 @@
 //! first, so nothing a predecessor left stays registered.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -61,12 +61,24 @@ impl Http {
     }
 }
 
+/// Connects to the first of `to` that accepts, all of them within
+/// [`TIMEOUT`].
+fn connect(to: &[SocketAddr]) -> Result<TcpStream, String> {
+    let mut failed = "no address".to_owned();
+    for addr in to {
+        match TcpStream::connect_timeout(addr, TIMEOUT / to.len() as u32) {
+            Ok(s) => return Ok(s),
+            Err(e) => failed = e.to_string(),
+        }
+    }
+    Err(failed)
+}
+
 impl Transport for Http {
     fn send(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<u16, String> {
         let body = body.map(Value::to_string).unwrap_or_default();
         let to = self.addr.to_socket_addrs().map_err(|e| e.to_string())?;
-        let to = to.into_iter().next().ok_or("no address")?;
-        let mut s = TcpStream::connect_timeout(&to, TIMEOUT).map_err(|e| e.to_string())?;
+        let mut s = connect(&to.collect::<Vec<_>>())?;
         s.set_read_timeout(Some(TIMEOUT))
             .map_err(|e| e.to_string())?;
         s.set_write_timeout(Some(TIMEOUT))
@@ -890,6 +902,18 @@ mod tests {
         registry.down = false;
         next.step(&mut [&mut registry], &now, Some(&held)).unwrap();
         assert!(registry.held.contains_key("s"));
+    }
+
+    // A registry's name can stand for several addresses, one of them down.
+    #[test]
+    fn an_address_that_refuses_leaves_the_next_to_connect() {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (gone, up) = (bind(), bind());
+        let to = [gone.local_addr().unwrap(), up.local_addr().unwrap()];
+        drop(gone);
+        assert_eq!(connect(&to).unwrap().peer_addr().unwrap(), to[1]);
+        assert!(connect(&to[..1]).is_err());
+        assert_eq!(connect(&[]).unwrap_err(), "no address");
     }
 
     #[test]

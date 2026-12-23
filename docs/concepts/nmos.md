@@ -261,7 +261,10 @@ stateDiagram-v2
 
 A nonempty `MFDK_NMOS_REGISTRY` supplies the complete list of HTTP
 URLs in priority order. Even if every URL fails, the registrar stays
-with that list.
+with that list. A host name is resolved for each request, and its
+addresses are tried in the order the resolver gives until one accepts
+the connection. They share the request's 2 s to connect, so an address
+that never answers takes its part of them from every request.
 
 With no URLs, the registrar looks up `_nmos-register._tcp` in the
 search domains from `/etc/resolv.conf`, in order. It uses the first
