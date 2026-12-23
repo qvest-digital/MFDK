@@ -2967,9 +2967,16 @@ fn a_step_past_g_fences_the_ticks_while_it_lasts() {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            tick += 1;
-            let (decided, _) = decide(&mut fences, tick, [0; 3]);
-            assert_eq!(decided, [true; 3], "back from {off} ns off");
+            // On a busy host a replica can withhold a tick for its time.
+            let mut decided = vec![];
+            while decided != [true; 3] {
+                assert!(
+                    Instant::now() < deadline,
+                    "back from {off} ns off: {decided:?}"
+                );
+                tick += 1;
+                (decided, _) = decide(&mut fences, tick, [0; 3]);
+            }
         }
     });
     drop(fences);

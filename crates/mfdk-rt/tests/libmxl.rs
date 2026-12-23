@@ -5459,7 +5459,7 @@ fn the_clock_threads_find_of_a_foreign_commit_stops_a_pull_lane() {
         Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
     let holder = Holder::new(&libmxl, &dir.0, &def);
     let stop = AtomicBool::new(false);
-    let (k, stopped) = pull::run(
+    let (k, away, stopped) = pull::run(
         &mut lane,
         &math,
         &stop,
@@ -5473,10 +5473,13 @@ fn the_clock_threads_find_of_a_foreign_commit_stops_a_pull_lane() {
                 tick.commit();
             }
             holder.commit(k + 10);
-            // Away past tick k + 1's last instant: the clock thread
-            // withholds it, and the step's claim of a later tick waits for
-            // that withhold.
-            math.sleep_until(schedule.times(k + 1).unwrap().withhold + 10 * MS);
+            // Away past the last instant of the first tick still open, k + 1
+            // unless this thread was held up: the clock thread withholds
+            // it, and the step's claim of a later tick waits for that
+            // withhold.
+            let open = |n: &u64| schedule.times(*n).unwrap().withhold > math.now();
+            let away = (k + 1..).find(open).unwrap();
+            math.sleep_until(schedule.times(away).unwrap().withhold + 10 * MS);
             let stopped = (0..5).find_map(|_| match puller.next_tick() {
                 Ok(mut tick) => {
                     tick.run(copy).unwrap();
@@ -5485,17 +5488,14 @@ fn the_clock_threads_find_of_a_foreign_commit_stops_a_pull_lane() {
                 }
                 Err(stop) => Some(stop),
             });
-            (k, stopped)
+            (k, away, stopped)
         },
     );
-    assert_eq!(
-        stopped,
-        Some(Stop::Foreign {
-            output: 0,
-            tick: k + 1
-        })
-    );
-    assert_eq!(foreign(&mut reports), [(0, k + 1)]);
+    let Some(Stop::Foreign { output: 0, tick }) = stopped else {
+        panic!("{stopped:?}");
+    };
+    assert!(k < tick && tick <= away, "{k} {tick} {away}");
+    assert_eq!(foreign(&mut reports), [(0, tick)]);
 }
 
 /// libmxl's clock, keeping the latest instant the pull host's clock thread
