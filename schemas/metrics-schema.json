@@ -45,7 +45,7 @@
       "unit": "",
       "help": "1 for the state the process is in, 0 for every other",
       "labels": {
-        "state": ["starting", "held", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]
+        "state": ["starting", "held", "clock_unverified", "fence_held", "applying", "producing", "restart_wait", "draining"]
       },
       "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
@@ -310,10 +310,10 @@
       "name": "mfdk_output_member_state",
       "type": "gauge",
       "unit": "",
-      "help": "1 for the state of the output's member flow at its newest settled tick",
+      "help": "1 for the state of the output's member flow at its newest settled tick: pending before the lane's first, disabled while the output's sender is switched off, stopped once another writer took the flow",
       "labels": {
         "output": "output",
-        "state": ["committing", "withheld", "fenced", "stopped"]
+        "state": ["pending", "committing", "withheld", "fenced", "disabled", "stopped"]
       },
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",

@@ -673,18 +673,22 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     let answers = survivors.map(|k| {
         let ops = listener(&run.said[k as usize]).unwrap();
         let page = ops_read(&ops, "/delivering");
-        (senders(&apis[k as usize]), page, ops_code(&ops, "/readyz"))
+        let pages = (page, ops_read(&ops, "/metrics"));
+        (senders(&apis[k as usize]), pages, ops_code(&ops, "/readyz"))
     });
     // Read before the answers are judged: one that ended gave none.
     run.tend_but(1);
     if spoiled(&run) {
         return false;
     }
-    for (k, (sender, page, ready)) in survivors.iter().zip(answers) {
+    for (k, (sender, (page, metrics), ready)) in survivors.iter().zip(answers) {
         let sender = &sender.unwrap()[0];
         assert_eq!(sender["subscription"]["active"], false, "engine {k}");
         let page: Value = serde_json::from_str(&page.unwrap()).unwrap();
         assert_eq!(page["outputs"][0]["disabled"], true, "{page}");
+        let name = page["outputs"][0]["name"].as_str().unwrap();
+        let disabled = format!(r#"mfdk_output_member_state{{output="{name}",state="disabled"}} 1"#);
+        assert!(metrics.unwrap().contains(&disabled), "engine {k}");
         assert_eq!(ready, Some(200), "engine {k}");
     }
     // Started again until it is ready: a stalled host can end a start past

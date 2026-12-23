@@ -37,7 +37,7 @@
         "libmxlSha256": {"type": "string", "pattern": "^([0-9a-f]{64})?$"}
       }
     },
-    "lifecycle": {"enum": ["starting", "held", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]},
+    "lifecycle": {"enum": ["starting", "held", "clock_unverified", "fence_held", "applying", "producing", "restart_wait", "draining"]},
     "ready": {"type": "boolean"},
     "rtSteps": {
       "type": "object",
@@ -88,7 +88,7 @@
         "required": ["name", "member", "ticks"],
         "properties": {
           "name": {"type": "string"},
-          "member": {"enum": ["committing", "withheld", "fenced", "stopped"]},
+          "member": {"enum": ["pending", "committing", "withheld", "fenced", "disabled", "stopped"]},
           "ticks": {"type": "integer", "minimum": 0}
         }
       }

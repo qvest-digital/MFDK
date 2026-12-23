@@ -80,6 +80,8 @@ struct Output {
     overrun: Counter,
     outcomes: OneCounter,
     member: OneOf,
+    /// Its sender is switched off.
+    off: AtomicBool,
     write_failures: Counter,
     withheld: Option<OneCounter>,
     load: Histogram,
@@ -793,6 +795,14 @@ impl Obs {
         (self.registry).info("mfdk_output_info", ("output", name), Some(&labels));
     }
 
+    /// The sender of output `output` is switched off, or on again: its
+    /// member state says so from the next tick reported on.
+    pub fn output_off(&self, output: usize, off: bool) {
+        if let Some(o) = self.outputs.get(output) {
+            o.off.store(off, Ordering::Relaxed);
+        }
+    }
+
     /// Input `input` is in `state` from tick `from` on, `closed` while its
     /// receiver is switched off, whose fill is no loss: its state moves
     /// once a tick from `from` on is reported, so a dropped report delays
@@ -843,7 +853,8 @@ impl Obs {
                     }
                     o.failed.store(false, Ordering::Relaxed);
                     if o.member.get() != Some("stopped") {
-                        o.member.set(member);
+                        let off = o.off.load(Ordering::Relaxed);
+                        o.member.set(if off { "disabled" } else { member });
                     }
                     if let (Some(w), Fate::Withheld(reason)) = (&o.withheld, fate) {
                         w.inc(reason_name(reason));
@@ -1426,7 +1437,7 @@ impl Output {
     fn register(r: &Registry, name: &str, replicated: bool, tick_ns: u64) -> Self {
         let l = [("output", name)];
         let member = r.one_of("mfdk_output_member_state", &l, "state");
-        member.set("committing");
+        member.set("pending");
         Output {
             name: name.to_owned(),
             ticks: r.counter("mfdk_tick_total", &l),
@@ -1434,6 +1445,7 @@ impl Output {
             overrun: r.counter("mfdk_tick_overrun_withheld_total", &l),
             outcomes: OneCounter::new(r, "mfdk_output_ticks_total", &l, "outcome"),
             member,
+            off: AtomicBool::new(false),
             head: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             head_offset: r.gauge("mfdk_output_head_offset_ratio", &l),
@@ -1885,10 +1897,13 @@ mod tests {
             let o = obs(profile);
             o.input_reads(0, Some(("f".into(), "d".into())), None);
             o.output_writes("out", ("m", "f"), ("L3", ""));
+            // A port's series, as the API that serves the ports and its
+            // status monitor register them.
+            let connect = format!("{}sender.out", mfdk_replica::entry::IS05);
+            crate::replica::api::activated(&o.registry, &[(connect, Default::default())]);
+            crate::monitor::series(&o.registry, "out", true);
             let text = o.registry.render();
-            // The API that serves the ports registers a port's series.
-            let of_port = |s: &&metrics::Spec| s.labels.contains_key("port");
-            for spec in metrics::schema().series.iter().filter(|s| !of_port(s)) {
+            for spec in &metrics::schema().series {
                 let exported = text.contains(&format!("\n# TYPE {} ", spec.name))
                     || text.starts_with(&format!("# HELP {} ", spec.name));
                 let given = spec.profiles.iter().any(|p| p == profile);
@@ -1968,7 +1983,7 @@ mod tests {
                     let n = count(i, o);
                     assert_eq!(n, base + i * per_input + o * per_output);
                     assert!(
-                        n <= 300 + 104 * o + most * i,
+                        n <= 300 + 106 * o + most * i,
                         "{profile}, {i} in, {o} out: {n}, {base} + {per_input}/in + {per_output}/out"
                     );
                 }
@@ -2094,6 +2109,38 @@ mod tests {
             0.0
         );
         assert_eq!(v("mfdk_rt_heartbeat_total{thread=\"tick\"}"), 4.0);
+    }
+
+    // Before its lane's first tick an output's member is pending, and one
+    // switched off is disabled whatever its ticks became, until it is on
+    // again.
+    #[test]
+    fn an_output_is_pending_before_its_first_tick_and_disabled_while_off() {
+        let o = obs("lockstep");
+        let state = || o.outputs[0].member.get();
+        let tick = |fate| {
+            o.report(&Report::Tick {
+                tick: 0,
+                fate,
+                digest: 0,
+                written: 0,
+            });
+        };
+        assert_eq!(state(), Some("pending"));
+        tick(Fate::Committed);
+        assert_eq!(state(), Some("committing"));
+        o.output_off(0, true);
+        for fate in [Fate::Committed, Fate::Withheld(Reason::Halted)] {
+            tick(fate);
+            assert_eq!(state(), Some("disabled"));
+        }
+        o.output_off(0, false);
+        tick(Fate::Committed);
+        assert_eq!(state(), Some("committing"));
+        o.report(&Report::Foreign { output: 0, tick: 9 });
+        o.output_off(0, true);
+        tick(Fate::Committed);
+        assert_eq!(state(), Some("stopped"));
     }
 
     // A tick of 20 ms whose step took 15 ms, woken 1 ms late.

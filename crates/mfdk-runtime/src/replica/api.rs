@@ -521,7 +521,7 @@ struct Own {
 
 /// Registers how late each port with an IS-05 command among `known` was
 /// activated last.
-fn activated(r: &Registry, known: &[(String, CommandDigest)]) -> Vec<(String, Gauge)> {
+pub(crate) fn activated(r: &Registry, known: &[(String, CommandDigest)]) -> Vec<(String, Gauge)> {
     let ports = known
         .iter()
         .filter_map(|(n, _)| Some((n, n.strip_prefix(IS05)?)));

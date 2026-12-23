@@ -2417,6 +2417,7 @@ where
             }
             in_force = Some(timing);
             let mut verified = true;
+            let mut applying = false;
             let mut voters = Vec::new();
             let mut configuration = Value::Null;
             if let Some((r, _)) = &replica {
@@ -2463,6 +2464,7 @@ where
                     raise_capped: r.raise_capped.load(Ordering::Relaxed),
                 });
                 verified = sample.verified;
+                applying = (r.exchange).with(|c, _| c.known_commit() > m.last_applied);
                 obs.replica(sample);
                 let mut nodes = config.nodes();
                 let witness = nodes.find(|(_, n)| n.slot == mfdk_replica::witness::SLOT);
@@ -2512,6 +2514,7 @@ where
                 is_ready,
                 was_withdrawn,
                 verified,
+                applying,
             ));
             if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
                 published = Some(Instant::now());
@@ -2527,12 +2530,12 @@ where
                     obs.input_reads(usize::from(i), reads, offset);
                 }
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
-                let outputs: Vec<Value> = booking
-                    .outputs
-                    .iter()
-                    .map(|o| {
+                let outputs: Vec<Value> = (0..)
+                    .zip(&booking.outputs)
+                    .map(|(i, o)| {
                         let command = routes::command("sender", &o.name);
                         let on = routes::written_at(logged.get().observed(), &command, now);
+                        obs.output_off(i, !on);
                         json!({"name": o.name, "newestWritten": settled.newest.filter(|_| on),
                                "atClock": is_ready, "disabled": !on})
                     })
@@ -3307,6 +3310,7 @@ fn lane_lifecycle(
     ready: bool,
     withdrawn: bool,
     verified: bool,
+    applying: bool,
 ) -> &'static str {
     match current {
         Some("draining") => "draining",
@@ -3314,6 +3318,7 @@ fn lane_lifecycle(
         _ if ready => "producing",
         _ if withdrawn => "fence_held",
         _ if !verified => "clock_unverified",
+        _ if applying => "applying",
         _ => "starting",
     }
 }
@@ -3405,21 +3410,35 @@ mod tests {
     fn restart_wait_ends_on_membership_even_before_readiness() {
         let waiting = Some("restart_wait");
         assert_eq!(
-            lane_lifecycle(waiting, false, true, false, true),
+            lane_lifecycle(waiting, false, true, false, true, true),
             "restart_wait"
         );
         assert_eq!(
-            lane_lifecycle(waiting, true, false, false, true),
+            lane_lifecycle(waiting, true, false, false, true, false),
             "starting"
         );
         assert_eq!(
-            lane_lifecycle(waiting, true, true, false, true),
+            lane_lifecycle(waiting, true, true, false, true, false),
             "producing"
         );
         assert_eq!(
-            lane_lifecycle(Some("draining"), true, true, false, true),
+            lane_lifecycle(Some("draining"), true, true, false, true, true),
             "draining"
         );
+    }
+
+    // A replica behind the newest commit it knows says so while it is
+    // neither ready nor held back by its clock or a withdrawal.
+    #[test]
+    fn a_start_behind_the_log_is_applying() {
+        let state = |ready, withdrawn, verified, applying| {
+            lane_lifecycle(Some("starting"), true, ready, withdrawn, verified, applying)
+        };
+        assert_eq!(state(false, false, true, true), "applying");
+        assert_eq!(state(false, false, true, false), "starting");
+        assert_eq!(state(true, false, true, true), "producing");
+        assert_eq!(state(false, true, true, true), "fence_held");
+        assert_eq!(state(false, false, false, true), "clock_unverified");
     }
 
     #[test]
