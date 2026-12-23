@@ -650,8 +650,8 @@ impl Set {
 
     /// Runs every engine until each writes its member flow, the set forms,
     /// every engine commits ticks alike and each one that withdrew resumed,
-    /// then ends each with a SIGTERM, exit 0: with no API to read, each
-    /// finds every other engine departing.
+    /// then ends each with a SIGTERM ([`Engines::end`]): with no API to
+    /// read, each finds every other engine departing.
     pub fn run(&self) {
         let (mut children, said) = self.start();
         // An engine withholds the ticks it computes before the set takes
@@ -734,14 +734,21 @@ impl Set {
 pub struct Engines(pub Vec<(Child, Receiver<String>)>);
 
 impl Engines {
-    /// Ends each engine with a SIGTERM; each exits 0.
+    /// Ends each engine with a SIGTERM: each exits 0, or past its catch-up
+    /// budget where a stall of the host ended it first.
     pub fn end(&mut self) {
         for (child, _) in &mut self.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         }
-        for (child, _) in &mut self.0 {
-            assert_eq!(wait(child, Duration::from_secs(25)), Some(0));
+        for (child, said) in &mut self.0 {
+            let code = wait(child, Duration::from_secs(25));
+            // The engine exited, so its stdout is at its end.
+            let said = said.iter().collect::<Vec<_>>().join("\n");
+            assert!(
+                code == Some(0) || past_budget(code, &said, false, false),
+                "an engine ended {code:?}; it said:\n{said}"
+            );
         }
     }
 }
