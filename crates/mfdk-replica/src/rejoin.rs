@@ -3,8 +3,8 @@
 //! standing its own reports carry, and the act the rules give.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use openraft::ServerState;
 
@@ -34,10 +34,40 @@ pub struct Rejoin {
     formed: Option<(Cause, u64)>,
     /// The last turn logged: what the rules read and decided.
     told: String,
+    /// What the changes of the log's configuration failed with.
+    pub changes: Changes,
     /// How many slots the booking holds.
     slots: usize,
     /// Slot 0 on an empty store that found the bootstrap marker.
     marked: bool,
+}
+
+/// Logs the changes of the log's configuration that fail. A leader asks
+/// again each period, so a step's reason is logged once, until the step
+/// fails for another or succeeds.
+#[derive(Clone, Default)]
+pub struct Changes(Arc<Mutex<BTreeMap<&'static str, String>>>);
+
+impl Changes {
+    /// Takes what `step` returned; whether it logged it.
+    pub fn note<T, E: std::fmt::Display>(&self, step: &'static str, result: &Result<T, E>) -> bool {
+        let mut told = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Err(e) = result else {
+            told.remove(step);
+            return false;
+        };
+        let why = e.to_string();
+        if told.get(step) == Some(&why) {
+            return false;
+        }
+        mfdk_obs::log::log(
+            mfdk_obs::log::events::REPLICA_CHANGE_FAILED,
+            &format!("{step}: {why}"),
+            serde_json::json!({"step": step}),
+        );
+        told.insert(step, why);
+        true
+    }
 }
 
 impl Rejoin {
@@ -71,6 +101,7 @@ impl Rejoin {
             swapping: Arc::default(),
             formed: None,
             told: String::new(),
+            changes: Changes::default(),
             slots,
             marked,
         }
@@ -253,7 +284,8 @@ impl Rejoin {
                 self.keep()?;
                 let (bar, floor) = (self.restart.bar(), self.restart.floor());
                 self.epochs.set(Some(formed.epoch), bar, floor);
-                let _ = raft.initialize(members).await;
+                self.changes
+                    .note("initialize", &raft.initialize(members).await);
                 Ok(())
             }
             Some(Act::Fresh) => {
@@ -310,10 +342,14 @@ impl Rejoin {
             return;
         };
         let (raft, swapping) = (raft.clone(), self.swapping.clone());
+        let changes = self.changes.clone();
         swapping.store(true, Ordering::Release);
         tokio::spawn(async move {
-            if raft.add_learner(node, member, false).await.is_ok() {
-                let _ = raft.change_membership(to, false).await;
+            let added = raft.add_learner(node, member, false).await;
+            changes.note("add_learner", &added);
+            if added.is_ok() {
+                let changed = raft.change_membership(to, false).await;
+                changes.note("change_membership", &changed);
             }
             swapping.store(false, Ordering::Release);
         });
@@ -414,6 +450,21 @@ fn rejoin(why: &'static str) -> Error {
 mod tests {
     use super::*;
     use crate::restart::Named;
+
+    // A leader asks for a change each 100 ms: the same reason is logged
+    // once, another one or the same after a success again, and each step
+    // has its own.
+    #[test]
+    fn a_failed_change_is_logged_once_per_reason() {
+        let changes = Changes::default();
+        let failed = |why| Err::<(), _>(why);
+        assert!(changes.note("add_learner", &failed("not the leader")));
+        assert!(!changes.note("add_learner", &failed("not the leader")));
+        assert!(changes.note("change_membership", &failed("not the leader")));
+        assert!(changes.note("add_learner", &failed("in progress")));
+        assert!(!changes.note("add_learner", &Ok::<_, &str>(())));
+        assert!(changes.note("add_learner", &failed("in progress")));
+    }
 
     // A voter that granted a RequestVote took the proposer's epoch before
     // any entry came: should that proposer die, the rules read it fresh,

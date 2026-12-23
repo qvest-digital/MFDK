@@ -2002,7 +2002,11 @@ impl<M: Marker + Send + Sync> Form<M> {
                 slot: hello.slot,
                 incarnation_seq: hello.incarnation_seq,
             };
-            let _ = within(deadline, self.raft.add_learner(hello.node, node, false)).await;
+            let added = within(deadline, self.raft.add_learner(hello.node, node, false)).await;
+            // One cut off is asked for again at a later turn.
+            if let Some(added) = added {
+                self.rejoin.changes.note("add_learner", &added);
+            }
         }
         let last = m.last_log_index;
         let matched = |id: &NodeId| {
@@ -2031,7 +2035,10 @@ impl<M: Marker + Send + Sync> Form<M> {
             timing_known,
         );
         if let Some(to) = to {
-            let _ = within(deadline, self.raft.change_membership(to, false)).await;
+            let changed = within(deadline, self.raft.change_membership(to, false)).await;
+            if let Some(changed) = changed {
+                self.rejoin.changes.note("change_membership", &changed);
+            }
         }
     }
     /// Returns true when startup or rejoin consumes this turn.

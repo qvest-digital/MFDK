@@ -98,6 +98,7 @@ pub mod events {
     pub const REPLICA_MARKER_UNREAD: Event = event("replica.marker_unread", Warn);
     pub const REPLICA_RESTARTED_EMPTY: Event = event("replica.restarted_empty", Error);
     pub const REPLICA_REJOIN: Event = event("replica.rejoin", Warn);
+    pub const REPLICA_CHANGE_FAILED: Event = event("replica.change_failed", Warn);
     pub const REPLICA_REBUILT: Event = event("replica.rebuilt", Warn);
     pub const REPLICA_DIVERGED: Event = event("replica.diverged", Warn);
     pub const JOURNAL_REPLAYED: Event = event("replica.journal_replayed", Info);
@@ -181,6 +182,7 @@ pub mod events {
         REPLICA_MARKER_UNREAD,
         REPLICA_RESTARTED_EMPTY,
         REPLICA_REJOIN,
+        REPLICA_CHANGE_FAILED,
         REPLICA_REBUILT,
         REPLICA_DIVERGED,
         JOURNAL_REPLAYED,
