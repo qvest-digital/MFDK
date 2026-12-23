@@ -29,8 +29,10 @@ use mfdk_replica::exchange::tai_now;
 use mfdk_replica::join::Failed;
 use mfdk_replica::leader::Passes;
 use mfdk_replica::observe::COMMIT_NS;
+use mfdk_replica::report::Role;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
+use mfdk_replica::store::Change;
 use mfdk_replica::timeline::Commands;
 use mfdk_rt::host::Class3;
 use mfdk_rt::lane::InputSpec;
@@ -357,6 +359,50 @@ fn an_install_while_reduce_runs_makes_the_reducer_take_the_tick_again() {
         stepped.join().unwrap()
     });
     assert_eq!(params, [Some(1), Some(5)]);
+}
+
+// The reducer reads the entries to hold back before it takes the tick's
+// commands, and a whole install can complete in between: the timeline
+// replaced, then the contact core told. The snapshot brings the set at
+// tick 4 with an entry the read lacks. Held back by that read, it would
+// apply after the add at tick 5 logged before it, and nothing would mark
+// the state as another than the donor's.
+#[test]
+fn an_install_after_the_read_keeps_the_apply_order_of_the_log() {
+    let entries = [
+        commands(0, 1, &[(Cmd::Add { by: 1 }, t(5))]),
+        commands(0, 1, &[(Cmd::Set { to: 5 }, t(4))]),
+    ];
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    let donor = holding(&entries);
+    let snapshot = donor.lock().unwrap().encode();
+    let (mut d, mut drx) = reducer(&donor);
+    let followed = run(&mut d, &mut drx, &donor, 0..8, |_| false);
+
+    let c = holding(&entries[..1]);
+    let timing = mfdk_replica::contact::Timing {
+        w: 8 * MS,
+        g: 6 * MS,
+        ..TIMING
+    };
+    let mut contact = Contact::new(1, Role::Engine, timing);
+    contact.committed(id(2), t(5), None, 0);
+    let (mut r, mut rx) = reducer(&c);
+    run(&mut r, &mut rx, &c, 0..5, |_| false);
+    let read = contact.read(t(5));
+    assert!((2..4).map(|i| read.holds_back(i)).eq([false, true]));
+    c.lock().unwrap().install(&snapshot, Some(id(3))).unwrap();
+    let observed = c.lock().unwrap().observed().clone();
+    contact.follow(Change::Installed(id(3)), t(5) - timing.guard());
+    contact.restore(&observed);
+    assert!(contact.outdated(t(5)) && !contact.outdated(t(6)));
+    let mut params = run(&mut r, &mut rx, &c, 5..6, |i| read.holds_back(i));
+    for k in 6..8 {
+        let read = contact.read(t(k));
+        params.extend(run(&mut r, &mut rx, &c, k..k + 1, |i| read.holds_back(i)));
+    }
+    assert!(!c.lock().unwrap().diverged() && !contact.diverged());
+    assert_eq!(params, followed[5..]);
 }
 
 // An entry this replica holds unresolved, its commit known only after

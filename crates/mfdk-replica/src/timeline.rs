@@ -148,6 +148,8 @@ pub struct Commands {
     /// The log index of the entry applied last, or of the last entry of
     /// the snapshot installed since.
     applied: u64,
+    /// The log index of the last entry of the snapshot installed last.
+    installed: u64,
     /// The state from before each tick that applied commands, oldest
     /// first, until the tick is processed or a fault on it is decided.
     kept: Vec<Kept>,
@@ -658,6 +660,7 @@ impl Commands {
             flight: None,
             resets: 0,
             applied: 0,
+            installed: 0,
         }
     }
 
@@ -703,7 +706,9 @@ impl Commands {
     /// index stays until the leader decides it: a tick from its apply point
     /// is computed without it. So does one `reduce` faulted on. A command
     /// whose apply point lies past its `expires` leaves without applying,
-    /// `expired`. While a fault on a tick ahead of the state awaits its
+    /// `expired`. The hold can be older than the snapshot installed last: of
+    /// the entries that snapshot holds, only those its replica held back are
+    /// held back here. While a fault on a tick ahead of the state awaits its
     /// verdict, the take goes no further than that tick, so its state
     /// before it is kept. Once its verdicts resumed it, the take reaches
     /// into the hold they started only at the hold's end, the latest A_v
@@ -718,8 +723,10 @@ impl Commands {
         unresolved: impl Fn(u64) -> bool,
     ) -> Vec<(Slot, Envelope)> {
         self.cancel();
-        let unresolved =
-            |i: u64| !self.stands.contains(&i) && (unresolved(i) || self.taken_over.contains(&i));
+        let unresolved = |i: u64| {
+            !self.stands.contains(&i)
+                && (i > self.installed && unresolved(i) || self.taken_over.contains(&i))
+        };
         let through = match &self.hold {
             Some(h) if h.from <= through && through < h.until => through.min(self.through),
             _ => through,
@@ -1855,6 +1862,7 @@ impl State for Commands {
     fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
         self.decode(bytes)?;
         self.applied = last.map_or(0, |id| id.index);
+        self.installed = self.applied;
         Ok(())
     }
 }
