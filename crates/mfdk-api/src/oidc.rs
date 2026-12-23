@@ -126,11 +126,11 @@ impl Keys {
                         _ => return None,
                     };
                     let whole = match &material {
-                        // 2048 to 8192 bits without a leading zero.
+                        // 2048 to 8192 bits, neither with a leading zero.
                         Material::Rsa { n, e } => {
                             (256..=1024).contains(&n.len())
                                 && n[0] != 0
-                                && !e.is_empty()
+                                && e.first().is_some_and(|b| *b != 0)
                                 && *e != [1]
                         }
                         Material::Ec { crv, point } => {
@@ -652,6 +652,7 @@ mod tests {
         let held = |k: Value| !Keys::parse(&json!({ "keys": [k] })).is_empty();
         for good in [
             json!({"kty": "RSA", "n": n, "e": "AQAB"}),
+            json!({"kty": "RSA", "n": bytes(1024), "e": "Aw"}),
             json!({"kty": "RSA", "alg": "PS256", "use": "sig", "n": n, "e": "AQAB"}),
             json!({"kty": "EC", "crv": "P-256", "x": x32, "y": x32}),
             json!({"kty": "EC", "crv": "P-384", "x": x48, "y": x48}),
@@ -667,6 +668,7 @@ mod tests {
             json!({"kty": "RSA", "n": URL_SAFE_NO_PAD.encode([0; 256]), "e": "AQAB"}),
             json!({"kty": "RSA", "n": n, "e": ""}),
             json!({"kty": "RSA", "n": n, "e": "AQ"}),
+            json!({"kty": "RSA", "n": n, "e": "AAEAAQ"}),
             json!({"kty": "RSA", "alg": "ES256", "n": n, "e": "AQAB"}),
             json!({"kty": "EC", "crv": "P-256", "alg": "RS256", "x": x32, "y": x32}),
             json!({"kty": "EC", "crv": "P-256", "alg": "ES384", "x": x32, "y": x32}),
