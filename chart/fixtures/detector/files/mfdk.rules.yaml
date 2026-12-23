@@ -323,8 +323,9 @@ groups:
         for: 1m
         labels: {severity: warning}
       # An input whose flow is not read: the set reads its fill, or this
-      # engine's own reads fail or have found no flow since its start. While a start is held for its inputs, no
-      # tick runs; MfdkStartHeld covers a hold that lasts.
+      # engine's own reads fail or have found no flow since its start.
+      # While a start is held for its inputs, no tick runs; MfdkStartHeld
+      # covers a hold that lasts.
       - alert: MfdkInputLost
         expr: |
           max by (namespace, release, input) (
