@@ -91,7 +91,6 @@ fn a_leader_lost_with_an_open_entry_leaves_a_1_ms_output_running() {
     for seed in [1, 2, 8, 11] {
         let mut case = stateful(seed, Some(48), &[]);
         case.every = 7 * MS;
-        case.timing.m = case.margin;
         case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
         case.input.as_mut().unwrap().crashes = vec![(0, 800)];
         let o = run(&case);

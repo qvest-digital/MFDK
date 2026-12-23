@@ -288,10 +288,11 @@ pub struct Case {
     /// A voter that left is replaced this many ms later.
     pub replace_ms: Option<u64>,
     pub input: Option<Input>,
-    /// The output's tick rate, and its margin M.
+    /// The output's tick rate.
     pub rate: Rate,
-    pub margin: u64,
     pub timing: Timing,
+    /// How long after its due time an engine has computed a tick, in ns.
+    pub compute: u64,
     /// How long the run lasts, in ms.
     pub run_ms: u64,
     /// The leader stamps one entry about this often.
@@ -305,6 +306,9 @@ pub struct Case {
     /// start), on top of the drawn ones. One off the tick grid applies at
     /// the next tick.
     pub stamps: Vec<(u64, u64)>,
+    /// When the leader accepts an immediate command, ns after the start.
+    /// Its real write path stamps these, E, lead and slack included.
+    pub presses: Vec<u64>,
     pub cancels: Vec<Cancel>,
     /// Every command asks to be refused when late: a decision voids it
     /// where it would restamp it.
@@ -330,7 +334,7 @@ impl Case {
             w: 8 * MS,
             g: 6 * MS,
             d: 10 * MS,
-            m: 0,
+            m: 10 * MS,
             cap: 80 * MS,
         };
         Case {
@@ -352,13 +356,14 @@ impl Case {
             replace_ms: None,
             input: None,
             rate: Rate::new(50, 1).unwrap(),
-            margin: 10 * MS,
             timing,
+            compute: 0,
             run_ms: 2_000,
             every: 7 * MS,
             lead_ticks: 3,
             extra_ticks: 2,
             stamps: vec![],
+            presses: vec![],
             cancels: vec![],
             refuse_late: false,
             resync_ms: None,
@@ -440,6 +445,9 @@ pub struct Outcome {
     pub conflicts: Vec<(u64, usize, usize)>,
     /// Each voter's held state of every explicit stamp, in stamp order.
     pub explicit: Vec<Vec<Option<Held>>>,
+    /// From each press to the first commit of a tick that shows it, in ns;
+    /// `None` for none by the end of the run.
+    pub pressed: Vec<Option<u64>>,
     /// Ticks the installing voter committed after its install.
     pub after_install: u64,
     /// Failed attempts after which the joiner reports `replay_too_slow`,
@@ -617,7 +625,10 @@ struct Sim<'a> {
     cancels: Vec<Cancel>,
     /// The commands stamped so far, which number their ids.
     commands: u64,
-    /// The leader's core, for its decisions.
+    /// The id of each press the leader accepted, and the tick it applied
+    /// in.
+    presses: Vec<(CommandId, Option<u64>)>,
+    /// The leader's core, for its decisions and the presses.
     core: Leader,
     contents: BTreeMap<u64, (usize, u64)>,
     install: Option<Install>,
@@ -908,9 +919,14 @@ impl Sim<'_> {
         acked.sort_unstable();
         let majority = acked[acked.len() - (acked.len() / 2 + 1)];
         let v = &mut self.voters[self.leader];
+        let before = v.committed;
         while v.committed < majority {
             v.committed += 1;
             v.commits.push(v.log[&v.committed].clone());
+        }
+        // The leader tells a new commit at once.
+        if self.voters[self.leader].committed > before {
+            self.replicate();
         }
     }
 
@@ -994,6 +1010,54 @@ impl Sim<'_> {
         self.replicate();
     }
 
+    /// The next command, or a cancel of `cancels`.
+    fn envelope(&mut self, cancels: Option<CommandId>) -> Envelope {
+        self.commands += 1;
+        Envelope {
+            id: CommandId(u128::from(self.commands).to_le_bytes()),
+            idem: None,
+            principal: Default::default(),
+            name: cancels.map_or(SET, |_| CANCEL).into(),
+            digest: cancels.map_or(DIGEST, |_| [0; 32]),
+            args: cancels.map_or(vec![], |of| of.0.to_vec()),
+            requested: When::Immediate,
+            late: match self.case.refuse_late {
+                true => Late::Reject,
+                false => Late::Earliest,
+            },
+            expires: None,
+            preempt: false,
+            received: Receipt { replica: 1, tai: 0 },
+        }
+    }
+
+    /// The leader accepts the press whose time came and takes a turn, as
+    /// the runtime's leader does once a command arrives.
+    fn press(&mut self) {
+        let envelope = self.envelope(None);
+        self.presses.push((envelope.id, None));
+        self.core.receive(envelope).unwrap();
+        let v = &mut self.voters[self.leader];
+        let now = v.local(self.t);
+        let (admission, next) = (v.commands.admission(), v.last() + 1);
+        let turn = (self.core).turn(
+            &Harness,
+            &mut v.contact,
+            admission,
+            &[],
+            self.term,
+            next,
+            now,
+        );
+        assert!(turn.refused.is_empty(), "{:?}", turn.refused);
+        for e in turn.entries {
+            let id = self.append(Some(e.clone()));
+            self.core.written(&Harness, id.index, &e, now);
+            self.out.entries += 1;
+        }
+        self.replicate();
+    }
+
     /// Stamps a command, or a cancel of `cancels`, to apply at `apply`, or
     /// at the floor or up to the case's extra ticks past it.
     fn stamp(
@@ -1009,24 +1073,8 @@ impl Sim<'_> {
                 self.case.grid(floor_ns, extra)
             }
         };
-        self.commands += 1;
-        let id = CommandId(u128::from(self.commands).to_le_bytes());
-        let envelope = Envelope {
-            id,
-            idem: None,
-            principal: Default::default(),
-            name: cancels.map_or(SET, |_| CANCEL).into(),
-            digest: cancels.map_or(DIGEST, |_| [0; 32]),
-            args: cancels.map_or(vec![], |of| of.0.to_vec()),
-            requested: When::Immediate,
-            late: match self.case.refuse_late {
-                true => Late::Reject,
-                false => Late::Earliest,
-            },
-            expires: None,
-            preempt: false,
-            received: Receipt { replica: 1, tai: 0 },
-        };
+        let envelope = self.envelope(cancels);
+        let id = envelope.id;
         let stamp = Stamp {
             apply_at,
             floor: floor_ns,
@@ -1117,13 +1165,16 @@ impl Sim<'_> {
                 return;
             }
             let entries = voter.contact.read(start);
-            let state = &mut voter.state;
+            let (state, presses) = (&mut voter.state, &mut self.presses);
             voter.commands.advance(
                 start,
                 |index| entries.holds_back(index),
                 |due| {
                     for (_, e) in due {
                         *state = mix(*state, u128::from_le_bytes(e.id.0) as u64);
+                        if let Some((_, at)) = presses.iter_mut().find(|p| p.0 == e.id) {
+                            at.get_or_insert(voter.next_read);
+                        }
                     }
                     Reduced {
                         state: (!due.is_empty()).then(|| state.to_le_bytes().to_vec()),
@@ -1424,6 +1475,9 @@ impl Sim<'_> {
             self.explicit.push(stamped);
         }
         self.resize();
+        while (case.presses.get(self.presses.len())).is_some_and(|&at| start >= at) {
+            self.press();
+        }
         if let Some(i) = (self.cancels.iter()).position(|c| start >= c.at_ms * MS) {
             let c = self.cancels.remove(i);
             let of = self.explicit[c.of].1;
@@ -1497,10 +1551,8 @@ impl Sim<'_> {
             let now = voter.local(self.t);
             let i = voter.next_tick;
             let (start, end) = (case.start(i), case.start(i + 1));
-            if now >= end {
-                voter.contact.set_processed(Some(end), None);
-            }
-            if now < end + case.margin {
+            let due = end + voter.contact.timing(start).m;
+            if now < due + case.compute {
                 return;
             }
             if voter.starting && voter.contact.timing(start) != case.timing {
@@ -1509,6 +1561,7 @@ impl Sim<'_> {
             let Some(&state) = voter.reads.get(&i) else {
                 return;
             };
+            voter.contact.set_processed(Some(end), None);
             let state = match start < ORIGIN + case.hidden_ms * MS {
                 true => 0,
                 false => state,
@@ -1550,7 +1603,7 @@ impl Sim<'_> {
                     index: i,
                     start,
                     end,
-                    due: end + case.margin,
+                    due,
                 },
                 k: 0,
                 digest,
@@ -1575,7 +1628,8 @@ impl Sim<'_> {
                 // As the runtime's decider does with the ticks it was handed.
                 for j in voter.reads.range(i + 1..).map(|(&j, _)| j) {
                     let (start, end) = (case.start(j), case.start(j + 1));
-                    if now < end + case.margin {
+                    let due = end + voter.contact.timing(start).m;
+                    if now < due + case.compute {
                         break;
                     }
                     let missed = |o: &Input| o.missed.contains(&(v, j));
@@ -1585,7 +1639,7 @@ impl Sim<'_> {
                             index: j,
                             start,
                             end,
-                            due: end + case.margin,
+                            due,
                             ..computed.tick
                         },
                         digest: u64::from(case.input.as_ref().is_some_and(missed)),
@@ -1644,6 +1698,12 @@ impl Sim<'_> {
             self.out.committed += 1;
             self.out.committed_by[v] += 1;
             self.out.committers.entry(i).or_default().push(v);
+            for (n, (_, applied)) in self.presses.iter().enumerate() {
+                if applied.is_some_and(|a| a <= i) {
+                    let since = self.t - ORIGIN - case.presses[n];
+                    self.out.pressed[n].get_or_insert(since);
+                }
+            }
             self.out.last_ms[v] = Some((start - ORIGIN) / MS);
             if self.installed == Some(v) {
                 self.out.after_install += 1;
@@ -1685,6 +1745,10 @@ fn commands() -> Commands {
 /// distance to the least one where the case raises the timing.
 fn core(case: &Case) -> Leader {
     let first = case.timing.lead_min();
+    if !case.presses.is_empty() {
+        let lead = Lead::new(&Harness, case.rate, first);
+        return Leader::new(lead, Default::default());
+    }
     let raised = case.raises.iter().map(|r| r.to.lead_min());
     let above = (case.lead_ticks * case.tau()).saturating_sub(first);
     let least = raised.fold(first, u64::max) + above;
@@ -1809,6 +1873,7 @@ pub fn run(case: &Case) -> Outcome {
         lost: None,
         cancels: case.cancels.clone(),
         commands: 0,
+        presses: vec![],
         core: core(case),
         contents: BTreeMap::new(),
         install: case.install,
@@ -1825,6 +1890,7 @@ pub fn run(case: &Case) -> Outcome {
             departed_ms: vec![None; count],
             last_ms: vec![None; count],
             joined_ms: vec![None; count],
+            pressed: vec![None; case.presses.len()],
             ..Outcome::default()
         },
     };
