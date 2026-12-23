@@ -339,6 +339,21 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: s, reason: replay_too_slow}
       - {eval_time: 4m, alertname: MfdkStartHeld, exp_alerts: []}
+  # The guard check keeps an engine unready past the minute beside others
+  # that commit; one alone after 45 s is ready.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_start_held{namespace="a", release="g", pod="g-2", reason="start_bound"}'
+        values: '0x4 1x8 0x10'
+      - series: 'mfdk_replica_start_held{namespace="a", release="o", pod="o-2", reason="start_bound"}'
+        values: '0x4 1x2 0x16'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: MfdkStartHeld, exp_alerts: []}
+      - eval_time: 2m15s
+        alertname: MfdkStartHeld
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: g, reason: start_bound}
+      - {eval_time: 5m, alertname: MfdkStartHeld, exp_alerts: []}
   # A designed rejoin: the pod exits 75, its container restarts within
   # seconds, and the fresh incarnation passes through restart_wait until
   # it is added. None of it alerts.
