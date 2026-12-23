@@ -1815,8 +1815,9 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    // c times 100 like TIMING, so a naming is known committed before its
-    // apply deadline also when a runner stalls the leader.
+    // The leader cuts this to a tick above the least lead of the timing in
+    // force, or to the lead cap: a command that every engine of a loaded
+    // host is to know in time asks for a later apply point.
     let lead_min = 100 * COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
@@ -3136,6 +3137,49 @@ fn a_shadow_voter_hashes_no_tick_it_computed_degraded() {
     assert!(!named_first(&lanes[s], replicas[s].id));
 }
 
+// A set no leader's turn decides for stamps its first timing entry past the
+// end of any test. One stamped a lead cap of [`TIMING`] ahead splits the set
+// for good on a loaded host: the engines that commit it late degrade every
+// tick from its apply point on, and the others do not.
+#[test]
+fn an_unled_sets_first_timing_entry_applies_past_the_test() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let deadline = Instant::now() + STUCK;
+    let at = loop {
+        let first = |r: &Replica| r.exchange.with(|c, _| Some(c.known().first()?.apply_ns));
+        if let Some(at) = first(&replicas[0]) {
+            break at;
+        }
+        assert!(Instant::now() < deadline, "no timing entry");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(at > tai_now() + 300_000 * MS);
+}
+
+// The decider drops a tick unanswered at the lane's last instant, and the
+// lane withholds it then. So does [`decide_at`]: engine 0 holds a tick under
+// a digest no peer reports, up to its contact core's later hold end.
+#[test]
+fn a_tick_unanswered_at_the_lanes_last_instant_is_withheld() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let tick = all_commit(&mut lanes, 0);
+    let end = tai_now() + 40 * MS;
+    let times = Times {
+        start: end - 20 * MS,
+        end,
+        due: end,
+        earliest: end,
+        bound: end + TIMING.d,
+        withhold: end + TIMING.d + 10 * MS,
+    };
+    assert_eq!(decide_at(&mut lanes[..1], tick, times, [1; 3]).0, [false]);
+}
+
 // A voter whose outputs are all L2 has no hash to resume on. In shadow it
 // withholds the first tick, a whole grain computed there, leaves shadow
 // unverified at once, and commits the next tick. The set first commits
@@ -3162,6 +3206,39 @@ fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
         decide_computed(&mut lanes, tick + 1, &grain, [0; 3]).0,
         [true; 3]
     );
+}
+
+// As above, but the voter installs a snapshot first: the ticks its reducer
+// may have read before that lack what the snapshot brought, so none takes
+// it out of shadow. The first one read after does.
+#[test]
+fn an_unverified_shadow_voter_leaves_on_no_tick_read_before_an_install() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut tick = all_commit(&mut fences(&replicas), 0);
+    let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
+    let s = 2;
+    lanes[s].2.with(|c, now| {
+        c.set_shadow(true);
+        let last = c.last_committed().unwrap();
+        c.installed(last, now);
+    });
+    let grain = [0; DATA_BYTES];
+    let deadline = Instant::now() + STUCK;
+    let mut outdated = 0;
+    while lanes[s].2.with(|c, _| c.shadow()) {
+        assert!(Instant::now() < deadline, "the shadow voter never left");
+        // The tick starts within a second.
+        let before = (lanes[s].2).with(|c, now| c.outdated(now + 1_000_000_000));
+        assert!(!decide_computed(&mut lanes, tick, &grain, [0; 3]).0[s]);
+        if before {
+            outdated += 1;
+            assert!(lanes[s].2.with(|c, _| c.shadow()), "left on tick {tick}");
+        }
+        tick += 1;
+    }
+    assert!(outdated > 0, "no tick read before the install");
 }
 
 // A voter whose outputs are all L2 that withdrew outside shadow, as a
@@ -3883,11 +3960,15 @@ fn check_view_cursor(restamp: bool) {
     let (at, applied) = leading(&replicas, || {
         committing(&mut fences, &mut tick);
         let api = replicas[0].api.unwrap();
-        // Keep the first deadline ahead of the live leader while the
-        // test drives the reducers through both boundaries.
+        // Two seconds ahead of its apply deadline, w + 2g before its apply
+        // point. The least lead leaves the commit a few ms: on a loaded host
+        // one engine can commit it late, and it diverges once the leader
+        // decides that the command stands. A restamped one stays ahead of
+        // the live leader while the test drives the reducers through both
+        // boundaries.
         let soon = json!({"args": {"to": 5}, "activation": {
             "mode": "activate_scheduled_relative",
-            "requested_time": if restamp { "60:0" } else { "1:0" }
+            "requested_time": if restamp { "60:0" } else { "6:0" }
         }})
         .to_string();
         let deadline = Instant::now() + STUCK;
@@ -4250,7 +4331,11 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         leading(&replicas, || {
             committing(&mut fences, &mut tick);
             let api = replicas[0].api.unwrap();
-            let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "1:0"}}"#;
+            // Two seconds ahead of its apply deadline, w + 2g before its apply
+            // point. The least lead leaves the commit a few ms: on a loaded
+            // host one engine can commit it late, and it diverges once the
+            // leader decides that the command stands.
+            let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "6:0"}}"#;
             let deadline = Instant::now() + STUCK;
             let record = loop {
                 let (status, body) = match &mut over {

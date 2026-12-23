@@ -738,40 +738,30 @@ fn a_report_folded_after_it_arrived_is_judged_at_its_arrival() {
     assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
 }
 
+// The leader never reaches 1. 2 lists the entry and reports it committed
+// before the deadline, but 1's reducer applies only what its own log
+// committed.
 #[test]
-fn a_commit_learned_only_from_the_other_follower_counts_by_the_deadline() {
-    // The leader never reaches 1; 2 lists the entry and knows it
-    // committed.
-    let mut early = Contact::new(1, Role::Engine, T);
+fn a_commit_learned_only_from_the_other_follower_leaves_the_entry_unresolved() {
+    let mut c = Contact::new(1, Role::Engine, T);
     let listing = report(2, 1, &[(id(1, 5), A)], Some(id(1, 6)));
-    early.fold(&listing, DEADLINE - 1, DEADLINE - 1);
-    assert_eq!(held(&early, id(1, 5)), Some(Held::InTime));
-
-    // Listed in time, its commit learned from 2 only after the deadline.
-    let mut late = Contact::new(1, Role::Engine, T);
-    late.fold(
-        &report(2, 1, &[(id(1, 5), A)], Some(id(1, 4))),
-        10 * MS,
-        10 * MS,
-    );
-    assert_eq!(held(&late, id(1, 5)), Some(Held::Awaited));
-    late.fold(
-        &report(2, 2, &[(id(1, 5), A)], Some(id(1, 5))),
-        DEADLINE,
-        DEADLINE,
-    );
-    assert_eq!(held(&late, id(1, 5)), Some(Held::Unresolved));
+    c.fold(&listing, DEADLINE - 1, DEADLINE - 1);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+    c.period(DEADLINE, |_, _| {});
+    assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    assert_ne!(c.unresolved_digest(A, DEADLINE), 0);
+    // Its own log's commit in time counts, also after the listing.
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.fold(&listing, 10 * MS, 10 * MS);
+    c.committed(id(1, 5), A, None, DEADLINE - 1);
+    assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
 }
 
 #[test]
 fn the_committed_entry_at_an_index_drops_the_others() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.stored(id(1, 5), A, None, 10 * MS);
-    c.fold(
-        &report(2, 1, &[(id(2, 5), A + MS)], Some(id(2, 5))),
-        20 * MS,
-        20 * MS,
-    );
+    c.committed(id(2, 5), A + MS, None, 20 * MS);
     assert_eq!(held(&c, id(1, 5)), None, "overwritten, never committed");
     assert_eq!(held(&c, id(2, 5)), Some(Held::InTime));
     // A commit with no apply point drops them too.
@@ -977,17 +967,10 @@ fn each_entry_reports_its_slack_once_when_its_commit_is_known() {
     let mut c = mesh(2).remove(0);
     c.stored(id(1, 5), A, None, 10 * MS);
     c.committed(id(1, 5), A, None, DEADLINE - 3 * MS);
-    // Late: learned committed 2 ms past its deadline.
-    c.fold(
-        &report(2, 1, &[(id(1, 6), A)], Some(id(1, 6))),
-        DEADLINE + 2 * MS,
-        DEADLINE + 2 * MS,
-    );
-    c.fold(
-        &report(2, 2, &[(id(1, 6), A)], Some(id(1, 6))),
-        DEADLINE + 3 * MS,
-        DEADLINE + 3 * MS,
-    );
+    // Late: committed 2 ms past its deadline, and reported so by 2 before.
+    let listing = report(2, 1, &[(id(1, 6), A)], Some(id(1, 6)));
+    c.fold(&listing, DEADLINE - MS, DEADLINE - MS);
+    c.committed(id(1, 6), A, None, DEADLINE + 2 * MS);
     let mut sent = None;
     c.period(DEADLINE + 4 * MS, |_, r| sent = Some(r.slack.clone()));
     let slack: std::vec::Vec<_> = sent
@@ -1069,19 +1052,217 @@ fn a_change_of_timing_is_held_by_the_earlier_of_its_deadlines() {
     }
 }
 
-// A change's commit learned from a peer's listing before this voter
-// stores it is judged without the change; once stored, a commit known
-// between its two deadlines, 77 ms, is late and the change not taken.
+/// The committed entry at `index` that decides the entry at `of`, with no
+/// verdict: one that carries no command stands.
+fn decided(index: u64, of: u64) -> openraft::Entry<crate::TypeConfig> {
+    use crate::entry::{Body, Entry};
+    let entry = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::Decide {
+            index: of,
+            verdicts: vec![],
+        },
+    };
+    openraft::Entry {
+        log_id: id(1, index),
+        payload: EntryPayload::Normal(entry.encode().unwrap()),
+    }
+}
+
+// The change at 100 ms reaches this voter's log at 300 ms, after its
+// deadline. It stands, so the voter runs at it from its apply point on
+// once the decision commits, as the voters that held it in time do.
 #[test]
-fn a_change_listed_before_it_is_stored_is_judged_again_by_the_earlier_deadline() {
+fn a_change_learned_late_takes_effect_once_its_decision_commits() {
+    let wide = Timing { w: 12 * MS, ..T };
+    for (from, to) in [(T, wide), (wide, T)] {
+        let mut c = Contact::new(1, Role::Engine, from);
+        c.committed(id(1, 7), A, Some(to), 3 * A);
+        assert_eq!(c.timing(3 * A), from, "undecided");
+        assert!(c.unresolved_through(A, 3 * A));
+        c.follow(Change::Committed(&decided(8, 7)), 3 * A);
+        assert_eq!((c.timing(A - 1), c.timing(A)), (from, to));
+        assert!(!c.unresolved_through(u64::MAX, 3 * A));
+        // An entry that changes no timing, and one held in time, whose
+        // change is in force already, leave the values as they are.
+        c.committed(id(1, 9), 5 * A, Some(from), 3 * A);
+        c.committed(id(1, 10), 5 * A, None, 3 * A);
+        c.follow(Change::Committed(&decided(11, 10)), 3 * A);
+        c.follow(Change::Committed(&decided(12, 9)), 3 * A);
+        assert_eq!((c.timing(5 * A - 1), c.timing(5 * A)), (to, from));
+    }
+}
+
+// Until the raise is decided, an entry logged after it is held in time only
+// by its deadline under the raise, 176 ms of 200. The decision changes
+// nothing for it, also when its tick was decided meanwhile.
+#[test]
+fn an_entry_after_a_change_learned_late_is_judged_by_the_earlier_deadline() {
     let raised = Timing { w: 12 * MS, ..T };
-    let mut c = Contact::new(1, Role::Engine, T);
-    let listing = report(2, 1, &[(id(1, 7), A)], Some(id(1, 7)));
-    c.fold(&listing, 77 * MS, 77 * MS);
-    assert_eq!(held(&c, id(1, 7)), Some(Held::InTime));
-    c.stored(id(1, 7), A, Some(raised), 78 * MS);
-    assert_eq!(held(&c, id(1, 7)), Some(Held::Unresolved));
-    assert_eq!(c.timing(A).w, T.w);
+    for (known, held_as) in [(176 * MS - 1, Held::InTime), (176 * MS, Held::Unresolved)] {
+        let mut c = mesh(2).remove(0);
+        c.committed(id(1, 7), A, Some(raised), 90 * MS);
+        c.committed(id(1, 8), 2 * A, None, known);
+        assert_eq!(held(&c, id(1, 8)), Some(held_as), "{known}");
+        c.follow(Change::Committed(&decided(9, 7)), 2 * A);
+        assert_eq!(held(&c, id(1, 8)), Some(held_as), "{known}");
+        assert!(!c.diverged());
+    }
+}
+
+/// Steps three voters whose clocks read true time plus `offsets`, voter 3
+/// 0.2 ms before voter 2 and 0.4 ms before voter 1 in each period, over
+/// true time `from..to`. A report takes 0.1 ms, and one `cut` names is lost.
+fn staggered(cs: &mut [Contact], offsets: [i64; 3], from: u64, to: u64, cut: &[(NodeId, NodeId)]) {
+    let local = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+    for t in (from..to).step_by(PERIOD as usize) {
+        for (i, after) in [(2, 0), (1, 200_000), (0, 400_000)] {
+            let mut sent = std::vec::Vec::new();
+            cs[i].period(local(i, t + after), |to, r| sent.push((to, r.clone())));
+            for (to, r) in sent {
+                if !cut.contains(&(i as NodeId + 1, to)) {
+                    let at = local(to as usize - 1, t + after + 100_000);
+                    cs[to as usize - 1].fold(&r, at, at);
+                }
+            }
+        }
+    }
+}
+
+// 1 ms ticks, w changing between 8 and 12 ms at 1100 ms, and entry 9 at
+// 1200 ms, which 1 stores only 14.9 ms ahead, its log stalled. 2 stores it
+// 0.1 ms later and, 5.5 ms slow, knows its commit 20.1 ms ahead: in time
+// under the narrow guard, 20 ms, and late under the wide one, 24 ms. 3 is
+// 5.5 ms fast and hears nothing from 15 ms ahead until it decides the
+// tick. By then 2 had echoed its report sent 10.9 ms before the tick, and
+// that echo passes the tick, which ends at 1201 ms, under the wide w and
+// not under the narrow one.
+//
+// So were 2 on the narrow guard and 3 on the wide w, 2 would commit the
+// tick with 9 and 3 without. Either one learned the change late here.
+#[test]
+fn a_voter_that_learned_a_change_late_never_commits_other_content() {
+    use crate::withhold::{Computed, Decision, step};
+    let wide = Timing { w: 12 * MS, ..T };
+    let offsets = [0, -5_500_000, 5_500_000];
+    let local = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+    let (change, at) = (START + A, START + 2 * A);
+    let nine = id(1, 9);
+    for (from, to, late) in [(T, wide, 1), (wide, T, 2)] {
+        let mut cs: Vec<Contact> = (1..=3)
+            .map(|me| {
+                let mut c = Contact::new(me, Role::Engine, from);
+                c.set_config(config(&[&[1, 2, 3]]), &[]);
+                c
+            })
+            .collect();
+        for (i, c) in cs.iter_mut().enumerate() {
+            let known = if i == late { change } else { START };
+            c.committed(id(1, 7), change, Some(to), known);
+            c.follow(Change::Committed(&decided(8, 7)), change);
+        }
+        staggered(&mut cs, offsets, at - 86_400_000, at - 14_400_000, &[]);
+        cs[0].stored(nine, at, None, at - 14_900_000);
+        cs[1].stored(nine, at, None, local(1, at - 14_800_000));
+        cs[0].committed(nine, at, None, at - 14_700_000);
+        cs[1].committed(nine, at, None, local(1, at - 14_600_000));
+        let tick = Tick {
+            output: 0,
+            index: 0,
+            start: at,
+            end: at + MS,
+            due: at + 11 * MS,
+        };
+        let decide = |c: &mut Contact, now: u64| {
+            let computed = Computed {
+                tick,
+                k: 0,
+                digest: 0,
+                may_commit_through: true,
+                rank: 0,
+                halted: false,
+                diverged: false,
+                clock_verified: c.clock_verified(now),
+                unit: None,
+                boundary: at,
+            };
+            step(c, &computed, now)
+        };
+        // 3 decides the tick at its due time on its clock, 5.5 ms ahead of
+        // 1's, and 2 on its own.
+        let deaf = [(1, 3), (2, 3)];
+        staggered(&mut cs, offsets, at - 14_400_000, at + 5_600_000, &deaf);
+        let without = decide(&mut cs[2], local(2, at + 5_600_000));
+        assert_eq!(held(&cs[2], nine), None, "3 never heard of 9");
+        staggered(&mut cs, offsets, at + 5_600_000, at + 16_600_000, &[]);
+        let with = decide(&mut cs[1], local(1, at + 16_600_000));
+        let split = without == Some(Decision::Committed) && with == Some(Decision::Committed);
+        assert!(!split, "w {} -> {}: two contents", from.w, to.w);
+        // The voter on time decides as it would beside no late one.
+        match late {
+            1 => assert_eq!(without, Some(Decision::Committed)),
+            _ => assert_eq!(with, Some(Decision::Committed)),
+        }
+    }
+}
+
+// 2 learned the raise at 1100 ms late, so it holds entry 9, at 1200 ms, by
+// its deadline under the raise, as 1 does: unresolved on both, applied by
+// neither. 3 is silent. Both commit the tick through without 9, whenever
+// the decision on the raise commits, and neither diverges.
+#[test]
+fn an_entry_after_an_undecided_change_is_applied_by_no_voter_that_knew_it_late() {
+    use crate::withhold::{Computed, Decision, step};
+    let raised = Timing { w: 12 * MS, ..T };
+    let (change, at) = (START + A, START + 2 * A);
+    let nine = id(1, 9);
+    for decided_at in [at - 20 * MS, at - 20 * MS - 1] {
+        let mut cs = mesh(3);
+        for (i, c) in cs.iter_mut().enumerate() {
+            let known = if i == 1 { change } else { START };
+            c.committed(id(1, 7), change, Some(raised), known);
+        }
+        let apart = [(3, 1), (3, 2)];
+        rounds(&mut cs, at - 80 * MS, at - 22 * MS, &apart);
+        cs[0].committed(nine, at, None, at - 22 * MS);
+        cs[1].committed(nine, at, None, at - 22 * MS);
+        assert_eq!(held(&cs[0], nine), Some(Held::Unresolved));
+        assert_eq!(held(&cs[1], nine), Some(Held::Unresolved));
+        cs[1].follow(Change::Committed(&decided(10, 7)), decided_at);
+        assert_eq!(held(&cs[1], nine), Some(Held::Unresolved));
+        assert!(!cs[1].diverged(), "{decided_at}");
+        let tick = Tick {
+            output: 0,
+            index: 0,
+            start: at,
+            end: at + 20 * MS,
+            due: at + 30 * MS,
+        };
+        let mut done = [None, None];
+        for now in (at - 18 * MS..at + 60 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &apart);
+            for (c, done) in cs.iter_mut().zip(&mut done) {
+                let computed = Computed {
+                    tick,
+                    k: 0,
+                    digest: 0,
+                    may_commit_through: true,
+                    rank: 0,
+                    halted: false,
+                    diverged: false,
+                    clock_verified: true,
+                    unit: None,
+                    boundary: at,
+                };
+                if done.is_none() {
+                    *done = step(c, &computed, now);
+                }
+            }
+        }
+        let through = |d: &Option<Decision>| matches!(d, Some(Decision::Through(_)));
+        assert!(done.iter().all(through), "{done:?}");
+    }
 }
 
 // The leader stamps with the largest values in force at any apply
@@ -2434,7 +2615,7 @@ fn every_way_out_of_shadow_drops_the_awaited_units() {
     let exits: [fn(&mut Contact); 4] = [
         Contact::resume,
         Contact::diverge,
-        |c| c.installed(id(1, 9)),
+        |c| c.installed(id(1, 9), 0),
         |c| c.set_shadow(false),
     ];
     for (exit, name) in exits
@@ -2584,6 +2765,47 @@ fn the_unresolved_digest_is_equal_for_equal_unresolved_entries() {
     b.committed(id(1, 6), A, None, DEADLINE);
     assert_ne!(d, b.unresolved_digest(A, DEADLINE));
     assert_eq!(b.unresolved_digest(A - 1, DEADLINE), 0);
+}
+
+// Two voters hold a cancel unresolved. The one that had committed it when
+// its reducer read the tick held the target back, the other applied it: the
+// digest keeps them from committing the tick as alike.
+#[test]
+fn voters_that_hold_a_cancel_unresolved_differ() {
+    use crate::entry::{Batch, CANCEL, Envelope, Late, Receipt, Stamp, When};
+    let cancel = Envelope {
+        id: crate::entry::CommandId([1; 16]),
+        idem: None,
+        principal: Default::default(),
+        name: CANCEL.into(),
+        digest: [0; 32],
+        args: [5; 16].to_vec(),
+        requested: When::Immediate,
+        late: Late::Earliest,
+        expires: None,
+        preempt: false,
+        received: Receipt { replica: 1, tai: 0 },
+    };
+    let stamp = Stamp {
+        apply_at: A,
+        floor: 0,
+        lead: 0,
+        late_by: 0,
+        term: 1,
+    };
+    let mut batch = Batch::new(0, 0);
+    batch.push(cancel, stamp).unwrap();
+    let entry = openraft::Entry::<crate::TypeConfig> {
+        log_id: id(1, 5),
+        payload: EntryPayload::Normal(batch.finish().encode().unwrap()),
+    };
+    let digests = [0, 1].map(|v| {
+        let mut c = mesh(2).remove(v);
+        c.follow(Change::Stored(&entry), 10 * MS);
+        c.unresolved_digest(A, DEADLINE)
+    });
+    assert!(digests.iter().all(|d| *d != 0));
+    assert_ne!(digests[0], digests[1]);
 }
 
 // A 50p output beside a 1 ms one whose status changes every tick: more
@@ -2822,7 +3044,7 @@ fn a_restore_after_a_late_commit_keeps_the_order_late() {
 fn installing_a_snapshot_ends_a_divergence() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.diverge();
-    c.installed(id(1, 9));
+    c.installed(id(1, 9), 0);
     assert!(!c.diverged());
     assert_eq!(c.withdrawn(), Some(0));
     c.resume();
@@ -3164,3 +3386,106 @@ fn an_engine_that_processed_no_tick_is_past_no_point() {
     let witness = Contact::new(3, Role::Witness, T);
     assert!(!witness.processed_past(0, 0));
 }
+
+/// 1 and 2 of three voters, 3 never heard, having committed, applied and
+/// decided `n` entries, one per ms, reporting to each other as they go.
+fn without_the_third(n: u64) -> Vec<Contact> {
+    let mut cs = mesh(3);
+    cs.pop();
+    for i in 1..=n {
+        let (at, now) = (i * MS, i * MS);
+        for c in &mut cs {
+            c.stored(id(1, i), at + 40 * MS, None, now);
+            c.committed(id(1, i), at + 40 * MS, None, now);
+        }
+        if i % 2 == 0 {
+            round(&mut cs, now, &[(1, 3), (2, 3)]);
+        }
+        for c in &mut cs {
+            c.forget_through(at, now);
+        }
+    }
+    cs
+}
+
+// The newest entries stay kept for a voter that is gone, and it is told
+// that some are left out. The entries every other voter is done with are
+// not among those each period walks.
+#[test]
+fn entries_kept_for_a_voter_that_is_gone_leave_the_walked_ones() {
+    let n = 2_000;
+    let mut cs = without_the_third(n);
+    let walked = cs[0].known().len();
+    assert!(walked < 50, "{walked}");
+    let mut to = std::collections::BTreeMap::new();
+    cs[0].period((n + 2) * MS, |v, r| {
+        let listed: std::vec::Vec<_> = r.listed.iter().map(|l| l.log_id.index).collect();
+        to.insert(v, (listed, r.unlisted_through));
+    });
+    assert!(to[&2].0.is_empty(), "2 reported each committed");
+    assert_eq!(cs[0].settled.len(), SETTLED);
+    let first = cs[0].settled[0].log_id.index;
+    let listed: std::vec::Vec<u64> = (first..first + 64).collect();
+    assert_eq!(to[&3], (listed, Some(id(1, first - 1))));
+    // 3 returns with all but the last ten committed: those alone are
+    // listed, and once it has those too none is kept.
+    for (seq, commit, left) in [(1, n - 10, 10), (2, n, 0)] {
+        let now = (n + 100) * MS;
+        cs[0].fold(&report(3, seq, &[], Some(id(1, commit))), now, now);
+        cs[0].forget_through(now, now);
+        let mut listed = 0;
+        cs[0].period(now, |v, r| {
+            if v == 3 {
+                listed = r.listed.len();
+            }
+        });
+        assert_eq!((listed, cs[0].settled.len()), (left, left));
+    }
+}
+
+// An entry unresolved here applies before the ones kept for 3: it is
+// listed first, and left out it is the lowest apply point left out.
+#[test]
+fn entries_kept_and_walked_are_listed_together_in_apply_order() {
+    let mut cs = without_the_third(200);
+    cs[0].stored(id(1, 201), 10 * MS, None, 300 * MS);
+    let mut listed = std::vec::Vec::new();
+    cs[0].period(300 * MS, |v, r| {
+        if v == 3 {
+            listed = r.listed.iter().map(|l| l.apply_ns).collect();
+        }
+    });
+    assert_eq!(listed[0], 10 * MS);
+    assert!(listed.is_sorted());
+}
+
+// A witness decides no tick, so its wake forgets what every voter
+// committed; else it would keep each entry of its uptime.
+#[test]
+fn a_witness_forgets_what_every_voter_committed() {
+    let mut cs = mesh(2);
+    cs[0] = Contact::new(1, Role::Witness, T);
+    cs[0].set_config(config(&[&[1, 2]]), &[]);
+    let wake = |c: &mut Contact, at: u64| {
+        c.wake(mfdk_time::Reading {
+            monotonic_before: at,
+            tai: at,
+            monotonic_after: at,
+        })
+    };
+    cs[0].committed(id(1, 5), A, None, 10 * MS);
+    wake(&mut cs[0], A);
+    let listed = |c: &mut Contact, at| {
+        let mut n = 0;
+        c.period(at, |_, r| n = r.listed.len());
+        n
+    };
+    assert_eq!(listed(&mut cs[0], A), 1, "2 has not reported it");
+    cs[1].note_commit(id(1, 5));
+    round(&mut cs, A + MS, &[]);
+    wake(&mut cs[0], A + 2 * MS);
+    assert_eq!((cs[0].known().len(), cs[0].settled.len()), (0, 0));
+}
+
+mod late_change;
+mod listed;

@@ -1,0 +1,400 @@
+//! The leader decides what a voter holds unresolved, while other voters
+//! lack the entry, its decision or both. No two engine voters commit one
+//! tick with different content.
+
+use mfdk_replica::baseline::INFLIGHT;
+use mfdk_replica::contact::{Held, Timing};
+use mfdk_sim::{Cancel, Case, Cut, Elect, Install, MS, Outcome, Part, Raise, Rng, Stall, run};
+use mfdk_time::Rate;
+
+fn safe(case: &Case) -> Outcome {
+    let o = run(case);
+    assert!(o.conflicts.is_empty(), "{case:?}: {o:?}");
+    o
+}
+
+fn stall(voter: usize, part: Part, at_ms: u64, ms: u64) -> Stall {
+    Stall {
+        voter,
+        part,
+        at_ms,
+        len: ms * MS,
+    }
+}
+
+fn cut(from: usize, to: usize, at_ms: u64, ms: u64) -> Cut {
+    Cut {
+        from,
+        to,
+        at_ms,
+        len: ms * MS,
+    }
+}
+
+// 0 stamps an entry 25 ms ahead of 2000 ms. 2's log stalls from just
+// before, and the reports to 2 are lost for a while. 1 commits the entry
+// past its deadline, so 0 decides it at once. 2, which hears its peers again
+// in time to pass the fence, is still listed the entry.
+#[test]
+fn a_voter_that_missed_an_entry_and_its_decision_withholds() {
+    for lost in [8, 10, 14, 20, 50] {
+        for seed in 0..4 {
+            let mut case = Case::new(seed);
+            case.offsets = vec![0; 3];
+            case.every = 10_000 * MS;
+            case.stamps = vec![(1_975, 2_000)];
+            case.stalls = vec![
+                stall(2, Part::Control, 1_974, 200),
+                stall(1, Part::Commit, 1_974, 8),
+            ];
+            case.cuts = [0, 1].map(|from| cut(from, 2, 1_974, lost)).to_vec();
+            case.run_ms = 2_300;
+            let o = safe(&case);
+            assert_eq!(o.decisions, 1, "{o:?}");
+            let held: Vec<_> = o.explicit.iter().map(|v| v[0]).collect();
+            use Held::{InTime, Unresolved};
+            assert_eq!(held, [Some(InTime), Some(Unresolved), Some(Unresolved)]);
+        }
+    }
+}
+
+// An entry for 1400 ms commits on 0 and 1 while 2 takes no append and hears
+// nobody. 1 then installs a snapshot that covers the entry, and 2 hears 1
+// alone from 1200 ms on. 1 cannot list the entry, so it says that entries
+// are left out, and 2 commits no tick.
+#[test]
+fn a_voter_that_hears_only_one_with_a_newer_snapshot_withholds() {
+    for seed in 0..4 {
+        let mut case = Case::new(seed);
+        case.every = 10_000 * MS;
+        case.stamps = vec![(1_000, 1_400)];
+        case.stalls = vec![stall(2, Part::Control, 990, 2_000)];
+        case.cuts = vec![
+            cut(0, 2, 990, 2_000),
+            cut(2, 0, 990, 2_000),
+            cut(1, 2, 990, 210),
+            cut(2, 1, 990, 210),
+        ];
+        case.install = Some(Install {
+            voter: 1,
+            at_ms: 1_100,
+            len: 40 * MS,
+        });
+        case.run_ms = 1_600;
+        let o = safe(&case);
+        assert!(o.last_ms[2].unwrap() < 1_000, "{o:?}");
+        assert!(o.last_ms[..2].iter().all(|l| l.unwrap() > 1_500), "{o:?}");
+    }
+}
+
+/// Three voters with exact clocks at `rate` and nothing stamped but what a
+/// test adds.
+fn quiet(seed: u64, rate: (i64, i64)) -> Case {
+    let mut case = Case::new(seed);
+    case.rate = Rate::new(rate.0, rate.1).unwrap();
+    let ticks = |ms: u64| (ms * MS).div_ceil(case.tau());
+    (case.lead_ticks, case.extra_ticks) = (ticks(60), ticks(40));
+    case.offsets = vec![0; 3];
+    case.every = 10_000 * MS;
+    case.resync_ms = Some(300);
+    case.run_ms = 2_000;
+    case
+}
+
+/// The appends to 1 and 2 stall for `ms` from 924 ms on, so what the leader
+/// stamps from 925 ms on commits late.
+fn commit_late(case: &mut Case, ms: u64) {
+    case.stalls = [1, 2].map(|v| stall(v, Part::Control, 924, ms)).to_vec();
+}
+
+/// No two voters differ, none diverges, and the set misses no more than
+/// the ticks that start within `ms`.
+fn on_air(case: &Case, ms: u64) -> Outcome {
+    let o = safe(case);
+    assert_eq!((o.diverged, o.all_diverged), (0, false), "{case:?}: {o:?}");
+    let most = ms + 2 * case.tau() / MS + 1;
+    assert!(o.gap_ms <= most, "{} > {most}: {case:?}: {o:?}", o.gap_ms);
+    o
+}
+
+const RATES: [(i64, i64); 4] = [(25, 1), (50, 1), (60_000, 1_001), (1_000, 1)];
+
+// A cancel stamped at 925 ms for 960 commits at about 951, past its
+// deadline, on every engine. Its target applies soon after: a decision that
+// moved or dropped the cancel would free it for a tick every engine has
+// read without it. The cancel stands, so no engine diverges and no tick
+// past the commit is missed.
+#[test]
+fn a_late_cancel_close_before_its_target_diverges_no_engine() {
+    for (rate, target) in RATES
+        .iter()
+        .flat_map(|r| [965, 980, 1_000, 1_040].map(|t| (*r, t)))
+    {
+        for seed in 0..8 {
+            let mut case = quiet(seed, rate);
+            (case.witness, case.refuse_late) = (seed & 1 != 0, seed & 2 != 0);
+            case.stamps = vec![(890, target)];
+            case.cancels = vec![Cancel {
+                at_ms: 925,
+                of: 0,
+                apply_ms: 960,
+            }];
+            commit_late(&mut case, 27);
+            let o = on_air(&case, 40);
+            assert!(o.decisions > 0, "{o:?}");
+        }
+    }
+}
+
+// The cancel commits at about 963 ms, after every engine read the tick its
+// target applies in, and an entry stamped since has E past the cancel. The
+// decision drops the cancel alone.
+#[test]
+fn a_cancel_committed_after_its_target_applied_diverges_no_engine() {
+    for (rate, target) in [(50, 970), (50, 980), (25, 980), (1_000, 970)] {
+        for seed in 0..8 {
+            let mut case = quiet(seed, (rate, 1));
+            (case.witness, case.refuse_late) = (seed & 1 != 0, seed & 2 != 0);
+            case.stamps = vec![(890, target), (962, 1_200), (963, 1_200), (964, 1_200)];
+            case.cancels = vec![Cancel {
+                at_ms: 925,
+                of: 0,
+                apply_ms: 960,
+            }];
+            commit_late(&mut case, 39);
+            let o = on_air(&case, 60);
+            assert!(o.decisions > 0, "{o:?}");
+        }
+    }
+}
+
+// Two cancels of one target: the first commits late and the second in
+// time, which takes the target out on every engine.
+#[test]
+fn a_late_cancel_beside_one_in_time_diverges_no_engine() {
+    for (rate, next) in RATES.iter().flat_map(|r| [961, 962].map(|t| (*r, t))) {
+        for seed in 0..8 {
+            let mut case = quiet(seed, rate);
+            case.stamps = vec![(890, 1_000), (next, 1_200)];
+            case.cancels = [(925, 960), (930, 980)]
+                .map(|(at_ms, apply_ms)| Cancel {
+                    at_ms,
+                    of: 0,
+                    apply_ms,
+                })
+                .to_vec();
+            commit_late(&mut case, 27);
+            let o = on_air(&case, 40);
+            assert!(o.decisions > 0, "{o:?}");
+        }
+    }
+}
+
+// A command and its cancel both commit late, on links slow enough that a
+// tick is read between the commits of two decisions. The cancel takes the
+// command out before a decision could restamp it.
+#[test]
+fn a_late_command_and_its_late_cancel_diverge_no_engine() {
+    for (stalled, apply_ms) in [(80, 966), (80, 974), (84, 970), (84, 978)] {
+        for seed in 0..8 {
+            let mut case = quiet(seed, (1_000, 1));
+            case.delay = (MS, 2 * MS);
+            case.stamps = vec![(925, 984)];
+            case.cancels = vec![Cancel {
+                at_ms: 926,
+                of: 0,
+                apply_ms,
+            }];
+            commit_late(&mut case, stalled);
+            let o = on_air(&case, 100);
+            assert!(o.decisions > 0, "{o:?}");
+        }
+    }
+}
+
+/// A run at one of four tick rates with stalls, lost reports, slow links,
+/// commands scheduled and cancelled close to their apply points, a change
+/// of w or g, and in part a leader change, to an engine or the witness.
+fn random(seed: u64) -> Case {
+    let mut r = Rng::new(seed ^ 0xdec1de);
+    let mut case = Case::new(seed);
+    let rates = [(25, 1), (50, 1), (60_000, 1_001), (1_000, 1)];
+    let (n, d) = rates[seed as usize % rates.len()];
+    case.rate = Rate::new(n, d).unwrap();
+    // The lead the set needs, w + 2g + M and the commit, and a little more.
+    let ticks = |ms: u64| (ms * MS).div_ceil(case.tau());
+    (case.lead_ticks, case.extra_ticks) = (ticks(40), ticks(40));
+    case.run_ms = 4_500;
+    case.every = r.range(5, 60) * MS;
+    case.delay = (100_000, r.range(1, 12) * MS);
+    case.witness = r.range(0, 1) == 1;
+    case.refuse_late = r.range(0, 1) == 1;
+    case.resync_ms = Some(300);
+    let parts = [Part::Contact, Part::Control, Part::Commit, Part::Process];
+    for _ in 0..r.range(1, 4) {
+        let part = parts[r.range(0, 3) as usize];
+        let (at, len) = (r.range(200, 900), r.range(4, 120));
+        case.stalls
+            .push(stall(r.range(0, 2) as usize, part, at, len));
+    }
+    for _ in 0..r.range(0, 3) {
+        let from = r.range(0, 2) as usize;
+        let to = (from + r.range(1, 2) as usize) % 3;
+        case.cuts
+            .push(cut(from, to, r.range(200, 900), r.range(4, 120)));
+    }
+    // In half the runs the state shows in the output only late, as that of a
+    // function whose output does not depend on all of it.
+    case.hidden_ms = 3_500 * (seed >> 2 & 1);
+    for of in 0..6 {
+        let at = 200 + of as u64 * 120 + r.range(0, 60);
+        let apply = at + r.range(30, 90);
+        case.stamps.push((at, apply));
+        case.cancels.push(Cancel {
+            at_ms: at + r.range(1, 60),
+            of,
+            apply_ms: apply - r.range(0, 25),
+        });
+    }
+    if r.range(0, 1) == 1 {
+        let to = match r.range(0, 2) {
+            0 => Timing {
+                w: 12 * MS,
+                ..case.timing
+            },
+            1 => Timing {
+                w: 6 * MS,
+                ..case.timing
+            },
+            _ => Timing {
+                g: 8 * MS,
+                ..case.timing
+            },
+        };
+        let at_ms = r.range(300, 900);
+        case.raises = vec![Raise { at_ms, to }];
+    }
+    if r.range(0, 2) == 0 {
+        let first = r.range(1, 2) as usize;
+        case.elect = Some(Elect {
+            at_ms: r.range(300, 900),
+            voters: vec![first, 3 - first, 0],
+        });
+    }
+    case
+}
+
+/// The longest a run of [`random`] may commit nothing, in ms. Its faults
+/// lie between 200 and 1020 ms. A naming whose baseline withdraws or
+/// diverges again before it applies is known lost only [`INFLIGHT`] later,
+/// so two of them are let pass.
+const LONGEST: u64 = 820 + 2 * INFLIGHT / MS;
+
+/// No run splits a tick. At most `most` of them end with every engine
+/// diverged by decisions: a decision that contradicts what each engine
+/// already read withholds the set for good. Every other run stays on air.
+fn randoms(seeds: std::ops::Range<u64>, most: usize) {
+    // What the runs reached: decisions, those of an elected leader among
+    // them, divergences, and a witness that led.
+    let (mut decisions, mut later, mut diverged, mut witness) = (0, 0, 0, 0);
+    let (mut split, mut dark, mut gaps) = (vec![], vec![], vec![]);
+    let mut contradicted = vec![];
+    for seed in seeds {
+        let case = random(seed);
+        let o = run(&case);
+        // A witness that leads decides nothing here, so an engine withholds
+        // for what it holds unresolved until the end.
+        let led = case.witness && o.leader == 2;
+        if o.all_contradicted {
+            contradicted.push(seed);
+        } else if o.all_diverged || o.gap_ms > LONGEST && !led {
+            println!(
+                "seed {seed}: gap {} all diverged {}",
+                o.gap_ms, o.all_diverged
+            );
+            dark.push(seed);
+        }
+        let exempt = led || o.all_contradicted;
+        gaps.push(if exempt { 0 } else { o.gap_ms });
+        if !o.conflicts.is_empty() {
+            println!("seed {seed}: {:?} in {case:?}", o.conflicts);
+            split.push(seed);
+        }
+        decisions += o.decisions;
+        later += o.decisions_elected;
+        diverged += o.diverged;
+        witness += u64::from(led);
+    }
+    println!(
+        "{} split; {decisions} {later} {diverged} {witness}",
+        split.len()
+    );
+    gaps.sort_unstable();
+    println!(
+        "contradicted {contradicted:?}, dark {dark:?}, gaps {:?}",
+        gaps.iter().rev().take(12).collect::<Vec<_>>()
+    );
+    assert!(split.is_empty(), "seeds {split:?} split");
+    assert!(dark.is_empty(), "seeds {dark:?} went off air");
+    let runs = contradicted.len();
+    assert!(runs <= most, "{runs} > {most}: seeds {contradicted:?}");
+    assert!(decisions > 0 && later > 0 && diverged > 0 && witness > 0);
+}
+
+// A leader holds commands back past their apply point, and its snapshot is
+// installed before it decides them: they stand, since another engine applied
+// them. The installed voter lacks them as the leader does and withholds;
+// what it lacks shows in its output only late.
+#[test]
+fn a_snapshot_of_a_leader_that_holds_a_command_back_splits_no_tick() {
+    let mut case = random(10_173);
+    case.hidden_ms = 3_500;
+    safe(&case);
+}
+
+// One command commits late on every engine, and the decision that restamps
+// it commits past the new apply point on the leader and on 2. 2 installs
+// the leader's snapshot within 2 ms of that commit, while commands
+// for later ticks are pending; what it lacks shows in its output only late.
+#[test]
+fn a_snapshot_taken_right_after_a_late_restamp_splits_no_tick() {
+    let mut decisions = 0;
+    for from in [1_994, 2_003] {
+        for (end, after) in [(2_170, 0), (2_170, 1), (2_210, 1), (2_210, 2)] {
+            for seed in 0..2 {
+                let mut case = quiet(seed, (50, 1));
+                case.stamps = vec![
+                    (1_900, 2_180),
+                    (1_902, 2_200),
+                    (1_904, 2_220),
+                    (1_906, 2_240),
+                    (1_990, 2_000),
+                ];
+                case.stalls = vec![
+                    stall(0, Part::Commit, from, end - from),
+                    stall(2, Part::Commit, from, end + 40 - from),
+                ];
+                case.install = Some(Install {
+                    voter: 2,
+                    at_ms: end + after,
+                    len: 0,
+                });
+                case.hidden_ms = 3_500;
+                case.run_ms = 4_500;
+                decisions += safe(&case).decisions;
+            }
+        }
+    }
+    assert!(decisions > 0);
+}
+
+#[test]
+fn random_faults_never_split_a_tick() {
+    randoms(0..60, 1);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_never_split_a_tick() {
+    randoms(1_000..4_000, 110);
+}

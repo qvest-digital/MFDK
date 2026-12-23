@@ -2647,7 +2647,7 @@ impl Decider {
                 && clock_verified
                 && held.digest == 0
                 && held.may_commit_through
-                && contact.unresolved_digest(t.start, now) == 0;
+                && contact.read_whole(t.start, now);
             // With no output hashed, a withdrawn voter has no hash to
             // resume on, and a naming may never put it first: it goes into
             // shadow, which it leaves unverified below.

@@ -467,6 +467,10 @@ pub enum Void {
     /// `activation_late`: it locked what it sets, and the lock was released
     /// before it applied, so a command admitted since may set the same.
     ActivationLate,
+    /// `too_late`: a cancel whose target the leader's state no longer
+    /// holds, applied there or taken out by another cancel. The cancel
+    /// leaves alone, and a target still pending applies.
+    TooLate,
 }
 
 impl Void {
@@ -477,6 +481,7 @@ impl Void {
             Void::Late => "command_late",
             Void::Superseded => "superseded",
             Void::ActivationLate => "activation_late",
+            Void::TooLate => "too_late",
         }
     }
 }
@@ -511,6 +516,14 @@ impl Body {
             | Body::InputHistory { apply_ns, .. }
             | Body::InputFlow { apply_ns, .. } => Some(*apply_ns),
         }
+    }
+
+    /// Whether it carries a cancel.
+    pub fn cancels(&self) -> bool {
+        let Body::Commands(commands) = self else {
+            return false;
+        };
+        commands.iter().any(|(e, _)| e.name == CANCEL)
     }
 
     /// The earliest apply point of a body that changes what a tick

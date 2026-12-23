@@ -34,7 +34,7 @@ pub const UNITS: usize = 16;
 /// The most input records one report carries.
 pub const INPUTS: usize = 16;
 /// The largest frame of a report, length included. A report with every
-/// field at capacity takes about 11.9 KiB, more than 8 KiB.
+/// field at capacity takes about 12.0 KiB, more than 8 KiB.
 pub const MAX_REPORT: usize = 12 << 10;
 
 /// Voter ids, as many as a joint configuration holds.
@@ -77,6 +77,11 @@ pub struct Report {
     pub listed: Vec<Listed, LISTED>,
     /// The lowest apply point of an entry that did not fit in `listed`.
     pub unlisted_min: Option<u64>,
+    /// The last entry up to which the sender cannot list every one above
+    /// the addressee's commit index: a snapshot stands for them, or it
+    /// stopped keeping them. The addressee withholds until its log holds
+    /// this entry.
+    pub unlisted_through: Option<LogId<NodeId>>,
     /// The leader's estimate E of the most advanced processed end, in ns.
     pub estimate: Option<u64>,
     /// The highest stamping floor P the sender has seen, in ns.
@@ -402,6 +407,7 @@ pub(crate) fn full() -> Report {
             sets: Vec::from_slice(&[set(), set()]).unwrap(),
         },
         unlisted_min: Some(u64::MAX),
+        unlisted_through: Some(id(2)),
         estimate: Some(u64::MAX),
         floor: Some(u64::MAX),
         own,
@@ -507,7 +513,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_224, 64));
+        assert_eq!((len, MAX_REPORT - len), (12_255, 33));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

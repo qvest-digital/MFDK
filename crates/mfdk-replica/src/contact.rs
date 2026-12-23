@@ -35,6 +35,14 @@ const SENT: usize = 1024;
 /// report's listing.
 const KNOWN: usize = 4096 + crate::report::LISTED;
 
+/// The entries this voter is done with that it keeps to list. A voter that
+/// lacks more of them is told that some are left out, so it withholds.
+const SETTLED: usize = 1024;
+
+/// The leaders whose last stored entry is kept. A voter that forgot one
+/// withholds until its commit index reaches what a peer left out.
+const TAILS: usize = 8;
+
 /// Tick statuses held without allocating. A status stays until its
 /// `until`, `D + w + 2g` past its tick's `due + K`, so an output keeps
 /// `(D + w + 2g) / tau + 1` at most: 31 at the design's values (D 10 ms,
@@ -89,9 +97,11 @@ impl Timing {
 /// on its own clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
-    /// Known, its commit not yet, its deadline not yet passed.
+    /// Known, not committed here yet, its deadline not yet passed.
     Awaited,
-    /// Its commit was known before its deadline.
+    /// This replica's own log committed it before its deadline. A commit
+    /// known from a peer's report alone does not count: the reducer applies
+    /// what its own log committed.
     InTime,
     /// Its deadline passed first, or it was first learned at or after it.
     Unresolved,
@@ -108,12 +118,14 @@ pub struct Known {
     pub stored: bool,
     /// The timing the entry changes to, from its apply point.
     pub raise: Option<Timing>,
-    /// When this replica first knew its commit, on its own clock; its
-    /// slack was queued for the reports then.
-    pub committed_ns: Option<u64>,
     /// Whether it was restored at a restart with its apply point passed:
     /// it is awaited until its commit is known, past its deadline too.
     pub restored: bool,
+    /// Whether it is stored and carries a cancel. A voter whose log had
+    /// committed it when its reducer read a tick held the target back, one
+    /// whose log had not applied it: held unresolved alike, their content
+    /// can still differ.
+    pub cancels: bool,
 }
 
 /// The contact measurements over their window: the send jitter J_c, and
@@ -259,6 +271,12 @@ pub struct Contact {
     own: Own,
     /// The timing in force from each (apply point, log index), in order.
     timings: Vec<((u64, u64), Timing)>,
+    /// The (apply point, log index) keys whose ticks the reducer may have
+    /// read before a lowering took effect there, and the guard until then.
+    lowered: Vec<(std::ops::Range<(u64, u64)>, u64)>,
+    /// The latest start of a tick the reducer may have read before this
+    /// voter installed a snapshot.
+    read_before_install: Option<u64>,
     config: Config,
     learners: Ids,
     /// How the newest configuration names each addressee's slot, by the
@@ -278,7 +296,25 @@ pub struct Contact {
     booked: usize,
     /// In (apply point, log index) order.
     known: Vec<Known>,
+    /// The stored entries this voter is done with, applied or decided,
+    /// kept only to be listed to a voter that has not reported them
+    /// committed, in the order of `known`: at most [`SETTLED`]. A period
+    /// reads them only for a voter that lacks one.
+    settled: Vec<Known>,
+    /// This voter cannot list every entry up to this index: a snapshot
+    /// stands for them, or `settled` was full. A voter that has not
+    /// reported them committed is told so, and withholds until its log
+    /// holds this one.
+    unlisted_through: Option<LogId<NodeId>>,
+    /// No index in `settled` is above it.
+    settled_last: u64,
+    /// The index every counted voter had committed when `settled` was
+    /// last pruned.
+    pruned: Option<u64>,
     committed: Option<LogId<NodeId>>,
+    /// The last entry this voter's log holds of each of the newest leaders
+    /// it stored entries of, in log order.
+    tails: Fixed<LogId<NodeId>, TAILS>,
     floor: Option<u64>,
     /// The start of a `Restart` that holds commands: from when this voter
     /// stores one until it or an engine peer it hears reports itself
@@ -398,6 +434,8 @@ impl Contact {
                 ..Own::default()
             },
             timings,
+            lowered: Vec::new(),
+            read_before_install: None,
             config: Config::default(),
             learners: Ids::new(),
             names: Fixed::new(),
@@ -409,6 +447,11 @@ impl Contact {
             peers: Vec::with_capacity(crate::report::HEARD),
             booked: 1,
             known: Vec::with_capacity(KNOWN),
+            settled: Vec::with_capacity(SETTLED),
+            unlisted_through: None,
+            tails: Fixed::new(),
+            settled_last: 0,
+            pruned: None,
             committed: None,
             floor: None,
             restart: None,
@@ -1334,12 +1377,15 @@ impl Contact {
     /// Takes the clock reading of a wake of the witness's contact thread:
     /// the witness runs no tick, so a step of TAI against the monotonic
     /// clock past `g/2` is a [`Contact::clock_step`] at the reading's TAI
-    /// instant. An engine's scheduler detects its steps.
+    /// instant. An engine's scheduler detects its steps. The entries
+    /// applied by then are forgotten here, as an engine forgets them at
+    /// each tick it decides ([`Contact::forget_through`]).
     pub fn wake(&mut self, reading: mfdk_time::Reading) {
         let g = self.timing(reading.tai).g;
         if self.steps.wake(reading, g / 2).is_some() {
             self.clock_step(reading.tai);
         }
+        self.forget_through(reading.tai, reading.tai);
     }
 
     /// The offset of `peer`'s clock against this voter's, from the
@@ -1593,17 +1639,30 @@ impl Contact {
         })
     }
 
-    /// An entry's apply deadline: its apply point less the guard in force
-    /// there. A change of timing is held only by the earlier of its
-    /// deadlines under the values before it and after it, whichever way it
-    /// moves them.
-    fn deadline(&self, k: &Known) -> u64 {
-        let key = (k.apply_ns, k.log_id.index);
-        let before = self.timings[self.timings.partition_point(|(t, _)| *t < key).max(1) - 1]
-            .1
-            .guard();
-        let guard = k.raise.map_or(before, |t| before.max(t.guard()));
+    /// The guard of an entry at `key` once every change of timing this
+    /// voter knows is settled: the one in force there, or the one before a
+    /// lowering that settled past the entry's deadline.
+    fn guard_at(&self, key: (u64, u64)) -> u64 {
+        let i = self.timings.partition_point(|(t, _)| *t < key).max(1) - 1;
+        let lowered = self.lowered.iter().filter(|(keys, _)| keys.contains(&key));
+        lowered.fold(self.timings[i].1.guard(), |g, (_, old)| g.max(*old))
+    }
+
+    /// The apply deadline of `k`: its apply point less its guard. While a
+    /// change of timing is not settled, an entry is held in time only by
+    /// the earlier of its deadlines before and after that change: this
+    /// voter reads the entry under one of the two, its peers may under the
+    /// other. `unsettled` is the largest guard of the unsettled changes
+    /// before `k`; a change is one itself.
+    fn deadline_under(&self, k: &Known, unsettled: u64) -> u64 {
+        let own = k.raise.map_or(0, |t| t.guard());
+        let guard = self.guard_at(place(k)).max(unsettled).max(own);
         k.apply_ns.saturating_sub(guard)
+    }
+
+    fn deadline(&self, k: &Known) -> u64 {
+        let before = self.known.iter().take_while(|c| place(c) < place(k));
+        self.deadline_under(k, before.fold(0, |g, c| g.max(unsettled(c))))
     }
 
     /// Every awaited entry whose apply deadline is not after `now` becomes
@@ -1612,13 +1671,15 @@ impl Contact {
     /// so knowledge taken at `now` never counts as taken before a deadline
     /// at or before `now`.
     fn expire(&mut self, now: u64) {
+        let mut before = 0;
         for i in 0..self.known.len() {
             let k = self.known[i];
             let awaited = k.held == Held::Awaited && !k.restored;
             let unbuilt = k.held == Held::InTime && self.building.contains(&k.log_id.index);
-            if (awaited || unbuilt) && now >= self.deadline(&k) {
+            if (awaited || unbuilt) && now >= self.deadline_under(&k, before) {
                 self.known[i].held = Held::Unresolved;
             }
+            before = before.max(unsettled(&k));
         }
     }
 
@@ -1640,8 +1701,8 @@ impl Contact {
             held: Held::Awaited,
             stored: false,
             raise: None,
-            committed_ns: None,
             restored: false,
+            cancels: false,
         };
         if now >= self.deadline(&k) {
             k.held = Held::Unresolved;
@@ -1654,12 +1715,13 @@ impl Contact {
         i
     }
 
-    /// The commit of known entry `i` is known at `now`. The first time, its
-    /// slack, the apply deadline less `now`, is queued for the reports. A
-    /// restored entry is held in time only while this voter has processed
-    /// no tick since the restart: a tick computed before its commit was
-    /// known lacks it.
+    /// This voter's log committed known entry `i` at `now`. Its slack, the
+    /// apply deadline less `now`, is queued for the reports. A restored
+    /// entry is held in time only while this voter has processed no tick
+    /// since the restart: a tick computed before its commit was known lacks
+    /// it.
     fn committed_at(&mut self, i: usize, now: u64) {
+        let deadline = self.deadline(&self.known[i]);
         let k = &mut self.known[i];
         if k.held == Held::Awaited {
             k.held = if k.restored && self.own.processed.is_some() {
@@ -1668,19 +1730,15 @@ impl Contact {
                 Held::InTime
             };
         }
-        if self.known[i].committed_ns.is_none() {
-            self.known[i].committed_ns = Some(now);
-            let k = self.known[i];
-            let slack = self.deadline(&k) as i128 - now as i128;
-            self.slack(Slack {
-                log_index: k.log_id.index,
-                slack_ns: slack.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
-                stamp_ns: k.apply_ns,
-            });
-        }
-        let id = self.known[i].log_id;
-        self.settle(id);
-        self.take_raise(id);
+        let k = *k;
+        let slack = i128::from(deadline) - i128::from(now);
+        self.slack(Slack {
+            log_index: k.log_id.index,
+            slack_ns: slack.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+            stamp_ns: k.apply_ns,
+        });
+        self.settle(k.log_id);
+        self.take_raise(k.log_id, now);
     }
 
     /// Drops every other entry known at the index of `id`, which commits
@@ -1691,16 +1749,47 @@ impl Contact {
     }
 
     /// A raise applies once this replica holds it in time and stores it.
-    fn take_raise(&mut self, id: LogId<NodeId>) {
+    fn take_raise(&mut self, id: LogId<NodeId>, now: u64) {
         let Some(k) = self.known.iter().find(|k| k.log_id == id) else {
             return;
         };
         if let (Held::InTime, true, Some(t)) = (k.held, k.stored, k.raise) {
-            let key = (k.apply_ns, id.index);
-            let i = self.timings.partition_point(|(k, _)| *k < key);
-            if self.timings.get(i).is_none_or(|(k, _)| *k != key) {
-                self.timings.insert(i, (key, t));
-            }
+            self.insert_timing((k.apply_ns, id.index), t, now);
+        }
+    }
+
+    /// The timing `t` settled at `now`, in force from `key` on. The reducer
+    /// has read every tick up to `now` plus the guard before it, so a
+    /// lower guard moves no deadline up to there.
+    fn insert_timing(&mut self, key: (u64, u64), t: Timing, now: u64) {
+        let i = self.timings.partition_point(|(k, _)| *k < key);
+        if self.timings.get(i).is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let old = self.timing_at(key).guard();
+        let read = (now + old, u64::MAX);
+        let end = self
+            .timings
+            .get(i)
+            .map_or(read, |(next, _)| read.min(*next));
+        self.lowered.retain(|(keys, _)| keys.end.0 > now);
+        if t.guard() < old && key < end {
+            self.lowered.push((key..end, old));
+        }
+        self.timings.insert(i, (key, t));
+    }
+
+    /// The leader decided the entry at `index`. A change of timing always
+    /// stands, so a voter that held it unresolved takes it now: with
+    /// another w or g than its peers it could commit a tick without an
+    /// entry they hold in time, or with one they fenced it without. No
+    /// entry is judged again: one logged after the change was held by the
+    /// earlier deadline from the start, and every voter that took the
+    /// change stores each one logged before it.
+    fn take_decided(&mut self, index: u64, now: u64) {
+        let decided = self.known.iter().find(|k| k.log_id.index == index);
+        if let Some((k, t)) = decided.and_then(|k| Some((k, k.raise?))) {
+            self.insert_timing(place(k), t, now);
         }
     }
 
@@ -1715,17 +1804,9 @@ impl Contact {
     ) {
         self.expire(now);
         let i = self.learn(log_id, apply_ns, now);
-        let k = &mut self.known[i];
-        k.stored = true;
-        k.raise = raise;
-        // A commit known from a listing before the entry was stored was
-        // judged without its change; under the earlier deadline it may be
-        // late.
-        let k = *k;
-        if k.held == Held::InTime && k.committed_ns.is_some_and(|at| at >= self.deadline(&k)) {
-            self.known[i].held = Held::Unresolved;
-        }
-        self.take_raise(log_id);
+        self.known[i].stored = true;
+        self.known[i].raise = raise;
+        self.take_raise(log_id, now);
     }
 
     /// This voter's log committed an entry it stores.
@@ -1752,8 +1833,10 @@ impl Contact {
     /// drops the stored entries it overwrote; a stored command entry raises
     /// the stamping floor to its own and is held from its earliest apply
     /// point; a commit is known from now on, and a committed decision
-    /// settles the entry it decides. An entry held at start at or below
-    /// the snapshot only raises the floor: it is applied already. One
+    /// settles the entry it decides, which stays listed. An entry held at
+    /// start at or below the snapshot only raises the floor: the snapshot's
+    /// state holds it, and no voter that lacks one of them commits a tick
+    /// while this one reports to it. One
     /// above it is listed again, and may still be uncommitted. If its apply
     /// point is not after the restart, it stays awaited until its commit is
     /// known; it counts as held in time then only if this voter processed
@@ -1763,25 +1846,40 @@ impl Contact {
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
         match change {
             Change::Truncated(from) => self.truncated(from),
-            Change::Installed(last) => self.installed(last),
-            Change::Saved(last) => self.snapshot_index = Some(last.index),
+            Change::Installed(last) => self.installed(last, now),
+            Change::Saved(last) => {
+                self.snapshot_index = Some(last.index);
+                // The snapshot a restart begins on: its entries are
+                // committed, and the store no longer holds them all.
+                if self.committed.is_none() {
+                    self.unlisted_through = Some(last);
+                    self.note_commit(last);
+                }
+            }
             Change::Held(entry) => {
                 self.decode(entry);
             }
             Change::Stored(entry) => {
+                self.extend(entry.log_id);
                 let decoded = self.decode(entry);
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
+                let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
+                    let i = self.learn(entry.log_id, a, now);
+                    self.known[i].cancels = cancels;
                 }
             }
             Change::Restored(entry) => {
+                self.extend(entry.log_id);
                 let decoded = self.decode(entry);
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
+                let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
+                    let i = self.learn(entry.log_id, a, now);
+                    self.known[i].cancels = cancels;
                     if a <= now {
-                        let i = self.learn(entry.log_id, a, now);
                         self.known[i].held = Held::Awaited;
                         self.known[i].restored = true;
                     }
@@ -1792,7 +1890,8 @@ impl Contact {
                 self.departure_in(entry.log_id, decoded.as_ref(), true);
                 match decoded.as_ref().map(|e| &e.body) {
                     Some(crate::entry::Body::Decide { index, .. }) => {
-                        self.known.retain(|k| k.log_id.index != *index);
+                        self.take_decided(*index, now);
+                        self.keep_listed(None, |k| k.log_id.index == *index);
                     }
                     Some(crate::entry::Body::UnitVerdict {
                         unit,
@@ -1911,6 +2010,52 @@ impl Contact {
     pub fn truncated(&mut self, from: u64) {
         self.known.retain(|k| !(k.stored && k.log_id.index >= from));
         self.departures.retain(|(id, ..)| id.index < from);
+        while let [.., before, _] = &self.tails[..]
+            && before.index + 1 >= from
+        {
+            self.tails.pop();
+        }
+        if let Some(last) = self.tails.last_mut() {
+            last.index = last.index.min(from.saturating_sub(1));
+        }
+    }
+
+    /// This voter's log stored `id` as its last entry.
+    fn extend(&mut self, id: LogId<NodeId>) {
+        match self.tails.last_mut() {
+            Some(last) if last.leader_id == id.leader_id => *last = id,
+            _ => {
+                if self.tails.is_full() {
+                    self.tails.remove(0);
+                }
+                let _ = self.tails.push(id);
+            }
+        }
+    }
+
+    /// Whether this voter's log holds the committed entry `id`, and so every
+    /// entry before it: its commit index reached it, or it stores an entry
+    /// the same leader wrote at or after it. A later leader's entry alone
+    /// does not show it: that leader may have lost to one that kept `id`.
+    fn holds(&self, id: LogId<NodeId>) -> bool {
+        self.committed.is_some_and(|c| c.index >= id.index)
+            || (self.tails.iter()).any(|t| t.leader_id == id.leader_id && t.index >= id.index)
+    }
+
+    /// The lowest apply point up to `t` a voter not held silent at `now`
+    /// may have left out of its listing: 0 while this voter's log lacks the
+    /// entry the other cannot list up to. Once the log holds that one, it
+    /// stored each entry left out, and holds each by its own deadline.
+    fn left_out(&self, t: u64, now: u64) -> Option<u64> {
+        let heard = self.peers.iter().filter(|p| !self.silent(p.id, now));
+        heard
+            .filter_map(|p| p.last.as_ref())
+            .filter_map(|r| match r.unlisted_through {
+                Some(id) if !self.holds(id) => Some(0),
+                _ => r.unlisted_min,
+            })
+            .filter(|&a| a <= t)
+            .min()
     }
 
     /// Takes the timings, clock verdicts and rank orders of `observed`, the
@@ -1931,6 +2076,9 @@ impl Contact {
     /// cover the entry that cleared one. The state applies a verdict before
     /// this voter follows its commit, so `observed`, read once the snapshot
     /// is in place, lacks none this voter saw.
+    ///
+    /// The commands the snapshot's replica held back past their apply point
+    /// are unresolved here too, until the leader decides them.
     pub fn restore(&mut self, observed: &crate::observe::Observed) {
         if let Some((_, _, start)) = observed.restarted {
             self.raise_floor(start);
@@ -1960,14 +2108,39 @@ impl Contact {
             }
             let _ = self.baselines.insert(i, order);
         }
+        for (&index, &apply_ns) in &observed.held_back {
+            if self.known.iter().any(|k| k.log_id.index == index) {
+                continue;
+            }
+            // The leader that wrote it is not known here, and its digest
+            // equals no other voter's.
+            let k = Known {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(0, 0), index),
+                apply_ns,
+                held: Held::Unresolved,
+                stored: false,
+                raise: None,
+                restored: false,
+                cancels: true,
+            };
+            let i = self.known.partition_point(|c| place(c) < place(&k));
+            self.known.insert(i, k);
+        }
     }
 
     /// This voter installed a leader's snapshot through `last`. Every
     /// entry at or below it is settled: applied in the snapshot's state,
-    /// or overwritten. None stays awaited, listed or unresolved, so none
-    /// degrades a tick from then on; what still applies is the snapshot's
-    /// pending set. The snapshot replaces the function state, so a voter
-    /// that diverged no longer is; it stays withdrawn until it resumes.
+    /// or overwritten. None stays awaited or unresolved, but for those the
+    /// snapshot's replica held back, which [`Contact::restore`] brings; what
+    /// still applies is the snapshot's pending set. This voter never stored
+    /// some of them, so it lists none: it tells a voter that has not
+    /// reported them committed up to where entries are left out, and that
+    /// voter withholds until its log holds them. The ticks its reducer read
+    /// before, up to the apply guard past `now`, lack what the snapshot
+    /// brought, and nothing unresolved is left to say so: it withholds
+    /// them all ([`Contact::outdated`]). The snapshot replaces the function
+    /// state, so a voter that diverged no longer is; it stays withdrawn
+    /// until it resumes.
     ///
     /// Three things this relies on the caller for:
     /// - a snapshot carries no signal state, so a function that keeps one
@@ -1978,15 +2151,34 @@ impl Contact {
     ///   under the old state, and its hash would diverge the voter again;
     ///   the shadow bound may still lie before the install, so the caller
     ///   records no such unit ([`Contact::record_unit`]);
-    /// - the caller puts the voter in shadow ([`Contact::set_shadow`]): a
-    ///   naming the snapshot carries reaches the core through
-    ///   [`Contact::restore`], which sets none.
-    pub fn installed(&mut self, last: LogId<NodeId>) {
+    /// - a caller whose voter computed nothing yet puts it in shadow
+    ///   ([`Contact::set_shadow`]): a naming the snapshot carries reaches
+    ///   the core through [`Contact::restore`], which sets none. A voter
+    ///   that runs on needs none: the ticks withheld here withdraw it.
+    pub fn installed(&mut self, last: LogId<NodeId>, now: u64) {
+        let guard = self.largest_from(now).guard();
+        let lowered = self.lowered.iter().map(|(keys, _)| keys.end.0);
+        self.read_before_install = lowered.chain([now.saturating_add(guard)]).max();
         self.known.retain(|k| k.log_id.index > last.index);
+        self.settled.retain(|k| k.log_id.index > last.index);
+        self.unlisted_through = self.unlisted_through.max(Some(last));
         self.departures
             .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.note_commit(last);
         self.undiverge();
+    }
+
+    /// Whether the reducer may have read a tick that starts at `start`
+    /// before this voter installed its last snapshot.
+    pub fn outdated(&self, start: u64) -> bool {
+        self.read_before_install.is_some_and(|r| start <= r)
+    }
+
+    /// Whether a tick that starts at `start` was read with every entry the
+    /// log gives it, as far as is known at `now`: after the last install,
+    /// and with none unresolved.
+    pub fn read_whole(&self, start: u64, now: u64) -> bool {
+        !self.outdated(start) && self.unresolved_digest(start, now) == 0
     }
 
     /// This engine took a signal state replayed to the set's state and
@@ -2115,10 +2307,7 @@ impl Contact {
             if !known && own.is_some_and(|c| l.log_id.index <= c) {
                 continue;
             }
-            let i = self.learn(l.log_id, l.apply_ns, now);
-            if report.committed.is_some_and(|c| c.index >= l.log_id.index) {
-                self.committed_at(i, now);
-            }
+            self.learn(l.log_id, l.apply_ns, now);
         }
         self.compare_awaited();
     }
@@ -2294,35 +2483,33 @@ impl Contact {
         self.known
             .iter()
             .any(|k| k.held == Held::Unresolved && k.apply_ns <= t)
-            || self.peers.iter().any(|p| {
-                !self.silent(p.id, now)
-                    && p.last
-                        .as_ref()
-                        .and_then(|r| r.unlisted_min)
-                        .is_some_and(|a| a <= t)
-            })
+            || self.left_out(t, now).is_some()
     }
 
     /// A digest of the entries that degrade a tick holding apply points up
     /// to `t` at `now`: those unresolved or still awaited past their
     /// deadline, and the lowest apply point a peer in contact left
-    /// unlisted; 0 when none does. Replicas that hold the same entries unresolved
-    /// compute the same digest.
+    /// unlisted with this voter's commit index, since two voters told so
+    /// may lack different entries, and this voter's id with an entry that
+    /// cancels ([`Known::cancels`]); 0 when none does. Replicas that hold
+    /// the same entries unresolved, none of them a cancel, compute the same
+    /// digest.
     pub fn unresolved_digest(&self, t: u64, now: u64) -> u64 {
-        let mut digest = 0;
+        let (mut digest, mut before) = (0, 0);
         for k in &self.known {
-            let late =
-                k.held == Held::Unresolved || k.held == Held::Awaited && now >= self.deadline(k);
+            let late = k.held == Held::Unresolved
+                || k.held == Held::Awaited && now >= self.deadline_under(k, before);
+            before = before.max(unsettled(k));
             if late && k.apply_ns <= t {
                 digest = mix(digest, k.log_id.index);
+                if k.cancels {
+                    digest = mix(digest, self.me);
+                }
             }
         }
-        let unlisted = self.peers.iter().filter_map(|p| {
-            let r = p.last.as_ref()?;
-            (!self.silent(p.id, now)).then_some(r.unlisted_min?)
-        });
-        if let Some(a) = unlisted.filter(|&a| a <= t).min() {
-            digest = mix(digest ^ 1, a);
+        if let Some(a) = self.left_out(t, now) {
+            let own = self.committed.map_or(0, |c| c.index);
+            digest = mix(mix(digest ^ 1, a), own);
         }
         digest
     }
@@ -3023,7 +3210,8 @@ impl Contact {
             .min()
     }
 
-    /// The entries this voter knows, in (apply point, log index) order.
+    /// The entries this voter knows, in (apply point, log index) order,
+    /// without those [`Contact::forget_through`] keeps only to list.
     pub fn known(&self) -> &[Known] {
         &self.known
     }
@@ -3074,7 +3262,10 @@ impl Contact {
     /// `now`, this one included, reported a commit index at or above them.
     /// Until then a voter that lags is listed each one: the fence's quorum
     /// intersection needs the echoing voter's report to list what it
-    /// stores, whatever this voter has decided.
+    /// stores, whatever this voter has decided. That holds for a silent
+    /// voter too: it can come back, hear this voter and pass the fence
+    /// before the log reaches it. Past 1024 entries kept so, the
+    /// voter is told that some are left out instead.
     pub fn forget_through(&mut self, t: u64, now: u64) {
         let mut all = self.committed.map(|c| c.index);
         for &v in self
@@ -3087,9 +3278,40 @@ impl Contact {
                 all = all.min(theirs.map(|c| c.index));
             }
         }
-        self.known.retain(|k| {
-            !(k.held == Held::InTime && k.apply_ns <= t && all.is_some_and(|c| k.log_id.index <= c))
+        let committed = |k: &Known, by: Option<u64>| by.is_some_and(|c| k.log_id.index <= c);
+        if self.pruned != all {
+            self.pruned = all;
+            self.settled.retain(|k| !committed(k, all));
+        }
+        let own = self.committed.map(|c| c.index);
+        self.keep_listed(all, |k| {
+            k.held == Held::InTime && k.apply_ns <= t && committed(k, own)
         });
+    }
+
+    /// Drops the known entries this voter is `done` with, and keeps each
+    /// one it stores and that lies above `all`, the index every voter
+    /// reported committed, to be listed. Once full it forgets the one
+    /// lowest in the log, which only a voter that far behind lacks.
+    fn keep_listed(&mut self, all: Option<u64>, done: impl Fn(&Known) -> bool) {
+        let lacked = |k: &Known| all.is_none_or(|c| k.log_id.index > c);
+        for k in self
+            .known
+            .iter()
+            .filter(|k| k.stored && done(k) && lacked(k))
+        {
+            if self.settled.len() == SETTLED {
+                let entries = self.settled.iter().enumerate();
+                let lowest = entries.min_by_key(|(_, s)| s.log_id.index);
+                let i = lowest.map_or(0, |(i, _)| i);
+                let left = self.settled.remove(i).log_id;
+                self.unlisted_through = self.unlisted_through.max(Some(left));
+            }
+            let i = self.settled.partition_point(|s| place(s) < place(k));
+            self.settled.insert(i, *k);
+            self.settled_last = self.settled_last.max(k.log_id.index);
+        }
+        self.known.retain(|k| !done(k));
     }
 
     /// The w this voter's measurements require: two periods, the p99.99
@@ -3192,8 +3414,20 @@ impl Contact {
             let above = p.last.as_ref().and_then(|r| r.committed).map(|c| c.index);
             out.listed.clear();
             out.unlisted_min = None;
-            let candidates = self.known.iter().filter(|k| {
+            let lacks = |k: &&Known| {
                 k.stored && k.apply_ns < window && above.is_none_or(|c| k.log_id.index > c)
+            };
+            // A voter that reported the newest of them needs none.
+            let settled = match above.is_some_and(|c| c >= self.settled_last) {
+                true => &[][..],
+                false => &self.settled[..],
+            };
+            let mut known = self.known.iter().filter(lacks).peekable();
+            let mut settled = settled.iter().filter(lacks).peekable();
+            let candidates = std::iter::from_fn(|| match (known.peek(), settled.peek()) {
+                (Some(k), Some(s)) if place(s) < place(k) => settled.next(),
+                (Some(_), _) => known.next(),
+                _ => settled.next(),
             });
             for k in candidates {
                 let entry = Listed {
@@ -3205,10 +3439,26 @@ impl Contact {
                     break;
                 }
             }
+            out.unlisted_through =
+                (self.unlisted_through).filter(|id| above.is_none_or(|c| c < id.index));
             send(to, out);
         }
         self.slack.clear();
     }
+}
+
+/// The guard `k` changes to while it is a change of timing not settled,
+/// else 0.
+fn unsettled(k: &Known) -> u64 {
+    match k.raise {
+        Some(t) if k.held != Held::InTime => t.guard(),
+        _ => 0,
+    }
+}
+
+/// Where an entry sorts: by apply point, then log index.
+fn place(k: &Known) -> (u64, u64) {
+    (k.apply_ns, k.log_id.index)
 }
 
 /// Sorts the tick statuses by output and index and joins consecutive equal

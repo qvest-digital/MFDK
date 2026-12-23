@@ -28,7 +28,7 @@ fn case(seed: u64, class3: Class3) -> Case {
 /// but the few its first unit compared takes.
 fn commits_from_the_handoff(out: &Outcome, case: &Case) {
     let at = out.handoff_ms.expect("handed off");
-    let left = (case.run_ms - at) * MS / case.tau;
+    let left = (case.run_ms - at) * MS / case.tau();
     assert!(left > 3, "handed off {left} ticks before the end: {out:?}");
     assert!(out.after_install + 3 >= left, "{left} ticks left: {out:?}");
 }

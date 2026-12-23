@@ -279,6 +279,9 @@ restamped 3 times                        -> void, command_late
 otherwise                                -> restamp at the earliest point a decision gets
 ```
 
+A cancel is decided by its target instead, which a late command with a
+pending cancel waits for: see [cancel and locks](commands.md#cancel-and-locks).
+
 A later command is one later in the leader's log that applies after the
 late command's point, at or before the restamp point. Two keys overlap
 when one is the other or a JSON Pointer prefix of it by whole segments.

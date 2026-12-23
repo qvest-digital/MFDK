@@ -1607,10 +1607,10 @@ async fn a_voter_cut_off_withholds_while_the_majority_commits() {
 }
 
 // The leader 1 never reaches follower 3. Follower 2 lists an entry to 3
-// with its commit: in time, 3 holds it; after the entry's apply deadline,
-// 3 leaves it unresolved.
+// with its commit. 3's own log commits nothing, so before the entry's apply
+// deadline 3 awaits it, and after that 3 leaves it unresolved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() {
+async fn a_commit_learned_from_the_other_follower_alone_never_counts() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
     let (_v, contacts) = three_in_contact(&ca, &dirs, true).await;
@@ -1628,7 +1628,7 @@ async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() 
     // Listed at once, its deadline seconds away.
     commit(entry(100), TIMING.cap);
     until("3 learns it", || contacts.held(3, entry(100)).is_some()).await;
-    assert_eq!(contacts.held(3, entry(100)), Some(Held::InTime));
+    assert_eq!(contacts.held(3, entry(100)), Some(Held::Awaited));
 
     contacts.cut(2, 3, true);
     commit(entry(101), TIMING.guard() + 30 * MS);

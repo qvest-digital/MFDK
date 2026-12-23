@@ -130,8 +130,9 @@ fn a_commit_known_only_after_the_deadline_leaves_the_entry_unresolved() {
 }
 
 // The case above, with Q also stalled whole from 1985 ms for 100 ms: it
-// sends no report and hands no commit to its contact core, so every voter
-// leaves the entry unresolved. L and R hold tick 100 with equal digests
+// sends no report and hands no commit to its contact core. R takes no
+// append from 1995 ms on, so L's decision commits only after tick 100 is
+// due. L and R hold tick 100 with equal digests
 // and both held Q silent at its due time, so they commit it through on
 // Q's silence, and Q, named, withholds it.
 fn unresolved_on_l_and_r() -> Case {
@@ -159,6 +160,12 @@ fn ticks_degraded_alike_commit_through_on_a_silent_voters_silence() {
         part: Part::Process,
         at_ms: 1_985,
         len: 100 * MS,
+    });
+    case.stalls.push(Stall {
+        voter: 2,
+        part: Part::Control,
+        at_ms: 1_995,
+        len: 60 * MS,
     });
     let o = safe(&case);
     assert!(o.through >= 2, "{o:?}");
@@ -348,4 +355,26 @@ fn a_witness_counts_in_the_fence_of_two_engines() {
             "{o:?}"
         );
     }
+}
+
+// 1 takes no append from before the entry is stamped until past the ticks
+// it applies to, while 0 and 2 commit it and report it committed to 1
+// well before its deadline. 1's log never committed it, so its reducer
+// leaves it out: 1 withholds those ticks.
+#[test]
+fn a_commit_known_from_reports_alone_is_never_held_in_time() {
+    let mut case = Case::new(5);
+    case.offsets = vec![0; 3];
+    case.every = 10_000 * MS;
+    case.stamps = vec![(1_000, 1_100)];
+    case.stalls = vec![Stall {
+        voter: 1,
+        part: Part::Control,
+        at_ms: 990,
+        len: 210 * MS,
+    }];
+    case.run_ms = 1_400;
+    let o = safe(&case);
+    assert_eq!(o.explicit[1][0], Some(Held::Unresolved), "{o:?}");
+    assert!(o.committed_by[1] < o.committed_by[2], "{o:?}");
 }

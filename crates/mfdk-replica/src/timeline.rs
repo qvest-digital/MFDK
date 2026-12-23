@@ -15,7 +15,7 @@
 //! ```text
 //! snapshot: SNAPSHOT_FORMAT | config hash | admission | pending |
 //!           boundary | function state | last applied | restamps |
-//!           fault Voids | diverged | observed | changed
+//!           fault Voids | diverged | observed | changed | unapplied
 //! ```
 //!
 //! A replica refuses a snapshot of another format or another config hash
@@ -67,7 +67,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 10;
+pub const SNAPSHOT_FORMAT: u16 = 11;
 
 /// How many IS-12 writes a replica keeps the records of. A session reads
 /// its write's once it applied, and has one write under way.
@@ -87,7 +87,7 @@ pub struct Commands {
     /// The booking's config hash, which every snapshot carries.
     config_hash: [u8; 32],
     admission: Admission,
-    pending: BTreeMap<Slot, Envelope>,
+    pub(crate) pending: BTreeMap<Slot, Envelope>,
     /// The tick boundary the last [`Commands::record`] reached, and the
     /// function's state there, as the function encodes it.
     through: u64,
@@ -95,6 +95,9 @@ pub struct Commands {
     /// The apply point of the last command that changed that state, or
     /// of the last fault Void, 0 before any.
     changed: u64,
+    /// The targets of cancels pending in the snapshot installed last that
+    /// had left without applying: a snapshot carries no records.
+    gone: BTreeSet<CommandId>,
     /// Each change since [`Commands::take_changes`], kept from
     /// [`Commands::keep_changes`] on.
     changes: Vec<Change>,
@@ -150,6 +153,13 @@ pub struct Commands {
     kept: Vec<Kept>,
     /// The fault that awaits the leader's verdict.
     fault: Option<Halt>,
+    /// The pending entries decided to stand: none is held back again, also
+    /// while the contact core has yet to hear of the decision.
+    stands: BTreeSet<u64>,
+    /// The entries the replica of the snapshot installed held back: each
+    /// stays so until the leader decides it, as one that stands or by
+    /// taking it off its slot.
+    taken_over: BTreeSet<u64>,
     /// The commands `reduce` faulted on, held back until a verdict.
     held: BTreeSet<Slot>,
     /// Processing halts from the first tick boundary, and retries from the
@@ -413,6 +423,7 @@ type After = (
     bool,
     Observed,
     u64,
+    BTreeSet<CommandId>,
 );
 
 fn undecodable(e: postcard::Error) -> Error {
@@ -463,7 +474,7 @@ fn whole(bytes: &[u8]) -> Result<Head<'_>, Error> {
 pub fn observed(bytes: &[u8]) -> Result<Observed, Error> {
     let (_, rest): (&[u8], _) =
         postcard::take_from_bytes(whole(bytes)?.rest).map_err(undecodable)?;
-    let (_, _, _, _, observed, _): After = postcard::from_bytes(rest).map_err(undecodable)?;
+    let (_, _, _, _, observed, ..): After = postcard::from_bytes(rest).map_err(undecodable)?;
     Ok(observed)
 }
 
@@ -618,6 +629,7 @@ impl Commands {
             through: 0,
             product: Vec::new(),
             changed: 0,
+            gone: BTreeSet::new(),
             changes: Vec::new(),
             keeping: false,
             last: None,
@@ -636,6 +648,8 @@ impl Commands {
             kept: Vec::new(),
             fault: None,
             held: BTreeSet::new(),
+            stands: BTreeSet::new(),
+            taken_over: BTreeSet::new(),
             halt: None,
             hold: None,
             processed: 0,
@@ -704,6 +718,8 @@ impl Commands {
         unresolved: impl Fn(u64) -> bool,
     ) -> Vec<(Slot, Envelope)> {
         self.cancel();
+        let unresolved =
+            |i: u64| !self.stands.contains(&i) && (unresolved(i) || self.taken_over.contains(&i));
         let through = match &self.hold {
             Some(h) if h.from <= through && through < h.until => through.min(self.through),
             _ => through,
@@ -727,8 +743,13 @@ impl Commands {
             .collect();
         let later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
         let (mut due, mut expired) = (Vec::new(), Vec::new());
+        let mut held_back = BTreeMap::new();
         for (slot, envelope) in std::mem::replace(&mut self.pending, later) {
-            if unresolved(slot.1) || self.held.contains(&slot) || claimed.contains(&envelope.id) {
+            let late = unresolved(slot.1);
+            if late {
+                held_back.entry(slot.1).or_insert(slot.0);
+            }
+            if late || self.held.contains(&slot) || claimed.contains(&envelope.id) {
                 self.pending.insert(slot, envelope);
             } else if envelope.expires.is_some_and(|x| slot.0 > x) {
                 expired.push((slot, envelope));
@@ -736,6 +757,9 @@ impl Commands {
                 due.push((slot, envelope));
             }
         }
+        self.observed.held_back = held_back;
+        let pending: BTreeSet<u64> = self.pending.keys().map(|s| s.1).collect();
+        self.stands.retain(|i| pending.contains(i));
         // A cancel removes its target if that applies after it, else it is
         // too late.
         let mut cancels = Vec::new();
@@ -752,6 +776,14 @@ impl Commands {
                 .expect("admission refuses a malformed cancel");
             let target = match due[i..].iter().position(|(_, e)| e.id == target) {
                 Some(j) => Some(due.remove(i + j)),
+                // Taken apart, the cancel removes a target that expires at
+                // its own, later apply point.
+                None if let Some(j) = expired
+                    .iter()
+                    .position(|(s, e)| *s > cancel.0 && e.id == target) =>
+                {
+                    Some(expired.remove(j))
+                }
                 None => {
                     let mut later = self.pending.iter().filter(|(s, _)| **s > cancel.0);
                     let slot = later.find(|(_, e)| e.id == target).map(|(s, _)| *s);
@@ -949,6 +981,12 @@ impl Commands {
             return false;
         };
         self.pending.extend(f.due.into_iter().chain(f.expired));
+        let cancels = f.cancels.into_iter();
+        (self.pending).extend(
+            cancels
+                .flat_map(|(cancel, target)| [Some(cancel), target])
+                .flatten(),
+        );
         true
     }
 
@@ -1217,29 +1255,33 @@ impl Commands {
                 _ => {
                     let held =
                         own.is_some() || self.hold.as_ref().is_some_and(|h| h.voids.contains(&of));
-                    self.diverged |= held && a_v <= self.through;
+                    self.diverge(held && a_v <= self.through);
                     self.took(of);
                 }
             }
             return;
         }
+        self.observed.held_back.remove(&of);
         let slots: Vec<Slot> = self.pending_of(of).map(|(s, _)| *s).collect();
         let taken = verdicts.iter().enumerate().any(|(position, v)| {
             *v != Verdict::Stands && !slots.iter().any(|s| s.2 as usize == position)
         });
-        self.diverged |= taken;
+        self.diverge(taken);
         for slot in slots {
             let verdict = verdicts.get(slot.2 as usize).unwrap_or(&Verdict::Stands);
             let to = match *verdict {
                 Verdict::Stands => {
-                    // A cancel held with its target changes nothing: the
-                    // target applied nowhere here.
+                    // Held back past its apply point, a command others
+                    // applied there is missing here, unless a cancel still
+                    // takes it out. A cancel is missing only where its
+                    // target applied.
                     let envelope = &self.pending[&slot];
-                    let held = envelope.name == CANCEL
-                        && envelope
-                            .cancels()
-                            .is_some_and(|t| self.pending.values().any(|e| e.id == t));
-                    self.diverged |= slot.0 <= self.reached() && !held;
+                    let sound = match envelope.cancels() {
+                        Some(target) => self.unapplied(target),
+                        None => self.claimed(&slot, envelope.id),
+                    };
+                    self.diverge(slot.0 <= self.reached() && !sound);
+                    self.stands.insert(of);
                     continue;
                 }
                 Verdict::Restamp { apply_ns, count } => {
@@ -1256,25 +1298,57 @@ impl Commands {
             };
             let envelope = self.pending.remove(&slot).expect("listed above");
             self.restamps.remove(&(slot.1, slot.2));
-            let voided = self.admission.decided(&slot, to);
-            self.void_released(voided);
+            self.admission.decided(&slot, to);
+            // The leader dropped a cancel since the target applied or
+            // another cancel took it out: held back past its apply point
+            // and claimed by no other, it is missing here.
+            if let Some(target) = envelope.cancels() {
+                let missing = (self.pending.iter()).any(|(s, e)| {
+                    e.id == target && s.0 <= self.reached() && !self.claimed(s, target)
+                });
+                self.diverge(missing);
+            }
             if let Some(to) = to {
-                self.pending.insert(to, envelope);
+                self.place(to, envelope);
             }
         }
     }
 
-    /// Voids `activation_late` a target its cancel's decision put back
-    /// without its lock ([`Admission::decided`]). The take held it while
-    /// the cancel was unresolved, so a target no longer pending here was
-    /// applied here, and the replica diverged.
-    fn void_released(&mut self, voided: Option<(Slot, CommandId)>) {
-        if let Some((slot, id)) = voided {
-            self.diverged |= self.pending.remove(&slot).is_none();
-            self.restamps.remove(&(slot.1, slot.2));
-            let late = crate::entry::Void::ActivationLate.reason();
-            self.outcome((slot.1, id, Admitted::Refused(late)));
+    /// Puts a command on the timeline at the slot an entry gives it. Where
+    /// that entry committed past the slot's apply point, the command is
+    /// held back from now on, not only from the next take: a snapshot can
+    /// come first.
+    fn place(&mut self, slot: Slot, envelope: Envelope) {
+        if slot.0 <= self.reached() {
+            let back = &mut self.observed.held_back;
+            back.entry(slot.1).or_insert(slot.0);
         }
+        self.pending.insert(slot, envelope);
+    }
+
+    /// Whether a pending cancel applying before `slot` takes out the
+    /// command `id` there.
+    fn claimed(&self, slot: &Slot, id: CommandId) -> bool {
+        let mut before = self.pending.range(..slot);
+        before.any(|(_, e)| e.cancels() == Some(id))
+    }
+
+    /// Whether the command `id` changed nothing here: it is pending, or it
+    /// was refused or cancelled, here or before the snapshot installed. One
+    /// nothing is kept of counts as applied.
+    fn unapplied(&self, id: CommandId) -> bool {
+        let mut taken = self.flight.iter().flat_map(|f| &f.cancels);
+        self.pending.values().any(|e| e.id == id)
+            || self.gone.contains(&id)
+            || taken.any(|(_, t)| t.as_ref().is_some_and(|(_, t)| t.id == id))
+            || matches!(
+                self.record_of(id).and_then(|r| r.fate),
+                Some(Fate::Refused(_))
+            )
+    }
+
+    fn diverge(&mut self, contradicted: bool) {
+        self.diverged |= contradicted;
     }
 
     /// Applies the leader's verdict on the command at `slot`, which an
@@ -1305,8 +1379,7 @@ impl Commands {
     /// ([`Commands::record`]).
     fn fault_verdict(&mut self, index: u64, slot: Slot, void: Option<(Stage, u64)>) {
         if let Some((_, a_v)) = void {
-            let voided = self.admission.decided(&slot, None);
-            self.void_released(voided);
+            self.admission.decided(&slot, None);
             self.restamps.remove(&(slot.1, slot.2));
             self.voids.insert(index, (a_v, 0));
         }
@@ -1317,7 +1390,7 @@ impl Commands {
         if let Some((i, f)) = own {
             f.awaited.remove(i);
             let Some((_, apply_ns)) = void else {
-                self.diverged = true;
+                self.diverge(true);
                 return;
             };
             f.voided.push(slot);
@@ -1333,10 +1406,10 @@ impl Commands {
                 self.pending.remove(&slot);
                 self.void(slot, id, stage);
             }
-            (Some(_), None) => self.diverged |= slot.0 <= self.reached(),
+            (Some(_), None) => self.diverge(slot.0 <= self.reached()),
             (None, _) if spanned || slot.0 > self.reached() => {}
             (None, Some(_)) => {
-                self.diverged = true;
+                self.diverge(true);
                 self.reversals += u64::from(self.processed >= slot.0);
             }
             (None, None) => {}
@@ -1419,7 +1492,8 @@ impl Commands {
             && let Some(i) = h.voids.iter().position(|v| *v == index)
         {
             h.voids.remove(i);
-            self.diverged |= h.voids.is_empty() && self.processed >= h.until;
+            let resumed = h.voids.is_empty() && self.processed >= h.until;
+            self.diverge(resumed);
         }
     }
 
@@ -1472,11 +1546,6 @@ impl Commands {
         std::mem::take(&mut self.changes)
     }
 
-    /// What became of each command since the last call, in the order it
-    /// was recorded, not in log order: admission's answer when its entry
-    /// applies; an expiry or a refusal by `reduce` when its tick is
-    /// recorded; a fault Void when the verdicts that void it apply. Each
-    /// names the command's log index.
     /// Keeps outcomes and settled commands for [`Commands::take_outcomes`]
     /// and [`Commands::take_settled`], or drops them as they come.
     pub fn keep_outcomes(&mut self, keep: bool) {
@@ -1589,6 +1658,11 @@ impl Commands {
         }
     }
 
+    /// What became of each command since the last call, in the order it
+    /// was recorded, not in log order: admission's answer when its entry
+    /// applies; an expiry or a refusal by `reduce` when its tick is
+    /// recorded; a fault Void when the verdicts that void it apply. Each
+    /// names the command's log index.
     pub fn take_outcomes(&mut self) -> Vec<(u64, CommandId, Admitted)> {
         std::mem::take(&mut self.outcomes)
     }
@@ -1645,7 +1719,7 @@ impl State for Commands {
                                 Err(code) => admitted = Admitted::Refused(code),
                             }
                         } else {
-                            self.pending.insert(slot, envelope);
+                            self.place(slot, envelope);
                         }
                     }
                     self.outcome((index, id, admitted));
@@ -1695,6 +1769,8 @@ impl State for Commands {
             }
             None => &self.pending,
         };
+        let targets = pending.values().filter_map(Envelope::cancels);
+        let gone: BTreeSet<_> = targets.filter(|id| self.unapplied(*id)).collect();
         let state = (
             SNAPSHOT_FORMAT,
             &self.config_hash,
@@ -1708,6 +1784,7 @@ impl State for Commands {
             self.diverged,
             &self.observed,
             self.changed,
+            gone,
         );
         postcard::to_stdvec(&state).expect("the state encodes")
     }
@@ -1722,7 +1799,7 @@ impl State for Commands {
             return Err(Error::ConfigHash { of: "snapshot" });
         }
         let (product, rest): (Vec<u8>, _) = postcard::take_from_bytes(rest).map_err(undecodable)?;
-        let (last, restamps, voids, diverged, observed, changed): After =
+        let (last, restamps, voids, diverged, observed, changed, gone): After =
             postcard::from_bytes(rest).map_err(undecodable)?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
@@ -1737,11 +1814,14 @@ impl State for Commands {
         self.diverged = diverged;
         self.observed = observed;
         self.changed = changed;
+        self.gone = gone;
         self.changes.clear();
         self.outcomes.clear();
         self.kept.clear();
         self.fault = None;
         self.held.clear();
+        self.stands.clear();
+        self.taken_over = self.observed.held_back.keys().copied().collect();
         self.halt = None;
         self.hold = None;
         self.flight = None;
@@ -2097,6 +2177,37 @@ pub(crate) mod tests {
         assert_eq!(c.advance(u64::MAX, |_| false, |_| vec![]).len(), 0);
     }
 
+    // A cancel at 3 s and its target at 5 s, which expires at 4 s: the
+    // cancel removes the target whether one take reaches both or two do,
+    // and also after a take that reached them was not recorded.
+    #[test]
+    fn a_cancel_has_one_outcome_however_the_takes_fall() {
+        let (mut target, stamp) = command(1, None, 5 * S);
+        target.expires = Some(4 * S);
+        let (mut cancel, at_3) = command(2, None, 3 * S);
+        (cancel.name, cancel.digest, cancel.args) = (CANCEL.into(), [0; 32], vec![1; 16]);
+        let entry = body(Body::Commands(vec![(target, stamp), (cancel, at_3)]));
+        for (dropped, takes) in [
+            (None, &[3 * S, 6 * S][..]),
+            (None, &[6 * S]),
+            (Some(3 * S), &[6 * S]),
+            (Some(6 * S), &[6 * S]),
+        ] {
+            let mut c = enabled();
+            c.apply(at(2), Some(&entry)).unwrap();
+            c.take_outcomes();
+            if let Some(through) = dropped {
+                c.take(through, |_| false);
+            }
+            for &through in takes {
+                assert!(c.advance(through, |_| false, |_| vec![]).is_empty());
+            }
+            let cancelled = (2, CommandId([1; 16]), Admitted::Refused("cancelled"));
+            assert_eq!(c.take_outcomes(), [cancelled], "{dropped:?} {takes:?}");
+            assert_eq!(c.take_settled(), [(CommandId([2; 16]), Settled::Applied)]);
+        }
+    }
+
     // A decision restamping a scheduled command that locks moves the
     // lock and the pending record with it, although its own P and E lie
     // past the old apply point: a later command on the key is refused
@@ -2150,9 +2261,7 @@ pub(crate) mod tests {
 
     // A cancel takes its target out of admission only once E passes the
     // cancel's own slot. Until then the target keeps its lock, and a
-    // decision on the cancel moves or drops the claim: a cancel restamped
-    // past its target leaves it locked, a voided one leaves it
-    // cancellable.
+    // dropped cancel leaves it cancellable.
     #[test]
     fn a_cancelled_target_keeps_its_lock_until_the_cancel_applies() {
         let lock = crate::entry::Decl {
@@ -2200,24 +2309,6 @@ pub(crate) mod tests {
         let target = (5 * S, 2, 0);
         let by = CommandId([1; 16]);
 
-        // A target its unresolved cancel claims is held past its apply
-        // point, also once E passed the cancel and not the target, so no
-        // replica applies it before the decision voids it.
-        let mut c = start();
-        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
-            .unwrap();
-        let due = c.advance(6 * S, |index| index == 3, |_| vec![]);
-        assert!(due.iter().all(|(s, _)| *s != target), "{due:?}");
-        let restamp = Verdict::Restamp {
-            apply_ns: 7 * S,
-            count: 1,
-        };
-        c.apply(at(5), Some(&decide(restamp))).unwrap();
-        let late = Admitted::Refused("activation_late");
-        assert!(c.take_outcomes().contains(&(2, by, late)));
-        assert!(!c.diverged());
-        let due = c.advance(8 * S, |_| false, |_| vec![]);
-        assert!(due.iter().all(|(s, _)| *s != target), "{due:?}");
         // A late cancel some voter applied in time stands: the target held
         // with it is cancelled here too, and nothing diverged.
         let mut c = start();
@@ -2229,28 +2320,8 @@ pub(crate) mod tests {
         let due = c.advance(8 * S, |_| false, |_| vec![]);
         assert!(due.iter().all(|(s, _)| *s != target), "{due:?}");
         assert!(c.pending.is_empty());
-        // A target applied here before the decision voids it diverges
-        // this replica.
-        let mut c = start();
-        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
-            .unwrap();
-        c.pending.remove(&target);
-        c.apply(at(5), Some(&decide(Verdict::Void(Void::Late))))
-            .unwrap();
-        assert!(c.diverged());
-
-        let mut c = start();
+        let c = start();
         assert!(c.admission().holds_lock(&target), "claimed, not taken");
-        let restamp = Verdict::Restamp {
-            apply_ns: 7 * S,
-            count: 1,
-        };
-        c.apply(at(4), Some(&decide(restamp))).unwrap();
-        c.apply(at(5), Some(&commands(vec![scheduled(3, 6 * S)])))
-            .unwrap();
-        let locked = Admitted::Locked { by, at: 5 * S };
-        let last = c.take_outcomes().pop();
-        assert_eq!(last, Some((5, CommandId([3; 16]), locked)));
 
         let mut c = start();
         c.apply(at(4), Some(&decide(Verdict::Void(Void::Late))))
@@ -2268,25 +2339,231 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!c.admission().holds_lock(&target));
         assert_eq!(c.admission().pending_slot(by), None);
+    }
 
-        // E passing the cancel released the target's lock, so a
-        // replacement before the target's time is admitted. A Void of the
-        // cancel decided late then voids the target `activation_late`.
+    /// The entry of cancel `id` of command 1, applying at `at`.
+    fn cancel_of_one(id: u8, at: u64) -> Vec<u8> {
+        let (mut e, s) = command(id, None, at);
+        (e.name, e.digest, e.args) = (CANCEL.into(), [0; 32], vec![1; 16]);
+        body(Body::Commands(vec![(e, s)]))
+    }
+
+    /// The decision that the command of the entry at `index` stands.
+    fn stands(index: u64) -> Vec<u8> {
+        body(Body::Decide {
+            index,
+            verdicts: vec![Verdict::Stands],
+        })
+    }
+
+    // The target of a late cancel applies at 5 s. Let stand, the cancel
+    // diverges a replica that applied the target and none that did not: it
+    // holds the target still, or another cancel took it out. Dropped, it
+    // diverges one that held the target past 5 s, unless another cancel
+    // still claims it there, and no other.
+    #[test]
+    fn a_late_cancel_diverges_only_where_the_target_went_the_other_way() {
+        let cancel = cancel_of_one;
+        let decided = |verdict, through: u64, late: &[u64], other: bool| {
+            let mut c = enabled();
+            let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+            c.apply(at(2), Some(&target)).unwrap();
+            let cancels = |c: &mut Commands| {
+                c.apply(at(3), Some(&cancel(2, 3 * S))).unwrap();
+                if other {
+                    c.apply(at(4), Some(&cancel(3, 4 * S))).unwrap();
+                }
+            };
+            if late.is_empty() {
+                c.advance(through, |_| false, |_| vec![1]);
+                cancels(&mut c);
+            } else {
+                cancels(&mut c);
+                c.advance(through, |i| late.contains(&i), |_| vec![1]);
+            }
+            let decide = Body::Decide {
+                index: 3,
+                verdicts: vec![verdict],
+            };
+            c.apply(at(5), Some(&body(decide))).unwrap();
+            c.diverged()
+        };
+        let dropped = Verdict::Void(Void::TooLate);
+        // (reduced through, unresolved, two cancels), and whether each
+        // verdict diverges it. None unresolved: the target applied first.
+        for (through, late, other, stands, drops) in [
+            (6 * S, &[][..], false, true, false),
+            (6 * S, &[3], false, false, true),
+            (4 * S, &[3], false, false, false),
+            (6 * S, &[3], true, false, false),
+            (6 * S, &[3, 4], true, false, false),
+        ] {
+            let case = (through, late, other);
+            assert_eq!(
+                decided(Verdict::Stands, through, late, other),
+                stands,
+                "{case:?}"
+            );
+            assert_eq!(decided(dropped, through, late, other), drops, "{case:?}");
+        }
+    }
+
+    // Let stand, a target held back past its apply point diverges a
+    // replica, unless a pending cancel takes it out.
+    #[test]
+    fn a_held_target_that_stands_diverges_only_without_its_cancel() {
+        for cancelled in [false, true] {
+            let mut c = enabled();
+            let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+            c.apply(at(2), Some(&target)).unwrap();
+            if cancelled {
+                c.apply(at(3), Some(&cancel_of_one(2, 4 * S))).unwrap();
+            }
+            c.advance(6 * S, |_| true, |_| vec![1]);
+            c.apply(at(4), Some(&stands(2))).unwrap();
+            assert_eq!(c.diverged(), !cancelled);
+        }
+    }
+
+    // Two cancels of one target, the first late and the second in time.
+    // The first stands and diverges no replica: not while the reducer still
+    // holds the take in which the second took the target out, nor after one
+    // or two snapshot installs since.
+    #[test]
+    fn a_cancel_stands_once_another_took_its_target_out() {
+        let start = || {
+            let mut c = enabled();
+            let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+            c.apply(at(2), Some(&target)).unwrap();
+            c.apply(at(3), Some(&cancel_of_one(2, 3 * S))).unwrap();
+            c.apply(at(4), Some(&cancel_of_one(3, 4 * S))).unwrap();
+            c
+        };
+        let mut taking = start();
+        taking.take(6 * S, |i| i == 3);
+        taking.apply(at(5), Some(&stands(3))).unwrap();
+        assert!(!taking.diverged(), "in the take");
+
         let mut c = start();
-        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
-            .unwrap();
-        c.apply(at(5), Some(&commands(vec![scheduled(3, 5 * S)])))
-            .unwrap();
-        let replaced = c.take_outcomes().pop();
-        assert_eq!(replaced, Some((5, CommandId([3; 16]), Admitted::Yes)));
-        c.apply(at(6), Some(&decide(Verdict::Void(Void::Late))))
-            .unwrap();
-        let late = Admitted::Refused("activation_late");
-        assert!(c.take_outcomes().contains(&(2, by, late)));
-        let fate = Some(Fate::Refused("activation_late".into()));
-        assert_eq!(c.record_of(by).unwrap().fate, fate);
-        assert_eq!(c.admission().pending_slot(by), None);
-        assert!(c.pending.keys().all(|s| *s != target));
+        c.advance(6 * S, |i| i == 3, |_| vec![1]);
+        for installs in 1..3 {
+            let mut joined = enabled();
+            joined.install(&c.encode(), None).unwrap();
+            c = joined;
+            let mut decided = enabled();
+            decided.install(&c.encode(), None).unwrap();
+            decided.apply(at(5), Some(&stands(3))).unwrap();
+            assert!(!decided.diverged(), "after {installs} installs");
+        }
+    }
+
+    // The target applied before its cancel committed. Let stand, the cancel
+    // diverges the replica that installs a snapshot taken in between too.
+    #[test]
+    fn a_cancel_that_stands_diverges_an_install_of_its_applied_target() {
+        let mut donor = enabled();
+        let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        donor.apply(at(2), Some(&target)).unwrap();
+        donor.advance(6 * S, |_| false, |_| vec![1]);
+        donor.apply(at(3), Some(&cancel_of_one(2, 3 * S))).unwrap();
+        let mut joined = enabled();
+        joined.install(&donor.encode(), None).unwrap();
+        for c in [&mut donor, &mut joined] {
+            c.apply(at(4), Some(&stands(3))).unwrap();
+            assert!(c.diverged());
+        }
+    }
+
+    // A snapshot holds a command its replica held back past its apply point.
+    // One that installs it holds the command back until the decision too: let
+    // stand, it diverges both, and dropped, neither.
+    #[test]
+    fn an_installed_snapshot_holds_back_what_its_replica_held_back() {
+        for (verdict, diverges) in [(Verdict::Stands, true), (Verdict::Void(Void::Late), false)] {
+            let mut donor = enabled();
+            let late = body(Body::Commands(vec![command(1, None, 2 * S)]));
+            donor.apply(at(2), Some(&late)).unwrap();
+            donor.advance(3 * S, |i| i == 2, |_| vec![1]);
+            let mut joined = enabled();
+            joined.install(&donor.encode(), None).unwrap();
+            assert_eq!(joined.observed().held_back, [(2, 2 * S)].into());
+            let due = joined.advance(4 * S, |_| false, |_| vec![1]);
+            assert!(due.is_empty(), "{due:?}");
+            let decide = body(Body::Decide {
+                index: 2,
+                verdicts: vec![verdict],
+            });
+            for c in [&mut donor, &mut joined] {
+                c.apply(at(3), Some(&decide)).unwrap();
+                assert_eq!(c.diverged(), diverges);
+                c.advance(5 * S, |_| false, |_| vec![1]);
+                assert!(c.pending.is_empty() && c.observed().held_back.is_empty());
+            }
+        }
+    }
+
+    // A command commits after its apply point, and the snapshot is taken
+    // before the next take.
+    #[test]
+    fn a_snapshot_names_a_command_committed_past_its_apply_point() {
+        let mut donor = enabled();
+        donor.advance(3 * S, |_| false, |_| vec![1]);
+        let late = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        donor.apply(at(2), Some(&late)).unwrap();
+        let mut joined = enabled();
+        joined.install(&donor.encode(), None).unwrap();
+        assert!(joined.advance(4 * S, |_| false, |_| vec![1]).is_empty());
+        joined.apply(at(3), Some(&stands(2))).unwrap();
+        assert!(joined.diverged());
+    }
+
+    // The decision that restamps a late command commits past the new apply
+    // point, and the snapshot is taken before the next take. Whoever
+    // installs it, or a snapshot of its own, goes the donor's way.
+    #[test]
+    fn a_snapshot_names_a_command_restamped_past_its_new_apply_point() {
+        let decide = |index, verdict| {
+            let verdicts = vec![verdict];
+            body(Body::Decide { index, verdicts })
+        };
+        for (verdict, diverges) in [(Verdict::Stands, true), (Verdict::Void(Void::Late), false)] {
+            let mut donor = enabled();
+            let late = body(Body::Commands(vec![command(1, None, 2 * S)]));
+            donor.apply(at(2), Some(&late)).unwrap();
+            donor.advance(5 * S, |i| i == 2, |_| vec![1]);
+            let restamp = Verdict::Restamp {
+                apply_ns: 4 * S,
+                count: 1,
+            };
+            donor.apply(at(3), Some(&decide(2, restamp))).unwrap();
+            let mut joined = enabled();
+            joined.install(&donor.encode(), None).unwrap();
+            assert!(joined.advance(6 * S, |_| false, |_| vec![1]).is_empty());
+            let mut second = enabled();
+            second.install(&joined.encode(), None).unwrap();
+            assert!(second.advance(7 * S, |_| false, |_| vec![1]).is_empty());
+            for c in [&mut donor, &mut joined, &mut second] {
+                c.apply(at(4), Some(&decide(3, verdict))).unwrap();
+                assert_eq!(c.diverged(), diverges);
+            }
+        }
+    }
+
+    // A late cancel that stands is no longer held back, also while the
+    // contact core still names it unresolved: a snapshot taken then would
+    // have its receiver wait for a decision that lies below it.
+    #[test]
+    fn a_decided_entry_is_held_back_no_longer() {
+        let mut c = enabled();
+        let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        c.apply(at(2), Some(&target)).unwrap();
+        c.apply(at(3), Some(&cancel_of_one(2, 3 * S))).unwrap();
+        c.advance(4 * S, |i| i == 3, |_| vec![1]);
+        c.apply(at(4), Some(&stands(3))).unwrap();
+        assert!(c.observed().held_back.is_empty());
+        c.advance(6 * S, |i| i == 3, |_| vec![1]);
+        assert!(c.pending.is_empty() && c.observed().held_back.is_empty());
+        assert!(c.stands.is_empty());
     }
 
     // What the reducer made of each command is settled in order; a

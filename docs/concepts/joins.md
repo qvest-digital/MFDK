@@ -373,7 +373,7 @@ snapshot:
 ```text
 SNAPSHOT_FORMAT | config hash | admission | pending commands |
 boundary | function state | last applied | restamps | fault Voids |
-diverged | observations | changed
+diverged | observations | changed | unapplied
 ```
 
 - **Format.** A build reads and writes one snapshot format. A snapshot
@@ -383,6 +383,9 @@ diverged | observations | changed
   the snapshot before it writes anything, exit 78. `Store::bind_config`
   binds a store to the config hash on its first call, and refuses
   another hash with exit 78, leaving the store as it is.
+- **Unapplied.** The targets of pending cancels that were cancelled or
+  refused, so the decision on such a cancel does not take them for
+  applied.
 - **Changed.** The apply point of the last command that changed the
   function state, or of the last fault Void, which the view's cursor
   names
@@ -397,8 +400,9 @@ diverged | observations | changed
 - **Observations.** The timings from each apply point, the timing the
   set started with, input liveness, history and flow, the clock verdicts
   and the committed rank orders, and the values and counter resets
-  written through [IS-12](nmos.md#is-12-device-model). The starting
-  timing is never dropped.
+  written through [IS-12](nmos.md#is-12-device-model), and the command
+  entries held back past their apply points. The starting timing is never
+  dropped.
   The rank order in force at the snapshot's boundary and every later one
   stay; older ones are dropped with the boundary.
 
@@ -436,7 +440,10 @@ unresolved. Entries at or below a snapshot never commit in the joiner's
 log, since the snapshot replaces them. On `Change::Installed(n)` the core
 drops every entry at or below `n`: none is listed, awaited or unresolved
 any more, and none degrades a later tick. What still applies is the
-snapshot's pending set. The snapshot replaces the function state, so a
+snapshot's pending set. The exception is an entry the snapshot's replica
+held back past its apply point: the function state lacks it, so the core
+holds it unresolved, and the ticks from its apply point on stay degraded,
+until the leader decides it. The snapshot replaces the function state, so a
 replica that diverged no longer is; it stays withdrawn until it resumes.
 Two things are the caller's. A snapshot carries no signal state, so a
 function that keeps one reports its state not built until that state

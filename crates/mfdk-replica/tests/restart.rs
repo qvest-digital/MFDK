@@ -62,6 +62,22 @@ async fn within<T>(what: &str, step: impl std::future::Future<Output = T>) -> T 
     done
 }
 
+/// Completes a committed joint configuration to its new half, as the
+/// leader's turn in the runtime does: openraft leaves a change there when
+/// its leader loses leadership before the second step, and the rules swap
+/// no incarnation into a joint configuration.
+async fn complete(raft: &Raft) {
+    let m = raft.metrics().borrow().clone();
+    let stored = &m.membership_config;
+    if m.state != ServerState::Leader || m.last_applied < *stored.log_id() {
+        return;
+    }
+    if let [_, new] = &stored.membership().get_joint_config()[..] {
+        let change = raft.change_membership(new.clone(), false);
+        let _ = tokio::time::timeout(Duration::from_millis(100), change).await;
+    }
+}
+
 /// A slot of the booking: its store and its addresses, which a restart
 /// of its pod keeps and a lost store does not.
 struct Slot {
@@ -70,6 +86,25 @@ struct Slot {
     dir: TempDir,
     log: String,
     contact: String,
+}
+
+impl Slot {
+    fn store(&self) -> Store {
+        Store::open(self.dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap()
+    }
+
+    /// The node id and member of the incarnation `store` names, drawn if
+    /// it names none.
+    fn member(&self, store: &Store) -> (NodeId, Member) {
+        let identity = store.identity(mfdk_replica::fresh).unwrap();
+        let member = Member {
+            addr: self.log.clone(),
+            slot: self.name.into(),
+            incarnation_seq: identity.seq,
+        };
+        let id = mfdk_replica::node_id("set", self.name, identity.incarnation);
+        (id, member)
+    }
 }
 
 /// The voter running a slot: its log, its contact exchange and the
@@ -112,7 +147,8 @@ impl Set {
         };
         // A first start through the bootstrap marker, as the runtime's
         // slot 0 begins one: it takes an epoch and initialises alone, then
-        // adds every other slot. The rules begin no set, and stop nobody.
+        // adds every other slot once it heard them all. The rules begin no
+        // set, and stop nobody.
         for k in 0..set.slots.len() {
             let voter = set.start(k).await;
             set.voters.push(Some(voter));
@@ -129,51 +165,52 @@ impl Set {
     }
 
     async fn bootstrap(&self) {
-        let member = |k: usize| Member {
-            addr: self.slots[k].log.clone(),
-            slot: self.slots[k].name.into(),
-            incarnation_seq: self
-                .voter(k)
-                .store
-                .identity(mfdk_replica::fresh)
-                .unwrap()
-                .seq,
-        };
         let zero = self.voter(0);
-        let alone = std::collections::BTreeMap::from([(zero.id, member(0))]);
-        zero.raft.initialize(alone).await.unwrap();
-        let wait = zero.raft.wait(None);
-        let leads = wait.state(ServerState::Leader, "");
-        within("slot 0 leads", leads).await.unwrap();
+        // Then ten periods more, so its rules read what it heard.
+        within("slot 0 hears every slot", async {
+            while zero.exchange.latest().len() + 1 < self.slots.len() {
+                tokio::time::sleep(Duration::from_nanos(PERIOD)).await;
+            }
+            let heard = zero.exchange.seq();
+            while zero.exchange.seq() < heard + 10 {
+                tokio::time::sleep(Duration::from_nanos(PERIOD)).await;
+            }
+        })
+        .await;
+        let vote = zero.store.record().unwrap().vote;
+        assert_eq!(vote, None, "slot 0 proposes nothing at a first start");
         for k in 1..self.slots.len() {
-            let add = zero.raft.add_learner(self.voter(k).id, member(k), true);
+            let (id, member) = self.slots[k].member(&self.voter(k).store);
+            let add = zero.raft.add_learner(id, member, true);
             within("slot 0 adds a slot", add).await.unwrap();
         }
         let all: std::collections::BTreeSet<NodeId> =
             (0..self.slots.len()).map(|k| self.voter(k).id).collect();
-        within(
+        // Its second step fails where `complete` took it first: the caller
+        // waits on the group, not on this answer.
+        let _ = within(
             "slot 0 promotes them",
             zero.raft.change_membership(all, false),
         )
-        .await
-        .unwrap();
+        .await;
     }
 
     async fn start(&self, k: usize) -> Voter {
         let slot = &self.slots[k];
-        let store = Store::open(slot.dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap();
-        let identity = store.identity(mfdk_replica::fresh).unwrap();
+        let store = slot.store();
+        let (id, member) = slot.member(&store);
+        let seq = member.incarnation_seq;
         // Slot 0's first start, holding no restart ballot, takes the
         // marker's epoch on the store it keeps: a store opened again drops
         // an epoch it holds no records for.
         let ballot = store.record().is_some_and(|r| r.vote.is_some());
-        if k == 0 && self.voters.is_empty() && !ballot {
+        let first = k == 0 && self.voters.is_empty() && !ballot;
+        if first {
             store.take_epoch(FIRST).unwrap();
         }
-        let id = mfdk_replica::node_id("set", slot.name, identity.incarnation);
         let hello = Hello {
             slot: slot.name.into(),
-            incarnation_seq: identity.seq,
+            incarnation_seq: seq,
             node: id,
             wire: WIRE,
             digests: vec![],
@@ -188,6 +225,16 @@ impl Set {
         let raft = Raft::new(id, config, network, store.clone(), state)
             .await
             .unwrap();
+        // The runtime takes the epoch and initialises between two periods
+        // of the rules: a period between them reads slot 0 fresh with a
+        // group epoch heard, and proposes.
+        if first {
+            let alone = BTreeMap::from([(id, member)]);
+            raft.initialize(alone).await.unwrap();
+            let wait = raft.wait(None);
+            let leads = wait.state(ServerState::Leader, "");
+            within("slot 0 leads", leads).await.unwrap();
+        }
         let listener = tokio::net::TcpListener::bind(&slot.log).await.unwrap();
         let server = tokio::spawn(serve(
             listener,
@@ -223,16 +270,19 @@ impl Set {
             endpoint.epochs().clone(),
             slot.name.into(),
             id,
-            identity.seq,
+            seq,
             slot.engine,
             logs.collect(),
             false,
         );
-        let (r, x) = (raft.clone(), exchange.clone());
+        let (r, x, engine) = (raft.clone(), exchange.clone(), slot.engine);
         let rules = tokio::spawn(async move {
             loop {
                 if let Err(e) = rejoin.period(&r, &x).await {
                     return e;
+                }
+                if engine {
+                    complete(&r).await;
                 }
                 tokio::time::sleep(Duration::from_nanos(PERIOD)).await;
             }
@@ -523,6 +573,44 @@ async fn leader_lost(slots: &[&'static str], more: usize) {
     .await;
     assert_eq!(proposed, vec![], "no fresh voter proposes");
     assert_eq!(set.stopped, stopped, "the rules stopped nobody");
+    set.stop_all().await;
+}
+
+// A slot loses its store, and its leader begins the swap but not the
+// change's second step, as one that loses leadership between the two:
+// the set completes the joint configuration, and the fresh voter joins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swap_left_in_a_joint_configuration_is_completed() {
+    let mut set = Set::new(&["0", "1", "w"]).await;
+    let leads = |s: &Set, k: usize| s.voter(k).raft.metrics().borrow().state == ServerState::Leader;
+    set.until("an engine leads", |s| leads(s, 0) || leads(s, 1))
+        .await;
+    let leader = (0..2).find(|&k| leads(&set, k)).unwrap();
+    let lost = 1 - leader;
+    set.stop(lost, true).await;
+    let (id, member) = set.slots[lost].member(&set.slots[lost].store());
+    let raft = set.voter(leader).raft.clone();
+    // A leader that lost its lead on a slow host takes it back.
+    within("the leader adds the fresh incarnation", async {
+        while raft.add_learner(id, member.clone(), false).await.is_err() {
+            tokio::time::sleep(Duration::from_nanos(PERIOD)).await;
+        }
+    })
+    .await;
+    let to: std::collections::BTreeSet<_> = [id, set.voter(leader).id, set.voter(2).id].into();
+    {
+        // Polled once, the change sends its first step; dropped, it never
+        // sends the second.
+        let change = std::pin::pin!(raft.change_membership(to, false));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(change.poll(&mut cx).is_pending());
+    }
+    let voter = set.start(lost).await;
+    set.voters[lost] = Some(voter);
+    set.until("the fresh voter joins the group", |s| {
+        s.formed() == Some(FIRST)
+    })
+    .await;
     set.stop_all().await;
 }
 

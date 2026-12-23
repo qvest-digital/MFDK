@@ -348,7 +348,7 @@ fn departures_follow_the_log_and_the_configuration() {
     assert_eq!(c.leaving(), [1]);
     c.truncated(5);
     c.note_departure(id(6), departure(2, Class::Roll), false);
-    c.installed(id(6));
+    c.installed(id(6), 0);
     assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
     // Removed from the configuration, it keeps its own Departure, so it
     // withholds from A and leaves once it committed; another voter's

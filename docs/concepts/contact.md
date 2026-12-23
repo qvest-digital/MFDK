@@ -23,20 +23,27 @@ flowchart LR
   IO -- "TLS, contact listener" --> P[peers]
 ```
 
-The contact thread wakes at each multiple of p on the TAI clock. It folds
-the newest report from each peer, builds and encodes one report per
-addressee, and runs the quorum gate. A newer report replaces one not yet
-sent or folded. The thread does not allocate while the core stays within
-its capacities: a configuration that fits a report, 16 timings, 256 tick
-statuses and 4160 known entries. Only `forget_through` drops entries
-held in time, once every counted voter reports a commit index at or
-above them. A voter restarted on its store lists the entries above its
-snapshot again, though some may be uncommitted. One applying before the
-restart stays awaited until its commit is known, degrading every tick
-meanwhile; it then counts as held in time if the voter processed no tick
-since the restart, and as unresolved otherwise.
-`tests/contact.rs` counts every allocation on it. If the contact thread or the contact I/O thread
-ends before the exchange is dropped, the process aborts.
+The contact thread wakes at each multiple of p on the TAI clock, and
+sleeps no longer than p, so a step of that clock back does not stop its
+reports. It folds the newest report from each peer, builds and encodes
+one report per addressee, and runs the quorum gate. A newer report
+replaces one not yet sent or folded. The thread does not allocate while
+the core stays within its capacities: a configuration that fits a
+report, 16 timings, 256 tick statuses, 4160 known entries and 1024 kept
+ones. An entry stays listed until every counted voter reports a commit
+index at or above it. An engine checks that at each tick it decides, the
+witness at each wake. Once this voter applied an entry, or the leader
+decided it, it moves from the known entries to the kept ones, which a
+period reads only for a voter that lacks one. So a voter that is gone
+makes neither the walk nor the report grow, and no more than 1024
+entries are kept for it. A voter restarted on its store lists the
+entries above its snapshot again, though some may be uncommitted. One
+applying before the restart stays awaited until its commit is known,
+degrading every tick meanwhile; it then counts as held in time if the
+voter processed no tick since the restart, and as unresolved otherwise.
+`tests/contact.rs` counts every allocation on it. If the contact thread
+or the contact I/O thread ends before the exchange is dropped, the
+process aborts.
 
 The contact I/O thread runs the reports over TLS with client
 certificates and the same `Hello` as the log's channels, on a listener
@@ -68,8 +75,9 @@ round trip and not of the period lateness.
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w: at most 64, lowest apply point first |
 | `unlisted_min` | the lowest apply point left out of a full listing |
+| `unlisted_through` | the last entry up to which the sender cannot list every one above the addressee's commit index |
 | `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
-| `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender knew its commit |
+| `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender's log committed it |
 | `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time, and the start of its withdrawal |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
@@ -121,29 +129,68 @@ A report counts at its arrival, or at its fold if that is later.
 stateDiagram-v2
   [*] --> Awaited: learned before its deadline
   [*] --> Unresolved: learned at or after its deadline
-  Awaited --> InTime: commit known before the deadline
+  Awaited --> InTime: committed in the own log before the deadline
   Awaited --> Unresolved: deadline passed
 ```
 
-A commit learned from a report counts for the entries that report lists
-while its commit index covers them, so a follower the leader never
-reaches learns commits from the other followers. A report lists only
-what the sender's log holds: entries the log drops for a new leader's
-are no longer listed. Committing an entry, with an apply point or
-without, drops every other entry known at its index.
+An entry is held in time only once this voter's own log committed it,
+since the reducer applies nothing else. A report makes an entry it lists
+known, and never committed: a voter whose log falls behind while reports
+still arrive holds each such entry unresolved from its deadline until the
+leader decides it, and withholds the ticks from its apply point on that
+no other voter degrades alike. A report lists only what the sender's log
+holds: entries the log drops for a new leader's are no longer listed.
+Committing an entry, with an apply point or without, drops every other
+entry known at its index.
 `unresolved_through(t)` says whether ticks up to t hold an unresolved
-entry, or reach the `unlisted_min` of a voter not held silent.
+entry, reach the `unlisted_min` of a voter not held silent, or whether
+this voter's log lacks the `unlisted_through` of one.
+
+The fence is safe only if the voter that echoes lists each entry it stores
+and the other lacks. Where it cannot, it says so, and the other withholds:
+
+| the addressee lacks | the report |
+|---|---|
+| up to 64 entries | lists them, decided and applied ones too |
+| more than 64 | lists the 64 with the lowest apply points, and names the next one: ticks from there on are degraded |
+| one of more than 1024 kept entries, lowest log index dropped first | `unlisted_through` that entry: every tick is degraded |
+| an entry at or below the snapshot the sender installed or restarted on | `unlisted_through` the snapshot's last entry, since the sender's log no longer holds them all |
+
+An `unlisted_through` counts only while the addressee's log lacks that
+entry. The entry is committed, so a log that holds it holds every entry
+before it too, and never drops one: the addressee stored each entry left
+out, and holds each unresolved if it came past its deadline. So a commit
+index that lags, or a sender that has not heard the addressee yet, degrades
+no tick. The log holds the entry once its commit index reaches it, or once
+it stores an entry the same leader wrote at or after it.
+
+The sender stops naming the entry once the addressee reports a commit index
+at or past it. The digest of a tick degraded so counts the addressee's own
+commit index, since two voters told so may lack different entries.
+
+A voter that installs a snapshot while it runs withholds every tick its
+reducer may have read before: those that start up to the old `w + 2g` past
+the install. What they lack is settled by the snapshot, so nothing
+unresolved would degrade them.
 
 A change of w or g in the log applies from its apply point, once the
 voter stores it and holds it in time. Each entry is judged under the
 timing in force at its own apply point and index; an entry after a
-change, in apply point and then index, under the new values. The change
-itself is held in time only by the earlier of its deadlines under the
-values before it and after it, whichever way it moves them: judged under
-the later one, a voter learning it between the two could take it after
-reducing a tick at its apply point without it. A commit learned from a
-listing before the voter stores the change is judged again once it
-does.
+change, in apply point and then index, under the new values. While a
+change is not settled, an entry is held in time only by the earlier of
+its deadlines before and after that change, and so is the change itself.
+Under the later one, a voter could hold an entry in time that its reducer
+had already read the tick without, or that a peer on the other values
+fenced the tick without.
+
+A change held unresolved stands once the leader decides it. The voter
+then takes it from its apply point on. A voter that has not stored the
+change yet keeps the old values, and is listed the change until it
+reports it committed: it holds it unresolved and withholds. Where that
+lowers the guard, an entry whose old deadline had passed by then keeps
+it, since the reducer has read its tick. No entry is judged again: one
+logged after the change was held by the earlier deadline from the start,
+and every voter that took the change stores each one logged before it.
 
 ## Measured w
 
@@ -196,18 +243,20 @@ bound.
 
 ## The simulation
 
-`crates/mfdk-sim` runs the real contact core of each voter on one seeded
-clock and network, so every schedule replays exactly. Voter 0 leads the
-log, stamping entries at or above a floor that only grows, until a case
-scripts a leader change. By default a voter's clock counts as within g
-while its offset from true time is, so the cases cover clock offsets up
-to 2g between voters; a case can take the contact core's own clock
-verification instead, under which a voter off by more than g
-withholds. The cases also cover stalls
-of the contact, the log, the commit path or the whole process from below
-w to 2 s, a follower cut off from both the reports and the log while it
-still decides ticks, a new term that overwrites an entry on the old
-leader, raises of w and g at the floor, a witness, and a cut of one
-report link. Each voter decides its ticks with `withhold::step`, so the
-cases cover commit through as well. Each asserts that no two voters
-commit one tick with different content.
+`crates/mfdk-sim` runs the real contact core and command timeline of
+each voter, and the leader's real decisions, on one seeded clock and
+network, so every schedule replays exactly. Each engine reads a tick's
+content `w + 2g` before its start, as the runtime's reducer does. Voter
+0 leads the log, stamping entries at or above a floor that only grows,
+until a case scripts a leader change. By default a voter's clock counts
+as within g while its offset from true time is, so the cases cover clock
+offsets up to 2g between voters; a case can take the contact core's own
+clock verification instead, under which a voter off by more than g
+withholds. The cases also cover stalls of the contact, the log, the
+commit path or the whole process from below w to 2 s, a follower cut off
+from both the reports and the log while it still decides ticks, a new
+term that overwrites an entry on the old leader, raises of w and g at
+the floor, a witness, and a cut of one report link. Each voter decides
+its ticks with `withhold::step`, so the cases cover commit through as
+well. Each asserts that no two voters commit one tick with different
+content.

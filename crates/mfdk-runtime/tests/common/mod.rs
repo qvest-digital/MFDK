@@ -150,6 +150,8 @@ impl Set {
     /// minutes ahead, past the end of any test.
     pub fn unled() -> Set {
         let mut set = Set::new(3, false);
+        // Slot 0 stamps the entry from its first read of the inputs.
+        set.starting.cap = 600_000 * MS;
         set.local = |_| Timing {
             cap: 600_000 * MS,
             ..TIMING
@@ -586,12 +588,17 @@ pub fn decide_at(
                 digest: digests[k],
                 may_commit_through: true,
             };
+            let now = tai_now();
             if decided[k].is_none() {
-                let now = tai_now();
                 let (d, n) = rt(|| fence.decide(&held, now));
                 (decided[k], allocations) = (d, allocations + n);
             }
             decider.turn(&Harness);
+            // A turn at the tick's last instant or past it answers the tick
+            // or drops it, and the lane withholds one dropped.
+            if decided[k].is_none() && now >= times.withhold {
+                decided[k] = Some(fence.decide(&held, now).unwrap_or(false));
+            }
         }
         std::thread::sleep(Duration::from_millis(1));
     }

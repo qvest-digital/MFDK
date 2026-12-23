@@ -44,6 +44,8 @@
 //! passed the fence: the bound is what lets the others count on it. A
 //! replica whose clock is not verified withholds every tick it decides
 //! meanwhile: clock accuracy decides when it writes, never what. A tick
+//! whose content was read before the voter installed a snapshot is withheld
+//! too, and its unit compared with none ([`Contact::outdated`]). A tick
 //! halted for a fault in the function's code is withheld at once, and
 //! withdraws the replica as every other cause does. A held
 //! tick keeps the digest it was held with. A tick computed from a state a
@@ -133,6 +135,8 @@ pub enum Branch {
     Diverged,
     /// Withheld in shadow.
     Shadow,
+    /// Withheld: read before the voter installed a snapshot.
+    Outdated,
     /// Withheld: the voter's clock is unverified, or the tick halted.
     Unproven,
     /// Withheld: first looked at past its commit bound.
@@ -157,6 +161,7 @@ impl Branch {
             Branch::Named => "named",
             Branch::Diverged => "diverged",
             Branch::Shadow => "shadow",
+            Branch::Outdated => "outdated",
             Branch::Unproven => "unproven",
             Branch::Late => "late",
             Branch::Committed => "committed",
@@ -222,7 +227,10 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     let mismatch = contact.version_mismatch(c.boundary);
     let unit = match c.unit {
         Some(u)
-            if (contact.withdrawn().is_some() || shadow) && !contact.diverged() && !mismatch =>
+            if (contact.withdrawn().is_some() || shadow)
+                && !contact.diverged()
+                && !mismatch
+                && !contact.outdated(u.start) =>
         {
             Some((u, contact.unit_resume(t, u)))
         }
@@ -239,6 +247,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         (contact.named_at(t), Branch::Named),
         (contact.diverged(), Branch::Diverged),
         (shadow, Branch::Shadow),
+        (contact.outdated(t.start), Branch::Outdated),
         (unproven, Branch::Unproven),
     ];
     let (decision, branch) = if let Some((_, b)) = cause.into_iter().find(|(w, _)| *w) {
@@ -452,6 +461,7 @@ mod tests {
             (Branch::Named, "named"),
             (Branch::Diverged, "diverged"),
             (Branch::Shadow, "shadow"),
+            (Branch::Outdated, "outdated"),
             (Branch::Unproven, "unproven"),
             (Branch::Late, "late"),
             (Branch::Committed, "committed"),

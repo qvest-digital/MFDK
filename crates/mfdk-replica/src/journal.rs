@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::store::{SNAPSHOT_BYTES, SNAPSHOT_ENTRIES};
-use crate::wire::{frame, unframe};
+use crate::wire::{frame, framed, unframe};
 
 const LOG: &str = "journal";
 const SNAPSHOT: &str = "journal.snapshot";
@@ -279,7 +279,7 @@ impl Journal {
     fn save(&self, state: &[u8]) -> io::Result<()> {
         let tmp = self.dir.join(format!("{SNAPSHOT}.tmp"));
         let mut file = File::create(&tmp)?;
-        file.write_all(&frame(&Record::new(self.last, state.to_vec()))?)?;
+        file.write_all(&framed(&Record::new(self.last, state.to_vec()))?)?;
         file.sync_all()?;
         fs::rename(&tmp, self.dir.join(SNAPSHOT))?;
         sync_dir(&self.dir)
@@ -360,6 +360,21 @@ mod tests {
         assert_eq!(found.snapshot, Some((2, b"state-2".to_vec())));
         assert_eq!(bodies(&found), [(3, &b"c"[..])]);
         assert_eq!(j.last(), 3);
+    }
+
+    // The state is bounded by what the function declares, not by a frame
+    // of the peer channels: the snapshot of a larger one is written and
+    // read back.
+    #[test]
+    fn a_state_larger_than_a_peer_frame_compacts_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        j.append(b"a").unwrap();
+        let state = vec![7; crate::wire::MAX_FRAME + 1];
+        j.compact(&state, None).unwrap();
+        drop(j);
+        let (_, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!(found.snapshot, Some((1, state)));
     }
 
     #[test]

@@ -489,11 +489,31 @@ impl Leader {
                 if verdicts.len() <= position {
                     verdicts.resize(position + 1, Verdict::Stands);
                 }
-                if contact.applied_by_some(index, slot.0, now) || slot.0 >= restamp_at {
+                // A cancel of another entry that is decided before may take
+                // this command out before a decision on it commits, and
+                // every replica that did would diverge on one that moves
+                // it. A cancel lies past its target in the log, so no two
+                // entries wait on each other.
+                let claims = |(s, e): (&Slot, &Envelope)| {
+                    s.1 != index && s < slot && e.cancels() == Some(envelope.id)
+                };
+                if commands.pending().any(claims) {
+                    continue 'entries;
+                }
+                // A cancel changes nothing before its target applies. While
+                // its target is pending here it did not, so the cancel
+                // stands, however late it committed.
+                let target = envelope.cancels();
+                let holds = target.is_some_and(|t| commands.pending().any(|(_, e)| e.id == t));
+                if holds || contact.applied_by_some(index, slot.0, now) || slot.0 >= restamp_at {
                     continue;
                 }
                 if !contact.processed_past(slot.0, now) {
                     continue 'entries;
+                }
+                if target.is_some() {
+                    verdicts[position] = Verdict::Void(Void::TooLate);
+                    continue;
                 }
                 let own = keys(envelope);
                 let sets = |e: &Envelope| self.decl(&e.name).set;
@@ -975,10 +995,6 @@ impl Leader {
     }
 }
 
-/// The keys of each `set` command of `placed` later in the log than index
-/// `index` that applies after `a`, at or before `restamp_at`: a restamp of
-/// a command at `a` to `restamp_at` would revert it. `sets` says whether a
-/// command is a `set`.
 /// The log index, input, digest and apply point of the flow the entry at
 /// `index` of `log` gives, an `InputFlow` or a decision that restamped
 /// one, with how often it was restamped.
@@ -1023,6 +1039,10 @@ pub fn building_lead(restamps: u8) -> u64 {
     W_ARM_NS << restamps.min(3)
 }
 
+/// The keys of each `set` command of `placed` later in the log than index
+/// `index` that applies after `a`, at or before `restamp_at`: a restamp of
+/// a command at `a` to `restamp_at` would revert it. `sets` says whether a
+/// command is a `set`.
 fn reverted(
     placed: &BTreeMap<Slot, &Envelope>,
     index: u64,
@@ -2008,8 +2028,8 @@ mod tests {
     // locks and was scheduled is voided `activation_late` once the
     // decision's floor passed it, which released its lock. One that a
     // later `set` on its key reverts is voided `superseded`, while a later
-    // `step` leaves it to be restamped. A late cancel is restamped like
-    // any command.
+    // `step` leaves it to be restamped. A late cancel whose target is
+    // still to apply stands.
     #[test]
     fn a_late_command_is_decided_by_its_declaration() {
         use openraft::{CommittedLeaderId, EntryPayload, LogId};
@@ -2106,11 +2126,85 @@ mod tests {
             kinds
         };
         let void = |why| Some(Verdict::Void(why));
+        let stands = Some(Verdict::Stands);
         assert_eq!(
             verdicts(true),
-            [void(Void::ActivationLate), void(Void::Superseded), None]
+            [void(Void::ActivationLate), void(Void::Superseded), stands]
         );
-        assert_eq!(verdicts(false), [void(Void::ActivationLate), None, None]);
+        assert_eq!(verdicts(false), [void(Void::ActivationLate), None, stands]);
+    }
+
+    // A late cancel stands at once while its target is pending here,
+    // wherever the target lies, also where the cancel asks to be refused
+    // when late. Once the target left the timeline, the cancel is dropped,
+    // but not before every engine processed past it: until then one can
+    // still take it in time.
+    #[test]
+    fn a_late_cancel_stands_unless_its_target_is_gone() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::state::State;
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let at = NOW + 20 * MS;
+        let verdict = |processed: u64, target: u64, gone: bool| {
+            let mut commands =
+                Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
+            let enable = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::EnableCommands(cut()),
+            };
+            let one = |e: Envelope, apply_at| {
+                let mut batch = Batch::new(NOW, NOW);
+                let stamp = crate::entry::Stamp {
+                    apply_at,
+                    floor: NOW,
+                    lead: 0,
+                    late_by: 0,
+                    term: 1,
+                };
+                batch.push(e, stamp).unwrap();
+                batch.finish()
+            };
+            let mut cancel = envelope(3, None, NOW, 0);
+            (cancel.name, cancel.digest, cancel.args) = (CANCEL.into(), [0; 32], vec![5; 16]);
+            cancel.late = crate::entry::Late::Reject;
+            let log = [
+                (1, enable),
+                (2, one(envelope(5, None, NOW, 0), target)),
+                (3, one(cancel, at)),
+            ];
+            for (index, entry) in &log {
+                let bytes = entry.encode().unwrap();
+                commands.apply(id(*index), Some(&bytes)).unwrap();
+            }
+            if gone {
+                commands.pending.remove(&(target, 2, 0));
+            }
+            let raft = openraft::Entry::<crate::TypeConfig> {
+                log_id: id(3),
+                payload: EntryPayload::Normal(log[2].1.encode().unwrap()),
+            };
+            let mut c = contact();
+            c.follow(Change::Committed(&raft), at);
+            c.set_processed(Some(processed), None);
+            let decided = leader().decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
+            decided.first().map(|d| match &d.body {
+                Body::Decide { index: 3, verdicts } => verdicts[0],
+                body => panic!("{body:?}"),
+            })
+        };
+        for target in [at + MS, at + S] {
+            for processed in [at - MS, at, at + 10 * MS] {
+                let verdict = verdict(processed, target, false);
+                assert_eq!(verdict, Some(Verdict::Stands), "{processed} {target}");
+            }
+        }
+        let dropped = Verdict::Void(crate::entry::Void::TooLate);
+        assert_eq!(verdict(at - MS, at + MS, true), None);
+        assert_eq!(verdict(at, at + MS, true), Some(dropped));
     }
 
     #[test]
@@ -2278,13 +2372,13 @@ mod tests {
         assert!(c.unresolved_anywhere(NOW).is_empty());
     }
 
-    // A cancel every voter learned past its deadline is restamped. Each
-    // timeline that held it back, as the reducer does with an entry its
-    // contact core holds unresolved, keeps it for the new point and cancels
-    // its target there. One that took it out at the first point applied
-    // what the decision then moves, so it diverged, on every voter alike.
+    // A target and its cancel that every voter learned past their
+    // deadlines: the cancel stands, and the decision on the target waits
+    // until the cancel took it out, or a replica that took it out before
+    // would diverge on the restamp. Each timeline cancels the target,
+    // whether it held the cancel back or took it in time.
     #[test]
-    fn a_late_cancel_is_restamped_where_held_back_and_diverges_where_taken() {
+    fn a_late_target_waits_for_its_late_cancel() {
         use openraft::{CommittedLeaderId, EntryPayload, LogId};
 
         use crate::state::State;
@@ -2312,11 +2406,11 @@ mod tests {
             floor_ns: 0,
             body: Body::EnableCommands(cut()),
         };
-        // The contact cores stand at NOW + 10 ms, past the cancel's deadline.
+        // The contact cores stand at NOW + 10 ms, past both deadlines.
         let (at, learned) = (NOW + 20 * MS, NOW + 10 * MS);
         let log = [
             (1, enable),
-            (2, command(1, "cut", NOW + S)),
+            (2, command(1, "cut", at + MS)),
             (3, command(2, CANCEL, at)),
         ];
         let mut cs = three_hashes([7; 32]);
@@ -2328,7 +2422,7 @@ mod tests {
                 };
                 c.follow(Change::Committed(&raft), learned);
             }
-            c.set_processed(Some(at), None);
+            c.set_processed(Some(at + MS), None);
         }
         let period = crate::contact::PERIOD;
         for now in [learned + period, learned + 2 * period] {
@@ -2349,27 +2443,24 @@ mod tests {
         let Body::Decide { index: 3, verdicts } = &decision.body else {
             panic!("{decision:?}");
         };
-        let [Verdict::Restamp { apply_ns, .. }] = verdicts[..] else {
-            panic!("{verdicts:?}");
-        };
+        assert_eq!(verdicts[..], [Verdict::Stands]);
         let decision = decision.encode().unwrap();
         for contact in &cs {
-            let unresolved: Vec<_> = contact.unresolved_here().collect();
-            assert_eq!(unresolved, [3]);
+            let mut unresolved: Vec<_> = contact.unresolved_here().collect();
+            unresolved.sort_unstable();
+            assert_eq!(unresolved, [2, 3]);
             let mut held = start();
-            let due = held.advance(at, |i| unresolved.contains(&i), |_| vec![]);
+            let due = held.advance(at + MS, |i| unresolved.contains(&i), |_| vec![]);
             assert!(due.is_empty(), "{due:?}");
             held.apply(id(4), Some(&decision)).unwrap();
-            assert!(!held.diverged());
-            held.advance(apply_ns, |_| false, |_| vec![]);
-            assert_eq!(held.pending().count(), 0, "the target is cancelled");
-            assert!(!held.diverged());
-
+            held.advance(at + 2 * MS, |i| i == 2, |_| vec![]);
             let mut taken = start();
-            taken.advance(at, |_| false, |_| vec![]);
-            assert!(!taken.diverged(), "not before the decision");
+            taken.advance(at + MS, |i| i == 2, |_| vec![]);
             taken.apply(id(4), Some(&decision)).unwrap();
-            assert!(taken.diverged());
+            for c in [held, taken] {
+                assert_eq!(c.pending().count(), 0, "the target is cancelled");
+                assert!(!c.diverged());
+            }
         }
     }
 

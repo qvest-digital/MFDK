@@ -1,32 +1,41 @@
 //! A deterministic simulation of the contact fence and the apply deadline.
 //!
-//! Voters run the real [`Contact`] core of `mfdk-replica`. Everything else
-//! is a model driven by one seeded generator on a stepped clock: each
-//! voter's TAI clock is true time plus a fixed offset, reports and log
-//! messages cross with random delays, and parts of a voter stall. Voter 0
-//! leads the log: it stamps entries at or above a floor that only grows, a
-//! majority's store commits them, and followers learn the commit with the
-//! next append or from reports. A case can script one leader change: the
-//! new leader's term opens with an entry without an apply point, and a
-//! follower whose log differs drops its entries from there.
+//! Voters run the real [`Contact`] core of `mfdk-replica`, its command
+//! timeline ([`Commands`]) and, on the leader, its decisions
+//! ([`Leader::decide`]). Everything else is a model driven by one seeded
+//! generator on a stepped clock: each voter's TAI clock is true time plus
+//! a fixed offset, reports and log messages cross with random delays, and
+//! parts of a voter stall. Voter 0 leads the log: it stamps commands at or
+//! above a floor that only grows, a majority's store commits them, and
+//! followers learn the commit with the next append. A case can script one
+//! leader change: the new leader's term opens with an entry without an
+//! apply point, and a follower whose log differs drops its entries from
+//! there. A leader that is a witness decides nothing.
+//!
+//! As the runtime's reducer, each engine voter reads a tick's content `w +
+//! 2g` before its start: the commands its own log committed by then and
+//! does not hold unresolved. A decision that contradicts what it read
+//! diverges it. It then withholds until it installs a snapshot, which a
+//! case can give it from an engine that is not diverged. The leader names a
+//! baseline once every engine is withdrawn or diverged. Each entry records
+//! E, the leader's own estimate.
 //!
 //! Each engine voter decides every tick of one output with the real
 //! [`withhold::step`]: it commits a fenced tick that nothing degraded,
-//! holds one that an unresolved entry or an entry missing its body
-//! degrades, and commits that one through only on the other voters'
-//! statuses. A voter whose clock is not within g withholds. By default a
-//! voter's clock counts as within g while its offset from true time is,
-//! so offsets reach 2g between voters, the bound the fence must hold to;
-//! a case can take the contact core's own clock verification instead. A
-//! case can cut the reports of one link.
+//! holds one that an unresolved entry degrades, and commits that one
+//! through only on the other voters' statuses. A voter whose clock is not
+//! within g withholds. By default a voter's clock counts as within g while
+//! its offset from true time is, so offsets reach 2g between voters, the
+//! bound the fence must hold to; a case can take the contact core's own
+//! clock verification instead. A case can cut the reports of one link.
 //!
-//! A case can have one voter install the leader's snapshot: it takes the
-//! leader's state, the entries the leader applied and those still pending,
-//! and its contact core settles every entry the snapshot covers. It decides
-//! no tick while it installs, then resumes in shadow at the leader's next
-//! tick. Every engine then hashes its state at each tick as a whole unit,
-//! so the installed voter ends shadow on the first unit equal to the
-//! committers'.
+//! A case can have one voter install an engine's snapshot, the leader's
+//! where it is one: it takes the state, the commands applied and those
+//! still pending, and its contact core settles every entry the snapshot
+//! covers. It decides no tick while it installs, then resumes in shadow at
+//! that engine's next tick. Every engine hashes its state at each tick as
+//! a whole unit, so the installed voter ends shadow on the first unit
+//! equal to the committers'.
 //!
 //! A case can make the component class 3: each engine also folds every
 //! tick's state into a signal state, which its units and content hash, and
@@ -36,41 +45,48 @@
 //! case can give the joiner's own snapshots a steady period: one that
 //! comes due ends the attempt holding the purges, and the model takes it
 //! at once. After a replay judged too slow or a snapshot that came due,
-//! the voter seeds again when the real `Attempts` say. The model folds
-//! the joiner's own states of the ticks since, which equal the donor's
-//! because the install restored the product state. It does not run
-//! `Replay`: the seed, the apply order, the waits and the purge hold are
-//! tested in `mfdk-replica`.
-//! A case can have voters depart: each runs the real [`Drain`] from its
-//! departure on, and the leader stamps a `Departure` for each one the
-//! real departure gate ([`Contact::grant`]) passes, which the voter writes
-//! until; a voter that leaves sends, folds and decides nothing from then
-//! on. A departing leader hands over by the real [`Silence`]: once an
-//! engine voter that does not depart caught up with its log, the model
-//! elects the first such one after an election timeout drawn from 300 to
-//! 600 ms, and the old leader appends nothing meanwhile; heartbeats back
-//! on before then cancel that election. A case can
-//! replace each voter that left: after a delay a new incarnation with a
-//! fresh id installs the leader's snapshot as above, and the model swaps
-//! it into the configuration at every voter at once.
+//! the voter seeds again when the real `Attempts` say. The model folds the
+//! joiner's own states of the ticks since, which equal the donor's because
+//! the install restored the product state. It does not run `Replay`: the
+//! seed, the apply order, the waits and the purge hold are tested in
+//! `mfdk-replica`. A case can have voters depart: each runs the real
+//! [`Drain`] from its departure on, and the leader stamps a `Departure`
+//! for each one the real departure gate ([`Contact::grant`]) passes, which
+//! the voter writes until; a voter that leaves sends, folds and decides
+//! nothing from then on. A departing leader hands over by the real
+//! [`Silence`]: once an engine voter that does not depart caught up with
+//! its log, the model elects the first such one after an election timeout
+//! drawn from 300 to 600 ms, and the old leader appends nothing meanwhile;
+//! heartbeats back on before then cancel that election. A case can replace
+//! each voter that left: after a delay a new incarnation with a fresh id
+//! installs the leader's snapshot as above, and the model swaps it into
+//! the configuration at every voter at once. The run reports every tick
+//! two voters committed with different content.
 //! A case can stop the input for a while: from then on each engine repeats
 //! the last grain it holds as the tick's content, a voter that installs
 //! holds none, and the tick's digest is that of the grain, as a lane's is.
 //! The engines rank by their number, as under a naming learned in time,
 //! and record only the units they commit.
-//! The content of a tick is the entries held in time up to it; an
-//! unresolved entry is left out. The run reports every tick two voters
-//! committed with different content.
 
 use std::collections::BTreeMap;
 
 use mfdk_replica::NodeId;
-use mfdk_replica::contact::{Contact, Held, Known, PERIOD, Tick, Timing};
+use mfdk_replica::baseline::Splice;
+use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
 use mfdk_replica::depart::{Class, Departure, Drain, Seen, Set, Silence, Step};
+use mfdk_replica::entry::{
+    Body, CANCEL, CommandId, Entry as Logged, Envelope, Late, Receipt, Stamp, When,
+};
 use mfdk_replica::join::{Attempts, Budget, CoreRequest, Failed, Pace, Retry};
+use mfdk_replica::leader::Leader;
 use mfdk_replica::report::{Config, Report, Role, UnitRecord};
+use mfdk_replica::stamp::Lead;
+use mfdk_replica::state::State;
+use mfdk_replica::store::Change;
+use mfdk_replica::timeline::{Commands, Reduced};
 use mfdk_replica::withhold::{self, Computed, Decision};
-use openraft::{CommittedLeaderId, LogId};
+use mfdk_time::{Harness, IndexMath, Rate};
+use openraft::{CommittedLeaderId, EntryPayload, LogId};
 
 pub const MS: u64 = 1_000_000;
 const STEP: u64 = 100_000;
@@ -133,9 +149,9 @@ pub struct Cut {
 }
 
 /// A leader change: from this true time, ms after the start, `voters`
-/// take a new term, which the first of them leads. The case keeps the
-/// election legal: they are a majority, and none has a log ahead of the
-/// new leader's.
+/// take a new term, which the first of them leads. They are a majority of
+/// the configuration. While one of them has a log ahead of the first one's,
+/// it would refuse its vote, and the election waits.
 #[derive(Clone, Debug)]
 pub struct Elect {
     pub at_ms: u64,
@@ -193,6 +209,15 @@ pub struct Raise {
     pub to: Timing,
 }
 
+/// A cancel of the command of explicit stamp `of`, stamped at this true
+/// time, applying at `apply_ms`, both in ms after the start.
+#[derive(Clone, Copy, Debug)]
+pub struct Cancel {
+    pub at_ms: u64,
+    pub of: usize,
+    pub apply_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Case {
     pub seed: u64,
@@ -215,8 +240,8 @@ pub struct Case {
     pub no_gate: bool,
     /// A voter that left is replaced this many ms later.
     pub replace_ms: Option<u64>,
-    /// The output's tick and margin M.
-    pub tau: u64,
+    /// The output's tick rate, and its margin M.
+    pub rate: Rate,
     pub margin: u64,
     pub timing: Timing,
     /// How long the run lasts, in ms.
@@ -229,8 +254,19 @@ pub struct Case {
     /// Up to this many ticks more for one entry.
     pub extra_ticks: u64,
     /// Explicit stamps, (true ms after the start, apply point ms after the
-    /// start), on top of the drawn ones.
+    /// start), on top of the drawn ones. One off the tick grid applies at
+    /// the next tick.
     pub stamps: Vec<(u64, u64)>,
+    pub cancels: Vec<Cancel>,
+    /// Every command asks to be refused when late: a decision voids it
+    /// where it would restamp it.
+    pub refuse_late: bool,
+    /// A voter that diverged installs a snapshot this many ms later, from
+    /// an engine that is not diverged; without, or while there is none, it
+    /// withholds.
+    pub resync_ms: Option<u64>,
+    /// The state shows in no tick's content before this many ms.
+    pub hidden_ms: u64,
     /// One-way delay range of every message, in ns.
     pub delay: (u64, u64),
     /// Each voter's clock counts as within g by the contact core's clock
@@ -264,7 +300,7 @@ impl Case {
             departs: vec![],
             no_gate: false,
             replace_ms: None,
-            tau: 20 * MS,
+            rate: Rate::new(50, 1).unwrap(),
             margin: 10 * MS,
             timing,
             run_ms: 2_000,
@@ -272,9 +308,31 @@ impl Case {
             lead_ticks: 3,
             extra_ticks: 2,
             stamps: vec![],
+            cancels: vec![],
+            refuse_late: false,
+            resync_ms: None,
+            hidden_ms: 0,
             delay: (100_000, 600_000),
             verify_clocks: false,
         }
+    }
+
+    /// The length of a tick, to the ns.
+    pub fn tau(&self) -> u64 {
+        Harness.time_of(self.rate, 1)
+    }
+
+    /// The start of tick `i`, the first at or after the start of the run.
+    fn start(&self, i: u64) -> u64 {
+        let first = Harness.first_index_from(self.rate, ORIGIN);
+        Harness.time_of(self.rate, first + i)
+    }
+
+    /// The start of the first tick at or after `t`, and of the `n`-th past
+    /// it.
+    fn grid(&self, t: u64, n: u64) -> u64 {
+        let at = Harness.first_index_from(self.rate, t);
+        Harness.time_of(self.rate, at + n)
     }
 }
 
@@ -292,6 +350,20 @@ pub struct Outcome {
     /// Entries some voter held unresolved.
     pub unresolved: u64,
     pub entries: u64,
+    /// The decisions the leaders appended.
+    pub decisions: u64,
+    /// Those a leader the model elected appended.
+    pub decisions_elected: u64,
+    /// How often a voter diverged.
+    pub diverged: u64,
+    /// Every engine is diverged at the end.
+    pub all_diverged: bool,
+    /// Every engine is diverged at the end because a decision contradicted
+    /// its timeline.
+    pub all_contradicted: bool,
+    /// The longest time in ms, the run's start and end included, in which
+    /// no engine committed a tick.
+    pub gap_ms: u64,
     /// (tick, voter, voter) for every tick two voters committed with
     /// different content.
     pub conflicts: Vec<(u64, usize, usize)>,
@@ -334,13 +406,31 @@ struct Join {
     attempts: Attempts,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Entry {
     log_id: LogId<NodeId>,
-    /// None for the entry a new term opens with and for a departure.
-    apply: Option<u64>,
-    raise: Option<Timing>,
-    departure: Option<Departure>,
+    /// None for the entry a new term opens with.
+    logged: Option<Logged>,
+}
+
+impl Entry {
+    /// The entry as the store hands it to the contact core.
+    fn raw(&self) -> openraft::Entry<mfdk_replica::TypeConfig> {
+        openraft::Entry {
+            log_id: self.log_id,
+            payload: match &self.logged {
+                Some(e) => EntryPayload::Normal(e.encode().unwrap()),
+                None => EntryPayload::Blank,
+            },
+        }
+    }
+
+    fn decides(&self) -> Option<u64> {
+        match self.logged.as_ref()?.body {
+            Body::Decide { index, .. } => Some(index),
+            _ => None,
+        }
+    }
 }
 
 enum Msg {
@@ -369,16 +459,21 @@ struct Voter {
     commits: Vec<Entry>,
     committed: u64,
     next_tick: u64,
-    /// Entries folded into the state so far, and its hash.
+    /// The log as the state machine applied it.
+    commands: Commands,
+    /// The next tick it reads, and its state after the ticks read so far:
+    /// the commands taken, hashed in order.
+    next_read: u64,
     state: u64,
-    folded: std::collections::BTreeSet<LogId<NodeId>>,
-    /// The entries a decided tick left out for want of their body, hashed:
-    /// the state lacks them for good, so every later tick is degraded.
-    lacking: u64,
+    /// The state each tick was read with, until it is decided.
+    reads: BTreeMap<u64, u64>,
+    /// Every entry it held unresolved.
+    late: std::collections::BTreeSet<LogId<NodeId>>,
+    /// Since when it is diverged, true time.
+    diverged_at: Option<u64>,
+    /// What diverged its timeline was a decision.
+    contradicted: bool,
     starting: bool,
-    /// Entries a snapshot carried that apply later, with their apply
-    /// points.
-    pending: Vec<(LogId<NodeId>, u64)>,
     /// Decides no tick before this true time.
     installing: u64,
     /// The next tick whose unit it records.
@@ -403,6 +498,12 @@ impl Voter {
     fn last(&self) -> u64 {
         self.log.keys().next_back().copied().unwrap_or(0)
     }
+
+    fn note_late(&mut self) {
+        let known = self.contact.known().iter();
+        let late = known.filter(|k| k.held == Held::Unresolved);
+        self.late.extend(late.map(|k| k.log_id));
+    }
 }
 
 struct Sim<'a> {
@@ -420,7 +521,14 @@ struct Sim<'a> {
     floor: u64,
     next_stamp: u64,
     raises: Vec<Raise>,
-    explicit: Vec<LogId<NodeId>>,
+    explicit: Vec<(LogId<NodeId>, CommandId)>,
+    /// A baseline is named from now on.
+    named: bool,
+    cancels: Vec<Cancel>,
+    /// The commands stamped so far, which number their ids.
+    commands: u64,
+    /// The leader's core, for its decisions.
+    core: Leader,
     contents: BTreeMap<u64, (usize, u64)>,
     install: Option<Install>,
     installed: Option<usize>,
@@ -460,63 +568,63 @@ impl Sim<'_> {
             .map(|(at, len)| at + len)
     }
 
-    /// The voter of the case's install takes the leader's snapshot once
-    /// its time comes: everything the leader's state holds, through the
-    /// newest entry it applied or knows committed.
+    /// The voter of the case's install takes a snapshot once its time
+    /// comes.
     fn install(&mut self) {
         let Some(i) = self.install else { return };
         if self.t < ORIGIN + i.at_ms * MS {
             return;
         }
-        self.install = None;
-        self.install_into(i.voter, i.len);
-        self.installed = Some(i.voter);
+        if self.install_into(i.voter, i.len) {
+            self.install = None;
+            self.installed = Some(i.voter);
+        }
     }
 
-    /// Voter `v` takes the leader's snapshot and decides no tick for `len`
-    /// ns.
-    fn install_into(&mut self, v: usize, len: u64) {
-        let leader = &self.voters[self.leader];
-        let newest = leader.folded.iter().map(|id| id.index).max().unwrap_or(0);
-        let Some(last) = leader.log.get(&leader.committed.max(newest)) else {
-            return;
+    /// Voter `v` takes the snapshot of the leader, or of another engine
+    /// where that is a witness or `v` itself, and decides no tick for `len`
+    /// ns. A tick it read before keeps the content read. As the log does, it
+    /// takes no snapshot older than what it committed: false then.
+    fn install_into(&mut self, v: usize, len: u64) -> bool {
+        let donates = |&u: &usize| {
+            let d = &self.voters[u];
+            let diverged = d.contact.diverged() || d.commands.diverged();
+            u != v && !d.gone && d.contact.role() == Role::Engine && !diverged
         };
-        let last = last.log_id;
-        let pending = leader
-            .contact
-            .known()
-            .iter()
-            .filter(|k| k.held == Held::InTime && k.log_id.index <= last.index)
-            .filter(|k| !leader.folded.contains(&k.log_id))
-            .map(|k| (k.log_id, k.apply_ns))
-            .chain(leader.pending.iter().copied())
+        let mut donors = std::iter::once(self.leader).chain(self.config.iter().copied());
+        let Some(donor) = donors.find(donates) else {
+            return false;
+        };
+        let donor = &self.voters[donor];
+        let own = self.voters[v].contact.last_committed();
+        let Some(last) = donor.contact.last_committed().filter(|l| Some(*l) >= own) else {
+            return false;
+        };
+        let log: Vec<_> = (donor.log.range(..=last.index))
+            .map(|(&i, e)| (i, e.clone()))
             .collect();
-        let log: Vec<_> = leader
-            .log
-            .range(..=last.index)
-            .map(|(&i, &e)| (i, e))
-            .collect();
-        let (state, folded, lacking, next_tick) = (
-            leader.state,
-            leader.folded.clone(),
-            leader.lacking,
-            leader.next_tick,
-        );
+        let (snapshot, reads) = (donor.commands.encode(), donor.reads.clone());
+        let (next_tick, next_read) = (donor.next_tick, donor.next_read);
+        let state = donor.state;
         let voter = &mut self.voters[v];
+        let now = voter.local(self.t);
         voter.log.retain(|&k, _| k > last.index);
         voter.log.extend(log);
         voter.committed = voter.committed.max(last.index);
         voter.commits.retain(|e| e.log_id.index > last.index);
-        voter.state = state;
-        voter.folded = folded;
-        voter.lacking = lacking;
-        voter.pending = pending;
+        voter.commands.install(&snapshot, Some(last)).unwrap();
+        for (i, read) in reads {
+            voter.reads.entry(i).or_insert(read);
+        }
+        (voter.state, voter.next_read) = (state, next_read);
         voter.next_tick = next_tick;
         voter.unit = next_tick;
         voter.starting = false;
+        voter.diverged_at = None;
         voter.installing = self.t + len;
         voter.grain = None;
-        voter.contact.installed(last);
+        voter.contact.follow(Change::Installed(last), now);
+        voter.contact.restore(voter.commands.observed());
         voter.contact.set_shadow(true);
         if self.case.class3.is_some() {
             voter.signal = 0;
@@ -525,7 +633,7 @@ impl Sim<'_> {
             voter.contact.set_built(false, false);
             voter.join = Some(Join {
                 request: CoreRequest {
-                    horizon: ORIGIN + next_tick * self.case.tau,
+                    horizon: self.case.start(next_tick),
                 },
                 at: self.t,
                 core: None,
@@ -533,6 +641,7 @@ impl Sim<'_> {
                 attempts: Attempts::new(c3.history),
             });
         }
+        true
     }
 
     /// The class-3 join of voter `v`: asks the donor its contact core names
@@ -542,7 +651,7 @@ impl Sim<'_> {
         let Some(c3) = self.case.class3 else {
             return;
         };
-        let tau = self.case.tau;
+        let tau = self.case.tau();
         let now = self.voters[v].local(self.t);
         let Some(j) = self.voters[v].join.as_ref().filter(|j| self.t >= j.at) else {
             return;
@@ -561,7 +670,7 @@ impl Sim<'_> {
                 return;
             };
             let donor = &self.voters[d as usize - 1];
-            let next = ORIGIN + donor.next_tick * tau;
+            let next = self.case.start(donor.next_tick);
             if donor.next_tick > 0 && j.request.admits(next) {
                 let core = (donor.next_tick - 1, donor.signal, self.t + c3.prepared);
                 self.voters[v].join.as_mut().unwrap().core = Some(core);
@@ -597,7 +706,7 @@ impl Sim<'_> {
         j.judged = target;
         let budget = Budget {
             prepared: c3.prepared,
-            lag: from.saturating_sub(ORIGIN + (k0 + 1) * tau),
+            lag: from.saturating_sub(self.case.start(k0 + 1)),
             history: c3.history,
         };
         match budget.judge(target, target * tau, elapsed) {
@@ -676,22 +785,17 @@ impl Sim<'_> {
                             Some(had) if had.log_id == e.log_id => continue,
                             Some(_) => {
                                 v.log.split_off(&index);
-                                v.contact.truncated(index);
+                                v.contact.follow(Change::Truncated(index), now);
                             }
                             None => {}
                         }
+                        v.contact.follow(Change::Stored(&e.raw()), now);
                         v.log.insert(index, e);
-                        if let Some(apply) = e.apply {
-                            v.contact.stored(e.log_id, apply, e.raise, now);
-                        }
-                        if let Some(d) = e.departure {
-                            v.contact.note_departure(e.log_id, d, false);
-                        }
                     }
                     let last = v.last();
                     while v.committed < commit.min(last) {
                         v.committed += 1;
-                        v.commits.push(v.log[&v.committed]);
+                        v.commits.push(v.log[&v.committed].clone());
                     }
                     self.send(to, from, Msg::Ack { term, index: last });
                 }
@@ -712,41 +816,207 @@ impl Sim<'_> {
         let v = &mut self.voters[self.leader];
         while v.committed < majority {
             v.committed += 1;
-            v.commits.push(v.log[&v.committed]);
+            v.commits.push(v.log[&v.committed].clone());
         }
     }
 
-    fn stamp(&mut self, apply: Option<u64>, raise: Option<Timing>) -> LogId<NodeId> {
-        let case = self.case;
-        let l = self.leader;
-        let v = &self.voters[l];
+    /// Appends an entry to the leader's log.
+    fn append(&mut self, logged: Option<Logged>) -> LogId<NodeId> {
+        let v = &mut self.voters[self.leader];
         let now = v.local(self.t);
-        let tick = case.tau;
-        let lead = case.lead_ticks * tick;
-        let floor = (now.div_ceil(tick) * tick + lead).max(self.floor);
-        self.floor = floor;
-        let apply = apply.unwrap_or_else(|| {
-            if raise.is_some() {
-                floor
-            } else {
-                floor + self.rng.range(0, case.extra_ticks) * tick
-            }
-        });
-        let index = self.voters[l].last() + 1;
-        let e = Entry {
-            log_id: id(self.term, l, index),
-            apply: Some(apply),
-            raise,
-            departure: None,
-        };
-        let v = &mut self.voters[l];
+        let index = v.last() + 1;
+        let log_id = id(self.term, self.leader, index);
+        let e = Entry { log_id, logged };
+        if let Some(e) = &e.logged {
+            self.floor = self.floor.max(e.floor_ns);
+        }
+        v.contact.follow(Change::Stored(&e.raw()), now);
         v.log.insert(index, e);
-        v.contact.raise_floor(floor);
-        v.contact.stored(e.log_id, apply, raise, now);
-        self.acked[l] = index;
+        self.acked[self.leader] = index;
+        log_id
+    }
+
+    /// The leader's floor now: its lead past its clock, never lower than
+    /// before.
+    fn raise_floor(&mut self) -> u64 {
+        let now = self.voters[self.leader].local(self.t);
+        let floor = self.case.grid(now, self.case.lead_ticks);
+        self.floor = self.floor.max(floor);
+        self.floor
+    }
+
+    /// E as the leader estimates it now, 0 before any engine it hears
+    /// processed a tick.
+    fn e_ns(&self) -> u64 {
+        let v = &self.voters[self.leader];
+        v.contact.estimate(v.local(self.t)).unwrap_or(0)
+    }
+
+    /// Stamps a change of timing at the floor.
+    fn change(&mut self, timing: Timing) {
+        let floor_ns = self.raise_floor();
+        let body = Body::Timing {
+            timing,
+            apply_ns: floor_ns,
+        };
+        self.append(Some(Logged {
+            e_ns: self.e_ns(),
+            floor_ns,
+            body,
+        }));
         self.out.entries += 1;
         self.replicate();
-        e.log_id
+    }
+
+    /// Stamps a command, or a cancel of `cancels`, to apply at `apply`, or
+    /// at the floor or up to the case's extra ticks past it.
+    fn stamp(
+        &mut self,
+        apply: Option<u64>,
+        cancels: Option<CommandId>,
+    ) -> (LogId<NodeId>, CommandId) {
+        let floor_ns = self.raise_floor();
+        let apply_at = match apply {
+            Some(at) => self.case.grid(at, 0),
+            None => {
+                let extra = self.rng.range(0, self.case.extra_ticks);
+                self.case.grid(floor_ns, extra)
+            }
+        };
+        self.commands += 1;
+        let id = CommandId(u128::from(self.commands).to_le_bytes());
+        let envelope = Envelope {
+            id,
+            idem: None,
+            principal: Default::default(),
+            name: cancels.map_or(SET, |_| CANCEL).into(),
+            digest: cancels.map_or(DIGEST, |_| [0; 32]),
+            args: cancels.map_or(vec![], |of| of.0.to_vec()),
+            requested: When::Immediate,
+            late: match self.case.refuse_late {
+                true => Late::Reject,
+                false => Late::Earliest,
+            },
+            expires: None,
+            preempt: false,
+            received: Receipt { replica: 1, tai: 0 },
+        };
+        let stamp = Stamp {
+            apply_at,
+            floor: floor_ns,
+            lead: 0,
+            late_by: 0,
+            term: self.term,
+        };
+        let log_id = self.append(Some(Logged {
+            e_ns: self.e_ns(),
+            floor_ns,
+            body: Body::Commands(vec![(envelope, stamp)]),
+        }));
+        self.out.entries += 1;
+        self.replicate();
+        (log_id, id)
+    }
+
+    /// The leader decides what an engine voter holds unresolved, as the
+    /// runtime's leader does each turn. A witness that leads does not.
+    fn decide(&mut self) {
+        let v = &mut self.voters[self.leader];
+        let now = v.local(self.t);
+        let decided: Vec<u64> = v.log.values().filter_map(Entry::decides).collect();
+        let open = v.contact.unresolved_anywhere(now);
+        if v.contact.role() != Role::Engine || open.iter().all(|i| decided.contains(i)) {
+            return;
+        }
+        let log: Vec<(u64, Logged)> = (v.log.iter())
+            .filter_map(|(&i, e)| Some((i, e.logged.clone()?)))
+            .collect();
+        let entries = self.core.decide(
+            &Harness,
+            &mut v.contact,
+            &v.commands,
+            &log,
+            |_| vec![],
+            self.term,
+            now,
+        );
+        for e in entries {
+            self.append(Some(e));
+            // Each travels on its own: a tick can be read between the
+            // commits of two.
+            self.replicate();
+            self.out.decisions += 1;
+            self.out.decisions_elected += u64::from(self.out.elections > 0);
+        }
+    }
+
+    /// The leader names a baseline once every engine is withdrawn or
+    /// diverged, which only a naming ends, and keeps it named from then on.
+    /// Until then the set runs without one.
+    fn name(&mut self) {
+        let mut engines = (self.config.iter().map(|&v| &self.voters[v].contact))
+            .filter(|c| c.role() == Role::Engine);
+        if !self.named && engines.any(|c| c.withdrawn().is_none() && !c.diverged()) {
+            return;
+        }
+        self.named = true;
+        let v = &mut self.voters[self.leader];
+        let now = v.local(self.t);
+        let splices = [Splice::new(0, self.case.rate, 1, false)];
+        let named = (self.core).name(&Harness, &mut v.contact, &splices, None, now);
+        if named.is_some() {
+            self.append(named);
+        }
+    }
+
+    /// Voter `v` reads each tick once its clock is within the apply guard
+    /// of the tick's start.
+    fn read(&mut self, v: usize) {
+        if self.stalled(v, Part::Process).is_some() {
+            return;
+        }
+        let voter = &mut self.voters[v];
+        let now = voter.local(self.t);
+        loop {
+            let start = self.case.start(voter.next_read);
+            if now < start - voter.contact.timing(start).guard() {
+                return;
+            }
+            let own = voter.contact.last_committed().map_or(0, |l| l.index);
+            let open: Vec<u64> = voter.contact.unresolved_here().collect();
+            let state = &mut voter.state;
+            voter.commands.advance(
+                start,
+                |index| index > own || open.contains(&index),
+                |due| {
+                    for (_, e) in due {
+                        *state = mix(*state, u128::from_le_bytes(e.id.0) as u64);
+                    }
+                    Reduced {
+                        state: (!due.is_empty()).then(|| state.to_le_bytes().to_vec()),
+                        ..Reduced::default()
+                    }
+                },
+            );
+            voter.reads.entry(voter.next_read).or_insert(voter.state);
+            voter.next_read += 1;
+        }
+    }
+
+    /// Voter `v` installs a snapshot once it has been diverged for as long
+    /// as the case says.
+    fn resync(&mut self, v: usize) {
+        if !self.voters[v].contact.diverged() {
+            return;
+        }
+        if self.voters[v].diverged_at.is_none() {
+            self.voters[v].diverged_at = Some(self.t);
+            self.out.diverged += 1;
+        }
+        let since = self.t - self.voters[v].diverged_at.unwrap();
+        if self.case.resync_ms.is_some_and(|ms| since >= ms * MS) {
+            self.install_into(v, 40 * MS);
+        }
     }
 
     fn replicate(&mut self) {
@@ -756,7 +1026,7 @@ impl Sim<'_> {
             let entries = self.voters[l]
                 .log
                 .range(self.acked[to] + 1..)
-                .map(|(_, e)| *e)
+                .map(|(_, e)| e.clone())
                 .collect();
             self.send(
                 l,
@@ -772,7 +1042,12 @@ impl Sim<'_> {
 
     /// The scripted leader change, once its time came.
     fn elect(&mut self) {
-        let Some(e) = self.elect.take_if(|e| self.t >= ORIGIN + e.at_ms * MS) else {
+        let newest = |v: usize| self.voters[v].log.values().next_back().map(|e| e.log_id);
+        let elected = |e: &mut Elect| {
+            let ahead = e.voters.iter().any(|&v| newest(v) > newest(e.voters[0]));
+            self.t >= ORIGIN + e.at_ms * MS && !ahead
+        };
+        let Some(e) = self.elect.take_if(elected) else {
             return;
         };
         self.term += 1;
@@ -780,17 +1055,9 @@ impl Sim<'_> {
         for &v in &e.voters {
             self.voters[v].term = self.term;
         }
-        let v = &mut self.voters[self.leader];
-        let index = v.last() + 1;
-        let opening = Entry {
-            log_id: id(self.term, self.leader, index),
-            apply: None,
-            raise: None,
-            departure: None,
-        };
-        v.log.insert(index, opening);
         self.acked.fill(0);
-        self.acked[self.leader] = index;
+        self.append(None);
+        self.core = core(self.case);
         self.granted.clear();
         self.silence = Silence::new(false);
         self.succession = false;
@@ -812,26 +1079,17 @@ impl Sim<'_> {
             self.voters[l].contact.grant(now, &self.granted)
         };
         for (voter, class) in grants {
-            let tick = self.case.tau;
-            let floor = (now.div_ceil(tick) * tick + self.case.lead_ticks * tick).max(self.floor);
-            self.floor = floor;
-            let index = self.voters[l].last() + 1;
+            let apply_ns = self.raise_floor();
             let departure = Departure {
                 voter,
                 class,
-                apply_ns: floor,
+                apply_ns,
             };
-            let e = Entry {
-                log_id: id(self.term, l, index),
-                apply: None,
-                raise: None,
-                departure: Some(departure),
-            };
-            let v = &mut self.voters[l];
-            v.log.insert(index, e);
-            v.contact.raise_floor(floor);
-            v.contact.note_departure(e.log_id, departure, false);
-            self.acked[l] = index;
+            self.append(Some(Logged {
+                e_ns: self.e_ns(),
+                floor_ns: apply_ns,
+                body: Body::Departure(departure),
+            }));
             self.granted.push((voter, class));
         }
     }
@@ -969,14 +1227,23 @@ impl Sim<'_> {
         let start = self.t - ORIGIN;
         if let Some(i) = self.raises.iter().position(|r| start >= r.at_ms * MS) {
             let r = self.raises.remove(i);
-            self.stamp(None, Some(r.to));
+            self.change(r.to);
         }
         while let Some(&(at, apply)) = case.stamps.get(self.explicit.len()) {
             if start < at * MS {
                 break;
             }
-            let log_id = self.stamp(Some(ORIGIN + apply * MS), None);
-            self.explicit.push(log_id);
+            let stamped = self.stamp(Some(ORIGIN + apply * MS), None);
+            self.explicit.push(stamped);
+        }
+        if let Some(i) = (self.cancels.iter()).position(|c| start >= c.at_ms * MS) {
+            let c = self.cancels.remove(i);
+            let of = self.explicit[c.of].1;
+            self.stamp(Some(ORIGIN + c.apply_ms * MS), Some(of));
+        }
+        if self.t.is_multiple_of(MS) {
+            self.decide();
+            self.name();
         }
         if self.t >= self.next_stamp {
             self.stamp(None, None);
@@ -992,13 +1259,18 @@ impl Sim<'_> {
         if self.stalled(v, Part::Commit).is_none() {
             let voter = &mut self.voters[v];
             for e in std::mem::take(&mut voter.commits) {
-                if let Some(d) = e.departure {
-                    voter.contact.note_departure(e.log_id, d, true);
+                let raw = e.raw();
+                let body = match &raw.payload {
+                    EntryPayload::Normal(body) => Some(&body[..]),
+                    _ => None,
+                };
+                let diverged = voter.commands.diverged();
+                voter.commands.apply(e.log_id, body).unwrap();
+                if voter.commands.diverged() && !diverged {
+                    voter.contradicted = e.decides().is_some();
                 }
-                match e.apply {
-                    Some(apply) => voter.contact.committed(e.log_id, apply, e.raise, local),
-                    None => voter.contact.note_commit(e.log_id),
-                }
+                voter.contact.follow(Change::Committed(&raw), local);
+                voter.note_late();
             }
         }
         if local < self.voters[v].next_period {
@@ -1016,6 +1288,12 @@ impl Sim<'_> {
         voter.contact.period(local, |to, r| {
             out.push((to as usize - 1, Box::new(r.clone())))
         });
+        voter.note_late();
+        // As the exchange thread does. A diverged timeline diverges the
+        // voter again on its next tick.
+        if voter.contact.rebuild(local) && !voter.commands.diverged() {
+            voter.diverged_at = None;
+        }
         for (to, r) in out {
             self.send(v, to, Msg::Report(r));
         }
@@ -1030,51 +1308,31 @@ impl Sim<'_> {
             let voter = &mut self.voters[v];
             let now = voter.local(self.t);
             let i = voter.next_tick;
-            let start = ORIGIN + i * case.tau;
-            let end = start + case.tau;
+            let (start, end) = (case.start(i), case.start(i + 1));
+            if now >= end {
+                voter.contact.set_processed(Some(end), None);
+            }
             if now < end + case.margin {
                 return;
             }
             if voter.starting && voter.contact.timing(start) != case.timing {
                 voter.starting = false;
             }
-            // The core keeps an applied entry until every voter reports it
-            // committed: each folds into the state once.
-            let folded = &voter.folded;
-            let up_to = |k: &&Known| {
-                k.apply_ns <= start && k.held == Held::InTime && !folded.contains(&k.log_id)
+            let Some(&state) = voter.reads.get(&i) else {
+                return;
             };
-            let known = voter.contact.known().iter().filter(up_to);
-            let carried = voter
-                .pending
-                .iter()
-                .filter(|(id, at)| *at <= start && !folded.contains(id))
-                .map(|(id, _)| *id);
-            let mut taken: Vec<LogId<NodeId>> = known.clone().map(|k| k.log_id).collect();
-            taken.extend(carried.clone());
-            let missing = known
-                .clone()
-                .filter(|k| !k.stored)
-                .fold(voter.lacking, |d, k| {
-                    d.wrapping_mul(0x100_0000_01b3) ^ k.log_id.index
-                });
-            let mut applied: Vec<u64> =
-                known.filter(|k| k.stored).map(|k| k.log_id.index).collect();
-            applied.extend(carried.map(|id| id.index));
-            applied.sort_unstable();
-            let state = applied.iter().fold(voter.state, |s, &index| {
-                s.wrapping_mul(0x100_0000_01b3) ^ index
-            });
-            let units =
-                case.install.is_some() || case.replace_ms.is_some() || case.outage.is_some();
+            let state = match start < ORIGIN + case.hidden_ms * MS {
+                true => 0,
+                false => state,
+            };
             let joining = voter.join.is_some();
             let signal = mix(voter.signal, state);
             let mut content = if case.class3.is_some() { signal } else { state };
-            let mut digest = missing;
+            let mut digest = 0;
             if let Some(o) = &case.outage {
                 let late = i + 1 == o.from && !o.reached.contains(&v);
                 if late || (o.from..o.until).contains(&i) {
-                    digest = mix(mix(missing, 1), voter.grain.map_or(0, |g| g + 1));
+                    digest = mix(1, voter.grain.map_or(0, |g| g + 1));
                 } else {
                     voter.grain = Some(i);
                 }
@@ -1087,7 +1345,7 @@ impl Sim<'_> {
                 fingerprint: 0,
                 whole: true,
             };
-            if units && digest == missing && voter.unit <= i && !joining {
+            if digest == 0 && voter.unit <= i && !joining {
                 voter.unit = i + 1;
                 voter.contact.record_unit(record);
             }
@@ -1102,15 +1360,18 @@ impl Sim<'_> {
                 k: 0,
                 digest,
                 may_commit_through: true,
-                rank: if case.outage.is_some() { v as u8 } else { 0 },
+                rank: match case.outage {
+                    Some(_) => v as u8,
+                    None => voter.contact.rank(start),
+                },
                 halted: false,
-                diverged: false,
+                diverged: voter.commands.diverged(),
                 clock_verified: if case.verify_clocks {
                     voter.contact.clock_verified(now)
                 } else {
                     !voter.starting
                 },
-                unit: (units && !joining).then_some(withhold::Unit::at(i, start)),
+                unit: (!joining).then_some(withhold::Unit::at(i, start)),
                 boundary: start,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
@@ -1118,14 +1379,12 @@ impl Sim<'_> {
             };
             // The function's state advances at every tick, whatever became
             // of its output.
-            voter.state = state;
             if joining {
                 voter.states.insert(i, state);
             } else {
                 voter.signal = signal;
             }
-            voter.lacking = missing;
-            voter.folded.extend(taken);
+            voter.reads.remove(&i);
             voter.next_tick += 1;
             if decision == Decision::Withheld {
                 self.out.withheld += 1;
@@ -1137,7 +1396,7 @@ impl Sim<'_> {
             if matches!(&decision, Decision::Through(s) if !s.is_empty()) {
                 self.out.through += 1;
             }
-            if units && digest != missing {
+            if digest != 0 {
                 voter.contact.record_unit(record);
             }
             self.out.committed += 1;
@@ -1156,6 +1415,36 @@ impl Sim<'_> {
             }
         }
     }
+}
+
+/// The command every stamp sends, and its digest.
+const SET: &str = "set";
+const DIGEST: [u8; 32] = [1; 32];
+
+/// A command timeline before the first entry, with [`SET`] enabled.
+fn commands() -> Commands {
+    let known = BTreeMap::from([(SET.to_owned(), DIGEST)]);
+    let mut c = Commands::new(known, [0; 32], Default::default());
+    let enable = Logged {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::EnableCommands(vec![(SET.to_owned(), DIGEST)]),
+    };
+    c.apply(id(0, 0, 0), Some(&enable.encode().unwrap()))
+        .unwrap();
+    c
+}
+
+/// The leader's core at the start of a term, with the case's lead: no
+/// slack is reported to it that would raise its own. The lead keeps its
+/// distance to the least one where the case raises the timing.
+fn core(case: &Case) -> Leader {
+    let first = case.timing.lead_min();
+    let raised = case.raises.iter().map(|r| r.to.lead_min());
+    let above = (case.lead_ticks * case.tau()).saturating_sub(first);
+    let least = raised.fold(first, u64::max) + above;
+    let lead = Lead::new(&Harness, case.rate, least);
+    Leader::new(lead, Default::default())
 }
 
 /// The configuration of the voters `voters`.
@@ -1191,11 +1480,14 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         commits: vec![],
         committed: 0,
         next_tick: 0,
+        commands: commands(),
+        next_read: 0,
         state: 0,
-        folded: std::collections::BTreeSet::new(),
-        lacking: 0,
+        reads: BTreeMap::new(),
+        late: Default::default(),
+        diverged_at: None,
+        contradicted: false,
         starting: offset.unsigned_abs() > g,
-        pending: vec![],
         installing: 0,
         unit: 0,
         grain: None,
@@ -1241,6 +1533,10 @@ pub fn run(case: &Case) -> Outcome {
         next_stamp: ORIGIN,
         raises: case.raises.clone(),
         explicit: vec![],
+        named: false,
+        cancels: case.cancels.clone(),
+        commands: 0,
+        core: core(case),
         contents: BTreeMap::new(),
         install: case.install,
         installed: None,
@@ -1271,6 +1567,8 @@ pub fn run(case: &Case) -> Outcome {
         }
         for v in 0..sim.voters.len() {
             if sim.voters[v].contact.role() == Role::Engine {
+                sim.resync(v);
+                sim.read(v);
                 sim.join(v);
                 sim.ticks(v);
             }
@@ -1279,24 +1577,29 @@ pub fn run(case: &Case) -> Outcome {
     }
     let mut unresolved = std::collections::BTreeSet::new();
     for v in &sim.voters {
-        for k in v.contact.known() {
-            if k.held == Held::Unresolved {
-                unresolved.insert(k.log_id.index);
+        unresolved.extend(v.late.iter().map(|id| id.index));
+        // An entry decided or applied by every voter is no longer known.
+        let held = |id: LogId<NodeId>| {
+            let known = v.contact.known().iter().find(|k| k.log_id == id);
+            let stored = v.log.get(&id.index).is_some_and(|e| e.log_id == id);
+            match v.late.contains(&id) {
+                true => Some(Held::Unresolved),
+                false => known.map(|k| k.held).or(stored.then_some(Held::InTime)),
             }
-        }
-        let held = |id| {
-            let k = v.contact.known().iter().find(|k| k.log_id == id);
-            k.map(|k| k.held).or(v
-                .log
-                .get(&id.index)
-                .is_some_and(|e| e.log_id == id)
-                .then_some(Held::InTime))
         };
         sim.out
             .explicit
-            .push(sim.explicit.iter().map(|&id| held(id)).collect());
+            .push(sim.explicit.iter().map(|&(id, _)| held(id)).collect());
     }
     sim.out.unresolved = unresolved.len() as u64;
+    let engines = || (sim.voters.iter()).filter(|v| v.contact.role() == Role::Engine);
+    sim.out.all_diverged = engines().all(|v| v.contact.diverged() || v.commands.diverged());
+    sim.out.all_contradicted = engines().all(|v| v.contradicted && v.commands.diverged());
+    let mut last = ORIGIN;
+    for at in (sim.contents.keys().map(|&i| case.start(i))).chain([end]) {
+        sim.out.gap_ms = sim.out.gap_ms.max(at.saturating_sub(last) / MS);
+        last = at;
+    }
     sim.out.leader = sim.leader;
     sim.out
 }
