@@ -122,7 +122,9 @@ A snapshot install on a running engine, and the restore after a fault
 Void, replace the timeline's state and pending commands. The reducer
 then loads that state and reduces it again one tick boundary at a time,
 each at which a command or a Void applies, up to the tick it was
-reducing, which it takes again. A fault at a tick in between then falls
+reducing, which it takes again. Of the entries a snapshot holds it holds
+back only those the snapshot's replica held back, also where it read the
+contact core before the install. A fault at a tick in between then falls
 on the commands of that tick alone. A tick that starts before the
 boundary of the state it loaded gets no params and is withheld. After a
 fault Void the timeline halts every tick up to the Void's apply point
