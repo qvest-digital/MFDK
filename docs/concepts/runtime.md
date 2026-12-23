@@ -486,8 +486,9 @@ The leader stamps with a lead of at least `c + w + 2g + M`, c being its
 commit time of 4 ms, with the largest w, g and M in force at any apply
 point from its estimate E on: every change of timing it stores counts,
 committed or not, so an entry stamped while a change is pending is in
-time under the values at its apply point either way. A replica that learned an entry after its apply
-point holds it unresolved, which changes its digest of each tick, until
+time under the values before the change and after it. A replica that
+learned an entry after its apply point holds it unresolved, which changes
+its digest of each tick, until
 the leader decides it. The leader thread checks for a stop before each
 write, and each write waits at most 100 ms, so it holds a SIGTERM up by
 one write at most. A draining engine reports itself not ready to its

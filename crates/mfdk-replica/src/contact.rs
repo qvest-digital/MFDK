@@ -1778,10 +1778,20 @@ impl Contact {
     /// the earlier of its deadlines before and after that change: this
     /// voter reads the entry under one of the two, its peers may under the
     /// other. `unsettled` is the largest guard of the unsettled changes
-    /// before `k`; a change is one itself.
+    /// before `k`; a change is one itself. A change logged before `k` that
+    /// applies after it counts too, settled or not: a peer cut off before
+    /// `k` was logged passes the fence of the ticks from that change on by
+    /// its timing, and those ticks hold `k`. The log holds every such
+    /// change before `k`, so none moves the deadline of a `k` committed.
     fn deadline_under(&self, k: &Known, unsettled: u64) -> u64 {
         let own = k.raise.map_or(0, |t| t.guard());
-        let guard = self.guard_at(place(k)).max(unsettled).max(own);
+        let settled = self.timings.iter().map(|(at, t)| (*at, t));
+        let known = (self.known.iter()).filter_map(|c| Some((place(c), c.raise.as_ref()?)));
+        let after = settled
+            .chain(known)
+            .filter(|(at, _)| *at > place(k) && at.1 < k.log_id.index)
+            .fold(0, |g, (_, t)| g.max(t.guard()));
+        let guard = self.guard_at(place(k)).max(unsettled).max(own).max(after);
         k.apply_ns.saturating_sub(guard)
     }
 

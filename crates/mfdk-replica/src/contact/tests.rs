@@ -3635,6 +3635,7 @@ fn a_replaying_engine_neither_commits_nor_applied_a_command() {
 mod evidence;
 mod late_change;
 mod listed;
+mod log_order;
 mod net;
 mod returns;
 mod silence;

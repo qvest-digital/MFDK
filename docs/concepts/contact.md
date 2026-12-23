@@ -220,14 +220,28 @@ the install. What they lack is settled by the snapshot, so nothing
 unresolved would degrade them.
 
 A change of w or g in the log applies from its apply point, once the
-voter stores it and holds it in time. Each entry is judged under the
-timing in force at its own apply point and index; an entry after a
-change, in apply point and then index, under the new values. While a
-change is not settled, an entry is held in time only by the earlier of
-its deadlines before and after that change, and so is the change itself.
-Under the later one, a voter could hold an entry in time that its reducer
-had already read the tick without, or that a peer on the other values
-fenced the tick without.
+voter stores it and holds it in time. An entry is judged by the earliest
+of its deadlines under
+
+- the timing in force at its own apply point and index;
+- each change before it, in apply point and then index, that is not
+  settled, and the change it makes itself;
+- each change logged before it that applies after it, settled or not.
+
+Under a later deadline, a voter could hold an entry in time that its
+reducer had already read the tick without, or that a peer on the other
+values fenced the tick without. The last case needs no late voter. The
+leader stamps a change one lead cap ahead, so entries logged after it
+apply before it:
+
+```
+log order    c, then e
+time order   A(e), then A(c), then a tick S that holds e
+```
+
+A peer cut off just before e was logged can pass the fence of S by the w
+of c. Were e judged by the w before c alone, this voter could take e in
+after that and commit S with it.
 
 A change held unresolved stands once the leader decides it. The voter
 then takes it from its apply point on. A voter that has not stored the
