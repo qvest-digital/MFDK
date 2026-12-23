@@ -3157,6 +3157,28 @@ fn an_unled_sets_first_timing_entry_applies_past_the_test() {
     assert!(at > tai_now() + 300_000 * MS);
 }
 
+// The decider drops a tick unanswered at the lane's last instant, and the
+// lane withholds it then. So does [`decide_at`]: engine 0 holds a tick under
+// a digest no peer reports, up to its contact core's later hold end.
+#[test]
+fn a_tick_unanswered_at_the_lanes_last_instant_is_withheld() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let tick = all_commit(&mut lanes, 0);
+    let end = tai_now() + 40 * MS;
+    let times = Times {
+        start: end - 20 * MS,
+        end,
+        due: end,
+        earliest: end,
+        bound: end + TIMING.d,
+        withhold: end + TIMING.d + 10 * MS,
+    };
+    assert_eq!(decide_at(&mut lanes[..1], tick, times, [1; 3]).0, [false]);
+}
+
 // A voter whose outputs are all L2 has no hash to resume on. In shadow it
 // withholds the first tick, a whole grain computed there, leaves shadow
 // unverified at once, and commits the next tick. The set first commits
