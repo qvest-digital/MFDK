@@ -450,8 +450,12 @@ An L3 output other than audio takes `FirstArrival`, every other output
 2 (D + w + 2g + J) ms rounded up to 0.1 ms: D is 10, or for video at
 most the grain period less 8, at the slowest rate an instance can run the
 domain at, where D is largest; w is 8; g is the descriptor's clock guard,
-6 by default; J is 0.2. An output on a domain other than
-`mxl.domainName` is refused.
+6 by default; J is 0.2.
+
+The output and its members carry `mxl.domainName` as their domain. Leave
+it empty for the platform's primary domain, also where that domain has a
+name: the set names the primary domain by leaving the domain out. An
+output on a domain other than `mxl.domainName` is refused.
 
 ## Refusals
 

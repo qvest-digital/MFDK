@@ -211,6 +211,8 @@ data:
 {{- $out = fromJson $out }}
 {{- if and .domain $.Values.mxl.domainName (ne .domain $.Values.mxl.domainName) }}{{ fail (printf "mfdk: the output %s is on domain %s, not the primary domain %s" .port .domain $.Values.mxl.domainName) }}{{ end }}
 {{- $flow := .id }}
+{{- $domain := "" }}
+{{- with $.Values.mxl.domainName }}{{ $domain = printf ", domain: %s" (quote .) }}{{ end }}
 ---
 apiVersion: mxl.qvest-digital.com/v1alpha1
 kind: MxlFlowRedundancySet
@@ -219,10 +221,10 @@ metadata:
   labels:
     {{- include "mfdk.labels" $ | nindent 4 }}
 spec:
-  output: {flowID: {{ $flow }}}
+  output: {flowID: {{ $flow }}{{ $domain }}}
   members:
     {{- range $slot := until $engines }}
-    - flowID: {{ include "mfdk.memberFlow" (dict "flow" $flow "slot" $slot) }}
+    - {flowID: {{ include "mfdk.memberFlow" (dict "flow" $flow "slot" $slot) }}{{ $domain }}}
     {{- end }}
   preference: {{ $out.preference }}
   {{- with $out.skewBudget }}
