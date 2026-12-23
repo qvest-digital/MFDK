@@ -62,7 +62,7 @@ use std::{env, fs, mem, ptr, thread};
 
 use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
-use mfdk_describe::descriptor::{self, compute_at, within_half_tick};
+use mfdk_describe::descriptor::{self, compute_at, hold_refusal, within_half_tick};
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
@@ -965,6 +965,7 @@ where
         (rate, block, depth),
         (compute_us, block_max),
     )?;
+    redundant_hold(&booking.descriptor, booking.replica.as_ref(), &clock)?;
     // The extensions provision before any real-time set-up, so the memory
     // lock holds what they allocate.
     let mut extensions = ext::start(&start::extensions::<F>(), &ext::DEADLINES)?;
@@ -3111,6 +3112,31 @@ fn redundant_unbounded(
     Ok(())
 }
 
+/// Refuses a redundant start whose compute leaves no time to decide a tick
+/// in, as `mfdk check` does ([`hold_refusal`]). A singleton decides none.
+fn redundant_hold(
+    descriptor: &Value,
+    replica: Option<&start::Replica>,
+    clock: &ClockDomain,
+) -> Result<(), Exit> {
+    let outputs = descriptor["components"][0]["outputs"].as_array();
+    let continuous = outputs.is_some_and(|o| o.iter().any(audio_output));
+    let rate = Rational::new(clock.rate.numerator(), clock.rate.denominator());
+    let refusal = || {
+        hold_refusal(
+            clock.compute_us,
+            clock.block_max,
+            clock.depth,
+            continuous,
+            rate,
+            clock.block,
+        )
+    };
+    replica
+        .and_then(|_| refusal())
+        .map_or(Ok(()), |why| Err(Exit::refused(why)))
+}
+
 /// The fill a port's descriptor entry declares as its default; a
 /// constant fill takes its content from `constant`.
 fn fill(entry: &Value, constant: impl FnOnce() -> Vec<u8>) -> (Fill, Vec<u8>) {
@@ -4947,6 +4973,51 @@ mod tests {
                 );
             }
             assert!(redundant_unbounded(&d, None, booked, declared).is_ok());
+        }
+    }
+
+    // A set whose compute leaves less than 2.25 ms of the hold would commit
+    // few ticks or none: it does not start, in lockstep and 2 + W alike. A
+    // singleton does. Audio of 20 ms blocks holds a tick 10 ms as 50/1 does.
+    #[test]
+    fn a_set_that_cannot_decide_its_ticks_is_refused() {
+        let video = json!({"geometry": {}});
+        let audio = json!({"geometry": {"channels": 2}});
+        for (output, rate, block, most) in [
+            (&video, (25, 1), 1, 7_750),
+            (&video, (50, 1), 1, 7_750),
+            (&video, (60_000, 1_001), 1, 6_433),
+            (&audio, (48_000, 1), 960, 7_750),
+            (&audio, (48_000, 1), 48, 7_750),
+        ] {
+            let d = json!({"components": [{"outputs": [output]}]});
+            for (over, witness) in [(0, false), (0, true), (1, false), (1, true)] {
+                let clock = ClockDomain {
+                    name: "d".into(),
+                    rate: Rate::new(rate.0, rate.1).unwrap(),
+                    block,
+                    depth: 1,
+                    compute: 0,
+                    compute_us: most + over,
+                    block_max: block,
+                };
+                let replica = start::Replica {
+                    witness,
+                    engines: if witness { 2 } else { 3 },
+                    slot: 0,
+                    config_hash: [0; 32],
+                    key: [0; 32],
+                    versions: Default::default(),
+                };
+                let e = redundant_hold(&d, Some(&replica), &clock).err();
+                assert_eq!(e.is_some(), over == 1, "{rate:?} {block} {over}");
+                if let Some(e) = e {
+                    assert_eq!(e.code, exit::REFUSED);
+                    let most = format!("computeUs is at most {most} there");
+                    assert!(e.message.ends_with(&most), "{}", e.message);
+                }
+                assert!(redundant_hold(&d, None, &clock).is_ok());
+            }
         }
     }
 

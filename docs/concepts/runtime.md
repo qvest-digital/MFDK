@@ -78,6 +78,7 @@ Each check refuses the start with exit 78 and names its cause:
 | the domain | not one domain, or its execution is not the entry point's |
 | `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1 |
 | `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by an integer check, so nothing rounds |
+| `compute_exceeds_hold` | n and 2w at depth 1: C(B) leaves less than 2.25 ms of the [hold](#compute-and-guard-checks) the set starts with, so its ticks would be withheld as late. Names the largest `computeUs` that fits: 7750 at 25 and 50 a second and for audio blocks of 10 ms and up, 6433 at 59.94 |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
 | libmxl-monitoring | the engine serves [IS-12](nmos.md#status-monitors) and the library does not load, or lacks a function or the snapshot layout MFDK is built for |
 | the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
@@ -355,7 +356,9 @@ starts so late that it computes within its hold too.
 
 A guard check that the starting timing itself fails is none the set
 started with, and counts for nobody. Where the starting w already leaves
-less than the compute check asks, w does not rise at all. `mfdk check`
+less than the compute check asks, w does not rise at all. At depth 1 a
+set does not start there: `mfdk check` and the start refuse it as
+[`compute_exceeds_hold`](#start-checks). Above depth 1 `mfdk check`
 refuses a compute that does not fit beside a window of 8 ms. The leader
 goes by its own compute and outputs. Where they fail at the values in
 force already, it still enters what the others require up to those
@@ -385,9 +388,9 @@ every engine fails, as after all were replaced at once, is ready after
 those 5 s: it is never locked out by its own check. A guard in force
 below the one declared makes no replica commit other content.
 
-The compute is not judged at the start: whether it fits depends on the w
-in force, which follows what the engines measure, so a noisy host could
-stop a roll.
+The compute is judged at the start against the starting w alone: whether
+it fits the w in force follows what the engines measure, so a noisy host
+could stop a roll.
 
 While the check alone keeps the engine from ready, `/status` gives
 `readyHold`, the check, the value required and the largest allowed,

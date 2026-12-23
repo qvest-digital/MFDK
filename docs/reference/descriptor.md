@@ -357,6 +357,14 @@ it scaled linearly. The checks use these durations:
 | donor at depth 1 | an `unbounded` component offering lockstep or 2 + W is at depth 1 | `depth` |
 | donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack s below | `state/signalMaxBytes` |
 
+These checks hold for a singleton too, which decides no tick with
+peers. A component that offers lockstep or 2 + W at depth 1 also leaves
+2.25 ms of the hold K + D free, for video and data at most
+`min(10 ms, tau - w) - 2.25 ms` of compute and for audio 7.75 ms.
+[`mfdk check`](check.md) and a redundant
+[start](../concepts/runtime.md#start-checks) refuse it as
+`compute_exceeds_hold`; building the descriptor does not.
+
 The copy check is `Admission::check_copy`. A donor's tick thread copies
 its signal state once tick k0 has settled, committed or withheld, and
 before tick k0 + 1 computes, so the copy delays no commit of k0. Tick
