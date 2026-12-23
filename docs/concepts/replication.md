@@ -344,22 +344,27 @@ rises across the container's restarts, and `MfdkReplicaRejoining` fires
 on a pod that rejoins more than twice in 30 min.
 
 A built engine that diverged takes the set's state again as a fresh
-incarnation. While an engine peer of its key and config hash commits, it
-asks for a resync `Departure`, and the leader commits one through the
-departure gate ([departures](departures.md)) while the voters it hears
-other than that engine, itself, the witness and diverged voters
-included, are a majority of every set, since a diverged voter keeps its
-store and its vote, another engine of its key commits, every other
-engine is heard, built and not filling, and committing, withdrawn, or
-diverged and waiting for its own resync, and every engine that reports
-its pod's revision reports the same one, the witness left out. A
-withdrawn engine keeps its store and its vote too, and resumes once the
-fresh incarnation commits beside the others, on the first unit equal to
-every committing peer's. An engine down, unbuilt, filling or still
+incarnation. While an engine peer of its config hash commits, of any
+compatibility key, and has no `Departure` in the log, it asks for a
+resync `Departure`. The leader commits one through the departure gate
+([departures](departures.md)) while the voters it hears other than that
+engine are a majority of every set, itself, the witness and diverged
+voters included, since a diverged voter keeps its store and its vote.
+Another engine must commit, and every other engine must be heard, built
+and not filling, and be committing, withdrawn, withholding for its key
+alone, or diverged and waiting for its own resync. A withdrawn engine
+keeps its store and its vote too, and resumes once the fresh incarnation
+commits beside the others, on the first unit equal to every committing
+peer's. An engine down, unbuilt, filling or still
 [replaying its log](reducer.md#replaying-the-log-at-a-start) holds the
-resync, and so does one that departs for another cause: a pending roll
-goes first, and between a roll's steps, whose replaced pods report the
-new revision, no resync lands.
+resync. The committing engine's key does not matter: the fresh
+incarnation joins on the leader's snapshot, which all keys share, as the
+first replica of a new key does.
+
+One that departs for another cause goes first, except the last engine
+whose state is sound: its departure waits for the resync that takes this
+state, up to the bound of its gate. Without that a roll would replace it
+and leave only engines that cannot commit.
 The gate holds every other gated `Departure`, a roll's included, until
 the configuration swaps that slot's new incarnation in or removes the
 slot, so voters leave one at a time on every view. At the apply of its own
@@ -374,10 +379,13 @@ withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
 
 That ends a divergence a unit verdict caused. An engine whose
 [command timeline](commands.md) a decision contradicted lacks what the
-log decided, so its next tick diverges it again. A set whose engines all
-diverged that way stays dark: no engine commits a tick. Each logs
-`replica.diverged` with a null `unit`, `MfdkReplicaDiverged` fires, and
-`replica.rebuilt` repeats on each. Nothing in the set ends this. The
+log decided. It is not rebuilt in place, since its next tick would diverge
+it again. A set whose engines all
+diverged that way stays dark: no engine commits a tick. It takes the loss
+of the last sound engine without a completed departure, such as a crash
+while the others wait for their resync. Each logs `replica.diverged` with
+a null `unit`, and `MfdkReplicaDiverged` fires. Nothing in the set ends
+this. The
 operator does, by one of:
 
 - restarting the container of one engine: it replays its log on the

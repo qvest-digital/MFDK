@@ -546,8 +546,8 @@ impl Silence {
         self.departing = true;
     }
 
-    /// Whether this engine is diverged beside a donor that commits on its
-    /// key ([`Contact::committing_donor`](crate::contact::Contact::committing_donor)),
+    /// Whether this engine is diverged beside a donor that commits
+    /// ([`Contact::committing_donor`](crate::contact::Contact::committing_donor)),
     /// read every period: while it is, it hands over whenever it leads, as
     /// a departing voter does, since it commits nothing and takes no
     /// resync while it leads.

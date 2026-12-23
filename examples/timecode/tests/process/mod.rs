@@ -778,7 +778,7 @@ fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
     let rejoin = "mfdk: exit 75: rejoin: rule 5: its vote's floor lapsed\n";
     assert!(!past_budget(Some(75), rejoin, false, true));
     assert!(past_budget(Some(75), rejoin, true, false));
-    let resync = "mfdk: exit 75: rejoin: diverged: a donor commits on its key\n";
+    let resync = "mfdk: exit 75: rejoin: diverged: a donor commits\n";
     assert!(!past_budget(Some(75), resync, true, false));
     assert!(past_budget(Some(75), resync, false, true));
     let budget = "mfdk: exit 1: tick 9 beyond the catch-up budget\n";

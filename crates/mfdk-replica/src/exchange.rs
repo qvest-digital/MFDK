@@ -545,7 +545,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         if contact.rebuild(now) {
             mfdk_obs::log::log(
                 mfdk_obs::log::events::REPLICA_REBUILT,
-                "rebuilt in place: no donor commits on its key",
+                "rebuilt in place: no donor commits",
                 serde_json::json!({}),
             );
         }

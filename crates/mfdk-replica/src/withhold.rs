@@ -285,6 +285,7 @@ pub fn for_key_alone(contact: &Contact, c: &Computed, branch: Branch, now: u64) 
 /// goes to the reports, and the entries held in time up to its start,
 /// applied by then, leave the contact core.
 pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
+    contact.set_contradicted(c.diverged);
     if c.diverged {
         contact.diverge();
     }
@@ -1620,62 +1621,27 @@ mod tests {
         }
     }
 
-    /// Three voters under a naming of key 1, the third of key 2 and at the
-    /// roll's target revision: the leader names it at `now`, and every
-    /// voter follows that naming. Returns the voters, the naming's apply
-    /// point and `now`.
+    /// Three voters under a naming of key 1, the third of key 2, which a
+    /// second naming in every log at `now` puts in force. Returns the
+    /// voters, that naming's apply point and `now`.
     fn handed_over() -> (std::vec::Vec<Contact>, u64, u64) {
-        use mfdk_time::{Harness, Rate};
-
-        use crate::baseline::Splice;
-        use crate::leader::Leader;
-        use crate::stamp::Lead;
         use crate::store::Change;
-        let rate = Rate::new(50, 1).unwrap();
         let mut cs = mesh();
-        for (i, c) in cs.iter_mut().enumerate() {
-            let (key, revision) = if i == 2 { (2, 12) } else { (1, 11) };
+        for (c, key) in cs.iter_mut().zip([1, 1, 2]) {
             c.set_identity([key; 32], Default::default(), [0; 32]);
-            c.set_revision(revision);
             c.set_built(true, false);
             c.set_ready(true);
             c.follow(Change::Committed(&naming(&[1], 1, 40 * MS, 1)), 0);
         }
-        for t in (0..TICK.due).step_by(PERIOD as usize) {
-            round(&mut cs, t, &[]);
-        }
-        let video = Splice {
-            output: 0,
-            rate,
-            ticks: 1,
-        };
-        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS), Default::default());
-        let now = 50 * MS;
-        for t in (TICK.due..=now).step_by(PERIOD as usize) {
+        let (now, at) = (50 * MS, 100 * MS);
+        for t in (0..=now).step_by(PERIOD as usize) {
             for c in &mut cs {
-                c.set_processed(Some(t), None);
+                c.set_processed((t >= TICK.due).then_some(t), None);
             }
             round(&mut cs, t, &[]);
         }
-        let entry = leader.name(&Harness, &mut cs[0], &[video], Some(12), now);
-        let entry = entry.expect("a naming of the new key");
-        let crate::entry::Body::Baseline {
-            order,
-            key,
-            apply_ns,
-            ..
-        } = &entry.body
-        else {
-            panic!("{entry:?}");
-        };
-        assert_eq!((&order[..], *key), (&[3][..], [2; 32]));
-        let at = *apply_ns;
-        let raft = openraft::Entry {
-            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 2),
-            payload: openraft::EntryPayload::Normal(entry.encode().unwrap()),
-        };
         for c in &mut cs {
-            c.follow(Change::Committed(&raft), now);
+            c.follow(Change::Committed(&naming(&[3], 2, at, 2)), now);
         }
         (cs, at, now)
     }
@@ -1690,10 +1656,9 @@ mod tests {
         decide_at
     }
 
-    // A roll that changes the key but no version: the leader names the
-    // ready replica of the new key at the roll's target revision, and every
-    // tick is committed by one key, the old one up to the switch point and
-    // the new one from it.
+    // A roll that changes the key but no version: after a naming of the new
+    // key every tick is committed by one key, the old one up to the switch
+    // point and the new one from it.
     #[test]
     fn an_equal_versions_roll_hands_over_with_no_tick_withheld() {
         let (mut cs, at, now) = handed_over();

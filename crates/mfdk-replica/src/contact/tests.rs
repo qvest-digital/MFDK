@@ -167,42 +167,33 @@ fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
     assert_eq!(cs[2].withdrawn(), None, "3 resumed");
 }
 
-// A roll replaces the engines one step at a time, and between two
-// steps the replaced ones report the new revision: the leader commits
-// no resync then, so a step does not land beside one. An engine that
-// reports no revision passes, and the witness, of another
-// StatefulSet, is left out.
+// Amid a roll to another key: 1 commits the key in force, 3 withholds for
+// its key alone, and 2, of 3's key, diverged and has no committer of its
+// own key. Its resync passes all the same, since it joins again on the
+// leader's snapshot, which holds no key's state apart. An engine that is
+// down holds it.
 #[test]
-fn a_resync_waits_for_the_engines_to_roll() {
+fn a_resync_passes_while_the_engines_run_two_keys() {
     let mut cs = mesh(3);
     super::departures::built(&mut cs);
-    cs[0].set_revision(1);
-    cs[1].set_revision(1);
+    let versions = crate::report::Versions::default();
+    for (n, c) in cs.iter_mut().enumerate() {
+        c.set_revision(u64::from(n > 0));
+        c.follow(Change::Committed(&naming(&[1], 0, 0, 1)), 0);
+        if n > 0 {
+            c.set_identity([1; 32], versions, [0; 32]);
+        }
+    }
     rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[2].version_mismatch(20 * MS) && !cs[0].version_mismatch(20 * MS));
     cs[1].diverge();
     rounds(&mut cs, 22 * MS, 40 * MS, &[]);
     assert!(cs[1].ask_resync(40 * MS));
     rounds(&mut cs, 42 * MS, 60 * MS, &[]);
-    let resync = [(2, Class::Resync)];
-    assert_eq!(cs[0].grant(60 * MS, &[]), resync, "3 reports none");
-    cs[2].set_revision(2);
+    assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+    cs[2].set_built(false, false);
     rounds(&mut cs, 62 * MS, 80 * MS, &[]);
-    assert_eq!(cs[0].grant(80 * MS, &[]), [], "the engines roll");
-    cs[0].set_revision(2);
-    cs[1].set_revision(2);
-    rounds(&mut cs, 82 * MS, 100 * MS, &[]);
-    assert_eq!(cs[0].grant(100 * MS, &[]), resync, "the roll is done");
-    let mut w = Contact::new(3, Role::Witness, T);
-    w.set_config(config(&[&[1, 2, 3]]), &[]);
-    w.set_revision(3);
-    w.set_process(1);
-    cs[2] = w;
-    rounds(&mut cs, 102 * MS, 120 * MS, &[]);
-    assert_eq!(
-        cs[0].grant(120 * MS, &[]),
-        resync,
-        "the witness is left out"
-    );
+    assert_eq!(cs[0].grant(80 * MS, &[]), [], "3 fills");
 }
 
 // 1 and 2 are withdrawn while 3, whose input differs, still commits,
@@ -318,6 +309,9 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     assert!(!cs[0].rebuild(40 * MS), "once");
     cs[1].depart(Some(Class::Resync), true);
     assert!(!cs[1].rebuild(40 * MS), "it leaves");
+    cs[2].set_contradicted(true);
+    assert!(!cs[2].rebuild(40 * MS), "its timeline contradicts the log");
+    cs[2].set_contradicted(false);
     assert!(cs[2].rebuild(40 * MS));
 }
 
@@ -1049,7 +1043,7 @@ fn a_change_of_timing_is_held_by_the_earlier_of_its_deadlines() {
 
 /// The committed entry at `index` that decides the entry at `of`, with no
 /// verdict: one that carries no command stands.
-fn decided(index: u64, of: u64) -> openraft::Entry<crate::TypeConfig> {
+pub(super) fn decided(index: u64, of: u64) -> openraft::Entry<crate::TypeConfig> {
     use crate::entry::{Body, Entry};
     let entry = Entry {
         e_ns: 0,
