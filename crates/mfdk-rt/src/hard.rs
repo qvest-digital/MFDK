@@ -235,7 +235,7 @@ fn compute<P, M: IndexMath>(
         lane.unprepared = None;
         return Ok(true);
     }
-    let digest = lane.digest();
+    let digest = lane.digest(tick);
     let replicated = lane.schedule.profile() == Profile::Replicated;
     lane.pending.push_back(Pending {
         tick,

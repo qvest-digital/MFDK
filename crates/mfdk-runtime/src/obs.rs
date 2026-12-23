@@ -840,8 +840,14 @@ impl Obs {
                 self.raise_refused.inc();
                 self.raise_capped.set(1.0);
             }
-            Report::Gap { .. } | Report::Margin { .. } => {}
+            Report::Gap { .. } | Report::Margin { .. } | Report::Read { .. } => {}
         }
+    }
+
+    /// Whether an input is filled or refused at the tick reported last.
+    pub fn input_filled(&self) -> bool {
+        let state = |i: &Input| matches!(i.state.get(), Some("filled" | "refused"));
+        self.inputs.iter().any(state)
     }
 
     /// A set-up report: each step's outcome, the worst over the threads
@@ -1541,7 +1547,11 @@ mod tests {
         // its report.
         let tick = |tick, fails: bool| {
             if fails {
-                o.report(&Report::WriteFailed { output: 1, tick });
+                o.report(&Report::WriteFailed {
+                    output: 1,
+                    tick,
+                    status: 1,
+                });
             }
             o.committed(end(tick), 0);
             o.report(&Report::Tick {
@@ -1861,7 +1871,11 @@ mod tests {
         o.report(&tick(Fate::Withheld(Reason::Halted)));
         o.report(&tick(Fate::Filled(Reason::Late)));
         o.report(&Report::Reopen { input: 0 });
-        o.report(&Report::WriteFailed { output: 0, tick: 3 });
+        o.report(&Report::WriteFailed {
+            output: 0,
+            tick: 3,
+            status: 1,
+        });
         let text = o.registry.render();
         let v = |s: &str| value(&text, s);
         assert_eq!(v("mfdk_tick_total{output=\"out\"}"), 4.0);

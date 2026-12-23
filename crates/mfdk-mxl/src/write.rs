@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, fence};
 
 use mxl_sys::{
-    MXL_GRAIN_FLAG_INVALID, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo,
-    mxlMutableWrappedMultiBufferSlice,
+    MXL_ERR_INVALID_ARG, MXL_ERR_UNKNOWN, MXL_GRAIN_FLAG_INVALID, mxlFlowConfigInfo, mxlFlowWriter,
+    mxlGrainInfo, mxlMutableWrappedMultiBufferSlice, mxlStatus,
 };
 
 use mfdk_describe::ext::{Staging, StagingAlloc};
@@ -39,6 +39,18 @@ pub enum WriteError {
         end: u64,
     },
     Mxl(Error),
+}
+
+impl WriteError {
+    /// The libmxl status of the failure: `MXL_ERR_INVALID_ARG` for an index
+    /// or a range libmxl was not called with.
+    pub fn status(&self) -> mxlStatus {
+        match self {
+            WriteError::Mxl(Error::Mxl { status, .. }) => *status,
+            WriteError::Mxl(_) => MXL_ERR_UNKNOWN,
+            WriteError::Overlap { .. } | WriteError::BadRange { .. } => MXL_ERR_INVALID_ARG,
+        }
+    }
 }
 
 impl From<Error> for WriteError {

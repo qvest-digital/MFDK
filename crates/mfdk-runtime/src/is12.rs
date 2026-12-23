@@ -1,4 +1,5 @@
-//! The IS-12 device model's link to the replica's command log.
+//! The IS-12 device model's link to the replica's command log and to the
+//! monitors of its ports.
 
 use std::sync::Arc;
 
@@ -6,17 +7,21 @@ use mfdk_nmos::device::{Device, Id, MAX_CHARACTERS, Values, Write};
 use mfdk_replica::entry::Is12;
 use mfdk_replica::observe::VALUE_BYTES;
 
+use crate::monitor::Monitors;
+
 // What the model lets a string hold always fits the log: a character
 // takes at most the 6 bytes of a `\u` escape in JSON, and two quotes.
 const _: () = assert!(6 * MAX_CHARACTERS + 2 <= VALUE_BYTES);
 
 /// The IS-12 model's link to its replica: the values the log holds and
-/// the writes it takes there, with the command API served. The log names
-/// an object by its role path, the model by its oid.
+/// the writes it takes there, with the command API served, and what the
+/// monitors judge. The log names an object by its role path, the model by
+/// its oid.
 pub struct Link {
     pub device: Arc<Device>,
     pub commands: crate::replica::Live,
     pub submit: Option<crate::replica::api::Is12Submit>,
+    pub monitors: Arc<Monitors>,
 }
 
 impl Link {
@@ -37,12 +42,20 @@ impl Link {
 impl mfdk_nmos::device::Link for Link {
     /// A value of an object this build does not declare is left out.
     fn values(&self) -> Values {
-        let held = self.commands.get().observed().properties.clone();
+        let commands = self.commands.get();
+        let judged = self.monitors.values(&self.device, commands.observed());
+        let held = commands.observed().properties.clone();
+        drop(commands);
         let parsed = held.into_iter().map(|((path, level, index), v)| {
             let oid = self.device.oid(&path)?;
             Some(((oid, level, index), serde_json::from_str(&v).ok()?))
         });
-        parsed.flatten().collect()
+        parsed.flatten().chain(judged).collect()
+    }
+
+    fn counters(&self, oid: u32, method: u16) -> Vec<serde_json::Value> {
+        let commands = self.commands.get();
+        (self.monitors).counters(&self.path(oid), method, commands.observed())
     }
 
     fn submit(&self, w: Write) -> Result<(), String> {
@@ -153,6 +166,7 @@ mod tests {
             device: device(&["cam-b"]),
             commands: crate::replica::Live::new(c),
             submit: Some(submit),
+            monitors: Arc::default(),
         };
         assert_eq!(link.values(), [((5, 1, 6), json!("cam 1"))].into());
         link.device = device(&["cam-a"]);
@@ -203,6 +217,7 @@ mod tests {
                 device: Arc::new(device),
                 commands: crate::replica::Live::new(c),
                 submit: None,
+                monitors: Arc::default(),
             };
             link.refused(4, Some((1, 5)), 405);
             link.refused(99, None, 404);

@@ -79,6 +79,7 @@ Each check refuses the start with exit 78 and names its cause:
 | `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1 |
 | `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by an integer check, so nothing rounds |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
+| libmxl-monitoring | the engine serves [IS-12](nmos.md#status-monitors) and the library does not load, or lacks a function or the snapshot layout MFDK is built for |
 | the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
 
 The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,

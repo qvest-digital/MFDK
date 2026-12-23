@@ -216,8 +216,9 @@ fn guard<M: IndexMath + Copy>(
                 // SAFETY: this thread holds the output's token for k.
                 let w = unsafe { output.writing() };
                 let fill = singleton.then_some((output.fill, output.events));
-                if w.withhold(k, range, fill).is_err() {
-                    output.failed.store(k, Ordering::Relaxed);
+                if let Err(e) = w.withhold(k, range, fill) {
+                    output.failed_status.store(e.status(), Ordering::Relaxed);
+                    output.failed.store(k, Ordering::Release);
                 }
                 if w.foreign_found() {
                     output.foreign.store(k, Ordering::Relaxed);
@@ -315,8 +316,12 @@ fn commit<M: IndexMath + Copy>(
             let shown = fence.as_deref_mut().map(|f| f as &mut dyn Fence);
             lane::show_withheld(shown, i, output, w, k, &verdict);
             // On the ring of the tick's own report, ahead of it.
-            if lane::write(output, w, k, range.clone(), &verdict, singleton).is_err() {
-                commits.report(Report::WriteFailed { output: i, tick: k });
+            if let Err(e) = lane::write(output, w, k, range.clone(), &verdict, singleton) {
+                commits.report(Report::WriteFailed {
+                    output: i,
+                    tick: k,
+                    status: e.status(),
+                });
             }
             if w.foreign_found() {
                 output.foreign.store(k, Ordering::Relaxed);
@@ -526,7 +531,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         let result = match result {
             Ok(outcome) => {
                 pending.outcome = outcome;
-                pending.digest = lane.digest();
+                pending.digest = lane.digest(tick);
                 Ok(())
             }
             Err(_) => {
@@ -602,10 +607,11 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         // SAFETY: the step holds the output's token for the tick.
         let w = unsafe { output.writing() };
         let fill = singleton.then_some((output.fill, output.events));
-        if w.withhold(self.tick, range, fill).is_err() {
+        if let Err(e) = w.withhold(self.tick, range, fill) {
             lane.report(Report::WriteFailed {
                 output: i,
                 tick: self.tick,
+                status: e.status(),
             });
         }
         if w.foreign_found() {
@@ -685,9 +691,14 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         };
         let outputs = Arc::clone(&lane.outputs);
         for (output, o) in outputs.iter().enumerate() {
-            let tick = o.failed.swap(u64::MAX, Ordering::Relaxed);
+            let tick = o.failed.swap(u64::MAX, Ordering::Acquire);
             if tick != u64::MAX {
-                lane.report(Report::WriteFailed { output, tick });
+                let status = o.failed_status.load(Ordering::Relaxed);
+                lane.report(Report::WriteFailed {
+                    output,
+                    tick,
+                    status,
+                });
             }
             let tick = o.foreign.swap(u64::MAX, Ordering::Relaxed);
             if tick != u64::MAX {
@@ -734,8 +745,113 @@ fn withheld<M: IndexMath>(schedule: &Schedule<M>, reason: Reason, fenced: bool) 
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use mfdk_describe::describe::Fill;
+    use mfdk_mxl::domain::Domain;
+    use mfdk_mxl::flow::{Essence, FlowDef, Scan};
+    use mfdk_mxl::member_flow_id;
+    use mfdk_time::{Mxl, Rate};
+
     use super::*;
-    use crate::params::{Margin, feed};
+    use crate::lane::OutputSpec;
+    use crate::params::{Margin, Slot, feed};
+    use crate::schedule::Timing;
+
+    const MS: u64 = 1_000_000;
+
+    /// A clock that stands at an instant past the due time and short of
+    /// the last one.
+    struct Fixed(u64);
+
+    impl Clock for Fixed {
+        fn now(&self) -> u64 {
+            self.0
+        }
+
+        fn sleep(&self, _: u64) {}
+    }
+
+    // The clock thread took the tick on the second output first, so the
+    // step withholds it on the one it holds. The block there is longer than
+    // libmxl writes at once, and the failed write is reported with its
+    // status.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    #[allow(clippy::disallowed_methods, reason = "off RT")]
+    fn a_failed_write_of_a_tick_the_step_withholds_carries_its_status() {
+        let runtime = std::env::var("MFDK_DOMAIN_RUNTIME").unwrap();
+        // SAFETY: the path names libmxl, whose initialisers need nothing
+        // from the caller.
+        let libmxl = unsafe { mxl_sys::Libmxl::new(format!("{runtime}/lib/libmxl.so.1")) }.unwrap();
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let domain = Domain::open(&libmxl, dir.path()).unwrap();
+        let math = Mxl::new(&libmxl);
+        let audio = Rate::new(48000, 1).unwrap();
+        let timing = Timing {
+            margin: 10 * MS,
+            hold: 10 * MS,
+            window: 8 * MS,
+            compute: 2 * MS,
+            jitter: 0,
+        };
+        let profile = Profile::Singleton;
+        let schedule = Schedule::new(math, audio, 48000, 1, true, profile, timing).unwrap();
+        let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+        let times = schedule.times(first).unwrap();
+        let (mut feeder, taker) = feed::<u8>();
+        let slot = Slot {
+            from: first,
+            params: Some(Box::new(1)),
+        };
+        assert!(feeder.push(slot, times.start, times.start).is_ok());
+        feeder.cover(u64::MAX);
+        let output = |name: &str, rate, essence| OutputSpec {
+            name: name.into(),
+            def: FlowDef {
+                id: member_flow_id("6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b", name.len() as u32),
+                label: "test".into(),
+                group_hint: format!("test:{name}"),
+                lateness: None,
+                its_shift: Vec::new(),
+                rate,
+                essence,
+            },
+            fill: Fill::None,
+            constant: vec![],
+            events: None,
+        };
+        let picture = Essence::Video {
+            media_type: "video/v210".into(),
+            width: 64,
+            height: 4,
+            scan: Scan::Progressive,
+            colorspace: "BT709".into(),
+            transfer: "SDR".into(),
+        };
+        let outputs = vec![
+            output("sound", audio, Essence::Audio { channels: 1 }),
+            output("picture", Rate::new(50, 1).unwrap(), picture),
+        ];
+        let (mut lane, mut reports, _opener) =
+            Lane::new(&domain, schedule, 1, first, taker, vec![], outputs, None).unwrap();
+        assert!(lane.begins(first));
+        assert!(lane.outputs[1].token.claim(first, Holder::Clock));
+        let (clock, stop) = (Fixed(times.earliest), AtomicBool::new(false));
+        let mut puller = Puller {
+            lane: &mut lane,
+            clock: &clock,
+            stop: &stop,
+            fault: None,
+            enter: None,
+        };
+        let mut tick = puller.next_tick().unwrap();
+        tick.run(|_, _| Outcome::Write).unwrap();
+        let failed = Report::WriteFailed {
+            output: 0,
+            tick: first,
+            status: mxl_sys::MXL_ERR_INVALID_ARG,
+        };
+        assert_eq!(reports.pop(), Some(failed));
+    }
 
     // An input that opened raised a singleton's margin past the one its
     // log holds from tick 3: timed at the log's, the clock thread would

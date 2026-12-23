@@ -51,7 +51,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
@@ -66,6 +66,7 @@ use mfdk_mxl::flow::{
 use mfdk_mxl::read::{Failure, Reader, SampleView, input_range};
 use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
+use mxl_sys::mxlStatus;
 
 use crate::clock::{ClockSteps, Watch};
 use crate::params::{Change, Enabled, Flow, Route, Taker};
@@ -77,7 +78,8 @@ use crate::token::Token;
 /// How often a tick waiting for its fence or its params polls them.
 pub const POLL_NS: u64 = 500_000;
 
-/// The reports a lane keeps for the control side before it drops one.
+/// The reports a lane keeps for the control side, per input and for its
+/// outputs, before it drops one.
 pub const REPORTS: usize = 1024;
 
 /// The readers an input holds opened ahead.
@@ -150,8 +152,24 @@ pub enum Report {
     /// settled from `tick` on still report a fate, `Committed` included,
     /// though the output wrote none of them.
     Foreign { output: usize, tick: u64 },
-    /// A write of output `output` failed.
-    WriteFailed { output: usize, tick: u64 },
+    /// A write of output `output` failed with `status`.
+    WriteFailed {
+        output: usize,
+        tick: u64,
+        status: mxlStatus,
+    },
+    /// What tick `tick` found of input `input` at its indices `from..to`
+    /// of `rate`. Every computed tick reports each input once, ahead of
+    /// the tick's own report; one computed after it was withheld, and one
+    /// not computed, reports none.
+    Read {
+        input: usize,
+        tick: u64,
+        from: u64,
+        to: u64,
+        rate: Rate,
+        found: Found,
+    },
     /// Input `input` reads a flow the opener opened again.
     Reopen { input: usize },
     /// A singleton's margin rose to `margin` ns for input `input`, opened
@@ -161,6 +179,24 @@ pub enum Report {
     /// floor plus the raise allowance: the margin rose only to there, and
     /// the input fills while late (`margin_ceiling`).
     MarginCeiling { input: usize, margin: u64 },
+}
+
+/// What a tick found of an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// The indices, read whole.
+    Good,
+    /// Not the indices: [`Failure::Late`] where the head had not reached
+    /// them, [`Failure::Malformed`] also for an event grain whose envelope
+    /// does not read.
+    Failed(Failure),
+    /// No flow: none is routed to the input, or none is open.
+    NoFlow,
+    /// The indices, of a flow the set refused, or that is not known here
+    /// to be the one the set committed.
+    Refused,
+    /// The indices, which were not read as the set took the input down.
+    Unread,
 }
 
 /// Why a lane stopped.
@@ -439,7 +475,9 @@ pub(crate) struct Input<'d, 'l> {
     /// The inode of the reader's flow data file, which the opener compares.
     inode: u64,
     range: Range<u64>,
-    arrived: bool,
+    arrived: Result<(), Failure>,
+    /// What the tick found of the input, once `got` is read.
+    found: Cell<Found>,
     got: Cell<Got>,
     /// The view of an audio read, valid for the tick.
     samples: UnsafeCell<Option<SampleView<'static>>>,
@@ -504,7 +542,8 @@ impl<'d, 'l> Input<'d, 'l> {
             reader: None,
             inode: 0,
             range: 0..0,
-            arrived: false,
+            arrived: Err(Failure::Late),
+            found: Cell::new(Found::NoFlow),
             got: Cell::new(Got::Unread),
             samples: UnsafeCell::new(None),
             held: UnsafeCell::new(held),
@@ -611,8 +650,10 @@ impl<'d, 'l> Input<'d, 'l> {
         if !matches!(self.got.get(), Got::Unread) {
             return self.got.get();
         }
-        let got = match (&self.reader, self.arrived) {
-            _ if self.flow.apart(self.own, self.state, self.spec.fill) => Got::Alien,
+        let apart = self.flow.apart(self.own, self.state, self.spec.fill);
+        let mut failed = None;
+        let got = match (&self.reader, self.arrived.is_ok()) {
+            _ if apart => Got::Alien,
             _ if self.state != InputState::Live => Got::Committed,
             (None, _) => Got::Failed,
             (Some(_), false) => Got::Failed,
@@ -631,7 +672,10 @@ impl<'d, 'l> Input<'d, 'l> {
                         };
                         Got::Samples
                     }
-                    Err(_) => Got::Failed,
+                    Err(e) => {
+                        failed = Some(e);
+                        Got::Failed
+                    }
                 }
             }
             (Some(reader), true) => match reader.grain(self.range.start) {
@@ -640,7 +684,14 @@ impl<'d, 'l> Input<'d, 'l> {
                 Ok(view) => {
                     let bytes: &'static [u8] = unsafe { std::mem::transmute(view.payload) };
                     let got = if self.spec.events {
-                        Envelope::read(bytes).map_or(Got::Failed, Got::Events)
+                        match Envelope::read(bytes) {
+                            Ok(envelope) => Got::Events(envelope),
+                            Err(_) => {
+                                let size = bytes.len() as u32;
+                                failed = Some(Failure::Malformed { size });
+                                Got::Failed
+                            }
+                        }
                     } else {
                         Got::Grain(bytes)
                     };
@@ -649,9 +700,19 @@ impl<'d, 'l> Input<'d, 'l> {
                     }
                     got
                 }
-                Err(_) => Got::Failed,
+                Err(e) => {
+                    failed = Some(e);
+                    Got::Failed
+                }
             },
         };
+        self.found.set(found(
+            self.reader.is_some(),
+            self.arrived,
+            apart,
+            self.state,
+            failed,
+        ));
         // A black fill with no grain to render hands over other bytes than
         // the replicas that render one.
         let got = match got {
@@ -822,7 +883,11 @@ impl<'d, 'l> Input<'d, 'l> {
             self.range.end
         };
         let head = self.reader.as_ref().map(|r| r.head());
-        self.arrived = matches!(head, Some(Ok(h)) if h != u64::MAX && h >= need);
+        self.arrived = match head {
+            Some(Ok(h)) if h != u64::MAX && h >= need => Ok(()),
+            Some(Err(e)) => Err(e),
+            _ => Err(Failure::Late),
+        };
         head
     }
 
@@ -858,6 +923,27 @@ fn take_changes<'d, 'l, P>(
         for spent in spent.into_iter().flatten() {
             links.hand_back(spent);
         }
+    }
+}
+
+/// What a tick found of an input `open` on a flow whose head reached the
+/// tick's indices or, in `arrived`, why not: a flow `apart` from the set's
+/// or that the set refused is refused, one of an input the set took down is
+/// not read, and else its read failed with `failed` or was good.
+fn found(
+    open: bool,
+    arrived: Result<(), Failure>,
+    apart: bool,
+    state: InputState,
+    failed: Option<Failure>,
+) -> Found {
+    match (arrived, state) {
+        _ if !open => Found::NoFlow,
+        (Err(e), _) => Found::Failed(e),
+        _ if apart => Found::Refused,
+        (_, InputState::Absent) => Found::Refused,
+        (_, InputState::Filled(_) | InputState::Unbooked) => Found::Unread,
+        (_, InputState::Live) => failed.map_or(Found::Good, Found::Failed),
     }
 }
 
@@ -1074,6 +1160,8 @@ pub(crate) struct Output<'d, 'l> {
     /// lane with a video or data output, or `u64::MAX`; the step reports
     /// it.
     pub(crate) failed: AtomicU64,
+    /// The status of that failure, stored before `failed`.
+    pub(crate) failed_status: AtomicU32,
     /// The tick at which the pull host's clock thread found another
     /// writer, or `u64::MAX`; the step reports it.
     pub(crate) foreign: AtomicU64,
@@ -1704,7 +1792,7 @@ impl crate::replay::History for Replayed<'_, '_, '_, '_> {
             Some(reader) if i.spec.format == Format::Audio => reader.samples(range).map(drop),
             Some(reader) => reader.grain(range.start).map(drop),
         };
-        i.arrived = read.is_ok();
+        i.arrived = read;
         read
     }
 
@@ -1950,7 +2038,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             lane_outputs.push(output);
             scratch.push(slots);
         }
-        let (reports, ring_rx) = ring(REPORTS);
+        let (reports, ring_rx) = ring(REPORTS * (1 + lanes_inputs.len()));
         let (clock_reports, clock_rx) = ring(REPORTS);
         let (handed, handed_rx) = ring(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -2507,10 +2595,23 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
-    /// The digest of the inputs whose read failed or that repeat a grain
-    /// ([`failed_digest`]).
-    pub(crate) fn digest(&self) -> u64 {
-        failed_digest(&self.inputs)
+    /// The digest of the inputs whose read failed or that repeat a grain at
+    /// computed tick `tick` ([`failed_digest`]); reports what the tick found
+    /// of each input.
+    pub(crate) fn digest(&mut self, tick: u64) -> u64 {
+        let digest = failed_digest(&self.inputs);
+        for i in 0..self.inputs.len() {
+            let input = &self.inputs[i];
+            self.report(Report::Read {
+                input: i,
+                tick,
+                from: input.range.start,
+                to: input.range.end,
+                rate: input.rate(),
+                found: input.found.get(),
+            });
+        }
+        digest
     }
 
     /// What to do with pending tick `p` at `now`, or `None` to wait.
@@ -2548,10 +2649,11 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             let fence = self.fence.as_deref_mut().map(|f| f as &mut dyn Fence);
             show_withheld(fence, i, output, w, p.tick, verdict);
             let result = write(output, w, p.tick, range.clone(), verdict, singleton);
-            if result.is_err() {
+            if let Err(e) = result {
                 self.report(Report::WriteFailed {
                     output: i,
                     tick: p.tick,
+                    status: e.status(),
                 });
             }
             if w.foreign_found() {
@@ -2837,6 +2939,7 @@ fn output<'d, 'l>(
         events: spec.events,
         token: Token::new(first),
         failed: AtomicU64::new(u64::MAX),
+        failed_status: AtomicU32::new(0),
         foreign: AtomicU64::new(u64::MAX),
         flow: spec.def.id,
         blocks,
@@ -3308,6 +3411,49 @@ mod tests {
         input.silence.zeros = vec![0; 16];
         input.silence.bytes.set(16);
         input
+    }
+
+    // Each way an input fails its tick has an outcome of its own, and the
+    // reason why its head fell short outranks the set's view of it: nothing
+    // was there to refuse or to leave unread.
+    #[test]
+    fn a_tick_says_what_it_found_of_an_input() {
+        use InputState::{Absent, Live, Unbooked};
+        let down = InputState::Filled(Fill::Black);
+        let (late, gone) = (Err(Failure::Late), Err(Failure::FlowInvalid));
+        let cases = [
+            ((true, Ok(()), false, Live, None), Found::Good),
+            ((false, late, false, Live, None), Found::NoFlow),
+            ((false, late, true, Absent, None), Found::NoFlow),
+            ((true, late, true, Live, None), Found::Failed(Failure::Late)),
+            (
+                (true, gone, false, down, None),
+                Found::Failed(Failure::FlowInvalid),
+            ),
+            ((true, Ok(()), true, Live, None), Found::Refused),
+            ((true, Ok(()), false, Absent, None), Found::Refused),
+            ((true, Ok(()), false, down, None), Found::Unread),
+            ((true, Ok(()), false, Unbooked, None), Found::Unread),
+        ];
+        for ((open, arrived, apart, state, failed), want) in cases {
+            assert_eq!(found(open, arrived, apart, state, failed), want);
+        }
+        for e in [
+            Failure::HeadBackwards,
+            Failure::TooLate,
+            Failure::Stale { found: 3 },
+            Failure::Invalid,
+            Failure::Partial { valid: 1, total: 2 },
+            Failure::Malformed { size: 7 },
+            Failure::BadRange { start: 2, end: 2 },
+            Failure::Mxl(mxl_sys::MXL_ERR_PERMISSION_DENIED),
+        ] {
+            assert_eq!(found(true, Ok(()), false, Live, Some(e)), Found::Failed(e));
+        }
+        // Without a reader the input itself says so once it is read.
+        let input = committed(Format::Video, false, Fill::None, vec![], |_| Live);
+        input.read();
+        assert_eq!(input.found.get(), Found::NoFlow);
     }
 
     // An input the set took down or refused is not read: its fill is its

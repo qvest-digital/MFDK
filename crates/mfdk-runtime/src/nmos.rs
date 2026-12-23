@@ -158,6 +158,8 @@ pub struct Nmos {
     pub connection: Option<Arc<Connect>>,
     /// The IS-12 device model, with IS-12 on.
     pub device: Option<Arc<mfdk_nmos::device::Device>>,
+    /// The monitors of that model, which the supervisor feeds.
+    pub monitors: Option<Arc<crate::monitor::Monitors>>,
     /// When the process started, TAI ns: the version of a singleton's
     /// documents, which no log entry changes.
     pub started: u64,
@@ -238,6 +240,7 @@ impl Nmos {
                 .map(|href| (href, var("MFDK_AUTH_MODE").as_deref() != Some("off"))),
             connection: None,
             device: None,
+            monitors: None,
             started,
             raise: 0,
             base: Timing {

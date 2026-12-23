@@ -32,8 +32,8 @@ use mfdk_rt::clock::{Clock, ClockSteps};
 use mfdk_rt::fault::{self, Armed, Cause, Id, InCall, Record, Stage};
 use mfdk_rt::host::{Class3, Class3Step};
 use mfdk_rt::lane::{
-    Content, Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report,
-    Reports, Stop,
+    Content, Error, Fate, Fence, Found, Held, InputSpec, Lane, OutputSpec, POLL_NS, REPORTS,
+    Reason, Report, Reports, Stop,
 };
 use mfdk_rt::params::{Change, Feeder, Flow, Margin, Route, Slot, feed};
 use mfdk_rt::replay::{Attempt, End, History, Log};
@@ -41,7 +41,10 @@ use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::setup;
 use mfdk_rt::{donor, handoff, hard, opener, pull, replay};
 use mfdk_time::{IndexMath, Mxl, Rate};
-use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo, mxlInstance};
+use mxl_sys::{
+    Libmxl, MXL_ERR_INVALID_ARG, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo,
+    mxlInstance,
+};
 
 mod common;
 
@@ -3004,8 +3007,8 @@ fn a_pull_clock_thread_times_each_tick_at_the_margin_its_params_carry() {
 
 // A block longer than half its flow's ring is longer than libmxl writes at
 // once, which the lane names: every write of it fails, and each tick's
-// failed write is reported directly ahead of the tick, a tick handed out
-// and never run too.
+// failed write is reported, with its status, directly ahead of the tick, a
+// tick handed out and never run too.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_pull_audio_tick_is_reported_behind_its_failed_writes() {
@@ -3064,7 +3067,10 @@ fn a_pull_audio_tick_is_reported_behind_its_failed_writes() {
             .unwrap();
         assert!(at > 0, "tick {k}: {reports:?}");
         assert!(
-            matches!(reports[at - 1], Report::WriteFailed { output: 0, tick } if tick == k),
+            matches!(
+                reports[at - 1],
+                Report::WriteFailed { output: 0, tick, status: MXL_ERR_INVALID_ARG } if tick == k
+            ),
             "tick {k} ({i}): {reports:?}"
         );
     }
@@ -4127,6 +4133,7 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
     let mut w = domain.grain_writer(&def).unwrap();
     // What each tick wrote, allocated up front.
     let mut seen = Vec::with_capacity(400);
+    let mut reads = vec![];
     let (fates, reopened) = thread::scope(|s| {
         s.spawn(|| opener::run(opener, &stop));
         let feed = s.spawn(|| {
@@ -4162,6 +4169,17 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
             match report {
                 Report::Tick { tick, fate, .. } => fates.push((tick, fate)),
                 Report::Reopen { .. } => reopened += 1,
+                Report::Read {
+                    input: 0,
+                    tick,
+                    from,
+                    to,
+                    rate: read_at,
+                    found,
+                } => {
+                    assert_eq!((from, to, read_at), (tick, tick + 1, rate()));
+                    reads.push((tick, found));
+                }
                 _ => {}
             }
         }
@@ -4169,6 +4187,22 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
     });
     assert!(!writing.load(Ordering::Acquire));
     assert_eq!(reopened, 2, "opened when it appeared and when recreated");
+    // Each computed tick says what it found: nothing while the flow is
+    // gone and the reader still held, the grains again well past the reopen.
+    let found = |ticks: std::ops::Range<u64>| {
+        let of: Vec<_> = (reads.iter().filter(|(t, _)| ticks.contains(t)))
+            .map(|(_, f)| *f)
+            .collect();
+        assert!(!of.is_empty(), "{reads:?}");
+        of
+    };
+    let gone = found(first + 25..first + 90);
+    assert!(
+        gone.iter().all(|f| matches!(f, Found::Failed(_))),
+        "{gone:?}"
+    );
+    let back = found(first + 150..first + 190);
+    assert!(back.contains(&Found::Good), "{back:?}");
     // A test thread is not SCHED_FIFO, so a tick may commit late, or be
     // computed past its last instant and written with the fill. No read
     // of the stopped or recreated input fails.
@@ -5699,6 +5733,39 @@ fn shared_flow(name: &str, audio: bool, pending: Pending) -> [[Option<u8>; 2]; 2
     [soon, last]
 }
 
+// The control side can be away for `REPORTS` ticks and lose no report,
+// however many inputs report beside each tick.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_reports_of_each_input_leave_room_for_as_many_ticks() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "report-room");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let inputs = ["in", "in2"].map(|name| InputSpec {
+        name: name.into(),
+        ..input(Fill::None)
+    });
+    let (inputs, outputs) = (inputs.into(), vec![output(Fill::None)]);
+    let (mut lane, mut reports, _end) =
+        Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None).unwrap();
+    let stop = AtomicBool::new(false);
+    let ticks = REPORTS as u64 - 24;
+    let until = schedule.times(first + ticks).unwrap().due;
+    let clock = Virtual::new(start, |now| stop.store(now >= until, Ordering::Release));
+    hard::run(&mut lane, |_, t, p| copy(t, p), &clock, &stop);
+    let mut settled = 0;
+    while let Some(report) = reports.pop() {
+        settled += u64::from(matches!(report, Report::Tick { .. }));
+    }
+    assert!(settled >= ticks - 1, "{settled} of {ticks}");
+    assert_eq!(reports.dropped(), 0);
+}
+
 // The silence of the first committed flow has the samples of its rate at
 // the tick it applies, on an engine that has a flow open and on one that
 // has none, whose input was polled at the domain's rate.
@@ -5730,7 +5797,7 @@ fn a_silence_takes_its_flows_rate_at_the_tick_it_applies() {
         assert!(feeder.change(change).is_ok());
         feeder.cover(u64::MAX);
         let (inputs, outputs) = (vec![audio_input()], vec![output(Fill::None)]);
-        let (mut lane, _reports, _end) =
+        let (mut lane, mut reports, _end) =
             Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None).unwrap();
         lane.open_inputs(&domain);
         let stop = AtomicBool::new(false);
@@ -5754,5 +5821,65 @@ fn a_silence_takes_its_flows_rate_at_the_tick_it_applies() {
             &stop,
         );
         assert_eq!(samples.get(..2), Some(&[0, 960][..]), "open {open}");
+        // The report names the input's indices at that rate, not the lane's.
+        let read = std::iter::from_fn(|| reports.pop()).find_map(|r| match r {
+            Report::Read {
+                tick,
+                from,
+                to,
+                rate,
+                ..
+            } if tick == first + 1 => Some((to - from, rate)),
+            _ => None,
+        });
+        assert_eq!(read, Some((960, flow.rate)), "open {open}");
     }
+}
+
+// A tick the clock thread withholds of a lane with a video output fails on
+// an audio output whose block is longer than libmxl writes at once. The
+// step reports that write, with its status, ahead of the tick.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_clock_threads_failed_write_carries_its_status() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull-guard-status");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 48000, 1, true, Profile::Singleton, timing()).unwrap();
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let mut picture = output(Fill::None);
+    picture.name = "picture".into();
+    picture.def.id = member_flow_id(INPUT, 0);
+    let outputs = vec![audio_output(), picture];
+    let (mut lane, mut reports, _opener) =
+        Lane::<u8, _>::new(&domain, schedule, 1, first, taker, vec![], outputs, None).unwrap();
+    let stop = AtomicBool::new(false);
+    let tick = pull::run(
+        &mut lane,
+        &math,
+        &stop,
+        || {},
+        |puller| {
+            let tick = puller.next_tick().unwrap();
+            let k = tick.index();
+            // Never run: the clock thread withholds it at its last instant.
+            math.sleep_until(schedule.times(k).unwrap().withhold + 200 * MS);
+            tick.commit();
+            k
+        },
+    );
+    let all: Vec<_> = std::iter::from_fn(|| reports.pop()).collect();
+    let at = |want: fn(&Report) -> bool| all.iter().position(want);
+    let settled = at(|r| matches!(r, Report::Tick { .. })).unwrap();
+    assert!(
+        all[..settled].contains(&Report::WriteFailed {
+            output: 0,
+            tick,
+            status: MXL_ERR_INVALID_ARG
+        }),
+        "{all:?}"
+    );
 }
