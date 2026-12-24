@@ -459,14 +459,19 @@ mod tests {
     const HOLD_END: u64 = 48 * MS;
 
     fn mesh() -> std::vec::Vec<Contact> {
+        mesh_of([Role::Engine; 3])
+    }
+
+    fn mesh_of(roles: [Role; 3]) -> std::vec::Vec<Contact> {
         let mut config = Config::default();
         config
             .sets
             .push(Fixed::from_slice(&[1, 2, 3]).unwrap())
             .unwrap();
-        (1..=3)
-            .map(|me| {
-                let mut c = Contact::new(me, Role::Engine, T);
+        (1..)
+            .zip(roles)
+            .map(|(me, role)| {
+                let mut c = Contact::new(me, role, T);
                 c.set_config(config.clone(), &[]);
                 c.long_verified();
                 c
@@ -2574,28 +2579,39 @@ mod tests {
         }
     }
 
-    // Engine 3 withheld a tick. A peer that decided it under the same digest
-    // shows its state is the set's. With no word on it by the time the tick
-    // leaves the reports, a peer may have committed it from other reads.
+    // Engine 3 withheld a tick. A peer that committed it under the same digest
+    // shows its state is the set's, and so do all others together where each
+    // withheld it. Without the word of one by the time the tick leaves the
+    // reports, that one may have committed it from other reads.
     #[test]
-    fn a_withheld_tick_no_peer_told_of_puts_the_state_in_doubt() {
+    fn a_withheld_tick_a_peer_did_not_tell_of_puts_the_state_in_doubt() {
         let until = hold_cap(&T, TICK.due, 0);
-        for (status, doubt) in [
-            (Some(Kind::Committed), false),
-            (Some(Kind::Withheld), false),
-            (Some(Kind::Held), true),
-            (None, true),
+        let (committed, withheld) = (Some(Kind::Committed), Some(Kind::Withheld));
+        for (first, second, witness, doubt) in [
+            (committed, None, false, false),
+            (withheld, withheld, false, false),
+            (withheld, None, true, false),
+            (withheld, None, false, true),
+            (withheld, Some(Kind::Held), false, true),
+            (None, None, false, true),
         ] {
-            let mut cs = in_contact();
+            let other = if witness { Role::Witness } else { Role::Engine };
+            let mut cs = mesh_of([Role::Engine, other, Role::Engine]);
+            for now in (0..TICK.due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
             cs[2].set_status(&TICK, Kind::Withheld, 0, 0, Ids::new(), until);
             cs[2].withdraw(TICK.start);
-            if let Some(kind) = status {
-                cs[0].set_status(&TICK, kind, 0, 0, Ids::new(), until);
+            for (i, kind) in [first, second].into_iter().enumerate() {
+                if let Some(kind) = kind {
+                    cs[i].set_status(&TICK, kind, 0, 0, Ids::new(), until);
+                }
             }
             round(&mut cs, until, &[]);
-            assert_eq!(cs[2].apart(), 0, "{status:?}: still in the reports");
+            let case = format!("{first:?} {second:?} {witness}");
+            assert_eq!(cs[2].apart(), 0, "{case}: still in the reports");
             round(&mut cs, until + PERIOD, &[]);
-            assert_eq!(cs[2].apart() != 0, doubt, "{status:?}");
+            assert_eq!(cs[2].apart() != 0, doubt, "{case}");
         }
     }
 

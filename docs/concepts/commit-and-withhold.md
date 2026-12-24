@@ -95,8 +95,9 @@ stateDiagram-v2
 A class-3 engine that withheld a bad tick counts its state as in doubt
 (`Contact::missed`). So does one that withheld a tick for any other cause,
 such as lateness, once a report shows it committed under another digest,
-or once the tick left the reports and no peer told how it decided it: an
-engine that was cut off cannot know what the others committed meanwhile.
+or once the tick left the reports and neither a peer told that it
+committed it alike nor every other engine that it withheld it: an engine
+that was cut off cannot know what the others committed meanwhile.
 So does one that took a state from a donor and has not compared a unit yet.
 Until it resumes, it holds its ticks under a digest no peer has
 (`Contact::apart`), so no peer's commit is evidence for its own, nor its
