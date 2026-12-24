@@ -116,7 +116,7 @@ pub struct Candidate {
     /// whose state is in doubt commits by its rank.
     pub on_air: bool,
     /// The leader holds it silent, and a voter the leader hears relays that
-    /// it commits a component that carries state.
+    /// it commits a component that carries state and keeps up.
     pub unheard: bool,
     pub key: Option<[u8; 32]>,
     pub versions: Option<Versions>,

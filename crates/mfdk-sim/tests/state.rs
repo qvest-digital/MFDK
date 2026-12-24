@@ -1,7 +1,7 @@
 //! A function that keeps state from its input, under the rule in force:
 //! what the simulation reports of a read that failed on one engine.
 
-use mfdk_sim::{Case, Class3, Cut, Input, MS, Rng, run};
+use mfdk_sim::{Case, Class3, Cut, Input, MS, Outcome, Part, Rng, Stall, run};
 use mfdk_time::Rate;
 
 /// Three engines at 50 fps, or at 1 ms audio of `block` samples, any two
@@ -173,11 +173,19 @@ fn declared(mut case: Case) -> Case {
     case
 }
 
+/// How long the output may be silent, in ms: until a naming. An engine whose
+/// memory every engine it hears holds in doubt with it resets that first, and
+/// only a naming newer than the reset puts it on air: the leader stamps that
+/// one once the first is known lost, 1 s on.
+fn silence(o: &Outcome) -> u64 {
+    if o.resets.is_empty() { 500 } else { 1_500 }
+}
+
 // Two engines and a witness: the link between the engines is lost for good,
 // then a read fails on the leader, and in some runs one on the other engine
 // later. While that one commits, which the leader hears from the witness
 // alone, the leader stays out and names nobody. Once both withdrew, a naming
-// brings one back within half a second, none from before being in flight.
+// brings one back, none from before being in flight.
 #[test]
 fn two_engines_that_lost_their_link_commit_one_content_and_go_on() {
     for seed in 0..8 {
@@ -199,8 +207,39 @@ fn two_engines_that_lost_their_link_commit_one_content_and_go_on() {
                 let o = run(&case);
                 let what = format!("seed {seed}, {block:?}, second {second:?}");
                 assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
-                assert!(o.gap_ms < 500, "{what}: silent for {} ms", o.gap_ms);
+                assert!(o.gap_ms < silence(&o), "{what}: silent for {} ms", o.gap_ms);
             }
+        }
+    }
+}
+
+// The same cut, and the engine on air stops processing while its reports go
+// on. The leader does not wait for it, and commits again itself.
+#[test]
+fn an_engine_that_hangs_behind_a_lost_link_does_not_keep_the_other_out() {
+    for seed in 0..8 {
+        for (block, tau) in OUTPUTS {
+            let mut case = declared(stateful(seed, block, &[(0, 800 / tau)]));
+            case.witness = true;
+            case.run_ms = 3_000;
+            case.cuts = [(0, 1), (1, 0)]
+                .map(|(from, to)| Cut {
+                    from,
+                    to,
+                    at_ms: 700,
+                    len: 10_000 * MS,
+                })
+                .to_vec();
+            case.stalls = vec![Stall {
+                voter: 1,
+                part: Part::Read,
+                at_ms: 1_200,
+                len: 10_000 * MS,
+            }];
+            let o = run(&case);
+            let what = format!("seed {seed}, {block:?}");
+            assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+            assert!(o.gap_ms < silence(&o), "{what}: silent for {} ms", o.gap_ms);
         }
     }
 }

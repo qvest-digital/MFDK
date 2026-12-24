@@ -169,10 +169,12 @@ flowchart LR
 ```
 
 The withdrawn engine then stays out until the link is back, or until the
-other one withdraws or stops and a naming follows. No relayed word holds
-nothing back: with the witness late or restarted, the leader names as
-before. For the engine named first a relayed `processed` counts as far
-behind the tick as a direct one.
+other one withdraws or stops and a naming follows. Only a word that came
+holds a naming back: without one the leader names as if nobody commits.
+No second engine goes on air by that. While the witness is stopped neither
+engine passes the fence, and while its reports do not reach the leader the
+leader does not. For the engine named first a relayed `processed` counts as
+far behind the tick as a direct one.
 
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.
@@ -404,7 +406,8 @@ first:     none named yet: a committing replica that reports a key,
            other candidate, on base or not
 held back: for a class-3 function, one of the same key that would put
            first an engine that does not commit, while a voter the
-           leader hears relays that one it holds silent commits
+           leader hears relays that one it holds silent commits and
+           processed up to w + D behind the newest engine heard
 apply at:  the floor the entry is stamped at; for each further naming in
            a row made while no engine heard commits, 1, 3, then 7 leads
            past it, so an engine slow to learn one learns the next in

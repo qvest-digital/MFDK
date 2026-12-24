@@ -4195,6 +4195,15 @@ impl Contact {
     /// them, this voter included, for [`crate::baseline::Naming::name`].
     /// A voter not heard yet is left out.
     pub fn candidates(&self, now: u64) -> Vec<crate::baseline::Candidate> {
+        // One that hangs reports on without processing: its word counts while
+        // it keeps up with the engines heard, but for the time of a silence.
+        let processed = |(_, o): (NodeId, Own)| o.processed;
+        let newest = self.counted_own(now).filter_map(processed).max();
+        let behind = self.timing(now).silence();
+        let keeps_up = |o: &Own| o.processed.is_some_and(|p| Some(p + behind) >= newest);
+        let on_air_unheard = |v: NodeId| {
+            (self.relayed(now)).any(|(id, o)| id == v && self.committing(&o, now) && keeps_up(&o))
+        };
         let mut seen = Ids::new();
         let mut out = Vec::new();
         for &v in self.config.sets.iter().flatten() {
@@ -4228,8 +4237,7 @@ impl Contact {
                 off_base: false,
                 committing: self.committing(&own, now),
                 on_air: self.on_air(v),
-                unheard: !self.stateless
-                    && (self.relayed(now)).any(|(id, o)| id == v && self.committing(&o, now)),
+                unheard: !self.stateless && on_air_unheard(v),
                 key: own.key,
                 versions: own.versions,
                 revision,
