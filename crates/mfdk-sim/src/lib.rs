@@ -106,7 +106,7 @@ use mfdk_replica::store::Change;
 use mfdk_replica::timeline::{Commands, Reduced};
 use mfdk_replica::withhold::{self, Computed, Decision};
 use mfdk_replica::{Member, NodeId};
-use mfdk_time::{Harness, IndexMath, Rate};
+use mfdk_time::{Harness, IndexMath, Rate, WINDOW_NS};
 use openraft::{CommittedLeaderId, EntryPayload, LogId, Membership};
 
 pub const MS: u64 = 1_000_000;
@@ -464,11 +464,12 @@ pub struct Case {
 }
 
 impl Case {
-    /// Three engine voters at 50p and NTP timing: w 8, g 6, D 10 and M 10
-    /// ms, with the lead the set needs and nothing injected.
+    /// Three engine voters at 50p and NTP timing: the w a set starts with,
+    /// g 6, D 10 and M 10 ms, with the lead the set needs and nothing
+    /// injected.
     pub fn new(seed: u64) -> Case {
         let timing = Timing {
-            w: 8 * MS,
+            w: WINDOW_NS,
             g: 6 * MS,
             d: 10 * MS,
             m: 10 * MS,

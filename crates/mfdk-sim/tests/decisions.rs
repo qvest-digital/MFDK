@@ -2,7 +2,6 @@
 //! lack the entry, its decision or both. No two engine voters commit one
 //! tick with different content.
 
-use mfdk_describe::descriptor::CONTACT_WINDOW_NS;
 use mfdk_replica::baseline::INFLIGHT;
 use mfdk_replica::contact::{Held, Timing};
 use mfdk_replica::depart::Class;
@@ -224,7 +223,6 @@ fn a_late_command_and_its_late_cancel_diverge_no_engine() {
 fn random(seed: u64) -> Case {
     let mut r = Rng::new(seed ^ 0xdec1de);
     let mut case = Case::new(seed);
-    case.timing.w = CONTACT_WINDOW_NS as u64;
     let rates = [(25, 1), (50, 1), (60_000, 1_001), (1_000, 1)];
     let (n, d) = rates[seed as usize % rates.len()];
     case.rate = Rate::new(n, d).unwrap();
