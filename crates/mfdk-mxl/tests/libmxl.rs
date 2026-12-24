@@ -200,17 +200,26 @@ impl<'l> Upstream<'l> {
         assert_eq!(status, MXL_STATUS_OK);
     }
 
-    /// Opens `count` samples ending at `end` and commits them untouched,
-    /// moving the head to `end`.
-    fn commit_samples(&self, end: u64, count: usize) {
+    /// Commits the `count` samples ending at `end`, moving the head to
+    /// `end`: untouched, or every byte of the first channel `byte`.
+    fn commit_samples(&self, end: u64, count: usize, byte: Option<u8>) {
         let mut slices = mxlMutableWrappedMultiBufferSlice::default();
-        // SAFETY: the writer is live and `slices` a valid out-pointer; the
-        // fragments are never touched.
+        // SAFETY: the writer is live and `slices` a valid out-pointer.
         let status = unsafe {
             self.libmxl
                 .mxlFlowWriterOpenSamples(self.writer, end, count, &mut slices)
         };
         assert_eq!(status, MXL_STATUS_OK);
+        for (part, byte) in slices
+            .base
+            .fragments
+            .into_iter()
+            .zip(byte.into_iter().cycle())
+        {
+            // SAFETY: libmxl opened the part's bytes for this writer, at an
+            // `end` where its ring offsets do not wrap.
+            unsafe { ptr::write_bytes(part.pointer.cast::<u8>(), byte, part.size) };
+        }
         // SAFETY: the writer is live and holds the range open.
         let status = unsafe { self.libmxl.mxlFlowWriterCommitSamples(self.writer) };
         assert_eq!(status, MXL_STATUS_OK);
@@ -687,6 +696,69 @@ fn a_withheld_audio_block_reads_back_as_zeros() {
     assert_eq!(r.samples(z + 48..z + 96).err(), Some(Failure::TooEarly));
 }
 
+// The first write of a writer that follows another one, at any distance:
+// all a reader reaches behind it is the other writer's last samples or
+// zeros, never its samples of a ring earlier.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_samples_a_second_writer_skips_read_as_zeros() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "skipped-samples");
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let d = def(0, rate(48000, 1), Essence::Audio { channels: 1 });
+    // From none to more than two rings.
+    for gap in [0, 1, 480, 7_000, 30_000] {
+        let upstream = Upstream::new(&libmxl, &dir, &d);
+        let mut w = domain.sample_writer(&d).unwrap();
+        let half = w.depth();
+        upstream.commit_samples(Z - half, half as usize, Some(0x5a));
+        upstream.commit_samples(Z, half as usize, Some(0x5a));
+        let r = domain.reader(&d.id, Format::Audio, rate(48000, 1)).unwrap();
+        w.written_to(r.head().unwrap());
+        let first = Z + gap;
+        w.write_zeros(first..first + 48).unwrap();
+        let from = first + 48 - half;
+        let [a, b] = r.samples(from..first + 48).unwrap().channel(0);
+        let left = Z.saturating_sub(from) as usize * 4;
+        let bytes = [a, b].concat();
+        assert!(bytes[..left].iter().all(|&b| b == 0x5a), "gap {gap}");
+        assert!(bytes[left..].iter().all(|&b| b == 0), "gap {gap}");
+    }
+}
+
+// As for samples: the slots of the skipped indices hold valid grains of a
+// ring earlier, which libmxl hands out as good.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_grains_a_second_writer_skips_read_as_invalid() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "skipped-grains");
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let d = def(0, rate(50, 1), video(64));
+    for gap in [1, 3, 40] {
+        let upstream = Upstream::new(&libmxl, &dir, &d);
+        let mut w = domain.grain_writer(&d).unwrap();
+        for index in I - w.depth()..=I {
+            let mut info = upstream.open(index);
+            info.validSlices = info.totalSlices;
+            upstream.commit(&info);
+        }
+        let r = domain.reader(&d.id, Format::Video, rate(50, 1)).unwrap();
+        w.written_to(r.head().unwrap());
+        let first = I + 1 + gap;
+        w.write_invalid(first).unwrap();
+        for index in first + 1 - w.depth()..=first {
+            let good = r.grain(index).map(|_| ());
+            let expected = if index <= I {
+                Ok(())
+            } else {
+                Err(Failure::Invalid)
+            };
+            assert_eq!(good, expected, "gap {gap}, grain {index}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 #[expect(
@@ -718,7 +790,7 @@ fn a_sample_range_libmxl_cannot_place_is_never_read() {
     // length.
     let near_max = def(1, rate(48000, 1), Essence::Audio { channels: 2 });
     let upstream = Upstream::new(&libmxl, &dir, &near_max);
-    upstream.commit_samples(u64::MAX - 1, 1);
+    upstream.commit_samples(u64::MAX - 1, 1, None);
     let r = domain
         .reader(&near_max.id, Format::Audio, rate(48000, 1))
         .unwrap();
