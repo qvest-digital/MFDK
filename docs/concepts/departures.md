@@ -96,7 +96,8 @@ gated request --(none outstanding, for a resync no
                  its key alone)-------------------------> one Departure:
                                                           witness first,
                                                           then lowest id
-the leader's own, while another voter asks -------------> waits
+the leader's own, gated or not, while another voter
+asks or its Departure is outstanding -------------------> waits
 a resync while a voter departs for another cause -------> not asking
 the last engine of sound state beside a diverged one ---> not asking
 ```
@@ -120,6 +121,11 @@ waits for the replacement, unless the voter itself
 waits for an evicted voter's replacement in the same way: at 2 + W the
 witness's StatefulSet and the engines' each roll on their own, and the
 evicted engine is in contact until it left.
+
+An evicted leader without a successor waits too, for the replacement of
+a voter whose `Departure` is outstanding: at 2 + W the two engines would
+otherwise take the state with them. It waits up to the end of its drain,
+66 s.
 
 An eviction takes no gate, so the gate does not keep a voter from
 leaving while a rolled one is away. For an eviction through the API the

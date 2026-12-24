@@ -169,3 +169,27 @@ fn at_2_plus_w_a_roll_waits_for_an_evicted_engines_replacement() {
         assert!(o.committed_by[0] >= 95, "seed {seed}: {o:?}");
     }
 }
+
+// A drain evicts the leading engine of 2 + W as the other engine rolls,
+// so neither can take the leadership over. The leader leads on until the
+// other's replacement joined, which takes the leadership over: gone at
+// once, the engines would take the state with them.
+#[test]
+fn at_2_plus_w_an_evicted_leader_waits_for_a_rolled_engines_replacement() {
+    for (seed, roll_ms) in (0..4).flat_map(|seed| [490, 500, 600].map(|ms| (seed, ms))) {
+        let mut case = Case::new(seed);
+        case.witness = true;
+        case.offsets = vec![0; 5];
+        case.run_ms = 4_000;
+        case.replace_ms = Some(200);
+        case.departs = vec![
+            depart(0, 500, Class::Eviction),
+            depart(1, roll_ms, Class::Roll),
+        ];
+        let o = safe(&case);
+        assert_eq!(o.gone_at_once, 1, "seed {seed}, {roll_ms} ms: {o:?}");
+        let joined = o.joined_ms[3].expect("the rolled engine's replacement joined");
+        assert!(o.departed_ms[1] < Some(joined), "seed {seed}: {o:?}");
+        assert!(o.departed_ms[0] > Some(joined), "seed {seed}: {o:?}");
+    }
+}

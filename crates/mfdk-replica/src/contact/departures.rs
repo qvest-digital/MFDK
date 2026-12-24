@@ -421,7 +421,8 @@ fn the_gate_holds_a_roll_while_a_voter_is_out_of_contact() {
 }
 
 // The leader's own roll waits while another voter's is pending, though
-// its id is lower, and passes once it is the only one.
+// its id is lower, and passes once it is the only one. Its own eviction,
+// which takes no gate, waits for the other's replacement as well.
 #[test]
 fn the_leaders_own_departure_passes_last() {
     let mut cs = mesh(None);
@@ -434,6 +435,7 @@ fn the_leaders_own_departure_passes_last() {
     cs[1].depart(Some(Class::Roll), true);
     rounds(&mut cs, 0, 20 * MS, &[]);
     assert_eq!(cs[0].grant(20 * MS, &[]), [(2, Class::Roll)]);
+    assert_eq!(cs[0].grant(20 * MS, &[(2, Class::Roll)]), []);
     let mut cs = mesh(None);
     cs[0].depart(Some(Class::Roll), true);
     rounds(&mut cs, 0, 20 * MS, &[]);
