@@ -225,7 +225,8 @@ pub fn stranded(
 /// known commit, the timing in force known and its clock verified, and in
 /// contact with a majority of the booked voters. From then on it turns
 /// unready only after [`T_UNREADY_NS`] without being healthy: in majority
-/// contact, its clock verified, and not late.
+/// contact, its clock verified. One that needs a longer contact window than
+/// the one in force stays ready and is alarmed, as an engine is.
 ///
 /// ```
 /// use mfdk_replica::witness::{Readiness, T_UNREADY_NS};
@@ -428,8 +429,7 @@ impl Witness {
             let engines = engines(c, now);
             let caught_up = c.known_commit().is_some_and(|k| applied >= Some(k));
             let verified = c.clock_verified(now);
-            let late = c.measured_w(now).is_some_and(|w| w > c.timing(now).w);
-            let healthy = c.majority_contact(now) && verified && !late;
+            let healthy = c.majority_contact(now) && verified;
             let joined = caught_up && timing_known && verified;
             (engines, joined, healthy, c.booked_majority(now))
         });

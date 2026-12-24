@@ -88,10 +88,15 @@ ready once the voters it hears directly, itself included, are a
 majority of the configured voters, a learner of its configuration counting
 for none. From then on it turns unready only after
 `witness::T_UNREADY_NS` (5 s) without being healthy: in majority
-contact, its clock verified, and not late. It is late while the w its own measurements require, by
-the engines' rule over its engine peers, is above the w in force. Once
-joined it is no longer refused as a joiner by a peer without a common
-wire version.
+contact and its clock verified. Once joined it is no longer refused as a
+joiner by a peer without a common wire version.
+
+The witness is late while the w its own measurements require, by the
+[engines' rule](contact.md#measured-w) over its engine peers, is above the
+w in force. The leader does not raise w for it: two engines up decide
+their ticks without it, and a longer w leaves them less of a short tick to
+decide in. A late witness stays ready and `MfdkWitnessLate` fires:
+[what that means for an upgrade](../reference/chart.md#a-late-witness).
 
 ## Leading and handing over
 

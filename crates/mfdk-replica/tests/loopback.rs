@@ -3377,6 +3377,47 @@ mod two_plus_w {
         assert!(!s.witness.turn(t + T_UNREADY_NS).await.unwrap());
     }
 
+    // A witness whose measurements require a longer w than the one in force
+    // stays ready past T_UNREADY_NS: an upgrade is not refused for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_witness_in_contact_stays_ready() {
+        use mfdk_replica::witness::T_UNREADY_NS;
+        use mfdk_time::window::MEASURED;
+
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut s = set(&ca, &dirs).await;
+        s.in_contact().await;
+        ready(&mut s).await;
+        s.witness.exchange.with(|c, now| {
+            for _ in 0..MEASURED {
+                c.record_jitter(TIMING.w, now);
+            }
+        });
+        // The round trips count from 10 000 reports on, 20 s of them.
+        let late = async {
+            while !s.witness.exchange.with(|c, now| {
+                let required = c.measured_w(now);
+                required.is_some_and(|w| w > c.timing(now).w)
+            }) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        within_for(4 * WAIT.unwrap(), "the witness is late", late).await;
+
+        // A turn a loaded runner makes out of contact is made again.
+        let mut t = tai_now();
+        assert!(s.witness.turn(t).await.unwrap());
+        for _ in 0..50 {
+            t += T_UNREADY_NS;
+            if s.witness.turn(t).await.unwrap() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("a late witness turned unready");
+    }
+
     // A witness that started empty joins the set, and from then on a peer
     // it shares no wire version with leaves it running, as it leaves an
     // engine voter running. Only a joiner exits 78 for one.

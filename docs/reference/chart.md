@@ -376,7 +376,9 @@ through the peer Service and refuses while
 The voters are as many as their addresses, or as an answering voter's
 configuration names where that is more. An engine is up when it answers
 as a voter of its own configuration, the witness when it also is ready
-and not measuring. A voter that is not up, such as one that gives no
+and not measuring. A witness that restarted measures for 10 000 of its
+reports, 20 s, and an upgrade that rolls engines waits for it. A voter
+that is not up, such as one that gives no
 answer or a learner still joining, counts as down, and taking it costs
 nothing while a majority stays up. With no engine up, one that gives no
 answer may be starting again in its pod, on a store that holds the set's
@@ -395,6 +397,29 @@ engines waits at least `minReadySeconds` and one poll, 12 s, a settled
 set included; one begun right after an install or a whole-set restart
 waits until the engines are available. Its arguments are `--name=value`
 tokens only, and a binary skips a name it does not know.
+
+### A late witness
+
+The gate lets an upgrade roll while the witness is
+[late](../concepts/witness.md#readiness), that is while it needs a longer
+contact window than the one in force. `MfdkWitnessLate` fires then. Two
+engines up are a majority without the witness. While a roll has one engine away, the other
+needs the witness's report for every tick and withholds one whose report
+comes too late. Until the replacement commits, the output can miss single
+ticks, and seconds of them where the witness's node is badly loaded.
+
+The alert fires with both engines up, so look at it before an upgrade.
+While it fires during a production, do not upgrade:
+
+1. Read on the witness `mfdk_contact_send_jitter_seconds`, the p99.99 of
+   how late it starts its reports, `+Inf` past 12.8 ms, and
+   `mfdk_peer_rtt_seconds`, the same of its round trips to the engines.
+   The first is high where the witness waits for a CPU, the second also
+   where the network is slow.
+2. Remove the cause: the load on the witness's node, or the delay on its
+   network.
+3. Wait for the alert to clear, up to 300 s after the last slow report and
+   1 min more.
 
 ## Share a flow between two functions
 

@@ -288,7 +288,7 @@ each over the last 300 s, in ten slots of 30 s, once it holds 10 000
 samples. A spike raises w at once and stops counting once it is older
 than the window. Engines measure only other engines when setting w.
 The witness measures its own round trips to engines to check whether
-it is late for [readiness](witness.md#readiness).
+it is [late](witness.md#readiness).
 
 ## The quorum gate
 
