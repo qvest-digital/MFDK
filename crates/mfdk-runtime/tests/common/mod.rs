@@ -55,12 +55,14 @@ pub const KEY: [u8; 32] = [3; 32];
 /// any wait a runner under load takes at [`TIMING`].
 pub const STUCK: Duration = Duration::from_secs(60);
 /// The design's start timing times 100, so a stall of a runner without
-/// real-time scheduling changes no outcome.
+/// real-time scheduling changes no outcome. The leader's lead holds the
+/// time a commit takes unscaled, so M makes up for it: an engine that learns
+/// a commit past its apply deadline, which others applied, diverges.
 pub const TIMING: Timing = Timing {
     w: 2000 * MS,
     g: 1000 * MS,
     d: 1000 * MS,
-    m: 0,
+    m: 100 * mfdk_replica::observe::COMMIT_NS,
     cap: 5000 * MS,
 };
 /// The tolerance of a merge in order at [`TIMING`], in ns.

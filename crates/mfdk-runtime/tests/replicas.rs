@@ -21,7 +21,6 @@ use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry, Envelope};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::{Found, Marker, Memory};
-use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::{Ballot, Names};
 use mfdk_replica::restart::Cause;
 use mfdk_replica::store::{Store, store_bound};
@@ -1904,6 +1903,8 @@ fn margins(r: &Replica) -> Vec<u64> {
 fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
     let mut set = Set::new(3, false);
     set.raise = Some(50 * MS);
+    // The margin it raises starts at none.
+    set.starting.m = 0;
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2049,6 +2050,8 @@ fn in_force(replicas: &[Replica], at: impl Fn(&mfdk_replica::contact::Timing) ->
 fn an_engine_that_fails_at_the_timing_in_force_is_held_and_leads_the_others() {
     let mut set = Set::new(3, false);
     set.raise = Some(50 * MS);
+    // The margin it raises starts at none.
+    set.starting.m = 0;
     set.guard_ms = |k| (k < 2).then_some(2100);
     set.tolerance = last_in_order;
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
@@ -2210,10 +2213,6 @@ fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    // The leader cuts this to a tick above the least lead of the timing in
-    // force, or to the lead cap: a command that every engine of a loaded
-    // host is to know in time asks for a later apply point.
-    let lead_min = 100 * COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         // Ends the leader threads also when a check fails, so the scope
@@ -2225,7 +2224,7 @@ fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
                 r.lead(
                     &schedule(),
                     splices,
-                    (rate, lead_min, &[], &|_, _, _| true),
+                    (rate, TIMING.lead_min(), &[], &|_, _, _| true),
                     stop,
                 )
             });
