@@ -24,10 +24,9 @@
 //! [`withhold::step`]: it commits a fenced tick that nothing degraded,
 //! holds one that an unresolved entry degrades, and commits that one
 //! through only on the other voters' statuses. A voter whose clock is not
-//! within g withholds. By default a voter's clock counts as within g while
-//! its offset from true time is, so offsets reach 2g between voters, the
-//! bound the fence must hold to; a case can take the contact core's own
-//! clock verification instead. A case can cut the reports of one link.
+//! within g withholds, by the contact core's own clock verification, as its
+//! reports say. Two clocks each within g of a third are the farthest apart
+//! that commit, nearly 2g. A case can cut the reports of one link.
 //!
 //! A case can have one voter install an engine's snapshot, the leader's
 //! where it is one: it takes the state, the commands applied and those
@@ -362,7 +361,8 @@ pub struct Case {
     /// The last voter is a witness: it votes and reports, and decides no
     /// tick.
     pub witness: bool,
-    /// Each voter's clock offset, in ns; drawn within g when empty.
+    /// Each voter's clock offset, in ns; drawn within g of each other when
+    /// empty.
     pub offsets: Vec<i64>,
     pub stalls: Vec<Stall>,
     pub cuts: Vec<Cut>,
@@ -430,9 +430,6 @@ pub struct Case {
     pub hidden_ms: u64,
     /// One-way delay range of every message, in ns.
     pub delay: (u64, u64),
-    /// Each voter's clock counts as within g by the contact core's clock
-    /// verification, not by its offset from true time.
-    pub verify_clocks: bool,
 }
 
 impl Case {
@@ -485,7 +482,6 @@ impl Case {
             resync_ms: None,
             hidden_ms: 0,
             delay: (100_000, 600_000),
-            verify_clocks: false,
         }
     }
 
@@ -710,7 +706,6 @@ struct Voter {
     diverged_at: Option<u64>,
     /// What diverged its timeline was a decision.
     contradicted: bool,
-    starting: bool,
     /// Decides no tick before this true time.
     installing: u64,
     /// The next tick whose unit it records.
@@ -932,7 +927,6 @@ impl Sim<'_> {
         voter.hashed.clear();
         voter.next_tick = next_tick;
         voter.unit = next_tick;
-        voter.starting = false;
         voter.diverged_at = None;
         voter.installing = self.t + len;
         voter.grain = None;
@@ -2041,9 +2035,6 @@ impl Sim<'_> {
             if now < due + case.compute {
                 return;
             }
-            if voter.starting && voter.contact.timing(start) != case.timing {
-                voter.starting = false;
-            }
             let Some(&state) = voter.reads.get(&i) else {
                 return;
             };
@@ -2111,11 +2102,7 @@ impl Sim<'_> {
                 // As the runtime's reducer: the state installed is past it.
                 halted: start < voter.loaded_at || voter.commands.halts(start),
                 diverged: voter.commands.diverged(),
-                clock_verified: if case.verify_clocks {
-                    voter.contact.clock_verified(now)
-                } else {
-                    !voter.starting
-                },
+                clock_verified: voter.contact.clock_verified(now),
                 unit: completed
                     .filter(|_| !joining && !case.unhashed)
                     .map(|(u, first)| withhold::Unit::at(u, Harness.time_of(case.rate, first))),
@@ -2316,7 +2303,7 @@ fn config_of(voters: &[usize]) -> Config {
     config
 }
 
-/// Voter `v` of `role`, its clock offset drawn within g unless the case
+/// Voter `v` of `role`, its clock offset drawn within g/2 unless the case
 /// gives it.
 fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
     let mut contact = Contact::new(v as NodeId + 1, role, case.timing);
@@ -2329,7 +2316,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         .offsets
         .get(v)
         .copied()
-        .unwrap_or_else(|| rng.range(0, 2 * g) as i64 - g as i64);
+        .unwrap_or_else(|| rng.range(0, g) as i64 - g as i64 / 2);
     let local = ORIGIN.checked_add_signed(offset).unwrap();
     let mut voter = Voter {
         contact,
@@ -2349,7 +2336,6 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         late: Default::default(),
         diverged_at: None,
         contradicted: false,
-        starting: offset.unsigned_abs() > g,
         installing: 0,
         loaded_at: 0,
         unit: 0,

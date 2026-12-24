@@ -9,7 +9,6 @@ use mfdk_sim::{Case, MS, run};
 fn a_voter_off_by_more_than_g_withholds_and_the_others_commit() {
     for seed in 0..3 {
         let mut case = Case::new(seed);
-        case.verify_clocks = true;
         case.offsets = vec![0, 0, 20 * MS as i64];
         let o = run(&case);
         assert!(o.conflicts.is_empty(), "{o:?}");
@@ -26,7 +25,6 @@ fn offsets_at_g_with_a_delay_on_top_verify_nobody() {
     let g = Case::new(0).timing.g as i64;
     let mut case = Case::new(1);
     case.offsets = vec![0, g, -g];
-    case.verify_clocks = true;
     let o = run(&case);
     assert!(o.conflicts.is_empty(), "{o:?}");
     assert_eq!(o.committed, 0, "{o:?}");
