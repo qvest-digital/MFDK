@@ -3081,8 +3081,13 @@ mod two_plus_w {
             .state(ServerState::Leader, "engine 2 leads")
             .await
             .unwrap();
-        let w = s.witness.raft.metrics().borrow().state;
-        assert_ne!(w, ServerState::Leader);
+        // The witness answers engine 2's vote before it publishes its metrics.
+        s.witness
+            .raft
+            .wait(WAIT)
+            .metrics(|m| m.state != ServerState::Leader, "the witness follows")
+            .await
+            .unwrap();
     }
 
     // Both engines depart, so none may take the witness's leadership over.
