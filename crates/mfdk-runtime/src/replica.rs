@@ -1465,6 +1465,47 @@ impl Replica {
         Replay::seed(&self.store, empty)
     }
 
+    /// Computes the timeline again from the store where a decision
+    /// contradicted it ([`mfdk_replica::join::recompute`]) and no donor
+    /// commits: beside one the replica leaves for a resync, also where a
+    /// command faulted on it alone, which would fault again here. The
+    /// contact core then rebuilds in place on what the log decided. A
+    /// store that led to no sound timeline, by the last entry of its
+    /// snapshot in `tried`, is tried again only with another snapshot.
+    /// Only the reducer's thread calls it, between two steps.
+    pub(crate) fn recompute(&self, tried: &mut Option<Option<u64>>) -> Result<(), Exit> {
+        let snapshot = self.store.snapshot_index();
+        if !self.commands.get().diverged() || *tried == Some(snapshot) {
+            return Ok(());
+        }
+        // Ahead of the swap: nothing is read between the two.
+        let alone = self.exchange.with(|c, now| {
+            let alone = !c.committing_donor(now);
+            if alone {
+                c.outdate(now);
+            }
+            alone
+        });
+        if !alone {
+            return Ok(());
+        }
+        let recomputed =
+            mfdk_replica::join::recompute(&self.store, self.commands.timeline()).map_err(exit)?;
+        if !recomputed && !self.commands.get().diverged() {
+            return Ok(()); // A snapshot installed meanwhile.
+        }
+        *tried = (!recomputed).then_some(snapshot);
+        log::log(
+            events::REPLICA_RECOMPUTED,
+            match recomputed {
+                true => "a decision contradicted the timeline: computed again from the store",
+                false => "a decision contradicted the timeline, and the store leads to no other",
+            },
+            json!({"recomputed": recomputed, "snapshot": snapshot}),
+        );
+        Ok(())
+    }
+
     /// The live reducer's horizon, the tick boundary its state was last
     /// recorded at, and the log index the live timeline applied last,
     /// read under one lock: every command the live reducer took came from

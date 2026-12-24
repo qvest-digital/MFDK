@@ -12,6 +12,7 @@ use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, TOLERANCE, again,
     all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
     decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, start_set, tend,
+    with_witness, with_witness_of,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -1566,43 +1567,6 @@ impl Drop for Stop<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
-}
-
-fn with_witness(
-    set: &Set,
-    runtime: &tokio::runtime::Runtime,
-) -> (Vec<Replica>, mfdk_replica::witness::Witness) {
-    with_witness_of(set, runtime, |k| set.engine(k, [7; 32]).unwrap())
-}
-
-/// [`with_witness`] with the engine `engine` starts in each slot.
-fn with_witness_of(
-    set: &Set,
-    runtime: &tokio::runtime::Runtime,
-    engine: impl Fn(u32) -> Replica,
-) -> (Vec<Replica>, mfdk_replica::witness::Witness) {
-    let mut witness = set.witness(runtime);
-    let replicas: Vec<Replica> = (0..2).map(engine).collect();
-    // The witness reports its group on the first turn after the log
-    // arrives. The leader needs that report before promoting it.
-    let deadline = Instant::now() + STUCK;
-    while witness
-        .raft
-        .metrics()
-        .borrow()
-        .membership_config
-        .log_id()
-        .is_none()
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the witness received no configuration"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    runtime.block_on(witness.turn(tai_now())).unwrap();
-    formed(&replicas, &set.ids());
-    (replicas, witness)
 }
 
 // Two engines and the witness form a set of three voters. Slot 0, which

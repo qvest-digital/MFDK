@@ -761,6 +761,12 @@ where
 /// One a pending cancel that is not held takes out first does not count:
 /// the leader decides it only once its own reducer took that cancel.
 ///
+/// A timeline a decision contradicted while no donor commits is computed
+/// again from the store before the next tick is read
+/// (`Replica::recompute`), and that tick's step then applies the
+/// commands since the snapshot again. The ticks due
+/// meanwhile are not covered, so the lane withholds them.
+///
 /// Timing entries change the contact core's timing, and so each later
 /// deadline. The margin M in force at each tick's start goes to the
 /// lane before the tick is covered, so its due time follows M from the
@@ -807,10 +813,14 @@ where
         reducer.restart(replica.commands.timeline(), fault, held, Some(&mut armed))?;
     }
     let mut replayed = false;
+    let mut tried = None;
     for k in first.. {
         let Some(start) = schedule.times(k).map(|t| t.start) else {
             return Ok(());
         };
+        if replayed {
+            replica.recompute(&mut tried)?;
+        }
         let read = loop {
             if stop.load(Ordering::Acquire) {
                 return Ok(());

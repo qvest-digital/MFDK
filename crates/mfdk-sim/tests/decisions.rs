@@ -4,8 +4,10 @@
 
 use mfdk_replica::baseline::INFLIGHT;
 use mfdk_replica::contact::{Held, Timing};
+use mfdk_replica::depart::Class;
 use mfdk_sim::{
-    Cancel, Case, Cut, Elect, Install, MS, Name, Outage, Outcome, Part, Raise, Rng, Stall, run,
+    Cancel, Case, Class3, Cut, Depart, Elect, Install, MS, Name, Outage, Outcome, Part, Raise, Rng,
+    Stall, run,
 };
 use mfdk_time::Rate;
 
@@ -323,34 +325,31 @@ fn late_reads(seed: u64) -> Case {
 /// so two of them are let pass.
 const LONGEST: u64 = 820 + 2 * INFLIGHT / MS;
 
-/// No run splits a tick. At most `most` of them end with every engine
-/// diverged by decisions: a decision that contradicts what each engine
-/// already read withholds the set for good. Every other run stays on air.
-/// Of seeds 1000 to 4000, 80 end so, and 112 where an engine that diverged
-/// before a command's apply point counts as one that applied it.
-fn randoms(seeds: std::ops::Range<u64>, most: usize) {
+/// No run splits a tick, and every run stays on air: an engine whose
+/// timeline a decision contradicted computes it again from its log, so no
+/// set stays dark where decisions hit every engine. `also` adds to each
+/// case of [`random`].
+fn randoms(seeds: std::ops::Range<u64>, also: fn(&mut Case)) {
     // What the runs reached: decisions, those of an elected leader among
     // them, divergences, and a witness that led.
     let (mut decisions, mut later, mut diverged, mut witness) = (0, 0, 0, 0);
     let (mut split, mut dark, mut gaps) = (vec![], vec![], vec![]);
-    let mut contradicted = vec![];
+    let mut recomputed = 0;
     for seed in seeds {
-        let case = random(seed);
+        let mut case = random(seed);
+        also(&mut case);
         let o = run(&case);
         // A witness that leads decides nothing here, so an engine withholds
         // for what it holds unresolved until the end.
         let led = case.witness && o.leader == 2;
-        if o.all_contradicted {
-            contradicted.push(seed);
-        } else if o.all_diverged || o.gap_ms > LONGEST && !led {
+        if o.all_diverged || o.gap_ms > LONGEST && !led {
             println!(
                 "seed {seed}: gap {} all diverged {}",
                 o.gap_ms, o.all_diverged
             );
             dark.push(seed);
         }
-        let exempt = led || o.all_contradicted;
-        gaps.push(if exempt { 0 } else { o.gap_ms });
+        gaps.push(if led { 0 } else { o.gap_ms });
         if !o.conflicts.is_empty() {
             println!("seed {seed}: {:?} in {case:?}", o.conflicts);
             split.push(seed);
@@ -358,6 +357,7 @@ fn randoms(seeds: std::ops::Range<u64>, most: usize) {
         decisions += o.decisions;
         later += o.decisions_elected;
         diverged += o.diverged;
+        recomputed += o.recomputed;
         witness += u64::from(led);
     }
     println!(
@@ -366,14 +366,12 @@ fn randoms(seeds: std::ops::Range<u64>, most: usize) {
     );
     gaps.sort_unstable();
     println!(
-        "contradicted {contradicted:?}, dark {dark:?}, gaps {:?}",
+        "recomputed {recomputed}, dark {dark:?}, gaps {:?}",
         gaps.iter().rev().take(12).collect::<Vec<_>>()
     );
     assert!(split.is_empty(), "seeds {split:?} split");
     assert!(dark.is_empty(), "seeds {dark:?} went off air");
-    let runs = contradicted.len();
-    assert!(runs <= most, "{runs} > {most}: seeds {contradicted:?}");
-    assert!(decisions > 0 && later > 0 && diverged > 0 && witness > 0);
+    assert!(recomputed > 0 && decisions > 0 && later > 0 && diverged > 0 && witness > 0);
 }
 
 // Every engine that carries state withheld a bad tick and is in shadow
@@ -504,15 +502,67 @@ fn a_snapshot_of_a_voter_that_just_installed_one_splits_no_tick() {
     }
 }
 
+/// Each engine recomputes from a snapshot it took on the way.
+fn snapshots(case: &mut Case) {
+    case.snapshot_every = Some(16);
+}
+
+/// The function keeps signal state, and the input has a gap amid the
+/// faults whose last grain reached some engines alone.
+fn signal_state(case: &mut Case) {
+    let mut r = Rng::new(case.seed ^ 0x6a9);
+    let from = (r.range(200, 900) * MS).div_ceil(case.tau());
+    case.outage = Some(Outage {
+        from,
+        until: from + r.range(1, 3),
+        reached: (0..3).filter(|_| r.range(0, 1) == 1).collect(),
+    });
+    case.class3 = Some(Class3 {
+        core: true,
+        prepared: 30 * MS,
+        speed: (3, 1),
+        history: 1_000 * MS,
+        snapshots: None,
+    });
+}
+
+/// An update replaces one engine amid the faults.
+fn update(case: &mut Case) {
+    let mut r = Rng::new(case.seed ^ 0x0bda7e);
+    case.departs = vec![Depart {
+        voter: r.range(0, 1) as usize,
+        at_ms: r.range(200, 900),
+        class: Class::Roll,
+    }];
+    case.replace_ms = Some(100);
+}
+
 #[test]
 fn random_faults_never_split_a_tick() {
-    randoms(0..60, 5);
+    randoms(0..60, |_| ());
+}
+
+#[test]
+fn random_faults_over_stored_snapshots_never_split_a_tick() {
+    randoms(0..60, snapshots);
+}
+
+#[test]
+fn random_faults_beside_signal_state_never_split_a_tick() {
+    randoms(0..60, signal_state);
+}
+
+#[test]
+fn random_faults_during_an_update_never_split_a_tick() {
+    randoms(0..60, update);
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn many_random_faults_never_split_a_tick() {
-    randoms(1_000..4_000, 100);
+    for also in [|_: &mut Case| (), snapshots, signal_state, update] {
+        randoms(1_000..4_000, also);
+    }
 }
 
 /// Splits alone: a fault here can silence the set until the run ends.

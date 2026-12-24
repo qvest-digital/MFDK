@@ -314,5 +314,6 @@ parameters each tick reads. What both do is the function's own.
 ## The store
 
 A snapshot comes due after 6 MiB or 4096 entries of log since the last
-one. The log keeps 8 entries below it. See
+one. Up to 6 MiB it is put off while a decision contradicted the state or
+a command is held back. The log keeps 8 entries below it. See
 [Replication](replication.md).

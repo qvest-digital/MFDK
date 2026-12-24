@@ -2741,7 +2741,7 @@ impl Contact {
     ///   the core through [`Contact::restore`], which sets none. A voter
     ///   that runs on needs none: the ticks withheld here withdraw it.
     pub fn installed(&mut self, last: LogId<NodeId>, now: u64) {
-        self.read_before_install = Some(self.read_by(now));
+        self.outdate(now);
         self.known.retain(|k| k.log_id.index > last.index);
         self.settled.retain(|k| k.log_id.index > last.index);
         self.unlisted_through = self.unlisted_through.max(Some(last));
@@ -2760,6 +2760,13 @@ impl Contact {
         let lowered = self.lowered.iter().map(|(keys, _)| keys.end.0);
         let read = lowered.chain(self.read);
         read.fold(now.saturating_add(guard), u64::max)
+    }
+
+    /// The timeline was replaced at `now`: every tick the reducer read
+    /// before, up to the apply guard past `now`, is withheld
+    /// ([`Contact::outdated`]).
+    pub fn outdate(&mut self, now: u64) {
+        self.read_before_install = Some(self.read_by(now));
     }
 
     /// The reducer reads the tick that starts at `start`: what it takes

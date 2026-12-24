@@ -380,6 +380,10 @@ pub struct Case {
     /// The leader stamps departures with the gate open whatever it finds,
     /// as a leader without the gate would.
     pub no_gate: bool,
+    /// No store leads to a timeline that the log did not contradict, as where
+    /// its snapshot holds a command dropped later: a diverged engine takes the
+    /// state of another.
+    pub no_recompute: bool,
     /// A voter that left is replaced this many ms later.
     pub replace_ms: Option<u64>,
     pub input: Option<Input>,
@@ -426,6 +430,8 @@ pub struct Case {
     /// an engine that is not diverged; without, or while there is none, it
     /// withholds.
     pub resync_ms: Option<u64>,
+    /// Each voter snapshots its state every this many entries.
+    pub snapshot_every: Option<u64>,
     /// The state shows in no tick's content before this many ms.
     pub hidden_ms: u64,
     /// One-way delay range of every message, in ns.
@@ -460,6 +466,7 @@ impl Case {
             look: STEP,
             departs: vec![],
             no_gate: false,
+            no_recompute: false,
             replace_ms: None,
             input: None,
             roll: None,
@@ -480,6 +487,7 @@ impl Case {
             second_ms: None,
             refuse_late: false,
             resync_ms: None,
+            snapshot_every: None,
             hidden_ms: 0,
             delay: (100_000, 600_000),
         }
@@ -572,6 +580,8 @@ pub struct Outcome {
     /// Every engine is diverged at the end because a decision contradicted
     /// its timeline.
     pub all_contradicted: bool,
+    /// How often a voter computed its timeline again from its log.
+    pub recomputed: u64,
     /// The longest time in ms, the run's start and end included, in which
     /// no engine committed a tick.
     pub gap_ms: u64,
@@ -695,6 +705,8 @@ struct Voter {
     decided: u64,
     /// The log as the state machine applied it.
     commands: Commands,
+    /// Its newest snapshot, by its last entry.
+    snapshot: Option<(u64, Vec<u8>)>,
     /// The next tick it reads, and its state after the ticks read so far:
     /// the commands taken, hashed in order.
     next_read: u64,
@@ -923,6 +935,7 @@ impl Sim<'_> {
         voter.committed = voter.committed.max(last.index);
         voter.commits.retain(|e| e.log_id.index > last.index);
         voter.commands.install(&snapshot, Some(last)).unwrap();
+        voter.snapshot = Some((last.index, snapshot));
         for (i, read) in reads {
             voter.reads.entry(i).or_insert(read);
         }
@@ -1404,6 +1417,46 @@ impl Sim<'_> {
         }
     }
 
+    /// Voter `v` computes a timeline a decision contradicted again from its
+    /// snapshot, if it holds one, and its log, as the reducer's thread does
+    /// before it reads the next tick, while no donor commits.
+    fn recompute(&mut self, v: usize) {
+        let voter = &mut self.voters[v];
+        let now = voter.local(self.t);
+        if self.case.no_recompute
+            || !voter.commands.diverged()
+            || voter.contact.committing_donor(now)
+        {
+            return;
+        }
+        let mut copy = commands();
+        let from = match &voter.snapshot {
+            Some((index, bytes)) => {
+                copy.decode(bytes).unwrap();
+                index + 1
+            }
+            None => 0,
+        };
+        for (_, e) in voter.log.range(from..=voter.commands.applied()) {
+            let raw = e.raw();
+            let body = match &raw.payload {
+                EntryPayload::Normal(body) => Some(&body[..]),
+                _ => None,
+            };
+            copy.apply(e.log_id, body).unwrap();
+        }
+        if copy.diverged() {
+            return;
+        }
+        voter.contact.outdate(now);
+        voter.commands.retake(copy);
+        let (through, product) = voter.commands.product();
+        voter.state = product.try_into().map_or(0, u64::from_le_bytes);
+        voter.loaded_at = through;
+        voter.contradicted = false;
+        self.out.recomputed += 1;
+    }
+
     /// Voter `v` reads each tick once its clock is within the apply guard
     /// of the tick's start.
     fn read(&mut self, v: usize) {
@@ -1414,6 +1467,7 @@ impl Sim<'_> {
         let case = self.case;
         let faulty = (case.faults == Some(v)).then(|| self.explicit.first().map(|e| e.1));
         let faulty = faulty.flatten();
+        self.recompute(v);
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
         loop {
@@ -1981,6 +2035,11 @@ impl Sim<'_> {
                 if voter.commands.diverged() && !diverged {
                     voter.contradicted = e.decides().is_some();
                 }
+                let held = voter.snapshot.as_ref().map_or(0, |s| s.0);
+                let due = (self.case.snapshot_every).is_some_and(|n| e.log_id.index >= held + n);
+                if due && voter.commands.sound() {
+                    voter.snapshot = Some((e.log_id.index, voter.commands.encode()));
+                }
                 voter.contact.follow(Change::Committed(&raw), local);
                 voter.note_late();
             }
@@ -2015,8 +2074,8 @@ impl Sim<'_> {
             out.push((to as usize - 1, Box::new(r.clone())))
         });
         voter.note_late();
-        // As the exchange thread does. A diverged timeline diverges the
-        // voter again on its next tick.
+        // As the exchange thread does. A timeline still diverged diverges
+        // the voter again on its next tick.
         if voter.contact.rebuild(local) && !voter.commands.diverged() {
             voter.diverged_at = None;
         }
@@ -2344,6 +2403,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         next_tick: 0,
         decided: 0,
         commands: commands(),
+        snapshot: None,
         next_read: 0,
         state: 0,
         reads: BTreeMap::new(),

@@ -25,6 +25,11 @@ pub trait State: Send + Sync + 'static {
     fn apply(&mut self, log_id: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error>;
     /// Encodes the state for a snapshot.
     fn encode(&self) -> Vec<u8>;
+    /// Whether the log above a snapshot of the state leads to the set's
+    /// state: a voter puts off its own snapshot while not.
+    fn sound(&self) -> bool {
+        true
+    }
     /// Replaces the state with the one `bytes` encodes.
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error>;
     /// Replaces the state with a snapshot's, which `bytes` encodes and
@@ -160,23 +165,26 @@ fn snapshot_error(verb: ErrorVerb, e: Error) -> StorageError<NodeId> {
 }
 
 /// A consistent copy of the state at one applied entry, written to the
-/// store off the state machine's task.
+/// store off the state machine's task. Without `data` the snapshot is put
+/// off: `meta` is the held one's, so openraft takes it for no newer
+/// snapshot and purges nothing.
 pub struct Builder {
     store: Store,
     meta: SnapshotMeta<NodeId, Member>,
-    data: Vec<u8>,
+    data: Option<Vec<u8>>,
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for Builder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        self.store
-            .save_snapshot(&self.meta, &self.data)
-            .map_err(|e| snapshot_error(ErrorVerb::Write, e))?;
+        let data = self.data.take();
+        if let Some(data) = &data {
+            self.store
+                .save_snapshot(&self.meta, data)
+                .map_err(|e| snapshot_error(ErrorVerb::Write, e))?;
+        }
         Ok(Snapshot {
             meta: self.meta.clone(),
-            snapshot: Box::new(SnapshotBytes::Whole(Cursor::new(std::mem::take(
-                &mut self.data,
-            )))),
+            snapshot: Box::new(SnapshotBytes::Whole(Cursor::new(data.unwrap_or_default()))),
         })
     }
 }
@@ -222,7 +230,17 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
         Ok(answers)
     }
 
+    /// A snapshot of a state that is not sound is put off until the log
+    /// used up its share of the store bound. It stays due, so the next
+    /// entry stored asks for it again.
     async fn get_snapshot_builder(&mut self) -> Builder {
+        if !self.state.sound() && !self.store.log_share_used() {
+            return Builder {
+                store: self.store.clone(),
+                meta: self.store.snapshot().map(|s| s.0).unwrap_or_default(),
+                data: None,
+            };
+        }
         self.built += 1;
         let id = match self.applied {
             Some(id) => format!("{}-{}-{}", id.leader_id, id.index, self.built),
@@ -235,7 +253,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
                 last_membership: self.membership.clone(),
                 snapshot_id: id,
             },
-            data: self.state.encode(),
+            data: Some(self.state.encode()),
         }
     }
 
@@ -724,6 +742,60 @@ mod tests {
             assert!(e.contains(cause), "{e}");
             assert!(store.is_refused());
             assert_eq!(files(dir.path()), before);
+        }
+    }
+
+    // A command held back past its apply point can still stand, and a
+    // decision that did contradict the state leaves it apart: a snapshot of
+    // either leads no log to the set's state, so none replaces the one held
+    // until the log's share of the store bound is used up.
+    #[tokio::test]
+    async fn a_state_apart_from_the_log_is_not_snapshotted_until_the_log_is_full() {
+        use crate::entry::{Body, Verdict, Void};
+        use crate::timeline::tests::{at, body, command, enabled};
+        const S: u64 = 1_000_000_000;
+        let normal = |index: u64, bytes: Vec<u8>| Entry::<TypeConfig> {
+            log_id: at(index),
+            payload: EntryPayload::Normal(bytes),
+        };
+        let one = |id| body(Body::Commands(vec![command(id, None, S)]));
+        let decide = |index, verdict| {
+            let verdicts = vec![verdict];
+            body(Body::Decide { index, verdicts })
+        };
+        let held_back = |c: &mut crate::timeline::Commands| {
+            c.apply(at(2), Some(&one(1))).unwrap();
+            c.advance(2 * S, |i| i == 2, |_| vec![]);
+        };
+        let mut held = enabled();
+        held_back(&mut held);
+        let mut settled = enabled();
+        held_back(&mut settled);
+        let void = decide(2, Verdict::Void(Void::Late));
+        settled.apply(at(3), Some(&void)).unwrap();
+        let mut diverged = enabled();
+        held_back(&mut diverged);
+        let stands = decide(2, Verdict::Stands);
+        diverged.apply(at(3), Some(&stands)).unwrap();
+        assert!(diverged.diverged());
+        for (state, full, saved) in [
+            (held, false, false),
+            (settled, false, true),
+            (diverged, false, false),
+            (enabled(), true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(dir.path());
+            let mut sm = StateMachine::new(store.clone(), state).unwrap();
+            if full {
+                held_back(&mut sm.state);
+                store.snapshot_every(1);
+                store.keep(vec![normal(1, vec![0])]).unwrap();
+            }
+            sm.applied = Some(at(3));
+            let built = sm.get_snapshot_builder().await.build_snapshot().await;
+            assert_eq!(built.unwrap().meta.last_log_id.is_some(), saved);
+            assert_eq!(store.snapshot_index(), saved.then_some(3));
         }
     }
 }
