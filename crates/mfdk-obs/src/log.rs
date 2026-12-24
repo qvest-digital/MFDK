@@ -100,6 +100,7 @@ pub mod events {
     pub const REPLICA_REJOIN: Event = event("replica.rejoin", Warn);
     pub const REPLICA_CHANGE_FAILED: Event = event("replica.change_failed", Warn);
     pub const REPLICA_REBUILT: Event = event("replica.rebuilt", Warn);
+    pub const REPLICA_MEMORY_RESET: Event = event("replica.memory_reset", Warn);
     pub const REPLICA_DIVERGED: Event = event("replica.diverged", Warn);
     pub const JOURNAL_REPLAYED: Event = event("replica.journal_replayed", Info);
     pub const REPLICA_RESTAMPED: Event = event("replica.restamped", Warn);
@@ -186,6 +187,7 @@ pub mod events {
         REPLICA_REJOIN,
         REPLICA_CHANGE_FAILED,
         REPLICA_REBUILT,
+        REPLICA_MEMORY_RESET,
         REPLICA_DIVERGED,
         JOURNAL_REPLAYED,
         REPLICA_RESTAMPED,

@@ -738,6 +738,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_memory_resets_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Resets of the signal state to the initial one, since no engine heard held one without a missed read",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_unhashed_ticks_total",
       "type": "counter",
       "unit": "",

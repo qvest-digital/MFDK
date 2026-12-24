@@ -2,7 +2,7 @@
 //! different reads: the set stays on air with one content, and every
 //! engine commits again with equal state.
 
-use mfdk_sim::{Case, Class3, Cut, Elect, Input, MS, Outcome, Part, Rng, Stall, run};
+use mfdk_sim::{Case, Class3, Cut, Elect, Input, MS, Name, Outage, Outcome, Part, Rng, Stall, run};
 use mfdk_time::Rate;
 
 /// Video at 50 fps, and audio at 1 ms of 48 samples.
@@ -114,20 +114,52 @@ fn engines_that_missed_different_reads_all_commit_again() {
 }
 
 // A grain went bad under every engine at once, on each with other bytes.
-// One goes on with the state it has, and the others take it.
+// No state is free of it, so one starts from the initial one, within
+// 100 ms, and the others take it. No engine resets twice.
 #[test]
-fn a_set_whose_every_state_is_in_doubt_is_on_air_at_once() {
-    recovers((20, 1, 0), false, |input, n, tick| {
+fn a_set_whose_every_state_took_a_misread_goes_on_from_the_initial_one() {
+    let bad = |input: &mut Input, n: usize, tick: &dyn Fn(u64) -> u64| {
         input.suspect = (0..n).map(|v| (v, tick(800))).collect();
-    });
+    };
+    recovers((100, 1, 0), false, bad);
+    for block in OUTPUTS {
+        for engines in [3, 2] {
+            let case = case(0, block, engines, bad);
+            let o = run(&case);
+            let on = (800 * MS / case.tau()..).find(|t| o.jumps.contains(t));
+            let at = |v| o.resets.iter().filter(|r| r.0 == v).count();
+            assert!(on.is_some_and(|t| o.resets.iter().any(|r| r.1 == t)));
+            assert!((0..engines).all(|v| at(v) <= 1), "{:?}", o.resets);
+        }
+    }
+}
+
+// One engine alone took no misread: its state is the set's, whichever engine
+// the order prefers, and no engine starts anew.
+#[test]
+fn one_state_without_a_misread_keeps_every_engine_from_a_reset() {
+    for block in OUTPUTS {
+        for engines in [3, 2] {
+            for sound in 0..engines {
+                let case = case(0, block, engines, |input, n, tick| {
+                    let bad = (0..n).filter(|&v| v != sound);
+                    input.suspect = bad.map(|v| (v, tick(800))).collect();
+                });
+                let o = run(&case);
+                assert!(o.conflicts.is_empty(), "{:?}", o.conflicts.first());
+                assert_eq!(o.resets, [], "{block:?} {engines} {sound}");
+            }
+        }
+    }
 }
 
 // The engine on air stops before, while and after the others take its state.
+// Where each of the others missed a read, the output waits for a reset too.
 #[test]
 fn an_engine_lost_during_the_repair_leaves_the_output_to_another() {
     for at in [900, 1_150, 1_250, 1_400] {
         for lost in 0..2 {
-            recovers((60, 3, 1), false, |input, n, tick| {
+            recovers((100, 3, 1), false, |input, n, tick| {
                 scattered(input, n, tick);
                 input.crashes = vec![(lost, at)];
             });
@@ -139,7 +171,7 @@ fn an_engine_lost_during_the_repair_leaves_the_output_to_another() {
 // repair takes. The set recovers once that ends.
 #[test]
 fn reads_missed_faster_than_a_repair_split_nothing() {
-    recovers((60, usize::MAX, 0), false, |input, n, tick| {
+    recovers((120, usize::MAX, 0), false, |input, n, tick| {
         for v in 0..n {
             let every = 90 + 10 * v as u64;
             input
@@ -292,4 +324,165 @@ fn an_engine_on_air_that_loses_its_clock_leaves_the_output_to_another() {
             assert!(full, "{what}: an engine stays out");
         }
     }
+}
+
+// Every state took a misread, up to two ticks apart, while reports are lost:
+// all of one engine's, so the other two hear only each other, or for a
+// moment everyone's. Several engines reset, also from different ticks, and
+// never do two commit one tick with two contents.
+#[test]
+fn engines_that_reset_out_of_contact_commit_no_tick_apart() {
+    let mut apart = [0; 2];
+    for block in OUTPUTS {
+        for (lone, at_ms, len) in [
+            (Some(0), 700, 600),
+            (Some(1), 700, 600),
+            (Some(2), 790, 200),
+            (None, 790, 30),
+            (None, 810, 60),
+            (None, 840, 40),
+            (None, 860, 120),
+        ] {
+            for seed in 0..6 {
+                let mut case = case(seed, block, 3, |input, n, tick| {
+                    let at = |v: usize| tick(800) + (v as u64 * (seed + 1)) % 3;
+                    input.suspect = (0..n).map(|v| (v, at(v))).collect();
+                });
+                let links = (0..3).flat_map(|from| (0..3).map(move |to| (from, to)));
+                case.cuts = links
+                    .filter(|&(from, to)| from != to && lone.is_none_or(|v| v == from || v == to))
+                    .map(|(from, to)| Cut {
+                        from,
+                        to,
+                        at_ms,
+                        len: len * MS,
+                    })
+                    .collect();
+                let o = run(&case);
+                let what = format!("{block:?}, {lone:?} cut at {at_ms} for {len}, seed {seed}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts.first());
+                assert!(measure(&case, &o, 3).1, "{what}: an engine stays out");
+                let differ = o.resets.iter().any(|r| r.1 != o.resets[0].1);
+                apart[usize::from(lone.is_none())] += usize::from(differ);
+            }
+        }
+    }
+    assert!(
+        apart.iter().all(|&n| n > 0),
+        "resets at one tick only: {apart:?}"
+    );
+}
+
+// Every state took a misread and no engine hears another for a moment, while
+// a naming applies. The engine it names resets later than engine 0, or
+// earlier, and one link stays cut: named before its reset, it may not commit
+// from the initial state beside the other, which it does not hear.
+#[test]
+fn an_engine_named_before_its_reset_commits_nothing_beside_another() {
+    let mut apart = 0;
+    for lone in [1, 2] {
+        for dark in [40, 80] {
+            for at_ms in [800, 820] {
+                for seed in 0..2 {
+                    let mut case = case(seed, None, 3, |input, n, tick| {
+                        let at = |v: usize| tick(800) + (v as u64 * seed) % 3;
+                        input.suspect = (0..n).map(|v| (v, at(v))).collect();
+                    });
+                    case.name = Some(Name { at_ms, first: lone });
+                    let cut = |from, to, len| Cut {
+                        from,
+                        to,
+                        at_ms: 790,
+                        len: len * MS,
+                    };
+                    let links = (0..3).flat_map(|from| (0..3).map(move |to| (from, to)));
+                    let links = links.filter(|(from, to)| from != to);
+                    case.cuts = links.map(|(from, to)| cut(from, to, dark)).collect();
+                    case.cuts.push(cut(lone, 0, 300));
+                    let o = run(&case);
+                    let what = format!("{lone} named at {at_ms}, dark {dark}, seed {seed}");
+                    assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts.first());
+                    apart += usize::from(o.resets.iter().any(|r| r.1 != o.resets[0].1));
+                }
+            }
+        }
+    }
+    assert!(apart > 0, "resets at one tick only");
+}
+
+// A gap reaches engine 1 one grain later than the others. Engine 0 does not
+// hear it, misses that grain and holds the next tick in doubt: its digest
+// there equals none engine 1 has, though the two last grains are neighbours.
+#[test]
+fn a_misread_marks_no_digest_like_that_of_the_next_grain() {
+    for until in [22, 23] {
+        let mut case = case(80, None, 3, |_, _, _| ());
+        case.rate = Rate::new(25, 1).unwrap();
+        case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+        case.input = None;
+        case.outage = Some(Outage {
+            from: 21,
+            until,
+            reached: vec![1],
+        });
+        case.cuts = vec![Cut {
+            from: 1,
+            to: 0,
+            at_ms: 820,
+            len: 60 * MS,
+        }];
+        let o = run(&case);
+        assert!(o.conflicts.is_empty(), "{until}: {:?}", o.conflicts.first());
+    }
+}
+
+// Every engine misses the same grains, and the first tick of the gap goes on
+// air on none, as no report gets through in time. Their memories are alike,
+// so none is reset.
+#[test]
+fn a_gap_every_engine_filled_alike_resets_no_memory() {
+    for seed in 0..6 {
+        let mut case = case(seed, None, 3, |_, _, _| ());
+        case.input = None;
+        case.outage = Some(Outage {
+            from: 40,
+            until: 43,
+            reached: vec![0, 1, 2],
+        });
+        let links = (0..3).flat_map(|from| (0..3).map(move |to| (from, to)));
+        case.cuts = links
+            .filter(|(from, to)| from != to)
+            .map(|(from, to)| Cut {
+                from,
+                to,
+                at_ms: 790,
+                len: 60 * MS,
+            })
+            .collect();
+        let o = run(&case);
+        assert!(o.conflicts.is_empty(), "{seed}: {:?}", o.conflicts.first());
+        assert!(!o.committers.contains_key(&40), "{seed}");
+        assert_eq!(o.resets, [], "{seed}");
+    }
+}
+
+// Every state took a misread at one tick and every engine resets at one tick.
+// From there they compute alike: none diverges, also where an audio page
+// began before the reset, and none takes another's state.
+#[test]
+fn engines_reset_at_one_tick_need_no_transfer() {
+    let mut runs = 0;
+    for block in OUTPUTS {
+        for seed in 0..12 {
+            let case = case(seed, block, 3, |input, n, tick| {
+                input.suspect = (0..n).map(|v| (v, tick(800))).collect();
+            });
+            let o = run(&case);
+            if o.resets.len() == 3 && o.resets.iter().all(|r| r.1 == o.resets[0].1) {
+                runs += 1;
+                assert!(o.apart.is_empty(), "{block:?}, seed {seed}: {:?}", o.apart);
+            }
+        }
+    }
+    assert!(runs > 0, "no engines reset at one tick");
 }

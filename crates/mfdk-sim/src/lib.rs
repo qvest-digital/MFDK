@@ -581,6 +581,9 @@ pub struct Outcome {
     /// Class 3: the ticks that ran on another signal state than the one
     /// the output's last committed tick left, or after a tick uncommitted.
     pub jumps: Vec<u64>,
+    /// Class 3: each reset of a voter's signal state, and the tick from
+    /// which it counts.
+    pub resets: Vec<(usize, u64)>,
     /// Each voter's held state of every explicit stamp, in stamp order.
     pub explicit: Vec<Vec<Option<Held>>>,
     /// From each press to the first commit of a tick that shows it, in ns;
@@ -714,6 +717,8 @@ struct Voter {
     grain: Option<u64>,
     /// Class 3: every tick's state folded in, from the first tick computed.
     signal: u64,
+    /// The tick a reset of the signal state is placed at.
+    reset: Option<u64>,
     /// The input's grains folded in, through the last tick decided.
     fed: u64,
     /// The content of the last ticks it committed, or withheld in shadow,
@@ -1447,6 +1452,11 @@ impl Sim<'_> {
                 read = mix(read, observed.timing_at(start).map_or(0, |t| t.m));
             }
             voter.reads.entry(voter.next_read).or_insert(read);
+            // As the runtime's reducer: the first tick not computed yet.
+            if voter.contact.place_reset(start) {
+                voter.reset = Some(voter.next_read);
+                self.out.resets.push((v, voter.next_read));
+            }
             voter.next_read += 1;
         }
     }
@@ -2064,7 +2074,10 @@ impl Sim<'_> {
                 (_, Some(_)) => mix(state, grain),
                 _ => state,
             };
-            let before = voter.signal;
+            let before = match voter.reset == Some(i) {
+                true => 0,
+                false => voter.signal,
+            };
             let signal = mix(before, taken);
             let content = match case.input {
                 None if case.roll.is_some() => {
@@ -2342,6 +2355,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         unit: 0,
         grain: None,
         signal: 0,
+        reset: None,
         fed: 0,
         hashed: BTreeMap::new(),
         states: BTreeMap::new(),

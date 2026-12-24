@@ -175,6 +175,9 @@ pub enum Branch {
     Expired,
     /// Withheld: committed but for its key or version.
     Mismatch,
+    /// Withheld: before the tick from which the voter's memory is the
+    /// function's initial one ([`Contact::ask_reset`]).
+    Reset,
 }
 
 impl Branch {
@@ -192,6 +195,7 @@ impl Branch {
             Branch::Evidence => "evidence",
             Branch::Expired => "expired",
             Branch::Mismatch => "mismatch",
+            Branch::Reset => "reset",
         }
     }
 }
@@ -232,6 +236,7 @@ fn cause(contact: &Contact, c: &Computed, now: u64) -> Option<Branch> {
         (contact.shadowed(now), Branch::Shadow),
         (contact.outdated(t.start), Branch::Outdated),
         (unproven, Branch::Unproven),
+        (contact.resets_after(t.start), Branch::Reset),
     ];
     causes.into_iter().find(|(w, _)| *w).map(|(_, b)| b)
 }
@@ -299,6 +304,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         contact.diverge();
     }
     let t = &c.tick;
+    contact.note_reset(t.start, c.halted);
     let timing = contact.timing(t.start);
     let bound = t.due + c.k + timing.d;
     let hold_end = bound + timing.w;
@@ -329,6 +335,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         // still go to another: only its commit resumes this voter, below.
         if held.is_none() {
             if told && contact.passed(t.start, t.end, t.due, now) {
+                contact.ask_reset(t, now);
                 contact.resume();
             } else if now < bound {
                 return None;
@@ -378,9 +385,13 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             Evidence::Wait
         };
         match evidence {
-            // A state in doubt (`apart` is not 0) goes on air here as it
-            // is: the engine keeps its own memory, not a fresh one.
+            Evidence::Through(_) if apart != 0 && contact.ask_reset(t, now) => {
+                (Decision::Withheld, Branch::Reset)
+            }
             Evidence::Through(silence) => {
+                if apart != 0 {
+                    contact.memory_sound(u64::MAX);
+                }
                 contact.state_silence(&silence, now);
                 (Decision::Through(silence), Branch::Through)
             }
@@ -401,7 +412,11 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             // tick from others, or it was read before a snapshot: its state
             // may differ from here on.
             let other = matches!(branch, Branch::Evidence | Branch::Outdated);
-            if digest != apart || !c.may_commit_through || other {
+            if !c.may_commit_through {
+                contact.misread(t.end);
+            } else if c.digest != 0 {
+                contact.bad_read(t, digest ^ apart, until);
+            } else if digest != apart || other {
                 contact.missed(t.end);
             }
             // Only a unit it computes in shadow can show it equal again.
@@ -2227,6 +2242,7 @@ mod tests {
             cs[0].withdraw(0);
         }
         let (mut state, mut next) = ([0u64; 3], [0u64; 3]);
+        let mut reset = [None; 3];
         let mut out = vec![vec![]; ticks as usize];
         let everywhere = matches!(bad, Bad::Everywhere | Bad::Unranked);
         let suspect = everywhere || matches!(bad, Bad::Suspect | Bad::SuspectRight);
@@ -2269,7 +2285,8 @@ mod tests {
                     } else {
                         index + 1
                     };
-                    let folded = crate::contact::mix(if stateless { 0 } else { state[i] }, read);
+                    let fresh = stateless || reset[i] == Some(index);
+                    let folded = crate::contact::mix(if fresh { 0 } else { state[i] }, read);
                     if wrong && told {
                         (state[i], next[i]) = (folded, 2);
                         continue;
@@ -2281,7 +2298,13 @@ mod tests {
                         cs[i].withdraw(start(1));
                     }
                     cs[i].set_processed(Some(start(index + 1)), None);
-                    let Some(d) = step(&mut cs[i], &computed(index), now) else {
+                    let decided = step(&mut cs[i], &computed(index), now);
+                    // The reducer reads each tick before it starts.
+                    let read = (index..).find(|&k| start(k) > now).unwrap();
+                    if cs[i].place_reset(start(read)) {
+                        assert_eq!(reset[i].replace(read), None, "one reset");
+                    }
+                    let Some(d) = decided else {
                         let handed = |l: &u64| !(told && i == 0 && *l == 1);
                         for later in (index + 1..ticks.min(index + 32)).filter(handed) {
                             hold_ahead(&mut cs[i], &computed(later), now);
@@ -2320,7 +2343,8 @@ mod tests {
                 let ticks = folded(bad, rate, all, false);
                 for (tick, out) in ticks.iter().enumerate() {
                     let least = match bad {
-                        Bad::Everywhere | Bad::Unranked if tick == 1 => 0,
+                        // Dark until the first tick on a fresh memory.
+                        Bad::Everywhere | Bad::Unranked if (1..5).contains(&tick) => 0,
                         Bad::Everywhere | Bad::Unranked if rate.0 == 1_000 && tick < 40 => 0,
                         Bad::Everywhere | Bad::Unranked | Bad::Outranked => 1,
                         _ => 2,
@@ -2331,6 +2355,12 @@ mod tests {
                         "{bad:?} {rate:?} {all}: tick {tick} split: {out:x?}"
                     );
                 }
+                // With every memory holding a misread, the first one back on
+                // air starts from the initial one, and else none does.
+                let back = (2..).find(|&t: &usize| !ticks[t].is_empty()).unwrap();
+                let initial = crate::contact::mix(0, back as u64 + 1);
+                let everywhere = matches!(bad, Bad::Everywhere | Bad::Unranked);
+                assert_eq!(ticks[back][0].1 == initial, everywhere, "{bad:?} {rate:?}");
             }
         }
     }
@@ -2847,6 +2877,123 @@ mod tests {
     fn of_states_all_apart_the_first_ranked_commits_alone() {
         no_split(Bad::Everywhere);
         no_split(Bad::Unranked);
+    }
+
+    // Engine 1 withheld a tick over a failed read. It resets its memory only
+    // where no engine it hears has one without a misread, once per
+    // [`RESET_EVERY`], and until the tick placed it neither commits nor
+    // resumes.
+    #[test]
+    fn a_memory_is_reset_only_where_every_one_heard_holds_a_misread() {
+        use crate::contact::RESET_EVERY;
+        let peer = |c: &mut Contact, misread: bool| {
+            if misread {
+                c.misread(TICK.end);
+            }
+            c.set_status(&TICK, Kind::Withheld, c.apart(), 0, Ids::new(), u64::MAX);
+        };
+        for (second, third, doubted, resets) in [
+            (true, true, false, true),
+            (true, false, false, false),
+            // In doubt, but over no read of its own.
+            (true, false, true, false),
+        ] {
+            let mut cs = in_contact();
+            for c in &mut cs {
+                c.set_built(true, false);
+            }
+            peer(&mut cs[1], second);
+            if doubted {
+                cs[2].missed(TICK.end);
+            }
+            peer(&mut cs[2], third);
+            cs[0].misread(TICK.end);
+            let now = TICK.due + PERIOD;
+            round(&mut cs, now, &[]);
+            let c = &mut cs[0];
+            let case = format!("{second} {third} {doubted}");
+            assert_eq!(c.ask_reset(&TICK, now), resets, "{case}");
+            if !resets {
+                assert!(!c.place_reset(TICK.end), "{case}");
+                continue;
+            }
+            assert!(c.place_reset(TICK.end) && !c.place_reset(TICK.end + MS));
+            c.resume();
+            assert!(c.withdrawn().is_some(), "not before the reset");
+            assert!(c.resets_after(TICK.start) && !c.resets_after(TICK.end));
+            // Not computed there, it is placed again.
+            c.note_reset(TICK.end, true);
+            assert!(c.place_reset(TICK.end + 20 * MS));
+            // Withheld at once, so no peer waits for its word on the tick.
+            let next = at_tick(1);
+            let decided = step(c, &next, next.tick.due);
+            assert_eq!(decided, Some(Decision::Withheld), "{case}");
+            c.note_reset(TICK.end + 20 * MS, false);
+            assert!(!c.resets_after(0));
+            c.misread(TICK.end + 40 * MS);
+            assert!(!c.ask_reset(&TICK, now + RESET_EVERY - 1), "too soon");
+            assert!(c.ask_reset(&TICK, now + RESET_EVERY));
+        }
+    }
+
+    // Engine 1 withheld a tick over a failed read. Its memory holds a misread
+    // where a peer committed the tick from another read, or may have.
+    #[test]
+    fn a_failed_read_is_a_misread_unless_no_peer_committed_it_otherwise() {
+        use crate::contact::mark;
+        use Kind::{Committed, Held, Withheld};
+        for (second, third, misread) in [
+            // Never on air.
+            ((Withheld, 0), (Withheld, 7), false),
+            // On air from the same fill, by one in doubt or not.
+            ((Committed, 9), (Withheld, 0), false),
+            ((Committed, 9 ^ mark(2, false)), (Held, 0), false),
+            ((Committed, 9 ^ mark(2, true)), (Held, 0), false),
+            ((Committed, 0), (Withheld, 0), true),
+            ((Committed, 7), (Withheld, 0), true),
+            // No word of what became of it.
+            ((Withheld, 0), (Held, 0), true),
+        ] {
+            for left in [false, true] {
+                let mut cs = in_contact();
+                let until = TICK.due + PERIOD;
+                for (c, (kind, digest)) in cs[1..].iter_mut().zip([second, third]) {
+                    c.set_status(&TICK, kind, digest, 0, Ids::new(), u64::MAX);
+                }
+                cs[0].bad_read(&TICK, 9, until);
+                assert_eq!(cs[0].apart(), mark(1, false));
+                round(&mut cs, until, &[]);
+                // It left the reports, or the engine is about to go on air.
+                if left {
+                    cs[0].period(until + 1, |_, _| ());
+                } else {
+                    cs[0].ask_reset(&TICK, until);
+                }
+                let case = format!("{second:?} {third:?} {left}");
+                assert_eq!(cs[0].apart(), mark(1, misread), "{case}");
+            }
+        }
+    }
+
+    // A naming that applied by the tick of a reset says nothing of the memory
+    // the engine has from there.
+    #[test]
+    fn a_naming_applied_by_a_reset_resumes_no_engine_after_it() {
+        let reset = 60 * MS;
+        for (at, resumes) in [(40 * MS, false), (reset + 1, true)] {
+            let mut cs = in_contact();
+            let c = &mut cs[0];
+            c.set_built(true, false);
+            c.misread(1);
+            let order = naming(&[1], 0, at, 7);
+            c.follow(crate::store::Change::Committed(&order), 0);
+            assert!(c.named_from(reset + 1));
+            // By then it hears no engine without a misread.
+            let alone = TICK.due + 1_000 * MS;
+            assert!(c.ask_reset(&TICK, alone) && c.place_reset(reset));
+            c.note_reset(reset, false);
+            assert_eq!(c.named_from(reset + 1), resumes, "{at}");
+        }
     }
 
     // Two engines that withheld a tick their peer committed from a fill do not

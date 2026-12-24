@@ -116,7 +116,9 @@ The state on air is the set's. The engines in doubt come back with it:
   so a repair takes a start of the process and the join. The kubelet backs
   off a container that restarts often.
 - With every state in doubt, one engine commits by its rank, at equal ranks
-  the lowest id, from the state it has. The content can jump there once.
+  the lowest id. The content can jump there once. It keeps its state unless
+  every engine it hears missed a read; then it
+  [resets it](#a-reset-of-the-memory) first.
   The next naming puts that engine first, which ends its doubt, and the
   others then take its state.
 - An engine in shadow over a doubt commits by its rank again once it hears
@@ -181,8 +183,65 @@ state, leaves that tick dark. Reads missed faster than a repair cost such
 ticks.
 
 A state that holds garbage, such as a filter fed a grain that went bad
-while it was read, is carried on when every state is in doubt: it leaves
-the output as fast as the function forgets its input.
+while it was read, is carried on where an engine resets no more within the
+60 s, or where a tick from a missed read was committed: it leaves the output
+as fast as the function forgets its input.
+
+### A reset of the memory
+
+A misread is a withheld tick that the engine may have computed from other
+input than the set did:
+
+| The tick was computed from | A misread |
+|---|---|
+| a grain that went bad while it was read | always |
+| a read that failed or repeated a grain, and a peer committed the tick on another digest | yes |
+| the same, and a peer committed it on the same digest | no: both filled the gap alike |
+| the same, and every other engine withheld it, or a majority held it silent since before the fence | no: the tick was never on air |
+| the same, and an engine never told what it did with the tick | yes: it may have committed it |
+
+An engine whose state holds one tells its peers so in the digest of its ticks.
+While one engine heard has a state without a misread, no engine resets. When
+none has, the engine about to go on air, by its rank or by a naming, starts
+again from the initial signal state, the `Default` of the function
+(`Contact::ask_reset`):
+
+```text
+tick        T-1       T                R-1      R          R+1 ...
+engine 1    misread   would commit:    withheld initial    commits by
+            withheld  withheld, asks            state,     its rank
+                      for a reset               commits
+engine 2    misread   withheld         withheld shadow,    first whole unit
+            withheld                            sees the   differs: takes
+                                                commit     engine 1's state
+```
+
+- R is the next tick the engine's reducer steps, which the tick thread has
+  not begun. The swap is that of a [restart
+  empty](reducer.md#restart-empty).
+- The engine withholds every tick before R, and no naming or equal unit
+  resumes it until then. So no peer can resume on a unit of the old state.
+- From R on it still commits by its rank alone, and the others take its
+  state. Two engines that reset at one tick compute equal units and need no
+  transfer. An engine that reset and then sees a better one commit takes
+  that one's state.
+- A naming that applied by R says nothing of the state from R on, so it
+  resumes no engine that reset. A later one does.
+- The commands keep their effect, those applied before R too: they are in
+  the product state, which the log decides and a reset does not touch. Lost
+  is what `process` gathered in the signal state: the gain of a limiter, the
+  pictures of a delay, a held picture.
+
+The output is dark from T until R, or until the engine that commits first
+reaches its own R: 3 ticks at 50 ticks a second and about 45 ms at 1 ms
+ticks in the simulator, with M 10, w 8 and g 6 ms.
+
+An engine resets at most once in 60 s. In between it goes on air with the
+state it has, as if a peer had one without a misread. So where reads are
+missed all the time the output does not pause again and again: an operator
+sees one `replica.memory_reset` and one step of
+`mfdk_replica_memory_resets_total` a minute per engine at most, and between
+them content that holds the fills of the missed reads.
 
 ## Evidence
 

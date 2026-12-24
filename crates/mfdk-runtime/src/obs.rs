@@ -233,6 +233,7 @@ struct Replica {
     diverged: Vec<Gauge>,
     restarted: Vec<(&'static str, Gauge)>,
     rejoins: Vec<(&'static str, Counter)>,
+    memory_resets: Counter,
     unhashed: Counter,
     /// Per output.
     no_majority: Vec<Counter>,
@@ -726,6 +727,13 @@ impl Obs {
         let on = f64::from(u8::from(check.is_some()));
         self.start_bound.set(on);
         *self.ready_hold.lock().unwrap_or_else(|e| e.into_inner()) = check;
+    }
+
+    /// Counts a reset of the signal state no engine held without a misread.
+    pub(crate) fn memory_reset(&self) {
+        if let Some(r) = &self.replica {
+            r.memory_resets.inc();
+        }
     }
 
     /// Holds the start for `hold`, or releases it with `None`. An input it
@@ -1557,6 +1565,7 @@ impl Replica {
             rejoins: (mfdk_replica::rejoin::CAUSES.iter())
                 .map(|&c| (c, r.counter(REJOINS, &[("cause", c)])))
                 .collect(),
+            memory_resets: r.counter("mfdk_replica_memory_resets_total", &[]),
             unhashed: r.counter("mfdk_replica_unhashed_ticks_total", &[]),
             no_majority: (b.outputs.iter())
                 .map(|o| r.counter("mfdk_replica_no_majority_hash_total", &[("output", o)]))
@@ -2371,6 +2380,7 @@ mod tests {
         o.unattributed();
         o.gate_timed_out();
         o.rejoins(&BTreeMap::from([("leave".into(), 3), ("fresh".into(), 1)]));
+        o.memory_reset();
         let mode = |text: &str, m: &str| value(text, &format!("mfdk_auth_mode{{mode=\"{m}\"}}"));
         assert_eq!(mode(&o.registry.render(), "none"), 1.0);
         o.set_auth_mode("off");
@@ -2410,6 +2420,7 @@ mod tests {
         let text = o.registry.render();
         let v = |s: &str| value(&text, s);
         assert_eq!(v("mfdk_replica_unhashed_ticks_total"), 1.0);
+        assert_eq!(v("mfdk_replica_memory_resets_total"), 1.0);
         assert_eq!(
             v("mfdk_replica_no_majority_hash_total{output=\"out\"}"),
             2.0

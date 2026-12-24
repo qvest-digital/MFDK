@@ -2495,6 +2495,32 @@ fn a_shadow_voter_resumes_on_its_first_matching_unit() {
     );
 }
 
+// A unit begun before a memory was reset mixes two of them, such as an audio
+// page over that tick: it neither resumes the voter nor diverges it.
+#[test]
+fn a_unit_begun_before_a_reset_is_compared_with_none() {
+    let mut cs = mesh(2);
+    let next = Tick {
+        index: 2,
+        start: END,
+        end: 2 * END,
+        due: END + DUE,
+        ..TICK
+    };
+    cs[0].misread(1);
+    cs[0].set_shadow(true);
+    for (c, kind) in cs.iter_mut().zip([Kind::Withheld, Kind::Committed]) {
+        c.set_status(&next, kind, c.apart(), 0, Fixed::new(), u64::MAX);
+        c.record_unit(unit(next.index, 5));
+    }
+    round(&mut cs, 0, &[]);
+    let compared = |c: &Contact| c.unit_resume(&next, Unit::at(next.index, next.start));
+    assert_eq!(compared(&cs[0]), crate::verify::Resume::Resume);
+    // By then the peer is silent, and none without a misread is heard.
+    assert!(cs[0].ask_reset(&next, 1_000 * DUE) && cs[0].place_reset(next.end));
+    assert_eq!(compared(&cs[0]), crate::verify::Resume::Wait);
+}
+
 // A voter in shadow with no hashed output leaves it at a unit that
 // started at or after the first tick of its output reported there,
 // once established: not before that tick is reported, not on a unit

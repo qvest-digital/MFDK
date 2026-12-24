@@ -2813,7 +2813,7 @@ impl Decider {
             let diverged = diverged || !contact.built();
             clock.set_g(contact.timing(now).g);
             if missed {
-                contact.missed(held.suspect);
+                contact.misread(held.suspect);
             }
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.

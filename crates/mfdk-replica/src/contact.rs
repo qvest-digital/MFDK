@@ -91,6 +91,11 @@ const PLACED: u64 = 1_000_000_000;
 /// then has arrived or counts no more ([`plausible`]).
 const DROPPED: u64 = 2_000_000_000;
 
+/// The least time between two resets of a voter's memory, in ns
+/// ([`Contact::ask_reset`]): with reads missed all the time, the output
+/// pauses for one no more often.
+pub(crate) const RESET_EVERY: u64 = 60_000_000_000;
+
 /// How long past M and the reach of a fence point
 /// ([`Contact::fence_reach`]) an earlier configuration is kept once a later one
 /// committed, in ns: longer than a tick is held. A tick held longer still
@@ -303,6 +308,18 @@ struct Status {
     settled: bool,
     /// The peers whose reports showed that they withheld it.
     told: Ids,
+}
+
+/// A tick this voter withheld over a read that failed or repeated a grain,
+/// until it is known whether a peer committed it on other inputs.
+#[derive(Clone, Debug)]
+struct BadRead {
+    tick: Tick,
+    digest: u64,
+    /// Past this instant every other voter has decided the tick.
+    until: u64,
+    /// The peers that withheld it too.
+    withheld: Ids,
 }
 
 /// A tick of one output: its index, its range and its due time, TAI ns.
@@ -531,6 +548,20 @@ pub struct Contact {
     /// the set's ([`Contact::missed`]), 0 once it resumed: no unit begun
     /// before it, of any output, resumes the voter.
     missed_end: u64,
+    /// The end of the newest tick this voter computed from a read that
+    /// failed and that did not go on air ([`Contact::misread`]), 0 when its
+    /// memory holds none.
+    misread_end: u64,
+    bad_reads: Vec<BadRead>,
+    /// The start of the tick from which this voter's memory is the
+    /// function's initial one, until it decides that tick: `u64::MAX` while
+    /// asked for ([`Contact::ask_reset`]) and not placed yet.
+    reset: Option<u64>,
+    /// Since the last reset: a naming that applied before says nothing of
+    /// this voter's memory.
+    memory_from: u64,
+    /// When this voter asked for a reset last.
+    reset_asked: Option<u64>,
     /// The state itself is in doubt, not only unproven as one just taken
     /// from a donor is: with no output hashed, only another one ends that.
     lost: bool,
@@ -677,6 +708,11 @@ impl Contact {
             building: Vec::new(),
             withheld_end: Vec::with_capacity(UNITS),
             missed_end: 0,
+            misread_end: 0,
+            bad_reads: Vec::with_capacity(TICKS),
+            reset: None,
+            memory_from: 0,
+            reset_asked: None,
             lost: false,
             stateless: false,
             awaited: Fixed::new(),
@@ -2765,6 +2801,7 @@ impl Contact {
     /// [`Contact::set_joined`]: a unit begun before the hand-off holds
     /// samples computed without the state.
     pub fn took_state(&mut self) {
+        self.memory_sound(u64::MAX);
         self.set_built(true, false);
         self.contradicted = false;
         self.undiverge();
@@ -2929,6 +2966,7 @@ impl Contact {
             self.known[i].retimes = l.retimes;
         }
         self.note_other(report);
+        self.note_bad_reads(report);
         self.compare_awaited();
     }
 
@@ -3306,6 +3344,156 @@ impl Contact {
         }
     }
 
+    /// Counts a tick that ended at `end`, computed from a read that failed
+    /// or bytes that went bad and not on air, as missed
+    /// ([`Contact::missed`]): this voter's memory holds what the read gave.
+    pub fn misread(&mut self, end: u64) {
+        self.missed(end);
+        if !self.stateless {
+            self.misread_end = self.misread_end.max(end);
+        }
+    }
+
+    /// Whether this voter, whose state is in doubt and which no better one
+    /// keeps off the air at `now`, resets its memory before it goes on air
+    /// with `tick`: its memory holds a misread, and so does that of every
+    /// engine it hears. A reset pending counts. At most one in
+    /// [`RESET_EVERY`]: in between the voter goes on with what it has.
+    pub fn ask_reset(&mut self, tick: &Tick, now: u64) -> bool {
+        let sound = |p: &Peer| {
+            let Some(r) = p.last.as_ref() else {
+                return false;
+            };
+            let runs = r.status.iter().filter(|s| s.output == tick.output);
+            let newest = runs.max_by_key(|s| s.to);
+            r.own.role == Role::Engine
+                && r.own.built
+                && !r.own.diverged
+                && newest.is_none_or(|s| {
+                    s.kind == Kind::Committed || [0, mark(p.id, false)].contains(&s.digest)
+                })
+        };
+        self.judge_bad_reads(now, true);
+        if self.reset.is_none()
+            && self.misread_end != 0
+            && (self.reset_asked).is_none_or(|at| now.saturating_sub(at) >= RESET_EVERY)
+            && !(self.peers.iter()).any(|p| !self.silent(p.id, now) && sound(p))
+        {
+            (self.reset, self.reset_asked) = (Some(u64::MAX), Some(now));
+        }
+        self.reset.is_some()
+    }
+
+    /// Places the reset asked for, if any, at the tick that starts at
+    /// `start`, which the reducer reads and the tick thread has not begun:
+    /// whether the caller swaps the initial memory in there. No unit begun
+    /// before resumes the voter.
+    pub fn place_reset(&mut self, start: u64) -> bool {
+        let places = self.reset == Some(u64::MAX);
+        if places {
+            self.reset = Some(start);
+            self.missed(start);
+        }
+        places
+    }
+
+    /// Whether a tick that starts at `t` comes before a pending reset.
+    pub fn resets_after(&self, t: u64) -> bool {
+        self.reset.is_some_and(|r| t < r)
+    }
+
+    /// This voter decides the tick that starts at `t`. At the tick of a
+    /// reset its memory is the initial one, and no naming applied by then
+    /// resumes it; `halted` there, the tick was not computed and the reset
+    /// is asked for again.
+    pub(crate) fn note_reset(&mut self, t: u64, halted: bool) {
+        let Some(r) = self.reset.filter(|&r| t >= r) else {
+            return;
+        };
+        self.reset = halted.then_some(u64::MAX);
+        if halted {
+            return;
+        }
+        self.memory_sound(r);
+        self.memory_from = r + 1;
+    }
+
+    /// The memory this voter has at `end` is the set's, whatever it holds.
+    pub(crate) fn memory_sound(&mut self, end: u64) {
+        if self.misread_end <= end {
+            self.misread_end = 0;
+        }
+        self.bad_reads.retain(|b| b.tick.end > end);
+    }
+
+    /// Counts a withheld `tick`, read as `digest` tells, as missed
+    /// ([`Contact::missed`]). It counts as a misread too
+    /// ([`Contact::misread`]) unless no peer committed it on other inputs:
+    /// filled alike, or never on air, it leaves the memory no worse than
+    /// the set's.
+    pub(crate) fn bad_read(&mut self, tick: &Tick, digest: u64, until: u64) {
+        self.missed(tick.end);
+        if !self.stateless {
+            self.bad_reads.push(BadRead {
+                tick: *tick,
+                digest,
+                until,
+                withheld: Ids::new(),
+            });
+        }
+    }
+
+    fn note_bad_reads(&mut self, report: &Report) {
+        if report.own.role != Role::Engine {
+            return;
+        }
+        let from = report.from;
+        let mut misread = 0;
+        self.bad_reads
+            .retain_mut(|b| match status_of(report, &b.tick) {
+                Some(r) if r.kind == Kind::Committed => {
+                    let own = r.digest ^ b.digest;
+                    if ![0, mark(from, false), mark(from, true)].contains(&own) {
+                        misread = misread.max(b.tick.end);
+                    }
+                    false
+                }
+                Some(r) if r.kind == Kind::Withheld && !b.withheld.contains(&from) => {
+                    b.withheld.push(from).is_ok()
+                }
+                _ => true,
+            });
+        if misread != 0 {
+            self.misread(misread);
+        }
+    }
+
+    /// Judges the bad reads decided everywhere by `now`, or `all`: one that
+    /// some engine may have committed on other inputs is a misread.
+    fn judge_bad_reads(&mut self, now: u64, all: bool) {
+        let judged = |b: &&BadRead| all || b.until < now;
+        let may_be_on_air = |b: &&BadRead| {
+            let configs = self.in_force(b.tick.end, now);
+            configs.is_none_or(|mut c| {
+                c.any(|c| {
+                    c.sets.iter().flatten().any(|&v| {
+                        let last = self.peer(v).and_then(|p| p.last.as_ref());
+                        v != self.me
+                            && last.is_none_or(|r| r.own.role != Role::Witness)
+                            && !b.withheld.contains(&v)
+                            && !self.held_silent(v, &b.tick, now)
+                    })
+                })
+            })
+        };
+        let bad = self.bad_reads.iter().filter(judged).filter(may_be_on_air);
+        let end = bad.map(|b| b.tick.end).max();
+        self.bad_reads.retain(|b| !judged(&b));
+        if let Some(end) = end {
+            self.misread(end);
+        }
+    }
+
     /// Counts a naming of another that applied at `at` as missed
     /// ([`Contact::missed`]): that one's state may not be this voter's. A
     /// state in doubt before is no more lost by it.
@@ -3318,11 +3506,12 @@ impl Contact {
     /// What a digest of this voter's ticks is combined with (xor) while its
     /// state may differ from the set's since [`Contact::missed`], 0 while
     /// it does not: a digest covers what a tick read, not the state it ran
-    /// on.
+    /// on. Its value tells the peers whether the memory holds a misread
+    /// ([`Contact::ask_reset`]).
     pub fn apart(&self) -> u64 {
         match self.missed_end {
             0 => 0,
-            _ => mix(0, self.me),
+            _ => mark(self.me, self.misread_end != 0),
         }
     }
 
@@ -3475,8 +3664,9 @@ impl Contact {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn. Its
-    /// state is the set's, whatever a peer committed so far.
+    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn, and
+    /// so does one whose memory is reset at a tick to come. Its state is the
+    /// set's, whatever a peer committed so far.
     pub fn resume(&mut self) {
         self.resume_through(u64::MAX);
     }
@@ -3485,9 +3675,10 @@ impl Contact {
     /// that ends later and that a peer committed from other reads still puts
     /// it in doubt.
     pub(crate) fn resume_through(&mut self, end: u64) {
-        if !self.diverged {
+        if !self.diverged && self.reset.is_none() {
             self.own.withdrawn = None;
             self.missed_end = 0;
+            self.memory_sound(end);
             self.lost = false;
             let equal = self.ticks.iter_mut().filter(|s| s.end <= end);
             equal.for_each(|s| s.settled = true);
@@ -3819,7 +4010,8 @@ impl Contact {
         !self.diverged
             && self
                 .baseline_at(t)
-                .is_some_and(|o| o.at >= w && !o.late && o.ids.first() == Some(&self.me))
+                .filter(|o| o.at >= w.max(self.memory_from) && !o.late)
+                .is_some_and(|o| o.ids.first() == Some(&self.me))
     }
 
     /// Whether a committed verdict agreed with `voter` since the last that
@@ -4157,8 +4349,11 @@ impl Contact {
             && self.departing.is_none()
             && !self.committing_donor(now);
         if rebuilds {
+            self.judge_bad_reads(now, true);
+            let misread = self.misread_end;
             self.took_state();
             self.missed(1);
+            self.misread_end = misread;
         }
         rebuilds
     }
@@ -4701,6 +4896,17 @@ fn status_of<'a>(report: &'a Report, tick: &Tick) -> Option<&'a Run> {
         .find(|r| r.output == tick.output && r.from <= tick.index && tick.index < r.to)
 }
 
+/// What voter `id` marks the digests of its ticks with while its state is
+/// in doubt ([`Contact::apart`]), `misread` where its memory holds one. No
+/// two marks are near each other or 0, so none turns one digest into another
+/// that differs in a few bits.
+pub(crate) fn mark(id: NodeId, misread: bool) -> u64 {
+    match mix(0, id) {
+        sound if misread => mix(sound, 1),
+        sound => sound,
+    }
+}
+
 /// FNV-1a over the bytes of `value`, continuing from `digest`; never 0
 /// once anything is mixed in.
 pub(crate) fn mix(digest: u64, value: u64) -> u64 {
@@ -4723,6 +4929,7 @@ pub(crate) mod departures;
 
 impl Contact {
     fn prepare_report(&mut self, now: u64, silence: u64) {
+        self.judge_bad_reads(now, false);
         // What became of a withheld tick is unknown while an engine did not
         // tell of it in time: that one may have committed it from other reads.
         let engine = |p: &&Peer| p.last.as_ref().is_none_or(|r| r.own.role == Role::Engine);
