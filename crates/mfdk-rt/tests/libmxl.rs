@@ -5342,17 +5342,18 @@ fn a_held_member_flow_is_taken_over_and_its_earlier_commits_are_not_foreign() {
 const SKIPPED: u64 = 3;
 
 /// Runs `lane` from `start` to the due time of the tick 4 past `first`,
-/// every output byte 0x11.
+/// every output byte 0x11 and the outcome of `first` `outcome`.
 fn run_from<'l>(
     lane: &mut Lane<'_, 'l, u8, Mxl<'l>>,
     schedule: &Schedule<Mxl<'l>>,
     start: u64,
     first: u64,
+    outcome: Outcome,
 ) {
     let end = schedule.times(first + 4).unwrap().due;
     let stop = AtomicBool::new(false);
     let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
-    let step = |_, t: &mut Tick<'_>, _: &u8| {
+    let step = |k, t: &mut Tick<'_>, _: &u8| {
         let (_, mut outs) = t.split();
         if schedule.block() == 1 {
             outs.get_mut(OUT).fill(0x11);
@@ -5361,7 +5362,7 @@ fn run_from<'l>(
                 part.fill(0x11);
             }
         }
-        Outcome::Write
+        if k == first { outcome } else { Outcome::Write }
     };
     assert_eq!(hard::run(lane, step, &clock, &stop), Stop::Stopped);
 }
@@ -5390,7 +5391,7 @@ fn the_grains_a_takeover_skips_read_as_invalid() {
     for index in first - SKIPPED - grains..first - SKIPPED {
         holder.commit(index);
     }
-    run_from(&mut lane, &video, start, first);
+    run_from(&mut lane, &video, start, first, Outcome::Write);
     for index in first - SKIPPED..first {
         assert_eq!(reader.grain(index).err(), Some(Failure::Invalid));
     }
@@ -5406,7 +5407,7 @@ fn the_grains_a_takeover_skips_read_as_invalid() {
 
 // As for grains: the ring still holds samples of a ring earlier between the
 // last ones left and the first tick, which libmxl reads as good. They read
-// as zeros.
+// as zeros, whether that tick is committed or withheld.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn the_samples_a_takeover_skips_read_as_zeros() {
@@ -5419,30 +5420,33 @@ fn the_samples_a_takeover_skips_read_as_zeros() {
     let rate = Rate::new(48000, 1).unwrap();
     let audio = Schedule::new(math, rate, 480, 1, true, Profile::Singleton, timing()).unwrap();
     let first = audio.first_tick(start, 20 * MS).unwrap();
-    let holder = Holder::new(&libmxl, &dir.0, &audio_output().def);
-    let (_feeder, taker) = params(&audio, first, u64::MAX, start);
-    let out = vec![audio_output()];
-    let (mut lane, _reports, _opener) =
-        Lane::new(&domain, audio, 1, first, taker, vec![], out, None).unwrap();
-    let reader = domain
-        .reader(&audio_output().def.id, Format::Audio, rate)
-        .unwrap();
-    let half = reader.depth().unwrap();
-    let left = (first - SKIPPED) * 480;
-    holder.commit_samples(left - half, half as usize);
-    holder.commit_samples(left, half as usize);
-    run_from(&mut lane, &audio, start, first);
-    let bytes = |from, to| {
-        let [a, b] = reader.samples(from..to).unwrap().channel(0);
-        [a, b].concat()
-    };
-    assert!(bytes(left - 480, left).iter().all(|&b| b == 0x5a));
-    assert!(bytes(left, first * 480).iter().all(|&b| b == 0));
-    assert!(
-        bytes(first * 480, (first + 1) * 480)
-            .iter()
-            .all(|&b| b == 0x11)
-    );
+    let withheld = (Outcome::Suspect("withheld"), first + 1);
+    for (outcome, written) in [(Outcome::Write, first), withheld] {
+        let holder = Holder::new(&libmxl, &dir.0, &audio_output().def);
+        let (_feeder, taker) = params(&audio, first, u64::MAX, start);
+        let out = vec![audio_output()];
+        let (mut lane, _reports, _opener) =
+            Lane::new(&domain, audio, 1, first, taker, vec![], out, None).unwrap();
+        let reader = domain
+            .reader(&audio_output().def.id, Format::Audio, rate)
+            .unwrap();
+        let half = reader.depth().unwrap();
+        let left = (first - SKIPPED) * 480;
+        holder.commit_samples(left - half, half as usize);
+        holder.commit_samples(left, half as usize);
+        run_from(&mut lane, &audio, start, first, outcome);
+        let bytes = |from, to| {
+            let [a, b] = reader.samples(from..to).unwrap().channel(0);
+            [a, b].concat()
+        };
+        assert!(bytes(left - 480, left).iter().all(|&b| b == 0x5a));
+        assert!(bytes(left, written * 480).iter().all(|&b| b == 0));
+        assert!(
+            bytes(written * 480, (written + 1) * 480)
+                .iter()
+                .all(|&b| b == 0x11)
+        );
+    }
 }
 
 // Another process's commit after the lane's first commit on an output is a
