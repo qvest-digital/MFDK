@@ -776,7 +776,7 @@ pub unsafe extern "C" fn mfdk_d_domain(
             decl.compute_us(x.compute_us);
         }
         if x.params_pool_max_bytes != 0 {
-            decl.params_pool_max_bytes(x.params_pool_max_bytes);
+            return Err("params_pool_max_bytes is reserved and has to be 0".into());
         }
         if !b.domains.contains(&name) {
             b.domains.push(name);
@@ -1236,8 +1236,8 @@ pub unsafe extern "C" fn mfdk_d_device(
         // SAFETY: NUL-terminated strings or NULL.
         let resource = unsafe { text(dev.resource, "the device resource")? };
         let mut device = mfdk::Device::new(resource, dev.count);
-        if dev.memory_mib > 0 {
-            device = device.memory_mib(dev.memory_mib);
+        if dev.memory_mib != 0 {
+            return Err("memory_mib is reserved and has to be 0".into());
         }
         let backend = match dev.backend {
             MFDK_BACKEND_NONE => None,

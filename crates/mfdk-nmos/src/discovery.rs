@@ -165,9 +165,7 @@ impl Discovery {
         found.sort_by_key(|r| (r.priority, self.order.hash_one(r.addr)));
         let mut next = Vec::new();
         for r in found {
-            let http = Http {
-                addr: r.addr.to_string(),
-            };
+            let http = Http::new(r.addr.to_string());
             if !next.contains(&http) {
                 next.push(http);
             }

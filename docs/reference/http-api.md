@@ -48,7 +48,9 @@ request body not received within 30 s is `malformed`.
 A command id is 32 lowercase hex digits. A node id is a 64-bit number,
 written in decimal as a string: most are above 2^53, where a JSON number
 loses digits in a browser. A query value with a percent escape that is
-not two hex digits, or that is not UTF-8 once decoded, is `malformed`.
+not two hex digits, or that is not UTF-8 once decoded, is `malformed`,
+and so is a `status` other than those the [OpenAPI document](#openapi)
+lists.
 
 ## The view
 

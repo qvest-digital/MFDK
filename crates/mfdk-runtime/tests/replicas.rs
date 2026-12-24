@@ -3092,6 +3092,33 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
     });
 }
 
+// The decider reads the timeline and the contact core under two locks. A
+// decision that commits between the two is gone from the core's open
+// entries, while what the timeline said lacks it: such a tick waits for
+// the next turn instead of committing.
+#[test]
+fn a_tick_waits_while_the_core_knows_a_commit_its_timeline_lacks() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
+            assert!(Instant::now() < deadline, "no tick committed");
+            tick += 1;
+        }
+        replicas[0].exchange.with(|c, _| {
+            let mut ahead = c.last_committed().unwrap();
+            ahead.index += 1_000;
+            c.note_commit(ahead);
+        });
+        let (decided, _) = decide(&mut fences, tick + 1, [0; 3]);
+        assert!(!decided[0], "{decided:?}");
+    });
+}
+
 // A clock step fences the replica's ticks until its clock is verified
 // again, and the decider then releases the fence: a tick commits only if
 // the replica was verified again before its earliest commit, whenever the

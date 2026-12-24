@@ -5,7 +5,7 @@
 //! [`crate::wire`] followed by the report in postcard, at most
 //! [`MAX_REPORT`] bytes in all.
 
-use heapless::Vec;
+use heapless::{String, Vec};
 use openraft::LogId;
 use serde::{Deserialize, Serialize};
 
@@ -33,8 +33,10 @@ pub const UNRESOLVED: usize = 64;
 pub const UNITS: usize = 16;
 /// The most input records one report carries.
 pub const INPUTS: usize = 16;
+/// The most bytes of one cause in a port record.
+pub const CAUSE: usize = 96;
 /// The largest frame of a report, length included. A report with every
-/// field at capacity takes about 12.2 KiB.
+/// field at capacity takes about 12.5 KiB.
 pub const MAX_REPORT: usize = 13 << 10;
 
 /// Voter ids, as many as a joint configuration holds.
@@ -84,8 +86,6 @@ pub struct Report {
     /// stopped keeping them. The addressee withholds until its log holds
     /// this entry.
     pub unlisted_through: Option<LogId<NodeId>>,
-    /// The leader's estimate E of the most advanced processed end, in ns.
-    pub estimate: Option<u64>,
     /// The highest stamping floor P the sender has seen, in ns.
     pub floor: Option<u64>,
     pub slack: Vec<Slack, SLACK>,
@@ -119,6 +119,8 @@ pub struct Report {
     pub fault: Option<Fault>,
     /// What the restart rules read of the sender.
     pub standing: Standing,
+    /// The sender's newest record of one NMOS port, each port's in turn.
+    pub port: Option<PortRecord>,
 }
 
 /// What the restart rules ([`crate::restart`]) read of a report's sender.
@@ -169,6 +171,50 @@ pub struct InputRecord {
     pub history_ns: u64,
     /// A digest of its flow definition.
     pub flow: u64,
+}
+
+/// What one engine's BCP-008 monitor judged of one NMOS port. The levels
+/// and causes are in the order link, flow, clock, content, numbered as
+/// BCP-008 does: 0 inactive, 1 healthy, 2 partially healthy, 3 unhealthy.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortRecord {
+    /// A digest of the port's command, alike in every build that has it.
+    pub port: u64,
+    /// The apply point of the activation the port was judged under, 0 for
+    /// none.
+    pub activation: u64,
+    /// The port is within its reporting delay after an activation or the
+    /// engine's start: its levels do not count yet.
+    pub settling: bool,
+    pub levels: [u8; 4],
+    /// Why the flow and the content are not healthy.
+    pub causes: [String<CAUSE>; 2],
+    /// Since when `counts` count: the last reset, TAI ns, 0 for the
+    /// process's start.
+    pub epoch: u64,
+    /// The units a receiver lost and got late, or a sender's failed
+    /// commits, as libmxl-monitoring tells them apart.
+    pub counts: [u64; 3],
+    pub total: PortTotal,
+}
+
+/// As much of `text` as a port record holds.
+pub fn cause(text: &str) -> String<CAUSE> {
+    let mut out = String::new();
+    // Fails at the first character that does not fit.
+    let _ = text.chars().try_for_each(|c| out.push(c));
+    out
+}
+
+/// What a set counted at one NMOS port, as one engine holds it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortTotal {
+    /// The reset it counts from. A later one's total replaces it.
+    pub epoch: u64,
+    /// The transitions to a less healthy status, by domain.
+    pub transitions: [u64; 4],
+    /// The engines' `counts`, summed.
+    pub counts: [u64; 3],
 }
 
 /// One replica's hash of one unit of an output.
@@ -290,8 +336,6 @@ pub struct Own {
     /// The start of the first tick from which this engine is withdrawn:
     /// it commits only through on evidence.
     pub withdrawn: Option<u64>,
-    /// The kernel's TAI offset on the sender's node, in whole seconds.
-    pub tai_offset_s: i32,
     /// When the sender's clock last stepped, on its clock after the step.
     /// A peer drops its exchanges with the sender from before it.
     pub stepped_at: Option<u64>,
@@ -393,7 +437,6 @@ pub(crate) fn full() -> Report {
         processed: Some(u64::MAX),
         build_ns: Some(u64::MAX),
         withdrawn: Some(u64::MAX),
-        tai_offset_s: i32::MIN,
         stepped_at: Some(u64::MAX),
         clock_verified: true,
         required_g: Some(u64::MAX),
@@ -437,7 +480,6 @@ pub(crate) fn full() -> Report {
         },
         unlisted_min: Some(u64::MAX),
         unlisted_through: Some(id(2)),
-        estimate: Some(u64::MAX),
         floor: Some(u64::MAX),
         own,
         revision: Some(u64::MAX),
@@ -520,6 +562,20 @@ pub(crate) fn full() -> Report {
         at: u64::MAX,
         commands: Some((slot, slot)),
     });
+    r.port = Some(PortRecord {
+        port: u64::MAX,
+        activation: u64::MAX,
+        settling: true,
+        levels: [3; 4],
+        causes: [(); 2].map(|()| cause(&"x".repeat(CAUSE + 1))),
+        epoch: u64::MAX,
+        counts: [u64::MAX; 3],
+        total: PortTotal {
+            epoch: u64::MAX,
+            transitions: [u64::MAX; 4],
+            counts: [u64::MAX; 3],
+        },
+    });
     for i in 0..HEARD as u64 {
         r.heard
             .push(Heard {
@@ -543,7 +599,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_521, 791));
+        assert_eq!((len, MAX_REPORT - len), (12_780, 532));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

@@ -76,13 +76,14 @@ round trip and not of the period lateness.
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w, and whether each changes the timing: at most 64, lowest apply point first |
 | `unlisted_min` | the lowest apply point left out of a full listing |
 | `unlisted_through` | the last entry up to which the sender cannot list every one above the addressee's commit index |
-| `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
+| `floor` | the highest stamping floor the sender has seen |
 | `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender's log committed it |
 | `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time, and the start of its withdrawal |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
 | `unresolved` | log indices of the entries sender holds unresolved: at most 64 |
 | `standing` | what the restart rules read of the sender: its incarnation's start, group epoch, vote while it may vote by rule 4, whether its pod held a group epoch, whether it leads within its quorum and over a voter majority of the instance, and whether it is its group's Raft leader ([Replication](replication.md#restart-empty)) |
+| `port` | the sender's newest record of one NMOS port, each port's in turn: what its [status monitor](nmos.md#in-a-set) judged, its counts and the set's totals as it holds them |
 
 Every field has a fixed capacity. A report is at most 13 KiB: the
 frame header of the log's channels, length and group epoch
@@ -211,9 +212,9 @@ no other voter degrades alike. A report lists only what the sender's log
 holds: entries the log drops for a new leader's are no longer listed.
 Committing an entry, with an apply point or without, drops every other
 entry known at its index.
-`unresolved_through(t)` says whether ticks up to t hold an unresolved
-entry, reach the `unlisted_min` of a voter not held silent, or whether
-this voter's log lacks the `unlisted_through` of one.
+A tick is degraded from the apply point of an unresolved entry on, from
+the `unlisted_min` of a voter not held silent on, and where this voter's
+log lacks the `unlisted_through` of one.
 
 The fence is safe only if the voter that echoes lists each entry it stores
 and the other lacks. Where it cannot, it says so, and the other withholds:
@@ -345,6 +346,10 @@ that apply before it, a witness, and a cut of one report link. Each voter
 decides its ticks with `withhold::step`, so the cases cover commit
 through as well. Each asserts that no two voters commit one tick with
 different content.
+
+Tests draw random faults by seed: every change runs 60 seeds, and the
+workflow `sim-nightly` runs 3000 on main each night or when started by
+hand, with the failing seeds in its summary.
 
 Further cases change the number of voters through a joint configuration
 in the log, with one of them stopping at any step of it, and lower w.

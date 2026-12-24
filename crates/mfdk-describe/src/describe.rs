@@ -17,7 +17,7 @@
 //! ```
 
 use crate::codec::escape_pointer;
-use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, Role, State};
+use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, State};
 use crate::ext::Hooks;
 use crate::family::Families;
 use crate::telemetry::{Telemetry, TelemetryType, Topic};
@@ -758,9 +758,6 @@ impl Exec {
     }
 }
 
-/// The default bound on a domain's params pool: 16 MiB.
-pub const DEFAULT_PARAMS_POOL_BYTES: u64 = 16 << 20;
-
 /// A clock domain as declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainDecl {
@@ -770,7 +767,6 @@ pub struct DomainDecl {
     execution: Option<Exec>,
     pub(crate) depth: u8,
     pub(crate) compute_us: Option<u32>,
-    params_pool_bytes: u64,
     ahead_ms: Option<u32>,
 }
 
@@ -806,13 +802,6 @@ impl DomainDecl {
         self
     }
 
-    /// The bound on the params pool; [`DEFAULT_PARAMS_POOL_BYTES`] unless
-    /// given.
-    pub fn params_pool_max_bytes(&mut self, bytes: u64) -> &mut Self {
-        self.params_pool_bytes = bytes;
-        self
-    }
-
     /// The domain may write ahead of the clock by up to `max_ms`; a booking
     /// sets how far with `timing.aheadMs` ([`crate::timing`]). None of its
     /// inputs may read in Follow mode, which this version has none of.
@@ -836,12 +825,6 @@ impl DomainDecl {
         if !(1..=2).contains(&self.depth) {
             return Err(DescribeError::new(&at, "depth is 1 or 2"));
         }
-        if self.params_pool_bytes == 0 {
-            return Err(DescribeError::new(
-                format!("{at}/paramsPool/maxBytes"),
-                "a params pool of zero bytes",
-            ));
-        }
         // A tick of block / rate seconds is 10 ms or more.
         let long_tick =
             100 * i128::from(block) * i128::from(rate.denominator) >= i128::from(rate.numerator);
@@ -860,7 +843,6 @@ impl DomainDecl {
             "execution": exec.name(),
             "depth": self.depth,
             "computeUs": compute,
-            "paramsPool": {"maxBytes": self.params_pool_bytes},
         });
         match self.ahead_ms {
             Some(0) => {
@@ -2048,7 +2030,6 @@ impl Arch {
 pub struct Device {
     resource: String,
     count: u32,
-    memory_mib: Option<u32>,
     backend: Option<Backend>,
 }
 
@@ -2057,14 +2038,8 @@ impl Device {
         Device {
             resource: resource.to_owned(),
             count,
-            memory_mib: None,
             backend: None,
         }
-    }
-
-    pub fn memory_mib(mut self, mib: u32) -> Self {
-        self.memory_mib = Some(mib);
-        self
     }
 
     pub fn backend(mut self, backend: Backend) -> Self {
@@ -2075,13 +2050,10 @@ impl Device {
     /// The entry at `at`; an architecture's parameter is one of `params`.
     fn render(&self, at: &str, params: &Type) -> Result<Value, DescribeError> {
         name(&format!("{at}/resource"), &self.resource)?;
-        if self.count == 0 || self.memory_mib == Some(0) {
-            return Err(DescribeError::new(at, "a device count or memory of zero"));
+        if self.count == 0 {
+            return Err(DescribeError::new(at, "a device count of zero"));
         }
         let mut device = json!({"resource": self.resource, "count": self.count});
-        if let Some(mib) = self.memory_mib {
-            device["memoryMib"] = mib.into();
-        }
         let backend = format!("{at}/backend");
         match &self.backend {
             Some(Backend::Accelerator { kind, arch }) => {
@@ -2346,12 +2318,10 @@ pub struct Describe {
     pub(crate) outputs: Vec<OutputDecl>,
     pub(crate) nmos: Nmos,
     pub(crate) nmos_workers: Vec<String>,
-    roles: Option<Vec<Role>>,
     secrets: Vec<(String, Vec<String>)>,
     metrics: Vec<(String, MetricKind)>,
     series_budget: Option<u32>,
     log_events: Vec<(String, Vec<String>)>,
-    targets: Option<(u32, u32)>,
     ui: Option<(Ui, Option<String>)>,
     telemetry: Vec<TelemetryDecl>,
     platforms: Option<(Vec<Platform>, String)>,
@@ -2415,7 +2385,6 @@ impl Describe {
                     execution: None,
                     depth: 1,
                     compute_us: None,
-                    params_pool_bytes: DEFAULT_PARAMS_POOL_BYTES,
                     ahead_ms: None,
                 });
                 self.domains.len() - 1
@@ -2479,13 +2448,6 @@ impl Describe {
         self
     }
 
-    /// The roles a token may carry; viewer, operator and admin unless
-    /// given.
-    pub fn roles(&mut self, roles: &[Role]) -> &mut Self {
-        self.roles = Some(roles.to_vec());
-        self
-    }
-
     /// A Secret the function reads, by name and keys.
     pub fn secret(&mut self, name: &str, keys: &[&str]) -> &mut Self {
         let keys = keys.iter().map(|k| (*k).to_owned()).collect();
@@ -2510,12 +2472,6 @@ impl Describe {
     pub fn log_event(&mut self, name: &str, fields: &[&str]) -> &mut Self {
         let fields = fields.iter().map(|f| (*f).to_owned()).collect();
         self.log_events.push((name.to_owned(), fields));
-        self
-    }
-
-    /// The latency targets for media and for commands, in milliseconds.
-    pub fn targets(&mut self, media_ms: u32, command_ms: u32) -> &mut Self {
-        self.targets = Some((media_ms, command_ms));
         self
     }
 
@@ -2684,16 +2640,6 @@ impl Describe {
             nmos["workers"] = json!(self.nmos_workers);
         }
         put("nmos", nmos);
-        let roles = self
-            .roles
-            .clone()
-            .unwrap_or(vec![Role::Viewer, Role::Operator, Role::Admin]);
-        let roles: Vec<_> = roles.into_iter().map(Role::name).collect();
-        if roles.is_empty() {
-            return Err(DescribeError::new("/auth/roles", "no role"));
-        }
-        once("/auth/roles", roles.iter().copied())?;
-        put("auth", json!({"roles": roles}));
         self.image_keys(&mut put)?;
         let mut secrets = Vec::new();
         for (i, (secret, keys)) in self.secrets.iter().enumerate() {
@@ -2809,9 +2755,6 @@ impl Describe {
             self.extensions.iter().map(|e| e.name.as_str()),
         )?;
         put("extensions", extensions.into());
-        if let Some((media, command)) = self.targets {
-            put("targets", json!({"mediaMs": media, "commandMs": command}));
-        }
         if let Some((bundle, csp)) = &self.ui {
             let mut ui = match bundle {
                 Ui::Embedded(_) => json!({"bundle": "embedded"}),
@@ -3171,7 +3114,7 @@ mod tests {
             audio.render(Rational::new(48_000, 1), 48).unwrap(),
             json!({
                 "rate": {"lit": [48000, 1]}, "block": 48, "execution": "hard-rt",
-                "depth": 1, "computeUs": 1000, "paramsPool": {"maxBytes": 16777216},
+                "depth": 1, "computeUs": 1000,
             })
         );
         audio.block(480);
@@ -3185,12 +3128,7 @@ mod tests {
             let rate = Rational::new(numerator, 1001);
             assert_eq!(audio.render(rate, 1).unwrap()["execution"], execution);
         }
-        audio.params_pool_max_bytes(0);
-        assert_eq!(
-            audio.render(Rational::new(48_000, 1), 480).unwrap_err().at,
-            "/components/0/domains/a/paramsPool/maxBytes"
-        );
-        audio.params_pool_max_bytes(1 << 20).depth(4);
+        audio.depth(4);
         assert!(audio.render(Rational::new(48_000, 1), 480).is_err());
     }
 
@@ -3588,7 +3526,6 @@ mod tests {
             Value::Object(d.function_keys().unwrap()),
             json!({
                 "nmos": {"is04": false, "is05": false, "is12": false},
-                "auth": {"roles": ["viewer", "operator", "admin"]},
                 "image": {"flavour": "base"},
                 "platforms": {"values": ["linux/amd64", "linux/arm64"]},
                 "secrets": [], "metrics": [], "logEvents": [], "telemetry": {}, "extensions": [],
@@ -3614,12 +3551,10 @@ mod tests {
     fn function_keys_render_what_is_declared() {
         let mut d = Describe::default();
         d.nmos(Nmos::on())
-            .roles(&[Role::Operator, Role::Admin])
             .secret("license", &["key"])
             .metric("frames_total", MetricKind::Counter)
             .series_budget(40)
             .log_event("jam", &["frames"])
-            .targets(40, 200)
             .ui(Ui::dir("/srv/ui"), Some("default-src 'self'"))
             .platforms(&[Platform::LinuxArm64], "an arm64-only device stack")
             .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
@@ -3629,12 +3564,10 @@ mod tests {
             .reference(PGM)
             .image_flavour("accelerator")
             .device(
-                Device::new("example.com/accelerator", 1)
-                    .memory_mib(512)
-                    .backend(Backend::Accelerator {
-                        kind: "gpu".into(),
-                        arch: Arch::lit("a1"),
-                    }),
+                Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
+                    kind: "gpu".into(),
+                    arch: Arch::lit("a1"),
+                }),
             )
             .device(
                 Device::new("example.com/fpga", 1).backend(Backend::Bitstream {
@@ -3644,7 +3577,6 @@ mod tests {
         d.telemetry(Topic::<[f32; 2]>::new("level")).max_hz(60);
         d.telemetry(Topic::<i16>::new("peak"));
         let keys = Value::Object(d.function_keys().unwrap());
-        assert_eq!(keys["auth"], json!({"roles": ["operator", "admin"]}));
         assert_eq!(
             keys["secrets"],
             json!([{"name": "license", "keys": ["key"]}])
@@ -3658,7 +3590,6 @@ mod tests {
             keys["logEvents"],
             json!([{"name": "jam", "fields": ["frames"]}])
         );
-        assert_eq!(keys["targets"], json!({"mediaMs": 40, "commandMs": 200}));
         assert_eq!(
             keys["ui"],
             json!({"bundle": "dir", "dir": "/srv/ui", "csp": "default-src 'self'"})
@@ -3693,7 +3624,7 @@ mod tests {
         assert_eq!(
             d.devices(&no_params()).unwrap(),
             json!([
-                {"resource": "example.com/accelerator", "count": 1, "memoryMib": 512,
+                {"resource": "example.com/accelerator", "count": 1,
                  "backend": {"accelerator": {"kind": "gpu", "arch": "a1"}}},
                 {"resource": "example.com/fpga", "count": 1,
                  "backend": {"bitstream": {"digest": "sha256:00"}}},
@@ -3706,19 +3637,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 35] = [
-            (
-                |d| {
-                    d.roles(&[]);
-                },
-                "/auth/roles",
-            ),
-            (
-                |d| {
-                    d.roles(&[Role::Admin, Role::Admin]);
-                },
-                "/auth/roles/1",
-            ),
+        let cases: [(Declare, &str); 33] = [
             (
                 |d| {
                     d.image_flavour("");
@@ -3935,7 +3854,6 @@ mod tests {
         for (device, at) in [
             (Device::new("", 1), "/components/0/devices/0/resource"),
             (Device::new("r", 0), "/components/0/devices/0"),
-            (Device::new("r", 1).memory_mib(0), "/components/0/devices/0"),
             (
                 Device::new("r", 1).backend(Backend::Bitstream {
                     digest: String::new(),

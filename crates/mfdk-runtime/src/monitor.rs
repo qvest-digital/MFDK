@@ -1,11 +1,13 @@
-//! The BCP-008 monitors of the ports with an NMOS role, on this engine.
+//! The BCP-008 monitors of the ports with an NMOS role.
 //!
 //! ```text
 //! lane's reports -> report(): records each in libmxl-monitoring
 //!                     |
 //! TAI second over ----+-> the port's next record, or two ticks without
 //!                         one: two snapshots -> the library's statuses
-//!                     |
+//!                     |          of this engine
+//! contact reports <---+-> share(): in a set, merged with the other
+//!                     |          engines' half a second later
 //!                     +-> reporting delay, transition counts, messages
 //! observed state -> follow(): the IS-05 activations, applied with the
 //!                         first tick from each one's apply point on
@@ -16,6 +18,7 @@
 //! its caller: when to judge, the clock, and the timing BCP-008 sets for
 //! the reported statuses.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -25,7 +28,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use mfdk_mxl::read::Failure;
 use mfdk_nmos::device::{Device, Values};
 use mfdk_obs::metrics::{Gauge, Registry};
+use mfdk_replica::NodeId;
 use mfdk_replica::observe::Observed;
+use mfdk_replica::report::{PortRecord, PortTotal, cause};
 use mfdk_rt::lane::{Fate, Found, Report};
 use mfdk_rt::schedule::Schedule;
 use mfdk_time::{IndexMath, Rate};
@@ -36,17 +41,21 @@ use mxl_sys::{
     mxlRational, mxlStatus,
 };
 use serde_json::{Value, json};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::exit::Exit;
 use crate::routes;
 
 const SECOND: u64 = 1_000_000_000;
+/// How often the engines of a set exchange what they judged, in ns.
+const STEP: u64 = SECOND / 10;
 /// `statusReportingDelay` in seconds, until a controller sets it.
 const DELAY_S: u64 = 3;
 
 /// The statuses MS-05-02 numbers alike in each domain: 0 inactive, or not
 /// used, then healthy, partially healthy and unhealthy.
 const HEALTHY: u8 = 1;
+const PARTIAL: u8 = 2;
 const UNHEALTHY: u8 = 3;
 
 /// The index of each domain's status property at level 4, of link, flow,
@@ -270,6 +279,28 @@ fn level(d: &mxlMonitoringBcp008Domain) -> Option<Level> {
     Some((status, (!text.is_empty()).then(|| text.into_owned())))
 }
 
+/// The status of one domain over the engines of a set, from each one's,
+/// named by its slot. An engine covers for the others as one interface
+/// does for another: with one healthy the set is at worst partially
+/// healthy, and with none it is as its best engine.
+fn merge(engines: &[(&str, u8, Option<&str>)]) -> Level {
+    let levels = || engines.iter().map(|(_, level, _)| *level);
+    let best = levels().min().unwrap_or(0);
+    let worst = levels().max().unwrap_or(0);
+    let level = match worst > best.max(HEALTHY) {
+        true => best.max(PARTIAL),
+        false => worst,
+    };
+    let told = |&(slot, _, cause): &(&str, u8, Option<&str>)| {
+        cause.map(|cause| format!("engine {slot}: {cause}"))
+    };
+    let causes = engines.iter().filter_map(told).collect::<Vec<_>>();
+    (level, (level > HEALTHY).then(|| causes.join(", ")))
+}
+
+const CLOCK: &str = "clock not verified in the set";
+const LINK: &str = "MXL domain unavailable";
+
 /// One reported status of a monitor and its message.
 #[derive(Default)]
 struct Domain {
@@ -395,6 +426,18 @@ struct Port {
     baseline: Snapshot,
     /// The stamp of the last reset taken over.
     reset: u64,
+    /// When this process first looked at the port, and the reset its
+    /// `baseline` is of: an activation or a log entry, 0 for the start.
+    born: Option<u64>,
+    epoch: u64,
+    /// The statuses judged last, of this engine alone.
+    judged: [Level; 4],
+    /// The digest that names the port in the contact reports.
+    key: u64,
+    /// In a set, the engines' counts summed since the reset `total.0`, and
+    /// what each engine's were when they were added last, with their reset.
+    total: (u64, [u64; 3]),
+    added: BTreeMap<NodeId, (u64, [u64; 3])>,
     /// The last content status that said something.
     content: Level,
     domains: [Domain; 4],
@@ -408,6 +451,7 @@ impl Port {
     /// nothing; one from over a second and `patience` before is of a clock
     /// set back.
     fn activate(&mut self, t: u64, patience: u64, now: u64) -> bool {
+        let born = *self.born.get_or_insert(now);
         if let Some((at, _)) = self.applied
             && (t + 1..t.saturating_add(SECOND + patience)).contains(&at)
         {
@@ -419,6 +463,9 @@ impl Port {
             return self.active;
         }
         self.applied = next.cloned();
+        // One in force before this process started counted nothing here.
+        let at = self.applied.as_ref().map_or(0, |(at, _)| *at);
+        let new = at >= born;
         let id = match &self.applied {
             Some((_, (params, _))) => {
                 routes::flow(&serde_json::from_str(params).unwrap_or_default())
@@ -436,8 +483,8 @@ impl Port {
         self.domains[3].restart(level);
         self.content = (level, None);
         self.sum();
-        if self.active && self.auto_reset {
-            self.reset();
+        if self.active && self.auto_reset && new {
+            self.reset(at);
         }
         if let Some(s) = self.flow.snapshot() {
             self.last = s;
@@ -446,11 +493,15 @@ impl Port {
         self.active
     }
 
-    /// Counts anew from here and drops the messages.
-    fn reset(&mut self) {
+    /// Counts anew from here, for the reset at `at`, and drops the
+    /// messages.
+    fn reset(&mut self, at: u64) {
         if let Some(s) = self.flow.snapshot() {
             self.baseline = s;
         }
+        // Also past a clock set back, a reset is later than the one before.
+        self.epoch = at.max(self.epoch + 1);
+        self.total = (self.epoch, [0; 3]);
         for d in self.domains.iter_mut().chain([&mut self.overall]) {
             d.reset();
         }
@@ -494,11 +545,22 @@ impl Port {
             self.due = Some((next, now.saturating_sub(due - since)));
         } else if now >= due.saturating_add(patience) {
             self.due = Some((next, since));
-            self.judge(now, now - since < self.delay, clock, path);
+            self.judge(now, clock, path);
+            // A singleton's clock is not used; a set's engines merge first.
+            if clock.is_none() {
+                self.take(now, self.judged.clone(), self.settling(now), true);
+            }
         }
     }
 
-    fn judge(&mut self, now: u64, grace: bool, clock: Option<bool>, path: &Path) {
+    /// Whether the port is within its reporting delay after an activation
+    /// or the start.
+    fn settling(&self, now: u64) -> bool {
+        (self.due).is_none_or(|(_, since)| now.saturating_sub(since) < self.delay)
+    }
+
+    /// Judges what this engine recorded since the last judgement.
+    fn judge(&mut self, now: u64, clock: Option<bool>, path: &Path) {
         self.flow.clock.store(now, Ordering::Relaxed);
         // What the library does not answer leaves the statuses as they were.
         let Some(mut s) = self.flow.snapshot() else {
@@ -532,23 +594,179 @@ impl Port {
         let clock = match clock {
             None => (0, None),
             Some(true) => (HEALTHY, None),
-            Some(false) => (UNHEALTHY, Some("clock not verified in the set".into())),
+            Some(false) => (UNHEALTHY, Some(CLOCK.into())),
         };
         // The library calls the link of a flow without a target up.
         let link = match up {
             true => (HEALTHY, None),
-            false => (UNHEALTHY, Some("MXL domain unavailable".into())),
+            false => (UNHEALTHY, Some(LINK.into())),
         };
-        let levels = [
+        self.judged = [
             link,
             level(&judged.connection).unwrap_or((HEALTHY, None)),
             clock,
             self.content.clone(),
         ];
+    }
+
+    /// Reports the statuses `levels`, judged at `now`. An engine that does
+    /// not `count` leaves the transitions to the one of its set that does.
+    fn take(&mut self, now: u64, levels: [Level; 4], grace: bool, count: bool) {
         for (d, level) in self.domains.iter_mut().zip(levels) {
+            let before = d.transitions;
             d.take(now, self.delay, level, grace);
+            if !count {
+                d.transitions = before;
+            }
         }
         self.sum();
+    }
+
+    /// The counts from the baseline to `now` in one row: a receiver's lost
+    /// units, then its late ones, or a sender's failed commits.
+    fn counts(&self, now: &Snapshot) -> [u64; 3] {
+        let mut out = [0; 3];
+        let all = (self.kinds().iter()).flat_map(|k| self.flow.counters(&self.baseline, now, *k));
+        for (n, c) in out.iter_mut().zip(all) {
+            *n = c["value"].as_u64().unwrap_or(0);
+        }
+        out
+    }
+
+    fn kinds(&self) -> &'static [u32] {
+        match self.of.sender {
+            true => &[MXL_MONITORING_BCP008_TRANSMISSION_ERROR],
+            false => &[MXL_MONITORING_BCP008_LOST, MXL_MONITORING_BCP008_LATE],
+        }
+    }
+
+    /// What this engine tells the others of the port.
+    fn record(&self, now: u64) -> PortRecord {
+        let counts = self.flow.snapshot().map(|s| self.counts(&s));
+        PortRecord {
+            port: self.key,
+            activation: self.applied.as_ref().map_or(0, |(at, _)| *at),
+            settling: self.settling(now),
+            levels: [0, 1, 2, 3].map(|i| self.judged[i].0),
+            causes: [1, 3].map(|i| cause(self.judged[i].1.as_deref().unwrap_or_default())),
+            epoch: self.epoch,
+            counts: counts.unwrap_or_default(),
+            total: PortTotal {
+                epoch: self.total.0,
+                transitions: [0, 1, 2, 3].map(|i| self.domains[i].transitions),
+                counts: self.total.1,
+            },
+        }
+    }
+
+    /// Takes over a total another engine holds: of a later reset in whole,
+    /// of the same one what is higher.
+    fn adopt(&mut self, theirs: &PortTotal) {
+        if theirs.epoch < self.total.0 {
+            return;
+        }
+        if theirs.epoch > self.total.0 {
+            self.total = (theirs.epoch, [0; 3]);
+            self.domains.iter_mut().for_each(|d| d.transitions = 0);
+        }
+        // All a process counted that started after the reset is since it.
+        if self.born.is_some_and(|born| theirs.epoch <= born) {
+            self.epoch = theirs.epoch;
+        }
+        for (mine, theirs) in self.total.1.iter_mut().zip(theirs.counts) {
+            *mine = theirs.max(*mine);
+        }
+        for (d, theirs) in self.domains.iter_mut().zip(theirs.transitions) {
+            d.transitions = theirs.max(d.transitions);
+        }
+    }
+
+    /// Reports the statuses of the set at `now`, from this engine's record
+    /// and those `heard`, over the voting `engines`, by their slots.
+    ///
+    /// Every engine merges the same records. The one of the lowest id that
+    /// is past its reporting delay counts, the transitions and the engines'
+    /// counts, and the others adopt its totals. So one that takes over goes
+    /// on from them.
+    fn merge(
+        &mut self,
+        now: u64,
+        me: NodeId,
+        engines: &[(NodeId, String)],
+        heard: &[(NodeId, PortRecord)],
+    ) {
+        let own = self.record(now);
+        let heard = heard.iter().filter(|(_, r)| r.port == self.key);
+        let all = [(me, &own)]
+            .into_iter()
+            .chain(heard.map(|(id, r)| (*id, r)));
+        let all = all.filter(|(id, _)| *id == me || engines.iter().any(|(e, _)| e == id));
+        let all: Vec<_> = all.collect();
+        let settled =
+            |(_, r): &&(NodeId, &PortRecord)| !r.settling && r.activation == own.activation;
+        let silent = |id| !all.iter().any(|(e, _)| *e == id);
+        let counted = all.iter().filter(settled).map(|(id, _)| *id).min();
+        // With none settled there is nothing to report but a recovery, and
+        // an engine just started may not have heard the others yet.
+        let grace = counted.is_none() || own.settling && engines.iter().any(|(id, _)| silent(*id));
+        let count =
+            me == counted.unwrap_or_else(|| all.iter().map(|(id, _)| *id).min().unwrap_or(me));
+
+        for (id, r) in &all {
+            if r.epoch != self.total.0 {
+                continue;
+            }
+            let (epoch, last) = self
+                .added
+                .insert(*id, (r.epoch, r.counts))
+                .unwrap_or_default();
+            if !count {
+                continue;
+            }
+            let last = if epoch == r.epoch { last } else { [0; 3] };
+            for ((sum, n), last) in self.total.1.iter_mut().zip(r.counts).zip(last) {
+                // Below the last, the engine started again from 0.
+                *sum += n.checked_sub(last).unwrap_or(n);
+            }
+        }
+        (self.added).retain(|id, _| *id == me || engines.iter().any(|(e, _)| e == id));
+
+        let slot = |id: NodeId| {
+            engines
+                .iter()
+                .find(|(e, _)| *e == id)
+                .map_or("", |(_, s)| s)
+        };
+        let mut judged: Vec<_> = all.iter().filter(settled).collect();
+        if judged.is_empty() {
+            judged = all.iter().filter(|(id, _)| *id == me).collect();
+        }
+        let levels = [0, 1, 2, 3].map(|i| {
+            let mut of: Vec<_> = judged
+                .iter()
+                .map(|(id, r)| {
+                    let cause = match i {
+                        0 => LINK,
+                        1 => &r.causes[0],
+                        2 => CLOCK,
+                        _ => &r.causes[1],
+                    };
+                    (
+                        slot(*id),
+                        r.levels[i],
+                        (r.levels[i] > HEALTHY).then_some(cause),
+                    )
+                })
+                .collect();
+            // An engine that is gone is a leg down, and nothing else.
+            if i == 0 {
+                let gone = engines.iter().filter(|(id, _)| silent(*id));
+                of.extend(gone.map(|(_, s)| (&**s, UNHEALTHY, Some("does not report"))));
+            }
+            of.sort_unstable();
+            merge(&of)
+        });
+        self.take(now, levels, grace, count);
     }
 
     /// Records what a tick due at `due` found of the input.
@@ -645,6 +863,8 @@ pub struct Monitors {
     /// A singleton uses no external synchronisation.
     singleton: bool,
     ports: Mutex<Vec<Port>>,
+    /// The number of the last [`STEP`] shared.
+    shared: AtomicU64,
 }
 
 impl Monitors {
@@ -674,6 +894,7 @@ impl Monitors {
             let active = u8::from(of.flow.is_some());
             let mut port = Port {
                 path: vec!["root".into(), block.into(), of.name.clone()],
+                key: xxh3_64(of.command.as_bytes()),
                 active: of.flow.is_some(),
                 of,
                 flow,
@@ -688,6 +909,11 @@ impl Monitors {
                 last,
                 baseline,
                 reset: 0,
+                born: None,
+                epoch: 0,
+                judged: [HEALTHY, active, 0, active].map(|level| (level, None)),
+                total: (0, [0; 3]),
+                added: BTreeMap::new(),
                 content: (active, None),
                 domains: [HEALTHY, active, 0, active].map(level),
                 overall: level(active),
@@ -699,6 +925,7 @@ impl Monitors {
             domain,
             singleton,
             ports: Mutex::new(ports.collect::<Result<_, String>>()?),
+            shared: AtomicU64::new(0),
         })
     }
 
@@ -788,7 +1015,13 @@ impl Monitors {
             }
             if !p.current(observed) {
                 p.reset = observed.resets.get(&p.path).copied().unwrap_or(0);
-                p.reset();
+                let at = p.reset;
+                // One the set's total is past already, learnt late by an
+                // engine that took that total over: all it counted is since.
+                let held = at <= p.epoch && p.born.is_some_and(|born| p.epoch <= born);
+                if !held {
+                    p.reset(at);
+                }
             }
         }
     }
@@ -800,6 +1033,39 @@ impl Monitors {
         for p in self.ports().iter_mut() {
             p.activate(now.saturating_sub(patience), patience, now);
             p.turn(now, patience, clock, &self.domain);
+        }
+    }
+
+    /// In a set, exchanges the ports' records with the other engines every
+    /// [`STEP`]: `exchange` takes this engine's and returns this engine's id
+    /// and what the others reported. `engines` are the voters that are
+    /// engines, with their slots.
+    ///
+    /// The statuses are merged half a second past each second, by when every
+    /// engine judged it, so that one fault is one transition. The totals are
+    /// adopted at each step, sooner than another engine can take the lead.
+    pub fn share(
+        &self,
+        now: u64,
+        engines: &[(NodeId, String)],
+        exchange: impl FnOnce(Vec<PortRecord>) -> (NodeId, Vec<(NodeId, PortRecord)>),
+    ) {
+        let step = now / STEP;
+        let last = self.shared.swap(step, Ordering::Relaxed);
+        if self.singleton || last == step {
+            return;
+        }
+        let mut ports = self.ports();
+        let (me, heard) = exchange(ports.iter().map(|p| p.record(now)).collect());
+        let second = |step: u64| (step * STEP + SECOND / 2) / SECOND;
+        for p in ports.iter_mut() {
+            let key = p.key;
+            for (_, r) in heard.iter().filter(|(_, r)| r.port == key) {
+                p.adopt(&r.total);
+            }
+            if second(last) != second(step) {
+                p.merge(now, me, engines, &heard);
+            }
         }
     }
 
@@ -829,7 +1095,8 @@ impl Monitors {
     }
 
     /// The counters method `4m<method>` of the monitor at `path` answers:
-    /// a receiver's lost and late packets, a sender's transmission errors.
+    /// a receiver's lost and late packets, a sender's transmission errors,
+    /// in a set summed over the engines.
     pub fn counters(&self, path: &[String], method: u16, observed: &Observed) -> Vec<Value> {
         let ports = self.ports();
         let Some(p) = ports.iter().find(|p| p.path == path) else {
@@ -848,7 +1115,17 @@ impl Monitors {
             true => &p.baseline,
             false => &now,
         };
-        p.flow.counters(from, &now, which)
+        let mut counters = p.flow.counters(from, &now, which);
+        if !self.singleton {
+            // The total has the kinds before this one first.
+            let before = p.kinds().iter().take_while(|k| **k != which);
+            let before = before.map(|k| p.flow.counters(from, &now, *k).len()).sum();
+            let total = p.total.1.iter().skip(before);
+            for (c, n) in counters.iter_mut().zip(total) {
+                c["value"] = json!(if p.current(observed) { *n } else { 0 });
+            }
+        }
+        counters
     }
 }
 

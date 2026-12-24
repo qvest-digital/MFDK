@@ -166,9 +166,9 @@ impl Component for TcGen {
 The top level holds `format` (`mfdk-descriptor/v1`), `function` (name and
 compute version), `parameters` (the author's fields), `types` (the named
 struct types the state and parameters use), `components` (one), and the
-function-level keys: `nmos`, `auth`, `image`, `platforms`, `secrets`,
+function-level keys: `nmos`, `image`, `platforms`, `secrets`,
 `metrics`, `logEvents`, `telemetry` and `extensions`, and when declared
-`cpuBaseline`, `targets`, `ui`, `clock`, `referenceEssence` and
+`cpuBaseline`, `ui`, `clock`, `referenceEssence` and
 `seriesBudget`. A struct
 type that derives `State` is written once in `types` and referenced as
 `{"ref": "<name>"}`; one name for two different types is refused.
@@ -188,7 +188,6 @@ two files.
 | state signalMaxBytes | none: an `unbounded` component declares it |
 | domain block, depth | 1, 1 |
 | domain execution | `soft-rt-pull` for a tick of 10 ms or more, else `hard-rt` |
-| domain paramsPool maxBytes | 16777216 |
 | domain ahead | none: the domain writes no earlier than the clock |
 | rt | `capabilities` with a `hard-rt` domain, else `none`; `require: none`, `strict: false` |
 | input and output `group`, `role` | omitted, see [port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities) |
@@ -197,7 +196,6 @@ two files.
 | L3 video output verify | `sampled` |
 | data or event output maxBytes | 4096 |
 | nmos | IS-04, IS-05 and IS-12 off; no `workers`, see [IS-12](../concepts/nmos.md#is-12-device-model) |
-| auth roles | viewer, operator, admin |
 | platforms | linux/amd64, linux/arm64 |
 | telemetry maxHz | 25 |
 | image flavour | `base` |
@@ -233,7 +231,7 @@ section first.
 
 - no clock domain or more than one, a domain without rate or
   `computeUs`, a depth outside 1 or 2, a rate parameter that is not a
-  `Rational`, a params pool or state bound of zero bytes, or an
+  `Rational`, a state bound of zero bytes, or an
   `ahead.maxMs` of 0;
 - a block, a geometry dimension, a channel count or a cardinality
   maximum of zero, or one naming no integer parameter with a declared
@@ -261,9 +259,9 @@ section first.
 
 - a port name declared twice among the inputs or among the outputs, or
   a secret, metric, log event, telemetry topic, extension, device
-  resource, role, platform or CPU baseline platform declared twice;
-- an empty string where the descriptor writes a name, no role, no
-  platform, a secret without keys, or a device count or memory of zero;
+  resource, platform or CPU baseline platform declared twice;
+- an empty string where the descriptor writes a name, no
+  platform, a secret without keys, or a device count of zero;
 - a command declared twice, without keys or an apply mode, with a name, a
   key or a `max_ahead_ms` outside the
   [command rules](declarations.md#commands); the Rust derive refuses

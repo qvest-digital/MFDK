@@ -7,8 +7,8 @@ use mfdk::__private::mfdk_describe::vocab::{Field, IntKind, Type};
 use mfdk::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
     Extension, Fill, FlowDef, Function, Geometry, Identity, In, InFamily, InputFlows, Margin,
-    MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Rational, Refuse, Role,
-    State, StateClass, Topic, Ui, Video,
+    MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Rational, Refuse, State,
+    StateClass, Topic, Ui, Video,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1196,7 +1196,6 @@ component!(
         d.domain(TICK)
             .rate(Rate::lit(50, 1))
             .execution(Exec::HardRt)
-            .params_pool_max_bytes(1 << 20)
             .ahead_ms(40);
         d.profile(
             Profile::per_booking(Mode::Lockstep)
@@ -1242,11 +1241,9 @@ component!(
         d.telemetry(Topic::<[f32; 2]>::new("level"));
         d.telemetry(Topic::<Meters>::new("meters"));
         d.nmos(Nmos::on())
-            .roles(&[Role::Operator])
             .secret("license", &["key"])
             .metric("frames", MetricKind::Counter)
             .log_event("jam", &["frames"])
-            .targets(40, 200)
             .ui(
                 Ui::embedded(mfdk::include_ui!("tests/web")),
                 Some("default-src 'self'"),
@@ -1439,10 +1436,6 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
     assert_eq!(
         component["devices"][1]["backend"],
         json!({"bitstream": {"digest": "sha256:00"}})
-    );
-    assert_eq!(
-        component["domains"]["tick"]["paramsPool"],
-        json!({"maxBytes": 1048576})
     );
     assert_eq!(
         full["telemetry"],

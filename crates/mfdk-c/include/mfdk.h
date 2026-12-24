@@ -188,7 +188,7 @@ typedef struct mfdk_domain_desc {
     mfdk_exec exec;
     uint32_t depth; /* ticks in flight, 1 or 2; 0: 1 */
     uint32_t compute_us; /* p99.99 compute per tick */
-    uint64_t params_pool_max_bytes; /* 0: the MFDK's default */
+    uint64_t params_pool_max_bytes; /* reserved: 0, another value is refused */
 } mfdk_domain_desc;
 
 /* Port kinds a C function reads and writes. */
@@ -625,7 +625,7 @@ typedef struct mfdk_device_desc {
     uint32_t struct_size;
     const char* resource; /* the node resource */
     uint32_t count;
-    uint32_t memory_mib; /* 0: none declared */
+    uint32_t memory_mib; /* reserved: 0, another value is refused */
     mfdk_backend backend;
     const char* kind; /* accelerator */
     const char* arch; /* accelerator */

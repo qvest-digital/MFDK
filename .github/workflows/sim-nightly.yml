@@ -1,0 +1,53 @@
+name: sim-nightly
+
+# The simulator's random fault runs over 3000 seeds, which take too long for
+# every pull request; ci runs 60 of them.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sim-nightly
+
+jobs:
+  random-faults:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: sim-nightly
+
+      # The last line fails a run whose filter matched no test.
+      - name: Random faults
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p mfdk-sim --test decisions many_random_faults_never_split_a_tick \
+            -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/seeds.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/seeds.log"
+
+      # The test prints each failing seed with what it hit, a line with every
+      # seed whose engines all diverged or went dark, and the limit exceeded.
+      - name: Failing seeds
+        if: always()
+        run: |
+          {
+            echo '```text'
+            grep -E 'seed [0-9]+:|^contradicted |[0-9]+ split;|^seeds \[|^[0-9]+ > |^test result' \
+              "$RUNNER_TEMP/seeds.log" || echo 'the test did not run'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

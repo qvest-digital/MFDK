@@ -712,7 +712,7 @@ impl Replica {
                 .ok_or_else(|| Exit::refused(format!("{n} is not set")))
         };
         let component = &s.descriptor["components"][0];
-        let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
+        let max_state = state_max(component)?;
         let mut keys = command_keys(component);
         let mut known = crate::replica::command_digests(s.descriptor);
         for name in &s.is05 {
@@ -1485,13 +1485,6 @@ impl Replica {
         })
     }
 
-    /// The set's margin M in force now, from the timing entries this
-    /// replica holds in time: the one a lane follows from the tick it
-    /// applies to, and a joiner's read window takes.
-    pub fn margin_now(&self) -> u64 {
-        self.exchange.with(|c, now| c.timing(now).m)
-    }
-
     /// Hands the core requests peers make of this replica to `cores`, for
     /// cores of at most `max` bytes.
     pub fn donate(&self, cores: mpsc::Sender<CoreCall>, max: usize) {
@@ -1610,6 +1603,13 @@ fn hold_cap<M: IndexMath + Copy>(
         at.times(k)?.due,
         at.allowance(),
     ))
+}
+
+/// The largest encoded state `component` declares, in bytes.
+pub(crate) fn state_max(component: &Value) -> Result<u64, Exit> {
+    component["state"]["maxBytes"]
+        .as_u64()
+        .ok_or_else(|| Exit::refused("the state declares no maxBytes"))
 }
 
 /// The keys each command of `component` writes, by name: a command
@@ -1995,7 +1995,11 @@ impl<M: Marker + Send + Sync> Form<M> {
                 slot: hello.slot,
                 incarnation_seq: hello.incarnation_seq,
             };
-            let _ = within(deadline, self.raft.add_learner(hello.node, node, false)).await;
+            let added = within(deadline, self.raft.add_learner(hello.node, node, false)).await;
+            // One cut off is asked for again at a later turn.
+            if let Some(added) = added {
+                self.rejoin.changes.note("add_learner", &added);
+            }
         }
         let last = m.last_log_index;
         let matched = |id: &NodeId| {
@@ -2024,7 +2028,10 @@ impl<M: Marker + Send + Sync> Form<M> {
             timing_known,
         );
         if let Some(to) = to {
-            let _ = within(deadline, self.raft.change_membership(to, false)).await;
+            let changed = within(deadline, self.raft.change_membership(to, false)).await;
+            if let Some(changed) = changed {
+                self.rejoin.changes.note("change_membership", &changed);
+            }
         }
     }
     /// Returns true when startup or rejoin consumes this turn.
@@ -2671,7 +2678,7 @@ impl Decider {
     fn step(&mut self, math: &impl IndexMath) -> bool {
         let open = self.open.front().copied();
         let mut later = Vec::new();
-        let (fault, halted, diverged) = {
+        let (fault, halted, diverged, applied) = {
             let mut c = self.commands.get();
             // The tick was processed before the fence asked; one halted
             // was not, and its fault keeps the state from before it. A
@@ -2693,7 +2700,7 @@ impl Decider {
             // own turn.
             let after = self.open.iter().skip(1);
             later.extend(after.map(|&(h, skipped)| (h, skipped || c.halts(h.times.start))));
-            (c.fault(), halted, c.diverged())
+            (c.fault(), halted, c.diverged(), c.applied())
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
@@ -2721,9 +2728,14 @@ impl Decider {
         let mut shadow = false;
         // A suspect tick never handed over: one that was is decided.
         let missed = held.suspect > self.stepped;
-        self.stepped = t.end;
         let (mut divergence, mut withheld) = (None, false);
         let now = self.exchange.with(|contact, now| {
+            // An entry applied since the timeline was read can have
+            // contradicted it, and the contact core no longer holds what it
+            // decided: the next turn reads both again.
+            if contact.last_committed().is_some_and(|l| l.index > applied) {
+                return None;
+            }
             // A replica missing its state diverges on every tick it
             // decides. It is read under the lock `took_state` takes, so a
             // hand-off that came after the commands were read counts.
@@ -2831,8 +2843,12 @@ impl Decider {
                 contact.leave_shadow_unverified(units);
             }
             divergence = contact.diverged().then(|| contact.diverged_by());
-            now
+            Some(now)
         });
+        let Some(now) = now else {
+            return false;
+        };
+        self.stepped = t.end;
         match divergence {
             None => self.told_diverged = false,
             Some(by) if !self.told_diverged && withheld => {
@@ -3554,6 +3570,16 @@ mod tests {
         let list = peers(&w2, "0").unwrap();
         assert_eq!(slots(&list), ["1", "w"]);
         assert_eq!(list[1].log, "p-w.svc:9443");
+    }
+
+    // The store's bound counts the state's: taken as 0, it is too small
+    // for a snapshot of the state.
+    #[test]
+    fn a_state_without_a_bound_is_refused() {
+        assert_eq!(state_max(&json!({"state": {"maxBytes": 64}})).unwrap(), 64);
+        let e = state_max(&json!({"state": {}})).unwrap_err();
+        assert_eq!(e.code, crate::exit::REFUSED, "{}", e.message);
+        assert_eq!(e.message, "the state declares no maxBytes");
     }
 
     // A set starts at w 8 ms and the descriptor's clock guard, 6 ms when it

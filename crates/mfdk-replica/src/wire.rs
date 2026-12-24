@@ -246,7 +246,8 @@ where
 
 /// Reads one frame and decodes it. A frame longer than [`MAX_FRAME`] is
 /// refused before its body is read.
-pub async fn read_frame<R, T>(r: &mut R) -> io::Result<T>
+#[cfg(test)]
+async fn read_frame<R, T>(r: &mut R) -> io::Result<T>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,

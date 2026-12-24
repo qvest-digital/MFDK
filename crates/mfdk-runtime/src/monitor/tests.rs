@@ -44,6 +44,12 @@ struct Rig {
     tick: u64,
     clock: Option<bool>,
     filled: bool,
+    /// In a set, with a `clock`: its id, the voting engines, what it told
+    /// them last and what it heard.
+    id: NodeId,
+    engines: Vec<(NodeId, String)>,
+    told: Vec<PortRecord>,
+    heard: Vec<(NodeId, PortRecord)>,
 }
 
 /// The worst levels a run reported, of the input's and the output's monitor.
@@ -105,7 +111,21 @@ impl Rig {
             tick: schedule.tick_from(START),
             clock: None,
             filled: false,
+            id: 1,
+            engines: vec![(1, "0".into())],
+            told: Vec::new(),
+            heard: Vec::new(),
         }
+    }
+
+    /// Engine `id` of the set of `engines`, by slot from 0, at `now`.
+    fn engine(id: NodeId, engines: &[NodeId], now: u64) -> Rig {
+        let mut r = Rig::new(hz(50, 1), 1);
+        (r.clock, r.monitors.singleton) = (Some(true), false);
+        let slot = |(k, id): (usize, &NodeId)| (*id, k.to_string());
+        (r.id, r.engines) = (id, engines.iter().enumerate().map(slot).collect());
+        (r.now, r.tick) = (now, r.schedule.tick_from(now));
+        r
     }
 
     /// What the lane reports of `tick`.
@@ -150,6 +170,10 @@ impl Rig {
             }
             let tick_ns = self.schedule.tick_ns();
             self.monitors.turn(tick_ns, self.now, self.clock);
+            self.monitors.share(self.now, &self.engines, |own| {
+                self.told = own;
+                (self.id, self.heard.clone())
+            });
             for (worst, name) in worst.iter_mut().zip([IN, OUT]) {
                 let levels = self.levels(name);
                 worst
@@ -171,7 +195,8 @@ impl Rig {
     /// it was judged.
     fn once(&mut self, lane: impl Fn(&Rig, u64) -> Vec<Report>) {
         let first = self.tick;
-        let judged = SECOND + 2 * self.schedule.tick_ns() + POLL;
+        let merged = if self.clock.is_some() { 600 * MS } else { 0 };
+        let judged = SECOND + 2 * self.schedule.tick_ns() + POLL + merged;
         self.run(judged, |r, k| match k == first {
             true => lane(r, k),
             false => r.good(k),
@@ -701,14 +726,14 @@ fn the_clock_is_a_replicas_synchronization_status() {
     assert_eq!(r.levels(IN), [1, 1, 1, 1, 1]);
     assert_eq!(r.value(IN, 4, 10), Value::Null);
     r.clock = Some(false);
-    r.run(SECOND + 3 * POLL, |r, k| r.good(k));
+    r.run(SECOND + 600 * MS, |r, k| r.good(k));
     for name in [IN, OUT] {
         assert_eq!(r.levels(name), [3, 1, 1, 3, 1]);
         assert_eq!(r.transitions(name), [0, 0, 1, 0]);
         let messages = r.messages(name);
         assert_eq!(
             messages[3].as_deref(),
-            Some("clock not verified in the set")
+            Some("engine 0: clock not verified in the set")
         );
         assert_eq!(messages[0], messages[3]);
     }
@@ -941,8 +966,7 @@ fn a_clock_step_back_leaves_the_judgement_running() {
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn the_series_follow_the_statuses() {
-    let mut r = Rig::new(hz(50, 1), 1);
-    r.clock = Some(true);
+    let mut r = Rig::engine(1, &[1], START);
     let exported = |r: &Rig, monitor: &str, port: &str, domains: [&str; 5]| {
         let text = r.registry.render();
         assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 4 * 5);
@@ -970,6 +994,321 @@ fn the_series_follow_the_statuses() {
     r.activation(IN, None, r.now);
     r.run(100 * MS, |r, k| r.good(k));
     check(&r, [0, 1, 0, 1, 0], [3, 1, 3, 1, 1]);
+}
+
+/// Runs the engines of a set side by side for `ns`, each hearing what the
+/// others told last, over what `lane` reports of an engine's tick.
+fn together(set: &mut [Rig], ns: u64, lane: impl Fn(&Rig, u64) -> Vec<Report>) {
+    for _ in 0..ns / POLL {
+        for k in 0..set.len() {
+            let others = set.iter().filter(|r| r.id != set[k].id);
+            let told = others.flat_map(|r| r.told.iter().map(|p| (r.id, p.clone())));
+            set[k].heard = told.collect();
+            set[k].run(POLL, &lane);
+        }
+    }
+}
+
+fn good(r: &Rig, k: u64) -> Vec<Report> {
+    r.good(k)
+}
+
+/// A set past its reporting delay, the engine that counts not the first.
+fn set() -> Vec<Rig> {
+    let ids = [3, 1, 2];
+    let mut set: Vec<_> = ids.iter().map(|id| Rig::engine(*id, &ids, START)).collect();
+    together(&mut set, 6 * SECOND, good);
+    for r in &set {
+        assert_eq!([r.levels(IN), r.levels(OUT)], [[1; 5]; 2]);
+        assert_eq!(r.transitions(IN), [0; 4]);
+    }
+    set
+}
+
+// One engine that covers for the others leaves the set partially healthy,
+// whatever is wrong with them; without one it is as its best engine.
+#[test]
+fn an_engine_covers_for_the_others() {
+    let cases: [(&[u8], u8); 9] = [
+        (&[1, 1, 1], 1),
+        (&[1, 3, 3], 2),
+        (&[1, 2, 1], 2),
+        (&[2, 3], 2),
+        (&[2, 2], 2),
+        (&[3, 3], 3),
+        (&[3], 3),
+        (&[0, 0], 0),
+        (&[], 0),
+    ];
+    for (levels, status) in cases {
+        let told: Vec<_> = levels.iter().map(|l| ("", *l, None)).collect();
+        assert_eq!(merge(&told).0, status, "{levels:?}");
+    }
+    let told = [("0", 1, None), ("1", 3, Some("a")), ("2", 2, Some("b"))];
+    let why = Some("engine 1: a, engine 2: b".to_owned());
+    assert_eq!(merge(&told), (2, why));
+}
+
+// Whichever engine a controller reads, it reads the set: one engine without
+// input is covered, all of them are not, and each fault is one transition.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn every_engine_reports_the_set() {
+    let without = |ids: &'static [NodeId]| {
+        move |r: &Rig, k| match ids.contains(&r.id) {
+            true => r.reports(k, Found::NoFlow, Fate::Withheld(Reason::Fence), 1),
+            false => r.good(k),
+        }
+    };
+    let mut set = set();
+    together(&mut set, 3 * SECOND, without(&[2]));
+    for r in &set {
+        assert_eq!([r.levels(IN), r.levels(OUT)], [[2, 1, 2, 1, 1]; 2]);
+        assert_eq!([r.transitions(IN), r.transitions(OUT)], [[0, 1, 0, 0]; 2]);
+        let why = r.messages(IN)[2].clone().unwrap();
+        assert!(why.starts_with("engine 2: "), "{why}");
+        assert!(
+            !why.contains("engine 0") && !why.contains("engine 1"),
+            "{why}"
+        );
+    }
+    together(&mut set, 6 * SECOND, good);
+    together(&mut set, 3 * SECOND, without(&[1, 2, 3]));
+    for r in &set {
+        assert_eq!([r.levels(IN), r.levels(OUT)], [[3, 1, 3, 1, 1]; 2]);
+        assert_eq!([r.transitions(IN), r.transitions(OUT)], [[0, 2, 0, 0]; 2]);
+    }
+}
+
+// Engines that merge at different instants, as one whose host stalls does,
+// count a fault and a lost unit once all the same.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_fault_counts_once_over_engines_out_of_step() {
+    let mut set = set();
+    for (k, r) in set.iter_mut().enumerate() {
+        r.run(k as u64 * 200 * MS, good);
+    }
+    let first = set[2].tick;
+    together(&mut set, 4 * SECOND, |r, k| match (r.id, k == first) {
+        (2, true) => r.reports(k, Found::Failed(Failure::TooLate), Fate::Committed, 1),
+        _ => r.good(k),
+    });
+    for r in &set {
+        assert_eq!(r.transitions(IN), [0, 1, 0, 0], "engine {}", r.id);
+        assert_eq!(count(&r.counters(IN, 1), "skipped"), 1, "engine {}", r.id);
+    }
+}
+
+// Two engines that lose different units in one second read unhealthy while
+// neither has all of them, though the set does; a third that has them covers.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn losses_are_merged_by_the_second_not_by_the_unit() {
+    for (losing, status) in [(2, 2), (3, 3)] {
+        let mut set = set();
+        let first = set[0].tick;
+        together(&mut set, 3 * SECOND, |r, k| {
+            match k == first + r.id && r.id <= losing {
+                true => r.reports(k, Found::Failed(Failure::TooLate), Fate::Committed, 1),
+                false => r.good(k),
+            }
+        });
+        for r in &set {
+            assert_eq!(r.levels(IN)[2], status);
+            assert_eq!(count(&r.counters(IN, 1), "skipped"), losing);
+        }
+    }
+}
+
+// An engine that is gone is a link down and nothing else, until another
+// takes its slot or it leaves the configuration.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_engine_gone_is_a_link_down() {
+    let mut set = set();
+    set.pop();
+    together(&mut set, 3 * SECOND, good);
+    for r in &set {
+        assert_eq!(r.levels(IN), [2, 2, 1, 1, 1]);
+        assert_eq!(r.transitions(IN), [1, 0, 0, 0]);
+        let why = Some("engine 2: does not report".to_owned());
+        assert_eq!([&r.messages(IN)[0], &r.messages(IN)[1]], [&why; 2]);
+    }
+    let now = set[0].now;
+    set.push(Rig::engine(4, &[3, 1, 4], now));
+    for r in &mut set {
+        r.engines = vec![(3, "0".into()), (1, "1".into()), (4, "2".into())];
+    }
+    together(&mut set, 5 * SECOND, good);
+    for r in &set {
+        assert_eq!(r.levels(IN), [1; 5]);
+        assert_eq!(r.transitions(IN), [1, 0, 0, 0], "engine {}", r.id);
+    }
+}
+
+// The counters and transitions of a set go on when the engine that counts
+// is lost, and an engine started again, whose own begin at 0, answers with
+// the set's: also as the one that counts, under a setting changed since the
+// activation, and once every engine was replaced.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_counters_outlive_their_engines() {
+    let late = |r: &Rig, k: u64| match k.is_multiple_of(50) {
+        true => {
+            let found = Found::Failed(Failure::TooLate);
+            r.reports(k, found, Fate::Withheld(Reason::Fence), 1)
+        }
+        false => r.good(k),
+    };
+    let read = |r: &Rig| {
+        let lost = count(&r.counters(IN, 1), "skipped");
+        let failed = count(&r.counters(OUT, 1), "write_error");
+        [lost, failed, r.transitions(IN)[1], r.transitions(OUT)[1]]
+    };
+    for auto_reset in [true, false] {
+        let mut set = set();
+        let activated = set[0].now;
+        let id = (Rig::path(IN), 4, 14);
+        for r in &mut set {
+            if !auto_reset {
+                r.observed.properties.insert(id.clone(), "false".into());
+            }
+            r.activation(IN, Some("in-1"), activated);
+        }
+        together(&mut set, 5 * SECOND, late);
+        together(&mut set, 6 * SECOND, good);
+        for r in &mut set {
+            r.observed.properties.remove(&id);
+        }
+        let mut before = read(&set[0]);
+        assert_eq!([before[0], before[2]], [3 * 5, 1]);
+        for id in [1, 3, 2] {
+            let k = set.iter().position(|r| r.id == id).unwrap();
+            set.remove(k);
+            together(&mut set, 300 * MS, good);
+            for r in &set {
+                assert_eq!(read(r), before, "engine {} without {id}", r.id);
+            }
+            let mut again = Rig::engine(id, &[3, 1, 2], set[0].now);
+            again.activation(IN, Some("in-1"), activated);
+            set.insert(k, again);
+            together(&mut set, 2 * SECOND, late);
+            together(&mut set, 6 * SECOND, good);
+            let after = read(&set[k]);
+            let grown = [6, 6, 1, 1].iter().zip(before).map(|(more, n)| more + n);
+            assert_eq!(after.to_vec(), grown.collect::<Vec<_>>());
+            for r in &set {
+                assert_eq!(read(r), after, "engine {} after {id}", r.id);
+            }
+            before = after;
+        }
+    }
+}
+
+// A reset and an activation start the set's counters over on every engine,
+// whichever of them learns of it first, and nothing from before comes back.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_reset_reaches_the_sets_counters() {
+    let late = |r: &Rig, k| r.reports(k, Found::Failed(Failure::TooLate), Fate::Committed, 1);
+    for first in 0..3 {
+        for reset in [true, false] {
+            let mut set = set();
+            together(&mut set, 2 * SECOND, late);
+            assert!(count(&set[0].counters(IN, 1), "skipped") > 0);
+            let at = set[0].now;
+            let apply = |r: &mut Rig| match reset {
+                true => {
+                    r.observed.resets.insert(Rig::path(IN), at);
+                }
+                false => r.activation(IN, Some("in-1"), at),
+            };
+            apply(&mut set[first]);
+            together(&mut set, 250 * MS, good);
+            set.iter_mut().for_each(apply);
+            together(&mut set, 5 * SECOND, good);
+            for r in &set {
+                let counted = (count(&r.counters(IN, 1), "skipped"), r.transitions(IN));
+                assert_eq!(counted, (0, [0; 4]), "{first} {reset}, engine {}", r.id);
+            }
+        }
+    }
+}
+
+// An engine started again on a store behind the set's log hears the set's
+// total before it reads the reset that total counts from, or an earlier one.
+// The reset is no new one: no engine's counters start over.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_reset_read_late_keeps_the_sets_counters() {
+    let late = |r: &Rig, k| r.reports(k, Found::Failed(Failure::TooLate), Fate::Committed, 1);
+    for activated in [false, true] {
+        let mut set = set();
+        let at = set[0].now;
+        for r in &mut set {
+            r.observed.resets.insert(Rig::path(IN), at);
+        }
+        together(&mut set, SECOND, good);
+        let activation = set[0].now;
+        if activated {
+            for r in &mut set {
+                r.activation(IN, Some("in-1"), activation);
+            }
+        }
+        together(&mut set, 5 * SECOND, late);
+        together(&mut set, 5 * SECOND, good);
+        let before = count(&set[0].counters(IN, 1), "skipped");
+        assert!(before > 0);
+        set.remove(0);
+        together(&mut set, 3 * SECOND, good);
+        set.insert(0, Rig::engine(3, &[3, 1, 2], set[0].now));
+        together(&mut set, 300 * MS, good);
+        set[0].observed.resets.insert(Rig::path(IN), at);
+        if activated {
+            set[0].activation(IN, Some("in-1"), activation);
+        }
+        together(&mut set, 5 * SECOND, good);
+        for r in &set {
+            let counted = count(&r.counters(IN, 1), "skipped");
+            assert_eq!(counted, before, "{activated}, engine {}", r.id);
+        }
+    }
+}
+
+// An engine that brought an activation into force reports the new flow: what
+// the others still judge of the one before is not its fault.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn records_from_before_an_activation_do_not_count() {
+    let dead = |r: &Rig, k| r.reports(k, Found::NoFlow, Fate::Committed, 1);
+    let mut set = set();
+    together(&mut set, 3 * SECOND, dead);
+    assert!(set.iter().all(|r| r.levels(IN)[2] == 3));
+    let at = set[0].now;
+    set[0].activation(IN, Some("in-1"), at);
+    together(&mut set, 2 * SECOND, |r, k| match r.id {
+        3 => r.good(k),
+        _ => dead(r, k),
+    });
+    assert_eq!(set[0].levels(IN), [1; 5]);
+    assert_eq!(set[0].transitions(IN), [0; 4]);
+}
+
+// An engine just started reports no link down for one it has not heard yet.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_engine_just_started_waits_for_the_others() {
+    let mut set = set();
+    let quiet = set.pop().unwrap();
+    set[0] = Rig::engine(3, &[3, 1, 2], set[0].now);
+    together(&mut set, 2 * SECOND, good);
+    assert_eq!(set[0].levels(IN), [1; 5]);
+    // The one that was running all along misses it.
+    assert_eq!(set[1].levels(IN)[1], 2);
+    drop(quiet);
+    together(&mut set, 3 * SECOND, good);
+    assert_eq!(set[0].levels(IN)[1], 2);
 }
 
 // Without the library a process that serves IS-12 does not start, and one

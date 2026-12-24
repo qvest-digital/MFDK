@@ -139,7 +139,8 @@ impl Lead {
     }
 
     /// The replica whose slack holds the lead at its cap, if it is there.
-    pub fn raised_by(&self) -> Option<NodeId> {
+    #[cfg(test)]
+    pub(crate) fn raised_by(&self) -> Option<NodeId> {
         self.capped
     }
 

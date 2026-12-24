@@ -44,7 +44,7 @@ mfdk:
   # The component the chart runs.
   component:
     name: "single"
-  descriptorDigest: "sha256:32078c83a782709af436e69cacaa1f82128879f879e802a8b5e9ee361c6e79a3"
+  descriptorDigest: "sha256:9358444fca69bc0cfa850440a41c47d744ae4d0a27c46da8eb00a959cda16276"
   devices: []
   function: "single"
   hardRtDomains: 0

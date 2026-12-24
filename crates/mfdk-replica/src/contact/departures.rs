@@ -543,6 +543,9 @@ fn all_departing_successor_and_a_producing_peer_read_the_reports() {
         assert_eq!(cs[0].all_departing(true), all, "{class:?}");
         assert_eq!(cs[0].all_departing(false), all, "{class:?}");
     }
+    // Nor does it count once it is held silent.
+    rounds(&mut cs, 72 * MS, 112 * MS, &[2]);
+    assert!(cs[0].silent(2, 112 * MS) && !cs[0].all_departing(false));
     // A single voter has nobody departing beside it.
     let mut one = Contact::new(1, Role::Engine, T);
     let mut config = Config::default();

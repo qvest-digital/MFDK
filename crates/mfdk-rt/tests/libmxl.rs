@@ -6473,3 +6473,62 @@ fn a_reader_refuses_a_flow_outside_the_inputs_caps() {
     assert_eq!(field(&["video/v210"]), None);
     assert_eq!(field(&["video/v210a"]), Some("media_type"));
 }
+
+// The tick thread reads every input the function did not, so its repeat
+// fill is the newest grain there was. A replay repeats that grain too,
+// where its function skipped it, and not that of a tick the commands halted,
+// which neither processes: another fill would leave its state apart from its
+// peers' from there on.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replay_repeats_the_newest_grain_of_a_processed_tick() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "replay-repeat");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let own = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let mut w = upstream
+        .grain_writer(&video(INPUT.into(), 640, 360))
+        .unwrap();
+    for i in first..first + 3 {
+        let mut g = w.open(i).unwrap();
+        g.payload().fill(1 + (i - first) as u8);
+        g.commit().unwrap();
+    }
+    let (mut lane, _reports, _end) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input(Fill::Repeat)],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    lane.open_inputs(&domain);
+    for (last, repeated) in [("read", 3), ("skipped", 3), ("halted", 2)] {
+        let mut replay = lane.replay();
+        let mut history = replay.history(&own);
+        for i in first..first + 3 {
+            history.read(0, i..i + 1).unwrap();
+            let last = if i == first + 2 { last } else { "read" };
+            if last == "read" {
+                assert!(matches!(history.views().0.grain("in"), Read::Ready(_)));
+            }
+            if last != "halted" {
+                assert!(!history.outlived(&math, start));
+            }
+        }
+        assert!(history.read(0, first + 9..first + 10).is_err());
+        let Read::Filled(fill) = history.views().0.grain("in") else {
+            panic!("{last}: no fill");
+        };
+        assert_eq!(fill.first(), Some(&repeated), "{last}");
+    }
+}

@@ -493,8 +493,11 @@ async fn records_cancels_and_reads_have_their_routes() {
         let r = call(&addr, "GET", &path, &[], "").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
     }
-    // A value that does not decode is refused, not taken as absent.
+    // A value that does not decode is refused, not taken as absent, and a
+    // status no record has is, not answered with an empty list.
     for query in [
+        "commands?status=pending",
+        "commands?status=",
         "state?min_cursor=%+1",
         "commands?status=%zz",
         "commands?status=scheduled&key=%2",

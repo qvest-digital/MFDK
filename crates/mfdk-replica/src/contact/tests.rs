@@ -1779,18 +1779,6 @@ fn an_exchange_across_a_backward_step_counts_on_neither_side() {
     assert_eq!(cs[0].clock_offset(2), None);
 }
 
-// However close its clock reads, a peer at another kernel TAI offset
-// is not within g.
-#[test]
-fn a_peer_at_another_tai_offset_is_not_within_g() {
-    let mut cs = mesh(2);
-    cs[1].set_tai_offset(37);
-    skewed(&mut cs, &[0, 0], START, START + 10 * PERIOD, 100_000);
-    assert!(!cs[0].clock_verified(START + 10 * PERIOD));
-    cs[0].set_tai_offset(37);
-    assert!(cs[0].clock_verified(START + 10 * PERIOD));
-}
-
 #[test]
 fn e_counts_only_engines_whose_clock_is_verified() {
     let mut cs = mesh(3);
@@ -2308,6 +2296,42 @@ fn input_records_travel_in_reports() {
     cs[1].set_inputs(&[record]);
     round(&mut cs, 0, &[]);
     assert_eq!(cs[0].input_records(0), [(2, record)]);
+}
+
+// A report carries one port's record, each port's in turn. A voter holds a
+// peer's newest of each port it has itself, for two seconds past the last
+// one that arrived.
+#[test]
+fn port_records_travel_one_a_report_and_expire() {
+    let mut cs = mesh(2);
+    let record = |port, count| PortRecord {
+        port,
+        counts: [count, 0, 0],
+        ..PortRecord::default()
+    };
+    cs[0].set_ports(vec![record(7, 0), record(8, 0)]);
+    cs[1].set_ports(vec![record(7, 1), record(8, 2), record(9, 3)]);
+    let held = |cs: &[Contact], now| {
+        let mut held = cs[0].port_records(now);
+        held.sort_by_key(|(_, r)| r.port);
+        held
+    };
+    round(&mut cs, 0, &[]);
+    assert!(held(&cs, 0).len() < 2);
+    for i in 1..3 {
+        round(&mut cs, i * PERIOD, &[]);
+    }
+    assert_eq!(
+        held(&cs, 2 * PERIOD),
+        [(2, record(7, 1)), (2, record(8, 2))]
+    );
+    cs[1].set_ports(vec![record(7, 4), record(8, 5), record(9, 6)]);
+    for i in 3..6 {
+        round(&mut cs, i * PERIOD, &[]);
+    }
+    let now = 5 * PERIOD;
+    assert_eq!(held(&cs, now), [(2, record(7, 4)), (2, record(8, 5))]);
+    assert_eq!(held(&cs, now + PORT_HELD), []);
 }
 
 /// `rtt` round trips from 1 to a peer of `role`, and as many periods of

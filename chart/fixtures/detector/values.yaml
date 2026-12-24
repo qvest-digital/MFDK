@@ -45,7 +45,7 @@ mfdk:
   # The component the chart runs.
   component:
     name: "detector"
-  descriptorDigest: "sha256:14582117e86caf562a9572c64619f9b226af01cbcfb6daa80bd016822cafe331"
+  descriptorDigest: "sha256:79c0164fc6ef8f4af7dc87585e9081fa61c91ef327e0e96999e26ba35f19f493"
   devices:
   -
     count: 1
