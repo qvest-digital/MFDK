@@ -115,6 +115,9 @@ pub struct Candidate {
     /// Its newest decided tick is committed, also while it is withdrawn: one
     /// whose state is in doubt commits by its rank.
     pub on_air: bool,
+    /// The leader holds it silent, and a voter the leader hears relays that
+    /// it commits a component that carries state.
+    pub unheard: bool,
     pub key: Option<[u8; 32]>,
     pub versions: Option<Versions>,
     /// A digest of the revision its pod runs.
@@ -457,6 +460,13 @@ impl Naming {
                 (pool.iter().find(|c| c.stays())).or_else(|| pool.iter().find(|c| c.commits_yet()))
             }
         };
+        // An engine only another voter hears commits on: one that does not
+        // commit, named first beside it, would commit another state.
+        let same_key = current.is_none_or(|c| target == Some((c.named.key, c.named.versions)));
+        let resumes = first.is_some_and(|c| !c.committing);
+        if same_key && resumes && candidates.iter().any(|c| c.unheard) {
+            return None;
+        }
         let named = match (first, current) {
             (Some(first), _) => {
                 let mut order = vec![first.id];
@@ -1048,6 +1058,43 @@ mod tests {
         assert_eq!(kept, None, "about to commit");
         let other = Naming::default().name(&[ready(1), ready(2)], Some(stalled), None, 0, 0);
         assert_eq!(other.map(|n| n.order), Some(vec![2, 1]), "another first");
+    }
+
+    // The leader 1 withdrew and holds 2 silent, but hears from another voter
+    // that 2 commits. It names no engine that does not commit, not 1 again
+    // and not 1 in place of 2, until 2 stops; one that commits it does name.
+    #[test]
+    fn an_engine_heard_to_commit_through_another_voter_holds_a_naming_back() {
+        let two = |unheard| Candidate {
+            heard: false,
+            unheard,
+            ..committing(2)
+        };
+        for order in [[1, 2], [2, 1]] {
+            let base = named(&order, K1, V1);
+            let lost = Current {
+                stalled: true,
+                silent: order[0] == 2,
+                ..current(&base)
+            };
+            for (set, first) in [
+                ([ready(1), two(true)], None),
+                ([ready(1), two(false)], Some(1)),
+                ([committing(3), two(true)], Some(3)),
+            ] {
+                let to = Naming::default().name(&set, Some(lost), None, 0, 0);
+                assert_eq!(to.map(|n| n.order[0]), first, "{order:?} {set:?}");
+            }
+        }
+        // A roll to another key hands over all the same.
+        let base = named(&[2, 1], K1, V1);
+        let two_engines = Current {
+            engines: 2,
+            ..current(&base)
+        };
+        let set = [newer(3), two(true)];
+        let to = Naming::default().name(&set, Some(two_engines), Some(R2), 0, 0);
+        assert_eq!(to, Some(named(&[3], K2, V2)));
     }
 
     // The baseline 1 stalls without diverging while 2 and 3 are off base

@@ -154,6 +154,26 @@ what became of every tick it withheld (`Contact::withheld_untold`). It waits
 up to the bound of each tick. A tick it held already as the naming applied can
 still go to another, so that one resumes it only by committing through.
 
+Two engines can lose the link between them while both reach the witness.
+Each report relays the `own` of every voter its sender hears
+([`heard`](contact.md)), so the leader and the engine named first
+learn from the witness that the other one commits. For a class-3 function
+both heed it:
+
+```mermaid
+flowchart LR
+  E2[engine on air] -- "report" --> W[witness]
+  W -- "heard: processed, not withdrawn" --> E1[engine withdrawn]
+  E1 --> L["leads: names no engine that does not commit"]
+  E1 --> F["named first: stays out"]
+```
+
+The withdrawn engine then stays out until the link is back, or until the
+other one withdraws or stops and a naming follows. No relayed word holds
+nothing back: with the witness late or restarted, the leader names as
+before. For the engine named first a relayed `processed` counts as far
+behind the tick as a direct one.
+
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.
 
@@ -179,8 +199,8 @@ Known limits, in which a class-3 set can still commit a tick with two
 contents, until a unit is compared:
 
 - A naming resumes the engine it puts first unverified. One that does not
-  hear the engine that commits, over a link that loses reports, commits
-  beside it.
+  hear the engine that commits, over a link that loses reports, nor learns
+  of it from another voter, commits beside it.
 - The engine on air misses a read just as another resumes on a unit from
   before it. The other commits beside it until a report tells it of that
   tick, and is in doubt again then.
@@ -382,6 +402,9 @@ first:     none named yet: a committing replica that reports a key,
            is never named again; from the third naming in a row that
            nobody commits after and with none on air by its rank, any
            other candidate, on base or not
+held back: for a class-3 function, one of the same key that would put
+           first an engine that does not commit, while a voter the
+           leader hears relays that one it holds silent commits
 apply at:  the floor the entry is stamped at; for each further naming in
            a row made while no engine heard commits, 1, 3, then 7 leads
            past it, so an engine slow to learn one learns the next in
@@ -450,6 +473,12 @@ A naming resumes a withdrawn replica only when it applies at or after
 the start of the withdrawal. One withdrawn later, which happens only on
 audio between the apply point and the first page boundary, stays
 withdrawn, and the leader renames the baseline once it stalls.
+
+Where ticks are shorter than the hold, a withdrawn replica's undecided
+ticks queue up. While it hears an engine through another voter alone, no
+evidence of that engine arrives. From the due time of the tick a naming
+resumes it from, it then withholds the ticks before that one if it
+withheld the tick before them too, so that tick is decided in time.
 
 The replica a naming of its key names first commits from each output's
 switch point unverified: no replica of its key commits before it. Every

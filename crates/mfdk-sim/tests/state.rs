@@ -1,7 +1,7 @@
 //! A function that keeps state from its input, under the rule in force:
 //! what the simulation reports of a read that failed on one engine.
 
-use mfdk_sim::{Case, Cut, Input, MS, Rng, run};
+use mfdk_sim::{Case, Class3, Cut, Input, MS, Rng, run};
 use mfdk_time::Rate;
 
 /// Three engines at 50 fps, or at 1 ms audio of `block` samples, any two
@@ -156,6 +156,51 @@ fn an_engine_cut_off_as_it_commits_is_never_counted_silent() {
             // witness's word where one engine is left.
             let what = format!("{voters} voters, witness {witness}, {block:?}");
             assert!(clean > 0 && silent > 0, "{what}: {clean}, {silent}");
+        }
+    }
+}
+
+/// The function declares its state, so an engine in doubt keeps to its rank.
+fn declared(mut case: Case) -> Case {
+    case.resync_ms = Some(300);
+    case.class3 = Some(Class3 {
+        core: true,
+        prepared: 30 * MS,
+        speed: (3, 1),
+        history: 1_000 * MS,
+        snapshots: None,
+    });
+    case
+}
+
+// Two engines and a witness: the link between the engines is lost for good,
+// then a read fails on the leader, and in some runs one on the other engine
+// later. While that one commits, which the leader hears from the witness
+// alone, the leader stays out and names nobody. Once both withdrew, a naming
+// brings one back within half a second, none from before being in flight.
+#[test]
+fn two_engines_that_lost_their_link_commit_one_content_and_go_on() {
+    for seed in 0..8 {
+        for (block, tau) in OUTPUTS {
+            for second in [None, Some(840), Some(1_500)] {
+                let missed = [Some(800), second].into_iter().enumerate();
+                let missed: Vec<_> = missed.filter_map(|(v, at)| Some((v, at? / tau))).collect();
+                let mut case = declared(stateful(seed, block, &missed));
+                case.witness = true;
+                case.run_ms = 3_000;
+                case.cuts = [(0, 1), (1, 0)]
+                    .map(|(from, to)| Cut {
+                        from,
+                        to,
+                        at_ms: 700,
+                        len: 10_000 * MS,
+                    })
+                    .to_vec();
+                let o = run(&case);
+                let what = format!("seed {seed}, {block:?}, second {second:?}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+                assert!(o.gap_ms < 500, "{what}: silent for {} ms", o.gap_ms);
+            }
         }
     }
 }

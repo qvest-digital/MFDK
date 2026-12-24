@@ -4085,12 +4085,13 @@ impl Contact {
 
     /// Whether this voter, whose component carries state, leaves the naming
     /// in force at `t` that puts it first, as if learned late: at `now` it
-    /// hears an engine commit that processed up to `t`, less what the newest
-    /// report of one not silent can trail by. That one resumed after the
-    /// naming was stamped, or the leader does not hear it, and this voter's
-    /// state may differ from its. Where this voter's state is in doubt, one
-    /// that committed a tick this voter withheld, that long ago at most,
-    /// counts too: others resume on its units.
+    /// hears an engine commit, or a voter it hears relays that one does, that
+    /// processed up to `t`, less what the newest report of one not silent can
+    /// trail by. That one resumed after the naming was stamped, or the leader
+    /// does not hear it, and this voter's state may differ from its. Where
+    /// this voter's state is in doubt, one that committed a tick this voter
+    /// withheld, that long ago at most, counts too: others resume on its
+    /// units.
     pub fn leaves_naming(&mut self, t: u64, now: u64) -> bool {
         let trail = self.trail(t);
         let near = |end: Option<u64>| end.is_some_and(|e| e + trail >= t);
@@ -4102,9 +4103,10 @@ impl Contact {
             })
         };
         let leaves = !self.stateless
-            && (self.peers.iter())
+            && ((self.peers.iter())
                 .filter(|p| !self.silent(p.id, now))
-                .any(commits);
+                .any(commits)
+                || (self.relayed(now)).any(|(_, o)| self.committing(&o, now) && near(o.processed)));
         if leaves && let Some(o) = self.baselines.iter_mut().rev().find(|o| o.at <= t) {
             o.late = true;
         }
@@ -4130,6 +4132,28 @@ impl Contact {
                     .filter_map(|p| p.last.as_ref())
                     .any(|r| hides(s, r))
             })
+    }
+
+    /// The engines this voter holds silent while one it hears, such as the
+    /// witness, relays their `own`.
+    fn relayed(&self, now: u64) -> impl Iterator<Item = (NodeId, Own)> + '_ {
+        (self.peers.iter())
+            .filter(move |p| self.silent(p.id, now))
+            .filter_map(move |p| Some((p.id, self.fresh(p.id, now)?)))
+            .filter(|(_, own)| own.role == Role::Engine)
+    }
+
+    /// Whether an engine voter is heard through another voter alone: it is
+    /// not silent, and its status of a tick does not arrive.
+    pub(crate) fn engine_unheard(&self, now: u64) -> bool {
+        self.relayed(now).any(|(id, _)| self.member(id))
+    }
+
+    /// Where the next rank order after `t` that resumes this voter applies
+    /// ([`Contact::named_from`]).
+    pub(crate) fn named_next(&self, t: u64) -> Option<u64> {
+        let mut at = self.baselines.iter().map(|o| o.at);
+        at.find(|&at| at > t && self.named_from(at))
     }
 
     /// When the rank order in force at `t` applied, if that was since this
@@ -4204,6 +4228,8 @@ impl Contact {
                 off_base: false,
                 committing: self.committing(&own, now),
                 on_air: self.on_air(v),
+                unheard: !self.stateless
+                    && (self.relayed(now)).any(|(id, o)| id == v && self.committing(&o, now)),
                 key: own.key,
                 versions: own.versions,
                 revision,
@@ -4532,6 +4558,13 @@ impl Contact {
     /// was first held.
     pub(crate) fn held_apart(&self, tick: &Tick) -> Option<u64> {
         self.held_status(tick).map(|s| s.apart)
+    }
+
+    /// Whether this voter withheld the tick before `tick` of its output.
+    pub(crate) fn withheld_before(&self, tick: &Tick) -> bool {
+        self.ticks.iter().any(|s| {
+            s.output == tick.output && s.index + 1 == tick.index && s.kind == Kind::Withheld
+        })
     }
 
     fn held_status(&self, tick: &Tick) -> Option<&Status> {
