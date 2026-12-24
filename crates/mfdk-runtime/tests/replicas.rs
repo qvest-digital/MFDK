@@ -2045,6 +2045,37 @@ fn in_force(replicas: &[Replica], at: impl Fn(&mfdk_replica::contact::Timing) ->
     }
 }
 
+/// [`TIMING`] at a guard of 2.1 s. The leader's observer raises to it with
+/// the design's hold of 10 ms, and a loaded host first looks at a tick later
+/// than that, so a test whose engines commit after the raise enters this.
+const RAISED: mfdk_replica::contact::Timing = mfdk_replica::contact::Timing {
+    g: 2100 * MS,
+    cap: 2 * TIMING.cap,
+    ..TIMING
+};
+
+/// Commits `timing` through the engine that leads, in time for every engine.
+fn enter(replicas: &[Replica], timing: mfdk_replica::contact::Timing) {
+    let now = tai_now();
+    let entry = Entry {
+        e_ns: now,
+        floor_ns: now,
+        body: Body::Timing {
+            timing,
+            apply_ns: now + timing.cap + timing.guard(),
+        },
+    };
+    let entry = entry.encode().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + STUCK;
+    while !replicas
+        .iter()
+        .any(|r| runtime.block_on(r.raft.client_write(entry.clone())).is_ok())
+    {
+        assert!(Instant::now() < deadline, "the timing never committed");
+    }
+}
+
 // Engines whose outputs merge by first arrival raised g to 2.1 s. A new
 // engine with an output merged in order fails at that g, the one in
 // force. The others pass by their own outputs, so it is held beside them.
@@ -2061,14 +2092,16 @@ fn an_engine_that_fails_at_the_timing_in_force_is_held_and_leads_the_others() {
     formed(&replicas, &set.ids());
     // The new one leads no raise past its own checks.
     in_force(&replicas, |t| t.g == 2100 * MS);
+    let raised = mfdk_replica::contact::Timing { m: 0, ..RAISED };
+    enter(&replicas, raised);
     let mut lanes = fences(&replicas);
     // An engine that learned the raise past its deadline follows it once a
     // leader decided it.
     let checks = leading(&replicas, || {
-        let g = |r: &Replica| r.exchange.with(|c, now| c.timing(now).g);
+        let timing = |r: &Replica| r.exchange.with(|c, now| c.timing(now));
         let deadline = Instant::now() + STUCK;
         let mut tick = 0;
-        while replicas.iter().any(|r| g(r) != 2100 * MS) {
+        while replicas.iter().any(|r| timing(r) != raised) {
             assert!(Instant::now() < deadline, "{}", states(&replicas));
             decide(&mut lanes, tick, [0; 3]);
             tick += 1;
@@ -2144,13 +2177,12 @@ fn a_start_check_waits_for_the_log_and_a_pass_stands() {
 #[test]
 fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
     let mut set = Set::new(3, false);
-    set.raise = Some(50 * MS);
     // No merge has a tolerance that g could pass.
     set.tolerance = |_| None;
     let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     replicas.pop().unwrap().stop();
-    replicas[0].exchange.with(|c, _| c.declare_guard(2100 * MS));
+    enter(&replicas, RAISED);
     let raised = |replicas: &[Replica]| {
         let g = |r: &Replica| r.exchange.with(|c, now| c.timing(now).g);
         replicas.iter().all(|r| g(r) == 2100 * MS)
