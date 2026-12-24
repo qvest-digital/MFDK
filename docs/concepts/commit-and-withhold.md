@@ -202,6 +202,9 @@ than the set did:
 | the same, and every other engine withheld it, or a majority held it silent since before the fence | no: the tick was never on air |
 | the same, and an engine never told what it did with the tick | yes: it may have committed it |
 
+A tick computed without a command that `reduce` faulted on counts as one from a
+failed read.
+
 An engine whose state holds one tells its peers so in the digest of its ticks.
 While one engine heard has a state without a misread, no engine resets. When
 none has, the engine about to go on air, by its rank or by a naming, starts
