@@ -44,6 +44,18 @@ descriptor's `state.class` is `stateless` (class 1) or `unbounded`
   in its signal state, so a joiner also takes that state from a donor
   and replays the ticks since: [A class-3 join](#a-class-3-join).
 
+`stateless` is the default, and it is a promise: `process` computes a tick
+from its inputs, the parameters and the replicated state alone, and keeps
+nothing of an earlier tick, such as a filter's memory or a count of ticks.
+The set relies on it: equal inputs then mean equal content, so an engine
+that missed a read or joined commits its next good tick without comparing
+states. If the promise is false, that engine commits other content than its
+peer for the same ticks, and while the two cannot hear each other no
+[unit hash](verification.md#unit-hashes) compares them. The later-start run
+of the [golden rows](goldens.md) fails for such a function, as far as the
+scenario makes the difference show. Declare a function `unbounded` that
+keeps anything from tick to tick.
+
 This version has join classes 1 and 3 only, the two values
 `state.class` takes in `schemas/mfdk-descriptor-v1.schema.json`.
 
