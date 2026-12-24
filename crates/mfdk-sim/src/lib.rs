@@ -678,6 +678,9 @@ struct Voter {
     commits: Vec<Entry>,
     committed: u64,
     next_tick: u64,
+    /// The ticks before it are decided: an install takes the voter back to
+    /// its donor's next tick, but a lane hands no tick over twice.
+    decided: u64,
     /// The log as the state machine applied it.
     commands: Commands,
     /// The next tick it reads, and its state after the ticks read so far:
@@ -2089,7 +2092,11 @@ impl Sim<'_> {
                     .map(|(u, first)| withhold::Unit::at(u, Harness.time_of(case.rate, first))),
                 boundary,
             };
-            let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
+            let decision = match i < voter.decided {
+                true => Some(Decision::Withheld),
+                false => withhold::step(&mut voter.contact, &computed, now),
+            };
+            let Some(decision) = decision else {
                 // As the runtime's decider does with the ticks it was handed.
                 let mut grain = voter.grain;
                 for j in voter.reads.range(i + 1..).map(|(&j, _)| j) {
@@ -2129,6 +2136,7 @@ impl Sim<'_> {
             }
             voter.reads.remove(&i);
             voter.next_tick += 1;
+            voter.decided = voter.decided.max(i + 1);
             voter.fed = fed;
             if case.hands_over() {
                 let contact = &mut voter.contact;
@@ -2288,6 +2296,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         commits: vec![],
         committed: 0,
         next_tick: 0,
+        decided: 0,
         commands: commands(),
         next_read: 0,
         state: 0,

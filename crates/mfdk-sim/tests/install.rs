@@ -2,6 +2,7 @@
 //! and commits again, never with different content.
 
 use mfdk_sim::{Case, Install, MS, Part, Stall, run};
+use mfdk_time::Rate;
 
 // Voter 2 stores no entry from 300 to 400 ms, so its state lacks entries
 // the others applied: it withholds every later tick, and its units
@@ -91,5 +92,43 @@ fn an_install_beside_a_voter_that_lags_a_commit_withholds_none_of_its_ticks() {
             with.committed_by[1], without.committed_by[1],
             "seed {seed}: {with:?}"
         );
+    }
+}
+
+// Voter 1 is silent and the leader learns no commit for 200 ms, so it holds
+// its ticks degraded. Voter 2 commits meanwhile, then installs the leader's
+// snapshot, whose next tick can lie before the last one voter 2 committed:
+// that one is due at 770 ms, and no report of the commit is out yet at 772.
+// The reports that follow still say so, and the leader withholds the tick.
+#[test]
+fn an_install_from_a_donor_behind_takes_back_no_committed_tick() {
+    for seed in 0..60 {
+        let mut case = Case::new(seed);
+        case.rate = Rate::new(25, 1).unwrap();
+        case.offsets = vec![0; 3];
+        (case.lead_ticks, case.extra_ticks) = (1, 1);
+        case.delay = (100_000, 11 * MS);
+        case.stalls = vec![
+            Stall {
+                voter: 0,
+                part: Part::Commit,
+                at_ms: 572,
+                len: 200 * MS,
+            },
+            Stall {
+                voter: 1,
+                part: Part::Process,
+                at_ms: 572,
+                len: 400 * MS,
+            },
+        ];
+        case.install = Some(Install {
+            voter: 2,
+            at_ms: 772,
+            len: MS,
+            donor: None,
+        });
+        let out = run(&case);
+        assert!(out.conflicts.is_empty(), "seed {seed}: {out:?}");
     }
 }
