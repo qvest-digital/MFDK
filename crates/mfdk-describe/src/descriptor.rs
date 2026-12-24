@@ -207,8 +207,8 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
 /// A domain's rates: the default its execution class is taken at, and
 /// every rate a booking can run it at. A literal is both. A `Rational`
 /// parameter gives its default and its allowed-rate set, and is refused
-/// without the set, which the admission checks and the chart's ring and
-/// skew budget sizes are taken at. `domain` is the domain's entry.
+/// without the set, which the admission checks and the chart's ring sizes
+/// are taken at. `domain` is the domain's entry.
 fn rates_of(
     rate: Option<&Rate>,
     params: &Type,
@@ -233,7 +233,7 @@ fn rates_of(
                 DescribeError::new(
                     &at,
                     "a rate parameter declares its allowed rates with rates, so that the \
-                     output rings and the skew budget have a rate to be sized at",
+                     output rings have a rate to be sized at",
                 )
             })?;
             (default, values.iter().map(read).collect::<Result<_, _>>()?)

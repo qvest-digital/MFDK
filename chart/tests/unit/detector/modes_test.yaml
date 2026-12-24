@@ -48,11 +48,11 @@ tests:
     documentSelector: *engine
     asserts:
       - equal: {path: 'spec.template.spec.containers[0].resources.limits.memory', value: 354Mi}
-  - it: bounds the skew of an L2 video output by its contact window
+  - it: gives an L2 video output the skew budget a reader's margin counts
     values: [modes/detector/2w.yaml]
     documentSelector: {path: kind, value: MxlFlowRedundancySet}
     asserts:
-      - equal: {path: spec.skewBudget, value: 60.4ms}
+      - equal: {path: spec.skewBudget, value: 40ms}
       - lengthEqual: {path: spec.members, count: 2}
   - it: mounts the Secret of each declared secret in every engine and names the directory
     values: [modes/detector/2w.yaml]

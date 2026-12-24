@@ -271,9 +271,14 @@ struct Peer {
     /// while it does not: it withholds every later tick.
     diverged_from: Option<u64>,
     /// How far it had processed as a report first showed an entry decided
-    /// that it had held unresolved: the decision can diverge it on its next
-    /// tick.
+    /// that it had held unresolved, or [`Peer::unseen`] committed there: the
+    /// decision can diverge it on its next tick.
     settling: Option<u64>,
+    /// The newest decision its log has yet to commit on an entry no report
+    /// showed committed there: it can hold that entry unresolved. At first
+    /// what this voter had committed as it entered the peer, which can hold
+    /// one.
+    unseen: Option<LogId<NodeId>>,
 }
 
 impl Peer {
@@ -2196,6 +2201,22 @@ impl Contact {
         }
     }
 
+    /// This voter's log committed the decision `id` on the entry at `of`, or
+    /// a snapshot up to `id`, its own `of`, that may hold one. The reports of
+    /// a peer that committed the entry and not yet the decision show whether
+    /// it holds it unresolved. Any other can have held it unseen.
+    fn unsettle(&mut self, of: u64, id: LogId<NodeId>) {
+        for p in &mut self.peers {
+            let last = p.last.as_ref();
+            let through = last.and_then(|r| r.committed);
+            if through >= Some(id) {
+                p.settling = last.map(|r| r.own.processed.unwrap_or(0));
+            } else if through.is_none_or(|c| c.index < of) {
+                p.unseen = Some(id);
+            }
+        }
+    }
+
     /// This voter stored an entry with an apply point. `raise` is the
     /// timing it changes to, if it is a change of timing.
     pub fn stored(
@@ -2299,6 +2320,7 @@ impl Contact {
                 if self.committed.is_none() {
                     self.unlisted_through = Some(last);
                     self.note_commit(last);
+                    self.unsettle(last.index, last);
                 }
             }
             Change::Held(entry) => {
@@ -2355,6 +2377,7 @@ impl Contact {
                         if self.unresolved_here().any(|i| i == *index) {
                             self.settling = Some(self.own.processed.unwrap_or(0));
                         }
+                        self.unsettle(*index, entry.log_id);
                         self.keep_listed(None, |k| k.log_id.index == *index);
                     }
                     Some(crate::entry::Body::UnitVerdict {
@@ -2630,6 +2653,7 @@ impl Contact {
             .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.namings.retain(|n| n.0.index > last.index);
         self.note_commit(last);
+        self.unsettle(last.index, last);
         self.undiverge();
     }
 
@@ -2786,10 +2810,13 @@ impl Contact {
         }
         let processed = report.own.processed.unwrap_or(u64::MAX);
         peer.diverged_from = (report.own.diverged).then(|| peer.diverged_from.unwrap_or(processed));
-        if peer.last.as_ref().is_some_and(|l| {
-            let mut held = l.unresolved.iter();
-            held.any(|i| !report.unresolved.contains(i))
-        }) {
+        let seen = peer.unseen.take_if(|d| report.committed >= Some(*d));
+        if seen.is_some()
+            || peer.last.as_ref().is_some_and(|l| {
+                let mut held = l.unresolved.iter();
+                held.any(|i| !report.unresolved.contains(i))
+            })
+        {
             peer.settling = Some(report.own.processed.unwrap_or(0));
         }
         peer.last = Some(report.clone());
@@ -2898,6 +2925,7 @@ impl Contact {
                     ports: Vec::with_capacity(self.ports.len()),
                     diverged_from: None,
                     settling: None,
+                    unseen: self.committed,
                 });
                 self.peers.len() - 1
             }
@@ -3808,8 +3836,9 @@ impl Contact {
     /// Whether `voter` departs as the last engine whose state is sound while
     /// one in contact that is not could take that state in a resync: its
     /// departure waits for it. A decision on an entry an engine holds
-    /// unresolved can diverge it, so that engine is not known to be sound
-    /// before it processed a tick with the decision.
+    /// unresolved, or can hold so unseen ([`Peer::unseen`]), can diverge it,
+    /// so that engine is not known to be sound before it processed a tick
+    /// with the decision.
     fn last_sound(&self, voter: NodeId, now: u64) -> bool {
         let sound = |o: &Own, held: bool, settling: Option<u64>| {
             let settled = settling.is_none_or(|s| o.processed > Some(s));
@@ -3824,7 +3853,10 @@ impl Contact {
             false => {
                 let p = self.peer(v).filter(|_| !self.silent(v, now))?;
                 let r = p.last.as_ref()?;
-                Some((r.own, sound(&r.own, !r.unresolved.is_empty(), p.settling)))
+                // What it committed past this voter's log can hold a decision.
+                let ahead = r.committed > self.committed;
+                let held = !r.unresolved.is_empty() || p.unseen.is_some() || ahead;
+                Some((r.own, sound(&r.own, held, p.settling)))
             }
         };
         let others = || (self.voters().into_iter().filter(|&v| v != voter)).filter_map(engine);

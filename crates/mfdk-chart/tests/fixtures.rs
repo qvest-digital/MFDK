@@ -11,8 +11,10 @@ use mfdk::{
     Identity, In, Mode, Nmos, Out, OutFamily, Platform, Profile, Rate, StateClass, Video,
 };
 use mfdk_chart::{CONTRACT, Options, readiness, render};
+use mfdk_describe::declare::Rational;
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::jcs;
+use mfdk_describe::timing::Latency;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -201,7 +203,7 @@ fn a_ring_past_64_bits_is_refused() {
 }
 
 #[test]
-fn rings_and_the_skew_budget_hold_at_every_allowed_rate() {
+fn rings_hold_at_every_allowed_rate() {
     let rate = |n: u64| json!({"numerator": n, "denominator": 1});
     let mut d = descriptor::<Detector>().unwrap();
     d["parameters"]["frame_rate"] = json!({
@@ -212,18 +214,17 @@ fn rings_and_the_skew_budget_hold_at_every_allowed_rate() {
     d["components"][0]["domains"]["tick"]["rate"] = json!({"param": "frame_rate"});
     let image = options("detector").image;
     let values = mfdk_chart::values(&jcs::to_vec(&d).unwrap(), &image).unwrap();
-    // 13 grains of 1080p v210 at 60/1. A grain held for 10 ms at 50/1,
-    // against 8.67 ms at 60/1, sets the budget.
+    // 13 grains of 1080p v210 at 60/1.
     assert_eq!(
         values["mfdk"]["outputs"][0],
-        json!({"name": "boxes", "ringBytes": 71_884_800, "preference": "Ordered", "skewBudget": "60.4ms"})
+        json!({"name": "boxes", "ringBytes": 71_884_800, "preference": "Ordered", "skewBudget": "40ms"})
     );
     d["parameters"]["frame_rate"]["rational"] = json!({});
     let e = mfdk_chart::values(&jcs::to_vec(&d).unwrap(), &image).expect_err("refused");
     assert_eq!(
         e.to_string(),
-        "the rate parameter frame_rate declares no allowed rates, so the output rings and the \
-         skew budget have no rate to be sized at"
+        "the rate parameter frame_rate declares no allowed rates, so the output rings have no \
+         rate to be sized at"
     );
 }
 
@@ -402,6 +403,34 @@ fn replica_counts_follow_the_profile() {
     }
 }
 
+// The merge waits half the skew budget for the member it prefers, and a
+// reader's margin has to cover all of that wait.
+#[test]
+fn a_reader_counts_the_whole_wait_of_an_ordered_merge() {
+    let reader = Latency {
+        rate: Rational::new(50, 1),
+        block: 1,
+        depth: 1,
+        compute: 0,
+        guard: 6_000_000,
+        discrete: true,
+    };
+    let counted = reader.upstream_margin(true) - reader.upstream_margin(false);
+    let mut ordered = vec![];
+    for (name, _, values) in charts() {
+        for out in values["mfdk"]["outputs"].as_array().unwrap() {
+            if out["preference"] == "Ordered" {
+                // The platform's own default is 40 ms.
+                let budget = out["skewBudget"].as_str().unwrap_or("40ms");
+                let ms: f64 = budget.strip_suffix("ms").unwrap().parse().unwrap();
+                assert_eq!((ms / 2.0 * 1e6) as u64, counted, "{name}");
+                ordered.push(name);
+            }
+        }
+    }
+    assert_eq!(ordered, ["gain", "choice", "detector"]);
+}
+
 #[test]
 fn derived_figures_follow_the_descriptor() {
     let all = charts();
@@ -414,7 +443,7 @@ fn derived_figures_follow_the_descriptor() {
     // 11 grains of 1080p v210, 5120 bytes a line.
     assert_eq!(
         get("detector")["outputs"],
-        json!([{"name": "boxes", "ringBytes": 60_825_600, "preference": "Ordered", "skewBudget": "60.4ms"}])
+        json!([{"name": "boxes", "ringBytes": 60_825_600, "preference": "Ordered", "skewBudget": "40ms"}])
     );
     // A family following a 1080p input takes the input's largest frame.
     assert_eq!(
@@ -434,7 +463,7 @@ fn derived_figures_follow_the_descriptor() {
     // range rather than its default of 2.
     assert_eq!(
         get("gain")["outputs"][0],
-        json!({"name": "out", "ringBytes": 614_464, "preference": "Ordered"})
+        json!({"name": "out", "ringBytes": 614_464, "preference": "Ordered", "skewBudget": "40ms"})
     );
     assert_eq!(
         get("gain")["component"],
@@ -442,7 +471,7 @@ fn derived_figures_follow_the_descriptor() {
     );
     assert_eq!(get("detector")["component"], json!({"name": "detector"}));
     assert_eq!(get("gain")["hardRtDomains"], json!(1));
-    assert_eq!(get("choice")["outputs"][0]["skewBudget"], json!("60.4ms"));
+    assert_eq!(get("choice")["outputs"][0]["skewBudget"], json!("40ms"));
     // 13 data grains at 60/1, the fastest allowed rate, not 11 at the
     // default of 50/1.
     assert_eq!(get("timecode")["outputs"][0]["ringBytes"], json!(53_248));

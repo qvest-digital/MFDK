@@ -237,7 +237,7 @@
               "name": "score",
               "preference": "Ordered",
               "ringBytes": 24576,
-              "skewBudget": "60.4ms"
+              "skewBudget": "40ms"
             }
           ]
         },

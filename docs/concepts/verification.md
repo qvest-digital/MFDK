@@ -378,8 +378,9 @@ cross-node hop and q the merge publish latency.
 The leader computes each input's floor from the definition its
 committed `InputFlow` entry carries, so every replica reads one value:
 W_U is that definition's `urn:x-mfdk:write-lateness-ns` tag, signed.
-U's tolerance is the one an ordered merge has at the default skew
-budget, 20 ms. It counts unless the definition's
+U's tolerance is 20 ms, half the skew budget the chart gives every
+[merged output](../reference/chart.md#merged-outputs) taken in order.
+It counts unless the definition's
 `urn:x-mfdk:ordered-merge` tag is `false`, as for an output merged by
 first arrival and for a singleton's. m and q are U's to cover in the
 raise allowance its W carries, and the skew term applies to no input:

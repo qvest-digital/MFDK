@@ -8,6 +8,7 @@
 use crate::{CONTRACT, Error};
 use mfdk_describe::describe::{Mode, Profile};
 use mfdk_describe::descriptor::preference;
+use mfdk_describe::timing::SKEW_NS;
 use mfdk_describe::vocab::{self, Type};
 use mfdk_describe::{metrics, timing};
 use serde_json::{Map, Value, json};
@@ -21,13 +22,6 @@ const LOG_SHARE: u64 = 8 * MIB;
 const HISTORY_MS: u64 = 200;
 /// The size of a data or event grain.
 const DATA_GRAIN: u64 = 4096;
-/// The contact window w, the default clock guard g and the writer jitter
-/// `J_w`, in ms, of an L2 output's skew budget `2 (D + w + 2g + J_w)`.
-const CONTACT_WINDOW_MS: f64 = 8.0;
-const CLOCK_GUARD_MS: f64 = 6.0;
-const WRITER_JITTER_MS: f64 = 0.2;
-/// The hold D, in ms, for audio and at most for video.
-const HOLD_MS: f64 = 10.0;
 
 fn err(msg: impl Into<String>) -> Error {
     Error(msg.into())
@@ -114,7 +108,7 @@ fn rates(domain: &Value, parameters: &Value) -> Result<Vec<(u64, u64)>, Error> {
             .ok_or_else(|| {
                 err(format!(
                     "the rate parameter {p} declares no allowed rates, so the output rings \
-                     and the skew budget have no rate to be sized at"
+                     have no rate to be sized at"
                 ))
             })?
             .iter()
@@ -184,40 +178,17 @@ fn ring_bytes(
 }
 
 /// How the merged output of `out` chooses among members, and the skew
-/// budget an L2 output needs beyond the default.
-fn merge(
-    out: &Value,
-    component: &Value,
-    parameters: &Value,
-    guard_ms: f64,
-    ring_bytes: u64,
-) -> Result<Value, Error> {
-    let kind = out["kind"].as_str().unwrap_or_default();
-    let l3 = out["identity"] == "L3";
+/// budget of one merged in order.
+fn merge(out: &Value, ring_bytes: u64) -> Value {
     let mut entry = json!({"name": out["name"], "ringBytes": ring_bytes});
     if let Some(pattern) = out["namePattern"].as_str() {
         entry["pattern"] = pattern.into();
     }
     entry["preference"] = preference(out).into();
-    if l3 && kind != "audio" {
-        return Ok(entry);
+    if entry["preference"] == "Ordered" {
+        entry["skewBudget"] = format!("{}ms", SKEW_NS / 1_000_000).into();
     }
-    if !l3 {
-        let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
-        // The slowest rate holds a video grain longest.
-        let mut hold: f64 = 0.0;
-        for (n, d) in rates(domain, parameters)? {
-            let tau_ms = 1000.0 * d as f64 / n as f64;
-            hold = hold.max(if kind == "video" {
-                HOLD_MS.min(tau_ms - CONTACT_WINDOW_MS)
-            } else {
-                HOLD_MS
-            });
-        }
-        let budget = 2.0 * (hold + CONTACT_WINDOW_MS + 2.0 * guard_ms + WRITER_JITTER_MS);
-        entry["skewBudget"] = format!("{:.1}ms", (budget * 10.0).ceil() / 10.0).into();
-    }
-    Ok(entry)
+    entry
 }
 
 /// The description of each key the chart reads that does not depend on
@@ -497,7 +468,6 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         .into_iter()
         .filter(|(_, v)| v["execution"] == "hard-rt")
         .count();
-    let guard_ms = d["clock"]["guardMs"].as_f64().unwrap_or(CLOCK_GUARD_MS);
 
     let max_bytes = component["state"]["maxBytes"]
         .as_u64()
@@ -515,7 +485,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     let mut outputs = Vec::new();
     for out in component["outputs"].as_array().into_iter().flatten() {
         let ring = ring_bytes(out, component, parameters, &types)?;
-        outputs.push(merge(out, component, parameters, guard_ms, ring)?);
+        outputs.push(merge(out, ring));
     }
     let devices: Vec<Value> = component["devices"]
         .as_array()

@@ -1256,9 +1256,7 @@ where
                     observer(tau, video, budget, raise, compute)
                 },
                 floor: input_floors(),
-                checks: bounds::Checks {
-                    merge: bounds::Merge::of(&declared),
-                },
+                checks: bounds::Checks::of(&declared),
             };
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
             obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });

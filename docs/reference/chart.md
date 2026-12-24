@@ -446,11 +446,10 @@ uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <k>
 ```
 
 An L3 output other than audio takes `FirstArrival`, every other output
-`Ordered`. An output that is not L3 sets `skewBudget` to
-2 (D + w + 2g + J) ms rounded up to 0.1 ms: D is 10, or for video at
-most the grain period less 8, at the slowest rate an instance can run the
-domain at, where D is largest; w is 8; g is the descriptor's clock guard,
-6 by default; J is 0.2.
+`Ordered` with a `skewBudget` of 40 ms. The merge waits up to half of
+it, 20 ms, for the member it prefers, then takes another one for good. A
+function reading the output counts these 20 ms in its
+[margin floor](../concepts/verification.md#margin-floor).
 
 The output and its members carry `mxl.domainName` as their domain. Leave
 it empty for the platform's primary domain, also where that domain has a

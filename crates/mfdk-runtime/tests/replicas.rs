@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, again, all_commit,
-    check_taken, connect, decide, decide_after, decide_apart, decide_at, decide_computed,
-    decide_from, decide_hashed, fences, fences_hashing, formed,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, TOLERANCE, again,
+    all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
+    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -29,7 +29,7 @@ use mfdk_replica::timeline::Slot;
 use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
-use mfdk_runtime::bounds::{Failed, Merge};
+use mfdk_runtime::bounds::Failed;
 use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{INVARIANT, REFUSED, UNREACHABLE};
 use mfdk_runtime::replica::Replica;
@@ -2019,12 +2019,8 @@ fn an_engine_past_a_start_check_commits_unready_beside_the_others() {
 }
 
 /// Slot 2's output is merged in order, the others' by first arrival.
-fn last_in_order(k: u32) -> Merge {
-    if k < 2 {
-        Merge::FirstArrival
-    } else {
-        Merge::Sized
-    }
+fn last_in_order(k: u32) -> Option<u64> {
+    (k == 2).then_some(TOLERANCE)
 }
 
 /// Waits until the newest timing entry of every log satisfies `at`.
@@ -2048,7 +2044,7 @@ fn an_engine_that_fails_at_the_timing_in_force_is_held_and_leads_the_others() {
     let mut set = Set::new(3, false);
     set.raise = Some(50 * MS);
     set.guard_ms = |k| (k < 2).then_some(2100);
-    set.merge = last_in_order;
+    set.tolerance = last_in_order;
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     // The new one leads no raise past its own checks.
@@ -2099,7 +2095,7 @@ fn an_engine_that_fails_at_the_timing_in_force_is_held_and_leads_the_others() {
 #[test]
 fn a_start_check_waits_for_the_log_and_a_pass_stands() {
     let mut set = Set::new(3, false);
-    set.merge = last_in_order;
+    set.tolerance = last_in_order;
     let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut lanes = fences(&replicas);
@@ -2138,7 +2134,7 @@ fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
     let mut set = Set::new(3, false);
     set.raise = Some(50 * MS);
     // No merge has a tolerance that g could pass.
-    set.merge = |_| Merge::FirstArrival;
+    set.tolerance = |_| None;
     let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     replicas.pop().unwrap().stop();

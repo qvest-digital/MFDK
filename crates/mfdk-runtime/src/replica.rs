@@ -50,6 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+use mfdk_describe::timing::{ORDERED_NS, SKEW_NS};
 use mfdk_mxl::flow::{lateness, ordered_merge};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
@@ -112,18 +113,13 @@ pub const REMEDY: (Duration, Duration) = (
 /// How often the leader reads the revision a roll moves the engines to,
 /// while their keys differ.
 const TARGET: Duration = Duration::from_millis(500);
-const MS: u64 = 1_000_000;
 
 /// The clock guard g a descriptor declares by default.
 pub const G_NS: u64 = mfdk_describe::timing::GUARD_NS;
 /// How often the leader takes its turn, and the longest a turn waits on
 /// one write.
 const TURN: Duration = Duration::from_millis(100);
-/// The largest hold D, the writer jitter `J_w` and the default skew budget
-/// of a set's merged outputs, in ns.
-const D_MAX: u64 = 10 * MS;
 pub(crate) const J_W: u64 = mfdk_describe::timing::WRITE_JITTER_NS;
-pub(crate) const SKEW: u64 = 40 * MS;
 /// The ticks, the answers and the shadow units in flight between a lane's
 /// fence and its decider.
 const IN_FLIGHT: usize = 64;
@@ -140,9 +136,8 @@ pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing
 /// The margin input `spec` requires reading a committed flow of
 /// definition `def`. Where the definition carries the upstream's write
 /// lateness W_U, the floor is `W_U + 2g + J_w + 2 ms + Tol` at the clock
-/// guard `g`. Tol is the tolerance an ordered merge has at the default
-/// skew budget, `max(skew / 2, 2 ms)`, 20 ms, and 0 only where the
-/// definition says the upstream is not merged in order. The mirror and
+/// guard `g`. Tol is the tolerance of an ordered merge, [`ORDERED_NS`],
+/// and 0 only where the definition says the upstream is not merged in order. The mirror and
 /// merge publish latencies are the upstream's to cover in the raise
 /// allowance its W carries. Otherwise it is the declared or booked floor,
 /// else the default. Either is less the input's content offset. A
@@ -166,9 +161,7 @@ pub fn input_floor(
         Some((w, _)) => {
             let upstream = Upstream {
                 w,
-                ordered_tolerance: def
-                    .is_some_and(ordered_merge)
-                    .then_some((SKEW / 2).max(2 * MS)),
+                ordered_tolerance: def.is_some_and(ordered_merge).then_some(ORDERED_NS),
                 ..Upstream::default()
             };
             let m = margin_floor(&upstream, g, J_W).unwrap_or(u64::MAX);
@@ -291,14 +284,6 @@ impl State for Live {
     fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
         self.get().install(bytes, last)
     }
-}
-
-/// The skew budget a departing engine withholds for past its A: the
-/// largest any merged output of the set holds, `2 (D + w + 2g + J_w)` at
-/// the largest D, rounded up to 0.1 ms, and at least the default 40 ms.
-pub fn skew(timing: &Timing) -> u64 {
-    let budget = 2 * (D_MAX + timing.w + 2 * timing.g + J_W);
-    budget.next_multiple_of(MS / 10).max(SKEW)
 }
 
 /// Another voter of the set, as `MFDK_PEERS` lists it.
@@ -1069,7 +1054,7 @@ impl Replica {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,
                 grace: depart::grace(s.replica.witness),
-                skew: skew(&timing),
+                skew: SKEW_NS,
             },
             committed_late: Arc::default(),
             keyed: Arc::default(),
@@ -3119,6 +3104,8 @@ mod tests {
     use mfdk_time::Harness;
     use serde_json::json;
 
+    const MS: u64 = 1_000_000;
+
     #[tokio::test]
     async fn first_start_waits_for_reports_before_creating_the_marker() {
         use FirstStart::*;
@@ -4174,24 +4161,6 @@ mod tests {
         assert_eq!(f.at(2), None);
         assert_eq!(f.at(3), Some(0));
         assert_eq!(f.at(4), Some(2));
-    }
-
-    // A departing engine withholds past A for the largest skew budget a
-    // merged output of its set holds: the chart's 60.4 ms for an output
-    // that is not L3 at w 8 ms and g 6 ms, rounded up to 0.1 ms, and the
-    // default 40 ms where that is more.
-    #[test]
-    fn a_departure_withholds_for_the_largest_skew_budget_of_the_set() {
-        let t = Timing {
-            w: 8 * MS,
-            g: 6 * MS,
-            d: 4 * MS,
-            m: 0,
-            cap: 80 * MS,
-        };
-        assert_eq!(skew(&t), 60_400_000);
-        assert_eq!(skew(&Timing { g: 6 * MS + 1, ..t }), 60_500_000);
-        assert_eq!(skew(&Timing { g: 0, ..t }), 40 * MS);
     }
 
     // A set scaled from 5 to 3 grows back to 5 by two new slots. The two

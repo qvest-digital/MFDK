@@ -744,6 +744,87 @@ fn an_engine_departs_once_the_other_processed_a_tick_with_a_decision() {
     }
 }
 
+// 2 loses its log and its contact while entry 9 is decided, and processes
+// on. Its log brings 9 and the decision at once, so no report of 2 shows 9
+// unresolved: 1 still waits for 2's next tick. The leader, 3, has the
+// decision from its log, in a snapshot it installs or restarts on, before
+// it knows its peers or after, or commits it only after 2. The leader hears
+// 2 again as its log returns, or before.
+#[test]
+fn an_engine_departs_once_the_other_caught_up_and_processed_a_tick() {
+    for (how, heard, learns, granted) in [
+        ("log", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
+        ("heard", 90 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
+        ("snapshot", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
+        ("restart", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
+        ("no peers", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
+        ("late", 120 * MS, 140 * MS, (144 * MS, Some(141 * MS))),
+    ] {
+        let mut cs = mesh(Some(3));
+        built(&mut cs[..2]);
+        let mut first = None;
+        for now in (0..=200 * MS).step_by(PERIOD as usize) {
+            for (k, c) in cs.iter_mut().enumerate() {
+                if k == 2 && ["snapshot", "heard", "restart", "no peers"].contains(&how) {
+                    if now == learns && how == "no peers" {
+                        let config = c.config.clone();
+                        *c = Contact::new(3, Role::Witness, T);
+                        c.set_process(1);
+                        c.follow(Change::Saved(id(10)), now);
+                        c.set_config(config, &[]);
+                    } else if now == learns && how == "restart" {
+                        c.follow(Change::Saved(id(10)), now);
+                    } else if now == learns {
+                        c.installed(id(10), now);
+                    }
+                    continue;
+                }
+                let (stored, decided) =
+                    [(20 * MS, 90 * MS), (120 * MS, 120 * MS), (20 * MS, learns)][k];
+                if now == stored {
+                    c.committed(id(9), 60 * MS, None, now);
+                }
+                if now == decided {
+                    c.follow(Change::Committed(&super::tests::decided(10, 9)), now);
+                }
+                if k < 2 {
+                    let end = now.saturating_sub(3 * MS) / (20 * MS) * 20 * MS + MS;
+                    c.set_processed(Some(end), None);
+                }
+            }
+            if now == 100 * MS {
+                cs[0].depart(Some(Class::Roll), true);
+            }
+            // 1 tells 2 of entry 9, so 2 hears 1 no sooner than its log.
+            deliver(&mut cs, now, |from, to| {
+                let until = if from.min(to) == 1 { 120 * MS } else { heard };
+                (from != 2 && to != 2) || !(20 * MS..until).contains(&now)
+            });
+            if first.is_none() && cs[2].grant(now, &[]) == [(1, Class::Roll)] {
+                first = Some((now, cs[1].own.processed));
+            }
+        }
+        assert_eq!(first, Some(granted), "{how}");
+    }
+}
+
+// 2 reported entry 9 committed and held it in time, so a decision on it
+// that 2's log lacks still cannot diverge 2: under steady decisions one is
+// always under way, and 1 does not wait for it.
+#[test]
+fn a_decision_on_a_command_held_in_time_holds_no_departure() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs[..2]);
+    cs[0].depart(Some(Class::Roll), true);
+    for c in &mut cs {
+        c.committed(id(9), 100 * MS, None, 0);
+    }
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[2].follow(Change::Committed(&super::tests::decided(10, 9)), 22 * MS);
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert_eq!(cs[2].grant(30 * MS, &[]), [(1, Class::Roll)]);
+}
+
 // A roll's committed departure explains the missing engine until its slot's
 // next incarnation is swapped in, and SPARED at most; no other departure
 // does, nor that of the witness.

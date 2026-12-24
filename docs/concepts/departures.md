@@ -101,10 +101,9 @@ no gate, up to the end of its drain, 66 s. Past that it leaves, and the
 set stays dark if no resync was done. A decision on a late command can
 diverge an engine that holds it [unresolved](commit-and-withhold.md), so
 that one counts as sound again only once it processed a tick with the
-decision. The leader learns of it from that engine's reports. If none
-showed the command unresolved, as where the log of an engine that lost its
-network returns before its next report, the engine counts as sound before
-that tick, and the last engine of sound state can leave too early.
+decision. The same holds for an engine whose reports could not show the
+command, as where its log fell behind and brings the command and the
+decision at once.
 
 A gated `Departure` is outstanding while the configuration still names
 its voter and the leader's log holds it, the leader stamped it in this
@@ -255,7 +254,7 @@ there is no answer, and the class comes from contact.
 | bound | value |
 |---|---|
 | grace (`depart::grace`) | the gate and `DRAIN`, plus 10 s: 196 s at N, 736 s at 2 + W, the pod's `terminationGracePeriodSeconds` |
-| skew budget (`replica::skew`) | `2(D + w + 2g + J_w)`, D 10 ms, J_w 0.2 ms, rounded up to 0.1 ms, at least 40 ms; 0 for the witness |
+| skew budget (`timing::SKEW_NS`) | 40 ms; 0 for the witness |
 | the release after `Leave` | `MARGIN`, 10 s, ending 1 s before the grace counted from the signal at the latest; past it `_exit(0)` with a termination message |
 
 A `Leave` that a deadline cut short exits 0 with a termination message

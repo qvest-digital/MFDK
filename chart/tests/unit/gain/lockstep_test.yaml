@@ -65,11 +65,11 @@ tests:
           value: {requests: {cpu: "1", memory: 294Mi}, limits: {memory: 294Mi}}
       - equal: {path: 'spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation', value: false}
       - notExists: {path: 'spec.template.spec.containers[0].securityContext.capabilities.add'}
-  - it: merges an L3 audio output in member order without a skew budget
+  - it: merges an L3 audio output in member order with the same skew budget
     documentSelector: {path: kind, value: MxlFlowRedundancySet}
     asserts:
       - equal: {path: spec.preference, value: Ordered}
-      - notExists: {path: spec.skewBudget}
+      - equal: {path: spec.skewBudget, value: 40ms}
   - it: leaves the input lateness histogram off unless the values turn it on
     documentSelector: &config {path: metadata.name, value: r-config}
     asserts:
