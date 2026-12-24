@@ -269,7 +269,11 @@ pub fn commands_count(api: &str, addr: &str) {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(series(addr, applied), 2.0);
-    assert_eq!(series(addr, "mfdk_command_late_seconds_count"), 1.0);
+    // One the leader moved to a later apply point applies late too, as the
+    // first can on a loaded host.
+    let late = series(addr, "mfdk_command_late_seconds_count");
+    let moved = series(addr, "mfdk_command_restamps_total");
+    assert!((1.0..=1.0 + moved).contains(&late), "{late}, {moved} moved");
 }
 
 /// The status of a GET of `path` on the ops listener at `addr`, or
