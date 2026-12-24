@@ -2038,6 +2038,14 @@ fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
         }
     };
     behind();
+    // A peer's report lists the raise before the third's log holds it, and
+    // the two vote for no engine whose log lacks an entry of theirs.
+    let last = |r: &Replica| r.raft.metrics().borrow().last_log_index;
+    let deadline = Instant::now() + STUCK;
+    while last(&replicas[2]) < last(&replicas[0]) {
+        assert!(Instant::now() < deadline, "{}", states(&replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for k in [0, 1] {
         replicas[k].raft.runtime_config().elect(false);
     }
