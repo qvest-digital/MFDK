@@ -37,12 +37,25 @@ pub trait Transport {
 }
 
 /// A registry's Registration API at `host:port`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct Http {
     pub addr: String,
+    /// The address of `addr` that accepted last, tried first.
+    used: Option<SocketAddr>,
+}
+
+/// The same registry, whichever of its addresses accepted last.
+impl PartialEq for Http {
+    fn eq(&self, other: &Http) -> bool {
+        self.addr == other.addr
+    }
 }
 
 impl Http {
+    pub fn new(addr: String) -> Self {
+        Http { addr, used: None }
+    }
+
     /// The registries of a comma-separated list of `http://host:port`
     /// URLs, in priority order, port 80 without one. `None` for a URL of
     /// another scheme.
@@ -55,19 +68,23 @@ impl Http {
             // The colons of an IPv6 address are inside its brackets.
             let port = addr.rsplit(']').next()?.contains(':');
             let addr = format!("{addr}{}", if port { "" } else { ":80" });
-            (addr != ":80").then_some(Http { addr })
+            (addr != ":80").then(|| Http::new(addr))
         })
         .collect()
     }
 }
 
-/// Connects to the first of `to` that accepts, all of them within
-/// [`TIMEOUT`].
-fn connect(to: &[SocketAddr]) -> Result<TcpStream, String> {
+/// Connects to the first of `to` that accepts, `used` before the others,
+/// all of them within [`TIMEOUT`]. `used` becomes the one that accepted.
+fn connect(mut to: Vec<SocketAddr>, used: &mut Option<SocketAddr>) -> Result<TcpStream, String> {
+    to.sort_by_key(|addr| Some(*addr) != *used);
     let mut failed = "no address".to_owned();
-    for addr in to {
+    for addr in &to {
         match TcpStream::connect_timeout(addr, TIMEOUT / to.len() as u32) {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                *used = Some(*addr);
+                return Ok(s);
+            }
             Err(e) => failed = e.to_string(),
         }
     }
@@ -78,7 +95,7 @@ impl Transport for Http {
     fn send(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<u16, String> {
         let body = body.map(Value::to_string).unwrap_or_default();
         let to = self.addr.to_socket_addrs().map_err(|e| e.to_string())?;
-        let mut s = connect(&to.collect::<Vec<_>>())?;
+        let mut s = connect(to.collect(), &mut self.used)?;
         s.set_read_timeout(Some(TIMEOUT))
             .map_err(|e| e.to_string())?;
         s.set_write_timeout(Some(TIMEOUT))
@@ -911,9 +928,23 @@ mod tests {
         let (gone, up) = (bind(), bind());
         let to = [gone.local_addr().unwrap(), up.local_addr().unwrap()];
         drop(gone);
-        assert_eq!(connect(&to).unwrap().peer_addr().unwrap(), to[1]);
-        assert!(connect(&to[..1]).is_err());
-        assert_eq!(connect(&[]).unwrap_err(), "no address");
+        let mut used = None;
+        let s = connect(to.to_vec(), &mut used).unwrap();
+        assert_eq!((s.peer_addr().unwrap(), used), (to[1], Some(to[1])));
+        assert!(connect(to[..1].to_vec(), &mut used).is_err());
+        assert_eq!(connect(vec![], &mut used).unwrap_err(), "no address");
+    }
+
+    // An address that never answers would take its wait from every request
+    // of a registration, which then outlasts the Node's expiry.
+    #[test]
+    fn the_address_that_accepted_is_tried_first() {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = [bind(), bind()];
+        let to = up.each_ref().map(|l| l.local_addr().unwrap());
+        let mut used = Some(to[1]);
+        let s = connect(to.to_vec(), &mut used).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), to[1]);
     }
 
     #[test]
@@ -951,9 +982,7 @@ mod tests {
         let mut urls = Vec::new();
         let docs = resources("1:0", &["s"]);
         for i in 0..4097 {
-            let next = vec![Http {
-                addr: format!("r{i}:80"),
-            }];
+            let next = vec![Http::new(format!("r{i}:80"))];
             r.refresh(&urls, &next);
             r.step(&mut [Fake::default()], &docs, None).unwrap();
             urls = next;
@@ -1652,12 +1681,8 @@ mod tests {
         assert_eq!(
             two,
             [
-                Http {
-                    addr: "reg-a:8010".into()
-                },
-                Http {
-                    addr: "10.0.0.9:80".into()
-                }
+                Http::new("reg-a:8010".into()),
+                Http::new("10.0.0.9:80".into())
             ]
         );
         for (url, addr) in [
