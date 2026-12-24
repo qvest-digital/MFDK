@@ -50,9 +50,13 @@ struct State {
     /// in the JWKS.
     keys: Mutex<Vec<(String, EcdsaKeyPair, bool)>>,
     fetches: AtomicUsize,
+    /// The requests for the discovery document.
+    docs: AtomicUsize,
     down: AtomicBool,
     /// The keys answer without a key.
     empty: AtomicBool,
+    /// The keys moved from `/jwks` to `/moved`.
+    moved: AtomicBool,
     /// How long the keys take to answer, ms.
     delay: AtomicU64,
     codes: Mutex<BTreeMap<String, Grant>>,
@@ -62,6 +66,14 @@ struct State {
     roles: Mutex<Vec<String>>,
     /// Seconds from issue to a token's exp.
     lifetime: AtomicI64,
+}
+
+/// Lets `d` pass on the clock the issuer client reads. The clock runs
+/// while requests are under way: a paused one would skip to their timeout.
+pub async fn pass(d: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(d).await;
+    tokio::time::resume();
 }
 
 pub struct TestIssuer {
@@ -103,7 +115,7 @@ pub fn pairs(s: &str) -> BTreeMap<String, String> {
 impl State {
     fn sign(&self, kid: &str, claims: &Value) -> String {
         let keys = self.keys.lock().unwrap();
-        let (_, pair, _) = keys.iter().find(|(k, _, _)| k == kid).unwrap();
+        let (_, pair, _) = keys.iter().rev().find(|(k, _, _)| k == kid).unwrap();
         let header = json!({"alg": "ES256", "typ": "JWT", "kid": kid});
         let input = format!(
             "{}.{}",
@@ -179,18 +191,28 @@ impl State {
                 .unwrap()
         };
         let query = pairs(req.uri().query().unwrap_or_default());
+        let jwks = match self.moved.load(Ordering::Relaxed) {
+            true => "/moved",
+            false => "/jwks",
+        };
         match req.uri().path() {
-            "/.well-known/openid-configuration" => json(
-                200,
-                json!({
-                    "issuer": self.url,
-                    "jwks_uri": format!("{}/jwks", self.url),
-                    "authorization_endpoint": format!("{}/authorize", self.url),
-                    "token_endpoint": format!("{}/token", self.url),
-                    "end_session_endpoint": format!("{}/logout", self.url),
-                }),
-            ),
-            "/jwks" => {
+            "/.well-known/openid-configuration" => {
+                self.docs.fetch_add(1, Ordering::Relaxed);
+                if self.down.load(Ordering::Relaxed) {
+                    return json(503, json!({}));
+                }
+                json(
+                    200,
+                    json!({
+                        "issuer": self.url,
+                        "jwks_uri": format!("{}{jwks}", self.url),
+                        "authorization_endpoint": format!("{}/authorize", self.url),
+                        "token_endpoint": format!("{}/token", self.url),
+                        "end_session_endpoint": format!("{}/logout", self.url),
+                    }),
+                )
+            }
+            path if path == jwks => {
                 self.fetches.fetch_add(1, Ordering::Relaxed);
                 let delay = self.delay.load(Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -340,6 +362,12 @@ impl TestIssuer {
         self.add(kid, false);
     }
 
+    /// Takes key `kid` out of the published ones; it still signs.
+    pub fn remove(&self, kid: &str) {
+        let mut keys = self.state.keys.lock().unwrap();
+        (keys.iter_mut().filter(|k| k.0 == kid)).for_each(|k| k.2 = false);
+    }
+
     /// An access token of the signed-in user, signed with `kid`.
     pub fn token(&self, kid: &str) -> String {
         self.state.sign(kid, &self.state.claims("Bearer"))
@@ -355,7 +383,13 @@ impl TestIssuer {
         self.state.fetches.load(Ordering::Relaxed)
     }
 
-    /// From now on, the keys and the token endpoint answer 503.
+    /// The requests for the discovery document so far.
+    pub fn docs(&self) -> usize {
+        self.state.docs.load(Ordering::Relaxed)
+    }
+
+    /// From now on, the discovery document, the keys and the token endpoint
+    /// answer 503.
     pub fn down(&self) {
         self.state.down.store(true, Ordering::Relaxed);
     }
@@ -363,6 +397,18 @@ impl TestIssuer {
     /// From now on, the keys answer 200 with no key.
     pub fn empty(&self) {
         self.state.empty.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends [`TestIssuer::down`] and [`TestIssuer::empty`].
+    pub fn up(&self) {
+        self.state.down.store(false, Ordering::Relaxed);
+        self.state.empty.store(false, Ordering::Relaxed);
+    }
+
+    /// From now on, the discovery document names another URL of the keys,
+    /// and the one before answers 404.
+    pub fn move_keys(&self) {
+        self.state.moved.store(true, Ordering::Relaxed);
     }
 
     /// From now on, the keys answer after `delay`.

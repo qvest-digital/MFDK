@@ -47,6 +47,9 @@ pub struct Health {
     status_at: AtomicU64,
     /// The age of `/status` at the last scrape, in s.
     status_age: Gauge,
+    /// The process's TAI clock, in ns, and what it read at the last
+    /// scrape, in s.
+    clock: Option<(fn() -> u64, Gauge)>,
 }
 
 impl Default for Health {
@@ -61,15 +64,18 @@ impl Default for Health {
             pages: Mutex::default(),
             status_at: AtomicU64::new(0),
             status_age: Gauge::default(),
+            clock: None,
         }
     }
 }
 
 impl Health {
-    /// A health that exports the age of its `/status` page to `r`.
-    pub fn exported(r: &Registry) -> Health {
+    /// A health that exports the age of its `/status` page and the clock
+    /// `tai` to `r`.
+    pub fn exported(r: &Registry, tai: fn() -> u64) -> Health {
         Health {
             status_age: r.gauge("mfdk_status_snapshot_age_seconds", &[]),
+            clock: Some((tai, r.gauge("mfdk_clock_tai_seconds", &[]))),
             ..Health::default()
         }
     }
@@ -161,6 +167,9 @@ impl Health {
                 "/readyz" => Some(flag(self.ready(), "not ready")),
                 "/metrics" => {
                     self.age_at(self.now());
+                    if let Some((tai, g)) = &self.clock {
+                        g.set(tai() as f64 / 1e9);
+                    }
                     Some(Response {
                         content_type: "text/plain; version=0.0.4; charset=utf-8",
                         ..Response::text(200, registry.render())
@@ -207,12 +216,26 @@ mod tests {
         assert!(!h.alive_at(at + SUPERVISOR_WINDOW_NS + 1));
     }
 
+    // The clock is read at each scrape, whose time the reader of the page
+    // compares it with, and keeps its microseconds.
+    #[test]
+    fn a_scrape_reads_the_clock() {
+        static NOW: AtomicU64 = AtomicU64::new(1_790_000_037_000_001_000);
+        let r = Arc::new(Registry::new());
+        let h = Arc::new(Health::exported(&r, || NOW.load(Ordering::Relaxed)));
+        let routes = h.routes(r);
+        let scraped = || String::from_utf8(routes("/metrics").unwrap().body).unwrap();
+        assert!(scraped().contains("\nmfdk_clock_tai_seconds 1790000037.000001\n"));
+        NOW.fetch_add(S, Ordering::Relaxed);
+        assert!(scraped().contains("\nmfdk_clock_tai_seconds 1790000038.000001\n"));
+    }
+
     // A supervisor that no longer publishes shows as a page that ages at
     // each scrape; another page does not make `/status` young again.
     #[test]
     fn the_status_page_ages_until_it_is_published_again() {
         let r = Arc::new(Registry::new());
-        let h = Arc::new(Health::exported(&r));
+        let h = Arc::new(Health::exported(&r, || 0));
         let routes = h.clone().routes(r);
         let scraped = || {
             let text = String::from_utf8(routes("/metrics").unwrap().body).unwrap();

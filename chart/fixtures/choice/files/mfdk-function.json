@@ -596,6 +596,11 @@
           "refId": "B",
           "expr": "max by (pod, peer) (mfdk_clock_offset_seconds{namespace=\"$namespace\", release=\"$release\"})",
           "legendFormat": "{{pod}} to {{peer}} offset, s"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (pod, input) (mfdk_input_upstream_offset_seconds{namespace=\"$namespace\", release=\"$release\"})",
+          "legendFormat": "{{pod}} less the upstream of {{input}}, s"
         }
       ]
     },

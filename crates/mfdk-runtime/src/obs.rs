@@ -536,7 +536,7 @@ impl Obs {
                 let is05 = b.descriptor["nmos"]["is05"] == true;
                 crate::nmos::Series::register(&r, is05)
             }),
-            health: Arc::new(Health::exported(&r)),
+            health: Arc::new(Health::exported(&r, tai_now)),
             registry: r,
         }
     }

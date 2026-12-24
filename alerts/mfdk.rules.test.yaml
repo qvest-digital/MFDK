@@ -397,8 +397,9 @@ tests:
           - exp_labels: {severity: warning, namespace: a, release: r, input: in}
       - {eval_time: 4m, alertname: MfdkInputRefused, exp_alerts: []}
   # A lost input alerts after a minute, naming the input, and clears once
-  # it reads again; one lost for 30 s, a live one, a refused one and one
-  # whose receiver is switched off do not.
+  # it reads again, and so do one that a single engine no longer reads
+  # and one it never read; one lost for 30 s, a live one, a refused one
+  # and one whose receiver is switched off do not.
   - interval: 15s
     input_series:
       - series: 'mfdk_input_state{namespace="a", release="r", pod="r-0", input="off", state="filled"}'
@@ -409,6 +410,12 @@ tests:
         values: '1x8 0x10'
       - series: 'mfdk_input_state{namespace="a", release="r", pod="r-0", input="blip", state="filled"}'
         values: '0x2 1x2 0x14'
+      - series: 'mfdk_input_state{namespace="a", release="r", pod="r-0", input="lone", state="live"}'
+        values: '1x18'
+      - series: 'mfdk_input_state{namespace="a", release="r", pod="r-1", input="lone", state="lost"}'
+        values: '1x8 0x10'
+      - series: 'mfdk_input_state{namespace="a", release="r", pod="r-1", input="never", state="waiting"}'
+        values: '1x8 0x10'
       - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="in", state="filled"}'
         values: '0x18'
       - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="in", state="live"}'
@@ -421,6 +428,8 @@ tests:
         alertname: MfdkInputLost
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r, input: in}
+          - exp_labels: {severity: warning, namespace: a, release: r, input: lone}
+          - exp_labels: {severity: warning, namespace: a, release: r, input: never}
       - {eval_time: 4m, alertname: MfdkInputLost, exp_alerts: []}
   # The leader r-0's margin stays at the ceiling for 2m, then the lead
   # moves to r-1, whose requirement fits, and r-0 keeps its last value.
@@ -1230,8 +1239,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 40m, alertname: MfdkApplyLeadAtCap, exp_alerts: []}
-  # At a cap of 0.06 s the commands of r take 0.2 to 0.3 s, with 0.15 s to
-  # build a warm part, and those of q 0.06 to 0.08 s with none; b is as
+  # At a cap of 0.06 s the commands of r take 0.2 to 0.3 s, with 0.05 s to
+  # build a warm part, and those of q 0.08 to 0.15 s with none; b is as
   # slow as r and takes 0.2 s to build. s is a singleton, as slow as r and
   # without a lead.
   - interval: 15s
@@ -1253,6 +1262,8 @@ tests:
       - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.06"}'
         values: '0x60'
       - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.08"}'
+        values: '0x60'
+      - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.15"}'
         values: '0+1x60'
       - series: 'mfdk_command_latency_seconds_bucket{namespace="a", release="q", pod="q-0", stage="end_to_end", le="0.2"}'
         values: '0+1x60'
@@ -1285,7 +1296,7 @@ tests:
       - series: 'mfdk_command_build_lead_seconds{namespace="a", release="b", pod="b-0"}'
         values: '0.2x60'
       - series: 'mfdk_command_build_lead_seconds{namespace="a", release="r", pod="r-0"}'
-        values: '0.15x60'
+        values: '0.05x60'
       - series: 'mfdk_command_build_lead_seconds{namespace="a", release="q", pod="q-0"}'
         values: '0x60'
     alert_rule_test:
@@ -1294,3 +1305,33 @@ tests:
         alertname: MfdkCommandLatencyHigh
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
+  # The clock of r-0 is 0.25 s ahead of the scraper's TAI and those of u,
+  # which writes the flow it reads, 0.125, 0.5 and 9 s: it is 0.25 s behind
+  # their median. One scrape of r-0 took 2 s longer. No scraped engine
+  # writes the flow of its input `other`.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_clock_tai_seconds{namespace="a", release="r", pod="r-0"}'
+        values: '37.25+15x10 204.25 217.25+15x8'
+      - series: 'mfdk_clock_tai_seconds{namespace="b", release="u", pod="u-0"}'
+        values: '37.125+15x20'
+      - series: 'mfdk_output_info{namespace="b", release="u", pod="u-0", output="out", member_flow_id="m0", output_flow_id="f", identity="L3", preference="FirstArrival"}'
+        values: '1x20'
+      - series: 'mfdk_clock_tai_seconds{namespace="b", release="u", pod="u-1"}'
+        values: '37.5+15x20'
+      - series: 'mfdk_output_info{namespace="b", release="u", pod="u-1", output="out", member_flow_id="m1", output_flow_id="f", identity="L3", preference="FirstArrival"}'
+        values: '1x20'
+      - series: 'mfdk_clock_tai_seconds{namespace="b", release="u", pod="u-2"}'
+        values: '46+15x20'
+      - series: 'mfdk_output_info{namespace="b", release="u", pod="u-2", output="out", member_flow_id="m2", output_flow_id="f", identity="L3", preference="FirstArrival"}'
+        values: '1x20'
+      - series: 'mfdk_input_info{namespace="a", release="r", pod="r-0", input="in", flow_id="f", domain="d"}'
+        values: '1x20'
+      - series: 'mfdk_input_info{namespace="a", release="r", pod="r-0", input="other", flow_id="x", domain="d"}'
+        values: '1x20'
+    promql_expr_test:
+      - expr: mfdk_input_upstream_offset_seconds
+        eval_time: 2m45s
+        exp_samples:
+          - labels: 'mfdk_input_upstream_offset_seconds{namespace="a", release="r", pod="r-0", input="in"}'
+            value: -0.25

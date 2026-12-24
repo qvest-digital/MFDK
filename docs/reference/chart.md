@@ -69,7 +69,7 @@ returns six files:
 | `values.yaml` | the values below, with their defaults, each key the chart reads under a comment holding its description |
 | `values.schema.json` | a draft 7 JSON Schema with a `description` for each key the chart reads except those pinned to the descriptor |
 | `templates/function.yaml` | `{{- include "mfdk.function" . }}` |
-| `files/mfdk.rules.yaml`, `files/mfdk-function.json` | MFDK's alert rules and dashboard, which `monitoring.prometheusRule` and `monitoring.dashboard` render |
+| `files/mfdk.rules.yaml`, `files/mfdk-function.json` | MFDK's Prometheus rules and dashboard, which `monitoring.prometheusRule` and `monitoring.dashboard` render |
 
 The schema rejects unknown keys in closed nested objects. Values under `mfdk`
 come from the descriptor and the schema pins each to its generated value,

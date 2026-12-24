@@ -5,6 +5,7 @@
 //! ```text
 //! header   alg asymmetric, no crit, typ JWT or at+jwt   else algorithm
 //! key      by kid, else every key of the alg's type      else unknown_key
+//!          no good answer with keys yet, or in an hour    else no_keys
 //! claims   no nonce, typ not ID                          else not_access_token
 //!          iss equal                                     else issuer
 //!          exp, nbf within LEEWAY                        else expired, not_yet_valid
@@ -53,6 +54,9 @@ pub enum Invalid {
     Malformed,
     Algorithm,
     UnknownKey,
+    /// The issuer gave no good answer with its keys yet, or none within the
+    /// last hour.
+    NoKeys,
     Signature,
     NotAccessToken,
     Issuer,
@@ -94,8 +98,10 @@ impl Keys {
         self.0.is_empty()
     }
 
-    /// The signing keys of a JWKS document; keys of other types or uses
-    /// are left out.
+    /// The signing keys of a JWKS document. Keys of other types, uses or
+    /// algorithms are left out, and so are those whose length, RSA encoding
+    /// or `alg` no signature verifies with. Whether a point lies on its
+    /// curve is not checked.
     pub fn parse(jwks: &Value) -> Keys {
         let b64 = |v: &Value| v.as_str().and_then(|s| URL_SAFE_NO_PAD.decode(s).ok());
         let keys = jwks["keys"].as_array().into_iter().flatten();
@@ -119,11 +125,26 @@ impl Keys {
                         ("OKP", Some("Ed25519")) => Material::Ed25519(b64(&k["x"])?),
                         _ => return None,
                     };
-                    Some(Key {
+                    let whole = match &material {
+                        // 2048 to 8192 bits, neither with a leading zero.
+                        Material::Rsa { n, e } => {
+                            (256..=1024).contains(&n.len())
+                                && n[0] != 0
+                                && e.first().is_some_and(|b| *b != 0)
+                                && *e != [1]
+                        }
+                        Material::Ec { crv, point } => {
+                            point.len() == if crv == "P-256" { 65 } else { 97 }
+                        }
+                        Material::Ed25519(x) => x.len() == 32,
+                    };
+                    let key = Key {
                         kid: k["kid"].as_str().map(str::to_owned),
                         alg: k["alg"].as_str().map(str::to_owned),
                         material,
-                    })
+                    };
+                    let signs = |a: &&str| verifies(a, &key, b"", b"").is_some();
+                    (whole && ALGORITHMS.iter().any(signs)).then_some(key)
                 })
                 .collect(),
         )
@@ -622,16 +643,43 @@ mod tests {
         assert_eq!(verify_id(&s, &keys, &token, "n1", NOW), Err(Invalid::Party));
     }
 
+    // A key no token verifies with is not held: an answer of such keys alone
+    // would take the place of good ones. The good key after it is held.
     #[test]
-    fn keys_of_other_uses_or_types_are_left_out() {
-        let jwks = json!({"keys": [
-            {"kty": "RSA", "use": "enc", "kid": "a", "n": "AQAB", "e": "AQAB"},
-            {"kty": "oct", "kid": "b", "k": "AAAA"},
-            {"kty": "EC", "crv": "P-521", "kid": "c", "x": "AA", "y": "AA"},
-            {"kty": "RSA", "kid": "d", "n": "AQAB", "e": "AQAB"},
-        ]});
-        let keys = Keys::parse(&jwks);
-        assert!(keys.holds("d"));
-        assert!(!keys.holds("a") && !keys.holds("b") && !keys.holds("c"));
+    fn keys_that_verify_no_token_are_left_out() {
+        let bytes = |n: usize| URL_SAFE_NO_PAD.encode(vec![0xff; n]);
+        let (n, x32, x48) = (bytes(256), bytes(32), bytes(48));
+        let ok = json!({"kty": "EC", "crv": "P-256", "x": x32, "y": x32});
+        let held = |k: &Value| Keys::parse(&json!({ "keys": [k, ok] })).0.len();
+        for good in [
+            json!({"kty": "RSA", "n": n, "e": "AQAB"}),
+            json!({"kty": "RSA", "n": bytes(1024), "e": "Aw"}),
+            json!({"kty": "RSA", "alg": "PS256", "use": "sig", "n": n, "e": "AQAB"}),
+            json!({"kty": "EC", "crv": "P-256", "x": x32, "y": x32}),
+            json!({"kty": "EC", "crv": "P-384", "x": x48, "y": x48}),
+            json!({"kty": "OKP", "crv": "Ed25519", "x": x32}),
+        ] {
+            assert_eq!(held(&good), 2, "{good}");
+        }
+        for bad in [
+            json!({"kty": "RSA", "use": "enc", "n": n, "e": "AQAB"}),
+            json!({"kty": "RSA", "alg": "RSA-OAEP", "n": n, "e": "AQAB"}),
+            json!({"kty": "RSA", "n": bytes(255), "e": "AQAB"}),
+            json!({"kty": "RSA", "n": bytes(1025), "e": "AQAB"}),
+            json!({"kty": "RSA", "n": URL_SAFE_NO_PAD.encode([0; 256]), "e": "AQAB"}),
+            json!({"kty": "RSA", "n": n, "e": ""}),
+            json!({"kty": "RSA", "n": n, "e": "AQ"}),
+            json!({"kty": "RSA", "n": n, "e": "AAEAAQ"}),
+            json!({"kty": "RSA", "alg": "ES256", "n": n, "e": "AQAB"}),
+            json!({"kty": "EC", "crv": "P-256", "alg": "RS256", "x": x32, "y": x32}),
+            json!({"kty": "EC", "crv": "P-256", "alg": "ES384", "x": x32, "y": x32}),
+            json!({"kty": "oct", "k": x32}),
+            json!({"kty": "EC", "crv": "P-521", "x": bytes(66), "y": bytes(66)}),
+            json!({"kty": "EC", "crv": "P-256", "x": "", "y": ""}),
+            json!({"kty": "EC", "crv": "P-384", "x": x32, "y": x32}),
+            json!({"kty": "OKP", "crv": "Ed25519", "x": "AA"}),
+        ] {
+            assert_eq!(held(&bad), 1, "{bad}");
+        }
     }
 }

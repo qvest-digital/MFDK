@@ -11,7 +11,7 @@ use mfdk_time::Rate;
 use serde_json::{Value, json};
 
 // An input whose receiver is switched off reads its fill on purpose: its
-// state is `disabled`, and never the `filled` that `MfdkInputLost` fires
+// state is `disabled`, and never one that `MfdkInputLost` fires
 // on. Switched on again it is live.
 #[test]
 fn an_input_switched_off_is_disabled_and_not_filled() {

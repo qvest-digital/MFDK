@@ -35,6 +35,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
 use crate::issuer::{Issuer, bearer, now};
+use crate::oidc::Invalid;
 use crate::{Answer, Authenticator, HeaderMap, Problem, not_allowed, problem};
 
 pub const LOGIN_COOKIE: &str = "__Host-mfdk_login";
@@ -261,6 +262,17 @@ fn refused(detail: &str, cookies: &[String]) -> Response<Full<Bytes>> {
     )
 }
 
+const NO_KEYS: &str = "no answer with the issuer's keys yet, or none within an hour";
+
+/// The answer to a sign-in or a renewal whose `token` is refused for `e`;
+/// without the issuer's keys no cookie is cleared.
+fn unverified(token: &str, e: Invalid, cookies: &[String]) -> Response<Full<Bytes>> {
+    match e {
+        Invalid::NoKeys => unreachable(NO_KEYS.into()),
+        e => refused(&format!("{token}: {e:?}"), cookies),
+    }
+}
+
 fn unreachable(detail: String) -> Response<Full<Bytes>> {
     problem(&Problem::new("issuer_unreachable").detail(detail))
 }
@@ -342,13 +354,15 @@ impl SignIn {
 
     /// The cookie of session `s`. A cookie larger than [`MAX_COOKIE`]
     /// drops the refresh token and lasts [`SESSION_TTL`] from now, within
-    /// [`MAX_SESSION`] of sign-in.
+    /// [`MAX_SESSION`] of sign-in, and in its grace no longer than that.
     fn seal_session(&self, s: &mut Value) -> Option<String> {
         let keys = self.keys.lock().unwrap();
         let aad = self.aad("session");
         let mut sealed = keys.seal(&aad, s)?;
         if sealed.len() > MAX_COOKIE {
-            let ends = (now() + SESSION_TTL).min(s["signed_in"].as_u64()? + MAX_SESSION);
+            let ends = (now() + SESSION_TTL)
+                .min(s["signed_in"].as_u64()? + MAX_SESSION)
+                .min(s["grace_until"].as_u64().unwrap_or(u64::MAX));
             s["refresh"] = Value::Null;
             s["ends"] = json!(ends);
             s["inner_exp"] = json!(ends);
@@ -460,17 +474,15 @@ impl SignIn {
             Err(Exchange::Unreachable(e)) => return unreachable(e),
         };
         let id_token = tokens["id_token"].as_str().unwrap_or_default();
-        let Ok(id) = self
-            .issuer
-            .verify_id(id_token, &field(&login["nonce"]))
-            .await
-        else {
-            return refused("the ID token does not verify", &clear);
+        let nonce = field(&login["nonce"]);
+        let id = match self.issuer.verify_id(id_token, &nonce).await {
+            Ok(id) => id,
+            Err(e) => return unverified("the ID token", e, &clear),
         };
         let access = tokens["access_token"].as_str().unwrap_or_default();
         let p = match self.issuer.verify(access).await {
             Ok(p) => p,
-            Err(e) => return refused(&format!("the access token: {e:?}"), &clear),
+            Err(e) => return unverified("the access token", e, &clear),
         };
         let now = now();
         let name = ["name", "preferred_username", "sub"]
@@ -514,11 +526,18 @@ impl SignIn {
         if now >= renew_by {
             let refresh = s["refresh"].as_str().unwrap_or_default().to_owned();
             let grant = [("grant_type", "refresh_token"), ("refresh_token", &refresh)];
-            match self.exchange(&grant).await {
+            // The refresh token serves once: without keys to verify the
+            // tokens it brings, it is kept.
+            let renewed = match self.issuer.has_keys().await {
+                true => self.exchange(&grant).await,
+                false => Err(Exchange::Unreachable(NO_KEYS.into())),
+            };
+            match renewed {
                 Ok(tokens) => {
                     let access = tokens["access_token"].as_str().unwrap_or_default();
-                    let Ok(p) = self.issuer.verify(access).await else {
-                        return refused("the renewed access token does not verify", &clear);
+                    let p = match self.issuer.verify(access).await {
+                        Ok(p) => p,
+                        Err(e) => return unverified("the renewed access token", e, &clear),
                     };
                     let signed_in = s["signed_in"].as_u64().unwrap_or(now);
                     let lifetime = tokens["expires_in"].as_u64().unwrap_or_default();
@@ -536,9 +555,10 @@ impl SignIn {
                     cookies.push(c);
                 }
                 // The issuer is down: the session serves on, API requests
-                // included, until the grace ends.
+                // included, until the grace ends, within the session's end.
                 Err(Exchange::Unreachable(_)) if now < inner_exp + RENEW_GRACE => {
-                    s["grace_until"] = json!(inner_exp + RENEW_GRACE);
+                    let ends = s["ends"].as_u64().unwrap_or_default();
+                    s["grace_until"] = json!((inner_exp + RENEW_GRACE).min(ends));
                     let Some(c) = self.seal_session(&mut s) else {
                         return problem(&Problem::new("internal").detail("no session key"));
                     };
@@ -707,16 +727,68 @@ mod tests {
         assert!(ring.seal("ctx", &json!(1)).unwrap().starts_with("key-10a."));
     }
 
-    // A cookie too large for a browser drops the refresh token and lasts
-    // SESSION_TTL from now, even long after sign-in.
-    #[test]
-    fn an_oversized_cookie_lasts_from_now() {
+    /// A replica whose issuer refuses every connection.
+    fn cut_off() -> SignIn {
         let settings = crate::oidc::Settings {
-            issuer: "https://issuer.test".into(),
+            issuer: "https://127.0.0.1:1".into(),
             ..Default::default()
         };
         let issuer = Issuer::new(settings, b"").unwrap();
-        let a = SignIn::new(issuer, Session::default(), keyring(&["k"]));
+        SignIn::new(issuer, Session::default(), keyring(&["k"]))
+    }
+
+    // The grace ends RENEW_GRACE after the ID token's expiry, or with the
+    // session if that is earlier, however often it is taken, and also for a
+    // cookie it makes too large to keep its refresh token.
+    #[tokio::test]
+    async fn the_grace_ends_a_fixed_time_after_the_expiry() {
+        let a = cut_off();
+        let aad = a.aad("session");
+        let sealed = |s: &Value| a.keys.lock().unwrap().seal(&aad, s).unwrap();
+        let expired = now() - 600;
+        let full = expired + RENEW_GRACE;
+        let session = |name: usize, ends: u64| {
+            json!({
+                "sid": "s", "name": "n".repeat(name), "refresh": "r", "roles": [],
+                "inner_exp": expired, "signed_in": expired, "ends": ends,
+            })
+        };
+        let later = now() + SESSION_TTL;
+        let largest = (0..MAX_COOKIE)
+            .rfind(|n| sealed(&session(*n, later)).len() <= MAX_COOKIE)
+            .unwrap();
+        for (name, ends, grace, renewable) in [
+            (1, later, full, true),
+            (largest, later, full, false),
+            (largest, full - 60, full - 60, false),
+        ] {
+            let grace = json!(grace);
+            let mut cookie = format!("{SESSION_COOKIE}={}", sealed(&session(name, ends)));
+            for _ in 0..2 {
+                let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
+                let r = a.current(&headers).await;
+                assert_eq!(r.status(), 200);
+                let Some(set) = r.headers().get(header::SET_COOKIE) else {
+                    break;
+                };
+                cookie = set.to_str().unwrap().split(';').next().unwrap().to_owned();
+            }
+            let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
+            let s = a.session_of(&headers).unwrap();
+            assert_eq!(s["grace_until"], grace);
+            assert_eq!(s["refresh"].is_string(), renewable);
+            if !renewable {
+                assert_eq!((&s["ends"], &s["inner_exp"]), (&grace, &grace));
+            }
+        }
+    }
+
+    // A cookie too large for a browser drops the refresh token and lasts
+    // SESSION_TTL from now, even long after sign-in, but at most to
+    // MAX_SESSION after it.
+    #[test]
+    fn an_oversized_cookie_lasts_from_now() {
+        let a = cut_off();
         let now = now();
         let mut s = json!({
             "signed_in": now - 9 * 3600, "ends": now + 3600, "inner_exp": now + 300,
@@ -726,6 +798,10 @@ mod tests {
         assert!(s["refresh"].is_null());
         assert!(s["ends"].as_u64().unwrap() >= now + SESSION_TTL);
         assert!(!cookie.contains("Max-Age=0;") && !cookie.ends_with("Max-Age=0"));
+        s["signed_in"] = json!(now + 60 - MAX_SESSION);
+        s["refresh"] = json!("r".repeat(MAX_COOKIE));
+        a.seal_session(&mut s).unwrap();
+        assert_eq!(s["ends"], now + 60);
     }
 
     #[test]

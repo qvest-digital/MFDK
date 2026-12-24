@@ -1,10 +1,35 @@
-# Alert rules over the series of schemas/metrics-schema.json. Each
-# aggregates by namespace and release, the labels the chart's
-# ServiceMonitor gives every series, and carries a severity;
-# docs/reference/observability.md says what each means.
+# Alert and recording rules over the series of
+# schemas/metrics-schema.json. Each alert aggregates by namespace and
+# release, the labels the chart's ServiceMonitor gives every series, and
+# carries a severity; docs/reference/observability.md says what each
+# means.
 groups:
   - name: mfdk
     rules:
+      # A pod's TAI clock less the scraping Prometheus's clock, which stamps
+      # the sample as the scrape starts. A slow scrape only adds to it, so
+      # the least of 5 min is the one to keep.
+      - record: mfdk:clock_tai:lead5m
+        expr: |
+          min by (namespace, pod) (min_over_time(
+            (mfdk_clock_tai_seconds - timestamp(mfdk_clock_tai_seconds))[5m:15s]
+          ))
+      # The clock of each pod less the median clock of the engines that
+      # write the flow its input reads: Prometheus's own clock cancels out.
+      # No series for a flow that no scraped engine writes.
+      - record: mfdk_input_upstream_offset_seconds
+        expr: |
+          max by (namespace, release, pod, input) (
+            max by (namespace, release, pod, input, flow_id) (mfdk_input_info)
+            * on (namespace, pod) group_left mfdk:clock_tai:lead5m
+            - on (flow_id) group_left
+            quantile by (flow_id) (0.5,
+              max by (namespace, pod, flow_id) (
+                label_replace(mfdk_output_info, "flow_id", "$1", "output_flow_id", "(.+)")
+              )
+              * on (namespace, pod) group_left mfdk:clock_tai:lead5m
+            )
+          )
       - alert: MfdkDown
         expr: min by (namespace, release) (up{function!=""}) == 0
         for: 2m
@@ -208,9 +233,10 @@ groups:
           ) > 0
         for: 30m
         labels: {severity: warning}
-      # A command waits for the lead, at most its cap, for the commit and
-      # for the tick grid, and one with a warm part for the build lead on
-      # top. A singleton has no lead and no cap.
+      # A command waits for the lead, at most its cap, for its log entry and
+      # the tick grid, at most another, and for its tick to be committed, a
+      # tick and the margin, which the cap contains; one with a warm part
+      # waits for the build lead on top. A singleton has no lead and no cap.
       - alert: MfdkCommandLatencyHigh
         expr: |
           histogram_quantile(0.99, sum by (namespace, release, le) (
@@ -218,7 +244,7 @@ groups:
           ))
           > on (namespace, release)
           (
-            2 * max by (namespace, release) (mfdk_replica_apply_lead_cap_seconds)
+            3 * max by (namespace, release) (mfdk_replica_apply_lead_cap_seconds)
             + max by (namespace, release) (mfdk_command_build_lead_seconds)
           )
         for: 5m
@@ -296,13 +322,14 @@ groups:
         expr: max by (namespace, release, input) (mfdk_input_state{state="refused"}) == 1
         for: 1m
         labels: {severity: warning}
-      # An input whose flow is not read: it reads its fill. While a start is
-      # held for its inputs, no tick runs; MfdkStartHeld covers a hold that
-      # lasts.
+      # An input whose flow is not read: the set reads its fill, or this
+      # engine's own reads fail or have found no flow since its start.
+      # While a start is held for its inputs, no tick runs; MfdkStartHeld
+      # covers a hold that lasts.
       - alert: MfdkInputLost
         expr: |
           max by (namespace, release, input) (
-            mfdk_input_state{state="filled"} == 1
+            mfdk_input_state{state=~"filled|lost|waiting"} == 1
             unless on (namespace, release, pod)
             mfdk_replica_start_held{reason="inputs_pending"} == 1
           )

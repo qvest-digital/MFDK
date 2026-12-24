@@ -634,10 +634,14 @@ that carries one is judged by it alone.
 
 ```text
 header   alg RS*, PS*, ES256, ES384 or EdDSA; no crit; typ JWT or at+jwt
-key      by kid from the issuer's JWKS; fetched on first use and for a
-         kid not held, at most once in 10 s, requests waiting for a
-         fetch under way; a failed fetch, or one without a usable key,
-         keeps the keys
+key      by kid from the issuer's JWKS; fetched on first use, for a kid
+         not held or a signature that does not verify, and when no fetch
+         ended within 10 min, requests waiting for a fetch under way;
+         else in the background by a request that finds the last good
+         answer 5 min old; at most once in 10 s
+         a good answer replaces all keys: a key it lacks is refused
+         a failed fetch, or one without a usable key, keeps the keys,
+         for 1 h after the last good answer; then every token is refused
 claims   no nonce, typ not ID; iss equal; exp and nbf within 60 s
          azp the client or an allowed one, then aud checked if set,
          else aud holding the aggregator audience
@@ -645,6 +649,14 @@ role     the role claim's values through the role map: the most powerful
          ranked role, else the default role; unranked roles such as
          preempt are kept beside it
 ```
+
+Keys are fetched only while requests use them. A request that comes
+within 10 min of the last fetch does not wait for the next one, so it can
+still pass on a key the issuer removed since. A later one waits for a
+fetch, 10 s at most when the issuer does not answer. If that fetch fails,
+the keys held serve until they are 1 h old. A bearer refused for want
+of keys answers 401 as any other; the log names the cause as
+[`auth.no_keys`](observability.md#logs).
 
 ### Browser sign-in
 
@@ -667,13 +679,15 @@ The role comes from the access token. A session serves requests until
 its ID token expires. `renewBy` lies 60 s before that, when the session
 holds a refresh token; from then `GET /auth/session` renews it with the
 refresh token and the role the issuer holds now. While the issuer cannot
-be reached, it answers 200 and the session serves requests for 15
-minutes past the expiry. A renewal the issuer refuses, as when another
-tab already used the refresh token, answers 200 with the session as it
+be reached, or every token is refused for want of its keys, it answers
+200 and the session serves requests for 15 minutes past the expiry. A
+renewal the issuer refuses, as when another tab already used the refresh
+token, answers 200 with the session as it
 stands before the expiry, and ends the session after it. A session ends
 by the issuer's refresh lifetime, else 12 h, and at most 7 days after
 sign-in; a cookie above 3800 bytes drops its refresh token and lasts 8
-h. A replica remembers 65536 sessions signed out on it; another replica
+h, or only to the end of those 15 minutes when it passes the limit in
+them. A replica remembers 65536 sessions signed out on it; another replica
 stops a signed-out session once its renewal fails and its ID token
 expired.
 
