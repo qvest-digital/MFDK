@@ -1201,6 +1201,16 @@ impl Commands {
         self.pending.iter()
     }
 
+    /// The commands the recorded state does not show yet: those still to
+    /// apply and those a take handed out that is not recorded.
+    pub fn unrecorded(&self) -> impl Iterator<Item = (&Slot, &Envelope)> {
+        let taken = self.flight.iter().flat_map(|f| {
+            let cancels = f.cancels.iter().flat_map(|(c, t)| [Some(c), t.as_ref()]);
+            f.due.iter().chain(&f.expired).chain(cancels.flatten())
+        });
+        self.pending.iter().chain(taken.map(|(s, e)| (s, e)))
+    }
+
     /// The pending commands of the entry at log index `index`, by position.
     pub fn pending_of(&self, index: u64) -> impl Iterator<Item = (&Slot, &Envelope)> {
         self.pending.iter().filter(move |(s, _)| s.1 == index)
@@ -1825,13 +1835,8 @@ impl State for Commands {
     fn encode(&self) -> Vec<u8> {
         let taken;
         let pending = match &self.flight {
-            Some(f) => {
-                let mut all = self.pending.clone();
-                all.extend(f.due.iter().chain(&f.expired).cloned());
-                for (cancel, target) in &f.cancels {
-                    all.extend(std::iter::once(cancel).chain(target).cloned());
-                }
-                taken = all;
+            Some(_) => {
+                taken = self.unrecorded().map(|(s, e)| (*s, e.clone())).collect();
                 &taken
             }
             None => &self.pending,

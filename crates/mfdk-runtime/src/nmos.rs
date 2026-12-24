@@ -13,9 +13,10 @@ use mfdk_nmos::{Ids, Instance, Kind, Receiver, Sender, Subscription};
 use mfdk_obs::log::{events, log};
 use mfdk_obs::metrics::{Counter, Gauge, Registry, closed, spec};
 use mfdk_replica::contact::Timing;
-use mfdk_replica::entry::{Body, Decl};
+use mfdk_replica::entry::{Body, Decl, Envelope};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::observe::Observed;
+use mfdk_replica::timeline::Slot;
 use mfdk_time::Rate;
 use serde_json::{Value, json};
 
@@ -712,11 +713,13 @@ impl Connect {
         }
     }
 
-    /// The activation on `port` not taken out yet: its command, as
+    /// The activation on `port` among `commands`: its command, as
     /// requested, and its apply point.
-    fn pending(&self, port: &Port) -> Option<(mfdk_replica::entry::CommandId, Value, u64)> {
-        let commands = self.path.commands.get();
-        let mut on = commands.pending().filter(|(_, e)| e.name == port.command);
+    fn activation<'a>(
+        port: &Port,
+        commands: impl Iterator<Item = (&'a Slot, &'a Envelope)>,
+    ) -> Option<(mfdk_replica::entry::CommandId, Value, u64)> {
+        let mut on = commands.filter(|(_, e)| e.name == port.command);
         on.find_map(|(slot, e)| {
             let args: Value = serde_json::from_slice(&e.args).ok()?;
             let a = &args["activation"];
@@ -819,10 +822,12 @@ use mfdk_nmos::connection::{Failed, Port, Refusal, State};
 
 impl mfdk_nmos::connection::Backend for Connect {
     fn state(&self, port: &Port) -> State {
-        // First what is not taken out: one taken out since shows as taken.
-        let pending = self.pending(port).map(|(_, a, at)| (a, at));
-        let mut state = connected(self.path.commands.get().observed(), port, tai_now());
-        state.pending = state.pending.or(pending);
+        let commands = self.path.commands.get();
+        let mut state = connected(commands.observed(), port, tai_now());
+        // One the reducer took out shows in what is observed only once the
+        // state it leads to is recorded.
+        let open = || Connect::activation(port, commands.unrecorded());
+        state.pending = state.pending.or_else(|| open().map(|(_, a, at)| (a, at)));
         state
     }
 
@@ -896,7 +901,7 @@ impl mfdk_nmos::connection::Backend for Connect {
     /// Under no rate of its own: it needs an activation that was. One the
     /// reducer took out applies whatever is sent.
     fn cancel(&self, port: &Port) -> Result<(), Failed> {
-        let open = self.pending(port);
+        let open = Connect::activation(port, self.path.commands.get().pending());
         let state = connected(self.path.commands.get().observed(), port, tai_now());
         let Some((id, _, _)) = open.filter(|_| state.pending.is_none()) else {
             return Err(Connect::failed(mfdk_api::Problem::new("too_late")));
