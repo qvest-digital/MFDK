@@ -15,9 +15,8 @@
 //! arrive ([`Contact::await_unit`]): a tick in shadow is decided at once.
 //! Ticks are decided in order, and while one waits the later ones that
 //! would be held are reported held already ([`hold_ahead`]).
-//! While an engine is heard through another voter alone, none waits behind
-//! a withheld tick past the due time of the tick from which a naming resumes
-//! the voter.
+//! While an engine that is not silent gives no evidence, none waits past
+//! the due time of the tick from which a naming resumes the voter.
 //!
 //! A digest covers what a tick read, not the state it ran on. A voter of a
 //! component that carries state, which withheld a tick with a digest, a
@@ -420,11 +419,11 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // Ticks shorter than the hold wait behind each other. Once the tick a
     // naming resumes this voter from is due, the ones before it that
     // nothing decided give way: at their own hold end that tick would be
-    // too late as well, and withdraw the voter again. Only while an engine
-    // is heard through another voter alone, whose evidence cannot arrive.
-    let gives_way = contact.withheld_before(t)
-        && contact.engine_unheard(now)
-        && (contact.named_next(t.start)).is_some_and(|at| now >= at + (t.due - t.start) + c.k);
+    // too late as well, and withdraw the voter again. Only beside an engine
+    // whose evidence cannot arrive.
+    let gives_way = (contact.named_next(t.start))
+        .is_some_and(|at| now >= at + (t.due - t.start) + c.k)
+        && contact.engine_untelling(now);
     let held = held.is_some();
     let (decision, branch) = if let Some(b) = cause(contact, c, now) {
         (Decision::Withheld, b)
@@ -586,6 +585,56 @@ mod tests {
             clock_verified: true,
             unit: None,
             boundary: TICK.start,
+        }
+    }
+
+    // Ticks of 1 ms wait behind each other, each up to its hold end 18 ms
+    // past its due time. A naming that applies meanwhile resumes the voter
+    // at the tick it applies at. Beside an engine that starts, whose evidence
+    // cannot arrive, the ticks before it give way, so it commits in time.
+    // Beside one that decides its ticks each waits its hold.
+    #[test]
+    fn a_naming_resumes_a_voter_beside_an_engine_that_starts() {
+        const BAD: u64 = 40;
+        const NAMED: u64 = 70;
+        let tick = |index: u64| Computed {
+            tick: Tick {
+                output: 0,
+                index,
+                start: index * MS,
+                end: (index + 1) * MS,
+                due: (index + 11) * MS,
+            },
+            boundary: index * MS,
+            ..computed(if index == BAD { 7 } else { 0 })
+        };
+        type Tells = fn(&mut Contact, u64);
+        let cases: [(Tells, bool); 3] = [
+            (|c, _| c.set_processed(None, None), true),
+            (|c, now| c.replaying(now), true),
+            (|c, now| c.set_processed(Some(now), None), false),
+        ];
+        for (case, (tells, resumes)) in cases.into_iter().enumerate() {
+            let mut cs = mesh_of([Role::Engine, Role::Engine, Role::Witness]);
+            cs[0].set_stateless(true);
+            let mut next = 30;
+            for now in (0..120 * MS).step_by(MS as usize) {
+                if now.is_multiple_of(PERIOD) {
+                    tells(&mut cs[1], now);
+                    round(&mut cs, now, &[]);
+                }
+                if now == 45 * MS {
+                    let order = naming(&[1], 0, NAMED * MS, 7);
+                    cs[0].follow(crate::store::Change::Committed(&order), now);
+                }
+                while step(&mut cs[0], &tick(next), now).is_some() {
+                    next += 1;
+                }
+                for later in next + 1..next + 30 {
+                    hold_ahead(&mut cs[0], &tick(later), now);
+                }
+            }
+            assert_eq!(cs[0].withdrawn().is_none(), resumes, "case {case}");
         }
     }
 
@@ -2273,10 +2322,12 @@ mod tests {
             ..computed(if index == BAD { 7 } else { 0 })
         };
         for cut in [&[(2, 1)][..], &[]] {
-            let mut cs = mesh();
+            let mut cs = mesh_of([Role::Engine, Role::Engine, Role::Witness]);
+            cs[0].set_stateless(true);
             let (mut next, mut withheld) = (30, vec![]);
             for now in (0..120 * MS).step_by(MS as usize) {
                 if now.is_multiple_of(PERIOD) {
+                    cs[1].set_processed(Some(now), None);
                     round(&mut cs, now, cut);
                 }
                 if now == 45 * MS {

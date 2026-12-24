@@ -4143,10 +4143,16 @@ impl Contact {
             .filter(|(_, own)| own.role == Role::Engine)
     }
 
-    /// Whether an engine voter is heard through another voter alone: it is
-    /// not silent, and its status of a tick does not arrive.
-    pub(crate) fn engine_unheard(&self, now: u64) -> bool {
-        self.relayed(now).any(|(id, _)| self.member(id))
+    /// Whether an engine voter that is not silent gives no evidence: it is
+    /// heard through another voter alone, or decides no tick yet, as it
+    /// starts or replays its log.
+    pub(crate) fn engine_untelling(&self, now: u64) -> bool {
+        let voters = self.peers.iter().map(|p| p.id).filter(|&v| self.member(v));
+        let mut owns = voters.filter_map(|v| Some((v, self.fresh(v, now)?)));
+        owns.any(|(v, o)| {
+            let undecided = o.replaying || o.processed.is_none();
+            o.role == Role::Engine && (undecided || self.silent(v, now))
+        })
     }
 
     /// Where the next rank order after `t` that resumes this voter applies
@@ -4566,13 +4572,6 @@ impl Contact {
     /// was first held.
     pub(crate) fn held_apart(&self, tick: &Tick) -> Option<u64> {
         self.held_status(tick).map(|s| s.apart)
-    }
-
-    /// Whether this voter withheld the tick before `tick` of its output.
-    pub(crate) fn withheld_before(&self, tick: &Tick) -> bool {
-        self.ticks.iter().any(|s| {
-            s.output == tick.output && s.index + 1 == tick.index && s.kind == Kind::Withheld
-        })
     }
 
     fn held_status(&self, tick: &Tick) -> Option<&Status> {

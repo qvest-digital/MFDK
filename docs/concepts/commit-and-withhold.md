@@ -478,10 +478,11 @@ audio between the apply point and the first page boundary, stays
 withdrawn, and the leader renames the baseline once it stalls.
 
 Where ticks are shorter than the hold, a withdrawn replica's undecided
-ticks queue up. While it hears an engine through another voter alone, no
-evidence of that engine arrives. From the due time of the tick a naming
-resumes it from, it then withholds the ticks before that one if it
-withheld the tick before them too, so that tick is decided in time.
+ticks queue up, each to the end of its hold, beside an engine that is not
+silent and gives no evidence: one heard through another voter alone, or one
+that decides no tick yet, as it starts or replays its log. From the due time
+of the tick a naming resumes the replica from, it then withholds the ticks
+before that one, so that tick is decided in time.
 
 The replica a naming of its key names first commits from each output's
 switch point unverified: no replica of its key commits before it. Every

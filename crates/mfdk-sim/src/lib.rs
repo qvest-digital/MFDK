@@ -150,6 +150,12 @@ pub enum Part {
     Commit,
     /// Reads no tick.
     Read,
+    /// Decides no tick.
+    Decide,
+    /// Decides no tick and reports none processed, as an engine that starts.
+    Start,
+    /// Decides no tick and reports that it replays its log.
+    Replay,
     /// All of the above, and decides no tick.
     Process,
     /// Its clock steps before each report, so it is not verified.
@@ -2063,12 +2069,20 @@ impl Sim<'_> {
             return;
         }
         let steps = self.stalled(v, Part::Clock).is_some();
+        let replays = self.stalled(v, Part::Replay).is_some();
+        let starts = self.stalled(v, Part::Start).is_some();
         let voter = &mut self.voters[v];
         for (_, (r, at)) in std::mem::take(&mut voter.inbox) {
             voter.contact.fold(&r, at, local);
         }
         if steps {
             voter.contact.clock_step(local);
+        }
+        if replays {
+            voter.contact.replaying(local);
+        }
+        if starts {
+            voter.contact.set_processed(None, None);
         }
         let mut out = vec![];
         voter.contact.period(local, |to, r| {
@@ -2089,7 +2103,9 @@ impl Sim<'_> {
     }
 
     fn ticks(&mut self, v: usize) {
-        if self.stalled(v, Part::Process).is_some()
+        if self.stalled(v, Part::Decide).is_some()
+            || self.stalled(v, Part::Replay).is_some()
+            || self.stalled(v, Part::Start).is_some()
             || self.t < self.voters[v].installing
             || !(self.t - ORIGIN).is_multiple_of(self.case.look)
         {
