@@ -3358,7 +3358,7 @@ impl Contact {
     /// keeps off the air at `now`, resets its memory before it goes on air
     /// with `tick`: its memory holds a misread, and so does that of every
     /// engine it hears. A reset pending counts. At most one in
-    /// [`RESET_EVERY`]: in between the voter goes on with what it has.
+    /// 60 s: in between the voter goes on with what it has.
     pub fn ask_reset(&mut self, tick: &Tick, now: u64) -> bool {
         let sound = |p: &Peer| {
             let Some(r) = p.last.as_ref() else {
