@@ -381,6 +381,74 @@ fn a_command_logged_after_a_raise_and_applying_before_it_splits_no_tick() {
     assert!(deaf_committed > 0, "2 commits the tick in no run");
 }
 
+// The same beside a witness, w rising in one step, or falling and rising
+// again before a change applies. The witness's log stalls until shortly
+// before the command's deadline, so its reports to 1 do not list it. 1
+// hears neither the leader nor its log, and passes the fence by the widest
+// w. Were 0 to judge the command by a narrower one, it would commit the tick
+// with it.
+#[test]
+fn a_command_logged_after_raises_beside_a_witness_splits_no_tick() {
+    let steps: [&[(u64, u64)]; 2] = [&[(406, 44)], &[(390, 44), (400, 20), (407, 44)]];
+    for steps in steps {
+        let mut split = vec![];
+        let mut deaf_committed = false;
+        for seed in 0..100 {
+            let mut r = Rng::new(seed);
+            let mut case = Case::new(seed);
+            case.witness = true;
+            case.rate = Rate::new(100, 1).unwrap();
+            case.lead_ticks = 8;
+            case.every = 10_000 * MS;
+            case.run_ms = 700;
+            let g = case.timing.g as i64;
+            case.offsets = vec![-g, g, -g];
+            case.name = Some(Name {
+                at_ms: r.range(370, 410),
+                first: 1,
+            });
+            let to = |w| Timing {
+                w: w * MS,
+                ..case.timing
+            };
+            let raises = steps.iter().map(|&(at_ms, w)| Raise { at_ms, to: to(w) });
+            case.raises = raises.collect();
+            let apply = r.range(454, 486);
+            case.stamps = vec![(414, apply)];
+            case.cuts = [(0, 1), (1, 0)]
+                .map(|(from, to)| Cut {
+                    from,
+                    to,
+                    at_ms: 412,
+                    len: 150 * MS,
+                })
+                .to_vec();
+            let resumed = apply - r.range(10, 30);
+            let deaf = resumed - r.range(0, 2);
+            case.stalls = [
+                (2, Part::Control, 412, resumed),
+                (1, Part::Control, 412, 560),
+                (1, Part::Contact, deaf, 560),
+            ]
+            .map(|(voter, part, at_ms, until)| Stall {
+                voter,
+                part,
+                at_ms,
+                len: (until - at_ms) * MS,
+            })
+            .to_vec();
+            let o = run(&case);
+            let by = |i| o.committers.get(&i).is_some_and(|c| c.contains(&1));
+            deaf_committed |= (45..52).any(by);
+            if !o.conflicts.is_empty() {
+                split.push(seed);
+            }
+        }
+        assert!(split.is_empty(), "{steps:?}: seeds {split:?} split");
+        assert!(deaf_committed, "{steps:?}: 1 commits the tick in no run");
+    }
+}
+
 // A voter whose clock is off by more than the set's g stays starting
 // until the raise to its g applies, then commits.
 #[test]
