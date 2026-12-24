@@ -1248,7 +1248,8 @@ fn slot_0_rejoins_when_a_call_takes_the_epoch_during_marker_creation() {
 
 // Slot 0 on an empty store, the bootstrap marker gone, beside a set that
 // lives hears the others in their group: it starts no second set beside
-// it, takes no epoch and creates no marker, but stops with exit 75.
+// it, takes no epoch but theirs and creates no marker, but stops with
+// exit 75.
 // Started again on that store it holds the group heard, so it waits to
 // be added, as for a present marker, and joins the set's group.
 #[test]
@@ -1275,13 +1276,15 @@ fn slot_0_hearing_a_group_at_a_first_start_joins_it() {
     };
     assert_eq!(exit.code, UNREACHABLE, "{}", exit.message);
     assert_eq!(zero.store.record().unwrap().rejoins.get("group"), Some(&1));
-    assert_eq!(zero.store.group_epoch(), None);
+    // The set's leader may call it first, and a call brings the group's.
+    let of_group = |r: &Replica| r.store.group_epoch() == group;
+    assert!(zero.store.group_epoch().is_none() || of_group(&zero));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let found = runtime.block_on(set.marker.read()).unwrap();
     assert_eq!(found, mfdk_replica::kube::Found::Absent, "created");
     zero.stop();
     let zero = again(&set, 0);
-    assert!(zero.emptied);
+    assert!(zero.emptied || of_group(&zero));
     while zero.store.group_epoch() != group {
         assert!(Instant::now() < deadline, "slot 0 did not join the group");
         std::thread::sleep(Duration::from_millis(10));
