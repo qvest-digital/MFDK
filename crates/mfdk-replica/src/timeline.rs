@@ -16,7 +16,7 @@
 //! snapshot: SNAPSHOT_FORMAT | config hash | admission | pending |
 //!           boundary | function state | last applied | restamps |
 //!           fault Voids | diverged | observed | changed | unapplied |
-//!           commands applied
+//!           commands applied | commands faulted on
 //! ```
 //!
 //! A replica refuses a snapshot of another format or another config hash
@@ -441,6 +441,7 @@ type After = (
     u64,
     BTreeSet<CommandId>,
     u64,
+    BTreeSet<Slot>,
 );
 
 fn undecodable(e: postcard::Error) -> Error {
@@ -1914,6 +1915,7 @@ impl State for Commands {
             self.changed,
             gone,
             self.applied_all,
+            &self.held,
         );
         postcard::to_stdvec(&state).expect("the state encodes")
     }
@@ -1928,7 +1930,7 @@ impl State for Commands {
             return Err(Error::ConfigHash { of: "snapshot" });
         }
         let (product, rest): (Vec<u8>, _) = postcard::take_from_bytes(rest).map_err(undecodable)?;
-        let (last, restamps, voids, diverged, observed, changed, gone, applied_all): After =
+        let (last, restamps, voids, diverged, observed, changed, gone, applied_all, held): After =
             postcard::from_bytes(rest).map_err(undecodable)?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
@@ -1948,8 +1950,16 @@ impl State for Commands {
         self.changes.clear();
         self.outcomes.clear();
         self.kept.clear();
-        self.fault = None;
-        self.held.clear();
+        // The state lacks what `reduce` faulted on where it was taken: that
+        // fault awaits its verdict here too.
+        self.fault = held.first().map(|slot| Halt {
+            stage: Stage::Reduce,
+            at: slot.0,
+            awaited: vec![*slot],
+            voided: Vec::new(),
+            voids: Vec::new(),
+        });
+        self.held = held;
         self.stands.clear();
         self.taken_over = self.observed.held_back.keys().copied().collect();
         self.halt = None;
@@ -3811,10 +3821,18 @@ pub(crate) mod tests {
         assert!(clean == 0 && first != 0 && second != 0 && first != second);
         assert_eq!(first, retried(&[1]).digest(3 * S, 0), "faulted alike");
         assert_ne!(first, one.digest(3 * S, 7), "beside a failed read");
-        let mut voided = one;
-        fault_verdict(&mut voided, 5, (S, 2, 0), Some((Stage::Reduce, 5 * S)));
-        assert!(voided.halts(4 * S));
-        assert_eq!(voided.digest(5 * S, 0), 0, "decided");
+        // One that installs its snapshot lacks the command and awaits the
+        // verdict as it does.
+        let mut installed = enabled();
+        installed.install(&one.encode(), Some(at(4))).unwrap();
+        for mut c in [one, installed] {
+            reduce_holding(&mut c, 3 * S, &[]);
+            assert_eq!(c.digest(3 * S, 0), first);
+            assert_eq!(c.fault().unwrap().commands, Some(((S, 2, 0), (S, 2, 0))));
+            fault_verdict(&mut c, 5, (S, 2, 0), Some((Stage::Reduce, 5 * S)));
+            assert!(c.halts(4 * S));
+            assert_eq!(c.digest(5 * S, 0), 0, "decided");
+        }
     }
 
     // A panic in process at 2 S, the tick that applied commands 1 and 2.

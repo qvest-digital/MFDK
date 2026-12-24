@@ -320,6 +320,8 @@ command held back so (`Commands::digest`), and the tick
 
 The leader's verdict ends this: a Void takes the command out on every
 replica, and a command that stands diverges the replica, which resyncs.
+A snapshot taken before the verdict lists the commands held back, and an
+engine that installs it awaits the verdict as the faulted one does.
 A fault in `derive` or `process` leaves the tick's commands applied, so a
 retried tick names none. A singleton has no replica beside it and commits
 its retried ticks as they are.

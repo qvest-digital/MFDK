@@ -2,7 +2,7 @@
 //! command lets it process again before the leader hears of the fault. Its
 //! ticks lack the first command, so it commits none beside the others.
 
-use mfdk_sim::{Case, Cut, MS, Outcome, Part, Stall, run};
+use mfdk_sim::{Case, Cut, Install, MS, Outcome, Part, Stall, run};
 use mfdk_time::Rate;
 
 /// The function faults on the command for 1100 ms at 1, and a later one lets
@@ -64,6 +64,31 @@ fn a_retry_past_an_undecided_fault_splits_no_tick() {
                         .all(|ms| *ms >= case.run_ms - 100),
                     "{case:?}: {o:?}"
                 );
+            }
+        }
+    }
+}
+
+// Another engine installs a snapshot the faulted one took before the verdict.
+// It lacks the command as that one does, and commits no tick beside those that
+// applied it.
+#[test]
+fn a_snapshot_taken_past_an_undecided_fault_splits_no_tick() {
+    for rate in [50, 1_000] {
+        for (voters, witness) in [(3, false), (3, true), (5, false)] {
+            for after in [12, 30, 50, 70] {
+                for seed in 0..8 {
+                    let mut case = retried(seed, rate, voters, witness);
+                    case.install = Some(Install {
+                        voter: if witness { 0 } else { 2 },
+                        at_ms: 1_100 + after,
+                        len: MS,
+                        donor: Some(1),
+                    });
+                    let o = run(&case);
+                    assert!(o.conflicts.is_empty(), "{case:?}: {o:?}");
+                    assert!(!o.all_diverged && o.gap_ms <= 200, "{case:?}: {o:?}");
+                }
             }
         }
     }
