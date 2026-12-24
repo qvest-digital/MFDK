@@ -854,17 +854,23 @@ pub fn nms_002(run: &Run) -> Outcome {
     })
 }
 
-/// The first sender of the engine at `ip` as its NMOS listener serves it:
-/// its id, flow id and subscription, and its staged and active connection.
+/// The [`first_sender`] of the engine at `ip`, from its NMOS listener.
 fn connection(cluster: &Cluster, ip: &str) -> Result<Value, String> {
-    let get = |path: &str| {
+    first_sender(|path| {
         let url = format!("http://{ip}:8081/x-nmos/{path}");
         match request(cluster, "GET", &url, "")? {
             (200, body) => Ok(body),
             other => Err(format!("{url} answered {other:?}")),
         }
-    };
-    let sender = get("node/v1.3/senders/")?[0].take();
+    })
+}
+
+/// The first sender an engine serves through `get`: its id, flow id and
+/// subscription, and its staged and active connection. Err while it serves
+/// none: a set's engines do so until their log names a registrar.
+fn first_sender(get: impl Fn(&str) -> Result<Value, String>) -> Result<Value, String> {
+    let senders = get("node/v1.3/senders/")?;
+    let sender = &senders[0];
     let id = sender["id"].as_str().ok_or("no sender")?;
     let single = format!("connection/v1.2/single/senders/{id}");
     Ok(json!({
@@ -1602,5 +1608,23 @@ mod tests {
             );
         }
         assert_eq!(other_build(b"{}"), None);
+    }
+
+    // A set turns ready before its log names a registrar and serves no
+    // sender until then: a read to repeat, not a panic.
+    #[test]
+    fn an_engine_serving_no_sender_yet_is_read_again() {
+        assert_eq!(first_sender(|_| Ok(json!([]))), Err("no sender".into()));
+        let served = |path: &str| {
+            Ok(match path {
+                "node/v1.3/senders/" => {
+                    json!([{"id": "s", "flow_id": "f", "subscription": {"active": true}}])
+                }
+                other => json!(other),
+            })
+        };
+        let seen = first_sender(served).unwrap();
+        assert_eq!((&seen["sender"], &seen["flow"]), (&json!("s"), &json!("f")));
+        assert_eq!(seen["active"], "connection/v1.2/single/senders/s/active");
     }
 }
