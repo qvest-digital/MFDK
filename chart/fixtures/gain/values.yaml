@@ -68,6 +68,7 @@ mfdk:
     name: "out"
     preference: "Ordered"
     ringBytes: 614464
+    skewBudget: "40ms"
   profile:
     lockstep: true
     persistent: false

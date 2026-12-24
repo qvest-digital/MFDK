@@ -29,7 +29,7 @@ use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::schedule::Times;
-use mfdk_runtime::bounds::{Checks, Merge};
+use mfdk_runtime::bounds::Checks;
 use mfdk_runtime::nmos::{Ceiling, Connect};
 use mfdk_runtime::replica;
 use mfdk_runtime::replica::{
@@ -63,6 +63,8 @@ pub const TIMING: Timing = Timing {
     m: 0,
     cap: 5000 * MS,
 };
+/// The tolerance of a merge in order at [`TIMING`], in ns.
+pub const TOLERANCE: u64 = 4010 * MS;
 
 pub fn descriptor(class: &str) -> Value {
     let digest = format!("sha256:{}", "09".repeat(32));
@@ -141,8 +143,8 @@ pub struct Set {
     pub is12: bool,
     /// The clock guard slot `k`'s descriptor declares, in ms, if any.
     pub guard_ms: fn(u32) -> Option<u64>,
-    /// The merge of slot `k`'s outputs, which its start checks read.
-    pub merge: fn(u32) -> Merge,
+    /// The merge tolerance of slot `k`'s outputs, which its start checks read.
+    pub tolerance: fn(u32) -> Option<u64>,
 }
 
 impl Set {
@@ -203,7 +205,7 @@ impl Set {
             local: |_| TIMING,
             is12: false,
             guard_ms: |_| None,
-            merge: |_| Merge::Sized,
+            tolerance: |_| Some(TOLERANCE),
             key: |_| KEY,
         }
     }
@@ -329,7 +331,7 @@ impl Set {
                 })
             }),
             checks: Checks {
-                merge: (self.merge)(k),
+                tolerance: (self.tolerance)(k),
             },
             ahead_ns: 0,
             followed: Vec::new(),

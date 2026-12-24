@@ -306,8 +306,8 @@ section first.
 #### Uses of `/parameters` and admission
 
 - a rate parameter without an allowed-rate set (`rates`): the
-  admission checks, the output rings and the skew budget are taken at
-  every rate an instance can choose;
+  admission checks and the output rings are taken at every rate an
+  instance can choose;
 - a name pattern that does not compile, does not anchor every branch at
   `^` and `$`, or holds a nested class or a class set operation (`&&`,
   `--`, `~~`), which RE2 does not have and reads as literal characters;

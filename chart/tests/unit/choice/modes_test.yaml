@@ -25,12 +25,12 @@ tests:
     set: {redundancy: {witness: true}}
     asserts:
       - failedTemplate: {errorPattern: "witness"}
-  - it: bounds the skew of an L2 output by its contact window
+  - it: gives an L2 output the skew budget a reader's margin counts
     values: [modes/choice/n.yaml]
     documentSelector: {path: kind, value: MxlFlowRedundancySet}
     asserts:
       - equal: {path: spec.preference, value: Ordered}
-      - equal: {path: spec.skewBudget, value: 60.4ms}
+      - equal: {path: spec.skewBudget, value: 40ms}
   - it: holds three copies of the signal state at lockstep N
     values: [modes/choice/n.yaml]
     documentSelector: *engine

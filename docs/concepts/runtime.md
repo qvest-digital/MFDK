@@ -348,7 +348,7 @@ the value at which a check the set started with fails:
 |---|---|---|
 | hold | a video, data or event domain: w leaves less of a tick than the least hold, 2.25 ms | w up to there |
 | compute | a video, data or event domain: w leaves less of a tick than the compute declared, at the configured block, plus the least hold | w up to there, never below the starting w |
-| guard, `guard_tolerance` | an output merged in order: `2g + 0.2 ms` reaches the merge's tolerance, 20 ms for audio, half the skew budget at the starting timing for an L2 output | no raise of g |
+| guard, `guard_tolerance` | an output merged in order: `2g + 0.2 ms` reaches the merge's tolerance, 20 ms | no raise of g |
 
 At depth 1 a tick computes within its hold and is decided in what the
 compute leaves of it, so w leaves the sum of the two. Above depth 1 the

@@ -235,7 +235,7 @@
               "name": "boxes",
               "preference": "Ordered",
               "ringBytes": 60825600,
-              "skewBudget": "60.4ms"
+              "skewBudget": "40ms"
             }
           ]
         },

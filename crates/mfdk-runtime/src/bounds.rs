@@ -5,50 +5,20 @@
 //! commits ([`Hold`]). Where the set's starting timing already fails it, it
 //! is no check the set started with, and counts for nobody.
 
+use mfdk_describe::descriptor::preference;
+use mfdk_describe::timing::ORDERED_NS;
 use mfdk_replica::contact::Timing;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-use crate::replica::{J_W, SKEW, skew};
+use crate::replica::J_W;
 
 /// What the check reads of a component's outputs.
 #[derive(Clone, Copy, Debug)]
 pub struct Checks {
-    pub merge: Merge,
-}
-
-/// The merge of the component's outputs with the least tolerance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Merge {
-    /// Every output is merged by first arrival, which has no tolerance.
-    FirstArrival,
-    /// A near-identical output, whose skew budget grows with the guard.
-    Sized,
-    /// An audio output at the default skew budget.
-    Default,
-}
-
-impl Merge {
-    /// The merge of the declared `outputs`, as the chart configures it.
-    pub fn of(outputs: &[&Value]) -> Merge {
-        let merge = |out: &&Value| match (crate::audio_output(out), out["identity"] == "L3") {
-            (true, true) => Merge::Default,
-            (false, true) => Merge::FirstArrival,
-            (_, false) => Merge::Sized,
-        };
-        let all: Vec<Merge> = outputs.iter().map(merge).collect();
-        let least = [Merge::Default, Merge::Sized];
-        let least = least.into_iter().find(|m| all.contains(m));
-        least.unwrap_or(Merge::FirstArrival)
-    }
-
-    fn tolerance(self, start: &Timing) -> Option<u64> {
-        match self {
-            Merge::FirstArrival => None,
-            Merge::Sized => Some(skew(start) / 2),
-            Merge::Default => Some(SKEW / 2),
-        }
-    }
+    /// How long, in ns, the merge of an output merged in order waits for a
+    /// late member; `None` where every output is merged by first arrival.
+    pub tolerance: Option<u64>,
 }
 
 /// A guard past the merge's tolerance: the value it requires of the merge
@@ -60,9 +30,17 @@ pub struct Failed {
 }
 
 impl Checks {
+    /// The checks of the declared `outputs`.
+    pub fn of(outputs: &[&Value]) -> Checks {
+        let ordered = outputs.iter().any(|o| preference(o) == "Ordered");
+        Checks {
+            tolerance: ordered.then_some(ORDERED_NS),
+        }
+    }
+
     /// How the guard `g` fails a set that started at `start`, if it does.
     pub fn guard_fails(&self, start: &Timing, g: u64) -> Option<Failed> {
-        let limit_ns = self.merge.tolerance(start)?.saturating_sub(1);
+        let limit_ns = self.tolerance?.saturating_sub(1);
         let past = |g: u64| {
             let required_ns = g.saturating_mul(2).saturating_add(J_W);
             (required_ns > limit_ns).then_some(Failed {
@@ -132,30 +110,26 @@ mod tests {
         cap: 80 * MS,
     };
 
-    // An audio merge tolerates 20 ms, a guard below 9.9 ms; an L2 output's
-    // skew budget is sized by the guard the set started with.
+    // An ordered merge tolerates 20 ms, a guard below 9.9 ms.
     #[test]
     fn the_guard_stays_within_the_merge_tolerance() {
-        let audio = json!({"geometry": {"channels": 2}, "identity": "L3"});
-        let exact = json!({"geometry": {}, "identity": "L3"});
-        let near = json!({"geometry": {}, "identity": "L2"});
-        assert_eq!(Merge::of(&[&exact]), Merge::FirstArrival);
-        assert_eq!(Merge::of(&[&exact, &near]), Merge::Sized);
-        assert_eq!(Merge::of(&[&near, &audio]), Merge::Default);
-        let of = |output| Checks {
-            merge: Merge::of(&[output]),
+        let audio = json!({"kind": "audio", "identity": "L3"});
+        let exact = json!({"kind": "video", "identity": "L3"});
+        let near = json!({"kind": "video", "identity": "L2"});
+        let fails = |outputs: &[&Value], g| {
+            let failed = Checks::of(outputs).guard_fails(&START, g);
+            failed.map(|f| f.required_ns)
         };
-        let fails = |output, g| of(output).guard_fails(&START, g).map(|f| f.required_ns);
-        assert_eq!(fails(&exact, 60 * MS), None);
-        assert_eq!(fails(&audio, 9 * MS), None);
-        assert_eq!(fails(&audio, 10 * MS), Some(20_200_000));
-        assert_eq!(fails(&near, 14 * MS), None);
-        assert_eq!(fails(&near, 15 * MS), Some(30_200_000));
+        assert_eq!(fails(&[&exact], 60 * MS), None);
+        for ordered in [&[&audio][..], &[&near], &[&exact, &near]] {
+            assert_eq!(fails(ordered, 9 * MS), None);
+            assert_eq!(fails(ordered, 10 * MS), Some(20_200_000));
+        }
         let start = Timing {
             g: 10 * MS,
             ..START
         };
-        assert_eq!(of(&audio).guard_fails(&start, 12 * MS), None);
+        assert_eq!(Checks::of(&[&audio]).guard_fails(&start, 12 * MS), None);
     }
 
     // w = 12 ms and g = 12 ms are in force and two engines require them.
@@ -168,7 +142,7 @@ mod tests {
         let start = Requirement::from(START);
         let mut timings = Timings::new(start, 20 * MS, true, 1, 50 * MS).beside(11 * MS);
         let checks = Checks {
-            merge: Merge::Default,
+            tolerance: Some(ORDERED_NS),
         };
         let needs = |w, g, m| Requirement { w, g, m };
         let mut at = |from: Timing, r, now| {

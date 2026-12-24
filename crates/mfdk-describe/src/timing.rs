@@ -203,8 +203,13 @@ pub fn hashed(timing: &Value) -> Option<Value> {
 const COMMIT_NS: u64 = 4_000_000;
 /// What a margin floor keeps past an arrival, in ns.
 const ARRIVAL_NS: u64 = 2_000_000;
-/// The tolerance of an ordered merge at the default skew budget, in ns.
-const ORDERED_NS: u64 = 20_000_000;
+/// The skew budget of every output merged in order, in ns: the chart gives
+/// it to the merge, and it leaves room for `D + w + 2g + J_w`, how far
+/// apart two engines may commit one tick.
+pub const SKEW_NS: u64 = 40_000_000;
+/// How long the merge waits for a late member at that budget, half of it,
+/// in ns. A margin floor behind the output counts it.
+pub const ORDERED_NS: u64 = SKEW_NS / 2;
 
 /// The figures of a clock domain that its command latency follows from, at
 /// one rate and block, in ns.
@@ -261,7 +266,7 @@ impl Latency {
     /// The margin floor of an input at content offset 0 read from a
     /// replicated generator on another node, with this domain's rate,
     /// block and depth, a margin of 2 ms and the default raise allowance:
-    /// `W_U + 2g + J_w + 2 ms`, plus 20 ms for an `ordered` merge, where
+    /// `W_U + 2g + J_w + 2 ms`, plus [`ORDERED_NS`] for an `ordered` merge, where
     /// `W_U = Y + M_U + K + D + w`.
     pub fn upstream_margin(&self, ordered: bool) -> u64 {
         let window = self.window();

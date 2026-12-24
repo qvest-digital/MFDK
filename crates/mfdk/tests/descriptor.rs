@@ -508,8 +508,7 @@ component!(SingletonAtParameter, St, |d: &mut Describe| {
     d.domain(TICK).rate(Rate::param(Config::FREE_RATE));
 });
 
-/// The chart sizes the output rings and the skew budget at the allowed
-/// rates in every mode, so a singleton needs them too.
+/// The chart sizes the output rings at the allowed rates in every mode, so a singleton needs them too.
 #[test]
 fn a_rate_parameter_declares_its_rates_in_every_profile() {
     for e in [
