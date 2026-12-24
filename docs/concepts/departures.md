@@ -101,7 +101,10 @@ no gate, up to the end of its drain, 66 s. Past that it leaves, and the
 set stays dark if no resync was done. A decision on a late command can
 diverge an engine that holds it [unresolved](commit-and-withhold.md), so
 that one counts as sound again only once it processed a tick with the
-decision.
+decision. The leader learns of it from that engine's reports. If none
+showed the command unresolved, as where the log of an engine that lost its
+network returns before its next report, the engine counts as sound before
+that tick, and the last engine of sound state can leave too early.
 
 A gated `Departure` is outstanding while the configuration still names
 its voter and the leader's log holds it, the leader stamped it in this

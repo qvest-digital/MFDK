@@ -420,6 +420,7 @@ points up to 320 ms apart:
 |---|---|
 | the leader is lost around a naming | up to 1.1 s: 600 ms to the election, 100 ms to the next naming, 80 ms until it applies, 320 ms to the switch point |
 | the only replica that commits crashes | up to 0.62 s: 300 ms until its silence shows, 320 ms to the switch point |
+| the log of a replica falls behind for 400 ms around a naming | up to 0.2 s in simulated rolls |
 
 A replica that diverged meanwhile takes the state of the set again by a
 [resync](replication.md#restart-empty), also beside committing engines of
