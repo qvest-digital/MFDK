@@ -449,7 +449,8 @@ impl Set {
                 b.set("MFDK_MXL_DOMAIN", &file("mxl"));
                 b.set("MFDK_CLUSTER_ID", NAME);
                 b.set("MFDK_STORE", &file(&k.to_string()));
-                b.set("MFDK_PEER_LISTEN", log);
+                // Every address, as the chart's pods listen on.
+                b.set("MFDK_PEER_LISTEN", &log.replace("127.0.0.1", "0.0.0.0"));
                 b.set("MFDK_CONTACT_LISTEN", contact);
                 b.set("MFDK_PEERS", &peers);
                 b.set("MFDK_PEER_CA", &file("peer-ca"));
