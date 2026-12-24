@@ -4,7 +4,19 @@
 //! included.
 
 use mfdk_replica::depart::Class;
-use mfdk_sim::{Case, Depart, MS, Outcome, run};
+use mfdk_sim::{Case, Depart, MS, Outcome, Rng, run};
+
+/// A case whose clocks are within g of each other. Two voters that stay
+/// further apart than that may withhold once the third is gone.
+fn close(seed: u64) -> Case {
+    let mut case = Case::new(seed);
+    let g = case.timing.g;
+    let mut rng = Rng::new(!seed);
+    case.offsets = (0..case.voters)
+        .map(|_| rng.range(0, g) as i64 - g as i64 / 2)
+        .collect();
+    case
+}
 
 fn safe(case: &Case) -> Outcome {
     let o = run(case);
@@ -24,8 +36,8 @@ fn depart(voter: usize, at_ms: u64, class: Class) -> Depart {
 // others commit every tick through its departure.
 #[test]
 fn a_rolled_follower_writes_until_its_apply_point_and_the_others_carry_on() {
-    for seed in 0..4 {
-        let mut case = Case::new(seed);
+    for seed in 0..24 {
+        let mut case = close(seed);
         case.departs = vec![depart(2, 500, Class::Roll)];
         let o = safe(&case);
         let a = o.departed_ms[2].expect("its departure committed");
@@ -61,8 +73,8 @@ fn a_departing_leader_hands_over_by_silence_and_departs_under_the_next() {
 // without the gate lets both go and withholds from then on.
 #[test]
 fn the_gate_refuses_a_second_roll_that_would_lose_the_quorum() {
-    for seed in 0..4 {
-        let mut case = Case::new(seed);
+    for seed in 0..24 {
+        let mut case = close(seed);
         case.departs = vec![depart(1, 500, Class::Roll), depart(2, 500, Class::Roll)];
         let o = safe(&case);
         let gone: Vec<_> = (1..3).filter(|&v| o.departed_ms[v].is_some()).collect();
