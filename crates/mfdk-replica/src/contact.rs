@@ -299,6 +299,8 @@ struct Status {
     /// The voter resumed since, so its state is the set's whatever a peer
     /// committed for the tick.
     settled: bool,
+    /// A peer's report showed it decided under the same digest.
+    told: bool,
 }
 
 /// A tick of one output: its index, its range and its due time, TAI ns.
@@ -2926,25 +2928,26 @@ impl Contact {
         self.compare_awaited();
     }
 
-    /// Counts a tick this voter withheld and the sender of `report`
-    /// committed under another digest as missed ([`Contact::missed`]): the
-    /// sender read other inputs, or runs on another state.
+    /// Notes each tick the sender of `report` decided under the same digest
+    /// as this voter. One this voter withheld and the sender committed under
+    /// another counts as missed ([`Contact::missed`]): the sender read other
+    /// inputs, or runs on another state.
     fn note_other(&mut self, report: &Report) {
         if self.stateless || self.apart() != 0 {
             return;
         }
-        let other = |s: &&Status| {
-            s.kind == Kind::Withheld
-                && !s.settled
-                && (report.status.iter()).any(|r| {
-                    r.kind == Kind::Committed
-                        && r.output == s.output
-                        && (r.from..r.to).contains(&s.index)
-                        && r.digest != s.digest
-                })
-        };
-        let end = self.ticks.iter().filter(other).map(|s| s.end).max();
-        if let Some(end) = end {
+        let mut other = None;
+        for s in self.ticks.iter_mut().filter(|s| !s.settled) {
+            let of = |r: &&Run| r.output == s.output && (r.from..r.to).contains(&s.index);
+            match report.status.iter().find(of) {
+                Some(r) if r.kind != Kind::Held && r.digest == s.digest => s.told = true,
+                Some(r) if r.kind == Kind::Committed && s.kind == Kind::Withheld => {
+                    other = other.max(Some(s.end));
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = other {
             self.missed(end);
         }
     }
@@ -3324,6 +3327,7 @@ impl Contact {
             until,
             end: tick.end,
             settled: false,
+            told: false,
         };
         let bound = self
             .withheld_end
@@ -4650,6 +4654,14 @@ pub(crate) mod departures;
 
 impl Contact {
     fn prepare_report(&mut self, now: u64, silence: u64) {
+        // What became of a withheld tick no peer told of in time is unknown:
+        // one may have committed it from other reads.
+        let unheard =
+            |s: &&Status| s.until < now && s.kind == Kind::Withheld && !(s.settled || s.told);
+        let end = self.ticks.iter().filter(unheard).map(|s| s.end).max();
+        if let Some(end) = end.filter(|_| self.apart() == 0) {
+            self.missed(end);
+        }
         let out = &mut *self.out;
         out.from = self.me;
         out.process = self.process;

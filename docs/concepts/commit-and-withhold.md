@@ -95,7 +95,9 @@ stateDiagram-v2
 A class-3 engine that withheld a bad tick counts its state as in doubt
 (`Contact::missed`). So does one that withheld a tick for any other cause,
 such as lateness, once a report shows it committed under another digest,
-and one that took a state from a donor and has not compared a unit yet.
+or once the tick left the reports and no peer told how it decided it: an
+engine that was cut off cannot know what the others committed meanwhile.
+So does one that took a state from a donor and has not compared a unit yet.
 Until it resumes, it holds its ticks under a digest no peer has
 (`Contact::apart`), so no peer's commit is evidence for its own, nor its
 commit for a peer's. A tick it had already [reported held](#evidence)
@@ -153,15 +155,15 @@ state of a peer that commits.
 Known limits, in which a class-3 set can still commit a tick with two
 contents, until a unit is compared:
 
-- An engine in doubt committed by its rank while a good one was held silent,
-  and the good one hears of those ticks only after their statuses left the
-  reports. It then commits through beside the others on equal digests. The
-  reports carry what was known in time; nothing in them says later that the
-  content changed.
 - A naming resumes the engine it puts first unverified. One that does not
   hear the engine that commits, over a link that loses reports, commits
   beside it.
 - An output of L2 alone has no comparison that ends such a split.
+
+A tick the engine on air misses a read of needs the word of every other
+engine. One in contact that decides the tick too late, as it is taking a
+state, leaves that tick dark. Reads missed faster than a repair cost such
+ticks.
 
 A state that holds garbage, such as a filter fed a grain that went bad
 while it was read, is carried on when every state is in doubt: it leaves

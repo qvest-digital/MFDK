@@ -2477,9 +2477,37 @@ mod tests {
                 cs[2].resume();
             }
             status(&mut cs[0], Kind::Committed, digest);
-            round(&mut cs, TICK.due + PERIOD, &[]);
+            // What another peer that withheld it says changes nothing.
+            status(&mut cs[1], Kind::Withheld, 0);
+            round(&mut cs, TICK.due + PERIOD, &[(1, 3)]);
+            round(&mut cs, TICK.due + 2 * PERIOD, &[]);
             let case = format!("{digest} {resumed} {stateless}");
             assert_eq!(cs[2].apart() != 0, doubt, "{case}");
+        }
+    }
+
+    // Engine 3 withheld a tick. A peer that decided it under the same digest
+    // shows its state is the set's. With no word on it by the time the tick
+    // leaves the reports, a peer may have committed it from other reads.
+    #[test]
+    fn a_withheld_tick_no_peer_told_of_puts_the_state_in_doubt() {
+        let until = hold_cap(&T, TICK.due, 0);
+        for (status, doubt) in [
+            (Some(Kind::Committed), false),
+            (Some(Kind::Withheld), false),
+            (Some(Kind::Held), true),
+            (None, true),
+        ] {
+            let mut cs = in_contact();
+            cs[2].set_status(&TICK, Kind::Withheld, 0, 0, Ids::new(), until);
+            cs[2].withdraw(TICK.start);
+            if let Some(kind) = status {
+                cs[0].set_status(&TICK, kind, 0, 0, Ids::new(), until);
+            }
+            round(&mut cs, until, &[]);
+            assert_eq!(cs[2].apart(), 0, "{status:?}: still in the reports");
+            round(&mut cs, until + PERIOD, &[]);
+            assert_eq!(cs[2].apart() != 0, doubt, "{status:?}");
         }
     }
 

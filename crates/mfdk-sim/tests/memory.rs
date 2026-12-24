@@ -2,7 +2,7 @@
 //! different reads: the set stays on air with one content, and every
 //! engine commits again with equal state.
 
-use mfdk_sim::{Case, Class3, Input, MS, Outcome, Rng, run};
+use mfdk_sim::{Case, Class3, Input, MS, Outcome, Part, Rng, Stall, run};
 use mfdk_time::Rate;
 
 /// Video at 50 fps, and audio at 1 ms of 48 samples.
@@ -146,4 +146,35 @@ fn reads_missed_faster_than_a_repair_split_nothing() {
 #[test]
 fn engines_without_a_hash_take_the_state_on_air() {
     recovers((0, 0, 0), true, scattered);
+}
+
+// Engines 1 and 2 miss a read while engine 0 sends and hears nothing, or
+// just before, so they go on from other content. Engine 0 is back only once
+// the ticks they committed left the reports: it takes their state, and
+// commits no tick beside them before.
+#[test]
+fn an_engine_cut_off_while_the_others_missed_a_read_takes_their_state() {
+    for (at_ms, len) in [(790, 60), (790, 150), (860, 90), (890, 190)] {
+        for named in [false, true] {
+            for seed in 0..4 {
+                let mut case = case(seed, None, 3, |input, _, tick| {
+                    input.missed = vec![(1, tick(800)), (2, tick(800))];
+                    // Its own state in doubt too, a naming can put it first.
+                    if named {
+                        input.missed.push((0, tick(840)));
+                    }
+                });
+                case.stalls = vec![Stall {
+                    voter: 0,
+                    part: Part::Contact,
+                    at_ms,
+                    len: len * MS,
+                }];
+                let o = run(&case);
+                let what = format!("{at_ms} ms, {len} ms, named {named}, seed {seed}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts.first());
+                assert!(measure(&case, &o, 3).1, "{what}: an engine stays out");
+            }
+        }
+    }
 }
