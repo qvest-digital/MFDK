@@ -486,3 +486,23 @@ fn engines_reset_at_one_tick_need_no_transfer() {
     }
     assert!(runs > 0, "no engines reset at one tick");
 }
+
+// Every state took a misread and engine 1 stands still for 60 ms, so two
+// namings pass before an engine is back on air from the initial state. It is
+// the one named then: the others hear it and heed no naming of their own.
+#[test]
+fn an_engine_back_on_air_after_two_namings_in_vain_is_named() {
+    let mut case = case(3, Some(48), 3, |input, _, tick| {
+        input.suspect = vec![(0, tick(820)), (1, tick(840)), (2, tick(820))];
+    });
+    case.stalls = vec![Stall {
+        voter: 1,
+        part: Part::Process,
+        at_ms: 870,
+        len: 60 * MS,
+    }];
+    let o = run(&case);
+    assert!(o.conflicts.is_empty(), "{:?}", o.conflicts.first());
+    assert!(!o.resets.is_empty());
+    assert!(measure(&case, &o, 3).1, "an engine stays out");
+}
