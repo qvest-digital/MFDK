@@ -2936,6 +2936,36 @@ mod tests {
         }
     }
 
+    // The memory of an engine on air is the set's, whatever it holds. One that
+    // still joins has none.
+    #[test]
+    fn an_engine_on_air_keeps_a_peer_from_a_reset_and_one_that_joins_does_not() {
+        use crate::contact::mark;
+        for (kind, digest, built, resets) in [
+            (Kind::Committed, mark(2, true), true, false),
+            (Kind::Withheld, 0, false, true),
+        ] {
+            let mut cs = in_contact();
+            for c in &mut cs {
+                c.set_built(true, false);
+                c.misread(1);
+            }
+            cs[1].set_built(built, false);
+            cs[1].set_status(&TICK, kind, digest, 0, Ids::new(), u64::MAX);
+            cs[2].set_status(
+                &TICK,
+                Kind::Withheld,
+                mark(3, true),
+                0,
+                Ids::new(),
+                u64::MAX,
+            );
+            let now = TICK.due + PERIOD;
+            round(&mut cs, now, &[]);
+            assert_eq!(cs[0].ask_reset(&TICK, now), resets, "{kind:?}");
+        }
+    }
+
     // Engine 1 withheld a tick over a failed read. Its memory holds a misread
     // where a peer committed the tick from another read, or may have.
     #[test]
@@ -3024,8 +3054,9 @@ mod tests {
         }
         let now = TICK.due + PERIOD;
         round(&mut cs, now, &[]);
-        assert!(cs[0].ask_reset(&TICK, now) && cs[0].place_reset(TICK.start));
-        cs[0].note_reset(TICK.start, false);
+        assert!(cs[0].ask_reset(&TICK, now) && cs[0].place_reset(TICK.end));
+        cs[0].note_reset(TICK.end, false);
+        assert_eq!(cs[0].apart(), crate::contact::mark(1, false));
         cs[0].misread(1);
         let next = at_tick(1);
         for c in &mut cs[1..] {
