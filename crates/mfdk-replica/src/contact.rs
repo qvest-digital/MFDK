@@ -274,6 +274,9 @@ struct Peer {
     /// what this voter had committed as it entered the peer, which can hold
     /// one.
     unseen: Option<LogId<NodeId>>,
+    /// The end of the last tick it had processed when a report last told
+    /// the newest one it decided committed ([`Contact::on_air`]).
+    on_air_to: Option<u64>,
 }
 
 impl Peer {
@@ -2926,6 +2929,11 @@ impl Contact {
             let i = self.learn(l.log_id, l.apply_ns, now);
             self.known[i].retimes = l.retimes;
         }
+        if self.on_air(report.from)
+            && let Some(p) = self.peers.iter_mut().find(|p| p.id == report.from)
+        {
+            p.on_air_to = report.own.processed;
+        }
         self.note_other(report);
         self.compare_awaited();
     }
@@ -3035,6 +3043,7 @@ impl Contact {
                     diverged_from: None,
                     settling: None,
                     unseen: self.committed,
+                    on_air_to: None,
                 });
                 self.peers.len() - 1
             }
@@ -3849,17 +3858,22 @@ impl Contact {
     /// naming was stamped, or the leader does not hear it, and this voter's
     /// state may differ from its. One on air by its rank alone counts too
     /// where this voter's state is in doubt: others resume on its units.
+    /// What counts is the tick before `t`: a report tells of a tick for
+    /// less than a long tick lasts, and that one can stand down as the
+    /// naming applies.
     pub fn leaves_naming(&mut self, t: u64, now: u64) -> bool {
         let trail = self.trail(t);
-        let commits = |r: &Report| {
-            r.own.role == Role::Engine
-                && r.own.processed.is_some_and(|p| p + trail >= t)
-                && (self.committing(&r.own, now) || self.apart() != 0 && self.on_air(r.from))
+        let commits = |p: &Peer| {
+            p.last.as_ref().is_some_and(|r| {
+                r.own.role == Role::Engine
+                    && (self.committing(&r.own, now)
+                        && r.own.processed.is_some_and(|e| e + trail >= t)
+                        || self.apart() != 0 && p.on_air_to.is_some_and(|e| e + trail >= t))
+            })
         };
         let leaves = !self.stateless
             && (self.peers.iter())
                 .filter(|p| !self.silent(p.id, now))
-                .filter_map(|p| p.last.as_ref())
                 .any(commits);
         if leaves && let Some(o) = self.baselines.iter_mut().rev().find(|o| o.at <= t) {
             o.late = true;

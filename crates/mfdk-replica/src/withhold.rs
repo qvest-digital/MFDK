@@ -2509,28 +2509,40 @@ mod tests {
 
     // Engine 1 keeps the output by its rank, withdrawn as its state is in
     // doubt, and others resume on its units. Engine 3, named first before
-    // that, stays out beside it while its own state is in doubt too.
+    // that, stays out beside it while its own state is in doubt too. Between
+    // two long ticks no report tells of one, and engine 1 can stand down as
+    // the naming applies: neither lets engine 3 resume.
     #[test]
     fn an_engine_named_first_stays_out_beside_one_on_air_by_rank() {
-        for (kind, in_doubt, leaves) in [
-            (Kind::Committed, true, true),
-            (Kind::Withheld, true, false),
-            (Kind::Committed, false, false),
+        for (kind, then, in_doubt, leaves) in [
+            (Kind::Committed, "on", true, true),
+            (Kind::Committed, "between ticks", true, true),
+            (Kind::Committed, "stood down", true, true),
+            (Kind::Withheld, "on", true, false),
+            (Kind::Committed, "on", false, false),
         ] {
             let mut cs = in_contact();
             for c in &mut cs {
                 c.set_built(true, false);
             }
+            let mut now = TICK.due + PERIOD;
             cs[0].set_processed(Some(TICK.end), None);
             cs[0].missed(1);
-            cs[0].set_status(&TICK, kind, 7, 0, Ids::new(), u64::MAX);
-            round(&mut cs, TICK.due + PERIOD, &[]);
+            cs[0].set_status(&TICK, kind, 7, 0, Ids::new(), now);
+            round(&mut cs, now, &[]);
+            if then != "on" {
+                now += PERIOD;
+                if then == "stood down" {
+                    let next = at_tick(1).tick;
+                    cs[0].set_status(&next, Kind::Withheld, 7, 0, Ids::new(), u64::MAX);
+                }
+                round(&mut cs, now, &[]);
+            }
             if in_doubt {
                 cs[2].missed(1);
             }
-            let now = TICK.due + PERIOD;
             let left = cs[2].leaves_naming(TICK.end, now);
-            assert_eq!(left, leaves, "{kind:?} {in_doubt}");
+            assert_eq!(left, leaves, "{kind:?} {then} {in_doubt}");
         }
     }
 
