@@ -3388,7 +3388,12 @@ impl Contact {
     pub fn shadowed(&self, now: u64) -> bool {
         let better = |r: &Report| {
             let of = |s: &Run| s.kind == Kind::Committed || s.digest == 0;
-            let state = r.own.role == Role::Engine && r.own.built && !r.own.diverged;
+            let state = r.own.role == Role::Engine
+                && r.own.built
+                && !r.own.diverged
+                && r.own.clock_verified
+                && r.departing.is_none()
+                && !self.other_key(r.own.key, now);
             state && (r.status.is_empty() || r.status.iter().any(of))
         };
         self.shadow

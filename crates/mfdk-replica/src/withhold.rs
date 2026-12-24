@@ -2486,6 +2486,42 @@ mod tests {
         }
     }
 
+    // Engine 3 is in shadow over a doubt. One that withheld a clean tick keeps
+    // it there only while it can commit itself: not under another key, as in
+    // a roll, nor while it departs or its clock is not verified.
+    #[test]
+    fn an_engine_that_cannot_commit_keeps_no_other_in_shadow() {
+        for (peer, kept) in [
+            ("able", true),
+            ("other key", false),
+            ("clock out", false),
+            ("departing", false),
+        ] {
+            let mut cs = in_contact();
+            for (i, c) in cs.iter_mut().enumerate() {
+                let key = 1 + u8::from(i == 0 && peer == "other key");
+                c.set_identity([key; 32], Default::default(), [0; 32]);
+                c.set_built(true, false);
+            }
+            if peer == "clock out" {
+                cs[0].clock_step(TICK.due);
+            }
+            if peer == "departing" {
+                cs[0].depart(Some(crate::depart::Class::Eviction), false);
+            }
+            for (i, digest) in [(0, 0), (1, 8)] {
+                cs[i].set_status(&TICK, Kind::Withheld, digest, 0, Ids::new(), u64::MAX);
+            }
+            let now = TICK.due + PERIOD;
+            round(&mut cs, now, &[]);
+            let order = naming(&[2], 1, 0, 1);
+            cs[2].follow(crate::store::Change::Committed(&order), now);
+            cs[2].missed(TICK.end);
+            cs[2].set_shadow(true);
+            assert_eq!(cs[2].shadowed(now), kept, "{peer}");
+        }
+    }
+
     // In a roll engine 3 waits under a new key, and engine 1 commits a bad
     // read under the old one. That says nothing of the state of engine 3.
     #[test]

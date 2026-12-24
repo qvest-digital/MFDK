@@ -117,7 +117,9 @@ The state on air is the set's. The engines in doubt come back with it:
   others then take its state.
 - An engine in shadow over a doubt commits by its rank again once it hears
   no better engine (`Contact::shadowed`): none that reports a tick
-  committed, and none whose state is not in doubt. If the engine on air
+  committed, and none whose state is not in doubt. One of another key, one
+  that departs or one whose clock is not verified cannot commit and is no
+  better engine. If the engine on air
   stops, the output is dark until its silence counts, not until a naming.
 
 What this costs: an engine with a right state stays out until the first
