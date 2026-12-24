@@ -234,6 +234,7 @@ fn a_c_pull_loop_commits_a_rendered_tick_and_withholds_an_unrun_one() {
             fill: Fill::Silence,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         }]
     };

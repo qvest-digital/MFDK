@@ -36,6 +36,7 @@ use mfdk_time::ClockStatus;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::bounds::Failed;
 use crate::secrets::Secrets;
 
 /// The records of the tick thread its ring holds before it drops one.
@@ -299,6 +300,7 @@ pub struct Obs {
     raise_refused: Counter,
     raise_capped: Gauge,
     ring_short: Gauge,
+    start_bound: Gauge,
     write_ahead: Gauge,
     unlocked: Counter,
     leaked: Counter,
@@ -313,6 +315,7 @@ pub struct Obs {
     /// The replica's state at the last turn, as `/status` names it.
     replica_status: Mutex<Value>,
     start_hold: Mutex<Value>,
+    ready_hold: Mutex<Option<Failed>>,
     setup_series: BTreeMap<String, OneOf>,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
@@ -481,6 +484,7 @@ impl Obs {
             ),
             raise_capped: r.gauge("mfdk_replica_raise_capped", &[("field", "margin_ceiling")]),
             ring_short: r.gauge("mfdk_replica_start_held", &[("reason", "ring_short")]),
+            start_bound: r.gauge("mfdk_replica_start_held", &[("reason", "start_bound")]),
             write_ahead: r.gauge("mfdk_output_write_ahead_seconds", &[]),
             unlocked: r.counter("mfdk_rt_unlocked_buffers_total", &[]),
             leaked: r.counter("mfdk_rt_leaked_buffers_total", &[]),
@@ -512,6 +516,7 @@ impl Obs {
             },
             replica_status: Mutex::new(Value::Null),
             start_hold: Mutex::new(Value::Null),
+            ready_hold: Mutex::default(),
             function,
             events,
             records: Mutex::default(),
@@ -655,6 +660,11 @@ impl Obs {
         if !hold.is_null() {
             m.insert("startHold".into(), hold.clone());
         }
+        if let Some(f) = *self.ready_hold.lock().unwrap_or_else(|e| e.into_inner()) {
+            let hold = json!({"check": "guard_tolerance",
+                              "requiredNs": f.required_ns, "limitNs": f.limit_ns});
+            m.insert("readyHold".into(), hold);
+        }
         m.insert("auth".into(), json!({"mode": self.auth_mode.get()}));
         m.insert("secrets".into(), self.secrets.status());
         m
@@ -709,6 +719,13 @@ impl Obs {
         for (_, c) in resyncs.filter(|(o, _)| o == outcome) {
             c.inc();
         }
+    }
+
+    /// The failed start check that alone keeps this engine from ready.
+    pub fn hold_ready(&self, check: Option<Failed>) {
+        let on = f64::from(u8::from(check.is_some()));
+        self.start_bound.set(on);
+        *self.ready_hold.lock().unwrap_or_else(|e| e.into_inner()) = check;
     }
 
     /// Holds the start for `hold`, or releases it with `None`. An input it
@@ -2311,6 +2328,27 @@ mod tests {
     }
 
     #[test]
+    fn a_readiness_held_by_a_check_names_it_and_the_value_required() {
+        let o = obs("lockstep");
+        let series = "mfdk_replica_start_held{reason=\"start_bound\"}";
+        let check = Failed {
+            required_ns: 24_200_000,
+            limit_ns: 19_999_999,
+        };
+        o.hold_ready(Some(check));
+        // The end of the lane's own start hold leaves it standing.
+        o.hold_start(None);
+        assert_eq!(value(&o.registry.render(), series), 1.0);
+        let status = Value::from(o.status());
+        let held = json!({"check": "guard_tolerance",
+                          "requiredNs": 24_200_000, "limitNs": 19_999_999});
+        assert_eq!(status["readyHold"], held);
+        o.hold_ready(None);
+        assert_eq!(value(&o.registry.render(), series), 0.0);
+        assert!(o.status().get("readyHold").is_none());
+    }
+
+    #[test]
     fn the_replica_series_follow_its_control_plane() {
         let o = obs("2w");
         let cause = format!("{RESTARTED}{{cause=\"majority_lost\"}}");
@@ -2581,6 +2619,10 @@ mod tests {
             );
             o.hold_start(Some(Hold::InputsPending(vec![refused])));
             o.set_floor_sources(&[Some("default")]);
+            o.hold_ready(Some(Failed {
+                required_ns: 21_000_000,
+                limit_ns: 20_000_000,
+            }));
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();

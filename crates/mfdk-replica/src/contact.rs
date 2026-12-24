@@ -28,6 +28,10 @@ use crate::{Member, NodeId};
 /// The report period p, in ns.
 pub const PERIOD: u64 = 2_000_000;
 
+/// The least w any voter's measurements require
+/// ([`Contact::required_w`]), in ns: two periods and 2 ms.
+pub const LEAST_WINDOW: u64 = 2 * PERIOD + 2_000_000;
+
 /// Reports whose send time stays known for echoes: 2 s of periods.
 const SENT: usize = 1024;
 
@@ -887,8 +891,10 @@ impl Contact {
     }
 
     /// Whether every other engine voter of the newest configuration, one
-    /// at least, last reported departing.
-    pub fn all_departing(&self) -> bool {
+    /// at least, last reported departing, none of them for a roll or a
+    /// resync, which come back; with `classed`, one that has not classed
+    /// its departure yet, which may be either, does not count.
+    pub fn all_departing(&self, classed: bool) -> bool {
         let mut others = self
             .voters()
             .into_iter()
@@ -896,18 +902,36 @@ impl Contact {
             .filter_map(|v| self.peer(v)?.last.as_ref())
             .filter(|r| r.own.role == Role::Engine)
             .peekable();
-        others.peek().is_some() && others.all(|r| r.departing.is_some())
+        others.peek().is_some()
+            && others.all(|r| match r.departing.map(|d| d.class) {
+                Some(Some(class)) => !matches!(class, Class::Roll | Class::Resync),
+                unclassed => unclassed.is_some() && !classed,
+            })
     }
 
     /// Whether another engine voter not held silent commits and does not
     /// depart.
     pub fn peer_produces(&self, now: u64) -> bool {
+        self.produces(now, |_| true)
+    }
+
+    /// Whether another engine commits with a verified clock and reports no
+    /// failed start check of its own: beside it, one that fails its own is
+    /// held unready.
+    pub fn start_held_beside(&self, now: u64) -> bool {
+        self.produces(now, |peer| {
+            peer.clock_verified && peer.start_check != Some(false)
+        })
+    }
+
+    fn produces(&self, now: u64, of: impl Fn(&Own) -> bool) -> bool {
         self.peers.iter().any(|p| {
             p.last.as_ref().is_some_and(|r| {
                 r.own.role == Role::Engine
                     && r.departing.is_none()
                     && !self.silent(p.id, now)
                     && self.committing(&r.own, now)
+                    && of(&r.own)
             })
         })
     }
@@ -1048,6 +1072,16 @@ impl Contact {
 
     pub fn set_ready(&mut self, ready: bool) {
         self.own.ready = ready;
+    }
+
+    /// What this voter's reports say of itself.
+    pub fn own(&self) -> &Own {
+        &self.own
+    }
+
+    /// This engine's verdict on its own start check, for its reports.
+    pub fn set_start_check(&mut self, passes: bool) {
+        self.own.start_check = Some(passes);
     }
 
     /// How many voters the booking holds, this one included: engines and
@@ -4005,11 +4039,7 @@ impl Contact {
             .filter_map(|p| p.rtt.p9999())
             .max()?;
         let jitter = self.jitter.p9999()?;
-        Some(
-            (2 * PERIOD + 2_000_000)
-                .saturating_add(rtt)
-                .saturating_add(jitter),
-        )
+        Some(LEAST_WINDOW.saturating_add(rtt).saturating_add(jitter))
     }
 
     pub fn stats(&self, into: &mut Stats) {

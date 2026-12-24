@@ -30,6 +30,7 @@
 
 pub mod arrivals;
 pub mod auth;
+pub mod bounds;
 pub mod catch;
 pub mod class3;
 pub mod exit;
@@ -61,7 +62,7 @@ use std::{env, fs, mem, ptr, thread};
 
 use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
-use mfdk_describe::descriptor::{self, compute_at, within_half_tick};
+use mfdk_describe::descriptor::{self, compute_at, hold_refusal, within_half_tick};
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
@@ -75,7 +76,7 @@ use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::kube::Starting;
 use mfdk_replica::leader::{Passes, building_lead};
-use mfdk_replica::observe::Observed;
+use mfdk_replica::observe::{Observed, Timings};
 use mfdk_replica::report::UNITS;
 use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
@@ -84,8 +85,8 @@ use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{Armed, InCall};
 use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
 use mfdk_rt::lane::{
-    Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
-    Reports, Stop, continuous_rate,
+    Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, Report, Reports, Stop,
+    continuous_rate,
 };
 use mfdk_rt::params::{PENDING, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
@@ -516,6 +517,35 @@ fn held_ready(waits: Option<Instant>, now: Instant, contact: bool) -> bool {
     waits.is_none_or(|started| now.duration_since(started) >= INPUTS_WAIT) && contact
 }
 
+/// Whether the start check holds the readiness of `replica`'s engine, which
+/// is `ready` but for that: its status and metric then name the check, and
+/// its log, once.
+fn start_bound(
+    replica: Option<&(replica::Replica, mfdk_replica::contact::Timing)>,
+    hold: &mut bounds::Hold,
+    ready: bool,
+    obs: &obs::Obs,
+) -> bool {
+    let Some((r, starting)) = replica else {
+        return false;
+    };
+    let Some(check) = ready.then(|| r.start_check(starting)).flatten() else {
+        obs.hold_ready(None);
+        return !hold.over;
+    };
+    let held = hold.holds(check, Instant::now());
+    obs.hold_ready(held);
+    if let Some(f) = held
+        && !std::mem::replace(&mut hold.told, true)
+    {
+        let line = "guard_tolerance: unready until no other engine commits for 5 s";
+        let data = json!({"reason": "start_bound", "check": "guard_tolerance",
+                          "required_ns": f.required_ns, "limit_ns": f.limit_ns});
+        log(events::REPLICA_START_HELD, line, data);
+    }
+    held.is_some()
+}
+
 /// The record a replica's lane is handed over on, `live` its command
 /// state: `taken`, the one the build loop took the lane's start tick
 /// from, not the record as it stands by now. A decision applied since may
@@ -640,7 +670,7 @@ fn ring_short<M: IndexMath>(
     histories: &[u64],
 ) -> Option<(usize, u64)> {
     histories.iter().enumerate().find_map(|(o, history)| {
-        let reader = schedule.reader(replica::W_NS, guard, replica::J_W);
+        let reader = schedule.reader(mfdk_time::WINDOW_NS, guard, replica::J_W);
         let bound = mfdk_rt::schedule::ring_bound(*history, reader);
         (schedule.ahead() > bound).then_some((o, bound))
     })
@@ -742,6 +772,16 @@ fn ahead_ns(timing: &Value) -> u64 {
         .as_u64()
         .unwrap_or(0)
         .saturating_mul(1_000_000)
+}
+
+/// The leader's observer of raises ([`Timings::new`]). Every raise of w
+/// leaves a tick its declared `compute` and the least hold to decide it in
+/// on top. At depth 1 every tick computes within its hold. Above it the
+/// compute has K, but a tick behind one held to its last instant,
+/// `due + K + D + w`, starts that late.
+fn observer(tau: u64, video: bool, budget: u64, raise: u64, compute: u64) -> replica::Observer {
+    let needed = compute.saturating_add(mfdk_time::MIN_HOLD_NS);
+    Box::new(move |floor| Timings::new(floor, tau, video, budget, raise).beside(needed))
 }
 
 /// Resolves the single clock domain and checks its execution mode against the entry point.
@@ -925,6 +965,7 @@ where
         (rate, block, depth),
         (compute_us, block_max),
     )?;
+    redundant_hold(&booking.descriptor, booking.replica.as_ref(), &clock)?;
     // The extensions provision before any real-time set-up, so the memory
     // lock holds what they allocate.
     let mut extensions = ext::start(&start::extensions::<F>(), &ext::DEADLINES)?;
@@ -1177,11 +1218,12 @@ where
                 timings: {
                     // Schedule::new refuses the overflow.
                     let budget = catch_up_budget(rate, block, continuous).unwrap_or(1);
-                    Box::new(move |floor| {
-                        mfdk_replica::observe::Timings::new(floor, tau, video, budget, raise)
-                    })
+                    observer(tau, video, budget, raise, compute)
                 },
                 floor: input_floors(),
+                checks: bounds::Checks {
+                    merge: bounds::Merge::of(&declared),
+                },
             };
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
             obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
@@ -1318,8 +1360,6 @@ where
         .or(single.as_ref().map(|s| &s.commands))
         .cloned()
         .ok_or_else(|| Exit::error("no log of one"))?;
-    // A singleton's journal that failed in the build loop, its exit.
-    let mut journal_failed: Option<Exit> = None;
     // A lane whose outputs follow inputs builds where the entry applies
     // that applies the last of their flows to pass, alike on every
     // replica. Until then a replica runs its leader and the arrival
@@ -1383,6 +1423,7 @@ where
     // An established replica's probe stays ready through T_unready
     // unhealthy, from the hold on.
     let mut probe = Readiness::default();
+    let mut bound = bounds::Hold::default();
     // What the state is reduced at, and a joiner's replay copy of the
     // state, constructed before any start tick is chosen as the live
     // reducer's is.
@@ -1414,27 +1455,19 @@ where
             let waits = waits.then_some(started);
             let wait = AtomicBool::new(false);
             let built = thread::scope(|s| {
+                let mut control = Control::new(&wait);
                 let (path, watched, libmxl, wait) =
                     (booking.domain.as_path(), &watched, &libmxl, &wait);
                 let (r, logged) = (replica.as_ref(), &logged);
-                s.spawn(move || {
-                    let r = (r.map(|(r, _)| r), logged);
-                    observe(
-                        libmxl,
-                        path,
-                        watched,
-                        (rate, block, tau),
-                        r,
-                        obs,
-                        seen_store,
-                        wait,
-                    )
-                });
+                control.spawn(s, ARRIVALS, move || {
+                    let (at, r) = ((rate, block, tau), (r.map(|(r, _)| r), logged));
+                    observe(libmxl, path, watched, at, r, obs, seen_store, wait)
+                })?;
                 if let Some((r, t)) = r {
                     let (led, splices, followed) = (&led, &splices, &followed);
                     let leading: (_, _, &[u16], Passes<'_>) =
                         (tick_rate, t.lead_min(), followed, &passes);
-                    s.spawn(move || r.lead(led, splices, leading, wait));
+                    control.spawn(s, "leader", move || r.lead(led, splices, leading, wait))?;
                 }
                 let owned = |(at, defs): (u64, Vec<&str>)| {
                     (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
@@ -1442,7 +1475,12 @@ where
                 let (mut told, mut published) = (Vec::new(), None::<Instant>);
                 let built = loop {
                     if let Some(signal) = wait_signal(signals, POLL) {
-                        break Err(signal);
+                        let line = format!("signal {signal} before the lane was built");
+                        log(events::SIGNAL, &line, json!({"signal": signal}));
+                        break Err(Exit::clean());
+                    }
+                    if let Some(exit) = control.stopped(r.map(|(r, _)| r)) {
+                        break Err(exit);
                     }
                     obs.health.beat(Beat::Supervisor);
                     let built = match r {
@@ -1452,8 +1490,7 @@ where
                             let now = math.now();
                             let log = single.as_mut().expect("a singleton has its log");
                             if let Err(e) = log.observe(&seen, now, now) {
-                                journal_failed = Some(e);
-                                break Err(libc::SIGTERM);
+                                break Err(e);
                             }
                             let observed = log.observed();
                             inputs::build_at(&observed, &followed, passes).map(owned)
@@ -1516,7 +1553,8 @@ where
                             .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
                     });
                     let held = !opening && held_ready(waits, Instant::now(), majority);
-                    let ready = probe.observe(held && booked, held, math.now());
+                    let bound = start_bound(r, &mut bound, held, obs);
+                    let ready = probe.observe(held && booked && !bound, held, math.now());
                     obs.set_lifecycle("held");
                     if ready != obs.health.ready() {
                         obs.health.set_ready(ready);
@@ -1540,21 +1578,11 @@ where
             });
             match built {
                 Ok(built) => Some(built),
-                Err(_) if journal_failed.is_some() => {
-                    extensions.stop()?;
-                    return Ok(journal_failed.take().expect("checked"));
-                }
-                Err(signal) => {
-                    log(
-                        events::SIGNAL,
-                        &format!("signal {signal} before the lane was built"),
-                        json!({"signal": signal}),
-                    );
+                Err(exit) => {
                     if let Some((r, _)) = replica {
                         r.stop();
                     }
-                    extensions.stop()?;
-                    return Ok(Exit::clean());
+                    return Ok(with_extensions(exit, extensions.stop()));
                 }
             }
         };
@@ -1923,13 +1951,13 @@ where
     // reads.
     let ended = thread::scope(|s| {
         // The control plane's threads, each until the stop.
-        let mut control = Control(Vec::new());
+        let mut control = Control::new(&stop);
         if let Some(decider) = decider.as_mut() {
             let (stop, math) = (&stop, &math);
             let spawned = control.spawn(s, "fence", move || {
                 while !stop.load(Ordering::Acquire) {
                     decider.turn(math);
-                    thread::sleep(Duration::from_nanos(POLL_NS));
+                    decider.wait();
                 }
             });
             if let Err(e) = spawned {
@@ -2171,8 +2199,8 @@ where
         // Ready past the first start's wait while the lane waited.
         let (mut was_ready, mut lane_ready) = (obs.health.ready(), obs.health.ready());
         // What /readyz answers is logged on a change; the lane's own
-        // readiness is told to the set's peers, whose order of baselines
-        // ranks a ready replica first.
+        // readiness, less the start check's hold, is told to the set's
+        // peers, whose order of baselines ranks a ready replica first.
         let mut report_ready = |ready: bool, is_ready: bool| {
             if ready != was_ready {
                 let msg = if ready { "ready" } else { "not ready" };
@@ -2199,6 +2227,20 @@ where
         // the timing.
         let mut in_force = None;
         let mut draining: Option<(Drain, Instant)> = None;
+        let departs = |d: &Drain| {
+            // Only a stop of the whole set takes the Node off the registry;
+            // a roll keeps it.
+            if let (Some((n, _)), Class::Stop | Class::AllDeparting) = (&nmos, d.class()) {
+                n.delete();
+            }
+            let gate = if d.gated() { ", gated" } else { "" };
+            let class = class_name(d.class());
+            log(
+                events::DEPARTURE_CLASS,
+                &format!("departing: {class}{gate}"),
+                json!({"class": class, "gated": d.gated()}),
+            );
+        };
         let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
         let mut published: Option<Instant> = None;
         obs.health.start((8 * tau).max(1_000_000_000));
@@ -2249,13 +2291,22 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r), &stop) {
+            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return threads.refused.get().cloned().unwrap_or(stopped);
             }
             if let (Some((d, signalled)), Some((r, _))) = (draining.as_mut(), &replica) {
+                let (class, waited_out) = (d.class(), d.timed_out());
                 let step = r.drain(d);
+                // Counted as the wait ends: the process has T_drain left,
+                // in which a scrape reads it.
+                if d.timed_out() && !waited_out {
+                    obs.gate_timed_out();
+                }
+                if d.class() != class {
+                    departs(d);
+                }
                 let line = departure(&step, d.timed_out());
                 if line != told {
                     log(
@@ -2272,9 +2323,6 @@ where
                         obs.health.drain();
                     }
                     Step::Leave(left) => {
-                        if d.timed_out() {
-                            obs.gate_timed_out();
-                        }
                         obs.health.drain();
                         report_ready(false, false);
                         unfinished = left;
@@ -2297,20 +2345,7 @@ where
                 match &replica {
                     Some((r, _)) => {
                         let d = r.depart(|n| env::var(n).ok(), r.departure);
-                        // Only a stop of the whole set takes the Node off
-                        // the registry; a roll keeps it.
-                        if let (Some((n, _)), Class::Stop | Class::AllDeparting) =
-                            (&nmos, d.class())
-                        {
-                            n.delete();
-                        }
-                        let gate = if d.gated() { ", gated" } else { "" };
-                        let class = class_name(d.class());
-                        log(
-                            events::DEPARTURE_CLASS,
-                            &format!("departing: {class}{gate}"),
-                            json!({"class": class, "gated": d.gated()}),
-                        );
+                        departs(&d);
                         draining = Some((d, signalled));
                     }
                     None => {
@@ -2518,11 +2553,14 @@ where
                 r.exchange
                     .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
             });
-            let probed = probed(&mut probe, is_ready, majority, booked, now);
+            // The start check holds the readiness the probe and the peers
+            // see, not the lane: it commits on.
+            let free = is_ready && !start_bound(replica.as_ref(), &mut bound, is_ready, obs);
+            let probed = probed(&mut probe, free, majority, booked, now);
             // Published before a change is logged: /readyz, unready while
             // draining, answers as the last readiness line says.
             obs.health.set_ready(probed);
-            report_ready(obs.health.ready(), is_ready);
+            report_ready(obs.health.ready(), free);
             let current = obs.lifecycle();
             let member = current == Some("restart_wait")
                 && replica
@@ -2611,8 +2649,16 @@ where
     if let Some((r, _)) = replica {
         r.stop();
     }
-    extensions.stop()?;
-    Ok(ended)
+    Ok(with_extensions(ended, extensions.stop()))
+}
+
+/// The process's exit once the lane `ended` and its extensions stopped: a
+/// failure of theirs only where the lane's end names none.
+fn with_extensions(ended: Exit, extensions: Result<(), Exit>) -> Exit {
+    match extensions {
+        Err(e) if ended.code == CLEAN => e,
+        _ => ended,
+    }
 }
 
 /// The arrival observer until `stop`. It measures how late each input
@@ -2683,11 +2729,20 @@ fn observe(
 
 /// A replica's control threads, each running until the stop: one that
 /// ends before it stops the replica, as `the <name> thread ended`.
-/// Dropped, it joins them, so the scope raises no panic of theirs again
-/// and the process keeps its exit code.
-struct Control<'s>(Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>);
+/// Dropped, it sets the stop and joins them, so none outlives a start that
+/// failed, the scope raises no panic of theirs again and the process keeps
+/// its exit code.
+struct Control<'s> {
+    stop: &'s AtomicBool,
+    threads: Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>,
+}
 
 impl<'s> Control<'s> {
+    fn new(stop: &'s AtomicBool) -> Control<'s> {
+        let threads = Vec::new();
+        Control { stop, threads }
+    }
+
     /// Runs `body` on a thread named `name`.
     fn spawn<'e>(
         &mut self,
@@ -2699,17 +2754,19 @@ impl<'s> Control<'s> {
             .name(name.into())
             .spawn_scoped(s, body)
             .map_err(|e| Exit::error(format!("the {name} thread: {e}")))?;
-        self.0.push((name, h));
+        self.threads.push((name, h));
         Ok(())
     }
 
     /// Whether the thread named `name` runs.
     fn runs(&self, name: &str) -> bool {
-        self.0.iter().any(|(n, h)| *n == name && !h.is_finished())
+        self.threads
+            .iter()
+            .any(|(n, h)| *n == name && !h.is_finished())
     }
 
     /// The exit `replica`'s log stopped with, or else, joined, the first
-    /// control thread that ended before `stop` was set: each runs until
+    /// control thread that ended before the stop was set: each runs until
     /// the stop, so one that ended before it panicked, and its ticks would
     /// otherwise be withheld unseen. The exit is the one it panicked with,
     /// if any, else `the <name> thread ended`, 1. Once the lane or a
@@ -2717,15 +2774,15 @@ impl<'s> Control<'s> {
     /// lane's exit names the cause instead. The stop is read after the
     /// threads are looked at, so a thread seen ended with the stop still
     /// unset ended before it.
-    fn stopped(&mut self, replica: Option<&replica::Replica>, stop: &AtomicBool) -> Option<Exit> {
+    fn stopped(&mut self, replica: Option<&replica::Replica>) -> Option<Exit> {
         if let Some(exit) = replica.and_then(replica::Replica::stopped) {
             return Some(exit);
         }
-        let at = self.0.iter().position(|(_, h)| h.is_finished())?;
-        if stop.load(Ordering::Acquire) {
+        let at = self.threads.iter().position(|(_, h)| h.is_finished())?;
+        if self.stop.load(Ordering::Acquire) {
             return None;
         }
-        let (name, h) = self.0.swap_remove(at);
+        let (name, h) = self.threads.swap_remove(at);
         // A thread that found an invariant broken panics with its exit.
         let exit = h.join().err().and_then(|p| p.downcast::<Exit>().ok());
         Some(exit.map_or_else(|| Exit::error(format!("the {name} thread ended")), |e| *e))
@@ -2734,7 +2791,8 @@ impl<'s> Control<'s> {
 
 impl Drop for Control<'_> {
     fn drop(&mut self) {
-        for (_, h) in self.0.drain(..) {
+        self.stop.store(true, Ordering::Release);
+        for (_, h) in self.threads.drain(..) {
             let _ = h.join();
         }
     }
@@ -3054,6 +3112,31 @@ fn redundant_unbounded(
     Ok(())
 }
 
+/// Refuses a redundant start whose compute leaves no time to decide a tick
+/// in, as `mfdk check` does ([`hold_refusal`]). A singleton decides none.
+fn redundant_hold(
+    descriptor: &Value,
+    replica: Option<&start::Replica>,
+    clock: &ClockDomain,
+) -> Result<(), Exit> {
+    let outputs = descriptor["components"][0]["outputs"].as_array();
+    let continuous = outputs.is_some_and(|o| o.iter().any(audio_output));
+    let rate = Rational::new(clock.rate.numerator(), clock.rate.denominator());
+    let refusal = || {
+        hold_refusal(
+            clock.compute_us,
+            clock.block_max,
+            clock.depth,
+            continuous,
+            rate,
+            clock.block,
+        )
+    };
+    replica
+        .and_then(|_| refusal())
+        .map_or(Ok(()), |why| Err(Exit::refused(why)))
+}
+
 /// The fill a port's descriptor entry declares as its default; a
 /// constant fill takes its content from `constant`.
 fn fill(entry: &Value, constant: impl FnOnce() -> Vec<u8>) -> (Fill, Vec<u8>) {
@@ -3226,6 +3309,9 @@ fn inputs(
                 fill,
                 constant,
                 channels,
+                formats: (caps["formats"].as_array().into_iter().flatten())
+                    .filter_map(|f| f.as_str().map(str::to_owned))
+                    .collect(),
                 frame: count(&caps["frame"]["width"]).zip(count(&caps["frame"]["height"])),
             })
         })
@@ -3502,10 +3588,73 @@ mod tests {
         assert_eq!(ahead_ns(&json!({"aheadMs": most})), most * 1_000_000);
     }
 
+    use mfdk_replica::observe::{Floors, Requirement, derive};
     use mfdk_rt::halt::{HaltView, Halts};
     use mfdk_rt::ring::ring;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    // At 25/1 an engine requires a w of a whole tick. It enters up to the
+    // compute and the least hold, 2.25 ms, short of the tick, so a tick that
+    // computes within its hold still has time to be decided.
+    #[test]
+    fn a_raised_window_leaves_the_compute_and_the_least_hold() {
+        const MS: u64 = 1_000_000;
+        let tau = 40 * MS;
+        let floor = Requirement {
+            w: 8 * MS,
+            g: 6 * MS,
+            m: 0,
+        };
+        let raised = |compute| {
+            let all = [(1, Requirement { w: tau, ..floor })];
+            let from = derive(floor, tau, true);
+            let seen = observer(tau, true, 1, 50 * MS, compute)(floor).observe(
+                from,
+                &all,
+                Floors::default(),
+                |_| true,
+                0,
+            );
+            tau - seen.to.unwrap().w
+        };
+        assert_eq!(raised(0), 2_250_000);
+        assert_eq!(raised(4 * MS), 6_250_000);
+    }
+
+    // A control thread that could not be started ends the start with the
+    // others already running: dropped, the control plane stops them.
+    #[test]
+    fn a_dropped_control_plane_stops_its_threads() {
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            let mut control = Control::new(&stop);
+            let stop = &stop;
+            let (done, ended) = std::sync::mpsc::channel();
+            control
+                .spawn(s, "looping", move || {
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                        thread::sleep(POLL);
+                    }
+                    done.send(stop.load(Ordering::Acquire)).unwrap();
+                })
+                .unwrap();
+            drop(control);
+            assert!(ended.recv().unwrap(), "joined without a stop");
+        });
+    }
+
+    // The code that ended the lane outlives a stop hook that failed, which
+    // names the exit of a clean end alone.
+    #[test]
+    fn a_failed_extension_stop_keeps_the_exit_of_the_lane() {
+        let failed = || Err(Exit::error("extension a: stop"));
+        let lane = Exit::new(FOREIGN_WRITER, "another writer");
+        assert_eq!(with_extensions(lane, failed()).code, FOREIGN_WRITER);
+        assert_eq!(with_extensions(Exit::clean(), failed()).code, 1);
+        assert_eq!(with_extensions(Exit::clean(), Ok(())).code, CLEAN);
+    }
 
     // A replica's /readyz turns ready only in contact with a majority of
     // the booked voters, and is held through T_unready once established: a
@@ -3700,7 +3849,7 @@ mod tests {
     fn a_control_thread_that_ends_ends_the_process() {
         let stop = AtomicBool::new(false);
         let exit = thread::scope(|s| {
-            let mut control = Control(Vec::new());
+            let mut control = Control::new(&stop);
             let spin = || {
                 while !stop.load(Ordering::Acquire) {
                     thread::yield_now()
@@ -3713,7 +3862,7 @@ mod tests {
             control.spawn(s, "leader", leader).unwrap();
             control.spawn(s, "fence", || panic!("the decider")).unwrap();
             let exit = loop {
-                if let Some(exit) = control.stopped(None, &stop) {
+                if let Some(exit) = control.stopped(None) {
                     break exit;
                 }
                 thread::yield_now();
@@ -3731,13 +3880,13 @@ mod tests {
     fn a_control_thread_that_panics_with_an_exit_ends_the_process_with_it() {
         let stop = AtomicBool::new(false);
         let exit = thread::scope(|s| {
-            let mut control = Control(Vec::new());
+            let mut control = Control::new(&stop);
             let broken = || std::panic::panic_any(Exit::new(crate::exit::INVARIANT, "broken"));
             control.spawn(s, "donor", broken).unwrap();
             // The deadline only ends a stuck test.
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                if let Some(exit) = control.stopped(None, &stop) {
+                if let Some(exit) = control.stopped(None) {
                     break exit;
                 }
                 assert!(Instant::now() < deadline, "the thread runs on");
@@ -3792,7 +3941,7 @@ mod tests {
     fn a_control_thread_that_ends_on_the_lanes_stop_is_not_the_cause() {
         let stop = AtomicBool::new(false);
         thread::scope(|s| {
-            let mut control = Control(Vec::new());
+            let mut control = Control::new(&stop);
             let fence = || {
                 while !stop.load(Ordering::Acquire) {
                     thread::yield_now()
@@ -3802,11 +3951,11 @@ mod tests {
             stop.store(true, Ordering::Release);
             // The deadline only ends a stuck test.
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !control.0.iter().all(|(_, h)| h.is_finished()) {
+            while !control.threads.iter().all(|(_, h)| h.is_finished()) {
                 assert!(Instant::now() < deadline, "the thread runs on");
                 thread::yield_now();
             }
-            assert!(control.stopped(None, &stop).is_none());
+            assert!(control.stopped(None).is_none());
         });
     }
 
@@ -4368,6 +4517,7 @@ mod tests {
         );
         assert_eq!((src.fill, &src.constant[..]), (Fill::Constant, &b"src"[..]));
         assert_eq!((src.frame, src.rate), (Some((1920, 1080)), rate));
+        assert_eq!(src.formats, ["video/v210"]);
         assert_eq!(src.floor, Some(50_000_000));
         // The booked keys replace the declared offset and floor.
         let mut keys = resolved(&ported());
@@ -4555,6 +4705,7 @@ mod tests {
             fill: Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         assert_eq!(
@@ -4600,6 +4751,7 @@ mod tests {
             fill: Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         let def = |rate, w: i64| {
@@ -4821,6 +4973,51 @@ mod tests {
                 );
             }
             assert!(redundant_unbounded(&d, None, booked, declared).is_ok());
+        }
+    }
+
+    // A set whose compute leaves less than 2.25 ms of the hold would commit
+    // few ticks or none: it does not start, in lockstep and 2 + W alike. A
+    // singleton does. Audio of 20 ms blocks holds a tick 10 ms as 50/1 does.
+    #[test]
+    fn a_set_that_cannot_decide_its_ticks_is_refused() {
+        let video = json!({"geometry": {}});
+        let audio = json!({"geometry": {"channels": 2}});
+        for (output, rate, block, most) in [
+            (&video, (25, 1), 1, 7_750),
+            (&video, (50, 1), 1, 7_750),
+            (&video, (60_000, 1_001), 1, 6_433),
+            (&audio, (48_000, 1), 960, 7_750),
+            (&audio, (48_000, 1), 48, 7_750),
+        ] {
+            let d = json!({"components": [{"outputs": [output]}]});
+            for (over, witness) in [(0, false), (0, true), (1, false), (1, true)] {
+                let clock = ClockDomain {
+                    name: "d".into(),
+                    rate: Rate::new(rate.0, rate.1).unwrap(),
+                    block,
+                    depth: 1,
+                    compute: 0,
+                    compute_us: most + over,
+                    block_max: block,
+                };
+                let replica = start::Replica {
+                    witness,
+                    engines: if witness { 2 } else { 3 },
+                    slot: 0,
+                    config_hash: [0; 32],
+                    key: [0; 32],
+                    versions: Default::default(),
+                };
+                let e = redundant_hold(&d, Some(&replica), &clock).err();
+                assert_eq!(e.is_some(), over == 1, "{rate:?} {block} {over}");
+                if let Some(e) = e {
+                    assert_eq!(e.code, exit::REFUSED);
+                    let most = format!("computeUs is at most {most} there");
+                    assert!(e.message.ends_with(&most), "{}", e.message);
+                }
+                assert!(redundant_hold(&d, None, &clock).is_ok());
+            }
         }
     }
 

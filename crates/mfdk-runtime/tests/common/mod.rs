@@ -29,6 +29,7 @@ use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::schedule::Times;
+use mfdk_runtime::bounds::{Checks, Merge};
 use mfdk_runtime::nmos::{Ceiling, Connect};
 use mfdk_runtime::replica;
 use mfdk_runtime::replica::{
@@ -136,6 +137,10 @@ pub struct Set {
     pub is05: Vec<String>,
     /// The function serves IS-12, so its engines announce IS-12 writes.
     pub is12: bool,
+    /// The clock guard slot `k`'s descriptor declares, in ms, if any.
+    pub guard_ms: fn(u32) -> Option<u64>,
+    /// The merge of slot `k`'s outputs, which its start checks read.
+    pub merge: fn(u32) -> Merge,
 }
 
 impl Set {
@@ -195,6 +200,8 @@ impl Set {
             default_floor: Vec::new(),
             local: |_| TIMING,
             is12: false,
+            guard_ms: |_| None,
+            merge: |_| Merge::Sized,
         }
     }
 
@@ -284,11 +291,14 @@ impl Set {
         if self.is12 {
             descriptor["nmos"] = json!({"is04": true, "is05": false, "is12": true});
         }
+        if let Some(ms) = (self.guard_ms)(k) {
+            descriptor["clock"] = json!({ "guardMs": ms });
+        }
         // The observer keeps the floor the tests set, whatever the set
         // started with.
         let (timings, floor): (Observer, InputFloor) = match self.raise {
             None => (
-                Box::new(|_| Timings::new(Requirement::default(), 20 * MS, true, 1, 0)),
+                Box::new(|_| Timings::new(Requirement::default(), 20 * MS, false, 1, 0)),
                 Box::new(|_, _| Default::default()),
             ),
             Some(raise) => {
@@ -299,7 +309,9 @@ impl Set {
                 };
                 let spec = data_input();
                 let at = move |_, def: Option<&str>| input_floor(&spec, def, (rate(), 1), MS);
-                let observer = move |_| Timings::new(floor, 20 * MS, true, 1, raise);
+                // The hold of an audio domain: one of video, a tick less w,
+                // is none at the w here.
+                let observer = move |_| Timings::new(floor, 20 * MS, false, 1, raise);
                 (Box::new(observer), Box::new(at))
             }
         };
@@ -313,6 +325,9 @@ impl Set {
                     default_floor: self.default_floor.clone(),
                 })
             }),
+            checks: Checks {
+                merge: (self.merge)(k),
+            },
             ahead_ns: 0,
             followed: Vec::new(),
             ui: Some((
@@ -507,6 +522,7 @@ pub fn data_input() -> InputSpec {
         fill: mfdk_describe::describe::Fill::Repeat,
         constant: vec![],
         channels: 0,
+        formats: vec![],
         frame: None,
     }
 }

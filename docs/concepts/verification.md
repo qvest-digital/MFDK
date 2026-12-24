@@ -346,16 +346,22 @@ poll p --head passed tick end e--> clock after the head read - T(e)
 The leader enters the first timing from the floor, w from the table and
 g and M from the descriptor. It takes the requirements in the order of
 what they add to the lead, `w + 2g + M`, least first, and raises at once
-to every one the set's checks still allow on top of those taken. An
-engine whose requirement they do not allow cannot take part and is
-alarmed; the others' raises enter without it. A value is lowered only
+to every w, g and M the set's [compute and guard
+checks](runtime.md#compute-and-guard-checks) still allow on top of those
+taken. One they do not allow is cut short or refused and sets
+`mfdk_replica_raise_capped`; the engine runs on at the value in force
+and every other raise enters. A value is lowered only
 after the requirement stayed below it for 300 s, never below the
 floor, and M by at most the catch-up budget less one tick an entry,
 each step after its own 300 s ([Scheduler](scheduler.md)). While an
 engine voter is not heard, no lower w or M is entered: the lowering is
 due again after another 300 s
 ([Evidence](commit-and-withhold.md#evidence)). D is
-`min(10 ms, tau - w)` for video and 10 ms for audio. The lead cap is
+`min(10 ms, tau - w)` for video and data and 10 ms for audio. A tick
+first looked at past its hold is withheld, so for video and data w stays
+at or below `tau - 2.25 ms`, which leaves D at least 2.25 ms at any rate. An
+engine that requires a longer w gets that much, and
+`mfdk_replica_raise_capped` is 1 meanwhile. The lead cap is
 `max(50 ms, c + w + 2g + M + tau)` with `c = 4 ms`; the entry carries it
 in whole ticks, at least two. A `Timing` entry applies from its apply
 point once the voter holds it in time.

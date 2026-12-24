@@ -530,6 +530,7 @@ mod tests {
             fill: Fill::Black,
             constant: vec![],
             channels: 0,
+            formats: vec![],
             frame: None,
         }
     }

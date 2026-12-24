@@ -46,14 +46,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 use mfdk_mxl::flow::{lateness, ordered_merge};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
 use mfdk_replica::baseline::{PAGE, Splice};
-use mfdk_replica::contact::{Contact, Tick, Timing};
+use mfdk_replica::contact::{Contact, LEAST_WINDOW, Tick, Timing};
 use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
@@ -81,10 +82,10 @@ use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
-use mfdk_rt::lane::{Content, Fence, Held, InputSpec, continuous_rate};
+use mfdk_rt::lane::{Content, Fence, Held, InputSpec, POLL_NS, continuous_rate};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::Schedule;
-use mfdk_time::{IndexMath, Rate};
+use mfdk_time::{IndexMath, Rate, starting_window};
 use openraft::{EntryPayload, LogId, RaftLogReader, RaftMetrics, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -94,6 +95,7 @@ use tokio_rustls::rustls::crypto::ring;
 pub mod api;
 mod view;
 
+use crate::bounds::{self, Checks};
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::on_air::OnAir;
@@ -109,8 +111,6 @@ pub const REMEDY: (Duration, Duration) = (
 );
 const MS: u64 = 1_000_000;
 
-/// The contact window w a set starts with, before measurements raise it.
-pub const W_NS: u64 = 8 * MS;
 /// The clock guard g a descriptor declares by default.
 pub const G_NS: u64 = mfdk_describe::timing::GUARD_NS;
 /// How often the leader takes its turn, and the longest a turn waits on
@@ -120,17 +120,18 @@ const TURN: Duration = Duration::from_millis(100);
 /// of a set's merged outputs, in ns.
 const D_MAX: u64 = 10 * MS;
 pub(crate) const J_W: u64 = mfdk_describe::timing::WRITE_JITTER_NS;
-const SKEW: u64 = 40 * MS;
+pub(crate) const SKEW: u64 = 40 * MS;
 /// The ticks, the answers and the shadow units in flight between a lane's
 /// fence and its decider.
 const IN_FLIGHT: usize = 64;
 
-/// The timing a set starts with: w from the table, g from the descriptor,
-/// the margin `m`, at tick period `tau`. It is the first timing entry the
-/// leader enters, and what the contact core and the schedule hold before.
+/// The timing a set starts with: w from [`starting_window`], g from the
+/// descriptor, the margin `m`, at tick period `tau`. It is the first timing
+/// entry the leader enters, and what the contact core and the schedule hold
+/// before. `None` where the tick leaves less than [`LEAST_WINDOW`].
 pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing> {
-    let g = guard(descriptor);
-    timing_for(Requirement { w: W_NS, g, m }, tau, video)
+    let (w, g) = (starting_window(tau, !video), guard(descriptor));
+    timing_for(Requirement { w, g, m }, tau, video).filter(|t| t.w >= LEAST_WINDOW)
 }
 
 /// The margin input `spec` requires reading a committed flow of
@@ -358,6 +359,9 @@ pub struct Setup<'a> {
     /// The leader's observer of raises from the set's starting
     /// requirement and the configured raise allowance.
     pub timings: Observer,
+    /// The checks the set started with, which bound every raise of w and
+    /// g and hold this engine's readiness ([`Replica::start_check`]).
+    pub checks: Checks,
     /// The margin an input's committed flow requires, from the flow's
     /// definition where the entry carried one: the leader raises M to it
     /// and lowers M no further.
@@ -572,6 +576,7 @@ pub struct Replica {
     /// start, and for slot 0 the bootstrap marker absent. Only a first
     /// start waits for its followed inputs before it is ready.
     pub(crate) first_start: bool,
+    checks: Checks,
     /// Slot 0 awaiting the first start on a fresh store.
     pub starts: bool,
     /// The set's starting values: from its first read, else the
@@ -866,6 +871,7 @@ impl Replica {
         let mut contact = Contact::new(id, Role::Engine, timing);
         contact.set_process(store.process());
         contact.set_booked(target);
+        contact.declare_guard(guard(s.descriptor));
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
@@ -996,6 +1002,7 @@ impl Replica {
             restamps: 0,
             first_heard: BTreeMap::new(),
             observer: s.timings,
+            checks: s.checks,
             timings: None,
             floor: s.floor,
             raise_refused: raise_refused.clone(),
@@ -1031,6 +1038,7 @@ impl Replica {
             commands,
             seen: Mutex::default(),
             built,
+            checks: s.checks,
             first_start: fresh && !emptied,
             starts,
             marked,
@@ -1372,6 +1380,29 @@ impl Replica {
         });
     }
 
+    /// Judges this engine by the guard it declares or the one in force,
+    /// whichever is larger: how it fails and whether another engine commits
+    /// beside which that holds this one unready
+    /// ([`Contact::start_held_beside`]), `Some(None)` once it passed, for
+    /// good. `None` until its log holds every commit a majority it hears
+    /// reports, the timing in force with it: a pass is final. Its reports
+    /// carry the verdict.
+    pub fn start_check(&self, starting: &Timing) -> Option<Option<(bounds::Failed, bool)>> {
+        self.exchange.with(|c, now| {
+            let own = *c.own();
+            if own.start_check == Some(true) {
+                return Some(None);
+            }
+            if !c.majority_contact(now) || c.last_committed() < c.known_commit() {
+                return None;
+            }
+            let g = c.largest_from(now).g.max(own.required_g.unwrap_or(0));
+            let failed = self.checks.guard_fails(starting, g);
+            c.set_start_check(failed.is_none());
+            Some(failed.map(|f| (f, c.start_held_beside(now))))
+        })
+    }
+
     /// The step of `drain` now, taken ([`depart::drive`]).
     pub fn drain(&self, drain: &mut Drain) -> Step {
         depart::drive(drain, &self.raft, &self.exchange)
@@ -1673,6 +1704,7 @@ struct Form<M> {
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
     observer: Observer,
+    checks: Checks,
     /// The observer of raises from the set's starting timing, made once
     /// the log holds it.
     timings: Option<(Timing, Timings)>,
@@ -2080,13 +2112,13 @@ impl<M: Marker + Send + Sync> Form<M> {
     }
 
     /// Enters the timing the engines' requirements and the committed
-    /// input flows' floors raise to, up to the allowance: the latest
-    /// timing entered is the one raised from, so a raise not yet in force
-    /// is not entered again. The set's start checks are not run again
-    /// here; the allowance bounds the write lateness. A lowering due while
-    /// an engine voter is not heard is dropped ([`Contact::may_enter`]) and
-    /// is due again after the same wait. The write shares the
-    /// turn's [`TURN`], cut off at `deadline`.
+    /// input flows' floors raise to, up to the allowance and within the
+    /// checks the set started with ([`Checks`]): the latest timing entered
+    /// is the one raised from, so a raise not yet in force is not entered
+    /// again. A requirement refused by either counts as capped. A lowering
+    /// due while an engine voter is not heard is dropped
+    /// ([`Contact::may_enter`]) and is due again after the same wait. The
+    /// write shares the turn's [`TURN`], cut off at `deadline`.
     async fn raise(&mut self, deadline: tokio::time::Instant) {
         let now = tai_now();
         let (latest, floors, starting) = {
@@ -2104,7 +2136,8 @@ impl<M: Marker + Send + Sync> Form<M> {
             slot => &mut slot.insert((starting, (self.observer)(starting.into()))).1,
         };
         let required = self.exchange.with(|c, now| c.requirements(now));
-        let seen = timings.observe(latest, &required, floors, |_| true, now);
+        let fits = |to: &Timing| latest.is_none_or(|from| self.checks.allow(&starting, &from, to));
+        let seen = timings.observe(latest, &required, floors, fits, now);
         if seen.capped != self.raise_capped.swap(seen.capped, Ordering::Relaxed) && seen.capped {
             self.raise_refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -2281,6 +2314,9 @@ pub struct ContactFence {
     late: Arc<AtomicU64>,
     /// Where the lane's scheduler hands over the clock steps it detects.
     clock: Arc<ClockSteps>,
+    /// The thread to wake with each tick handed over, once
+    /// [`Decider::wait`] ran on it.
+    decider: Arc<OnceLock<Thread>>,
 }
 
 /// The decider's answer on a tick.
@@ -2303,6 +2339,8 @@ enum Answer {
 /// output, and answers each committed once [`withhold::step`] commits
 /// every output of it, withheld once it withholds any.
 pub struct Decider {
+    /// [`ContactFence::decider`].
+    thread: Arc<OnceLock<Thread>>,
     exchange: Arc<Exchange>,
     commands: Live,
     /// Where each output may switch keys.
@@ -2385,6 +2423,7 @@ pub fn fence(
     let view = Arc::new(HaltView::default());
     let g = replica.exchange.with(|c, now| c.timing(now).g);
     let clock = Arc::new(ClockSteps::new(g));
+    let thread = Arc::new(OnceLock::new());
     let hashed = (0..splices.len()).map(|o| shadow.hashes(o)).collect();
     let (rate, unrecorded) = (shadow.rate(), Arc::new(AtomicU64::new(0)));
     let fence = ContactFence {
@@ -2400,8 +2439,10 @@ pub fn fence(
         skip: None,
         late: replica.committed_late.clone(),
         clock: clock.clone(),
+        decider: thread.clone(),
     };
     let decider = Decider {
+        thread,
         exchange: replica.exchange.clone(),
         commands: replica.commands.clone(),
         decided: vec![None; splices.len()],
@@ -2472,6 +2513,9 @@ impl Fence for ContactFence {
         let pushed = self.asks.push((*held, skipped)).is_ok();
         if pushed {
             self.asked = Some(held.tick);
+            if let Some(decider) = self.decider.get() {
+                decider.unpark();
+            }
         }
         pushed
     }
@@ -2525,6 +2569,14 @@ impl Decider {
     /// Takes the IS-05 command of each output, in the lane's order.
     pub fn senders(&mut self, commands: Vec<String>) {
         self.senders = commands;
+    }
+
+    /// Waits on the calling thread, which takes the turns, until the fence
+    /// hands over a tick, [`POLL_NS`] at most: a tick waiting for contact
+    /// or evidence is stepped again then.
+    pub fn wait(&self) {
+        self.thread.get_or_init(thread::current);
+        thread::park_timeout(Duration::from_nanos(POLL_NS));
     }
 
     /// The branch of the withhold step last logged for `output`.
@@ -3065,6 +3117,7 @@ mod tests {
             fill: mfdk_describe::describe::Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         let floor =
@@ -3162,6 +3215,7 @@ mod tests {
             fill: mfdk_describe::describe::Fill::Repeat,
             constant: vec![],
             channels: 1,
+            formats: vec![],
             frame: None,
         };
         let mut observed = Observed::default();
@@ -3516,6 +3570,23 @@ mod tests {
         assert_eq!(floor(&none, 0, 16 * MS, true).unwrap().d, 8 * MS);
     }
 
+    // At 120 a second 8 ms leave a video tick a third of a millisecond: the
+    // set starts at the longest w that leaves the least hold instead. A tick
+    // that leaves less than any engine requires has no timing. Audio holds
+    // a tick 10 ms at any w.
+    #[test]
+    fn a_short_video_tick_starts_at_a_shorter_window() {
+        let at = |tau, video| {
+            let t = floor(&json!({"components": [{}]}), 0, tau, video)?;
+            Some((t.w, t.d))
+        };
+        assert_eq!(at(8_333_333, true), Some((6_083_333, 2_250_000)));
+        assert_eq!(at(10_250_000, true), Some((8 * MS, 2_250_000)));
+        assert_eq!(at(8_250_000, true), Some((6 * MS, 2_250_000)));
+        assert_eq!(at(8_249_999, true), None);
+        assert_eq!(at(MS, false), Some((8 * MS, 10 * MS)));
+    }
+
     /// A marker another start creates, carrying `0`, between this start's
     /// read and its create.
     struct Raced(Starting, Memory);
@@ -3697,6 +3768,7 @@ mod tests {
         let late = Arc::new(AtomicU64::new(0));
         let (_skip, skips) = ring(IN_FLIGHT);
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,
@@ -3736,6 +3808,46 @@ mod tests {
         assert_eq!(late.load(Ordering::Relaxed), 1);
     }
 
+    // A tick handed over wakes the thread that decides: waiting out its
+    // look every 500 us instead, it takes that off the tick's hold.
+    #[test]
+    fn a_tick_handed_over_wakes_the_decider() {
+        let mut fence = ContactFence {
+            decider: Arc::new(OnceLock::from(thread::current())),
+            asks: ring(1).0,
+            answers: ring(1).1,
+            ahead: None,
+            asked: None,
+            shadowed: None,
+            shadow: Shadow::new(Vec::new(), 0, Rate::new(50, 1).unwrap()),
+            units: ring(1).0,
+            unrecorded: Arc::default(),
+            skips: ring(1).1,
+            skip: None,
+            late: Arc::default(),
+            clock: Arc::new(ClockSteps::new(0)),
+        };
+        let times = mfdk_rt::schedule::Times {
+            start: 0,
+            end: 0,
+            due: 0,
+            earliest: 0,
+            bound: 0,
+            withhold: 0,
+        };
+        assert!(fence.ask(&Held {
+            tick: 1,
+            times,
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+            suspect: 0,
+        }));
+        let asked = std::time::Instant::now();
+        thread::park_timeout(Duration::from_secs(10));
+        assert!(asked.elapsed() < Duration::from_secs(5), "it slept on");
+    }
+
     // The fence hands each tick to the decider once, in tick order: one
     // handed over ahead is not handed over again when the lane asks to
     // decide it, and one the full ring refused is handed over at the
@@ -3746,6 +3858,7 @@ mod tests {
         let (_answer, answers) = ring(IN_FLIGHT);
         let (_skip, skips) = ring(IN_FLIGHT);
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,
@@ -3817,6 +3930,7 @@ mod tests {
         let (_skip, skips) = ring(IN_FLIGHT);
         let data = Hashed::Data { max_bytes: 8 };
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,
@@ -4067,6 +4181,7 @@ mod tests {
         let (ask, mut asks) = ring(IN_FLIGHT);
         let (_answer, answers) = ring(IN_FLIGHT);
         let mut fence = ContactFence {
+            decider: Arc::default(),
             asks: ask,
             answers,
             ahead: None,

@@ -78,6 +78,7 @@ Each check refuses the start with exit 78 and names its cause:
 | the domain | not one domain, or its execution is not the entry point's |
 | `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1 |
 | `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by an integer check, so nothing rounds |
+| `compute_exceeds_hold` | n and 2w at depth 1: C(B) leaves less than 2.25 ms of the [hold](#compute-and-guard-checks) the set starts with, so its ticks would be withheld as late. Names the largest `computeUs` that fits: 7750 at 25 and 50 a second and for audio blocks of 10 ms and up, 6433 at 59.94 |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
 | libmxl-monitoring | the engine serves [IS-12](nmos.md#status-monitors) and the library does not load, or lacks a function or the snapshot layout MFDK is built for |
 | the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
@@ -247,7 +248,7 @@ committed flow, so its lane is built only once that flow is committed:
 start: the leader and the arrival observer run (a singleton: its log
        of one); no lane, no output
   -> every followed input has a committed flow whose definition passes
-     the frame cap, the followed geometry and `accept`?
+     the input's caps, the followed geometry and `accept`?
      no:  wait; a signal ends the process, exit 0
      yes: P = the apply point of the entry that gave the last of them
   -> build the lane, each followed geometry from its input's definition
@@ -261,7 +262,7 @@ flow's latest stamp, `W_arm`, 1 s, or a restamp's doubled lead, and
 only once an entry of its term has committed. So one input's flows
 apply in the order of the log, after the building flow, and every
 replica has built by P. While no build is recorded it enters one that
-the frame cap, the followed geometry or `accept` refuses without its
+the input's caps, the followed geometry or `accept` refuses without its
 definition, so the build waits for a flow that passes. Until the
 recorded build applies, while no engine has processed a tick to
 estimate from, it stamps from its clock. Once built it stamps them
@@ -305,8 +306,8 @@ read here and passing but not entered, as when the leader cannot read
 it; `/delivering` reports each output `pending`; and
 `mfdk_replica_start_held{reason="inputs_pending"}` is 1. A refused flow
 is logged once as `input.refused`. One the reader refuses on open is
-among them, above the frame cap or at another rate, its reason the value
-found and the one expected. An input's `state` in `/status` and in
+among them, outside the input's caps or at another rate, its reason the
+value found and the one expected. An input's `state` in `/status` and in
 `mfdk_input_state` is `refused` for a refused flow and `filled` for an
 absent one. The lifecycle reads `held`. A held process has started:
 `/startupz` answers 200, and `/livez` follows the supervisor's
@@ -334,6 +335,73 @@ Once the build is recorded the start stays held, for `lane_building`,
 until every output has written its first tick: `startHold` names the
 reason and, after the MXL domain failed the build, its error, and
 `mfdk_replica_start_held{reason="lane_building"}` is 1.
+
+### Compute and guard checks
+
+An engine reports the contact window w its measurements require and the
+clock guard g its descriptor declares. The leader raises neither past
+the value at which a check the set started with fails:
+
+| check | fails when | the leader enters |
+|---|---|---|
+| hold | a video, data or event domain: w leaves less of a tick than the least hold, 2.25 ms | w up to there |
+| compute | a video, data or event domain: w leaves less of a tick than the compute declared, at the configured block, plus the least hold | w up to there, never below the starting w |
+| guard, `guard_tolerance` | an output merged in order: `2g + 0.2 ms` reaches the merge's tolerance, 20 ms for audio, half the skew budget at the starting timing for an L2 output | no raise of g |
+
+At depth 1 a tick computes within its hold and is decided in what the
+compute leaves of it, so w leaves the sum of the two. Above depth 1 the
+compute has a tick of its own before the hold, but the lane blocks on a
+tick until it is decided: the one behind a tick held to its last instant
+starts so late that it computes within its hold too.
+
+A guard check that the starting timing itself fails is none the set
+started with, and counts for nobody. Where the starting w already leaves
+less than the compute check asks, w does not rise at all. At depth 1 a
+set does not start there: `mfdk check` and the start refuse it as
+[`compute_exceeds_hold`](#start-checks). Above depth 1 `mfdk check`
+refuses a compute that does not fit beside a window of 8 ms. The leader
+goes by its own compute and outputs. Where they fail at the values in
+force already, it still enters what the others require up to those
+values. A value refused or cut short sets `mfdk_replica_raise_capped` to
+1; the engine that requires it runs on at the value in force, which is
+then not lowered, and still gets the margin it requires.
+
+An engine that starts judges the guard check by the guard it declares or
+the one in force, whichever is larger. It judges once its log holds what
+the others committed, and reports the verdict to them. It votes, computes
+and commits whatever the verdict; a failed check only keeps it from
+ready:
+
+```text
+passes                     -> ready, for good in this start
+fails                      -> unready while another engine commits
+                              that reports no failure
+no such engine for 5 s     -> ready, for good in this start
+```
+
+Another engine counts while it is heard, does not depart, commits under
+the key in force and has its clock verified; one that still [replays its
+log](reducer.md#replaying-the-log-at-a-start) commits nothing and does
+not count. A roll to a revision that declares a guard past the check so
+stops at the first engine it replaces, which commits on. A set whose
+every engine fails, as after all were replaced at once, is ready after
+those 5 s: it is never locked out by its own check. A guard in force
+below the one declared makes no replica commit other content.
+
+The compute is judged at the start against the starting w alone: whether
+it fits the w in force follows what the engines measure, so a noisy host
+could stop a roll.
+
+While the check alone keeps the engine from ready, `/status` gives
+`readyHold`, the check, the value required and the largest allowed,
+`mfdk_replica_start_held{reason="start_bound"}` is 1, and
+`replica.start_held` is logged once. The engine also reports itself
+unready to its peers, so the leader hands the output to no key of an
+engine the check holds while the key in force is still computed. Its
+departure, the others' departures and the leadership read contact, not
+readiness. To Kubernetes it is an unready pod: the PodDisruptionBudget
+admits no eviction of a ready engine that its `minAvailable` needs, and
+the readiness expression counts it as missing from `ready-min`.
 
 ### Which input definition the build uses
 
@@ -420,36 +488,41 @@ tick thread: fence --wait-free ring--> fence thread
                                        recorded as processed
 ```
 
-The set's timing starts at w 8 ms, the descriptor's clock guard g, 6 ms
-by default, and the starting margin M, with D taken from the tick
-period. At the set's first start slot 0 reads every input's flow
-first, waiting up to 120 s for one not there yet, its start held
-`inputs_pending` meanwhile: M is the largest floor of the inputs
-([Margin floor](verification.md#margin-floor)), a followed input still
-absent then taking none and any other absent input its configured or
-default floor. Slot 0 creates the bootstrap marker carrying that
+The set's timing starts at a contact window w of 8 ms, the descriptor's
+clock guard g, 6 ms by default, and the starting margin M, with D taken
+from the tick period. A video or data tick below 10.25 ms starts at a w
+of `tau - 2.25 ms`, which leaves D its least 2.25 ms: 6.08 ms at 120 a
+second. Every engine computes it from the configured rate and block
+alone. One of a tick below 8.25 ms is refused, as it leaves less than
+the 6 ms of w any engine requires. An engine requires those 6 ms plus
+the round trip and its jitter, so at 120 a second, where w can rise no
+further, `MfdkMarginCeiling` is normally on. At the set's first start slot 0 reads
+every input's flow first, waiting up to 120 s for one not there yet, its
+start held `inputs_pending` meanwhile: M is the largest floor of the
+inputs ([Margin floor](verification.md#margin-floor)), a followed input
+still absent then taking none and any other absent input its configured
+or default floor. Slot 0 creates the bootstrap marker carrying that
 timing, enters it as the first timing entry and adds no learner before
-it is in the log. Every start takes the starting timing from the
-log, and waits for it, before its schedule and member flows exist: its
-member flows publish W and E from it, its lane starts at the margin in
-force, and the leader's raises and lowerings are bounded by it. Its
-log stopping meanwhile, for a refused write or by the restart rules,
-ends the start with the log's exit. A `Restart` enters the marker's
-timing again: none forms while the marker is unread or carries none.
-Where the marker is absent, as it always is outside a cluster, where
-no marker outlives the process, the leader reads the inputs as a
-first start does, without waiting for a flow, creates the marker
-carrying what they gave and enters that, under the cause
-`first_start`, for which no timestamp is exported and no alert fires.
-A restamp enters the starting timing its `Restart` entered, whichever
-leader restamps it. Slot 0 restarted before its first turn enters the
-marker's timing as the first timing entry, and none while the marker
-is unread.
-An engine that could not read the marker at its start reads it again
-2 s after each read; a read the API does not answer ends at the 10 s
-request timeout, so reads are up to 12 s apart. A tick's hold is D and
-its window w. A [margin change](verification.md#margin-floor) moves
-the lane's read time from the tick where the change takes effect.
+it is in the log. Every start takes the starting timing from the log,
+and waits for it, before its schedule and member flows exist: its member
+flows publish W and E from it, its lane starts at the margin in force,
+and the leader's raises and lowerings are bounded by it. Its log
+stopping meanwhile, for a refused write or by the restart rules, ends
+the start with the log's exit. A `Restart` enters the marker's timing
+again: none forms while the marker is unread or carries none. Where the
+marker is absent, as it always is outside a cluster, where no marker
+outlives the process, the leader reads the inputs as a first start does,
+without waiting for a flow, creates the marker carrying what they gave
+and enters that, under the cause `first_start`, for which no timestamp
+is exported and no alert fires. A restamp enters the starting timing its
+`Restart` entered, whichever leader restamps it. Slot 0 restarted before
+its first turn enters the marker's timing as the first timing entry, and
+none while the marker is unread. An engine that could not read the
+marker at its start reads it again 2 s after each read; a read the API
+does not answer ends at the 10 s request timeout, so reads are up to 12
+s apart. A tick's hold is D and its window w. A [margin
+change](verification.md#margin-floor) moves the lane's read time from
+the tick where the change takes effect.
 
 The fence on the tick thread hands each tick to the fence thread and
 takes its answer, over two wait-free rings, so it neither allocates nor
@@ -594,7 +667,7 @@ roles](../reference/http-api.md#identity-and-roles) for exceptions.
 | `replica`, two | SCHED_OTHER: n and 2w, the log, its peer channels and the leader's turn |
 | `contact` | SCHED_OTHER: n and 2w, the contact exchange's reports; its FIFO class is not set in this version |
 | `contact-io` | SCHED_OTHER: n and 2w, the reports over TLS |
-| `fence` | SCHED_OTHER: n and 2w, the fence's decisions, every 500 us |
+| `fence` | SCHED_OTHER: n and 2w, the fence's decisions, as the lane hands a tick over and every 500 us |
 | `leader` | SCHED_OTHER: n and 2w, the leader's namings and decisions, every 100 ms |
 | `secrets` | SCHED_OTHER: with a declared secret, its reload every 10 s |
 
@@ -653,6 +726,8 @@ While waiting for inputs, a [held start](#the-lane) can become ready
 after 120 s on first start or immediately on restart. A replica still
 needs majority contact. Check `startHold` in `/status` and each output
 in `/delivering`. A ready process can still show `pending`.
+A replica that starts beside others can also be kept from ready by a
+[guard check](#compute-and-guard-checks), named in `readyHold`.
 
 Once the lane runs, the process is ready while the tick after its newest written one has not
 passed its last instant, past which the lane writes its fill, and under

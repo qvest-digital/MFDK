@@ -70,6 +70,7 @@ fn replay_processes_the_same_committed_fills_as_the_live_lane() {
         fill: Fill::Constant,
         constant: vec![99; 8],
         channels: 0,
+        formats: vec![],
         frame: None,
     };
     let sound = InputSpec {

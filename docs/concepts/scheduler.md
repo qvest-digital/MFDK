@@ -49,8 +49,9 @@ within it: a replica's leader raises w first, then M, and a singleton's
 margin rises at most Y past its floor. The rest is refused and counted
 in `mfdk_replica_raise_refused_total{field="margin_ceiling"}`;
 `mfdk_replica_raise_capped` is 1 while the requirement exceeds the
-allowance. The set runs on at the values in force, and an input that
-arrives later than they allow fills. The tags are not compared when a
+allowance or fails a [compute or guard
+check](runtime.md#compute-and-guard-checks). The set runs on at the
+values in force, and an input that arrives later than they allow fills. The tags are not compared when a
 writer finds its flow exists.
 
 ## Writing ahead
@@ -75,7 +76,7 @@ H - max(2 tau, 12 ms) - D - catch-up - x - 50 ms,   at least 0
 ```
 
 of a reference reader at the domain's tick period tau: D = `min(10 ms,
-tau - w)` for video and 10 ms for audio, with the table's w of 8 ms, x = `2g + J_w` with the clock
+tau - w)` for video and 10 ms for audio, with the [starting w](runtime.md#replicas), x = `2g + J_w` with the clock
 guard g and the writer jitter J_w of 0.2 ms, and the catch-up budget.
 At 50p on libmxl's 200 ms ring (H = 180 ms) that is 47.8 ms with a
 6 ms guard, and 105.8 ms for audio at 1 ms blocks. H comes from the ring the writer created or opened the flow

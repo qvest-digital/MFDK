@@ -29,6 +29,7 @@ use mfdk_replica::timeline::Slot;
 use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
+use mfdk_runtime::bounds::{Failed, Merge};
 use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{INVARIANT, REFUSED, UNREACHABLE};
 use mfdk_runtime::replica::Replica;
@@ -351,10 +352,18 @@ fn refused(r: &Replica) -> mfdk_runtime::exit::Exit {
 fn replaced(set: &Set, hash: [u8; 32]) -> Vec<Replica> {
     let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
+    let fresh = replace(set, &mut replicas, hash);
+    replicas.push(fresh);
+    replicas
+}
+
+/// Stops slot 2, the last of `replicas`, and starts a fresh incarnation of
+/// config hash `hash` on its emptied store.
+fn replace(set: &Set, replicas: &mut Vec<Replica>, hash: [u8; 32]) -> Replica {
     replicas.pop().unwrap().stop();
     std::fs::remove_dir_all(set.path("2")).unwrap();
     let deadline = Instant::now() + STUCK;
-    let fresh = loop {
+    loop {
         match set.engine(2, hash) {
             Ok(r) => break r,
             // The stopped engine's listeners close behind it.
@@ -363,9 +372,7 @@ fn replaced(set: &Set, hash: [u8; 32]) -> Vec<Replica> {
             }
             Err(e) => panic!("{}", e.message),
         }
-    };
-    replicas.push(fresh);
-    replicas
+    }
 }
 
 // A roll that changes a `breaking` value restarts each engine under
@@ -1819,6 +1826,242 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
     let leader = &replicas[leader(&replicas)];
     assert!(leader.raise_capped.load(Ordering::Relaxed));
     assert_eq!(leader.raise_refused.load(Ordering::Relaxed), 1);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+/// A replica's start check: `None` until judged, `Some(None)` once passed.
+type Judged = Option<Option<(Failed, bool)>>;
+
+/// Commits ticks on `lanes` until `done`, each replica judging its start
+/// check as its supervisor does.
+fn judged(
+    (replicas, lanes): (&[Replica], &mut [Lane]),
+    start: &mfdk_replica::contact::Timing,
+    done: impl Fn(&[Judged]) -> bool,
+) -> Vec<Judged> {
+    let deadline = Instant::now() + STUCK;
+    for tick in 1000.. {
+        decide(lanes, tick, [0; 3]);
+        let checks: Vec<_> = replicas.iter().map(|r| r.start_check(start)).collect();
+        if done(&checks) {
+            return checks;
+        }
+        assert!(Instant::now() < deadline, "{checks:?}");
+    }
+    unreachable!()
+}
+
+// The set starts at a guard of 1 s and a merge tolerance of 4.01 s. Slot
+// 2 declares a guard of 2.1 s, whose bound is 4.2 s: beside the others,
+// which commit, it is held unready while it commits too, and the leader
+// enters no raise for it.
+#[test]
+fn an_engine_past_a_start_check_commits_unready_beside_the_others() {
+    let mut set = Set::new(3, false);
+    set.guard_ms = |k| (k == 2).then_some(2100);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    // A tick a loaded host has every engine withhold withdraws them all: only
+    // a leader's baseline lets them commit again.
+    leading(&replicas, || {
+        all_commit(&mut lanes, 0);
+        let checks = judged((&replicas, &mut lanes), &set.starting, |checks| {
+            matches!(checks, [Some(None), Some(None), Some(Some((_, true)))])
+        });
+        let (failed, _) = checks[2].flatten().unwrap();
+        assert_eq!(failed.required_ns, 4_200_200_000);
+        all_commit(&mut lanes, 100_000);
+    });
+    let leader = &replicas[leader(&replicas)];
+    let deadline = Instant::now() + STUCK;
+    while !leader.raise_capped.load(Ordering::Relaxed) {
+        assert!(Instant::now() < deadline, "the leader never refused it");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let guards: Vec<u64> = timings(&log(leader)).iter().map(|t| t.g).collect();
+    assert_eq!(guards, [set.starting.g]);
+    drop(lanes);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+/// Slot 2's output is merged in order, the others' by first arrival.
+fn last_in_order(k: u32) -> Merge {
+    if k < 2 {
+        Merge::FirstArrival
+    } else {
+        Merge::Sized
+    }
+}
+
+/// Waits until the newest timing entry of every log satisfies `at`.
+fn in_force(replicas: &[Replica], at: impl Fn(&mfdk_replica::contact::Timing) -> bool) {
+    let deadline = Instant::now() + STUCK;
+    while !replicas
+        .iter()
+        .all(|r| timings(&log(r)).last().is_some_and(&at))
+    {
+        assert!(Instant::now() < deadline, "leader {}", leader(replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Engines whose outputs merge by first arrival raised g to 2.1 s. A new
+// engine with an output merged in order fails at that g, the one in
+// force. The others pass by their own outputs, so it is held beside them.
+// Made the leader, it still enters the margin another engine requires.
+#[test]
+fn an_engine_that_fails_at_the_timing_in_force_is_held_and_leads_the_others() {
+    let mut set = Set::new(3, false);
+    set.raise = Some(50 * MS);
+    set.guard_ms = |k| (k < 2).then_some(2100);
+    set.merge = last_in_order;
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    // The new one leads no raise past its own checks.
+    in_force(&replicas, |t| t.g == 2100 * MS);
+    let mut lanes = fences(&replicas);
+    // An engine that learned the raise past its deadline follows it once a
+    // leader decided it.
+    let checks = leading(&replicas, || {
+        let g = |r: &Replica| r.exchange.with(|c, now| c.timing(now).g);
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while replicas.iter().any(|r| g(r) != 2100 * MS) {
+            assert!(Instant::now() < deadline, "{}", states(&replicas));
+            decide(&mut lanes, tick, [0; 3]);
+            tick += 1;
+        }
+        all_commit(&mut lanes, tick);
+        judged((&replicas, &mut lanes), &set.starting, |checks| {
+            matches!(checks, [Some(None), Some(None), Some(Some((_, true)))])
+        })
+    });
+    assert_eq!(checks[2].flatten().unwrap().0.required_ns, 4_200_200_000);
+    drop(lanes);
+    for r in &replicas[..2] {
+        r.raft.runtime_config().elect(false);
+        r.raft.runtime_config().tick(false);
+    }
+    let deadline = Instant::now() + STUCK;
+    while leader(&replicas) != 2 {
+        assert!(Instant::now() < deadline, "{}", states(&replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    replicas[0].exchange.with(|c, now| {
+        for _ in 0..mfdk_time::window::MEASURED {
+            c.record_arrival(0, 29_500_000, now);
+        }
+    });
+    in_force(&replicas, |t| (t.g, t.m) == (2100 * MS, 32 * MS));
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Two engines whose outputs merge by first arrival raise g to 2.1 s. The
+// third, whose output is merged in order, passed before: that verdict
+// stands. Started again on an empty store it judges nothing until its log
+// holds the raise, and then fails at it.
+#[test]
+fn a_start_check_waits_for_the_log_and_a_pass_stands() {
+    let mut set = Set::new(3, false);
+    set.merge = last_in_order;
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    judged((&replicas, &mut lanes), &set.starting, |checks| {
+        checks.iter().all(|c| matches!(c, Some(None)))
+    });
+    drop(lanes);
+    for r in &replicas[..2] {
+        r.exchange.with(|c, _| c.declare_guard(2100 * MS));
+    }
+    in_force(&replicas, |t| t.g == 2100 * MS);
+    assert!(matches!(replicas[2].start_check(&set.starting), Some(None)));
+    let fresh = replace(&set, &mut replicas, [7; 32]);
+    let deadline = Instant::now() + STUCK;
+    let failed = loop {
+        match fresh.start_check(&set.starting) {
+            None => assert!(Instant::now() < deadline, "never judged"),
+            Some(check) => break check.expect("it passed on a log it had not read").0,
+        }
+    };
+    assert_eq!(failed.required_ns, 4_200_200_000);
+    replicas.push(fresh);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Two engines raise g to 2.1 s while the third is stopped: they hold the raise
+// in time, the third starts again, learns it past its deadline and holds it
+// unresolved. Until a leader decides the raise, the third follows the timing
+// before it. The two are kept from the lead, and the third decides, itself
+// withdrawn and with the raise unresolved: every engine then commits again, on
+// one timing.
+#[test]
+fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
+    let mut set = Set::new(3, false);
+    set.raise = Some(50 * MS);
+    // No merge has a tolerance that g could pass.
+    set.merge = |_| Merge::FirstArrival;
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    replicas.pop().unwrap().stop();
+    replicas[0].exchange.with(|c, _| c.declare_guard(2100 * MS));
+    let raised = |replicas: &[Replica]| {
+        let g = |r: &Replica| r.exchange.with(|c, now| c.timing(now).g);
+        replicas.iter().all(|r| g(r) == 2100 * MS)
+    };
+    let deadline = Instant::now() + STUCK;
+    while !raised(&replicas) {
+        assert!(Instant::now() < deadline, "{}", states(&replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    replicas.push(again(&set, 2));
+    formed(&replicas, &set.ids());
+    let behind = || {
+        let unresolved = || {
+            replicas[2]
+                .exchange
+                .with(|c, _| c.unresolved_here().count())
+        };
+        let deadline = Instant::now() + STUCK;
+        while unresolved() == 0 {
+            assert!(Instant::now() < deadline, "{}", states(&replicas));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    behind();
+    for k in [0, 1] {
+        replicas[k].raft.runtime_config().elect(false);
+    }
+    replicas[0].raft.runtime_config().tick(false);
+    let deadline = Instant::now() + STUCK;
+    while leader(&replicas) != 2 {
+        assert!(Instant::now() < deadline, "{}", states(&replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut lanes = fences(&replicas);
+    decide(&mut lanes, 0, [0; 3]);
+    assert!(replicas[2].exchange.with(|c, _| c.withdrawn().is_some()));
+    behind();
+    leading(&replicas, || {
+        let mut tick = 1;
+        let deadline = Instant::now() + STUCK;
+        while !raised(&replicas) {
+            assert!(Instant::now() < deadline, "{}", states(&replicas));
+            decide(&mut lanes, tick, [0; 3]);
+            tick += 1;
+        }
+        all_commit(&mut lanes, tick);
+    });
+    drop(lanes);
     for r in replicas {
         r.stop();
     }
@@ -5127,6 +5370,32 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
             );
         }
     });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Without an API to read, an engine classes its departure unknown and
+// waits at the gate. Once the others report theirs, the set stops and it
+// leaves; the gate would hold it for 120 s.
+#[test]
+fn an_unknown_departure_leaves_the_gate_once_the_others_depart() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let r = &replicas[2];
+    let mut drain = r.depart(|_| None, r.departure);
+    assert_eq!(r.drain(&mut drain), Step::Wait { gated: true });
+    for other in &replicas[..2] {
+        other
+            .exchange
+            .with(|c, _| c.depart(Some(mfdk_replica::depart::Class::Unknown), true));
+    }
+    let deadline = Instant::now() + STUCK;
+    while r.drain(&mut drain) != Step::Leave(None) {
+        assert!(Instant::now() < deadline, "it waits at the gate");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for r in replicas {
         r.stop();
     }

@@ -418,8 +418,10 @@ names the input `refused` with both rates. The flow definition and the NMOS
 Flow name the frame rate, 25/1 or 30000/1001, as `grain_rate`. libmxl does
 not say which field a grain is, so a function sees fields, not frames.
 
-A video input with a static frame cap is not opened on a flow
-whose width or height is above it, and a followed geometry does not
+An input opens only a flow its caps take, the ones its NMOS receiver
+announces: one of the media types, the channel count, and a width and
+height within a static frame cap. Any other flow is refused as
+`media_type`, `channel_count`, `frame_width` or `frame_height`, and a followed geometry does not
 resolve from such a flow, so a following output's ring, sized at the
 cap, always holds the followed frame. A frame cap on an input that is
 not video is refused when the lane is built.

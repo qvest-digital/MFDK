@@ -3795,6 +3795,71 @@ fn a_replaying_engine_neither_commits_nor_applied_a_command() {
     assert_eq!(read(&cs[0], now), (true, [true; 2], [Applied; 2]));
 }
 
+// A failed start check holds an engine beside one that commits and reports
+// no failure of its own.
+#[test]
+fn a_start_check_holds_beside_what_the_other_engine_reports_of_itself() {
+    for (peer, held) in [(Some(true), true), (None, true), (Some(false), false)] {
+        let mut cs = mesh(2);
+        super::departures::built(&mut cs);
+        cs[0].set_start_check(false);
+        if let Some(passes) = peer {
+            cs[1].set_start_check(passes);
+        }
+        let end = START + 10 * PERIOD;
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        assert_eq!(cs[0].start_held_beside(end), held, "{peer:?}");
+    }
+}
+
+// An engine that fails its start check stays held through its own replay
+// of the log, and the replay hides its failure from no peer. A peer that
+// replays commits nothing, so it holds no other, and is not taken for one
+// that failed: it holds again once it processed a tick.
+#[test]
+fn a_replay_at_the_start_and_a_failed_start_check_stay_apart() {
+    let mut cs = mesh(2);
+    super::departures::built(&mut cs);
+    cs[0].set_start_check(false);
+    let mut from = START;
+    let mut run = |cs: &mut Vec<Contact>| {
+        let end = from + 10 * PERIOD;
+        skewed(cs, &[0, 0], from, end, 100_000);
+        from = end + PERIOD;
+        let failed = |c: &Contact| c.peers[0].last.as_ref().unwrap().own.start_check;
+        assert_eq!((failed(&cs[1]), failed(&cs[0])), (Some(false), None));
+        (cs[0].start_held_beside(end), cs[1].peer_produces(end))
+    };
+    cs[0].replaying(START);
+    assert_eq!(run(&mut cs), (true, false));
+    cs[1].replaying(START);
+    assert_eq!(run(&mut cs), (false, false));
+    cs[1].set_processed(Some(START), None);
+    assert_eq!(run(&mut cs), (true, false));
+    cs[0].set_processed(Some(START), None);
+    assert_eq!(run(&mut cs), (true, true));
+}
+
+// An engine whose clock lies outside g withholds every tick: it holds no
+// other engine unready.
+#[test]
+fn an_unverified_clock_holds_no_start_check() {
+    let mut cs = mesh(3);
+    super::departures::built(&mut cs);
+    let off = (T.g + MS) as i64;
+    let end = START + 10 * PERIOD;
+    skewed(&mut cs, &[0, 0, 0], START, end, 100_000);
+    cs[0].set_start_check(false);
+    assert!(cs[0].start_held_beside(end));
+    let local = |t: u64| t.checked_add_signed(off).unwrap();
+    cs[1].clock_step(local(end));
+    cs[2].depart(Some(crate::depart::Class::Eviction), false);
+    let to = end + 200 * PERIOD;
+    skewed(&mut cs, &[0, off, 0], end, to, 100_000);
+    assert!(!cs[1].clock_verified(local(to)));
+    assert!(cs[0].peer_produces(to) && !cs[0].start_held_beside(to));
+}
+
 mod evidence;
 mod late_change;
 mod listed;

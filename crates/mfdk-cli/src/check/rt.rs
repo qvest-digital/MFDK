@@ -15,7 +15,7 @@
 use std::ops::RangeInclusive;
 
 use mfdk_describe::declare::Rational;
-use mfdk_describe::descriptor::{Admission, compute_at, within_half_tick};
+use mfdk_describe::descriptor::{Admission, compute_at, hold_refusal, within_half_tick};
 use mfdk_describe::timing::{DEFAULT_HISTORY_NS, History, guard};
 
 use super::*;
@@ -39,6 +39,8 @@ struct Domain {
     block: u64,
     blocks: RangeInclusive<u64>,
     admission: Admission,
+    /// The component offers lockstep or 2 + W.
+    redundant: bool,
     /// The signal state a donor copies, declared by a redundant component.
     copied: Option<u64>,
     /// A domain without outputs is gated as a discrete one.
@@ -138,6 +140,7 @@ fn domain(descriptor: &Value) -> Result<Domain, String> {
             half_tick: component["state"]["class"] == "unbounded" && redundant,
         },
         blocks,
+        redundant,
         copied: component["state"]["signalMaxBytes"]
             .as_u64()
             .filter(|_| redundant),
@@ -185,7 +188,14 @@ fn refusals(d: &Domain) -> Vec<String> {
             } else {
                 None
             };
-            if let Some(why) = start.or_else(|| a.check(*rate, block).err().map(|(_, why)| why)) {
+            let hold = || {
+                hold_refusal(a.compute_us, a.block_max, a.depth, d.audio, *rate, block)
+                    .filter(|_| d.redundant)
+            };
+            if let Some(why) = start
+                .or_else(|| a.check(*rate, block).err().map(|(_, why)| why))
+                .or_else(hold)
+            {
                 out.push(why);
             }
         }
@@ -508,6 +518,7 @@ mod tests {
             block: *blocks.start(),
             blocks,
             admission,
+            redundant: false,
             copied: None,
             outputs: true,
             audio: false,
@@ -543,6 +554,43 @@ mod tests {
         let refused = refusals(&of(audio(10_001), &[(48_000, 1)], 48..=960));
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].contains("block 960"), "{refused:?}");
+    }
+
+    // A component that can run redundant leaves 2.25 ms of its hold to
+    // decide a tick in, at every rate; a singleton takes the whole hold. An
+    // audio tick of 1 ms ends before its hold does: a compute that fits the
+    // tick leaves enough of it.
+    #[test]
+    fn a_redundant_component_leaves_time_to_decide_a_tick() {
+        let at = |compute_us, rates: &[(i64, i64)], redundant| {
+            let mut d = of(video(compute_us), rates, 1..=1);
+            d.redundant = redundant;
+            refusals(&d)
+        };
+        let all = [(25, 1), (50, 1), (60_000, 1_001)];
+        for (rate, most) in [(all[0], 7_750), (all[1], 7_750), (all[2], 6_433)] {
+            assert_eq!(at(most, &[rate], true), Vec::<String>::new());
+            let refused = at(most + 1, &[rate], true);
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(refused[0].starts_with("compute_exceeds_hold: "));
+            assert!(refused[0].ends_with(&format!("at most {most} there")));
+            assert!(at(most + 1, &[rate], false).is_empty());
+        }
+        assert_eq!(at(7_750, &all, true).len(), 1);
+        let audio = |compute_us, block| {
+            let a = Admission {
+                block_max: block,
+                discrete: false,
+                ..video(compute_us)
+            };
+            let mut d = of(a, &[(48_000, 1)], block..=block);
+            (d.audio, d.redundant) = (true, true);
+            refusals(&d)
+        };
+        assert!(audio(1_000, 48).is_empty());
+        assert!(audio(1_001, 48)[0].contains("throughput"));
+        assert!(audio(7_750, 960).is_empty());
+        assert!(audio(7_751, 960)[0].starts_with("compute_exceeds_hold: "));
     }
 
     // A redundant unbounded component computes within half the tick, at
@@ -678,10 +726,11 @@ mod tests {
             }
         );
         assert_eq!((d.copied, d.outputs), (Some(64), true));
+        assert!(d.redundant);
         let mut singleton = descriptor.clone();
         singleton["components"][0]["profile"]["values"] = json!(["singleton"]);
         let d = domain(&singleton).unwrap();
-        assert!(!d.admission.half_tick);
+        assert!(!d.admission.half_tick && !d.redundant);
         assert_eq!(d.copied, None);
         let mut unset = descriptor;
         unset["parameters"]["rate"]["rational"] = json!({});

@@ -19,7 +19,7 @@
 //! ```
 
 use mfdk_describe::describe::{Fill, FlowDef, Refuse};
-use mfdk_mxl::flow::{Essence, Mismatch, black, check_frame, digest, geometry, media, sample_rate};
+use mfdk_mxl::flow::{Essence, Mismatch, black, digest, geometry, media, sample_rate};
 use mfdk_time::Rate;
 use serde_json::{Value, json};
 
@@ -29,7 +29,7 @@ use crate::params::Flow;
 /// Why an input does not take its committed flow: it reads `Absent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// A frame above the input's static frame cap.
+    /// A flow outside the input's caps.
     Caps(Mismatch),
     /// The flow would change the geometry of an output that follows the
     /// input, whose flow keeps the geometry it was created with.
@@ -110,9 +110,7 @@ fn refusal(
     followed: &[Essence],
     accept: impl FnOnce(&FlowDef) -> Result<(), Refuse>,
 ) -> Option<Refusal> {
-    if let Some(cap) = spec.frame
-        && let Err(m) = check_frame(def, cap)
-    {
+    if let Err(m) = spec.takes(def) {
         return Some(Refusal::Caps(m));
     }
     let cap = spec.frame.unwrap_or((u32::MAX, u32::MAX));
@@ -149,6 +147,7 @@ mod tests {
             fill,
             constant: vec![],
             channels: 0,
+            formats: vec![],
             frame,
         }
     }
@@ -177,6 +176,26 @@ mod tests {
 
     fn takes(_: &FlowDef) -> Result<(), Refuse> {
         Ok(())
+    }
+
+    // What an input's receiver announces it takes is what the lane takes:
+    // another media type or channel count is refused by its field.
+    #[test]
+    fn a_flow_outside_the_announced_caps_is_refused() {
+        let reason = |spec: &InputSpec, d: &str| {
+            let judged = judge(spec, tick(), digest(d), Some(d), None, &[], takes);
+            judged.refused.map(|r| r.reason().to_owned())
+        };
+        let mut video = spec(Fill::None, None);
+        video.formats = vec!["video/v210a".into()];
+        assert_eq!(reason(&video, &def(48)).as_deref(), Some("media_type"));
+        video.formats.push("video/v210".into());
+        assert_eq!(reason(&video, &def(48)), None);
+        let mut audio = spec(Fill::None, None);
+        (audio.format, audio.channels) = (Format::Audio, 2);
+        let of = |n: u32| json!({"media_type": "audio/float32", "channel_count": n}).to_string();
+        assert_eq!(reason(&audio, &of(1)).as_deref(), Some("channel_count"));
+        assert_eq!(reason(&audio, &of(2)), None);
     }
 
     // The definition judged is the entry's, or else the replica's own

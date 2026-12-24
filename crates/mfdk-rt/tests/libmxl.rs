@@ -249,6 +249,7 @@ fn input(fill: Fill) -> InputSpec {
         fill,
         constant: vec![],
         channels: 0,
+        formats: vec![],
         frame: None,
     }
 }
@@ -6446,4 +6447,29 @@ fn the_clock_threads_failed_write_carries_its_status() {
         }),
         "{all:?}"
     );
+}
+
+// The caps an input's NMOS receiver announces are what its reader opens:
+// a flow of another media type or channel count is refused by its field.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_reader_refuses_a_flow_outside_the_inputs_caps() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "caps");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let def = video(INPUT.into(), 64, 4);
+    let _writer = domain.grain_writer(&def).unwrap();
+    let field = |formats: &[&str]| {
+        let spec = InputSpec {
+            formats: formats.iter().map(|&f| f.to_owned()).collect(),
+            ..input(Fill::Black)
+        };
+        match mfdk_rt::lane::reader(&domain, &spec, def.rate, 1) {
+            Ok(_) => None,
+            Err(Absent::Mismatch(m)) => Some(m.field),
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    assert_eq!(field(&["video/v210"]), None);
+    assert_eq!(field(&["video/v210a"]), Some("media_type"));
 }

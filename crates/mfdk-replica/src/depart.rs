@@ -154,7 +154,7 @@ pub struct Api {
 /// |---|---|
 /// | stop | `spec.replicas` 0, StatefulSet or booking deleting |
 /// | roll | revision not the update revision |
-/// | all departing | every other engine voter reports departing |
+/// | all departing | every other engine voter reports departing, none for a roll or a resync |
 /// | scale-in | ordinal at or above `spec.replicas` |
 /// | eviction | any other answer |
 /// | unknown | no answer |
@@ -358,6 +358,18 @@ impl Drain {
     /// `departure_gate_timeout`.
     pub fn timed_out(&self) -> bool {
         self.timed_out
+    }
+
+    /// Classes an unknown departure again while its `Departure` has not
+    /// committed: one whose every other engine reports departing by now is
+    /// all departing. The engines of a stop get their SIGTERM farther apart
+    /// than [`CLASSIFY_BUDGET`], and the first ones would otherwise wait at
+    /// the gate for voters that are gone.
+    pub fn reclassify(&mut self, all_departing: bool, committed: bool) {
+        if self.class == Class::Unknown && all_departing && !committed {
+            self.class = Class::AllDeparting;
+            self.gated = false;
+        }
     }
 
     /// The step at `now`. Once its `Departure` committed it withholds from
@@ -620,7 +632,7 @@ pub async fn begin(
         tokio::time::sleep_until(budget).await;
     }
     exchange.with(|c, now| {
-        let class = classify(api.as_ref(), c.all_departing());
+        let class = classify(api.as_ref(), c.all_departing(false));
         let drain = Drain::new(class, class.hands_over(c.peer_produces(now)), set, sigterm);
         c.depart(Some(class), drain.gated());
         drain
@@ -639,6 +651,8 @@ pub fn drive(drain: &mut Drain, raft: &crate::Raft, exchange: &Exchange) -> Step
             other_set: c.other_set(now),
             successor: c.has_successor(now),
         };
+        let committed = seen.departure.is_some_and(|(_, committed)| committed);
+        drain.reclassify(c.all_departing(true), committed);
         let step = drain.step(seen, now);
         c.depart(Some(drain.class()), drain.gated());
         step
@@ -680,6 +694,38 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    // The first engine of a set stopped at once whose API does not answer
+    // classes unknown before its peers report. Once they do it leaves
+    // instead of waiting out the gate; a roll goes on waiting, and so does
+    // an unknown departure that committed.
+    #[test]
+    fn an_unknown_departure_leaves_once_every_engine_departs() {
+        let set = Set {
+            role: Role::Engine,
+            two_plus_w: false,
+            grace: grace(false),
+            skew: 40 * MS,
+        };
+        let seen = Seen {
+            leads: false,
+            departure: None,
+            other_set: false,
+            successor: false,
+        };
+        let mut d = Drain::new(Class::Unknown, false, set, 0);
+        d.reclassify(false, false);
+        assert_eq!(d.step(seen, S), Step::Wait { gated: true });
+        d.reclassify(true, false);
+        assert_eq!(d.step(seen, S), Step::Leave(None));
+        assert_eq!(d.class(), Class::AllDeparting);
+        assert!(!d.gated() && !d.timed_out());
+        for (class, committed) in [(Class::Roll, false), (Class::Unknown, true)] {
+            let mut d = Drain::new(class, false, set, 0);
+            d.reclassify(true, committed);
+            assert_eq!(d.step(seen, S), Step::Wait { gated: true });
+        }
     }
 
     fn api(current: bool, replicas: u32, ordinal: u32, deleting: bool) -> Api {

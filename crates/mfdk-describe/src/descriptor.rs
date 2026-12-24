@@ -245,8 +245,9 @@ fn rates_of(
     Ok((default, rates))
 }
 
-/// The contact window w the admission checks take, in nanoseconds.
-pub const CONTACT_WINDOW_NS: i128 = 8_000_000;
+/// The contact window w the admission checks take, in nanoseconds: the
+/// longest a set starts with.
+pub const CONTACT_WINDOW_NS: i128 = mfdk_time::WINDOW_NS as i128;
 /// The longest hold D, in nanoseconds.
 pub const MAX_HOLD_NS: i128 = mfdk_time::MAX_HOLD_NS as i128;
 
@@ -592,6 +593,55 @@ pub fn within_half_tick(
     let (b, b_max) = (i128::from(block), i128::from(block_max));
     let compute = product(&[2, i128::from(compute_us), b, 1000, num])?;
     Some(compute <= product(&[b, 1_000_000_000, den, b_max])?)
+}
+
+/// Why a component in lockstep or 2 + W is refused at depth 1, where a tick
+/// computes within its hold: at `rate` and the configured `block` the
+/// compute leaves less than [`mfdk_time::MIN_HOLD_NS`] of the hold the set
+/// starts with, so its ticks are withheld as late, every one where it
+/// leaves nothing. No raise helps: a longer window leaves no more hold. The
+/// refusal names the largest `computeUs` that fits. `continuous` is an
+/// audio domain. `None` where the compute fits, and above depth 1, where a
+/// tick has K to compute in. `mfdk check` and the runtime's start-time check
+/// both call it, on a domain [`Admission::check`] admits.
+///
+/// ```
+/// use mfdk_describe::declare::Rational;
+/// use mfdk_describe::descriptor::hold_refusal;
+/// let video = |compute_us| hold_refusal(compute_us, 1, 1, false, Rational::new(50, 1), 1);
+/// assert_eq!(video(7_750), None);
+/// assert!(video(7_751).unwrap().ends_with("computeUs is at most 7750 there"));
+/// ```
+pub fn hold_refusal(
+    compute_us: u32,
+    block_max: u64,
+    depth: u8,
+    continuous: bool,
+    rate: Rational,
+    block: u64,
+) -> Option<String> {
+    if depth > 1 {
+        return None;
+    }
+    let period = |n: i64| u128::from(n.unsigned_abs().max(1));
+    let tau = (u128::from(block) * 1_000_000_000).saturating_mul(period(rate.denominator))
+        / period(rate.numerator);
+    let tau = u64::try_from(tau).unwrap_or(u64::MAX);
+    let hold = mfdk_time::hold(tau, mfdk_time::starting_window(tau, continuous), continuous);
+    let most = u128::from(hold.saturating_sub(mfdk_time::MIN_HOLD_NS));
+    if compute_at(compute_us, block, block_max) <= most {
+        return None;
+    }
+    let most_us = most * u128::from(block_max) / (1000 * u128::from(block.max(1)));
+    Some(format!(
+        "compute_exceeds_hold: {compute_us} us at block {block_max} leaves less than {} us of \
+         the {} us hold at block {block} and rate {}/{} to decide a tick in; computeUs is at \
+         most {most_us} there",
+        mfdk_time::MIN_HOLD_NS / 1000,
+        hold / 1000,
+        rate.numerator,
+        rate.denominator,
+    ))
 }
 
 /// C(B): the compute per tick at block `block`, in nanoseconds rounded up,
@@ -1288,6 +1338,32 @@ mod tests {
                 (Err((at, reason)), Err((key, word))) if *at == key && reason.contains(word) => {}
                 _ => panic!("{admission:?} at {rate:?}: {got:?}, expected {expected:?}"),
             }
+        }
+    }
+
+    // The compute may leave 2.25 ms of the hold a set starts with, and no
+    // less: 10 ms at 25 and 50 ticks a second, 8.683 ms at 59.94. Audio
+    // holds 10 ms at any block, and takes the compute scaled to it. Above
+    // depth 1 a tick has more than its hold to compute in.
+    #[test]
+    fn a_redundant_compute_leaves_the_least_hold() {
+        let refused = |us, max, depth, audio, rate: (i64, i64), block| {
+            hold_refusal(us, max, depth, audio, Rational::new(rate.0, rate.1), block)
+        };
+        let khz48 = (48_000, 1);
+        for (audio, rate, max, block, most) in [
+            (false, (25, 1), 1, 1, 7_750),
+            (false, (50, 1), 1, 1, 7_750),
+            (false, (60_000, 1_001), 1, 1, 6_433),
+            (true, khz48, 48, 48, 7_750),
+            (true, khz48, 960, 960, 7_750),
+            (true, khz48, 960, 480, 15_500),
+        ] {
+            assert_eq!(refused(most, max, 1, audio, rate, block), None);
+            let why = refused(most + 1, max, 1, audio, rate, block).unwrap();
+            assert!(why.starts_with("compute_exceeds_hold: "), "{why}");
+            assert!(why.ends_with(&format!("at most {most} there")), "{why}");
+            assert_eq!(refused(most + 1, max, 2, audio, rate, block), None);
         }
     }
 

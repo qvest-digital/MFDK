@@ -115,6 +115,15 @@
         }
       }
     },
+    "readyHold": {
+      "type": "object",
+      "required": ["check", "requiredNs", "limitNs"],
+      "properties": {
+        "check": {"const": "guard_tolerance"},
+        "requiredNs": {"type": "integer", "minimum": 0},
+        "limitNs": {"type": "integer", "minimum": 0}
+      }
+    },
     "replica": {
       "oneOf": [
         {"type": "null"},

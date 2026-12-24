@@ -282,6 +282,9 @@ pub struct Case {
     pub install: Option<Install>,
     pub outage: Option<Outage>,
     pub class3: Option<Class3>,
+    /// How long an engine waits between two looks at its ticks, in ns, as
+    /// the runtime's decider does.
+    pub look: u64,
     pub departs: Vec<Depart>,
     /// The leader stamps departures with the gate open whatever it finds,
     /// as a leader without the gate would.
@@ -352,6 +355,7 @@ impl Case {
             install: None,
             outage: None,
             class3: None,
+            look: STEP,
             departs: vec![],
             no_gate: false,
             replace_ms: None,
@@ -1566,7 +1570,10 @@ impl Sim<'_> {
     }
 
     fn ticks(&mut self, v: usize) {
-        if self.stalled(v, Part::Process).is_some() || self.t < self.voters[v].installing {
+        if self.stalled(v, Part::Process).is_some()
+            || self.t < self.voters[v].installing
+            || !(self.t - ORIGIN).is_multiple_of(self.case.look)
+        {
             return;
         }
         let case = self.case;

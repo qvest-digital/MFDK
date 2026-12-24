@@ -464,6 +464,7 @@ mod tests {
             fill: Fill::Empty,
             constant: vec![],
             channels: 0,
+            formats: vec![],
             frame: None,
         }
     }
