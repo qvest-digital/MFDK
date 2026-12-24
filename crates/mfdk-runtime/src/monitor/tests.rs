@@ -1236,6 +1236,41 @@ fn a_reset_reaches_the_sets_counters() {
     }
 }
 
+// An engine that brought an activation into force reports the new flow: what
+// the others still judge of the one before is not its fault.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn records_from_before_an_activation_do_not_count() {
+    let dead = |r: &Rig, k| r.reports(k, Found::NoFlow, Fate::Committed, 1);
+    let mut set = set();
+    together(&mut set, 3 * SECOND, dead);
+    assert!(set.iter().all(|r| r.levels(IN)[2] == 3));
+    let at = set[0].now;
+    set[0].activation(IN, Some("in-1"), at);
+    together(&mut set, 2 * SECOND, |r, k| match r.id {
+        3 => r.good(k),
+        _ => dead(r, k),
+    });
+    assert_eq!(set[0].levels(IN), [1; 5]);
+    assert_eq!(set[0].transitions(IN), [0; 4]);
+}
+
+// An engine just started reports no link down for one it has not heard yet.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_engine_just_started_waits_for_the_others() {
+    let mut set = set();
+    let quiet = set.pop().unwrap();
+    set[0] = Rig::engine(3, &[3, 1, 2], set[0].now);
+    together(&mut set, 2 * SECOND, good);
+    assert_eq!(set[0].levels(IN), [1; 5]);
+    // The one that was running all along misses it.
+    assert_eq!(set[1].levels(IN)[1], 2);
+    drop(quiet);
+    together(&mut set, 3 * SECOND, good);
+    assert_eq!(set[0].levels(IN)[1], 2);
+}
+
 // Without the library a process that serves IS-12 does not start, and one
 // that does not never looks for it.
 #[test]

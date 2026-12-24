@@ -481,7 +481,9 @@ the others reports what it can tell: itself, and the others' links down.
   delay. The others take over its totals ten times a second, so a
   controller that moves to another engine, or to one just restarted,
   reads on from the same values. What was counted in the last moments
-  before an engine is lost can be missing.
+  before an engine is lost can be missing. Where the counting engine
+  changes while another is cut off from it, what that one counted before
+  can be added again once it is back.
 - The totals are in memory: they start over when every engine stops at
   once.
 - A counter reset and an activation start the totals over on every engine.
