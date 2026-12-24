@@ -1975,7 +1975,13 @@ impl crate::replay::History for Replayed<'_, '_, '_, '_> {
     }
 
     fn outlived(&self, math: &impl IndexMath, now: u64) -> bool {
-        self.inputs.0.iter().any(|i| i.outlived(math, now))
+        // As the tick thread, which reads what `process` left unread, and
+        // nothing on a tick it did not process: a repeat is of the newest
+        // grain of a processed tick.
+        self.inputs.0.iter().any(|i| {
+            i.read();
+            i.outlived(math, now)
+        })
     }
 
     fn rate(&mut self, input: usize) -> Rate {
