@@ -2975,6 +2975,77 @@ mod tests {
         }
     }
 
+    // A memory holds a misread until it is the set's: resumed on, taken from a
+    // donor, or on air. Another doubt later is over no misread then. One
+    // rebuilt in place is as it was.
+    #[test]
+    fn a_misread_is_forgotten_once_the_memory_is_the_sets() {
+        use crate::contact::mark;
+        let next = at_tick(1);
+        let misread_after = |event: &dyn Fn(&mut Contact), read: &dyn Fn(&mut Contact)| {
+            let mut cs = in_contact();
+            for c in &mut cs {
+                c.set_built(true, false);
+            }
+            read(&mut cs[0]);
+            for c in &mut cs[1..] {
+                c.set_status(&next.tick, Kind::Withheld, 0, 0, Ids::new(), u64::MAX);
+            }
+            for now in (TICK.due..=next.tick.due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            event(&mut cs[0]);
+            cs[0].missed(next.tick.end);
+            cs[0].apart() == mark(1, true)
+        };
+        let misread = |c: &mut Contact| c.misread(1);
+        let failed = |c: &mut Contact| c.bad_read(&TICK, 9, u64::MAX);
+        let rebuilt = |c: &mut Contact| {
+            c.diverge();
+            assert!(c.rebuild(next.tick.due));
+        };
+        assert!(misread_after(&|_| (), &misread));
+        assert!(!misread_after(&|c| c.resume(), &misread));
+        assert!(!misread_after(&|c| c.took_state(), &misread));
+        assert!(misread_after(&rebuilt, &misread));
+        assert!(misread_after(&rebuilt, &failed), "judged before");
+    }
+
+    // Reads fail again within 60 s of a reset: the engine goes on air with the
+    // memory it has, which is the set's from then on and never reset for them.
+    #[test]
+    fn a_misread_taken_on_air_resets_nothing_later() {
+        use crate::contact::RESET_EVERY;
+        let mut cs = in_contact();
+        for c in &mut cs {
+            c.set_built(true, false);
+            c.misread(1);
+            c.set_status(&TICK, Kind::Withheld, c.apart(), 0, Ids::new(), u64::MAX);
+        }
+        let now = TICK.due + PERIOD;
+        round(&mut cs, now, &[]);
+        assert!(cs[0].ask_reset(&TICK, now) && cs[0].place_reset(TICK.start));
+        cs[0].note_reset(TICK.start, false);
+        cs[0].misread(1);
+        let next = at_tick(1);
+        for c in &mut cs[1..] {
+            c.set_status(
+                &next.tick,
+                Kind::Withheld,
+                c.apart(),
+                0,
+                Ids::new(),
+                u64::MAX,
+            );
+        }
+        for now in (now + PERIOD..=next.tick.due).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        let decided = step(&mut cs[0], &next, next.tick.due);
+        assert_eq!(decided, Some(Decision::Through(Ids::new())));
+        assert!(!cs[0].ask_reset(&next.tick, now + RESET_EVERY));
+    }
+
     // A naming that applied by the tick of a reset says nothing of the memory
     // the engine has from there.
     #[test]
