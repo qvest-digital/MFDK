@@ -296,12 +296,13 @@ first:     none named yet: a committing replica that reports a key,
            a cause from the apply point, or when a counted replica
            processed past the start bound while it committed nothing
            with none heard committing: the engine whose newest tick is
-           committed all the same, by its rank, in the first two
-           namings in a row; with none, and no other named: the
+           committed all the same, by its rank, since any other
+           stays out beside it; with none, and no other named: the
            baseline, named again unchanged, since only a naming newer
            than its withdrawal resumes a voter; one diverged or gone
            is never named again; from the third naming in a row that
-           nobody commits after, any other candidate, on base or not
+           nobody commits after and with none on air by its rank, any
+           other candidate, on base or not
 apply at:  the floor the entry is stamped at; for each further naming in
            a row made while no engine heard commits, 1, 3, then 7 leads
            past it, so an engine slow to learn one learns the next in

@@ -436,7 +436,7 @@ impl Naming {
                 // content does not change again with the naming.
                 let on_air = || {
                     pool.iter()
-                        .filter(|_| dark && self.unheeded < 2)
+                        .filter(|_| dark)
                         .find(|c| c.on_air && !c.diverged)
                 };
                 kept.or_else(on_air)
@@ -631,8 +631,9 @@ mod tests {
     }
 
     // With every state in doubt one engine commits by its rank. Named, it
-    // keeps the output, so the content does not change a second time; when
-    // two namings in a row brought no commit, that no longer counts.
+    // keeps the output, so the content does not change a second time. Any
+    // other stays out beside it, so it is named however many namings brought
+    // no commit before.
     #[test]
     fn an_engine_on_air_by_rank_is_named_in_place_of_a_lost_baseline() {
         let order = named(&[1, 2, 3], K1, V1);
@@ -644,7 +645,7 @@ mod tests {
             on_air: true,
             ..ready(3)
         };
-        for (unheeded, first) in [(0, 3), (1, 3), (2, 2)] {
+        for (unheeded, first) in [(0, 3), (2, 3)] {
             let mut naming = Naming {
                 unheeded,
                 ..Naming::default()

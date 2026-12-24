@@ -261,3 +261,36 @@ fn an_engine_named_first_commits_beside_none_on_air_by_its_rank() {
     assert!(o.conflicts.is_empty(), "{:?}", o.conflicts);
     assert!(measure(&case, &o, 3).1, "an engine stays out");
 }
+
+// Every engine misses a read, and engine 2, on air alone, loses its verified
+// clock: for good, or for a while. Another goes on by its rank. The namings
+// before it put others first, which stay out beside it, so the set is full
+// again only once one names it.
+#[test]
+fn an_engine_on_air_that_loses_its_clock_leaves_the_output_to_another() {
+    for at_ms in (820..1_500).step_by(40) {
+        for len in [60, 400, 20_000] {
+            let mut case = case(4, None, 3, |input, _, _| {
+                input.missed = vec![(0, 43), (1, 40), (2, 44)];
+            });
+            case.verify_clocks = true;
+            case.run_ms = 6_500;
+            case.elect = Some(Elect {
+                at_ms: 600,
+                voters: vec![1, 0, 2],
+            });
+            case.stalls = vec![Stall {
+                voter: 2,
+                part: Part::Clock,
+                at_ms,
+                len: len * MS,
+            }];
+            let o = run(&case);
+            let what = format!("{at_ms} ms, {len} ms");
+            assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts.first());
+            let (longest, full) = measure(&case, &o, 3 - usize::from(len == 20_000));
+            assert!(longest <= 60, "{what}: dark for {longest} ms");
+            assert!(full, "{what}: an engine stays out");
+        }
+    }
+}

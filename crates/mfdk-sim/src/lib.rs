@@ -153,6 +153,8 @@ pub enum Part {
     Read,
     /// All of the above, and decides no tick.
     Process,
+    /// Its clock steps before each report, so it is not verified.
+    Clock,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1996,9 +1998,13 @@ impl Sim<'_> {
         if self.stalled(v, Part::Contact).is_some() {
             return;
         }
+        let steps = self.stalled(v, Part::Clock).is_some();
         let voter = &mut self.voters[v];
         for (_, (r, at)) in std::mem::take(&mut voter.inbox) {
             voter.contact.fold(&r, at, local);
+        }
+        if steps {
+            voter.contact.clock_step(local);
         }
         let mut out = vec![];
         voter.contact.period(local, |to, r| {
