@@ -196,8 +196,8 @@ groups:
           )
         for: 15m
         labels: {severity: warning}
-      # Counted as the wait ends. The process leaves within 20 s of it, so
-      # a scrape interval above that can miss it.
+      # Counted as the wait ends. The process leaves once its departure
+      # applies, at most 66 s later, so a scrape can miss the count.
       - alert: MfdkDepartureGateTimeout
         expr: sum by (namespace, release, pod) (increase(mfdk_replica_departure_gate_timeouts_total[10m])) > 0
         labels: {severity: warning}

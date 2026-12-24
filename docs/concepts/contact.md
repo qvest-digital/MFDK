@@ -353,3 +353,20 @@ hand, with the failing seeds in its summary.
 
 Further cases change the number of voters through a joint configuration
 in the log, with one of them stopping at any step of it, and lower w.
+
+Other cases roll every engine slot, at N = 3, N = 5 and 2 + W, to another
+compatibility key, in a StatefulSet's order, with the real leader naming the
+baselines and granting the departures, and each voter ready by the engines'
+own rule. Every tick is committed, and the output changes key only at a
+grain or audio page boundary: in a whole roll, also with the API away; with
+the roll reverted, to equal and to lower versions, or sent on to a third key
+at any time; with the only replica that commits drained, also while a
+stalled replica is the only one that could follow; and with the leader lost
+at any of these steps. The exception is a lost leader. A naming in
+flight can be lost with it. A command in flight can diverge the replicas of
+the committing key that learned of it late, when a replica of the other key
+had applied it. The output then stops until the next leader names a key, up
+to 1.1 s in these cases. If the only replica that commits stops without a
+departure, no voter commits for up to 0.62 s. A debug build, as for every
+change, makes a few of these runs; a release build, as in `sim-nightly`,
+makes them all.

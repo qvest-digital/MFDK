@@ -131,6 +131,8 @@ pub struct Set {
     /// until the log gives one, and what a read of them gives a `Restart`
     /// it leads that finds no marker ([`Set::inputs`]).
     pub local: fn(u32) -> Timing,
+    /// The compatibility key slot `k` computes under.
+    pub key: fn(u32) -> [u8; 32],
     /// The `MFDK_CLUSTER_ID` its engines start with.
     pub cluster: &'static str,
     /// The IS-05 commands of its ports.
@@ -202,6 +204,7 @@ impl Set {
             is12: false,
             guard_ms: |_| None,
             merge: |_| Merge::Sized,
+            key: |_| KEY,
         }
     }
 
@@ -269,7 +272,7 @@ impl Set {
             engines: self.engines,
             slot: k,
             config_hash,
-            key: KEY,
+            key: (self.key)(k),
             versions: Default::default(),
         };
         let (_, log, contact) = &self.voters[k as usize];

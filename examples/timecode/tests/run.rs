@@ -920,7 +920,7 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
         .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
         .unwrap();
     assert_eq!(ops_code(ops, "/readyz"), Some(200));
-    // Only a hang reaches it: a departure ends within its grace, 150 s.
+    // Only a hang reaches it: a departure ends within its grace, 196 s.
     let hang = Duration::from_secs(300);
     let sent = Instant::now();
     // SAFETY: kill reads its two integer arguments.

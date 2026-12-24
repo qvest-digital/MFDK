@@ -295,9 +295,8 @@ const LONGEST: u64 = 820 + 2 * INFLIGHT / MS;
 /// No run splits a tick. At most `most` of them end with every engine
 /// diverged by decisions: a decision that contradicts what each engine
 /// already read withholds the set for good. Every other run stays on air.
-/// With the random draws of 40 reruns 2.2 of 60 seeds end so in the mean,
-/// and 106 of 3000 in 10 (standard deviation 6), so each `most` lies where
-/// chance alone passes it about once in 1000 runs or less.
+/// Of seeds 1000 to 4000, 80 end so, and 112 where an engine that diverged
+/// before a command's apply point counts as one that applied it.
 fn randoms(seeds: std::ops::Range<u64>, most: usize) {
     // What the runs reached: decisions, those of an elected leader among
     // them, divergences, and a witness that led.
@@ -451,5 +450,5 @@ fn random_faults_never_split_a_tick() {
 #[test]
 #[ignore = "takes minutes"]
 fn many_random_faults_never_split_a_tick() {
-    randoms(1_000..4_000, 125);
+    randoms(1_000..4_000, 100);
 }

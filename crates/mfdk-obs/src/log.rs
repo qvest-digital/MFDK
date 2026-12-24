@@ -119,6 +119,8 @@ pub mod events {
     pub const DEPARTURE_API: Event = event("departure.api", Warn);
     pub const REMEDY_DELETED: Event = event("remedy.deleted", Info);
     pub const REMEDY_API: Event = event("remedy.api", Warn);
+    /// The leader could not read the revision a roll moves the set to.
+    pub const REPLICA_TARGET_UNREAD: Event = event("replica.target_unread", Warn);
     pub const CONTACT_THREAD_ENDED: Event = event("contact.thread_ended", Error);
     pub const REPLICA_ACCEPT_FAILED: Event = event("replica.accept_failed", Warn);
     pub const REPLICA_PEER_CA_UNREAD: Event = event("replica.peer_ca_unread", Warn);
@@ -203,6 +205,7 @@ pub mod events {
         DEPARTURE_API,
         REMEDY_DELETED,
         REMEDY_API,
+        REPLICA_TARGET_UNREAD,
         CONTACT_THREAD_ENDED,
         REPLICA_ACCEPT_FAILED,
         REPLICA_PEER_CA_UNREAD,

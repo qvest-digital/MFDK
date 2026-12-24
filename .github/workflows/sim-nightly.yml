@@ -1,7 +1,8 @@
 name: sim-nightly
 
-# The simulator's random fault runs over 3000 seeds, which take too long for
-# every pull request; ci runs 60 of them.
+# The simulator's runs that take too long for every pull request: random
+# faults over 3000 seeds, of which ci runs 60, and every roll of a set to
+# another key, of which ci runs a few per test.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -39,6 +40,11 @@ jobs:
           cargo test --release --locked -p mfdk-sim --test decisions many_random_faults_never_split_a_tick \
             -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/seeds.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/seeds.log"
+
+      # A release build makes every run of these tests.
+      - name: Rolls
+        if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p mfdk-sim --test rolls
 
       # The test prints each failing seed with what it hit, a line with every
       # seed whose engines all diverged or went dark, and the limit exceeded.

@@ -68,6 +68,10 @@ const ARRIVAL_BUCKET: u64 = 1_000_000;
 /// The clock exchanges kept per peer for its offset estimate.
 const EXCHANGES: usize = 64;
 
+/// The rank orders held at once: the first naming of each key a snapshot
+/// keeps, and as many reorderings after them.
+const ORDERS: usize = 2 * crate::observe::KEYS;
+
 /// The `Departure` entries held at once: one per voter of a joint
 /// configuration.
 const DEPARTURES: usize = 2 * crate::report::MEMBERS;
@@ -263,6 +267,13 @@ struct Peer {
     /// Its newest record of each NMOS port this voter has too, and when it
     /// arrived.
     ports: Vec<(u64, PortRecord)>,
+    /// How far it had processed as it first reported itself diverged, `None`
+    /// while it does not: it withholds every later tick.
+    diverged_from: Option<u64>,
+    /// How far it had processed as a report first showed an entry decided
+    /// that it had held unresolved: the decision can diverge it on its next
+    /// tick.
+    settling: Option<u64>,
 }
 
 impl Peer {
@@ -458,6 +469,13 @@ pub struct Contact {
     /// The function state differs from what the log decided: every tick
     /// is withheld until a resync.
     diverged: bool,
+    /// How far it had processed as it diverged, as [`Peer::diverged_from`].
+    diverged_from: Option<u64>,
+    /// A decision contradicted the command timeline, as the last tick
+    /// decided found it: only a resync replaces that state.
+    contradicted: bool,
+    /// As [`Peer::settling`], of this voter.
+    settling: Option<u64>,
     /// The unit and the log index of the committed verdict that diverged
     /// this voter, while it is diverged and a verdict did.
     diverged_by: Option<(u64, u64)>,
@@ -465,8 +483,12 @@ pub struct Contact {
     /// named them diverged or they reported their state unbuilt or
     /// diverged.
     verified: Ids,
-    /// The committed rank orders, oldest first.
-    baselines: Fixed<Order, 4>,
+    /// The committed rank orders by apply point: the newest, and the first
+    /// of each key's before them ([`Contact::forget_order`]).
+    baselines: Fixed<Order, ORDERS>,
+    /// The newest namings this voter's log holds, committed or not, in log
+    /// order ([`Contact::take_naming`]).
+    namings: Fixed<(LogId<NodeId>, Order), ORDERS>,
     /// Slack records the other voters reported, for the leader's lead.
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     /// This voter's newest unit hashes, oldest first.
@@ -619,10 +641,14 @@ impl Contact {
             jitter: Window::new(BUCKET, 0),
             ticks: Vec::with_capacity(TICKS),
             diverged: false,
+            diverged_from: None,
+            contradicted: false,
+            settling: None,
             diverged_by: None,
             verified: Ids::new(),
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
+            namings: Fixed::new(),
             units: Fixed::new(),
             shadow_units: Fixed::new(),
             joined: None,
@@ -949,14 +975,20 @@ impl Contact {
 
     /// Whether `voter` may take the leadership over by silence: an engine
     /// voter of the newest configuration, not held silent, that neither
-    /// departs nor reports itself diverged.
+    /// departs nor reports itself diverged. A diverged leader hands over to
+    /// one that departs too while no `Departure` of it is in the log: a
+    /// diverged engine that resyncs takes the leader's state.
     pub fn successor(&self, voter: NodeId, now: u64) -> bool {
+        let stays = |departing: Option<Departing>| {
+            departing.is_none()
+                || self.diverged && !self.departures.iter().any(|(_, d, _)| d.voter == voter)
+        };
         voter != self.me
             && self.config.contains(voter)
             && !self.silent(voter, now)
             && self.peer(voter).is_some_and(|p| {
                 p.last.as_ref().is_some_and(|r| {
-                    r.own.role == Role::Engine && r.departing.is_none() && !r.own.diverged
+                    r.own.role == Role::Engine && stays(r.departing) && !r.own.diverged
                 })
             })
     }
@@ -1021,29 +1053,29 @@ impl Contact {
             self.departures.iter().any(|(_, d, _)| d.voter == v) || granted.iter().any(|g| g.0 == v)
         };
         // A voter departing for another cause goes first: a resync waits
-        // until its slot is swapped in or removed.
+        // until its slot is swapped in or removed. Only the last engine with
+        // a sound state waits for the resync that takes it, until its gate's
+        // bound.
+        let waits = |v: NodeId, d: Departing| {
+            (d.gated || !d.class.is_some_and(Class::gated)) && !logged(v) && self.last_sound(v, now)
+        };
         let departs = voters.iter().any(|&v| {
             self.departing_of(v)
-                .is_some_and(|(d, _)| d.class != Some(Class::Resync))
+                .is_some_and(|(d, _)| d.class != Some(Class::Resync) && !waits(v, d))
         });
         let mut asking = Vec::new();
         for &v in &voters {
             if v != self.me && self.silent(v, now) {
                 continue;
             }
-            if let Some((
-                Departing {
-                    class: Some(class),
-                    gated,
-                    ..
-                },
-                role,
-            )) = self.departing_of(v)
+            if let Some((d, role)) = self.departing_of(v)
+                && let Some(class) = d.class
                 && class.requests()
                 && !logged(v)
+                && !waits(v, d)
                 && !(departs && class == Class::Resync)
             {
-                asking.push((v, class, gated, role));
+                asking.push((v, class, d.gated, role));
             }
         }
         if asking.iter().any(|a| a.0 != self.me) {
@@ -2180,6 +2212,37 @@ impl Contact {
         self.take_raise(log_id, now);
     }
 
+    /// This voter's log committed the naming `id`: its key and order are in
+    /// force from its apply point.
+    fn take_naming(&mut self, id: LogId<NodeId>) {
+        let Some((_, order)) = self.namings.iter().find(|n| n.0 == id) else {
+            return;
+        };
+        let mut known = self.known.iter();
+        let late = known.any(|k| k.log_id == id && k.held != Held::InTime);
+        let order = Order {
+            late,
+            ..order.clone()
+        };
+        // The state this voter restored can hold it already.
+        if let Some(o) = self.baselines.iter_mut().find(|o| o.same(&order)) {
+            o.late = late;
+            return;
+        }
+        // A naming of this voter's key that ends its mismatch without
+        // naming it first puts it in shadow: only the first named commits
+        // unverified.
+        if self.version_mismatch(order.at)
+            && self.own.key == Some(order.key)
+            && order.ids.first() != Some(&self.me)
+        {
+            self.shadow = true;
+        }
+        self.forget_order();
+        let i = self.baselines.partition_point(|o| o.at <= order.at);
+        let _ = self.baselines.insert(i, order);
+    }
+
     /// This voter's log committed an entry it stores.
     pub fn committed(
         &mut self,
@@ -2247,6 +2310,7 @@ impl Contact {
                     self.configured(entry.log_id, m);
                 }
                 let decoded = self.decode(entry);
+                self.naming_in(entry.log_id, decoded.as_ref());
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
                 let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
@@ -2261,6 +2325,7 @@ impl Contact {
                     self.configured(entry.log_id, m);
                 }
                 let decoded = self.decode(entry);
+                self.naming_in(entry.log_id, decoded.as_ref());
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
                 let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
@@ -2282,10 +2347,14 @@ impl Contact {
                     }
                 }
                 let decoded = self.decode(entry);
+                self.naming_in(entry.log_id, decoded.as_ref());
                 self.departure_in(entry.log_id, decoded.as_ref(), true);
                 match decoded.as_ref().map(|e| &e.body) {
                     Some(crate::entry::Body::Decide { index, .. }) => {
                         self.take_decided(*index, now);
+                        if self.unresolved_here().any(|i| i == *index) {
+                            self.settling = Some(self.own.processed.unwrap_or(0));
+                        }
                         self.keep_listed(None, |k| k.log_id.index == *index);
                     }
                     Some(crate::entry::Body::UnitVerdict {
@@ -2327,44 +2396,32 @@ impl Contact {
                     Some((a, raise)) => self.committed(entry.log_id, a, raise, now),
                     None => self.note_commit(entry.log_id),
                 }
-                if let Some(crate::entry::Body::Baseline {
-                    order,
-                    key,
-                    versions,
-                    apply_ns,
-                }) = decoded.map(|e| e.body)
-                {
-                    let late = self
-                        .known
-                        .iter()
-                        .any(|k| k.log_id == entry.log_id && k.held != Held::InTime);
-                    // A naming of this voter's key that ends its mismatch
-                    // without naming it first puts it in shadow: only the
-                    // first named commits unverified.
-                    if self.version_mismatch(apply_ns)
-                        && self.own.key == Some(key)
-                        && order.first() != Some(&self.me)
-                    {
-                        self.shadow = true;
-                    }
-                    let named = crate::baseline::Named {
-                        order,
-                        key,
-                        versions,
-                    };
-                    let order = Order::new(apply_ns, &named, late);
-                    // The state this voter restored can hold it already.
-                    if let Some(o) = self.baselines.iter_mut().find(|o| o.same(&order)) {
-                        o.late = late;
-                        return;
-                    }
-                    if self.baselines.is_full() {
-                        self.baselines.remove(0);
-                    }
-                    let _ = self.baselines.push(order);
-                }
+                self.take_naming(entry.log_id);
             }
         }
+    }
+
+    fn naming_in(&mut self, log_id: LogId<NodeId>, entry: Option<&crate::entry::Entry>) {
+        let Some(crate::entry::Body::Baseline {
+            order,
+            key,
+            versions,
+            apply_ns,
+        }) = entry.map(|e| &e.body)
+        else {
+            return;
+        };
+        let named = crate::baseline::Named {
+            order: order.clone(),
+            key: *key,
+            versions: *versions,
+        };
+        if self.namings.is_full() {
+            self.namings.remove(0);
+        }
+        let i = self.namings.partition_point(|n| n.0.index < log_id.index);
+        let naming = (log_id, Order::new(*apply_ns, &named, false));
+        let _ = self.namings.insert(i, naming);
     }
 
     fn departure_in(
@@ -2419,6 +2476,7 @@ impl Contact {
             self.config = config;
             self.address();
         }
+        self.namings.retain(|n| n.0.index < from);
     }
 
     /// This voter's log stored `id` as its last entry.
@@ -2470,8 +2528,8 @@ impl Contact {
     /// It merges, so it may run at any point after the install or the
     /// load: an order this voter already holds, the same order at the same
     /// apply point from an entry it saw commit, keeps the flag that commit
-    /// gave it. Like the commit path, it keeps the newest four orders,
-    /// which can drop the one in force at the snapshot's boundary.
+    /// gave it. Like the commit path, it makes room by
+    /// `Contact::forget_order`.
     ///
     /// The clock verdicts replace those it held, since the snapshot may
     /// cover the entry that cleared one. The state applies a verdict before
@@ -2502,14 +2560,11 @@ impl Contact {
             if self.baselines.iter().any(|o| o.same(&order)) {
                 continue;
             }
-            let mut i = self.baselines.partition_point(|o| o.at <= *at);
-            if self.baselines.is_full() {
-                if i == 0 {
-                    continue;
-                }
-                self.baselines.remove(0);
-                i -= 1;
+            if self.baselines.is_full() && order.at < self.baselines[0].at {
+                continue;
             }
+            self.forget_order();
+            let i = self.baselines.partition_point(|o| o.at <= *at);
             let _ = self.baselines.insert(i, order);
         }
         for (&index, &apply_ns) in &observed.held_back {
@@ -2573,6 +2628,7 @@ impl Contact {
         self.unlisted_through = self.unlisted_through.max(Some(last));
         self.departures
             .retain(|(id, _, committed)| *committed || id.index > last.index);
+        self.namings.retain(|n| n.0.index > last.index);
         self.note_commit(last);
         self.undiverge();
     }
@@ -2619,6 +2675,7 @@ impl Contact {
     /// samples computed without the state.
     pub fn took_state(&mut self) {
         self.set_built(true, false);
+        self.contradicted = false;
         self.undiverge();
         self.withdraw(0);
         self.shadow = true;
@@ -2634,6 +2691,7 @@ impl Contact {
 
     fn undiverge(&mut self) {
         self.diverged = false;
+        self.diverged_from = None;
         self.diverged_by = None;
         self.own.diverged = false;
         self.awaited.clear();
@@ -2725,6 +2783,14 @@ impl Contact {
         peer.rx_at = received_at;
         if plausible(report.sent_at, received_at) {
             peer.heard_through = peer.heard_through.max(report.sent_at);
+        }
+        let processed = report.own.processed.unwrap_or(u64::MAX);
+        peer.diverged_from = (report.own.diverged).then(|| peer.diverged_from.unwrap_or(processed));
+        if peer.last.as_ref().is_some_and(|l| {
+            let mut held = l.unresolved.iter();
+            held.any(|i| !report.unresolved.contains(i))
+        }) {
+            peer.settling = Some(report.own.processed.unwrap_or(0));
         }
         peer.last = Some(report.clone());
         if let Some(new) = &report.port {
@@ -2830,6 +2896,8 @@ impl Contact {
                     stepped_at: None,
                     timed: Fixed::new(),
                     ports: Vec::with_capacity(self.ports.len()),
+                    diverged_from: None,
+                    settling: None,
                 });
                 self.peers.len() - 1
             }
@@ -3053,9 +3121,10 @@ impl Contact {
     /// deadline, and the lowest apply point a peer in contact left
     /// unlisted with this voter's commit index, since two voters told so
     /// may lack different entries, and this voter's id with an entry that
-    /// cancels ([`Known::cancels`]); 0 when none does. Replicas that hold
-    /// the same entries unresolved, none of them a cancel, compute the same
-    /// digest.
+    /// cancels ([`Known::cancels`]); 0 when none does. Replicas of one key
+    /// that hold the same entries unresolved, none of them a cancel,
+    /// compute the same digest, and replicas of two keys never do: one of
+    /// the entries can be the naming that parts them.
     pub fn unresolved_digest(&self, t: u64, now: u64) -> u64 {
         let (mut digest, mut before) = (0, 0);
         for k in &self.known {
@@ -3073,7 +3142,13 @@ impl Contact {
             let own = self.committed.map_or(0, |c| c.index);
             digest = mix(mix(digest ^ 1, a), own);
         }
-        digest
+        match self.own.key {
+            Some(key) if digest != 0 => {
+                let words = key.as_chunks().0.iter();
+                words.fold(digest, |d, b| mix(d, u64::from_le_bytes(*b)))
+            }
+            _ => digest,
+        }
     }
 
     /// Records the branch of [`crate::withhold::step`] that decided a
@@ -3182,11 +3257,16 @@ impl Contact {
         }
     }
 
+    /// Whether this voter's join was done by `t` ([`Contact::set_joined`]).
+    pub fn joined_by(&self, t: u64) -> bool {
+        self.joined.is_some_and(|j| t >= j)
+    }
+
     /// Whether this voter's state is established at `t`: its join was
     /// done by then, its state built since, and the naming in force at
     /// `t` names its key.
     pub fn established(&self, t: u64) -> bool {
-        self.joined.is_some_and(|j| t >= j) && !self.version_mismatch(t)
+        self.joined_by(t) && !self.version_mismatch(t)
     }
 
     /// Ends shadow unverified, as a naming that puts this voter first
@@ -3237,6 +3317,8 @@ impl Contact {
     pub fn diverge(&mut self) {
         self.withdraw(0);
         self.diverged = true;
+        let processed = self.own.processed.unwrap_or(u64::MAX);
+        self.diverged_from.get_or_insert(processed);
         self.own.diverged = true;
         self.awaited.clear();
         self.shadow_units.clear();
@@ -3244,6 +3326,12 @@ impl Contact {
 
     pub fn diverged(&self) -> bool {
         self.diverged
+    }
+
+    /// Whether a committed decision contradicted the timeline the tick
+    /// decided last was computed from.
+    pub(crate) fn set_contradicted(&mut self, contradicted: bool) {
+        self.contradicted = contradicted;
     }
 
     /// The unit and the log index of the committed verdict that diverged
@@ -3399,9 +3487,14 @@ impl Contact {
     /// entry at `index`, does not hold it unresolved and processed past
     /// `apply_ns`: its function state holds the entry's commands. A report
     /// whose unresolved list is full counts for nothing, since it may
-    /// leave the entry out.
+    /// leave the entry out. Nor does an engine that diverged before
+    /// `apply_ns`: it withheld every tick that holds the commands, and an
+    /// entry that stood for it would diverge the sound engines that hold it
+    /// unresolved, the last one too.
     pub fn applied_by_some(&self, index: u64, apply_ns: u64, now: u64) -> bool {
-        let own = self.committed.is_some_and(|c| c.index >= index)
+        let lost = |diverged_from: Option<u64>| diverged_from.is_some_and(|p| p < apply_ns);
+        let own = !lost(self.diverged_from)
+            && self.committed.is_some_and(|c| c.index >= index)
             && self.own.processed.is_some_and(|p| p >= apply_ns)
             && !self
                 .known
@@ -3410,7 +3503,7 @@ impl Contact {
         own || self
             .peers
             .iter()
-            .filter(|p| !self.silent(p.id, now))
+            .filter(|p| !self.silent(p.id, now) && !lost(p.diverged_from))
             .filter_map(|p| p.last.as_ref())
             .any(|r| {
                 r.own.role == Role::Engine
@@ -3601,8 +3694,25 @@ impl Contact {
         self.baselines.iter().map(|o| o.at).max().unwrap_or(0)
     }
 
+    /// Makes room for one more rank order: the oldest that names the key of
+    /// the one before it goes, else the oldest. A tick is of the key in
+    /// force at its outputs' last switch point, which with audio lies many
+    /// namings back, so the first naming of a key outlives the later ones.
+    fn forget_order(&mut self) {
+        if self.baselines.is_full() {
+            let same = self.baselines.windows(2).position(|o| o[0].key == o[1].key);
+            self.baselines.remove(same.map_or(0, |i| i + 1));
+        }
+    }
+
     fn baseline_at(&self, t: u64) -> Option<&Order> {
         self.baselines.iter().rev().find(|o| o.at <= t)
+    }
+
+    /// Whether `voter` is this one, or reported within `lapse` before `now`.
+    pub(crate) fn heard_within(&self, voter: NodeId, lapse: u64, now: u64) -> bool {
+        let heard = |p: &Peer| p.last.is_some() && now < p.rx_at + lapse;
+        voter == self.me || self.peer(voter).is_some_and(heard)
     }
 
     /// The engine voters of the newest configuration as the leader sees
@@ -3644,9 +3754,17 @@ impl Contact {
                 key: own.key,
                 versions: own.versions,
                 revision,
+                departing: self.departing_of(v).is_some(),
             });
         }
         out
+    }
+
+    /// Whether an engine voter in contact computes under another key than
+    /// the naming in force: only then does a naming need the revision a
+    /// roll moves the engines to.
+    pub fn mixed_keys(&self, now: u64) -> bool {
+        (self.candidates(now).iter()).any(|c| c.heard && self.other_key(c.key, now))
     }
 
     /// The peer this engine takes a class-3 core from at `now`: an engine
@@ -3670,17 +3788,54 @@ impl Contact {
             .map(|(id, _)| id)
     }
 
-    /// Whether a [`Contact::donor`] commits and does not depart: a donor
-    /// of this voter's key a diverged voter resyncs from.
+    /// Whether an engine peer of this voter's config hash commits, of any
+    /// key, and no `Departure` of it is in the log: a donor a diverged voter
+    /// resyncs beside. It joins on the leader's snapshot, which every key
+    /// shares.
     pub fn committing_donor(&self, now: u64) -> bool {
-        self.donor(now)
-            .and_then(|d| self.peer(d)?.last.as_ref())
-            .is_some_and(|r| r.departing.is_none() && self.committing(&r.own, now))
+        let leaves = |v| self.departures.iter().any(|(_, d, _)| d.voter == v);
+        self.peers.iter().any(|p| {
+            p.last.as_ref().is_some_and(|r| {
+                r.own.role == Role::Engine
+                    && r.own.config_hash == self.own.config_hash
+                    && !self.silent(p.id, now)
+                    && !leaves(p.id)
+                    && self.committing(&r.own, now)
+            })
+        })
+    }
+
+    /// Whether `voter` departs as the last engine whose state is sound while
+    /// one in contact that is not could take that state in a resync: its
+    /// departure waits for it. A decision on an entry an engine holds
+    /// unresolved can diverge it, so that engine is not known to be sound
+    /// before it processed a tick with the decision.
+    fn last_sound(&self, voter: NodeId, now: u64) -> bool {
+        let sound = |o: &Own, held: bool, settling: Option<u64>| {
+            let settled = settling.is_none_or(|s| o.processed > Some(s));
+            o.role == Role::Engine && o.built && !o.diverged && !held && settled
+        };
+        // An engine voter in contact, and whether its state is sound.
+        let engine = |v: NodeId| match v == self.me {
+            true => {
+                let held = self.unresolved_here().next().is_some();
+                Some((self.own, sound(&self.own, held, self.settling)))
+            }
+            false => {
+                let p = self.peer(v).filter(|_| !self.silent(v, now))?;
+                let r = p.last.as_ref()?;
+                Some((r.own, sound(&r.own, !r.unresolved.is_empty(), p.settling)))
+            }
+        };
+        let others = || (self.voters().into_iter().filter(|&v| v != voter)).filter_map(engine);
+        engine(voter).is_some_and(|(o, _)| sound(&o, false, None))
+            && !others().any(|(_, sound)| sound)
+            && others().any(|(o, _)| o.role == Role::Engine && o.built)
     }
 
     /// Whether this diverged, built engine asks to leave and join again as
-    /// a fresh incarnation, which takes the set's state from a donor: one
-    /// commits on its key ([`Contact::committing_donor`]). It leaves at the
+    /// a fresh incarnation, which takes the set's state: a donor commits
+    /// ([`Contact::committing_donor`]). It leaves at the
     /// apply of its resync `Departure` ([`Contact::resynced`]), which the
     /// leader commits through the departure gate ([`Contact::grant`]).
     pub fn resync(&self, now: u64) -> bool {
@@ -3691,11 +3846,10 @@ impl Contact {
     /// the voters of the newest configuration other than it that the
     /// leader hears, itself, the witness and diverged voters included,
     /// are a majority of every set, since a diverged voter keeps its store
-    /// and its vote; another engine voter of its key commits; every other
-    /// engine voter is heard, built and not filling, and committing,
-    /// withdrawn, or diverged and so waiting for its own resync; and every
-    /// engine voter that reports a revision reports the same one, so no
-    /// resync lands between the steps of a roll. A withdrawn engine keeps
+    /// and its vote; another engine voter commits, of any key; and every
+    /// other engine voter is heard, built and not filling, and committing,
+    /// withdrawn, or diverged and so waiting for its own resync, or
+    /// withholds for its key alone. A withdrawn engine keeps
     /// its store and its vote too, and resumes once the fresh incarnation
     /// commits beside the others. An engine down, unbuilt or filling holds
     /// the resync, so a resync never takes a second engine out of a set
@@ -3706,15 +3860,8 @@ impl Contact {
             true => Some(self.own),
             false => self.peer(v)?.last.as_ref().map(|r| r.own),
         };
-        let key = own(voter).and_then(|o| o.key);
         let donor = self.voters().iter().any(|&v| {
-            heard(v)
-                && own(v).is_some_and(|o| {
-                    o.role == Role::Engine
-                        && key.is_some()
-                        && o.key == key
-                        && self.committing(&o, now)
-                })
+            heard(v) && own(v).is_some_and(|o| o.role == Role::Engine && self.committing(&o, now))
         });
         let runs = |v: NodeId| {
             own(v).is_some_and(|o| {
@@ -3722,20 +3869,14 @@ impl Contact {
                     || (heard(v)
                         && o.built
                         && !o.filling
-                        && (o.diverged || o.withdrawn.is_some() || self.committing(&o, now)))
+                        && (o.diverged
+                            || o.withdrawn.is_some()
+                            || self.committing(&o, now)
+                            || o.processed.is_some() && self.other_key(o.key, now)))
             })
         };
-        let revision = |v: NodeId| match v == self.me {
-            true => self.revision,
-            false => self.peer(v)?.last.as_ref()?.revision,
-        };
         let voters = self.voters();
-        let mut revisions = (voters.iter())
-            .filter(|&&v| own(v).is_some_and(|o| o.role == Role::Engine))
-            .filter_map(|&v| revision(v));
-        let one_revision = revisions.next().is_none_or(|r| revisions.all(|o| o == r));
         donor
-            && one_revision
             && voters.iter().all(|&v| v == voter || runs(v))
             && !self.config.sets.is_empty()
             && (self.config.sets.iter())
@@ -3761,8 +3902,9 @@ impl Contact {
         })
     }
 
-    /// Rebuilds this diverged, built engine in place while no donor
-    /// commits on its key ([`Contact::committing_donor`]): it takes its own
+    /// Rebuilds this diverged, built engine in place while no donor commits
+    /// ([`Contact::committing_donor`]) and no decision contradicted its
+    /// timeline, which a rebuild cannot mend: it takes its own
     /// state as the set's ([`Contact::took_state`]), withdrawn from tick 0
     /// and a naming candidate again, so where every engine is diverged the
     /// set names a baseline again. An unbuilt one joins as it does, and one
@@ -3770,6 +3912,7 @@ impl Contact {
     pub fn rebuild(&mut self, now: u64) -> bool {
         let rebuilds = self.diverged
             && self.own.built
+            && !self.contradicted
             && self.departing.is_none()
             && !self.committing_donor(now);
         if rebuilds {
@@ -3853,6 +3996,24 @@ impl Contact {
             .filter(|p| self.addressees.contains(&p.id) && !self.silent(p.id, now))
             .filter_map(|p| p.last.as_ref())
             .any(|r| r.own.config_hash.is_some_and(|h| h != own))
+    }
+
+    /// The key this voter's log names last, committed or not, and where
+    /// every output of `splices` switched to it: the first switch point at
+    /// or after the apply point of the first naming of that key since
+    /// another's. `None` before a naming.
+    pub fn switched(
+        &self,
+        math: &impl IndexMath,
+        splices: &[crate::baseline::Splice],
+    ) -> Option<([u8; 32], u64)> {
+        let committed = self.baselines.iter().map(|o| (o.at, o.key));
+        let logged = self.namings.iter().map(|(_, o)| (o.at, o.key));
+        let mut newest = committed.chain(logged).rev().peekable();
+        let key = newest.peek()?.1;
+        let (at, _) = newest.take_while(|n| n.1 == key).last()?;
+        let points = splices.iter().filter_map(|s| s.first_unit(math, at));
+        Some((key, points.map(|p| p.0).max().unwrap_or(at)))
     }
 
     /// Whether this voter's key differs from the key of the baseline in

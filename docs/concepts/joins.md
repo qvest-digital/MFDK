@@ -406,7 +406,10 @@ diverged | observations | changed | unapplied
   dropped, nor are the largest w, g and M of all timings, by which a
   [silence](commit-and-withhold.md#evidence) counts.
   The rank order in force at the snapshot's boundary and every later one
-  stay; older ones are dropped with the boundary.
+  stay, and the first naming of each of the last 16 keys, since a tick
+  is of the key in force at its outputs' last
+  [switch point](commit-and-withhold.md#version-mismatch), which lies
+  before it. Older ones are dropped with the boundary.
 
 ## Membership
 

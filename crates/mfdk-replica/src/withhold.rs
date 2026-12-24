@@ -257,10 +257,35 @@ pub fn hold_ahead(contact: &mut Contact, c: &Computed, now: u64) {
     }
 }
 
+/// Whether [`step`], by `branch` at `now`, withheld `c` for the voter's key
+/// alone: its join was done by the tick's start, and it would have
+/// committed the tick but for its key. In shadow under another key no unit
+/// can be compared, so there the tick counts when it was clean and in time
+/// and a majority is in contact.
+pub fn for_key_alone(contact: &Contact, c: &Computed, branch: Branch, now: u64) -> bool {
+    let t = &c.tick;
+    contact.joined_by(t.start)
+        && match branch {
+            Branch::Mismatch => true,
+            Branch::Shadow => {
+                contact.version_mismatch(c.boundary)
+                    && c.clock_verified
+                    && !c.halted
+                    && c.may_commit_through
+                    && c.digest == 0
+                    && contact.unresolved_digest(t.start, now) == 0
+                    && now < t.due + c.k + contact.timing(t.start).d
+                    && contact.majority_contact(now)
+            }
+            _ => false,
+        }
+}
+
 /// Decides `c` at `now`, or `None` while it waits. A decided tick's status
 /// goes to the reports, and the entries held in time up to its start,
 /// applied by then, leave the contact core.
 pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
+    contact.set_contradicted(c.diverged);
     if c.diverged {
         contact.diverge();
     }
@@ -954,6 +979,24 @@ mod tests {
         assert_eq!(step(&mut cs[0], &last, 70 * MS), Some(Decision::Committed));
     }
 
+    // A committed decision contradicts the state a tick was computed from:
+    // the engine never takes that state for the set's, though nobody else
+    // commits. One that a verdict diverged does.
+    #[test]
+    fn an_engine_a_decision_contradicted_does_not_rebuild() {
+        for diverged in [true, false] {
+            let mut c = Contact::alone(1, T);
+            c.set_built(true, false);
+            c.diverge();
+            let tick = Computed {
+                diverged,
+                ..computed(0)
+            };
+            assert_eq!(step(&mut c, &tick, HOLD_END), Some(Decision::Withheld));
+            assert_eq!(c.rebuild(HOLD_END), !diverged);
+        }
+    }
+
     // 1 joins: missing its state it diverges on tick 0, then takes the
     // set's state by hand-off. No rank order names it, while 2 and 3
     // commit. It decides tick 1 at once, as in shadow, and the reports of
@@ -1430,62 +1473,202 @@ mod tests {
         }
     }
 
-    /// Three voters under a naming of key 1, the third of key 2 and at the
-    /// roll's target revision: the leader names it at `now`, and every
-    /// voter follows that naming. Returns the voters, the naming's apply
-    /// point and `now`.
-    fn handed_over() -> (std::vec::Vec<Contact>, u64, u64) {
-        use mfdk_time::{Harness, Rate};
+    // A voter of another key than the naming's, joined and in shadow as a
+    // fresh one is: a tick counts as withheld for its key alone only while
+    // nothing else would have withheld it. The naming of its own key ends
+    // that: in shadow it then has a unit to prove.
+    #[test]
+    fn only_a_clean_tick_in_time_is_withheld_for_the_key_alone() {
+        const LATER: Tick = Tick {
+            index: 5,
+            start: 100 * MS,
+            end: 120 * MS,
+            due: 130 * MS,
+            ..TICK
+        };
+        type Case = (&'static str, bool, fn(&mut Contact, &mut Computed) -> u64);
+        let cases: [Case; 12] = [
+            ("clean", true, |_, _| LATER.due),
+            ("out of shadow", true, |c, _| {
+                c.set_shadow(false);
+                LATER.due
+            }),
+            ("late", false, |_, _| LATER.due + T.d),
+            ("an input unread", false, |_, c| {
+                c.digest = 7;
+                LATER.due
+            }),
+            ("an entry learned late", false, |c, _| {
+                let late = naming(&[2], 1, LATER.start, 9);
+                c.follow(crate::store::Change::Committed(&late), LATER.due);
+                LATER.due
+            }),
+            ("suspect", false, |_, c| {
+                c.may_commit_through = false;
+                LATER.due
+            }),
+            ("halted", false, |_, c| {
+                c.halted = true;
+                LATER.due
+            }),
+            ("clock", false, |_, c| {
+                c.clock_verified = false;
+                LATER.due
+            }),
+            ("diverged", false, |_, c| {
+                c.diverged = true;
+                LATER.due
+            }),
+            ("not joined", false, |c, _| {
+                c.set_built(false, false);
+                LATER.due
+            }),
+            ("no majority", false, |c, _| {
+                *c = Contact::new(1, Role::Engine, T);
+                c.set_identity([2; 32], Default::default(), [0; 32]);
+                c.set_built(true, false);
+                c.set_joined(0);
+                c.set_shadow(true);
+                c.follow(
+                    crate::store::Change::Committed(&naming(&[2], 1, 40 * MS, 1)),
+                    0,
+                );
+                LATER.due
+            }),
+            ("a naming of its key", false, |c, _| {
+                c.follow(
+                    crate::store::Change::Committed(&naming(&[2], 2, LATER.start, 2)),
+                    0,
+                );
+                LATER.due
+            }),
+        ];
+        for (what, alone, change) in cases {
+            let mut cs = mesh();
+            for (i, c) in cs.iter_mut().enumerate() {
+                let key = if i == 0 { 2 } else { 1 };
+                c.set_identity([key; 32], Default::default(), [0; 32]);
+                c.set_built(true, false);
+                c.set_joined(0);
+                let first = naming(&[2], 1, 40 * MS, 1);
+                c.follow(crate::store::Change::Committed(&first), 0);
+            }
+            cs[0].set_shadow(true);
+            for now in (0..=LATER.due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            let mut c = Computed {
+                tick: LATER,
+                boundary: LATER.start,
+                ..computed(0)
+            };
+            let now = change(&mut cs[0], &mut c);
+            // The set stays in contact until then.
+            for now in (LATER.due..=now).step_by(PERIOD as usize).skip(1) {
+                round(&mut cs, now, &[]);
+            }
+            assert_eq!(
+                step(&mut cs[0], &c, now),
+                Some(Decision::Withheld),
+                "{what}"
+            );
+            let branch = cs[0].take_branch().unwrap();
+            assert_eq!(for_key_alone(&cs[0], &c, branch, now), alone, "{what}");
+        }
+    }
 
-        use crate::baseline::Splice;
-        use crate::leader::Leader;
-        use crate::stamp::Lead;
+    // An engine of the old key, an engine of the new one and a witness. The
+    // old key's log lags: reports alone tell it that the naming committed,
+    // in time or past the deadline. The new key's log commits it in time or
+    // late. The tick at the naming's apply point has one content: held
+    // late by both, the same entry gives each key a digest of its own.
+    #[test]
+    fn a_log_that_lags_past_a_naming_leaves_one_key_to_a_tick() {
         use crate::store::Change;
-        let rate = Rate::new(50, 1).unwrap();
+        const LATER: Tick = Tick {
+            index: 5,
+            start: 100 * MS,
+            end: 120 * MS,
+            due: 130 * MS,
+            ..TICK
+        };
+        let to = naming(&[2], 2, LATER.start, 2);
+        let (in_time, late) = (12 * MS, 90 * MS);
+        for (old, new) in [
+            (in_time, in_time),
+            (in_time, late),
+            (late, in_time),
+            (late, late),
+        ] {
+            let mut cs = mesh();
+            cs[2] = Contact::new(3, Role::Witness, T);
+            let mut config = Config::default();
+            let voters = Fixed::from_slice(&[1, 2, 3]).unwrap();
+            config.sets.push(voters).unwrap();
+            cs[2].set_config(config, &[]);
+            for (i, c) in cs.iter_mut().enumerate() {
+                if i < 2 {
+                    c.set_identity([i as u8 + 1; 32], Default::default(), [0; 32]);
+                }
+                c.follow(Change::Committed(&naming(&[1], 1, 40 * MS, 1)), 0);
+                if i > 0 {
+                    c.follow(Change::Stored(&to), 10 * MS);
+                }
+            }
+            let mut decided = [None, None];
+            for now in (10 * MS..=LATER.due + 40 * MS).step_by(PERIOD as usize) {
+                if now == in_time {
+                    cs[2].follow(Change::Committed(&to), now);
+                }
+                if now == new {
+                    cs[1].follow(Change::Committed(&to), now);
+                }
+                // The witness's reports tell each engine of the commit.
+                let cut = [(3, 1), (3, 2)];
+                let cut: std::vec::Vec<_> = (cut.into_iter().zip([old, new]))
+                    .filter(|(_, from)| now < *from)
+                    .map(|(link, _)| link)
+                    .collect();
+                round(&mut cs, now, &cut);
+                for v in 0..2 {
+                    let c = Computed {
+                        tick: LATER,
+                        boundary: LATER.start,
+                        rank: cs[v].rank(LATER.start),
+                        ..computed(0)
+                    };
+                    if decided[v].is_none() {
+                        decided[v] = step(&mut cs[v], &c, now);
+                    }
+                }
+            }
+            let commits = decided.iter().flatten();
+            let commits = commits.filter(|d| **d != Decision::Withheld).count();
+            assert_eq!(commits, 1, "known at {old}, {new}: {decided:?}");
+        }
+    }
+
+    /// Three voters under a naming of key 1, the third of key 2, which a
+    /// second naming in every log at `now` puts in force. Returns the
+    /// voters, that naming's apply point and `now`.
+    fn handed_over() -> (std::vec::Vec<Contact>, u64, u64) {
+        use crate::store::Change;
         let mut cs = mesh();
-        for (i, c) in cs.iter_mut().enumerate() {
-            let (key, revision) = if i == 2 { (2, 12) } else { (1, 11) };
+        for (c, key) in cs.iter_mut().zip([1, 1, 2]) {
             c.set_identity([key; 32], Default::default(), [0; 32]);
-            c.set_revision(revision);
             c.set_built(true, false);
             c.set_ready(true);
             c.follow(Change::Committed(&naming(&[1], 1, 40 * MS, 1)), 0);
         }
-        for t in (0..TICK.due).step_by(PERIOD as usize) {
-            round(&mut cs, t, &[]);
-        }
-        let video = Splice {
-            output: 0,
-            rate,
-            ticks: 1,
-        };
-        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS), Default::default());
-        let now = 50 * MS;
-        for t in (TICK.due..=now).step_by(PERIOD as usize) {
+        let (now, at) = (50 * MS, 100 * MS);
+        for t in (0..=now).step_by(PERIOD as usize) {
             for c in &mut cs {
-                c.set_processed(Some(t), None);
+                c.set_processed((t >= TICK.due).then_some(t), None);
             }
             round(&mut cs, t, &[]);
         }
-        let entry = leader.name(&Harness, &mut cs[0], &[video], Some(12), now);
-        let entry = entry.expect("a naming of the new key");
-        let crate::entry::Body::Baseline {
-            order,
-            key,
-            apply_ns,
-            ..
-        } = &entry.body
-        else {
-            panic!("{entry:?}");
-        };
-        assert_eq!((&order[..], *key), (&[3][..], [2; 32]));
-        let at = *apply_ns;
-        let raft = openraft::Entry {
-            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 2),
-            payload: openraft::EntryPayload::Normal(entry.encode().unwrap()),
-        };
         for c in &mut cs {
-            c.follow(Change::Committed(&raft), now);
+            c.follow(Change::Committed(&naming(&[3], 2, at, 2)), now);
         }
         (cs, at, now)
     }
@@ -1500,10 +1683,9 @@ mod tests {
         decide_at
     }
 
-    // A roll that changes the key but no version: the leader names the
-    // ready replica of the new key at the roll's target revision, and every
-    // tick is committed by one key, the old one up to the switch point and
-    // the new one from it.
+    // A roll that changes the key but no version: after a naming of the new
+    // key every tick is committed by one key, the old one up to the switch
+    // point and the new one from it.
     #[test]
     fn an_equal_versions_roll_hands_over_with_no_tick_withheld() {
         let (mut cs, at, now) = handed_over();

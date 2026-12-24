@@ -56,31 +56,46 @@ pub const CLASSIFY_BUDGET: u64 = S / 2;
 /// How long a gated departure waits at the gate, in ns.
 pub const T_GATE: u64 = 120 * S;
 
-/// How long a departure takes after the gate, in ns: its writes until A
-/// and leaving.
-pub const T_DRAIN: u64 = 20 * S;
+/// The longest the outputs may take from one switch point to the next, in
+/// ns: the last engine of a key writes up to one before it leaves. A set
+/// whose outputs take longer does not start.
+pub const SWITCH_MAX: u64 = 60 * S;
 
-/// What the grace period keeps past [`T_DRAIN`], in ns.
+/// What a departure takes after the gate beside its wait for a switch
+/// point, in ns: its class, the [`hand_over`] of its leadership and the
+/// leader's [`HOLD`](crate::leader::HOLD), in whole seconds as the grace
+/// period is. What rounding up leaves is for the naming and the
+/// `Departure` to commit, their lead, and the skew budget.
+const HAND_OVER: u64 =
+    (CLASSIFY_BUDGET + hand_over(crate::ELECTION_MAX_MS) + crate::leader::HOLD).next_multiple_of(S);
+
+/// How long a voter has after the gate, or after SIGTERM without one, in
+/// ns: a wait for the outputs' next switch point and the hand-over. The
+/// last engine of sound state waits as long for a resync that takes its
+/// state.
+pub const DRAIN: u64 = SWITCH_MAX + HAND_OVER;
+
+/// What the grace period keeps past [`DRAIN`], in ns.
 pub const MARGIN: u64 = 10 * S;
 
 /// The `terminationGracePeriodSeconds` of every pod of a 2 + W set, in ns:
 /// the HelmRelease timeout of 600 s, 25 s for the revert of the templates,
 /// 30 s for the remedy's delete, 5 s for the reverted witness's join,
-/// [`T_DRAIN`] and [`MARGIN`].
-pub const GRACE_2W: u64 = 690 * S;
+/// [`DRAIN`] and [`MARGIN`].
+pub const GRACE_2W: u64 = 660 * S + DRAIN + MARGIN;
 
 /// The `terminationGracePeriodSeconds` of a voter, in ns: [`GRACE_2W`] at
-/// 2 + W, else [`T_GATE`], [`T_DRAIN`] and [`MARGIN`].
+/// 2 + W, else [`T_GATE`], [`DRAIN`] and [`MARGIN`].
 ///
 /// ```
 /// use mfdk_replica::depart::grace;
-/// assert_eq!(grace(false), 150_000_000_000);
-/// assert_eq!(grace(true), 690_000_000_000);
+/// assert_eq!(grace(false), 196_000_000_000);
+/// assert_eq!(grace(true), 736_000_000_000);
 /// ```
 pub fn grace(two_plus_w: bool) -> u64 {
     match two_plus_w {
         true => GRACE_2W,
-        false => T_GATE + T_DRAIN + MARGIN,
+        false => T_GATE + DRAIN + MARGIN,
     }
 }
 
@@ -254,7 +269,7 @@ pub enum Step {
     Leave(Option<Unfinished>),
 }
 
-/// The step of a departure its deadline cut short: [`T_DRAIN`] after the
+/// The step of a departure its deadline cut short: [`DRAIN`] after the
 /// gate, or after SIGTERM without one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unfinished {
@@ -296,10 +311,10 @@ impl std::fmt::Display for Unfinished {
 /// A voter that leads hands over while a successor is in contact, and
 /// asks for its own `Departure` otherwise. A gated departure waits at
 /// most [`T_GATE`], then asks to depart ungated and raises
-/// `departure_gate_timeout`; the sequence ends within [`T_DRAIN`] after
+/// `departure_gate_timeout`; the sequence ends within [`DRAIN`] after
 /// the gate, or after SIGTERM without one. At 2 + W a roll's gated wait,
 /// the witness's and an engine's while the witness is out of contact at
-/// `T_gate`, gives up only at the grace less `T_drain` and 10 s instead.
+/// `T_gate`, gives up only at the grace less [`DRAIN`] and 10 s instead.
 ///
 /// ```
 /// use mfdk_replica::depart::{Class, Drain, Seen, Set, Step, T_GATE};
@@ -385,7 +400,7 @@ impl Drain {
             let from = a.max(*self.committed_at.get_or_insert(now));
             return if now >= from.saturating_add(self.set.skew) {
                 Step::Leave(None)
-            } else if now >= end + T_DRAIN {
+            } else if now >= end + DRAIN {
                 Step::Leave(Some(Unfinished::Write))
             } else {
                 Step::Write { until: a }
@@ -407,7 +422,7 @@ impl Drain {
             }
         }
         let bound = match self.gate_end {
-            Some(end) => end + T_DRAIN,
+            Some(end) => end + DRAIN,
             None => self.gate_bound(),
         };
         if seen.leads && seen.successor && self.hands_over {
@@ -424,7 +439,7 @@ impl Drain {
     }
 
     fn gate_bound(&self) -> u64 {
-        let exempt = self.set.grace.saturating_sub(T_DRAIN + MARGIN);
+        let exempt = self.set.grace.saturating_sub(DRAIN + MARGIN);
         match (self.exempt, self.set.role) {
             (true, Role::Witness) => self.sigterm + exempt,
             (true, Role::Engine) => self.sigterm + exempt.max(T_GATE),
@@ -505,7 +520,7 @@ pub struct Silence {
 /// ```
 /// assert_eq!(mfdk_replica::depart::hand_over(600), 3_600_000_000);
 /// ```
-pub fn hand_over(election_timeout_max_ms: u64) -> u64 {
+pub const fn hand_over(election_timeout_max_ms: u64) -> u64 {
     6 * election_timeout_max_ms * 1_000_000
 }
 
@@ -531,8 +546,8 @@ impl Silence {
         self.departing = true;
     }
 
-    /// Whether this engine is diverged beside a donor that commits on its
-    /// key ([`Contact::committing_donor`](crate::contact::Contact::committing_donor)),
+    /// Whether this engine is diverged beside a donor that commits
+    /// ([`Contact::committing_donor`](crate::contact::Contact::committing_donor)),
     /// read every period: while it is, it hands over whenever it leads, as
     /// a departing voter does, since it commits nothing and takes no
     /// resync while it leads.
@@ -767,11 +782,24 @@ mod tests {
         assert!(Eviction.hands_over(false) && !Stop.hands_over(true));
     }
 
+    // The chart's pods get the grace the departure counts on.
+    #[test]
+    fn the_chart_renders_the_grace() {
+        let pods = include_str!("../../../chart/mfdk-chart/templates/_pod.tpl");
+        let [n, w] = [grace(false), grace(true)].map(|g| g / S);
+        let engine = format!("terminationGracePeriodSeconds: {{{{ ternary 30 (ternary {w} {n} ");
+        let witness = format!("terminationGracePeriodSeconds: {w}\n");
+        assert!(
+            pods.contains(&engine) && pods.contains(&witness),
+            "{n}, {w}"
+        );
+    }
+
     fn set(role: Role, two_plus_w: bool) -> Set {
         Set {
             role,
             two_plus_w,
-            grace: 690 * S,
+            grace: GRACE_2W,
             skew: 40 * MS,
         }
     }
@@ -850,31 +878,31 @@ mod tests {
         }
     }
 
-    // Ungated, everything ends within T_drain of SIGTERM.
+    // Ungated, everything ends within the drain from SIGTERM.
     #[test]
-    fn an_ungated_departure_ends_within_t_drain_of_sigterm() {
+    fn an_ungated_departure_ends_within_its_drain_of_sigterm() {
         let mut d = Drain::new(Class::Eviction, true, set(Role::Engine, false), S);
-        assert_eq!(d.step(seen(true, None), S + T_DRAIN - 1), Step::HandOver);
+        assert_eq!(d.step(seen(true, None), S + DRAIN - 1), Step::HandOver);
         let left = Step::Leave(Some(Unfinished::HandOver));
-        assert_eq!(d.step(seen(true, None), S + T_DRAIN), left);
+        assert_eq!(d.step(seen(true, None), S + DRAIN), left);
         let mut d = Drain::new(Class::ScaleIn, true, set(Role::Engine, false), S);
         let left = Step::Leave(Some(Unfinished::Departure));
-        assert_eq!(d.step(seen(false, None), S + T_DRAIN), left);
+        assert_eq!(d.step(seen(false, None), S + DRAIN), left);
     }
 
-    // Past T_gate it asks to depart ungated, then has T_drain for the
+    // Past T_gate it asks to depart ungated, then has the drain for the
     // commit and the writes.
     #[test]
-    fn a_roll_gives_up_the_gate_at_t_gate_and_ends_t_drain_after() {
+    fn a_roll_gives_up_the_gate_at_t_gate_and_ends_its_drain_after() {
         let mut d = Drain::new(Class::Roll, true, set(Role::Engine, false), 0);
         let none = seen(false, None);
         assert_eq!(d.step(none, T_GATE - 1), Step::Wait { gated: true });
         assert_eq!(d.step(none, T_GATE), Step::Wait { gated: false });
         assert!(d.timed_out());
-        let a = T_GATE + T_DRAIN - MS;
+        let a = T_GATE + DRAIN - MS;
         let at = Some((a, true));
         let cut = Step::Leave(Some(Unfinished::Write));
-        assert_eq!(d.step(seen(false, at), T_GATE + T_DRAIN), cut);
+        assert_eq!(d.step(seen(false, at), T_GATE + DRAIN), cut);
         // A commit in time is written until A.
         let mut d = Drain::new(Class::Roll, true, set(Role::Engine, false), 0);
         let at = Some((T_GATE + 10 * MS, true));
@@ -887,11 +915,10 @@ mod tests {
     }
 
     // At 2 + W the witness has no T_gate, and an engine whose wait finds the
-    // witness out of contact at T_gate waits on to the grace bound: 690 s
-    // less T_drain and 10 s.
+    // witness out of contact at T_gate waits on to the grace bound, 660 s.
     #[test]
     fn at_2_plus_w_a_wait_for_the_other_set_gives_up_only_at_the_grace_bound() {
-        let grace_bound = (690 - 20 - 10) * S;
+        let grace_bound = 660 * S;
         let mut w = Drain::new(Class::Roll, true, set(Role::Witness, true), 0);
         let none = seen(false, None);
         assert_eq!(w.step(none, T_GATE), Step::Wait { gated: true });

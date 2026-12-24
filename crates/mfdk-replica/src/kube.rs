@@ -1,6 +1,7 @@
 //! The voter's use of the Kubernetes API, over its pod's service
 //! account: the read of its own StatefulSet that classifies its
-//! departure, and at 2 + W the engine leader's remedy for a pod a revert
+//! departure, the leader's read of the revision a roll moves the engines
+//! to, and at 2 + W the engine leader's remedy for a pod a revert
 //! left behind.
 //!
 //! ```text
@@ -13,6 +14,7 @@
 //! GET /apis/apps/v1/namespaces/<ns>/statefulsets/<set>
 //!   spec.replicas, status.updateRevision, metadata.deletionTimestamp
 //!   -> depart::Api
+//!   status.updateRevision -> baseline::revision_digest
 //!
 //! the remedy, each StatefulSet with currentRevision == updateRevision:
 //! GET /api/v1/namespaces/<ns>/pods/<set>-<ordinal>
@@ -54,6 +56,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
+use crate::baseline::revision_digest;
 use crate::contact::Timing;
 use crate::depart::Api;
 
@@ -177,6 +180,12 @@ impl Kube {
             ordinal: self.ordinal,
             deleting: !set["metadata"]["deletionTimestamp"].is_null(),
         })
+    }
+
+    /// The digest of the revision the pod's StatefulSet moves its pods to.
+    pub async fn target(&self) -> io::Result<u64> {
+        let (_, update, _) = self.revisions(&self.set).await?;
+        Ok(revision_digest(&update))
     }
 
     /// The current and update revisions of the StatefulSet `set`, and its

@@ -253,7 +253,7 @@ impl Rejoin {
             self.count("diverged")?;
             self.store.empty()?;
             return Err(rejoin(
-                "diverged: a donor commits on its key, a fresh incarnation joins",
+                "diverged: a donor commits, a fresh incarnation joins",
             ));
         }
         match refused.or(turn.act) {

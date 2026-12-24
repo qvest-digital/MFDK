@@ -13,7 +13,7 @@ tests:
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
       - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/mode"]', value: n}
       - equal: {path: spec.serviceName, value: r-tcgen-peers}
-      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 150}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 196}
       - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {medium: Memory, sizeLimit: 24Mi}}}
       - notExists: {path: 'spec.template.spec.containers[0].resources.requests["ephemeral-storage"]'}
       - contains:

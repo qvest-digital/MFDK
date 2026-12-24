@@ -53,7 +53,7 @@ use std::time::Duration;
 use mfdk_mxl::flow::{lateness, ordered_merge};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
-use mfdk_replica::baseline::{PAGE, Splice};
+use mfdk_replica::baseline::{PAGE, Splice, revision_digest};
 use mfdk_replica::contact::{Contact, LEAST_WINDOW, Tick, Timing};
 use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
@@ -109,6 +109,9 @@ pub const REMEDY: (Duration, Duration) = (
     Duration::from_secs(5),
     Duration::from_nanos(mfdk_replica::kube::T_DEL),
 );
+/// How often the leader reads the revision a roll moves the engines to,
+/// while their keys differ.
+const TARGET: Duration = Duration::from_millis(500);
 const MS: u64 = 1_000_000;
 
 /// The clock guard g a descriptor declares by default.
@@ -589,13 +592,21 @@ pub struct Replica {
     /// withholding every tick unless it is added, for restart empty.
     pub emptied: bool,
     /// Its place in the set for a departure: an engine, at 2 + W or not,
-    /// the grace of its pod and the set's skew budget.
+    /// the grace of its pod and the set's skew budget. Its drain is the
+    /// longest; the lane's outputs give their own.
     pub departure: Set,
     /// Ticks the contact core committed after the lane withheld them, so
     /// their member flows hold INVALID: the fence took each answer once it
     /// had moved on to a later tick, or the decider dropped the tick at its
     /// last instant with an output committed.
     pub committed_late: Arc<AtomicU64>,
+    /// One past the newest tick withheld on every output, where on any,
+    /// for this replica's key alone ([`withhold::for_key_alone`]); 0
+    /// before one.
+    pub keyed: Arc<AtomicU64>,
+    /// The digest of the revision a roll moves the engines to, for the
+    /// namings of this replica's lead ([`follow_target`]).
+    target: Arc<Mutex<Option<u64>>>,
     /// Raises the leader entered only up to the allowance, `margin_ceiling`:
     /// counted once each time the requirement first exceeds it.
     pub raise_refused: Arc<AtomicU64>,
@@ -873,6 +884,9 @@ impl Replica {
         contact.set_booked(target);
         contact.declare_guard(guard(s.descriptor));
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
+        if let Some(revision) = var("MFDK_REVISION") {
+            contact.set_revision(revision_digest(&revision));
+        }
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
         // Default and every engine reports itself built from its start,
@@ -971,6 +985,11 @@ impl Replica {
         let logs = others.chain([(slot.clone(), own_log.clone())]).collect();
         let (raise_refused, raise_capped) =
             (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
+        let kube = {
+            #[allow(deprecated)]
+            let provider = Arc::new(ring::default_provider());
+            Kube::from_env(&var, provider).ok().flatten().map(Arc::new)
+        };
         let mut lead = Form {
             raft: raft.clone(),
             store: store.clone(),
@@ -1007,11 +1026,7 @@ impl Replica {
             floor: s.floor,
             raise_refused: raise_refused.clone(),
             raise_capped: raise_capped.clone(),
-            kube: {
-                #[allow(deprecated)]
-                let provider = Arc::new(ring::default_provider());
-                Kube::from_env(&var, provider).ok().flatten().map(Arc::new)
-            },
+            kube: kube.clone(),
             reading: None,
             classified: BTreeSet::new(),
             told: String::new(),
@@ -1020,6 +1035,13 @@ impl Replica {
             epochs: endpoint.epochs().clone(),
             boot,
         };
+        let target = Arc::<Mutex<Option<u64>>>::default();
+        runtime.spawn(follow_target(
+            kube,
+            raft.clone(),
+            exchange.clone(),
+            target.clone(),
+        ));
         runtime.spawn(async move {
             loop {
                 lead.turn().await;
@@ -1050,6 +1072,8 @@ impl Replica {
                 skew: skew(&timing),
             },
             committed_late: Arc::default(),
+            keyed: Arc::default(),
+            target,
             raise_refused: raise_refused.clone(),
             raise_capped: raise_capped.clone(),
             record,
@@ -1132,9 +1156,10 @@ impl Replica {
             let mut entries: Vec<Entry> = Vec::new();
             if full_at.is_none_or(|at| at.elapsed() >= TURN) {
                 full_at = Some(std::time::Instant::now());
+                let target = *self.target.lock().unwrap_or_else(|e| e.into_inner());
                 entries = self
                     .exchange
-                    .with(|c, now| leader.name(math, c, splices, None, now))
+                    .with(|c, now| leader.name(math, c, splices, target, now))
                     .into_iter()
                     .collect();
                 // Each unit the baseline reports, once every engine did.
@@ -1152,7 +1177,7 @@ impl Replica {
                 entries.extend(verdicts);
                 entries.extend(
                     self.exchange
-                        .with(|c, now| leader.depart(math, c, term, now)),
+                        .with(|c, now| leader.depart(math, c, splices, term, now)),
                 );
                 entries.extend(self.exchange.with(|c, now| {
                     let commands = self.commands.get();
@@ -2235,6 +2260,47 @@ impl<M: Marker + Send + Sync> Form<M> {
     }
 }
 
+/// Takes the newest read of the revision a roll moves the engines to: none
+/// where it failed or nothing was asked, whatever an earlier one said.
+fn keep_target<E>(target: &Mutex<Option<u64>>, read: Result<Option<u64>, E>) {
+    *target.lock().unwrap_or_else(|e| e.into_inner()) = read.unwrap_or(None);
+}
+
+/// Keeps `target`, the revision a roll moves the engines to, read every
+/// [`TARGET`] while this replica leads and the engines' keys differ, and
+/// forgets it otherwise: a target of an earlier roll or an earlier lead
+/// would hand the output back. There is none outside a cluster or while
+/// the read fails.
+async fn follow_target(
+    kube: Option<Arc<Kube>>,
+    raft: Raft,
+    exchange: Arc<Exchange>,
+    target: Arc<Mutex<Option<u64>>>,
+) {
+    let mut told = String::new();
+    loop {
+        let leads = raft.metrics().borrow().state == ServerState::Leader && exchange.may_lead();
+        let mut answer = Ok(None);
+        if leads && exchange.with(|c, now| c.mixed_keys(now)) {
+            if let Some(kube) = &kube {
+                answer = kube.target().await.map(Some);
+            }
+            let failed = answer.as_ref().err().map(ToString::to_string);
+            let failed = failed.unwrap_or_default();
+            if failed != told && !failed.is_empty() {
+                log::log(
+                    events::REPLICA_TARGET_UNREAD,
+                    &format!("roll: the API: {failed}"),
+                    Value::Null,
+                );
+            }
+            told = failed;
+        }
+        keep_target(&target, answer);
+        tokio::time::sleep(TARGET).await;
+    }
+}
+
 /// The voters to change to from the newest configuration, `configs`: one
 /// voter set, or the old and the new half of a joint one, and whether it
 /// is `committed`. openraft leaves a change in its joint configuration
@@ -2398,6 +2464,11 @@ pub struct Decider {
     /// after it is processed: that fault has ended, and the record is
     /// cleared. 0 for a fault in no call.
     recorded: Option<u64>,
+    /// [`Replica::keyed`].
+    keyed: Arc<AtomicU64>,
+    /// Whether an output of the oldest tick was withheld for another cause
+    /// than the replica's key.
+    other_cause: bool,
     /// Whether the divergence in force was logged, at the first tick
     /// withheld under it.
     told_diverged: bool,
@@ -2476,6 +2547,8 @@ pub fn fence(
             .recorded
             .as_ref()
             .map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
+        keyed: replica.keyed.clone(),
+        other_cause: false,
         told_diverged: false,
         clean_from: 0,
         stepped: 0,
@@ -2722,7 +2795,7 @@ impl Decider {
         };
         let t = held.times;
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
-        let branches = &mut self.branches;
+        let (branches, other_cause) = (&mut self.branches, &mut self.other_cause);
         let mut changed = Vec::new();
         let (hashed, block, clock) = (&self.hashed_now, self.block, &self.clock);
         let mut shadow = false;
@@ -2803,9 +2876,13 @@ impl Decider {
                 alone &= !contact.named_at(&computed.tick)
                     && contact.held(&computed.tick).is_none_or(|d| d == 0);
                 let decision = withhold::step(contact, &computed, now);
-                withheld |= decision == Some(Decision::Withheld);
-                *d = decision.map(|d| d != Decision::Withheld);
-                if let Some(b) = contact.take_branch()
+                let withholds = decision == Some(Decision::Withheld);
+                withheld |= withholds;
+                *d = decision.map(|_| !withholds);
+                let branch = contact.take_branch();
+                *other_cause |= withholds
+                    && !branch.is_some_and(|b| withhold::for_key_alone(contact, &computed, b, now));
+                if let Some(b) = branch
                     && branch_changed(&mut branches[output], b)
                 {
                     changed.push((output, b));
@@ -2871,7 +2948,7 @@ impl Decider {
             log::log(
                 events::REPLICA_WITHHOLD_BRANCH,
                 &format!("output {output}: {}", b.as_str()),
-                json!({"output": output, "branch": b.as_str()}),
+                json!({"output": output, "branch": b.as_str(), "tick": held.tick}),
             );
         }
         let answer = verdict(&self.decided).map(|commit| match commit {
@@ -2882,6 +2959,9 @@ impl Decider {
             false => Answer::Withhold,
         });
         let answered = answer.is_some_and(|a| self.answers.push((held.tick, a)).is_ok());
+        if answered && verdict(&self.decided) == Some(false) && !self.other_cause {
+            self.keyed.store(held.tick + 1, Ordering::Release);
+        }
         let dropped = !answered && now >= t.withhold;
         if dropped {
             // The lane withheld it unanswered, so its member flows hold
@@ -2896,6 +2976,7 @@ impl Decider {
         if done {
             self.open.pop_front();
             self.decided.fill(None);
+            self.other_cause = false;
         }
         done
     }
@@ -4254,5 +4335,18 @@ mod tests {
         assert_eq!(digest(&hex), Some([10; 32]));
         assert_eq!(digest("sha256:0a"), None);
         assert_eq!(digest(&"0a".repeat(32)), None);
+    }
+
+    // A target of an earlier roll would hand the output back: one that is
+    // not read again is forgotten.
+    #[test]
+    fn a_target_not_read_again_is_forgotten() {
+        let target = Mutex::new(None);
+        for none in [Ok(None), Err("the API is away")] {
+            keep_target(&target, Ok::<_, &str>(Some(7)));
+            assert_eq!(*target.lock().unwrap(), Some(7));
+            keep_target(&target, none);
+            assert_eq!(*target.lock().unwrap(), None);
+        }
     }
 }

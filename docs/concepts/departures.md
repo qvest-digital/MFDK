@@ -86,13 +86,25 @@ gated request --(none outstanding; a roll or unknown:
                  without it a majority of every set, a
                  donor commits, every other engine heard,
                  built, not filling, and committing,
-                 withdrawn or diverged, every engine on
-                 one revision)--------------------------> one Departure:
+                 withdrawn, diverged or withholding for
+                 its key alone)-------------------------> one Departure:
                                                           witness first,
                                                           then lowest id
 the leader's own, while another voter asks -------------> waits
 a resync while a voter departs for another cause -------> not asking
+the last engine of sound state beside a diverged one ---> not asking
 ```
+
+The last engine whose state is sound waits for the resync that takes this
+state: at its gate up to the gate's bound, and in an eviction, which has
+no gate, up to the end of its drain, 66 s. Past that it leaves, and the
+set stays dark if no resync was done. A decision on a late command can
+diverge an engine that holds it [unresolved](commit-and-withhold.md), so
+that one counts as sound again only once it processed a tick with the
+decision. The leader learns of it from that engine's reports. If none
+showed the command unresolved, as where the log of an engine that lost its
+network returns before its next report, the engine counts as sound before
+that tick, and the last engine of sound state can leave too early.
 
 A gated `Departure` is outstanding while the configuration still names
 its voter and the leader's log holds it, the leader stamped it in this
@@ -117,8 +129,8 @@ the leadership over.
 | bound | value | applies to |
 |---|---|---|
 | `T_GATE` | 120 s | a gated wait |
-| grace less `T_DRAIN` and 10 s | 660 s at a 690 s grace | a roll at 2 + W: the witness's gated wait, and an engine's whose wait finds the witness out of contact at `T_gate` |
-| `T_DRAIN` | 20 s | everything after the gate, or after SIGTERM without one |
+| grace less `DRAIN` and 10 s | 660 s at a 736 s grace | a roll at 2 + W: the witness's gated wait, and an engine's whose wait finds the witness out of contact at `T_gate` |
+| drain (`depart::DRAIN`) | 66 s: up to 60 s from one [switch point](commit-and-withhold.md#where-a-key-can-switch) of the outputs to the next, and 6 s for the hand-over | everything after the gate, or after SIGTERM without one |
 
 Past its gate bound a voter reports its departure ungated, which the
 leader stamps at once, but for a voter that is
@@ -156,7 +168,9 @@ election off. An engine whose log is as new as the leader's can then
 win the election; at 2 + W the witness may win first and hand over
 again. A witness that leads hands over the same way once a successor
 caught up, and so does a diverged engine leader beside an engine that
-commits on its key ([replication](replication.md#restart-empty)).
+commits ([replication](replication.md#restart-empty)). Its successor may
+be an engine that departs, while the log holds no `Departure` of it: an
+engine that resyncs takes the leader's state, so a sound one has to lead.
 Without a successor a departing leader leads on, appending
 and stamping, and its quorum gate keeps running.
 
@@ -240,12 +254,21 @@ there is no answer, and the class comes from contact.
 
 | bound | value |
 |---|---|
-| grace (`depart::grace`) | 150 s at N, 690 s at 2 + W, the pod's `terminationGracePeriodSeconds` |
+| grace (`depart::grace`) | the gate and `DRAIN`, plus 10 s: 196 s at N, 736 s at 2 + W, the pod's `terminationGracePeriodSeconds` |
 | skew budget (`replica::skew`) | `2(D + w + 2g + J_w)`, D 10 ms, J_w 0.2 ms, rounded up to 0.1 ms, at least 40 ms; 0 for the witness |
 | the release after `Leave` | `MARGIN`, 10 s, ending 1 s before the grace counted from the signal at the latest; past it `_exit(0)` with a termination message |
 
 A `Leave` that a deadline cut short exits 0 with a termination message
 naming the step; a release past its bound names that step as well.
+
+While a ready engine of another compatibility key could follow it, the
+last ready engine of the key named last gets its `Departure` only once
+the log holds a naming of that other key. It waits up to 1 s
+(`leader::HOLD`) for one that is built and neither diverged nor departing
+but not ready, which it may be for a few ticks after a stall; one not
+heard for 0.5 s no longer counts. No `Departure` applies before
+the outputs switched to the key named last
+([Version mismatch](commit-and-withhold.md#version-mismatch)).
 
 ## The pod a revert left behind
 

@@ -74,18 +74,32 @@
 //! The engines rank by their number, as under a naming learned in time,
 //! and record only the units they commit. No case has both such an outage
 //! and an input folded into the state.
+//!
+//! A case can roll every engine slot to another compatibility key, in a
+//! StatefulSet's order. The key enters every tick's content. The leader
+//! then names baselines, judges units and grants departures with the real
+//! [`Leader`], as an engine does each turn, and reads the revision the roll
+//! moves the set to as an engine does. A voter reports ready by the
+//! engines' rule, on a tick it committed or withheld for its key alone. A
+//! case can send the roll to another key, evict or stop the first
+//! replacement, take the API away and silence the leader, each at any time,
+//! and roll to a revision that keeps the key. A diverged voter of a roll
+//! asks for its resync, leaves as the leader grants it and joins again on
+//! the leader's snapshot, and one that leads hands over first.
 
 use std::collections::BTreeMap;
 
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
-use mfdk_replica::depart::{Class, Departure, Drain, Seen, Set, Silence, Step};
+use mfdk_replica::depart::{
+    self, CLASSIFY_BUDGET, Class, Departure, Drain, Seen, Set, Silence, Step,
+};
 use mfdk_replica::entry::{
     Body, CANCEL, CommandId, Entry as Logged, Envelope, Late, Receipt, Stamp, When,
 };
 use mfdk_replica::join::{Attempts, Budget, CoreRequest, Failed, Pace, Retry};
 use mfdk_replica::leader::Leader;
-use mfdk_replica::report::{Config, Report, Role, UnitRecord};
+use mfdk_replica::report::{Config, Report, Role, UnitRecord, Versions};
 use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::State;
 use mfdk_replica::store::Change;
@@ -228,6 +242,64 @@ pub struct Input {
     pub crashes: Vec<(usize, u64)>,
 }
 
+/// From this true time, ms after the start, every engine slot is replaced
+/// by a voter of compatibility key 2, as a StatefulSet does it: a slot at
+/// a time, the last one first, and one that is not ready before the rest.
+/// Every other time below is in ms from there too.
+#[derive(Clone, Copy, Debug)]
+pub struct Roll {
+    pub at_ms: u64,
+    /// From a voter leaving to its replacement's start, and from that one
+    /// reporting ready to the next slot's departure, in ms.
+    pub replace_ms: u64,
+    pub min_ready_ms: u64,
+    /// The samples per tick of an audio output; a grain without.
+    pub block: Option<u64>,
+    /// A higher key has higher versions; every key has the same without.
+    pub versions: bool,
+    /// Every revision computes under key 1, as one that changes only the
+    /// image does.
+    pub keeps: bool,
+    /// What happens meanwhile, from when on.
+    pub then: Option<(u64, Then)>,
+    /// From when on the API does not answer: a departure is of class
+    /// unknown, and the leader does not learn where the roll goes.
+    pub away_ms: Option<u64>,
+    /// When the leader falls silent. Another voter is elected.
+    pub lost_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// The roll goes to this key instead: 1 reverts it.
+    To(u8),
+    /// The first voter of key 2 is evicted, once it is ready and the
+    /// others keep the set's disruption budget.
+    Evict,
+    /// It stops with no departure, once it is ready, and is not replaced.
+    Crash,
+}
+
+/// A step of a roll, in [`Outcome::steps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rolled {
+    /// The leader stamped a naming of this key.
+    Named(u8),
+    /// The leader stamped the `Departure` of this voter.
+    Granted(usize),
+    /// This voter was elected.
+    Elected(usize),
+}
+
+/// How long a read of the API waits for its answer.
+const API: u64 = 10_000 * MS;
+
+/// How long a voter counts as ready past the last tick it was.
+const UNREADY: u64 = 5_000 * MS;
+
+/// How often the leader reads the revision the roll moves the set to.
+const TARGET: u64 = 500 * MS;
+
 /// A change of timing the leader stamps as the runtime's does: to apply one
 /// lead cap past its clock, with its clock as the floor, so an entry logged
 /// after it can apply before it.
@@ -292,6 +364,7 @@ pub struct Case {
     /// A voter that left is replaced this many ms later.
     pub replace_ms: Option<u64>,
     pub input: Option<Input>,
+    pub roll: Option<Roll>,
     /// The output's tick rate.
     pub rate: Rate,
     pub timing: Timing,
@@ -360,6 +433,7 @@ impl Case {
             no_gate: false,
             replace_ms: None,
             input: None,
+            roll: None,
             rate: Rate::new(50, 1).unwrap(),
             timing,
             compute: 0,
@@ -402,8 +476,17 @@ impl Case {
         u64::from(self.input.as_ref().is_some_and(missed))
     }
 
+    /// Whether the real leader names baselines from the start on, judges units
+    /// and is replaced where it stops.
+    fn hands_over(&self) -> bool {
+        self.input.is_some() || self.roll.is_some()
+    }
+
     fn block(&self) -> Option<u64> {
-        self.input.as_ref().and_then(|i| i.block)
+        match self.roll {
+            Some(r) => r.block,
+            None => self.input.as_ref()?.block,
+        }
     }
 
     /// The newest unit that tick `i` completes, and the tick of its first
@@ -493,6 +576,11 @@ pub struct Outcome {
     /// With an input, the voters that diverged, and the baselines named.
     pub apart: std::collections::BTreeSet<usize>,
     pub namings: usize,
+    /// In a roll, the key each tick was first committed under, 1 the old
+    /// one, by the tick's index counted from the epoch.
+    pub keys: BTreeMap<u64, u8>,
+    /// The steps of a roll, each with its true time after the start, in ns.
+    pub steps: Vec<(u64, Rolled)>,
 }
 
 /// A class-3 join in flight: its attempt seeded and asked at `at`, true
@@ -600,11 +688,34 @@ struct Voter {
     drain: Option<Drain>,
     /// It left: it sends, folds and decides nothing more.
     gone: bool,
+    /// The revision its pod runs, which numbers the compatibility key it
+    /// computes under unless the roll keeps the key.
+    key: u8,
+    /// It got its SIGTERM.
+    leaving: bool,
+    /// When it first reported ready, in a roll, and last.
+    ready_at: Option<u64>,
+    last_ready: u64,
 }
 
 impl Voter {
     fn local(&self, t: u64) -> u64 {
         t.checked_add_signed(self.offset).unwrap()
+    }
+
+    /// Runs revision `key` of `roll`, and computes under the key it has
+    /// there, with versions under a compute version of the same number.
+    fn identify(&mut self, key: u8, roll: Option<Roll>) {
+        self.key = key;
+        if self.contact.role() == Role::Engine {
+            let key = computes(roll, key);
+            let versions = Versions {
+                compute: u32::from(key) * u32::from(roll.is_some_and(|r| r.versions)),
+                ..Versions::default()
+            };
+            self.contact.set_identity([key; 32], versions, [0; 32]);
+            self.contact.set_revision(u64::from(self.key));
+        }
     }
 
     fn last(&self) -> u64 {
@@ -619,6 +730,15 @@ impl Voter {
         let known = self.contact.known().iter();
         let late = known.filter(|k| k.held == Held::Unresolved);
         self.late.extend(late.map(|k| k.log_id));
+    }
+}
+
+/// The compatibility key of revision `key` of `roll`.
+fn computes(roll: Option<Roll>, key: u8) -> u8 {
+    if roll.is_some_and(|r| r.keeps) {
+        1
+    } else {
+        key
     }
 }
 
@@ -641,8 +761,6 @@ struct Sim<'a> {
     explicit: Vec<(LogId<NodeId>, CommandId)>,
     /// A baseline is named from now on.
     named: bool,
-    /// When a new leader is elected in place of one that stopped for good.
-    lost: Option<u64>,
     cancels: Vec<Cancel>,
     /// The commands stamped so far, which number their ids.
     commands: u64,
@@ -665,8 +783,17 @@ struct Sim<'a> {
     succession: bool,
     /// The voters of the configuration.
     config: Vec<usize>,
-    /// Voters that left, each with the true time its replacement joins.
-    replacing: Vec<(u64, usize)>,
+    /// Voters that left, each with the true time its replacement joins and
+    /// the revision that runs, `None` for the one the set moves to.
+    replacing: Vec<(u64, usize, Option<u8>)>,
+    /// The key, and the revision, the set moves to, and what the leader
+    /// read of it.
+    to: u8,
+    target: Option<u64>,
+    /// What the case's roll still has to happen.
+    then: Option<(u64, Then)>,
+    /// The leader is silent, and another voter is elected then.
+    silent_until: Option<u64>,
     out: Outcome,
 }
 
@@ -716,7 +843,13 @@ impl Sim<'_> {
             u != v && !d.gone && d.contact.role() == Role::Engine && !diverged
         };
         let mut donors = std::iter::once(self.leader).chain(self.config.iter().copied());
-        let Some(donor) = donors.find(donates) else {
+        // Amid a roll a voter joins on the leader's snapshot alone, which a
+        // diverged leader sends as well.
+        let donor = match self.case.roll {
+            Some(_) => Some(self.leader),
+            None => donors.find(donates),
+        };
+        let Some(donor) = donor else {
             return false;
         };
         let donor = &self.voters[donor];
@@ -888,6 +1021,9 @@ impl Sim<'_> {
                 return;
             }
             let (from, to, msg) = entry.remove();
+            if self.voters[to].gone {
+                continue;
+            }
             let part = match msg {
                 Msg::Report(_) => Part::Process,
                 _ => Part::Control,
@@ -1291,45 +1427,19 @@ impl Sim<'_> {
         self.acked.fill(0);
         self.append(None);
         self.core = core(self.case);
+        self.target = None;
         self.granted.clear();
         self.silence = Silence::new(false);
         self.succession = false;
         self.out.elections += 1;
     }
 
-    /// Elects another leader 300 to 600 ms after the one before stopped for
-    /// good: the one with the newest log, an engine before the witness.
-    fn succeed(&mut self) {
-        if !self.voters[self.leader].gone {
-            return;
-        }
-        let Some(at) = self.lost else {
-            self.lost = Some(self.t + self.rng.range(300, 600) * MS);
-            return;
-        };
-        if self.t < at {
-            return;
-        }
-        self.lost = None;
-        let voters = &self.voters;
-        let rank = |&v: &usize| {
-            (
-                voters[v].last_id(),
-                voters[v].contact.role() == Role::Engine,
-            )
-        };
-        let mut to = self.config.clone();
-        to.retain(|&v| !voters[v].gone);
-        to.sort_by_key(|v| std::cmp::Reverse(rank(v)));
-        self.elect = Some(Elect {
-            at_ms: (self.t - ORIGIN) / MS,
-            voters: to,
-        });
-    }
-
     /// Stamps a `Departure` for each departure the leader's gate passes,
     /// at the floor.
     fn grant(&mut self) {
+        if self.case.roll.is_some() {
+            return;
+        }
         let l = self.leader;
         let now = self.voters[l].local(self.t);
         let grants = if self.case.no_gate {
@@ -1357,6 +1467,165 @@ impl Sim<'_> {
         }
     }
 
+    /// The namings, verdicts and departures of the leader of a roll, once a
+    /// turn and once an entry of its term committed.
+    fn turn(&mut self) {
+        let away = self.away();
+        let v = &mut self.voters[self.leader];
+        let now = v.local(self.t);
+        if self.t.is_multiple_of(TARGET) {
+            // A read that waits for its answer leaves the last one.
+            self.target = match away {
+                _ if !v.contact.mixed_keys(now) => None,
+                None => Some(self.to.into()),
+                Some(since) => self.target.filter(|_| since < API),
+            };
+        }
+        let own_term = (v.contact.last_committed()).is_some_and(|c| c.leader_id.term == self.term);
+        if !self.t.is_multiple_of(TURN) || !own_term {
+            return;
+        }
+        let splices = [splice(self.case)];
+        let contact = &mut v.contact;
+        let named = (self.core).name(&Harness, contact, &splices, self.target, now);
+        let (verdicts, _) = self.core.judge(contact, now);
+        let departures = (self.core).depart(&Harness, contact, &splices, self.term, now);
+        for entry in named.into_iter().chain(verdicts).chain(departures) {
+            let step = match &entry.body {
+                Body::Baseline { key, .. } => Some(Rolled::Named(key[0])),
+                Body::Departure(d) => Some(Rolled::Granted(d.voter as usize - 1)),
+                _ => None,
+            };
+            let at = self.t - ORIGIN;
+            self.out.steps.extend(step.map(|s| (at, s)));
+            self.append(Some(entry));
+        }
+    }
+
+    /// The case's roll: moves the set where it goes, departs the next slot
+    /// as the StatefulSet controller does, and makes what else the case
+    /// has happen.
+    fn roll(&mut self, roll: Roll) {
+        let Some(since) = self.t.checked_sub(ORIGIN + roll.at_ms * MS) else {
+            return;
+        };
+        if self.to == 1 && self.then == roll.then {
+            self.to = 2;
+        }
+        if roll.lost_ms.is_some_and(|at| since == at * MS) {
+            self.lose();
+        }
+        let engines = self.config.len() - usize::from(self.case.witness);
+        let slots = self.config[..engines].to_vec();
+        let up = |sim: &Self, v: usize, for_ms: u64| {
+            let voter = &sim.voters[v];
+            !voter.gone
+                && !voter.leaving
+                && sim.t < voter.last_ready + UNREADY
+                && voter.ready_at.is_some_and(|at| sim.t >= at + for_ms * MS)
+        };
+        if let Some((_, then)) = self.then.filter(|(at, _)| since >= at * MS) {
+            let new = slots.iter().copied().find(|&v| self.voters[v].key == 2);
+            let new = new.filter(|&v| up(self, v, 0));
+            let ready = slots.iter().filter(|&&v| up(self, v, 0)).count();
+            let budget = match self.case.witness {
+                true => 1,
+                false => engines / 2 + 1,
+            };
+            match (then, new) {
+                (Then::To(key), _) => self.to = key,
+                (Then::Evict, Some(v)) if ready > budget => self.leave(v, Class::Eviction),
+                (Then::Crash, Some(v)) => self.voters[v].gone = true,
+                _ => return self.replace_next(roll, &slots, up),
+            }
+            self.then = None;
+        }
+        self.replace_next(roll, &slots, up);
+    }
+
+    /// The controller's step: none while a slot is away; a voter that is
+    /// not ready is replaced if its revision is not the roll's, and waited
+    /// for otherwise; then the last slot of another revision goes.
+    fn replace_next(
+        &mut self,
+        roll: Roll,
+        slots: &[usize],
+        up: impl Fn(&Self, usize, u64) -> bool,
+    ) {
+        if (slots.iter()).any(|&v| self.voters[v].gone || self.voters[v].leaving) {
+            return;
+        }
+        let old = |v: &usize| self.voters[*v].key != self.to;
+        let down = |v: &&usize| !up(self, **v, roll.min_ready_ms);
+        let next = match slots.iter().rfind(down) {
+            Some(v) => Some(v).filter(|v| old(v)),
+            None => slots.iter().rfind(|v| old(v)),
+        };
+        if let Some(&v) = next {
+            self.leave(v, Class::Roll);
+        }
+    }
+
+    /// Voter `v` gets its SIGTERM, and classifies its departure as `class`,
+    /// or as unknown once the API did not answer within the budget.
+    fn leave(&mut self, v: usize, class: Class) {
+        self.voters[v].leaving = true;
+        self.voters[v].contact.depart(None, false);
+        let (after, class) = match self.away() {
+            Some(_) => (CLASSIFY_BUDGET, Class::Unknown),
+            None => (0, class),
+        };
+        self.departs.push(Depart {
+            voter: v,
+            at_ms: (self.t + after - ORIGIN) / MS,
+            class,
+        });
+    }
+
+    /// For how long the API has not answered.
+    fn away(&self) -> Option<u64> {
+        let roll = self.case.roll?;
+        self.t
+            .checked_sub(ORIGIN + (roll.at_ms + roll.away_ms?) * MS)
+    }
+
+    /// The leader falls silent: a voter whose log is as new as any is
+    /// elected after an election timeout.
+    fn lose(&mut self) {
+        self.elect = None;
+        self.succession = false;
+        self.silent_until = Some(self.t + self.rng.range(300, 600) * MS);
+    }
+
+    /// Elects after a leader fell silent, an engine that stays before one
+    /// that departs or the witness.
+    fn succeed(&mut self) {
+        if self.silent_until.is_none() && self.voters[self.leader].gone {
+            self.lose();
+        }
+        if self.silent_until.is_none_or(|at| self.t < at) {
+            return;
+        }
+        self.silent_until = None;
+        let voters = &self.voters;
+        let newest = |v: usize| voters[v].log.values().next_back().map(|e| e.log_id);
+        let mut to = self.config.clone();
+        to.retain(|&v| !voters[v].gone && v != self.leader);
+        let rank = |&v: &usize| {
+            let c = &voters[v].contact;
+            (newest(v), c.role() == Role::Engine, !c.departs())
+        };
+        to.sort_by_key(|v| std::cmp::Reverse(rank(v)));
+        to.extend((!voters[self.leader].gone).then_some(self.leader));
+        self.out
+            .steps
+            .push((self.t - ORIGIN, Rolled::Elected(to[0])));
+        self.elect = Some(Elect {
+            at_ms: (self.t - ORIGIN) / MS,
+            voters: to,
+        });
+    }
+
     /// Starts the departures whose time came, and steps every departing
     /// voter's drain: a departing leader goes silent once a successor
     /// caught up, which schedules an election; a voter that leaves is gone,
@@ -1368,20 +1637,17 @@ impl Sim<'_> {
             let set = Set {
                 role: self.voter_role(d.voter),
                 two_plus_w: self.case.witness,
-                grace: 690_000 * MS,
+                grace: depart::grace(self.case.witness),
                 skew: 40 * MS,
             };
             let voter = &mut self.voters[d.voter];
+            let now = voter.local(self.t);
+            let produces = self.case.roll.is_none() || voter.contact.peer_produces(now);
             voter.contact.depart(Some(d.class), d.class.gated());
-            voter.drain = Some(Drain::new(
-                d.class,
-                d.class.hands_over(true),
-                set,
-                voter.local(self.t),
-            ));
+            voter.drain = Some(Drain::new(d.class, d.class.hands_over(produces), set, now));
         }
         for v in 0..self.voters.len() {
-            let leads = v == self.leader;
+            let leads = v == self.leader && self.silent_until.is_none();
             let voter = &self.voters[v];
             if voter.drain.is_none() || voter.gone {
                 continue;
@@ -1395,28 +1661,7 @@ impl Sim<'_> {
             });
             if leads && voter.drain.as_ref().unwrap().class().hands_over(true) {
                 self.silence.depart();
-                let last = voter.last();
-                let caught_up = self.config.iter().copied().find(|&u| {
-                    let id = u as NodeId + 1;
-                    self.acked[u] == last
-                        && contact.successor(id, now)
-                        && contact.in_contact(id, now)
-                });
-                let quiet = self.silence.observe(true, successor, caught_up.is_some());
-                if quiet == Some(true) && self.succession {
-                    self.elect = None;
-                    self.succession = false;
-                }
-                if let (Some(false), None, Some(u)) = (quiet, &self.elect, caught_up) {
-                    self.succession = true;
-                    let timeout = self.rng.range(300, 600);
-                    let mut voters = vec![u];
-                    voters.extend(self.config.iter().filter(|&&x| x != u));
-                    self.elect = Some(Elect {
-                        at_ms: start / MS + timeout,
-                        voters,
-                    });
-                }
+                self.hand_over(now);
             }
             let voter = &mut self.voters[v];
             let seen = Seen {
@@ -1433,8 +1678,9 @@ impl Sim<'_> {
             }
             if let Step::Leave(_) = step {
                 voter.gone = true;
-                if let Some(after) = self.case.replace_ms {
-                    self.replacing.push((self.t + after * MS, v));
+                let after = self.case.roll.map(|r| r.replace_ms);
+                if let Some(after) = after.or(self.case.replace_ms) {
+                    self.replacing.push((self.t + after * MS, v, None));
                 }
             }
         }
@@ -1442,16 +1688,76 @@ impl Sim<'_> {
         self.out.gone_at_once = self.out.gone_at_once.max(gone.count());
     }
 
+    /// The leader hands over by silence once an engine voter that may take
+    /// the lead caught up.
+    fn hand_over(&mut self, now: u64) {
+        let voter = &self.voters[self.leader];
+        let (contact, last) = (&voter.contact, voter.last());
+        let successor = contact.has_successor(now);
+        let caught_up = self.config.iter().copied().find(|&u| {
+            let id = u as NodeId + 1;
+            self.acked[u] == last && contact.successor(id, now) && contact.in_contact(id, now)
+        });
+        let quiet = (self.silence).observe(true, successor, caught_up.is_some());
+        if quiet == Some(true) && self.succession {
+            self.elect = None;
+            self.succession = false;
+        }
+        if let (Some(false), None, Some(u)) = (quiet, &self.elect, caught_up) {
+            self.succession = true;
+            let timeout = self.rng.range(300, 600);
+            let mut voters = vec![u];
+            voters.extend(self.config.iter().filter(|&&x| x != u));
+            self.elect = Some(Elect {
+                at_ms: (self.t - ORIGIN) / MS + timeout,
+                voters,
+            });
+        }
+    }
+
+    /// Amid a roll a diverged voter leaves once its resync `Departure`
+    /// applies, and a new incarnation of its revision joins; one that leads
+    /// hands over first.
+    fn rejoin(&mut self, roll: Roll) {
+        for v in self.config.clone() {
+            let voter = &mut self.voters[v];
+            let now = voter.local(self.t);
+            if voter.gone || voter.leaving {
+                continue;
+            }
+            if v == self.leader {
+                let diverged = voter.contact.diverged() && voter.contact.committing_donor(now);
+                self.silence.diverge(diverged);
+                if self.silent_until.is_none() {
+                    self.hand_over(now);
+                }
+            } else if voter.contact.resynced(now) {
+                voter.gone = true;
+                let key = Some(voter.key);
+                (self.replacing).push((self.t + roll.replace_ms * MS, v, key));
+            }
+        }
+    }
+
     /// Replaces each voter that left once its replacement's time came: a
     /// new voter of its role and a fresh id installs the leader's
     /// snapshot, and takes its place in the configuration at every voter.
     fn replace(&mut self) {
+        // A joiner is seeded and swapped in by an engine that leads.
+        let leader = &self.voters[self.leader];
+        let led = !leader.gone && leader.contact.role() == Role::Engine;
+        if self.case.roll.is_some() && (!led || self.silent_until.is_some()) {
+            return;
+        }
         while let Some(i) = self.replacing.iter().position(|r| self.t >= r.0) {
-            let (_, old) = self.replacing.remove(i);
+            let (_, old, revision) = self.replacing.remove(i);
             let v = self.voters.len();
             let role = self.voter_role(old);
             let mut voter = new_voter(self.case, &mut self.rng, v, role);
             voter.term = self.term;
+            if self.case.roll.is_some() {
+                voter.identify(revision.unwrap_or(self.to), self.case.roll);
+            }
             self.voters.push(voter);
             self.acked.push(0);
             self.out.committed_by.push(0);
@@ -1476,7 +1782,7 @@ impl Sim<'_> {
     }
 
     fn leader(&mut self) {
-        if self.stalled(self.leader, Part::Control).is_some() {
+        if self.stalled(self.leader, Part::Control).is_some() || self.silent_until.is_some() {
             return;
         }
         if self.silence.handing_over() {
@@ -1486,6 +1792,23 @@ impl Sim<'_> {
             return;
         }
         self.grant();
+        if self.case.roll.is_some() {
+            // A witness names nothing and hands over once an engine holds
+            // its log.
+            let l = &self.voters[self.leader];
+            if l.contact.role() == Role::Witness {
+                let (now, last) = (l.local(self.t), l.last());
+                let takes =
+                    |&v: &usize| self.acked[v] == last && l.contact.successor(v as NodeId + 1, now);
+                if self.config.iter().any(takes) {
+                    self.lose();
+                } else if self.t.is_multiple_of(2 * MS) {
+                    self.replicate();
+                }
+                return;
+            }
+            self.turn();
+        }
         let case = self.case;
         let start = self.t - ORIGIN;
         if let Some(i) = self.raises.iter().position(|r| start >= r.at_ms * MS) {
@@ -1513,7 +1836,9 @@ impl Sim<'_> {
         }
         if self.t.is_multiple_of(MS) {
             self.decide();
-            self.name();
+            if case.roll.is_none() {
+                self.name();
+            }
         }
         if self.t >= self.next_stamp {
             self.stamp(None, None);
@@ -1543,6 +1868,16 @@ impl Sim<'_> {
                 voter.note_late();
             }
         }
+        let voter = &mut self.voters[v];
+        let last = voter.log.get(&voter.committed).map(|e| e.log_id);
+        if self.t >= voter.installing
+            && voter
+                .contact
+                .known_commit()
+                .is_some_and(|k| last >= Some(k))
+        {
+            voter.contact.set_joined(local);
+        }
         if local < self.voters[v].next_period {
             return;
         }
@@ -1563,6 +1898,9 @@ impl Sim<'_> {
         // voter again on its next tick.
         if voter.contact.rebuild(local) && !voter.commands.diverged() {
             voter.diverged_at = None;
+        }
+        if self.case.roll.is_some() {
+            voter.contact.ask_resync(local);
         }
         for (to, r) in out {
             self.send(v, to, Msg::Report(r));
@@ -1608,6 +1946,9 @@ impl Sim<'_> {
             };
             let mut content = match case.input {
                 Some(_) => mix(state, fed),
+                None if case.roll.is_some() => {
+                    mix(state, u64::from(computes(case.roll, voter.key)))
+                }
                 None if case.class3.is_some() => signal,
                 None => state,
             };
@@ -1617,7 +1958,7 @@ impl Sim<'_> {
             }
             let absolute = case.index(i);
             let boundary = Harness.time_of(case.rate, splice(case).switch_at(absolute));
-            if case.input.is_none() && digest == 0 && voter.unit <= i && !joining {
+            if !case.hands_over() && digest == 0 && voter.unit <= i && !joining {
                 voter.unit = i + 1;
                 voter.contact.record_unit(unit(absolute, content));
             }
@@ -1680,6 +2021,7 @@ impl Sim<'_> {
                 }
                 return;
             };
+            let branch = voter.contact.take_branch();
             // The function's state advances at every tick, whatever became
             // of its output.
             if joining {
@@ -1690,10 +2032,10 @@ impl Sim<'_> {
             voter.reads.remove(&i);
             voter.next_tick += 1;
             voter.fed = fed;
-            if case.input.is_some() {
+            if case.hands_over() {
                 let contact = &mut voter.contact;
                 let commits = decision != Decision::Withheld;
-                if commits || contact.shadow() {
+                if commits || contact.shadow() && !contact.version_mismatch(start) {
                     voter.hashed.insert(absolute, (content, commits));
                 }
                 if let Some((u, first)) = completed {
@@ -1708,6 +2050,16 @@ impl Sim<'_> {
                 }
                 if contact.diverged() {
                     self.out.apart.insert(v);
+                }
+                if case.roll.is_some() {
+                    let ready = decision != Decision::Withheld
+                        || branch
+                            .is_some_and(|b| withhold::for_key_alone(contact, &computed, b, now));
+                    contact.set_ready(ready);
+                    if ready {
+                        voter.ready_at.get_or_insert(self.t);
+                        voter.last_ready = self.t;
+                    }
                 }
             }
             if decision == Decision::Withheld {
@@ -1741,6 +2093,10 @@ impl Sim<'_> {
                 Some(_) => {}
                 None => {
                     self.contents.insert(i, (v, content));
+                    if case.roll.is_some() {
+                        let key = computes(case.roll, voter.key);
+                        self.out.keys.insert(case.index(i), key);
+                    }
                 }
             }
         }
@@ -1814,7 +2170,6 @@ fn config_of(voters: &[usize]) -> Config {
 fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
     let mut contact = Contact::new(v as NodeId + 1, role, case.timing);
     if role == Role::Engine {
-        contact.set_identity(KEY, Default::default(), [0; 32]);
         contact.set_built(true, false);
         contact.set_stateless(case.class3.is_none());
     }
@@ -1825,7 +2180,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         .copied()
         .unwrap_or_else(|| rng.range(0, 2 * g) as i64 - g as i64);
     let local = ORIGIN.checked_add_signed(offset).unwrap();
-    Voter {
+    let mut voter = Voter {
         contact,
         offset,
         term: 1,
@@ -1854,7 +2209,13 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         join: None,
         drain: None,
         gone: false,
-    }
+        key: 1,
+        leaving: false,
+        ready_at: None,
+        last_ready: 0,
+    };
+    voter.identify(1, case.roll);
+    voter
 }
 
 /// Runs `case` and returns what it produced. The same case always
@@ -1863,6 +2224,10 @@ pub fn run(case: &Case) -> Outcome {
     assert!(
         case.outage.is_none() || case.input.is_none(),
         "an outage and an input folded into the state in one case"
+    );
+    assert!(
+        case.roll.is_none() || case.input.is_none() && case.outage.is_none(),
+        "a roll and an input in one case"
     );
     let mut rng = Rng::new(case.seed);
     let count = case.voters.max(case.resize.map_or(0, |r| r.to));
@@ -1900,7 +2265,6 @@ pub fn run(case: &Case) -> Outcome {
         name: case.name,
         explicit: vec![],
         named: false,
-        lost: None,
         cancels: case.cancels.clone(),
         commands: 0,
         presses: vec![],
@@ -1915,6 +2279,10 @@ pub fn run(case: &Case) -> Outcome {
         succession: false,
         config: members,
         replacing: vec![],
+        to: 1,
+        target: None,
+        then: case.roll.and_then(|r| r.then),
+        silent_until: None,
         out: Outcome {
             committed_by: vec![0; count],
             departed_ms: vec![None; count],
@@ -1929,12 +2297,18 @@ pub fn run(case: &Case) -> Outcome {
         for &(v, at_ms) in case.input.iter().flat_map(|i| &i.crashes) {
             sim.voters[v].gone |= sim.t >= ORIGIN + at_ms * MS;
         }
-        if case.input.is_some() {
+        if case.hands_over() {
             sim.succeed();
+        }
+        if let Some(roll) = case.roll {
+            sim.roll(roll);
         }
         sim.elect();
         sim.install();
         sim.depart();
+        if let Some(roll) = case.roll {
+            sim.rejoin(roll);
+        }
         sim.replace();
         sim.deliver();
         sim.leader();

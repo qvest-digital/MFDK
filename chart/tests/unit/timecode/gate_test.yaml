@@ -103,7 +103,7 @@ tests:
             name: r-tcgen
             namespace: ns1
             labels: {mfdk.qvest-digital.com/mode: n}
-            annotations: {mfdk.qvest-digital.com/template: ee36a159a0fdefa138a18c30fb4be32e4049c602d4ee9077b280da3259057979}
+            annotations: {mfdk.qvest-digital.com/template: 2f2f4589545baef6b5e8e7c3a33fd09cb6045ec27578d68ab211237ed01bab47}
           spec: {replicas: "3"}
     asserts:
       - hasDocuments: {count: 14}
@@ -162,7 +162,7 @@ tests:
           metadata:
             name: r-tcgen-w
             namespace: ns1
-            annotations: {mfdk.qvest-digital.com/template: 95c8d5a867bb8bce47d7c1220da283cda7a4ce3a141838d01d9a1b7311edd60d}
+            annotations: {mfdk.qvest-digital.com/template: 2ae76049f8b2d127eb8c32135c9c1c40e5550fa8bc86d5b7aa79bac976a7dc4f}
           spec: {replicas: "1"}
           status: {currentRevision: r-tcgen-w-5c8b}
         - apiVersion: apps/v1
@@ -195,7 +195,7 @@ tests:
             name: r-tcgen
             namespace: ns1
             labels: {mfdk.qvest-digital.com/mode: 2w}
-            annotations: {mfdk.qvest-digital.com/template: dcac12a57c804c5176c25844f3499cfa01930a84e99c03814f138ab30ef49fd0}
+            annotations: {mfdk.qvest-digital.com/template: 3bd6068969e693c4df130021ef8e345c926686d3bcde9a122fe8c943e40a9b58}
           spec: {replicas: "2"}
         - apiVersion: apps/v1
           kind: StatefulSet

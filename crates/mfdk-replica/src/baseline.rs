@@ -12,9 +12,13 @@
 //! order:     not filling, then ready, then not diverged, then by id
 //! key:       another key at the roll's target revision, of versions
 //!            equal to or above the baseline's, once enough of its
-//!            replicas are ready; else the baseline's, while a live
-//!            voter carries its key and versions; after DEPARTED
-//!            without a carrier, the highest live one
+//!            replicas are ready; else, once the last ready replica of
+//!            the baseline's key departs, the key of the ready ones
+//!            that stay ([`successor`]); else, once the baseline
+//!            stalled or fell silent and nobody commits, the key of the
+//!            ones that could ([`stand_in`]); else the baseline's,
+//!            while a live voter carries its key and versions; after
+//!            DEPARTED without a carrier, the highest live one
 //! first:     none named:     a committing replica reporting a key, else
 //!                            the top candidate
 //!            same key:       the baseline, unless it left, diverged, is
@@ -43,18 +47,29 @@
 //! may have ranked it before it knew. A withdrawn replica the order names
 //! resumes at its apply point.
 //!
-//! The hand-over needs the roll's target: the leader's caller passes it,
-//! and every report carries its sender's revision. A rollback to lower
-//! versions is no hand-over: it names the lower key once no live voter
-//! carried the baseline's for [`DEPARTED`].
+//! The hand-over to a replica the roll brought needs the roll's target:
+//! the leader's caller passes it, and every report carries its sender's
+//! revision. The one a departure forces needs none, so a roll back to
+//! lower versions, or one with no target known, passes the output on as
+//! the last replica of the baseline's key leaves. The hand-back from a key
+//! that commits nothing needs none either.
 
 use std::collections::BTreeMap;
 
 use mfdk_time::{IndexMath, Rate};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::NodeId;
 use crate::report::Versions;
+
+/// The digest of a pod's or a StatefulSet's revision as reports carry it.
+/// Every build of a roll takes it alike: the leader compares its own
+/// digest of the target with the ones the others report.
+pub fn revision_digest(revision: &str) -> u64 {
+    let digest = Sha256::digest(revision.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+}
 
 /// How long past its apply point a naming not in force stays in flight:
 /// then it is known lost, and the leader names again.
@@ -101,11 +116,35 @@ pub struct Candidate {
     pub versions: Option<Versions>,
     /// A digest of the revision its pod runs.
     pub revision: Option<u64>,
+    /// It reports that it departs.
+    pub departing: bool,
 }
 
 impl Candidate {
     fn eligible(&self) -> bool {
         self.heard && self.clock_verified && !self.excluded && self.built
+    }
+
+    /// Whether it can commit, and goes on to: a key passes only to such
+    /// replicas.
+    fn stays(&self) -> bool {
+        self.eligible() && self.ready && !self.diverged && !self.departing
+    }
+
+    /// Whether it could commit under another key than `key` but for a
+    /// readiness, a clock or a contact it may only have lost for a moment.
+    fn recovers(&self, key: [u8; 32]) -> bool {
+        self.key.is_some_and(|k| k != key)
+            && self.built
+            && !self.excluded
+            && !self.diverged
+            && !self.departing
+    }
+
+    /// Whether it could commit now, though it may depart: one that departs
+    /// reports itself not ready, and commits until its `Departure` applies.
+    fn commits_yet(&self) -> bool {
+        self.stays() || self.departing && self.eligible() && !self.diverged
     }
 
     /// A fresh incarnation, or one that rebuilt its state, ranks after
@@ -139,6 +178,85 @@ pub fn order(candidates: &[Candidate]) -> Vec<NodeId> {
     let mut named: Vec<_> = candidates.iter().filter(|c| c.eligible()).collect();
     named.sort_by_key(|c| c.rank());
     named.into_iter().map(|c| c.id).collect()
+}
+
+/// How many ready replicas a key needs to take the output over from one
+/// that others still carry, in a set of `engines`: two from three on, so
+/// that no single one carries it, else one.
+fn need(engines: usize) -> usize {
+    if engines >= 3 { 2 } else { 1 }
+}
+
+/// The versions and key of each replica of `candidates` that stays and
+/// `takes`, with how many there are of it.
+fn keys(
+    candidates: &[Candidate],
+    takes: impl Fn(&Candidate) -> bool,
+) -> BTreeMap<(Versions, [u8; 32]), usize> {
+    let mut keys = BTreeMap::new();
+    for c in candidates.iter().filter(|c| c.stays() && takes(c)) {
+        if let (Some(k), Some(v)) = (c.key, c.versions) {
+            *keys.entry((v, k)).or_default() += 1;
+        }
+    }
+    keys
+}
+
+/// The key and versions the output passes to because the last ready
+/// replica of `key` departs: of the keys whose replicas stay, one with
+/// as many as a hand-over needs before one with fewer, then the highest
+/// versions. `None` while a ready replica of `key` stays, none departs,
+/// or none of another key could commit. `engines` is how many the set has.
+pub fn successor(
+    candidates: &[Candidate],
+    key: [u8; 32],
+    engines: usize,
+) -> Option<([u8; 32], Versions)> {
+    if !last_departs(candidates, key) {
+        return None;
+    }
+    let need = need(engines);
+    let others = keys(candidates, |c| c.key != Some(key)).into_iter();
+    let ((v, k), _) = others.max_by_key(|&(key, n)| (n >= need, key))?;
+    Some((k, v))
+}
+
+/// The key and versions that commit in place of `key`, whose replicas
+/// commit nothing: of the other keys with a replica that could, one with a
+/// replica that stays before one with none, then the one with the most,
+/// then the highest versions.
+fn stand_in(candidates: &[Candidate], key: [u8; 32]) -> Option<([u8; 32], Versions)> {
+    let mut others: BTreeMap<_, (usize, usize)> = BTreeMap::new();
+    for c in candidates.iter().filter(|c| c.commits_yet()) {
+        if let (Some(k), Some(v)) = (c.key, c.versions)
+            && k != key
+        {
+            let n = others.entry((v, k)).or_default();
+            n.0 += usize::from(c.stays());
+            n.1 += 1;
+        }
+    }
+    let ((v, k), _) = others.into_iter().max_by_key(|&(key, n)| (n, key))?;
+    Some((k, v))
+}
+
+/// Whether the last ready replica of `key` departs.
+fn last_departs(candidates: &[Candidate], key: [u8; 32]) -> bool {
+    let of = |c: &&Candidate| c.key == Some(key);
+    !candidates.iter().filter(of).any(|c| c.stays())
+        && candidates.iter().filter(of).any(|c| c.heard && c.departing)
+}
+
+/// Whether the last ready replica of `key` departs, none of another key
+/// could commit, and one of those that `heard` tells were heard lately may
+/// again in a moment: it missed a tick, or a few reports.
+pub fn awaits_successor(
+    candidates: &[Candidate],
+    key: [u8; 32],
+    heard: impl Fn(NodeId) -> bool,
+) -> bool {
+    let standby = |c: &Candidate| c.recovers(key) && heard(c.id);
+    last_departs(candidates, key) && candidates.iter().any(standby)
 }
 
 /// Where one output may switch from one key to another: at every
@@ -209,6 +327,8 @@ pub struct Current<'a> {
     /// Its start bound lapsed while it committed nothing, or it withheld
     /// for a cause from its P.
     pub stalled: bool,
+    /// How many engines the set has, those not heard yet included.
+    pub engines: usize,
 }
 
 /// The leader's naming state.
@@ -238,6 +358,12 @@ impl Naming {
             true => (1 << self.unheeded.min(3)) - 1,
             false => 0,
         }
+    }
+
+    /// The key of the naming in flight at `now`.
+    pub fn in_flight(&self, now: u64) -> Option<[u8; 32]> {
+        let named = self.named.as_ref()?;
+        self.lost_at.filter(|&at| now < at).map(|_| named.key)
     }
 
     /// The naming to stamp at `now` for the apply point `apply`, if it
@@ -316,7 +442,9 @@ impl Naming {
                         .filter(|_| again)
                 })
             }
-            Some(_) => pool.iter().find(|c| c.ready && !c.diverged),
+            Some(_) => {
+                (pool.iter().find(|c| c.stays())).or_else(|| pool.iter().find(|c| c.commits_yet()))
+            }
         };
         let named = match (first, current) {
             (Some(first), _) => {
@@ -343,9 +471,8 @@ impl Naming {
             }
             _ => return None,
         };
-        let in_flight = self.lost_at.is_some_and(|at| now < at);
         let unchanged = Some(&named) == current.map(|c| c.named);
-        if (unchanged && !again) || in_flight {
+        if (unchanged && !again) || self.in_flight(now).is_some() {
             return None;
         }
         self.again = unchanged;
@@ -364,7 +491,12 @@ impl Naming {
         revision: Option<u64>,
         now: u64,
     ) -> Option<([u8; 32], Versions)> {
-        let cur = current?.named;
+        let Current {
+            named: cur,
+            silent,
+            stalled,
+            engines,
+        } = current?;
         let carriers = candidates
             .iter()
             .any(|c| c.heard && c.key == Some(cur.key) && c.versions == Some(cur.versions));
@@ -374,24 +506,26 @@ impl Naming {
         });
         // The hand-over: another key at the roll's target revision, of
         // versions equal to or above the baseline's, once enough of its
-        // replicas are ready: two from five engines on, else one.
-        let need = if candidates.len() >= 5 { 2 } else { 1 };
-        let at_target = |c: &&Candidate| c.revision.is_some() && c.revision == revision;
-        let mut ready: BTreeMap<(Versions, [u8; 32]), usize> = BTreeMap::new();
-        for c in candidates
-            .iter()
-            .filter(|c| c.eligible() && c.ready && !c.diverged)
-            .filter(at_target)
-        {
-            if let (Some(k), Some(v)) = (c.key, c.versions)
-                && k != cur.key
-                && v >= cur.versions
-            {
-                *ready.entry((v, k)).or_default() += 1;
-            }
-        }
+        // replicas are ready.
+        let need = need(engines);
+        let ready = keys(candidates, |c| {
+            c.revision.is_some()
+                && c.revision == revision
+                && c.key != Some(cur.key)
+                && c.versions >= Some(cur.versions)
+        });
         if let Some(((v, k), _)) = ready.iter().rev().find(|(_, n)| **n >= need) {
             return Some((*k, *v));
+        }
+        if let Some(next) = successor(candidates, cur.key, engines) {
+            return Some(next);
+        }
+        let commits = candidates.iter().any(|c| c.heard && c.committing);
+        if (silent || stalled)
+            && !commits
+            && let Some(other) = stand_in(candidates, cur.key)
+        {
+            return Some(other);
         }
         if now.saturating_sub(carried) < DEPARTED {
             return Some((cur.key, cur.versions));
@@ -431,6 +565,12 @@ mod tests {
     const R1: u64 = 11;
     const R2: u64 = 12;
     const MS: u64 = 1_000_000;
+
+    // Pods of two builds compare it within one roll, so it never changes.
+    #[test]
+    fn a_revisions_digest_is_the_start_of_its_sha256() {
+        assert_eq!(revision_digest("abc"), 0xba78_16bf_8f01_cfea);
+    }
 
     fn ready(id: NodeId) -> Candidate {
         Candidate {
@@ -475,6 +615,7 @@ mod tests {
             named,
             silent: false,
             stalled: false,
+            engines: 3,
         }
     }
 
@@ -981,21 +1122,33 @@ mod tests {
 
     #[test]
     fn a_ready_replica_at_the_target_of_higher_versions_takes_over_with_its_key_alone() {
-        let base = named(&[1, 2], K1, V1);
+        // Two engines beside a witness: one ready replica is all there is.
+        let base = named(&[1], K1, V1);
+        let two = Current {
+            engines: 2,
+            ..current(&base)
+        };
         let not_ready = Candidate {
             ready: false,
             ..newer(3)
         };
-        let mut n = Naming::default();
-        let all = [committing(1), committing(2), not_ready];
-        let none = n.name(&all, Some(current(&base)), Some(R2), 0, 0);
-        assert_eq!(none, None, "none ready");
-        let all = [committing(1), committing(2), newer(3)];
-        let to = Naming::default().name(&all, Some(current(&base)), None, 0, 0);
-        assert_eq!(to, None, "no target known");
-        let to = Naming::default().name(&all, Some(current(&base)), Some(R2), 0, 0);
-        assert_eq!(to, Some(named(&[3], K2, V2)));
-        // From five engines on, two of the new key must be ready.
+        let to = |set: &[Candidate], cur, target| {
+            let n = Naming::default().name(set, Some(cur), target, 0, 0);
+            n.map(|n| (n.order, n.key))
+        };
+        let k1 = |order: &[NodeId]| Some((order.to_vec(), K1));
+        assert_eq!(to(&[committing(1), not_ready], two, Some(R2)), None);
+        assert_eq!(to(&[committing(1), newer(3)], two, None), None, "no target");
+        let taken = to(&[committing(1), newer(3)], two, Some(R2));
+        assert_eq!(taken, Some((vec![3], K2)));
+        // From three engines on two of the new key must be ready, so that
+        // one that turns out not to commit is not the only one.
+        let base = named(&[1, 2], K1, V1);
+        let one = [committing(1), committing(2), newer(3)];
+        assert_eq!(to(&one, current(&base), Some(R2)), None);
+        let both = [committing(1), newer(2), newer(3)];
+        let taken = to(&both, current(&base), Some(R2));
+        assert_eq!(taken, Some((vec![2, 3], K2)));
         let base = named(&[1, 2, 4, 5], K1, V1);
         let five = [
             committing(1),
@@ -1004,8 +1157,18 @@ mod tests {
             committing(5),
             newer(3),
         ];
-        let to = Naming::default().name(&five, Some(current(&base)), Some(R2), 0, 0);
-        assert_eq!(to, None);
+        let cur = Current {
+            engines: 5,
+            ..current(&base)
+        };
+        assert_eq!(to(&five, cur, Some(R2)), None);
+        // The replacement of the fifth is not heard yet: it counts too.
+        let four = [five[0], five[1], five[2], five[4]];
+        assert_eq!(
+            to(&four, cur, Some(R2)),
+            k1(&[1, 2, 4]),
+            "one of four heard"
+        );
         let five = [
             committing(1),
             committing(2),
@@ -1013,15 +1176,14 @@ mod tests {
             newer(5),
             newer(3),
         ];
-        let to = Naming::default().name(&five, Some(current(&base)), Some(R2), 0, 0);
-        assert_eq!(to.map(|n| n.order), Some(vec![3, 5]));
+        assert_eq!(to(&five, cur, Some(R2)), Some((vec![3, 5], K2)));
     }
 
     // A roll that changes the key but no version: each old replica is
-    // replaced by one of the new key at the target revision. The first
-    // ready one is named at once, so a naming of the new key is in force
-    // before the last old replica leaves, and an old one never takes the
-    // baseline back.
+    // replaced by one of the new key at the target revision. The second
+    // ready one has the new key named, so its naming is in force before
+    // the last old replica leaves, and an old one never takes the baseline
+    // back.
     #[test]
     fn an_equal_versions_roll_names_the_new_key_before_the_last_old_replica_leaves() {
         let k2 = |id| Candidate {
@@ -1031,42 +1193,39 @@ mod tests {
         };
         let base = named(&[1, 2], K1, V1);
         let mut n = Naming::default();
+        let step = [committing(1), committing(2), k2(13)];
+        assert_eq!(n.name(&step, Some(current(&base)), Some(R2), 0, 0), None);
+        let base = named(&[1], K1, V1);
         let joining = Candidate {
             ready: false,
-            ..k2(13)
+            ..k2(12)
         };
-        let step = [committing(1), committing(2), joining];
+        let step = [committing(1), joining, k2(13)];
         assert_eq!(n.name(&step, Some(current(&base)), Some(R2), 0, 0), None);
-        let step = [committing(1), committing(2), k2(13)];
+        let step = [committing(1), k2(12), k2(13)];
         let to = n.name(&step, Some(current(&base)), Some(R2), 0, MS);
-        let handed = named(&[13], K2, V1);
+        let handed = named(&[12, 13], K2, V1);
         assert_eq!(to, Some(handed.clone()));
         // The roll goes on: every later naming keeps the new key first.
         let mut in_force = handed;
-        let rest: [&[Candidate]; 3] = [
-            &[committing(1), committing(2), k2(13)],
-            &[committing(1), k2(12), k2(13)],
-            &[k2(11), k2(12), k2(13)],
-        ];
+        let rest: [&[Candidate]; 2] = [&[committing(1), k2(12), k2(13)], &[k2(11), k2(12), k2(13)]];
         for (i, step) in rest.iter().enumerate() {
             let now = (i as u64 + 2) * DEPARTED;
             if let Some(next) = n.name(step, Some(current(&in_force)), Some(R2), 0, now) {
-                assert_eq!((next.order[0], next.key), (13, K2), "{i}");
+                assert_eq!((next.order[0], next.key), (12, K2), "{i}");
                 in_force = next;
             }
         }
-        assert_eq!(in_force, named(&[13, 11, 12], K2, V1));
+        assert_eq!(in_force, named(&[12, 11, 13], K2, V1));
     }
 
-    // Without the target, a key of equal versions takes over once no live
-    // voter carried the baseline's key and versions for DEPARTED.
+    // A set without a baseline, which can neither stall nor fall silent,
+    // loses every replica of its key: a ready one of another is named once
+    // that lasted DEPARTED.
     #[test]
-    fn without_a_target_an_equal_versions_key_takes_over_after_departed() {
-        let base = named(&[1], K1, V1);
-        let gone = Current {
-            silent: true,
-            ..current(&base)
-        };
+    fn a_key_without_a_baseline_passes_on_after_departed() {
+        let base = named(&[], K1, V1);
+        let gone = current(&base);
         let k2 = |id| Candidate {
             key: Some(K2),
             ..ready(id)
@@ -1079,27 +1238,169 @@ mod tests {
         assert_eq!(to, Some(named(&[2, 3], K2, V1)));
     }
 
-    // A roll back to lower versions is no hand-over, even at the target:
-    // the lower key is named once none carried the baseline's for
-    // DEPARTED.
+    // The last ready replica of the baseline's key departs: the output
+    // passes at once to the ready ones of another key, of lower versions
+    // and with no target known, and not to one that is not ready or
+    // departs too. While one of its key stays, or none could follow, the
+    // key stays.
     #[test]
-    fn lower_versions_wait_until_none_carried_the_baselines_for_departed() {
+    fn the_last_ready_replica_of_a_key_passes_the_output_on_as_it_departs() {
         let base = named(&[3], K2, V2);
-        let old = [committing(1), committing(2)];
-        let mut n = Naming::default();
-        let with_carrier = [committing(1), committing(2), newer(3)];
-        let none = n.name(&with_carrier, Some(current(&base)), Some(R1), 0, 0);
-        assert_eq!(none, None);
-        let gone = Current {
+        let to = |set: &[Candidate]| {
+            let n = Naming::default().name(set, Some(current(&base)), None, 0, 0);
+            n.map(|n| (n.order, n.key))
+        };
+        let gone = |c| Candidate {
+            departing: true,
+            ..c
+        };
+        let unready = |c| Candidate { ready: false, ..c };
+        let last = gone(newer(3));
+        assert_eq!(to(&[ready(1), ready(2), newer(3)]), None, "none departs");
+        let all = [ready(1), unready(ready(2)), last];
+        assert_eq!(to(&all), Some((vec![1, 2], K1)));
+        assert_eq!(to(&[ready(1), newer(2), last]), Some((vec![3, 2], K2)));
+        let joining = [ready(1), unready(newer(2)), last];
+        assert_eq!(to(&joining), Some((vec![1], K1)), "the other of its key");
+        let none = [gone(ready(1)), unready(ready(2)), last];
+        assert_eq!(successor(&none, K2, 3), None);
+        // It may commit yet: the baseline's silence decides, not this.
+        let unheard = Candidate {
+            heard: false,
+            ..last
+        };
+        assert_eq!(to(&[ready(1), ready(2), unheard]), None, "out of contact");
+    }
+
+    // Of two keys that could follow, from three engines on one with two
+    // ready replicas goes before one with a single one, then the highest
+    // versions.
+    #[test]
+    fn the_output_passes_to_a_key_with_two_ready_replicas_first() {
+        let k3 = |id| Candidate {
+            key: Some([3; 32]),
+            versions: Some(Versions { compute: 3, ..V1 }),
+            ..ready(id)
+        };
+        let last = Candidate {
+            departing: true,
+            ..newer(5)
+        };
+        let of = |set: &[Candidate]| successor(set, K2, 5).map(|(k, _)| k[0]);
+        assert_eq!(of(&[ready(1), ready(2), ready(3), k3(4), last]), Some(1));
+        assert_eq!(of(&[ready(1), ready(2), k3(3), k3(4), last]), Some(3));
+        assert_eq!(of(&[ready(1), k3(4), last]), Some(3));
+    }
+
+    // The last ready replica of the key in force departs, and the one of
+    // another key is not ready. The departure waits for it only where it
+    // could commit once it is ready again.
+    #[test]
+    fn a_departure_awaits_only_an_engine_that_could_commit_again() {
+        let last = Candidate {
+            departing: true,
+            ..newer(3)
+        };
+        let lapsed = Candidate {
+            ready: false,
+            ..ready(1)
+        };
+        let awaits = |c| awaits_successor(&[c, last], K2, |_| true);
+        assert!(awaits(lapsed));
+        assert!(!awaits_successor(&[lapsed, last], K2, |_| false), "gone");
+        let never = [
+            ("of the same key", newer(1)),
+            ("unbuilt", ready(1)),
+            ("excluded", ready(1)),
+            ("diverged", ready(1)),
+            ("departing", ready(1)),
+        ];
+        for (what, c) in never {
+            let c = Candidate {
+                ready: false,
+                built: what != "unbuilt",
+                excluded: what == "excluded",
+                diverged: what == "diverged",
+                departing: what == "departing",
+                ..c
+            };
+            assert!(!awaits(c), "{what}");
+        }
+    }
+
+    /// The baseline in force stalled: it, and all of its key, commit nothing.
+    fn stalled(named: &Named) -> Current<'_> {
+        Current {
+            stalled: true,
+            ..current(named)
+        }
+    }
+
+    // The new key took the output over and commits nothing, its replicas
+    // heard and ready, or diverged, or gone: the output goes back at once to
+    // the replicas that could commit, of lower versions too and one that
+    // departs last of all. Not while one of the key in force commits.
+    #[test]
+    fn a_key_that_commits_nothing_gives_the_output_back() {
+        let base = named(&[3], K2, V2);
+        let to = |set: &[Candidate], cur| {
+            let n = Naming::default().name(set, Some(cur), Some(R2), 0, 0);
+            n.map(|n| (n.order, n.key))
+        };
+        let gone = |c| Candidate {
+            departing: true,
+            ready: false,
+            ..c
+        };
+        let diverged = Candidate {
+            diverged: true,
+            ..newer(3)
+        };
+        let silent = Current {
             silent: true,
             ..current(&base)
         };
-        assert_eq!(
-            n.name(&old, Some(gone), Some(R1), 0, DEPARTED - 1),
-            None,
-            "still carried"
-        );
-        let to = n.name(&old, Some(gone), Some(R1), 0, DEPARTED);
-        assert_eq!(to, Some(named(&[1, 2], K1, V1)));
+        let back = |order: &[NodeId]| Some((order.to_vec(), K1));
+        let shadow = [ready(1), ready(2), newer(3)];
+        assert_eq!(to(&shadow, stalled(&base)), back(&[1, 2]));
+        assert_eq!(to(&[ready(1), diverged], stalled(&base)), back(&[1]));
+        assert_eq!(to(&[ready(1), ready(2)], silent), back(&[1, 2]));
+        assert_eq!(to(&[gone(ready(1)), diverged], stalled(&base)), back(&[1]));
+        let stays = [gone(ready(1)), ready(2), diverged];
+        assert_eq!(to(&stays, stalled(&base)).unwrap().0[0], 2);
+        // One that stays goes first, also where the departing one still
+        // reports itself ready, and where another key has more replicas.
+        let leaves = |c| Candidate {
+            departing: true,
+            ..c
+        };
+        let stays = [leaves(ready(1)), ready(2), diverged];
+        assert_eq!(to(&stays, stalled(&base)).unwrap().0[0], 2);
+        let k3 = |id| Candidate {
+            key: Some([3; 32]),
+            versions: Some(Versions { compute: 3, ..V1 }),
+            ..gone(ready(id))
+        };
+        let more = [ready(1), k3(2), k3(4), diverged];
+        assert_eq!(to(&more, stalled(&base)), back(&[1]));
+        assert_eq!(to(&shadow, current(&base)), None, "about to commit");
+        let runs = Candidate {
+            committing: true,
+            ..newer(4)
+        };
+        let named = to(&[ready(1), ready(2), newer(3), runs], stalled(&base));
+        assert_eq!(named, Some((vec![4, 3], K2)), "another of its key does");
+    }
+
+    // The roll's target is unknown, or lower: while a replica of the key in
+    // force commits, a ready one of lower versions takes nothing over.
+    #[test]
+    fn lower_versions_take_nothing_over_while_the_key_in_force_is_carried() {
+        let base = named(&[3], K2, V2);
+        let set = [ready(1), ready(2), newer(3)];
+        for target in [None, Some(R1)] {
+            let to = Naming::default().name(&set, Some(current(&base)), target, 0, 0);
+            assert_eq!(to, None);
+        }
     }
 }

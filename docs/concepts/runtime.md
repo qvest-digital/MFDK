@@ -81,6 +81,7 @@ Each check refuses the start with exit 78 and names its cause:
 | `compute_exceeds_hold` | n and 2w at depth 1: C(B) leaves less than 2.25 ms of the [hold](#compute-and-guard-checks) the set starts with, so its ticks would be withheld as late. Names the largest `computeUs` that fits: 7750 at 25 and 50 a second and for audio blocks of 10 ms and up, 6433 at 59.94 |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
 | libmxl-monitoring | the engine serves [IS-12](nmos.md#status-monitors) and the library does not load, or lacks a function or the snapshot layout MFDK is built for |
+| the switch points | n and 2w: an audio output's blocks start on a [page](verification.md#unit-hashes) less than once every 60 s, so a departing engine could not [hand the output over](commit-and-withhold.md#where-a-key-can-switch) in time |
 | the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
 
 The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,
@@ -332,7 +333,8 @@ engines it adds there as learners, and is not ready before its first
 promotion puts a second voter in contact.
 
 Once the build is recorded the start stays held, for `lane_building`,
-until every output has written its first tick: `startHold` names the
+until every output has written its first tick, or a replica withheld one
+for its compatibility key alone: `startHold` names the
 reason and, after the MXL domain failed the build, its error, and
 `mfdk_replica_start_held{reason="lane_building"}` is 1.
 
@@ -733,8 +735,10 @@ Once the lane runs, the process is ready while the tick after its newest written
 passed its last instant, past which the lane writes its fill, and under
 `rt.require: fifo` only while every thread that asked for SCHED_FIFO
 runs it. A tick counts as written once it was computed or filled and
-every output's write of it succeeded; a replica's withheld tick does
-not. The process logs the `readiness` event, `ready` or `not ready`, as it
+every output's write of it succeeded. A replica's withheld tick counts
+only when it was withheld for the replica's compatibility key alone
+([Ready while withholding](commit-and-withhold.md#ready-while-withholding)).
+The process logs the `readiness` event, `ready` or `not ready`, as it
 changes. A singleton is not ready from a SIGTERM on, a replica
 from its departure's first `Wait`, `Write` or `Leave`. It also logs
 `output.write_failed` for the first failed write of a run of them and
@@ -749,7 +753,7 @@ hard-rt loop returns at its next wake, and the pull thread's next
 `next_tick` returns `Stop::Stopped`. Ticks computed and not committed
 are not written. Once the thread has ended, the writers are released and
 libmxl deletes the member flows. If the thread has not ended or the
-writers are not released `T_drain`, 20 s, after the signal, the process
+writers are not released `T_drain`, 20 s, after the signal, a singleton
 ends at once with `_exit(0)`, running no exit handlers, and a
 termination message naming the step; its flows stay until a later start
 collects them.

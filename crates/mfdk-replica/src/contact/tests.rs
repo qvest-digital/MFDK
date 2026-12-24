@@ -167,42 +167,37 @@ fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
     assert_eq!(cs[2].withdrawn(), None, "3 resumed");
 }
 
-// A roll replaces the engines one step at a time, and between two
-// steps the replaced ones report the new revision: the leader commits
-// no resync then, so a step does not land beside one. An engine that
-// reports no revision passes, and the witness, of another
-// StatefulSet, is left out.
+// Amid a roll to another key: 1 commits the key in force, 3 withholds for
+// its key alone, and 2, of 3's key, diverged and has no committer of its
+// own key. Its resync passes all the same, since it joins again on the
+// leader's snapshot, which holds no key's state apart. An engine that is
+// down holds it.
 #[test]
-fn a_resync_waits_for_the_engines_to_roll() {
+fn a_resync_passes_while_the_engines_run_two_keys() {
     let mut cs = mesh(3);
     super::departures::built(&mut cs);
-    cs[0].set_revision(1);
-    cs[1].set_revision(1);
+    let versions = crate::report::Versions::default();
+    for (n, c) in cs.iter_mut().enumerate() {
+        c.set_revision(u64::from(n > 0));
+        c.follow(Change::Committed(&naming(&[1], 0, 0, 1)), 0);
+        if n > 0 {
+            c.set_identity([1; 32], versions, [0; 32]);
+        }
+    }
     rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[2].version_mismatch(20 * MS) && !cs[0].version_mismatch(20 * MS));
     cs[1].diverge();
     rounds(&mut cs, 22 * MS, 40 * MS, &[]);
     assert!(cs[1].ask_resync(40 * MS));
     rounds(&mut cs, 42 * MS, 60 * MS, &[]);
-    let resync = [(2, Class::Resync)];
-    assert_eq!(cs[0].grant(60 * MS, &[]), resync, "3 reports none");
-    cs[2].set_revision(2);
-    rounds(&mut cs, 62 * MS, 80 * MS, &[]);
-    assert_eq!(cs[0].grant(80 * MS, &[]), [], "the engines roll");
-    cs[0].set_revision(2);
-    cs[1].set_revision(2);
-    rounds(&mut cs, 82 * MS, 100 * MS, &[]);
-    assert_eq!(cs[0].grant(100 * MS, &[]), resync, "the roll is done");
-    let mut w = Contact::new(3, Role::Witness, T);
-    w.set_config(config(&[&[1, 2, 3]]), &[]);
-    w.set_revision(3);
-    w.set_process(1);
-    cs[2] = w;
-    rounds(&mut cs, 102 * MS, 120 * MS, &[]);
-    assert_eq!(
-        cs[0].grant(120 * MS, &[]),
-        resync,
-        "the witness is left out"
-    );
+    assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+    cs[2].set_processed(None, None);
+    rounds(&mut cs, 62 * MS, 70 * MS, &[]);
+    assert_eq!(cs[0].grant(70 * MS, &[]), [], "3 runs no tick yet");
+    cs[2].set_processed(Some(70 * MS), None);
+    cs[2].set_built(false, false);
+    rounds(&mut cs, 72 * MS, 80 * MS, &[]);
+    assert_eq!(cs[0].grant(80 * MS, &[]), [], "3 fills");
 }
 
 // 1 and 2 are withdrawn while 3, whose input differs, still commits,
@@ -318,7 +313,46 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     assert!(!cs[0].rebuild(40 * MS), "once");
     cs[1].depart(Some(Class::Resync), true);
     assert!(!cs[1].rebuild(40 * MS), "it leaves");
+    cs[2].set_contradicted(true);
+    assert!(!cs[2].rebuild(40 * MS), "its timeline contradicts the log");
+    cs[2].set_contradicted(false);
     assert!(cs[2].rebuild(40 * MS));
+    // The set's state replaces the one a decision contradicted.
+    cs[2].set_contradicted(true);
+    cs[2].took_state();
+    cs[2].diverge();
+    assert!(cs[2].rebuild(40 * MS));
+}
+
+// Entry 9 applies at 100 ms, 2 held it in time and 1 did not. Where 2
+// diverged before that point, no tick with the entry went out, and it does
+// not stand for 2, whatever diverges 2 again later. Where 2 diverged after
+// it, one may have. Once 2 took the set's state, its divergence is over.
+#[test]
+fn an_engine_that_diverged_before_an_entry_applied_does_not_count() {
+    let (a, nine) = (100 * MS, id(1, 9));
+    for (diverges, counts) in [(90 * MS, false), (110 * MS, true)] {
+        let mut cs = mesh(3);
+        super::departures::built(&mut cs);
+        cs[1].committed(nine, a, None, 0);
+        for now in (0..=120 * MS).step_by(PERIOD as usize) {
+            for c in &mut cs {
+                c.set_processed(Some(now), None);
+            }
+            if now >= diverges {
+                cs[1].diverge();
+            }
+            if now == a + PERIOD {
+                cs[0].committed(nine, a, None, now);
+            }
+            rounds(&mut cs, now, now, &[]);
+        }
+        for c in &cs[..2] {
+            assert_eq!(c.applied_by_some(9, a, 120 * MS), counts, "{}", c.me);
+        }
+        cs[1].took_state();
+        assert!(cs[1].applied_by_some(9, a, 120 * MS));
+    }
 }
 
 // A lone voter can have a majority in its current group. Readiness
@@ -1049,7 +1083,7 @@ fn a_change_of_timing_is_held_by_the_earlier_of_its_deadlines() {
 
 /// The committed entry at `index` that decides the entry at `of`, with no
 /// verdict: one that carries no command stands.
-fn decided(index: u64, of: u64) -> openraft::Entry<crate::TypeConfig> {
+pub(super) fn decided(index: u64, of: u64) -> openraft::Entry<crate::TypeConfig> {
     use crate::entry::{Body, Entry};
     let entry = Entry {
         e_ns: 0,
@@ -3388,32 +3422,153 @@ fn a_divergence_after_taking_the_state_is_kept() {
     assert_eq!(c.withdrawn(), Some(0));
 }
 
-// Six orders restored into four slots: the newest four stay, and an
-// order older than all four held is skipped, whichever comes first.
+// Four orders more than there are slots, by a restore and by commits: the first
+// naming of each key stays, since a tick is of the key at its outputs'
+// last switch point, which can lie before them all; the newest orders
+// stay too. The key a voter is of then never becomes unknown.
 #[test]
-fn a_restore_past_four_orders_keeps_the_newest_four() {
+fn a_full_list_of_orders_keeps_the_first_naming_of_each_key() {
+    let key = |i: u64| if i < 3 { 1 } else { 2 };
+    let last = ORDERS as u64 + 4;
+    let entries: Vec<_> = (1..=last)
+        .map(|i| naming(&[i, 1], key(i), i * 100 * MS, i))
+        .collect();
+    let mut committed = Contact::new(1, Role::Engine, T);
+    for e in &entries {
+        committed.follow(Change::Stored(e), 0);
+        committed.follow(Change::Committed(e), 0);
+    }
+    let orders = (1..=last).map(|i| {
+        let named = crate::baseline::Named {
+            key: [key(i); 32],
+            ..named(&[i, 1])
+        };
+        (i * 100 * MS, named)
+    });
+    let mut restored = Contact::new(1, Role::Engine, T);
+    restored.restore(&crate::observe::Observed {
+        baselines: orders.collect(),
+        ..Default::default()
+    });
+    for mut c in [committed, restored] {
+        let at: Vec<_> = c.baselines.iter().map(|o| o.at / (100 * MS)).collect();
+        assert_eq!(at, [1, 3].into_iter().chain(7..=last).collect::<Vec<_>>());
+        c.set_identity([2; 32], Default::default(), [0; 32]);
+        assert!(c.version_mismatch(299 * MS) && !c.version_mismatch(300 * MS));
+    }
+}
+
+// A snapshot can bring a naming older than all of a full list. It pushes
+// none of them out: each names a key the ticks since are of.
+#[test]
+fn a_full_list_of_orders_takes_no_older_one() {
     let mut c = Contact::new(1, Role::Engine, T);
-    let orders: Vec<_> = (1..=6u64).map(|i| (i * 10 * MS, named(&[i, 1]))).collect();
+    for i in 2..=ORDERS as u64 + 1 {
+        c.follow(
+            Change::Committed(&naming(&[1], i as u8, i * 100 * MS, i)),
+            0,
+        );
+    }
+    let before = c.baselines.clone();
     c.restore(&crate::observe::Observed {
-        baselines: orders.clone(),
+        baselines: vec![(100 * MS, named(&[1]))],
         ..Default::default()
     });
-    let ranks = |c: &Contact| (1..=6u64).map(|i| c.rank(i * 10 * MS)).collect::<Vec<_>>();
-    // Before 30 ms no order held applies: rank 0.
-    assert_eq!(ranks(&c), [0, 0, 1, 1, 1, 1]);
-    let mut late_first = Contact::new(1, Role::Engine, T);
-    let newest: Vec<_> = orders[2..].to_vec();
-    late_first.restore(&crate::observe::Observed {
-        baselines: newest,
+    assert_eq!(c.baselines, before);
+}
+
+// The key the log names last, and where the outputs switched to it: at the
+// switch point from the first naming of that key on, whatever reorders it
+// later. A naming counts from its storing, and no longer once a new leader
+// truncates it.
+#[test]
+fn the_switch_to_the_key_named_last_follows_from_the_log() {
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let audio = [crate::baseline::Splice::new(0, rate, 960, true)];
+    let switched = |c: &Contact| c.switched(&mfdk_time::Harness, &audio);
+    let mut c = Contact::new(1, Role::Engine, T);
+    assert_eq!(switched(&c), None);
+    let first = naming(&[2], 1, 40 * MS, 1);
+    c.follow(Change::Stored(&first), 0);
+    c.follow(Change::Committed(&first), 0);
+    let other = naming(&[1], 2, 330 * MS, 2);
+    c.follow(Change::Stored(&other), 0);
+    assert_eq!(switched(&c), Some(([2; 32], 640 * MS)));
+    c.follow(Change::Truncated(2), 0);
+    assert_eq!(switched(&c), Some(([1; 32], 320 * MS)));
+    c.follow(Change::Stored(&other), 0);
+    c.follow(Change::Committed(&other), 0);
+    c.follow(Change::Stored(&naming(&[3, 1], 2, 700 * MS, 3)), 0);
+    assert_eq!(switched(&c), Some(([2; 32], 640 * MS)));
+}
+
+// Voter 1 computes under key 1 and hears from a peer that a naming of key 2
+// committed, which its own log does not say. It cannot tell which key a
+// tick from the apply point on is of, so from the naming's deadline on it
+// holds each as degraded: whether it stores the naming, only hears of it,
+// or restarted with it. Its own log's commit in time puts key 2 in force.
+#[test]
+fn a_naming_only_reports_call_committed_degrades_its_ticks() {
+    let (entry, at) = (naming(&[2], 2, 40 * MS, 9), 40 * MS);
+    let mut listing = report(2, 1, &[(id(1, 9), at)], Some(id(1, 9)));
+    listing.own.role = Role::Engine;
+    let deadline = at - T.guard();
+    for stored in [false, true] {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+        c.set_identity([1; 32], Default::default(), [0; 32]);
+        c.follow(Change::Committed(&naming(&[1], 1, 30 * MS, 1)), 0);
+        if stored {
+            c.follow(Change::Stored(&entry), 0);
+        }
+        c.fold(&listing, MS, MS);
+        assert!(!c.version_mismatch(at), "its log did not commit it");
+        assert_eq!(c.unresolved_digest(at, deadline - 1), 0);
+        assert_eq!(c.unresolved_digest(at - 1, deadline), 0);
+        assert_ne!(c.unresolved_digest(at, deadline), 0);
+        c.follow(Change::Committed(&entry), deadline - 1);
+        assert!(!c.version_mismatch(at - 1) && c.version_mismatch(at));
+        assert_eq!(c.unresolved_digest(at, deadline), 0);
+    }
+
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.set_config(config(&[&[1, 2, 3]]), &[]);
+    c.set_identity([1; 32], Default::default(), [0; 32]);
+    c.follow(Change::Restored(&entry), 50 * MS);
+    c.fold(&listing, 51 * MS, 51 * MS);
+    assert_ne!(c.unresolved_digest(52 * MS, 52 * MS), 0, "restored");
+}
+
+// A voter that installs a snapshot past a naming its log only stored holds
+// the snapshot's: that naming was overwritten, or is in it.
+#[test]
+fn an_installed_snapshot_settles_the_namings_below_it() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.follow(Change::Stored(&naming(&[2], 2, 40 * MS, 10)), 0);
+    c.installed(id(2, 20), 0);
+    let named = crate::baseline::Named {
+        key: [1; 32],
+        ..named(&[1])
+    };
+    c.restore(&crate::observe::Observed {
+        baselines: vec![(60 * MS, named)],
         ..Default::default()
     });
-    late_first.restore(&crate::observe::Observed {
-        baselines: orders[..2].to_vec(),
-        ..Default::default()
-    });
-    assert_eq!(ranks(&late_first), ranks(&c));
-    assert_eq!(c.baselines.len(), 4);
-    assert_eq!(c.baselines[0].at, 30 * MS);
+    let switched = c.switched(&mfdk_time::Harness, &[]);
+    assert_eq!(switched, Some(([1; 32], 60 * MS)));
+}
+
+// However many namings the log holds that never committed, the newest is
+// the one it names last.
+#[test]
+fn a_full_list_of_stored_namings_drops_the_oldest() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    let last = ORDERS as u64 + 1;
+    for i in 1..=last {
+        c.follow(Change::Stored(&naming(&[i], i as u8, i * 100 * MS, i)), 0);
+    }
+    let switched = c.switched(&mfdk_time::Harness, &[]);
+    assert_eq!(switched, Some(([last as u8; 32], last * 100 * MS)));
 }
 
 pub(crate) fn naming(

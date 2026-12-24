@@ -21,7 +21,7 @@
 //! On SIGTERM it departs: it classifies against its own StatefulSet,
 //! `MFDK_STATEFULSET`, through the API (`mfdk_replica::kube`), hands the
 //! leadership over if it leads, asks for its `Departure`, which a roll
-//! waits for at the gate up to the grace less `T_drain` and 10 s, and
+//! waits for at the gate up to 660 s, and
 //! leaves once it committed; it writes nothing, so it waits for no A.
 //!
 //! `mfdk-witness --mfdk-gate ...` runs the roll gate instead

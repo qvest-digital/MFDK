@@ -780,6 +780,12 @@ pub(crate) fn retimed(a: &str, b: &str) -> bool {
     a != b && read(a) != read(b)
 }
 
+/// How many changes of key the namings a snapshot keeps go back. A tick is
+/// of the key at a switch point up to [`crate::depart::SWITCH_MAX`] before
+/// it, and each change since then took an engine's start and readiness, its
+/// departure, or [`crate::baseline::DEPARTED`] without one of its key.
+pub(crate) const KEYS: usize = 16;
+
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
     let i = schedule.partition_point(|(a, _)| *a <= at);
     schedule.insert(i, (at, value));
@@ -1237,7 +1243,18 @@ impl Observed {
     /// computes no earlier tick.
     pub fn prune(&mut self, through: u64) {
         prune(&mut self.timing, through);
-        prune(&mut self.baselines, through);
+        // A tick from `through` on is of the key in force at its outputs'
+        // last switch point, which lies before it: the first naming of each
+        // key stays, for the last few.
+        let of = |i: usize| self.baselines[i].1.key;
+        let i = self.baselines.partition_point(|(at, _)| *at <= through);
+        let mut first: Vec<usize> = (0..i).filter(|&i| i == 0 || of(i) != of(i - 1)).collect();
+        first.drain(..first.len().saturating_sub(KEYS));
+        let mut at = 0..;
+        self.baselines.retain(|_| {
+            let k = at.next().unwrap_or(usize::MAX);
+            k + 1 >= i || first.contains(&k)
+        });
         for s in self.live.values_mut() {
             prune(s, through);
         }
@@ -2238,6 +2255,38 @@ mod tests {
         });
         assert_eq!((o.timing_at(79), o.timing_at(80)), (None, Some(t)));
         assert_eq!(o.restarted, Some((cause, 20, 80)));
+    }
+
+    // A snapshot through 100 of a set that changed keys at 50: the first
+    // naming of each key stays beside the one in force, however many
+    // follow, and of the keys only the last few.
+    #[test]
+    fn a_pruned_schedule_keeps_the_first_naming_of_each_key() {
+        let of = |keys: &[(u64, u8)]| {
+            let named = |&(at, key)| {
+                let key = [key; 32];
+                (
+                    at,
+                    crate::baseline::Named {
+                        key,
+                        ..Default::default()
+                    },
+                )
+            };
+            let mut o = Observed {
+                baselines: keys.iter().map(named).collect(),
+                ..Default::default()
+            };
+            o.prune(100);
+            o.prune(100);
+            o.baselines.iter().map(|b| b.0).collect::<Vec<_>>()
+        };
+        let keys = [(10, 1), (20, 1), (50, 2), (60, 2), (90, 2), (120, 2)];
+        assert_eq!(of(&keys), [10, 50, 90, 120]);
+        let mut keys: Vec<_> = (1..=KEYS as u8 + 1).map(|k| (u64::from(k), k)).collect();
+        keys.push((120, 1));
+        let kept: Vec<_> = (2..=KEYS as u64 + 1).chain([120]).collect();
+        assert_eq!(of(&keys), kept);
     }
 
     // The set's starting timing is the first one entered: a raise and the

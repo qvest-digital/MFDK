@@ -41,6 +41,10 @@ flowchart LR
   key, so a `roll` change would leave peers with different input
   capabilities.
 
+A rate or block written as a literal has no declared class either. For a
+domain with an output it is `breaking`: a release that changes it has
+another config hash, and an update to it stops at its first replica.
+
 Ports have no declared class: adding, removing, renaming or reordering an
 input or output, or a member of a family, is `breaking`. The log and the
 replicas' reports name a port by its index, so the port names in order

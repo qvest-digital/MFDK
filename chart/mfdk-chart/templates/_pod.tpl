@@ -88,7 +88,7 @@ metadata:
     mfdk.qvest-digital.com/static-config: {{ include "mfdk.configData" . | sha256sum }}
 spec:
   serviceAccountName: {{ include "mfdk.name" . }}
-  terminationGracePeriodSeconds: {{ ternary 30 (ternary 690 150 (eq $mode "2w")) (eq $mode "1") }}
+  terminationGracePeriodSeconds: {{ ternary 30 (ternary 736 196 (eq $mode "2w")) (eq $mode "1") }}
   securityContext:
     {{- include "mfdk.podSecurity" .Values.identity | nindent 4 }}
   {{- with .Values.runtimeClassName }}
@@ -279,7 +279,7 @@ metadata:
     mfdk.qvest-digital.com/voter: "true"
 spec:
   serviceAccountName: {{ include "mfdk.witnessName" . }}
-  terminationGracePeriodSeconds: 690
+  terminationGracePeriodSeconds: 736
   securityContext:
     {{- include "mfdk.podSecurity" .Values.witness.identity | nindent 4 }}
   {{- with .Values.witness.nodeSelector }}

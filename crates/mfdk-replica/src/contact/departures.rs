@@ -169,14 +169,14 @@ fn a_diverged_engine_resyncs_at_2_plus_w() {
     assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
 }
 
-// At 2 + W with engine 2 diverged and engine 1 departing for a roll,
-// the roll's Departure commits first, on the leader's view and the
-// witness's alike, and the resync waits until that slot's new
-// incarnation is swapped in: past the gate's bound the roll would
-// leave ungated while the resyncing slot was out.
+// At N = 3 with engine 2 diverged and engine 1 departing for a roll, the
+// roll's Departure commits first, on every voter's view alike, since engine
+// 3 keeps a sound state. The resync waits until that slot's new incarnation
+// is swapped in: past the gate's bound the roll would leave ungated while
+// the resyncing slot was out.
 #[test]
 fn a_roll_goes_before_a_resync() {
-    let mut cs = mesh(Some(3));
+    let mut cs = mesh(None);
     built(&mut cs);
     rounds(&mut cs, 0, 20 * MS, &[]);
     cs[1].diverge();
@@ -593,24 +593,155 @@ fn a_producing_peer_commits_and_does_not_depart() {
     assert!(!cs[0].peer_produces(38 * MS));
 }
 
-// A diverged voter resyncs from a peer committing on its own key: one
-// of another key holds a state of another build.
+// A diverged voter resyncs beside any committing peer of its config hash,
+// whatever its key, until the peer's `Departure` is in the log.
 #[test]
-fn a_committing_donor_commits_on_this_voters_key() {
+fn a_committing_donor_commits_on_any_key_and_stays() {
     let mut cs = mesh(None);
     let versions = crate::report::Versions::default();
     built(&mut cs);
-    rounds(&mut cs, 0, 20 * MS, &[]);
-    assert!(cs[0].committing_donor(20 * MS));
+    cs[2].withdraw(0);
     cs[0].set_identity([1; 32], versions, [0; 32]);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[0].committing_donor(20 * MS), "another key");
+    cs[1].depart(Some(Class::Roll), true);
     rounds(&mut cs, 22 * MS, 30 * MS, &[]);
-    assert!(!cs[0].committing_donor(30 * MS), "another key");
-    cs[1].set_identity([1; 32], versions, [0; 32]);
+    assert!(cs[0].committing_donor(30 * MS), "commits until it leaves");
+    cs[0].note_departure(id(4), departure(2, Class::Roll), true);
+    assert!(!cs[0].committing_donor(30 * MS), "leaves");
+    let mut cs = mesh(None);
+    built(&mut cs);
+    cs[2].withdraw(0);
+    cs[0].set_identity([0; 32], versions, [1; 32]);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!cs[0].committing_donor(20 * MS), "another config hash");
+    cs[0].set_identity([0; 32], versions, [0; 32]);
+    assert!(cs[0].committing_donor(20 * MS));
+    cs[1].withdraw(0);
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(!cs[0].committing_donor(30 * MS), "built, not committing");
+    cs[1].resume();
     rounds(&mut cs, 32 * MS, 40 * MS, &[]);
     assert!(cs[0].committing_donor(40 * MS));
-    cs[1].withdraw(0);
-    rounds(&mut cs, 42 * MS, 50 * MS, &[]);
-    assert!(!cs[0].committing_donor(50 * MS), "built, not committing");
+    let silent = 40 * MS + T.silence();
+    assert!(!cs[0].committing_donor(silent), "silent");
+}
+
+// 1 leads and diverged, and 2, whose state is sound, departs: 1 hands the
+// lead to it, or every engine that resyncs would take 1's state. Once the
+// log holds its `Departure`, 2 is no successor, and it is none of a leader
+// that is sound itself.
+#[test]
+fn a_diverged_leader_hands_over_to_a_sound_engine_that_departs() {
+    let mut cs = mesh(None);
+    built(&mut cs);
+    cs[1].depart(Some(Class::Roll), true);
+    cs[2].diverge();
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!cs[0].has_successor(20 * MS), "sound itself");
+    cs[0].diverge();
+    assert!(cs[0].successor(2, 20 * MS) && !cs[0].successor(3, 20 * MS));
+    cs[0].note_departure(id(4), departure(2, Class::Roll), false);
+    assert!(!cs[0].has_successor(20 * MS), "leaves");
+}
+
+// 1 departs in a roll, and 2 and 3 are diverged: with 1 the last sound
+// state would leave, so a resync takes it first. Once 4, in 2's place, is sound,
+// or once the wait at 1's gate ran out, 1 goes.
+#[test]
+fn the_last_sound_engine_departs_after_a_resync_took_its_state() {
+    let mut cs = mesh(None);
+    built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[1].diverge();
+    cs[2].diverge();
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert!(cs[1].ask_resync(40 * MS));
+    cs[0].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+    assert_eq!(cs[2].grant(60 * MS, &[]), [(2, Class::Resync)]);
+    cs[0].depart(Some(Class::Roll), false);
+    rounds(&mut cs, 62 * MS, 70 * MS, &[]);
+    assert_eq!(cs[2].grant(70 * MS, &[]), [(1, Class::Roll)], "its bound");
+    cs[0].depart(Some(Class::Roll), true);
+    let mut config = Config::default();
+    let ids = Fixed::from_slice(&[1, 3, 4]).unwrap();
+    config.sets.push(ids).unwrap();
+    cs.push(Contact::new(4, Role::Engine, T));
+    for c in cs.iter_mut() {
+        c.set_config(config.clone(), &[]);
+    }
+    built(&mut cs[3..]);
+    rounds(&mut cs, 72 * MS, 90 * MS, &[2]);
+    assert_eq!(cs[2].grant(90 * MS, &[]), [(1, Class::Roll)], "4 is sound");
+}
+
+// 1 is evicted and 3 is diverged. 2 is sound, but silent it counts for
+// nothing: it may be gone, and 1 keeps the last sound state 3 can take.
+#[test]
+fn a_silent_engine_does_not_keep_the_sound_state() {
+    let mut cs = mesh(None);
+    built(&mut cs);
+    cs[0].depart(Some(Class::Eviction), false);
+    cs[2].diverge();
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[2].grant(20 * MS, &[]), [(1, Class::Eviction)]);
+    let silent = 20 * MS + T.silence();
+    rounds(&mut cs, 22 * MS, silent, &[2]);
+    assert_eq!(cs[2].grant(silent, &[]), []);
+}
+
+// The log holds the eviction of 1, the last sound engine: its departure no
+// longer waits for a resync, so 2's resync waits for it as for any other,
+// or both engines would leave.
+#[test]
+fn a_resync_waits_for_the_last_sound_engines_logged_departure() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs[..2]);
+    cs[1].diverge();
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[1].ask_resync(20 * MS));
+    cs[0].depart(Some(Class::Eviction), false);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert_eq!(cs[2].grant(40 * MS, &[]), [(2, Class::Resync)]);
+    cs[2].note_departure(id(4), departure(1, Class::Eviction), false);
+    assert_eq!(cs[2].grant(40 * MS, &[]), []);
+}
+
+// Entry 9 reaches 2 too late, and 1, which departs, held it in time. The
+// decision on it may diverge 2, which shows on the next tick 2 processes:
+// until then 1 may be the last engine of sound state. 2's log commits the
+// decision as the leader's does, or 50 ms later and ticks further on.
+#[test]
+fn an_engine_departs_once_the_other_processed_a_tick_with_a_decision() {
+    for late in [0, 50 * MS] {
+        let mut cs = mesh(Some(3));
+        built(&mut cs[..2]);
+        cs[0].depart(Some(Class::Roll), true);
+        let mut asked = |at: u64, processed: u64, what: &str, grants: &[(NodeId, Class)]| {
+            for (k, c) in cs.iter_mut().enumerate() {
+                let behind = if k == 1 { late } else { 0 };
+                if at == 20 * MS {
+                    c.committed(id(9), 50 * MS, None, at + k as u64 % 2 * 40 * MS);
+                }
+                if at == 80 * MS + behind {
+                    c.follow(Change::Committed(&super::tests::decided(10, 9)), at);
+                }
+            }
+            cs[1].set_processed(Some(processed), None);
+            rounds(&mut cs, at, at + 10 * MS, &[]);
+            assert_eq!(cs[2].grant(at + 10 * MS, &[]), grants, "{late}, {what}");
+        };
+        let roll = [(1, Class::Roll)];
+        asked(0, MS, "in step", &roll);
+        asked(20 * MS, 20 * MS, "undecided", &[]);
+        asked(80 * MS, 79 * MS, "decided at the leader", &[]);
+        if late > 0 {
+            asked(100 * MS, 110 * MS, "2 processed on without it", &[]);
+            asked(130 * MS, 128 * MS, "decided at 2", &[]);
+        }
+        asked(150 * MS, 148 * MS, "2 processed a tick with it", &roll);
+    }
 }
 
 // A roll's committed departure explains the missing engine until its slot's
