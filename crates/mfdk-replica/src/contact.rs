@@ -3804,7 +3804,8 @@ impl Contact {
     /// hears an engine commit that processed up to `t`, less what the newest
     /// report of one not silent can trail by. That one resumed after the
     /// naming was stamped, or the leader does not hear it, and this voter's
-    /// state may differ from its.
+    /// state may differ from its. One on air by its rank alone counts too
+    /// where this voter's state is in doubt: others resume on its units.
     ///
     /// The report was sent within w + D of `now`, on a clock within 2g, and
     /// at its send every tick past its hold end, w + D after the instant
@@ -3815,7 +3816,7 @@ impl Contact {
         let commits = |r: &Report| {
             r.own.role == Role::Engine
                 && r.own.processed.is_some_and(|p| p + trail >= t)
-                && self.committing(&r.own, now)
+                && (self.committing(&r.own, now) || self.apart() != 0 && self.on_air(r.from))
         };
         let leaves = !self.stateless
             && (self.peers.iter())

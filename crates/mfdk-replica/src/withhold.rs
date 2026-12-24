@@ -321,7 +321,13 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         contact.withdraw(t.start);
     }
     if contact.named_from(t.start) && !contact.leaves_naming(t.start, now) {
-        contact.resume();
+        // Deaf, it cannot tell whether another commits: it resumes once it
+        // passed the fence, which takes reports of a majority.
+        if held.is_some() || contact.passed(t.start, t.end, t.due, now) {
+            contact.resume();
+        } else if now < bound {
+            return None;
+        }
     } else if let Some(at) = contact.named_other_from(t.start) {
         contact.missed_naming(at);
     }
@@ -1315,9 +1321,54 @@ mod tests {
         cs[0].follow(Change::Committed(&naming(&[1], 0, 40 * MS, 7)), 0);
         step(&mut cs[0], &at_tick(1), at_tick(1).tick.due);
         assert!(cs[0].shadow(), "the order applies from tick 2");
-        step(&mut cs[0], &at_tick(2), at_tick(2).tick.due);
+        for now in (TICK.due..=70 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        step(&mut cs[0], &at_tick(2), 70 * MS);
         assert!(!cs[0].shadow());
         assert_eq!(cs[0].withdrawn(), None);
+    }
+
+    // Engine 1 is named first and deaf when tick 2 is due, so it does not
+    // know that 2 commits by its rank. It waits, and once the reports are
+    // back it stays out beside 2. With nobody committing it resumes, and one
+    // that stays deaf withholds the tick as late.
+    #[test]
+    fn an_engine_named_first_while_deaf_resumes_only_once_it_hears_the_others() {
+        use crate::store::Change;
+        let c = at_tick(2);
+        let (due, back) = (c.tick.due, c.tick.due + 3 * PERIOD);
+        for (commits, heard, decision) in [
+            (true, true, None),
+            (false, true, Some(Decision::Committed)),
+            (true, false, Some(Decision::Withheld)),
+        ] {
+            let mut cs = in_contact();
+            for e in &mut cs {
+                e.set_built(true, false);
+            }
+            cs[0].missed(1);
+            cs[0].follow(Change::Committed(&naming(&[1], 0, 40 * MS, 7)), 0);
+            if !commits {
+                cs[1..].iter_mut().for_each(|e| e.withdraw(0));
+            }
+            for now in (TICK.due..due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[(2, 1), (3, 1)]);
+            }
+            assert_eq!(step(&mut cs[0], &c, due), None, "deaf");
+            assert_ne!(cs[0].apart(), 0, "deaf, its state stays in doubt");
+            for e in &mut cs {
+                e.set_processed(Some(c.tick.end), None);
+            }
+            if heard {
+                for now in (due..=back).step_by(PERIOD as usize) {
+                    round(&mut cs, now, &[]);
+                }
+            }
+            let now = if heard { back } else { due + T.d };
+            assert_eq!(step(&mut cs[0], &c, now), decision, "{commits} {heard}");
+            assert_eq!(cs[0].apart() != 0, commits, "{commits} {heard}");
+        }
     }
 
     // A naming from before a state was taken says nothing of that state, so
@@ -1335,7 +1386,10 @@ mod tests {
                 cs[0].took_state();
                 cs[0].follow(Change::Committed(&order), 0);
             }
-            step(&mut cs[0], &at_tick(2), at_tick(2).tick.due);
+            for now in (TICK.due..=70 * MS).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            step(&mut cs[0], &at_tick(2), 70 * MS);
             assert_eq!(cs[0].shadow(), shadow, "known before: {known_before}");
         }
     }
@@ -2371,6 +2425,33 @@ mod tests {
             assert_eq!(!c.shadow(), resumes, "{case}");
             // Nor does it resume there once the peer stops.
             assert!(!c.named_from(at), "{case}");
+        }
+    }
+
+    // Engine 1 keeps the output by its rank, withdrawn as its state is in
+    // doubt, and others resume on its units. Engine 3, named first before
+    // that, stays out beside it while its own state is in doubt too.
+    #[test]
+    fn an_engine_named_first_stays_out_beside_one_on_air_by_rank() {
+        for (kind, in_doubt, leaves) in [
+            (Kind::Committed, true, true),
+            (Kind::Withheld, true, false),
+            (Kind::Committed, false, false),
+        ] {
+            let mut cs = in_contact();
+            for c in &mut cs {
+                c.set_built(true, false);
+            }
+            cs[0].set_processed(Some(TICK.end), None);
+            cs[0].missed(1);
+            cs[0].set_status(&TICK, kind, 7, 0, Ids::new(), u64::MAX);
+            round(&mut cs, TICK.due + PERIOD, &[]);
+            if in_doubt {
+                cs[2].missed(1);
+            }
+            let now = TICK.due + PERIOD;
+            let left = cs[2].leaves_naming(TICK.end, now);
+            assert_eq!(left, leaves, "{kind:?} {in_doubt}");
         }
     }
 

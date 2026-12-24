@@ -131,8 +131,12 @@ A naming is stamped while no engine is heard committing, and one can
 resume on a unit before it applies, or commit unheard by the leader. The
 class-3 engine named first then stays out, as if it had learned the naming
 late, where it hears that engine commit (`Contact::leaves_naming`): it
-resumes on a unit, or at a later naming. The newest report of an engine not
-held silent can trail the tick by `2 (w + D + g)`, and counts up to that.
+resumes on a unit, or at a later naming. While its own state is in doubt,
+that holds beside an engine that commits by its rank alone too, since others
+resume on that one's units. It hears nobody while it is cut off, so it
+resumes only once it passed the fence for the tick. The newest report of an
+engine not held silent can trail the tick by `2 (w + D + g)`, and counts up
+to that.
 
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.
