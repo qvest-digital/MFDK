@@ -979,6 +979,24 @@ mod tests {
         assert_eq!(step(&mut cs[0], &last, 70 * MS), Some(Decision::Committed));
     }
 
+    // A committed decision contradicts the state a tick was computed from:
+    // the engine never takes that state for the set's, though nobody else
+    // commits. One that a verdict diverged does.
+    #[test]
+    fn an_engine_a_decision_contradicted_does_not_rebuild() {
+        for diverged in [true, false] {
+            let mut c = Contact::alone(1, T);
+            c.set_built(true, false);
+            c.diverge();
+            let tick = Computed {
+                diverged,
+                ..computed(0)
+            };
+            assert_eq!(step(&mut c, &tick, HOLD_END), Some(Decision::Withheld));
+            assert_eq!(c.rebuild(HOLD_END), !diverged);
+        }
+    }
+
     // 1 joins: missing its state it diverges on tick 0, then takes the
     // set's state by hand-off. No rank order names it, while 2 and 3
     // commit. It decides tick 1 at once, as in shadow, and the reports of
@@ -1469,7 +1487,7 @@ mod tests {
             ..TICK
         };
         type Case = (&'static str, bool, fn(&mut Contact, &mut Computed) -> u64);
-        let cases: [Case; 11] = [
+        let cases: [Case; 12] = [
             ("clean", true, |_, _| LATER.due),
             ("out of shadow", true, |c, _| {
                 c.set_shadow(false);
@@ -1478,6 +1496,11 @@ mod tests {
             ("late", false, |_, _| LATER.due + T.d),
             ("an input unread", false, |_, c| {
                 c.digest = 7;
+                LATER.due
+            }),
+            ("an entry learned late", false, |c, _| {
+                let late = naming(&[2], 1, LATER.start, 9);
+                c.follow(crate::store::Change::Committed(&late), LATER.due);
                 LATER.due
             }),
             ("suspect", false, |_, c| {
@@ -1540,6 +1563,10 @@ mod tests {
                 ..computed(0)
             };
             let now = change(&mut cs[0], &mut c);
+            // The set stays in contact until then.
+            for now in (LATER.due..=now).step_by(PERIOD as usize).skip(1) {
+                round(&mut cs, now, &[]);
+            }
             assert_eq!(
                 step(&mut cs[0], &c, now),
                 Some(Decision::Withheld),
