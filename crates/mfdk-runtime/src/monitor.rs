@@ -1016,7 +1016,12 @@ impl Monitors {
             if !p.current(observed) {
                 p.reset = observed.resets.get(&p.path).copied().unwrap_or(0);
                 let at = p.reset;
-                p.reset(at);
+                // One the set's total is past already, learnt late by an
+                // engine that took that total over: all it counted is since.
+                let held = at <= p.epoch && p.born.is_some_and(|born| p.epoch <= born);
+                if !held {
+                    p.reset(at);
+                }
             }
         }
     }

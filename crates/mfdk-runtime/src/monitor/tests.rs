@@ -1236,6 +1236,46 @@ fn a_reset_reaches_the_sets_counters() {
     }
 }
 
+// An engine started again on a store behind the set's log hears the set's
+// total before it reads the reset that total counts from, or an earlier one.
+// The reset is no new one: no engine's counters start over.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_reset_read_late_keeps_the_sets_counters() {
+    let late = |r: &Rig, k| r.reports(k, Found::Failed(Failure::TooLate), Fate::Committed, 1);
+    for activated in [false, true] {
+        let mut set = set();
+        let at = set[0].now;
+        for r in &mut set {
+            r.observed.resets.insert(Rig::path(IN), at);
+        }
+        together(&mut set, SECOND, good);
+        let activation = set[0].now;
+        if activated {
+            for r in &mut set {
+                r.activation(IN, Some("in-1"), activation);
+            }
+        }
+        together(&mut set, 5 * SECOND, late);
+        together(&mut set, 5 * SECOND, good);
+        let before = count(&set[0].counters(IN, 1), "skipped");
+        assert!(before > 0);
+        set.remove(0);
+        together(&mut set, 3 * SECOND, good);
+        set.insert(0, Rig::engine(3, &[3, 1, 2], set[0].now));
+        together(&mut set, 300 * MS, good);
+        set[0].observed.resets.insert(Rig::path(IN), at);
+        if activated {
+            set[0].activation(IN, Some("in-1"), activation);
+        }
+        together(&mut set, 5 * SECOND, good);
+        for r in &set {
+            let counted = count(&r.counters(IN, 1), "skipped");
+            assert_eq!(counted, before, "{activated}, engine {}", r.id);
+        }
+    }
+}
+
 // An engine that brought an activation into force reports the new flow: what
 // the others still judge of the one before is not its fault.
 #[test]
