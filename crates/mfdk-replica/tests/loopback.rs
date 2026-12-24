@@ -2978,15 +2978,22 @@ mod two_plus_w {
             self.exchanges[engine as usize - 1].as_ref().unwrap()
         }
 
-        /// Stops engine `k`: its log and its contact exchange.
+        /// Stops engine `k`: its log, its sends and its contact exchange.
         async fn stop(&mut self, k: NodeId) -> String {
             let exchange = self.exchanges[k as usize - 1].take();
             drop_within("an exchange stops", exchange).await;
             let e = self
                 .engines
                 .remove(self.engines.iter().position(|e| e.id == engine(k)).unwrap());
-            let addr = e.addr.clone();
+            let (addr, tls) = (e.addr.clone(), e.tls.1.clone());
             e.stop().await;
+            // openraft's shutdown leaves a snapshot send in flight running,
+            // where a process's exit ends it: it would reach a peer that
+            // restarts on its address. Every send holds the connector.
+            until("the engine's sends end", || {
+                Arc::strong_count(tls.config()) == 1
+            })
+            .await;
             addr
         }
 
