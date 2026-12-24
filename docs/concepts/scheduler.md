@@ -341,3 +341,10 @@ names the cause and lowers its nice value to -20 ([RT set-up](rt-setup.md)).
 `#[mfdk::function]` emits, `mfdk_process`: non-generic and never
 inlined, in the function's crate, so every host runs one compiled
 `process`.
+
+On a class-3 replica a running function can start from `Default` again:
+where every engine heard holds a state from a misread, one
+[resets it](commit-and-withhold.md#a-reset-of-the-memory). The parameters
+and the function state stay. `Default` then runs on the reducer thread
+beside the running lane, so one that takes long, such as loading a file,
+leaves ticks without params, and past the catch-up budget the lane stops.

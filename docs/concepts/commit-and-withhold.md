@@ -189,12 +189,14 @@ as fast as the function forgets its input.
 
 ### A reset of the memory
 
-A misread is a withheld tick that the engine may have computed from other
-input than the set did:
+A misread is a withheld tick that the engine may have computed otherwise
+than the set did:
 
 | The tick was computed from | A misread |
 |---|---|
 | a grain that went bad while it was read | always |
+| anything, and `process` returned `Suspect`, such as for a device error | always |
+| a read that failed or repeated a grain, in a tick the [runtime withheld itself](#bad-ticks-and-carried-state) | always |
 | a read that failed or repeated a grain, and a peer committed the tick on another digest | yes |
 | the same, and a peer committed it on the same digest | no: both filled the gap alike |
 | the same, and every other engine withheld it, or a majority held it silent since before the fence | no: the tick was never on air |
