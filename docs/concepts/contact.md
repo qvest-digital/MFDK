@@ -367,4 +367,6 @@ flight can be lost with it. A command in flight can diverge the replicas of
 the committing key that learned of it late, when a replica of the other key
 had applied it. The output then stops until the next leader names a key, up
 to 1.1 s in these cases. If the only replica that commits stops without a
-departure, no voter commits for up to 0.62 s.
+departure, no voter commits for up to 0.62 s. A debug build, as for every
+change, makes a few of these runs; a release build, as in `sim-nightly`,
+makes them all.

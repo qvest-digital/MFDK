@@ -9,6 +9,20 @@ use mfdk_time::Rate;
 /// hold 15 pages of 1024 samples.
 const PAGES: u64 = 16;
 
+/// Whether every run of a sweep is made. That takes a debug build over half
+/// an hour, so there each test makes the few that reach what it is about;
+/// a release build, as in the workflow `sim-nightly`, makes them all.
+const ALL: bool = !cfg!(debug_assertions);
+
+/// `all` runs, or in a debug build `few` of them.
+fn runs<T: Clone>(all: impl IntoIterator<Item = T>, few: &[T]) -> Vec<T> {
+    if ALL {
+        all.into_iter().collect()
+    } else {
+        few.to_vec()
+    }
+}
+
 /// The engines of a set, and whether it has a witness.
 type Set = (usize, bool);
 const SETS: [Set; 3] = [(3, false), (5, false), (2, true)];
@@ -122,7 +136,7 @@ fn a_key_changing_roll_of_a_whole_set_splices_once_and_leaves_no_gap() {
     ];
     for set in SETS {
         for (tau, block, ticks) in outputs {
-            for seed in 0..4 {
+            for seed in runs(0..4, &[0]) {
                 let case = rolling(seed, set, tau, block);
                 let o = run(&case);
                 let at = format!("{set:?}, tau {tau}, {block:?}, seed {seed}");
@@ -146,12 +160,12 @@ const OUTPUTS: [(Option<u64>, u64); 2] = [(None, 1), (Some(960), PAGES)];
 /// roll's start and the outputs in turn, and has `check` look at each run
 /// of the set at that index of [`SETS`].
 fn sweep(
-    times: impl Iterator<Item = u64> + Clone,
+    times: Vec<u64>,
     change: impl Fn(&mut Roll, u64),
     mut check: impl FnMut(usize, &Case, &Outcome, &str),
 ) {
     for (k, set) in SETS.into_iter().enumerate() {
-        for (n, at) in times.clone().enumerate() {
+        for (n, &at) in times.iter().enumerate() {
             let (block, ticks) = OUTPUTS[(k + n) % 2];
             let mut case = rolling(at, set, 20 * MS, block);
             change(case.roll.as_mut().unwrap(), at);
@@ -191,7 +205,7 @@ fn passed(o: &Outcome) -> Vec<u8> {
 #[test]
 fn a_roll_with_the_api_away_passes_the_output_on_with_the_last_departure() {
     sweep(
-        [0, 1].into_iter(),
+        vec![0, 1],
         |r, _| r.away_ms = Some(0),
         |_, case, o, what| {
             assert_whole(case, o, 2, what);
@@ -210,9 +224,8 @@ fn a_reverted_roll_hands_the_output_back_without_a_gap() {
     for versions in [false, true] {
         for away in [false, true] {
             let mut back = [0; 3];
-            let times = (0..2_000).step_by(330).chain([6_000]);
             sweep(
-                times,
+                runs((0..2_000).step_by(330).chain([6_000]), &[1_650]),
                 |r, at| {
                     r.versions = versions;
                     r.then = Some((at, Then::To(1)));
@@ -238,7 +251,7 @@ fn a_second_roll_during_the_first_leaves_no_gap() {
     for versions in [false, true] {
         let mut between = [0; 3];
         sweep(
-            (0..2_800).step_by(400),
+            runs((0..2_800).step_by(400), &[1_200, 2_400]),
             |r, at| {
                 r.versions = versions;
                 r.min_ready_ms = 1_000;
@@ -262,7 +275,7 @@ fn a_second_roll_during_the_first_leaves_no_gap() {
 // replicas of two keys commit the same tick.
 #[test]
 fn two_quick_rolls_between_rare_switch_points_leave_one_key_to_a_tick() {
-    for seed in 0..3 {
+    for seed in runs(0..3, &[0]) {
         let mut case = rolling(3_600 + seed, (5, false), 20 * MS, Some(968));
         case.roll.as_mut().unwrap().then = Some((1_800, Then::To(3)));
         case.run_ms += 4_000;
@@ -280,7 +293,7 @@ fn an_eviction_of_the_only_committing_replica_leaves_no_gap() {
     for replace_ms in [200, 3_500] {
         let mut back = [0; 3];
         sweep(
-            (0..2_000).step_by(500),
+            runs((0..2_000).step_by(500), &[1_000]),
             |r, at| {
                 r.min_ready_ms = 1_500;
                 r.replace_ms = replace_ms;
@@ -317,7 +330,7 @@ fn a_leader_lost_at_any_step_leaves_a_short_gap_at_most() {
     ] {
         let (mut between, mut lost) = ([0; 3], vec![]);
         sweep(
-            (50..2_500).step_by(230),
+            runs((50..2_500).step_by(230), &[970]),
             |r, at| {
                 r.min_ready_ms = 600;
                 r.then = then.map(|t| (1_200, t));
@@ -357,7 +370,7 @@ fn a_leader_lost_at_any_step_leaves_a_short_gap_at_most() {
 fn a_crash_of_the_only_committing_replica_costs_a_few_ticks() {
     let mut lost = [0; 3];
     sweep(
-        [600, 1_000, 1_400].into_iter(),
+        runs([600, 1_000, 1_400], &[1_000]),
         |r, at| {
             r.min_ready_ms = 1_500;
             r.then = Some((at, Then::Crash));
@@ -408,21 +421,23 @@ fn a_leader_lost_as_a_naming_commits_leaves_one_key_to_a_tick() {
     let mut lost = vec![];
     for set in [SETS[0], SETS[2]] {
         for then in [Then::Evict, Then::To(1)] {
-            for (seed, after) in (0..8).flat_map(|s| (0..6).map(move |a| (s, a))) {
+            for seed in runs(0..8, &[0]) {
                 let of = (seed, set, 10 * MS, None);
                 let Some((mut case, named)) = handed_back(of, then, 0) else {
                     assert_eq!((set, then), (SETS[0], Then::Evict));
                     continue;
                 };
-                let roll = case.roll.as_mut().unwrap();
-                roll.lost_ms = Some(named - roll.at_ms + after);
-                let o = run(&case);
-                let what = format!("{set:?}, {then:?}, seed {seed}, {after} ms");
-                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
-                if missing(&case, &o) > 0 {
-                    let (keys, steps) = (splices(&o), &o.steps);
-                    assert!(lost_leader_gap(&case, &o), "{what}: {keys:?} {steps:?}");
-                    lost.extend(gaps(&case, &o).iter().map(|g| g.1));
+                for after in runs(0..6, &[0, 2, 4]) {
+                    let roll = case.roll.as_mut().unwrap();
+                    roll.lost_ms = Some(named - roll.at_ms + after);
+                    let o = run(&case);
+                    let what = format!("{set:?}, {then:?}, seed {seed}, {after} ms");
+                    assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+                    if missing(&case, &o) > 0 {
+                        let (keys, steps) = (splices(&o), &o.steps);
+                        assert!(lost_leader_gap(&case, &o), "{what}: {keys:?} {steps:?}");
+                        lost.extend(gaps(&case, &o).iter().map(|g| g.1));
+                    }
                 }
             }
         }
@@ -438,8 +453,8 @@ fn a_leader_lost_as_a_naming_commits_leaves_one_key_to_a_tick() {
 #[test]
 fn a_log_that_lags_past_a_naming_leaves_one_key_to_a_tick() {
     let mut named = [0; 2];
-    for set in [SETS[0], SETS[2]] {
-        for seed in 0..3 {
+    for set in runs([SETS[0], SETS[2]], &[SETS[2]]) {
+        for seed in runs(0..3, &[0]) {
             let of = (seed, set, 20 * MS, None);
             let then = if set.1 { Then::Evict } else { Then::To(1) };
             let (case, _) = handed_back(of, then, 0).expect("handed back");
@@ -526,7 +541,7 @@ fn a_standby_stalled_as_the_last_replica_departs_leaves_no_gap() {
                 continue;
             };
             for voter in 0..set.0 - 1 {
-                for at_ms in (named - 100..named).step_by(5) {
+                for at_ms in (named - 100..named).step_by(if ALL { 5 } else { 20 }) {
                     let mut case = case.clone();
                     case.stalls.push(Stall {
                         voter,
@@ -555,7 +570,7 @@ fn a_standby_stalled_as_the_last_replica_departs_leaves_no_gap() {
 #[test]
 fn a_drawn_roll_leaves_one_content_to_a_tick() {
     let mut lost = vec![];
-    for seed in (1..121).step_by(3) {
+    for seed in (1..if ALL { 121 } else { 31 }).step_by(3) {
         let mut rng = Rng::new(seed * 7 + 3);
         let set = SETS[rng.range(0, 2) as usize];
         let block = [None, Some(960), Some(480)][rng.range(0, 2) as usize];
