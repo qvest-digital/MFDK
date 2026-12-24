@@ -36,9 +36,14 @@ skipped from there.
 
 ## Classes
 
-The API read that classifies a departure has 500 ms
-(`CLASSIFY_BUDGET`). All departing, from the contact reports, overrides
-any answer but a stop or a roll; without an answer by then the class is
+The API read that classifies a departure has 500 ms (`CLASSIFY_BUDGET`).
+The StatefulSet controller deletes the first pod of a roll before it
+writes the update revision to the status, so while
+`status.observedGeneration` is below `metadata.generation` the voter
+reads again every 50 ms, unless it stops: a status taken early would
+make the roll an eviction, which has no gate. All departing, from the
+contact reports, overrides any answer but a stop or a roll; without an
+answer by then the class is
 all departing or `Unknown`. A StatefulSet the API no longer has was
 deleted, a stop, also where its pods were orphaned to run on: one of
 them evicted then leaves without handing over. An `Unknown` departure looks again at each step until
