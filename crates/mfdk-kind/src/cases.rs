@@ -989,10 +989,19 @@ fn advancing(
     }
 }
 
-/// Why `now`, a `/status`, has not committed past `before`: an output
-/// without ticks past its earlier count, or whose member is not
-/// committing. A status with no output has committed nothing.
+/// Why `now`, a `/status`, has not committed past `before` or does not
+/// commit now: [`idle`], or an output whose member is not committing.
 fn behind(before: &Value, now: &Value) -> Option<String> {
+    let mut outputs = now["outputs"].as_array().into_iter().flatten();
+    let not = outputs.find(|o| o["member"] != "committing");
+    not.map(|o| format!("{}'s member is {}", o["name"], o["member"]))
+        .or_else(|| idle(before, now))
+}
+
+/// Why no tick was committed from `before` to `now`: an output without
+/// ticks past its earlier count. A status with no output has committed
+/// nothing.
+fn idle(before: &Value, now: &Value) -> Option<String> {
     let outputs = now["outputs"]
         .as_array()
         .map(Vec::as_slice)
@@ -1010,9 +1019,6 @@ fn behind(before: &Value, now: &Value) -> Option<String> {
     };
     for o in outputs {
         let port = o["name"].as_str().unwrap_or_default();
-        if o["member"] != "committing" {
-            return Some(format!("{port}'s member is {}", o["member"]));
-        }
         let (was, is) = (
             ticks(before, port).unwrap_or(0),
             ticks(now, port).unwrap_or(0),

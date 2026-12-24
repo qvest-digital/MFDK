@@ -350,7 +350,7 @@ impl Roll {
             let others = self.engines.iter().filter(|e| *e != pod);
             let committed = |e: &String| {
                 (away.1.get(e).zip(status.get(e)))
-                    .is_some_and(|(before, now)| behind(before, now).is_none())
+                    .is_some_and(|(before, now)| idle(before, now).is_none())
             };
             away.2 |= others.clone().count() > 0 && others.clone().all(committed);
             if back.contains(pod) {
@@ -514,6 +514,19 @@ mod tests {
         let away = pods(&[("e-0", "a", true), ("w-0", "c", true)]);
         assert_eq!(unheard.look(&away, ticks(&[])), Ok(()));
         assert_eq!(unheard.look(&back, ticks(&[("e-0", 6)])), Ok(()));
+    }
+
+    // At another key the replacement takes the output over soon after it is
+    // Ready: the other engine committed while it was away and no longer does.
+    #[test]
+    fn an_engine_that_handed_over_committed_before() {
+        let mut r = roll();
+        let away = pods(&[("e-0", "a", true), ("w-0", "c", true)]);
+        assert_eq!(r.look(&away, ticks(&[("e-0", 6)])), Ok(()));
+        let back = pods(&[("e-0", "a", true), ("e-1", "b2", true), ("w-0", "c", true)]);
+        let mut status = ticks(&[("e-0", 7)]);
+        status.get_mut("e-0").unwrap()["outputs"][0]["member"] = json!("fenced");
+        assert_eq!(r.look(&back, status), Ok(()));
     }
 
     // The output passes at one tick if the first one the old key withholds
