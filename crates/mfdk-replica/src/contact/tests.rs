@@ -3614,12 +3614,16 @@ fn a_naming_logged_again_for_one_apply_point_counts_last() {
         assert_eq!(restored.baseline(at), Some(3), "pruned {pruned}");
     }
     assert_eq!(followed.baseline(at), Some(3));
-    // One that followed the log past the snapshot keeps the last too.
-    followed.restore(&state);
-    let last = naming(&[2, 1, 3], 7, at, 4);
-    followed.follow(Change::Committed(&last), 0);
-    followed.restore(&state);
-    assert_eq!(followed.baseline(at), Some(2));
+    // One that followed the first two alone takes the last from a snapshot
+    // that lost them.
+    let mut behind = Contact::new(2, Role::Engine, T);
+    for (index, order) in [[3, 1, 2], [1, 2, 3]].iter().enumerate() {
+        let entry = naming(order, 7, at, index as u64 + 1);
+        behind.follow(Change::Committed(&entry), 0);
+    }
+    assert_eq!(behind.baseline(at), Some(1));
+    behind.restore(&state);
+    assert_eq!(behind.baseline(at), Some(3));
 }
 
 fn keyed(order: &[NodeId], key: u8, at: u64) -> openraft::Entry<crate::TypeConfig> {

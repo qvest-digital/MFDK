@@ -2631,20 +2631,17 @@ impl Contact {
                 Err(i) => self.timings.insert(i, (key, timing)),
             }
         }
-        // Of two for one apply point the last logged counts, and a held one
-        // the snapshot lacks was logged later.
+        // Of two for one apply point the last logged counts. One held that the
+        // snapshot lacks was pruned from it, so it was logged before.
         let held = std::mem::take(&mut self.baselines);
-        let mut orders: std::vec::Vec<_> = (observed.baselines.iter())
+        let taken: std::vec::Vec<_> = (observed.baselines.iter())
             .map(|(at, named)| {
                 let order = Order::new(*at, named, false);
                 (held.iter().find(|o| o.same(&order)).cloned()).unwrap_or(order)
             })
             .collect();
-        for o in &held {
-            if !orders.iter().any(|t| t.same(o)) {
-                orders.push(o.clone());
-            }
-        }
+        let pruned = held.iter().filter(|o| !taken.iter().any(|t| t.same(o)));
+        let mut orders: std::vec::Vec<_> = pruned.cloned().chain(taken.iter().cloned()).collect();
         orders.sort_by_key(|o| o.at);
         for order in orders {
             self.forget_order();
