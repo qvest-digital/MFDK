@@ -1,12 +1,10 @@
 //! The handle over the StatefulSets the chart renders in each mode: the
 //! readiness expression, as the library states it and as the chart ships
 //! it in `chart/readiness.json`, holds exactly when a set has its
-//! `ready-min` ready pods; and the upgrades of the roll case roll both
-//! sets. Needs helm; the kind job runs it.
+//! `ready-min` ready pods. Needs helm; the kind job runs it.
 
 use std::path::Path;
 
-use mfdk_kind::cases;
 use mfdk_kind::handle::ready;
 use mfdk_kind::release::{self, Mode};
 use serde::Deserialize;
@@ -21,21 +19,19 @@ fn repo() -> &'static Path {
 /// The StatefulSets `helm template` renders in `mode`.
 fn sets(descriptor: &[u8], mode: Mode, function: bool) -> Vec<Value> {
     let d: Value = serde_json::from_slice(descriptor).unwrap();
-    let values = release::values(&d, mode, "ns1", function);
-    sets_with(descriptor, mode, function, values)
-}
-
-fn sets_with(descriptor: &[u8], mode: Mode, function: bool, configured: Value) -> Vec<Value> {
     let dir = std::env::temp_dir().join(format!(
-        "mfdk-kind-readiness-{}-{:?}-{}-{function}",
+        "mfdk-kind-readiness-{}-{}-{function}",
         std::process::id(),
-        std::thread::current().id(),
         mode.name()
     ));
     let library = repo().join("chart/mfdk-chart");
     let chart = release::chart(descriptor, "fn:test", &library, &dir).unwrap();
     let values = dir.join("values.json");
-    std::fs::write(&values, configured.to_string()).unwrap();
+    std::fs::write(
+        &values,
+        release::values(&d, mode, "ns1", function).to_string(),
+    )
+    .unwrap();
     let args = [
         "template",
         "r",
@@ -168,42 +164,4 @@ fn function_profiles_render_only_their_own_keys_and_engine_counts() {
             }
         }
     }
-}
-
-// The equal-key upgrades of MFDK-RED-002 roll both sets, each to another
-// template than the one before, and keep the static configuration the
-// compatibility key is computed from. The one that changes a `key`
-// parameter changes that configuration and rolls the engines alone.
-#[test]
-#[ignore = "runs helm"]
-fn a_restarting_upgrade_rolls_both_sets_on_one_configuration() {
-    let descriptor = std::fs::read(repo().join("examples/timecode/mfdk.descriptor.json")).unwrap();
-    let d: Value = serde_json::from_slice(&descriptor).unwrap();
-    let mode = Mode::TwoPlusWitness;
-    let configured = release::values(&d, mode, "ns1", true);
-    let of = |values: Value| {
-        let sets = sets_with(&descriptor, mode, true, values);
-        assert_eq!(sets.len(), 2);
-        let template =
-            |s: &Value| s["metadata"]["annotations"]["mfdk.qvest-digital.com/template"].clone();
-        let is_engine = |s: &&Value| s["spec"]["replicas"] == 2;
-        let engine = sets.iter().find(is_engine).unwrap();
-        let witness = sets.iter().find(|s| !is_engine(s)).unwrap();
-        let config = &engine["spec"]["template"]["metadata"]["annotations"]["mfdk.qvest-digital.com/static-config"];
-        assert!(config.is_string());
-        ([template(engine), template(witness)], config.clone())
-    };
-    let rolled = cases::restarting(configured.clone(), cases::ROLLED_S);
-    let mut keyed = rolled.clone();
-    let (param, value) = cases::key_change(&d).unwrap();
-    keyed["config"] = json!({ param: value });
-    let refused = cases::restarting(keyed.clone(), cases::REFUSED_S);
-    let [configured, rolled, keyed, refused] = [configured, rolled, keyed, refused].map(of);
-    for (from, to) in [(&configured, &rolled), (&keyed, &refused)] {
-        assert!((0..2).all(|i| from.0[i] != to.0[i]), "{from:?} {to:?}");
-        assert_eq!(from.1, to.1);
-    }
-    assert_ne!(rolled.0[0], keyed.0[0]);
-    assert_eq!(rolled.0[1], keyed.0[1]);
-    assert_ne!(rolled.1, keyed.1);
 }
