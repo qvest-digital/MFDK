@@ -686,6 +686,22 @@ mod tests {
         assert_eq!(stateless(&a, &none, &[false; 2], &[false; 2]), Ok(()));
         let witness = w2("witness");
         assert_eq!(stateless(&witness, &none, &[true; 2], &[false; 2]), Ok(()));
+        // An answer, here of no voter, ends the silence: the next one is new.
+        use crate::ops::{Response, bind, serve};
+        let page = json!({"ready": false, "voters": []});
+        let routes = move |path: &str| (path == "/replicas").then(|| Response::json(200, &page));
+        let addr = serve(
+            bind(Some("127.0.0.1:0")).unwrap(),
+            std::sync::Arc::new(routes),
+        )
+        .unwrap();
+        let back = Args::parse(&["--rolling=engines".into(), format!("--engines={addr}")]).unwrap();
+        let mut since = [Since {
+            silent: Some(Instant::now()),
+            ..Since::default()
+        }];
+        assert_eq!(poll(&back, POLL, T_HOOK, &mut since), Ok(()));
+        assert!(since[0].silent.is_none());
         let ms = Duration::from_millis;
         let down = Args::parse(&["--rolling=engines", "--engines=127.0.0.1:1,127.0.0.1:1"]);
         let started = Instant::now();

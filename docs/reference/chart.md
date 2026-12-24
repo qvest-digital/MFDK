@@ -381,7 +381,9 @@ answer or a learner still joining, counts as down, and taking it costs
 nothing while a majority stays up. With no engine up, one that gives no
 answer may be starting again in its pod, on a store that holds the set's
 state, which the roll would delete. The Job therefore passes only once
-it got no answer from it at every poll for 60 s. A set whose engines
+it got no answer from it at every poll for 60 s. An engine that still
+starts, or holds its start for its inputs, has no `/replicas` page yet
+and counts as one that gives no answer. A set whose engines
 keep crashing and starting again sooner than that upgrades with
 `mfdk.rollGate.skipOnce`, which can lose the state. An engine is
 available once it has answered ready at every poll for `--min-ready`,
