@@ -228,6 +228,28 @@ fn two_withdrawn_engines_never_resync_on_a_lone_committer_that_differs() {
     }
 }
 
+// 1 is in shadow, and its unit differs from that of 2, the only one that
+// commits. On air on the set's state, 2 outvotes it. On air by its rank
+// alone, its own state in doubt, 2 does not: a naming puts it first before.
+#[test]
+fn a_lone_engine_on_air_outvotes_one_in_shadow_unless_in_doubt_itself() {
+    for in_doubt in [false, true] {
+        let mut cs = mesh(3);
+        super::departures::built(&mut cs);
+        cs[0].set_shadow(true);
+        cs[0].set_status(&TICK, Kind::Withheld, 0, 0, Ids::new(), u64::MAX);
+        if in_doubt {
+            cs[1].missed(1);
+        }
+        cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        cs[1].record_unit(unit(TICK.index, 5));
+        cs[0].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        round(&mut cs, 0, &[]);
+        cs[0].record_unit(unit(TICK.index, 6));
+        assert_eq!(cs[0].diverged(), !in_doubt);
+    }
+}
+
 // In a set of two engines the one committing peer outvotes a resuming
 // engine only as the baseline in force and once a committed verdict
 // agreed with it: a fresh or rebuilt baseline leaves it withdrawn.
@@ -310,6 +332,7 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     cs[0].set_built(true, false);
     assert!(cs[0].rebuild(40 * MS));
     assert!(!cs[0].diverged() && cs[0].withdrawn() == Some(0));
+    assert!(cs[0].lost, "its own state is not shown to be the set's");
     assert!(!cs[0].rebuild(40 * MS), "once");
     cs[1].depart(Some(Class::Resync), true);
     assert!(!cs[1].rebuild(40 * MS), "it leaves");
@@ -1910,6 +1933,7 @@ fn a_verdict_without_a_majority_withdraws_the_engine_it_names() {
     cs[0].follow(Change::Committed(&entry), MS);
     assert!(!cs[0].diverged());
     assert_eq!(cs[0].withdrawn(), Some(0));
+    assert_ne!(cs[0].apart(), 0, "its state is in doubt");
     assert!(cs[0].verified(2) && !cs[0].verified(1));
 }
 
@@ -2623,6 +2647,13 @@ fn an_unverified_voter_told_of_a_bad_tick_takes_the_state_of_a_committer() {
         }
         let left = c.leave_shadow_unverified(TICK.due, at(TICK.end));
         assert_eq!((left, c.diverged()), (taken, commits && !taken), "{case}");
+        // No unit was compared, so a tick it withheld still counts.
+        if left {
+            let now = TICK.due + PERIOD;
+            cs[1].set_status(&TICK, Kind::Committed, 7, 0, Ids::new(), u64::MAX);
+            round(&mut cs, now, &[]);
+            assert_ne!(cs[0].apart(), 0, "{case}");
+        }
     }
 }
 

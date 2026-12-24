@@ -654,6 +654,10 @@ mod tests {
             let n = naming.name(&set, Some(lost), None, 0, 0).unwrap();
             assert_eq!(n.order[0], first, "{unheeded} unheeded");
         }
+        // One that commits on a state in no doubt goes before it.
+        let set = [Candidate { id: 2, ..on_air }, committing(3)];
+        let n = Naming::default().name(&set, Some(lost), None, 0, 0);
+        assert_eq!(n.unwrap().order[0], 3);
     }
 
     #[test]
