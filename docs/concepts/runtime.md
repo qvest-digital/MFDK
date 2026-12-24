@@ -497,8 +497,10 @@ of `tau - 2.25 ms`, which leaves D its least 2.25 ms: 4.69 ms at 144 a
 second. Every engine computes it from the configured rate and block
 alone. One of a tick below 6.25 ms is refused, as it leaves less than
 the 4 ms of w any engine requires. An engine requires those 4 ms plus
-the round trip and its jitter. At 120 a second w can rise to 6.08 ms,
-so `MfdkMarginCeiling` fires there once the two need more than 2.08 ms.
+the round trip and the lateness of a period. Where the compute and the
+least hold leave w no room to rise, `MfdkMarginCeiling` fires once the
+two need more than the starting w leaves them: 2 ms at 120 a second,
+0.69 ms at 144, nothing at a tick of 6.25 ms.
 At the set's first start slot 0 reads
 every input's flow first, waiting up to 120 s for one not there yet, its
 start held `inputs_pending` meanwhile: M is the largest floor of the

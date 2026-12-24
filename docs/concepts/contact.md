@@ -57,6 +57,15 @@ peer delays no other. A failed accept is tried again after 100 ms. A
 peer that refused this voter's wire version is not dialed until its
 backoff passed, on these connections and the log's alike.
 
+Every engine and witness of every instance sends one report a period to
+each peer, whatever the tick rate. Measured per voter over loopback, on
+a shared virtual machine without real-time scheduling, an idle set:
+
+| engines | sent | TCP segments | contact and contact I/O thread |
+|---|---|---|---|
+| 3 | 0.55 MB/s | 3200/s | 12 % of a core |
+| 5 | 1.4 MB/s | 6600/s | 17 % of a core |
+
 `Exchange::load` exports the round trip to each peer, how late each
 period started, the periods run and the contact thread's CPU time. The
 histograms count in buckets of 50 us over the last 300 s. Reports leave
