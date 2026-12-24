@@ -2941,6 +2941,8 @@ impl Contact {
         if self.stateless {
             return;
         }
+        // What a version made of the tick says nothing of another's state.
+        let other_key = report.own.key != self.own.key;
         let from = mix(0, report.from);
         let mut other = None;
         for s in self.ticks.iter_mut().filter(|s| !s.settled) {
@@ -2952,7 +2954,7 @@ impl Contact {
                 a => [0, from].contains(&(r.digest ^ s.digest ^ a)),
             };
             match report.status.iter().find(of) {
-                Some(r) if r.kind != Kind::Held && same(r) => s.told = true,
+                Some(r) if r.kind != Kind::Held && (other_key || same(r)) => s.told = true,
                 Some(r) if r.kind == Kind::Committed && s.kind == Kind::Withheld => {
                     other = other.max(Some(s.end));
                 }

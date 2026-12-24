@@ -2486,6 +2486,24 @@ mod tests {
         }
     }
 
+    // In a roll engine 3 waits under a new key, and engine 1 commits a bad
+    // read under the old one. That says nothing of the state of engine 3.
+    #[test]
+    fn a_tick_committed_under_another_key_leaves_the_state_as_it_is() {
+        for (key, doubt) in [(1, true), (2, false)] {
+            let mut cs = in_contact();
+            for (i, c) in cs.iter_mut().enumerate() {
+                let key = if i == 2 { key } else { 1 };
+                c.set_identity([key; 32], Default::default(), [0; 32]);
+                c.set_built(true, false);
+            }
+            cs[2].set_status(&TICK, Kind::Withheld, 0, 0, Ids::new(), u64::MAX);
+            cs[0].set_status(&TICK, Kind::Committed, 7, 0, Ids::new(), u64::MAX);
+            round(&mut cs, TICK.due + PERIOD, &[]);
+            assert_eq!(cs[2].apart() != 0, doubt, "key {key}");
+        }
+    }
+
     // Engine 3 in shadow withheld two ticks, the second read well. A unit
     // shows its state equal after the first. Engine 1 committed the second
     // from another read, so engine 3 is in doubt again, and it is not where
