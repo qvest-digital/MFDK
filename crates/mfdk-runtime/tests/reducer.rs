@@ -760,6 +760,11 @@ fn form(set: Set) -> (Set, Vec<Replica>, usize, u64) {
         .iter()
         .position(|r| r.raft.metrics().borrow().current_leader == Some(r.id))
         .unwrap();
+    // The tests write through this leader: on a loaded host the others can
+    // miss its heartbeats past their election timeout.
+    for (_, r) in replicas.iter().enumerate().filter(|(k, _)| *k != leader) {
+        r.raft.runtime_config().elect(false);
+    }
     let term = replicas[leader].raft.metrics().borrow().current_term;
     (set, replicas, leader, term)
 }
@@ -880,6 +885,8 @@ fn an_engine_on_an_emptied_store_takes_the_commands_the_set_applied() {
     std::fs::remove_dir_all(set.path(&slot.to_string())).unwrap();
     wait("the command's apply point passed", || tai_now() > apply);
     let emptied = set.engine(slot as u32, [7; 32]).unwrap();
+    // It takes no lead over either: the decision is written through `leads`.
+    emptied.raft.runtime_config().elect(false);
     let first = Harness.first_index_from(rate(), tai_now());
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
