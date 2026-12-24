@@ -3130,6 +3130,52 @@ pub(crate) mod tests {
         assert_eq!(counted(&page(3 * S + 1)), [0.0; 6]);
     }
 
+    // Taking over a copy computed again from the snapshot and the log keeps
+    // the record of a command that ended below the snapshot, lists one that
+    // waits again as not ended, keeps the last install, and counts no
+    // command it applies again a second time. IS-12 records come from the
+    // log alone.
+    #[test]
+    fn a_timeline_taken_over_keeps_its_records_and_counts_nothing_again() {
+        let r = mfdk_obs::metrics::Registry::new();
+        let mut c = known();
+        c.install(&enabled().encode(), Some(at(1))).unwrap();
+        c.report_to(crate::series::Timeline::register(&r, &[]), S);
+        let one = |id, at| {
+            let (envelope, stamp) = command(id, None, at);
+            let late = Stamp {
+                late_by: 5,
+                ..stamp
+            };
+            body(Body::Commands(vec![(envelope, late)]))
+        };
+        let (mut is12, stamp) = command(9, None, S);
+        is12.name = IS12.into();
+        c.remember(1, &is12, &stamp);
+        c.settle((is12.id, Settled::Applied));
+        c.apply(at(2), Some(&one(1, S))).unwrap();
+        c.advance(S, |_| false, |_| vec![]);
+        let snapshot = c.encode();
+        c.apply(at(3), Some(&one(2, 2 * S))).unwrap();
+        c.advance(2 * S, |_| false, |_| vec![]);
+        let mut copy = c.emptied();
+        copy.decode(&snapshot).unwrap();
+        copy.apply(at(3), Some(&one(2, 2 * S))).unwrap();
+        c.retake(copy);
+        let fate = |c: &Commands, id| c.record_of(CommandId([id; 16])).map(|r| r.fate);
+        assert_eq!(fate(&c, 1), Some(Some(Fate::Applied)));
+        assert_eq!(fate(&c, 2), Some(None));
+        assert_eq!(fate(&c, 9), None);
+        assert_eq!((c.record_order.len(), c.installed), (1, 1));
+        c.advance(2 * S, |_| false, |_| vec![]);
+        assert_eq!(fate(&c, 2), Some(Some(Fate::Applied)));
+        let page = r.render();
+        assert!(
+            page.contains("mfdk_command_late_seconds_count 2\n"),
+            "{page}"
+        );
+    }
+
     // What the leader found of a unit counts once, for its output, and not
     // again from a replayed log.
     #[test]

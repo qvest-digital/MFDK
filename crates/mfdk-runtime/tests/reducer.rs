@@ -1499,34 +1499,34 @@ fn an_engine_with_a_snapshot_of_the_voided_command_stays_out() {
     stop_all(replicas);
 }
 
-// A command faulted on one engine alone, and the leader lets it stand. The
-// others commit, so the engine keeps its timeline and its divergence until
-// it takes the state of one of them: computed again, the command would
-// fault here again.
+// The timeline of one engine alone is contradicted. The others commit, so it
+// keeps its timeline and its divergence until it takes the state of one.
 #[test]
 fn an_engine_beside_a_donor_does_not_recompute() {
     let (_set, replicas, leads, _) = set();
     all_commit(&mut fences(&replicas), 0);
-    let out = (leads + 1) % 3;
+    let out = &replicas[(leads + 1) % 3];
     let slot = applied(&replicas);
-    let timeline = replicas[out].commands.timeline();
-    timeline.lock().unwrap().halt(Stage::Derive, slot.0, None);
-    let stands = Body::FaultVerdict { slot, void: None };
-    write(
-        &current_thread(),
-        &replicas[leads],
-        &entry(tai_now(), stands),
-    );
-    contradicted(&replicas[out]);
-    back_on_air(&replicas, Some(out), 9);
+    let decide = Body::Decide {
+        index: slot.1,
+        verdicts: vec![Verdict::Stands, Verdict::Void(Void::Late)],
+    };
+    let last = out.raft.metrics().borrow().last_applied.unwrap();
+    let mut timeline = out.commands.timeline().lock().unwrap();
+    let decide = entry(tai_now(), decide).encode().unwrap();
+    timeline.apply(last, Some(&decide)).unwrap();
+    assert!(timeline.diverged());
+    drop(timeline);
+    back_on_air(&replicas, Some((leads + 1) % 3), 9);
     stop_all(replicas);
 }
 
-// The same with no engine committing yet. Computed again, the command would
-// fault here again with its verdict already in the log: the engine would
-// halt for good, no longer diverged, and so never ask for another's state.
+// A command faulted on one engine alone, and the leader lets it stand before
+// any engine commits. Computed again, it would fault here again with its
+// verdict already in the log: the engine would halt for good, no longer
+// diverged, and so never ask for another's state.
 #[test]
-fn an_engine_a_command_faulted_on_alone_does_not_recompute_without_a_donor() {
+fn an_engine_a_command_faulted_on_alone_does_not_recompute() {
     let (_set, replicas, leads, _) = set();
     let out = (leads + 1) % 3;
     let slot = applied(&replicas);
@@ -1535,7 +1535,7 @@ fn an_engine_a_command_faulted_on_alone_does_not_recompute_without_a_donor() {
     let stands = Body::FaultVerdict { slot, void: None };
     write(
         &current_thread(),
-        &replicas[leads],
+        leader(&replicas),
         &entry(tai_now(), stands),
     );
     contradicted(&replicas[out]);
