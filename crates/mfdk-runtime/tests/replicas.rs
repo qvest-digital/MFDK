@@ -4240,6 +4240,15 @@ fn a_connection_patched_on_one_replica_is_every_replicas() {
         assert_eq!(status, 202, "{doc}");
         assert!(doc["activation"]["activation_time"].is_string(), "{doc}");
         all("pending", &|s| s.pending.is_some() && s.active.is_none());
+        // One its reducer took out and has not recorded yet stays pending.
+        {
+            let (c, port) = at(2);
+            let due = c.state(&port).pending.unwrap().1;
+            let mut timeline = replicas[(lead + 2) % 3].commands.timeline().lock().unwrap();
+            assert_eq!(timeline.take(due, |_| false).len(), 1);
+            drop(timeline);
+            assert_eq!(c.state(&port).pending.map(|(_, at)| at), Some(due));
+        }
         let (status, why) = patched(2, json!({"master_enable": false})).unwrap_err();
         assert_eq!(status, 423, "{why}");
         let (status, doc) = patched(2, json!({"activation": {"mode": null}})).unwrap();
