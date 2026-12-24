@@ -2,7 +2,7 @@
 //! different reads: the set stays on air with one content, and every
 //! engine commits again with equal state.
 
-use mfdk_sim::{Case, Class3, Input, MS, Outcome, Part, Rng, Stall, run};
+use mfdk_sim::{Case, Class3, Cut, Elect, Input, MS, Outcome, Part, Rng, Stall, run};
 use mfdk_time::Rate;
 
 /// Video at 50 fps, and audio at 1 ms of 48 samples.
@@ -215,4 +215,49 @@ fn a_read_missed_on_air_as_another_comes_back_splits_no_more_than_a_report_takes
             }
         }
     }
+}
+
+// Every engine's state is in doubt, and a naming puts first the one that
+// sends and hears nothing. It resumes only once it passed the fence for a
+// tick, so not beside the engine on air it does not hear.
+#[test]
+fn an_engine_named_first_while_cut_off_commits_beside_no_other() {
+    for (seed, missed, voter, len) in [
+        (22_806, [(0, 39), (1, 44)], 1, 130),
+        (28_311, [(0, 44), (1, 41)], 0, 150),
+    ] {
+        let mut case = case(seed, None, 3, |input, _, _| input.missed = missed.to_vec());
+        case.stalls = vec![Stall {
+            voter,
+            part: Part::Contact,
+            at_ms: 890,
+            len: len * MS,
+        }];
+        let o = run(&case);
+        assert!(o.conflicts.is_empty(), "seed {seed}: {:?}", o.conflicts);
+        assert!(measure(&case, &o, 3).1, "seed {seed}: an engine stays out");
+    }
+}
+
+// Every engine misses a read and one goes on by its rank. The engine a
+// naming puts first hears it and stays out: others resume on its units.
+#[test]
+fn an_engine_named_first_commits_beside_none_on_air_by_its_rank() {
+    let mut case = case(35_860, None, 3, |input, _, _| {
+        input.missed = vec![(0, 42), (1, 43), (2, 42)];
+    });
+    let cut = |from, to, at_ms, len| Cut {
+        from,
+        to,
+        at_ms,
+        len: len * MS,
+    };
+    case.cuts = vec![cut(0, 1, 810, 170), cut(1, 0, 1_460, 40)];
+    case.elect = Some(Elect {
+        at_ms: 600,
+        voters: vec![2, 1, 0],
+    });
+    let o = run(&case);
+    assert!(o.conflicts.is_empty(), "{:?}", o.conflicts);
+    assert!(measure(&case, &o, 3).1, "an engine stays out");
 }
