@@ -2,12 +2,29 @@
 //! commit of a tick that shows it, and the ticks a contact stall costs,
 //! with every command stamped through the leader's own write path.
 
+use mfdk_describe::declare::Rational;
+use mfdk_describe::descriptor::CONTACT_WINDOW_NS;
+use mfdk_describe::timing::{GUARD_NS, Latency};
 use mfdk_replica::observe::{Requirement, derive};
 use mfdk_sim::{Case, MS, Outcome, Part, Rng, Stall, run};
 use mfdk_time::Rate;
 
 /// How long after its due time a tick is computed, at most.
 const COMPUTE: u64 = 2 * MS;
+
+/// The margin behind a replicated 50/1 video upstream at the defaults,
+/// merged by first arrival or in order.
+fn margin(ordered: bool) -> u64 {
+    let video = Latency {
+        rate: Rational::new(50, 1),
+        block: 1,
+        depth: 1,
+        compute: COMPUTE,
+        guard: GUARD_NS,
+        discrete: true,
+    };
+    video.upstream_margin(ordered)
+}
 
 /// Five seconds with a press every 20 to 80 ms, the clocks within 1 ms.
 fn case(seed: u64, rate: (i64, i64), voters: usize, m: u64) -> Case {
@@ -16,8 +33,8 @@ fn case(seed: u64, rate: (i64, i64), voters: usize, m: u64) -> Case {
     c.voters = voters;
     c.rate = Rate::new(rate.0, rate.1).unwrap();
     let need = Requirement {
-        w: 8 * MS,
-        g: 6 * MS,
+        w: CONTACT_WINDOW_NS as u64,
+        g: GUARD_NS,
         m,
     };
     // Ticks of 1 ms are audio blocks, whose hold is not cut to a tick.
@@ -50,7 +67,8 @@ fn spread(c: &mut Case, off: i64) {
 /// The share of engine ticks from 0.2 to 4.8 s that were not committed.
 fn withheld(c: &Case, o: &Outcome) -> f64 {
     let ticks = 200 * MS / c.tau()..4_800 * MS / c.tau();
-    let all = (ticks.end - ticks.start) * c.voters as u64;
+    let engines = c.voters - usize::from(c.witness);
+    let all = (ticks.end - ticks.start) * engines as u64;
     let by = |i: u64| o.committers.get(&i).map_or(0, |v| v.len());
     1. - ticks.map(by).sum::<usize>() as f64 / all as f64
 }
@@ -62,7 +80,7 @@ fn withheld(c: &Case, o: &Outcome) -> f64 {
 #[test]
 fn a_command_shows_within_the_least_lead_and_two_ticks() {
     for rate in [(25, 1), (50, 1), (60_000, 1_001), (1_000, 1)] {
-        for (voters, m) in [(3, 35_200_000), (5, 35_200_000), (3, 55_200_000)] {
+        for (voters, m) in [(3, margin(false)), (5, margin(false)), (3, margin(true))] {
             let mut took = vec![];
             let (mut bound, mut half) = (0, 0);
             for seed in 0..8 {
@@ -83,6 +101,27 @@ fn a_command_shows_within_the_least_lead_and_two_ticks() {
     }
 }
 
+// Half of the immediate commands show within 88 ms at 50/1 with every
+// value at its default, with three engines and with two and a witness.
+#[test]
+fn half_the_commands_show_within_88_ms_at_the_defaults() {
+    for witness in [false, true] {
+        let mut took = vec![];
+        for seed in 0..40 {
+            let mut c = case(seed, (50, 1), 3, margin(false));
+            c.witness = witness;
+            let o = run(&c);
+            assert!(o.conflicts.is_empty(), "{witness}/{seed}");
+            assert_eq!(withheld(&c, &o), 0., "{witness}/{seed}");
+            took.extend(o.pressed.iter().map(|p| p.expect("shown")));
+        }
+        took.sort_unstable();
+        let median = took[took.len() / 2];
+        println!("witness {witness}: {median}");
+        assert!(median < 88 * MS, "witness {witness}: {median}");
+    }
+}
+
 // The leader's clock lies behind an engine's by nearly 2g, each within g of
 // the others: that engine reaches a deadline first, and still holds every
 // command in time. Late ones would withhold ticks and raise the lead to its
@@ -95,7 +134,7 @@ fn clocks_apart_within_the_guard_cost_no_tick() {
                 let mut took = vec![];
                 let mut bound = 0;
                 for seed in 0..4 {
-                    let mut c = case(seed, rate, voters, 35_200_000);
+                    let mut c = case(seed, rate, voters, margin(false));
                     spread(&mut c, off);
                     let o = run(&c);
                     let at = format!("{rate:?}/{voters}/{off}/{seed}");
@@ -122,7 +161,7 @@ fn a_short_contact_stall_costs_few_ticks() {
         for len in [20 * MS, 30 * MS] {
             let mut lost = 0.;
             for seed in 0..8 {
-                let mut c = case(seed, (50, 1), voters, 55_200_000);
+                let mut c = case(seed, (50, 1), voters, margin(true));
                 for k in 0..4 {
                     c.stalls.push(Stall {
                         voter: 1,

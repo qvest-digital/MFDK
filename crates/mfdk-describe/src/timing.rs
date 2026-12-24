@@ -219,7 +219,7 @@ pub const ORDERED_NS: u64 = SKEW_NS / 2;
 /// use mfdk_describe::timing::Latency;
 ///
 /// // 50/1 video at the 10 ms bound of compute, reading a flow merged by
-/// // first arrival: the lead c + w + 2g + M is 59.2 ms.
+/// // first arrival: the lead c + w + 2g + M is 55.2 ms.
 /// let video = Latency {
 ///     rate: Rational::new(50, 1),
 ///     block: 1,
@@ -229,8 +229,8 @@ pub const ORDERED_NS: u64 = SKEW_NS / 2;
 ///     discrete: true,
 /// };
 /// let margin = video.upstream_margin(false);
-/// assert_eq!(margin, 35_200_000);
-/// assert_eq!(video.press_to_commit(margin, true), 89_200_000);
+/// assert_eq!(margin, 33_200_000);
+/// assert_eq!(video.press_to_commit(margin, true), 85_200_000);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Latency {
@@ -698,17 +698,17 @@ mod tests {
         // Tenths of a ms: margin and press-to-commit, first arrival then
         // ordered.
         let cases = [
-            (video(25, 1, 10 * MS, 6), [352, 1092], [552, 1292]),
-            (video(50, 1, 10 * MS, 6), [352, 892], [552, 1092]),
-            (video(60_000, 1001, 8_683_333, 6), [339, 833], [539, 1033]),
-            (video(120, 1, 300_000, 2), [175, 403], [375, 603]),
-            (video(25, 1, 10 * MS, 1), [252, 892], [452, 1092]),
-            (video(50, 1, 10 * MS, 1), [252, 692], [452, 892]),
-            (video(60_000, 1001, 8_683_333, 1), [239, 633], [439, 833]),
-            (audio(48, MS, 6), [352, 612], [552, 812]),
-            (audio(256, 5_333_333, 6), [352, 699], [552, 899]),
-            (audio(48, MS, 1), [252, 412], [452, 612]),
-            (audio(256, 5_333_333, 1), [252, 499], [452, 699]),
+            (video(25, 1, 10 * MS, 6), [332, 1052], [532, 1252]),
+            (video(50, 1, 10 * MS, 6), [332, 852], [532, 1052]),
+            (video(60_000, 1001, 10_000_000, 6), [332, 819], [532, 1019]),
+            (video(120, 1, 300_000, 2), [175, 402], [375, 602]),
+            (video(25, 1, 10 * MS, 1), [232, 852], [432, 1052]),
+            (video(50, 1, 10 * MS, 1), [232, 652], [432, 852]),
+            (video(60_000, 1001, 10_000_000, 1), [232, 619], [432, 819]),
+            (audio(48, MS, 6), [332, 572], [532, 772]),
+            (audio(256, 5_333_333, 6), [332, 659], [532, 859]),
+            (audio(48, MS, 1), [232, 372], [432, 572]),
+            (audio(256, 5_333_333, 1), [232, 459], [432, 659]),
         ];
         for (latency, first, ordered) in cases {
             for (is_ordered, figures) in [(false, first), (true, ordered)] {
@@ -726,11 +726,11 @@ mod tests {
             depth: 2,
             ..video(50, 1, 10 * MS, 6)
         };
-        assert_eq!(deep.upstream_margin(false), 55_200_000);
-        assert_eq!(deep.press_to_commit(35_200_000, true), 109_200_000);
-        // A singleton waits for no peer: its lead is 39.2 ms.
+        assert_eq!(deep.upstream_margin(false), 53_200_000);
+        assert_eq!(deep.press_to_commit(33_200_000, true), 105_200_000);
+        // A singleton waits for no peer: its lead is 37.2 ms.
         let alone = video(50, 1, 10 * MS, 6);
-        assert_eq!(alone.press_to_commit(35_200_000, false), 69_200_000);
+        assert_eq!(alone.press_to_commit(33_200_000, false), 67_200_000);
     }
 
     // A line for each kind of mode the profile offers; the margin is that
@@ -756,13 +756,13 @@ mod tests {
             [
                 line(
                     "singleton",
-                    "69.2 ms after a first-arrival upstream (margin 35.2 ms), \
-                     89.2 ms after an ordered one (margin 55.2 ms)"
+                    "67.2 ms after a first-arrival upstream (margin 33.2 ms), \
+                     87.2 ms after an ordered one (margin 53.2 ms)"
                 ),
                 line(
                     "replicated",
-                    "89.2 ms after a first-arrival upstream (margin 35.2 ms), \
-                     109.2 ms after an ordered one (margin 55.2 ms)"
+                    "85.2 ms after a first-arrival upstream (margin 33.2 ms), \
+                     105.2 ms after an ordered one (margin 53.2 ms)"
                 ),
             ]
         );
@@ -770,8 +770,8 @@ mod tests {
             report(json!({"guardMs": 1}), json!(["2w"]), json!([offset(1)])),
             [line(
                 "replicated",
-                "49.2 ms after a first-arrival upstream (margin 5.2 ms), \
-                     69.2 ms after an ordered one (margin 25.2 ms)"
+                "45.2 ms after a first-arrival upstream (margin 3.2 ms), \
+                     65.2 ms after an ordered one (margin 23.2 ms)"
             )]
         );
         assert_eq!(
@@ -803,12 +803,12 @@ mod tests {
         assert_eq!(us(video(50, 1, 6 * MS), DEFAULT_HISTORY_NS), 47_800);
         assert_eq!(us(video(50, 1, MS), DEFAULT_HISTORY_NS), 57_800);
         // 11 grains at 59.94p, 10 readable, 166.8 ms, of which a reader
-        // takes 120.9.
-        assert_eq!(us(video(60000, 1001, 6 * MS), DEFAULT_HISTORY_NS), 45_899);
+        // takes 122.25.
+        assert_eq!(us(video(60000, 1001, 6 * MS), DEFAULT_HISTORY_NS), 44_583);
         // 24 grains at 120p, 23 readable, 191.6 ms, of which a reader takes
-        // two ticks of 8.3 ms, the least hold of 2.25 ms, two ticks of catch-up,
+        // two ticks of 8.3 ms, a hold of 2.3 ms, two ticks of catch-up,
         // 12.2 and 50 ms.
-        assert_eq!(us(video(120, 1, 6 * MS), DEFAULT_HISTORY_NS), 93_883);
+        assert_eq!(us(video(120, 1, 6 * MS), DEFAULT_HISTORY_NS), 93_799);
         // 280 ms serves the rates below 50p.
         assert_eq!(us(video(25, 1, 6 * MS), 280 * MS), 47_800);
         assert_eq!(us(video(25, 1, MS), 280 * MS), 57_800);

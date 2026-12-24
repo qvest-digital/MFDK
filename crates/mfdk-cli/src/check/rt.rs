@@ -527,16 +527,16 @@ mod tests {
         }
     }
 
-    // Every rate is checked: 8.67 ms of compute fits a 50p tick's
-    // 10 ms hold and not 60p's 16.67 ms - 8 ms.
+    // Every rate is checked: 6.501 ms of compute fits a 50p
+    // tick's 10 ms hold and not 80p's 12.5 ms - 6 ms.
     #[test]
     fn every_configurable_rate_is_admitted() {
-        let d = of(video(8_666), &[(50, 1), (60, 1)], 1..=1);
+        let d = of(video(6_500), &[(50, 1), (80, 1)], 1..=1);
         assert_eq!(refusals(&d), Vec::<String>::new());
-        let d = of(video(8_667), &[(50, 1), (60, 1)], 1..=1);
+        let d = of(video(6_501), &[(50, 1), (80, 1)], 1..=1);
         let refused = refusals(&d);
         assert_eq!(refused.len(), 1, "{refused:?}");
-        assert!(refused[0].contains("rate 60/1"), "{refused:?}");
+        assert!(refused[0].contains("rate 80/1"), "{refused:?}");
     }
 
     // An audio domain at depth 1 holds 10 ms: computeUs is the compute at
@@ -567,8 +567,8 @@ mod tests {
             d.redundant = redundant;
             refusals(&d)
         };
-        let all = [(25, 1), (50, 1), (60_000, 1_001)];
-        for (rate, most) in [(all[0], 7_750), (all[1], 7_750), (all[2], 6_433)] {
+        let all = [(25, 1), (50, 1), (60_000, 1_001), (80, 1)];
+        for (rate, most) in all.into_iter().zip([7_750, 7_750, 7_750, 4_250]) {
             assert_eq!(at(most, &[rate], true), Vec::<String>::new());
             let refused = at(most + 1, &[rate], true);
             assert_eq!(refused.len(), 1, "{refused:?}");
@@ -576,7 +576,7 @@ mod tests {
             assert!(refused[0].ends_with(&format!("at most {most} there")));
             assert!(at(most + 1, &[rate], false).is_empty());
         }
-        assert_eq!(at(7_750, &all, true).len(), 1);
+        assert_eq!(at(6_500, &all, true).len(), 1);
         let audio = |compute_us, block| {
             let a = Admission {
                 block_max: block,
@@ -659,18 +659,18 @@ mod tests {
     #[test]
     fn a_donors_copy_fits_the_slack() {
         let mut d = of(video(10_000), &[(50, 1)], 1..=1);
-        d.copied = Some(4_000_000);
+        d.copied = Some(8_000_000);
         assert!(refusals(&d).is_empty());
-        d.copied = Some(4_000_001);
+        d.copied = Some(8_000_001);
         assert!(
-            refusals(&d)[0].contains("4000001 bytes"),
+            refusals(&d)[0].contains("8000001 bytes"),
             "{:?}",
             refusals(&d)
         );
     }
 
     // A domain without outputs copies with a discrete domain's slack,
-    // tau - C - w: 10 ms - 0.5 ms - 8 ms holds 3 MB at 2 GB/s, where an
+    // tau - C - w: 10 ms - 0.5 ms - 6 ms holds 7 MB at 2 GB/s, where an
     // audio domain's slack would hold 19 MB.
     #[test]
     fn a_domain_without_outputs_copies_within_a_discrete_slack() {
@@ -682,15 +682,15 @@ mod tests {
             half_tick: true,
         };
         let mut d = of(audio, &[(48_000, 1)], 480..=480);
-        d.copied = Some(3_000_001);
+        d.copied = Some(7_000_001);
         assert!(refusals(&d).is_empty());
         d.outputs = false;
         assert!(
-            refusals(&d)[0].contains("3000001 bytes"),
+            refusals(&d)[0].contains("7000001 bytes"),
             "{:?}",
             refusals(&d)
         );
-        d.copied = Some(3_000_000);
+        d.copied = Some(7_000_000);
         assert!(refusals(&d).is_empty());
     }
 

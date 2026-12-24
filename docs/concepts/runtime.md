@@ -78,7 +78,7 @@ Each check refuses the start with exit 78 and names its cause:
 | the domain | not one domain, or its execution is not the entry point's |
 | `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1 |
 | `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by an integer check, so nothing rounds |
-| `compute_exceeds_hold` | n and 2w at depth 1: C(B) leaves less than 2.25 ms of the [hold](#compute-and-guard-checks) the set starts with, so its ticks would be withheld as late. Names the largest `computeUs` that fits: 7750 at 25 and 50 a second and for audio blocks of 10 ms and up, 6433 at 59.94 |
+| `compute_exceeds_hold` | n and 2w at depth 1: C(B) leaves less than 2.25 ms of the [hold](#compute-and-guard-checks) the set starts with, so its ticks would be withheld as late. Names the largest `computeUs` that fits: 7750 at 25, 50 and 59.94 a second and for audio blocks of 10 ms and up |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
 | libmxl-monitoring | the engine serves [IS-12](nmos.md#status-monitors) and the library does not load, or lacks a function or the snapshot layout MFDK is built for |
 | the switch points | n and 2w: an audio output's blocks start on a [page](verification.md#unit-hashes) less than once every 60 s, so a departing engine could not [hand the output over](commit-and-withhold.md#where-a-key-can-switch) in time |
@@ -361,7 +361,7 @@ started with, and counts for nobody. Where the starting w already leaves
 less than the compute check asks, w does not rise at all. At depth 1 a
 set does not start there: `mfdk check` and the start refuse it as
 [`compute_exceeds_hold`](#start-checks). Above depth 1 `mfdk check`
-refuses a compute that does not fit beside a window of 8 ms. The leader
+refuses a compute that does not fit beside a window of 6 ms. The leader
 goes by its own compute and outputs. Where they fail at the values in
 force already, it still enters what the others require up to those
 values. A value refused or cut short sets `mfdk_replica_raise_capped` to
@@ -490,15 +490,16 @@ tick thread: fence --wait-free ring--> fence thread
                                        recorded as processed
 ```
 
-The set's timing starts at a contact window w of 8 ms, the descriptor's
+The set's timing starts at a contact window w of 6 ms, the descriptor's
 clock guard g, 6 ms by default, and the starting margin M, with D taken
-from the tick period. A video or data tick below 10.25 ms starts at a w
-of `tau - 2.25 ms`, which leaves D its least 2.25 ms: 6.08 ms at 120 a
+from the tick period. A video or data tick below 8.25 ms starts at a w
+of `tau - 2.25 ms`, which leaves D its least 2.25 ms: 4.69 ms at 144 a
 second. Every engine computes it from the configured rate and block
-alone. One of a tick below 8.25 ms is refused, as it leaves less than
-the 6 ms of w any engine requires. An engine requires those 6 ms plus
-the round trip and its jitter, so at 120 a second, where w can rise no
-further, `MfdkMarginCeiling` is normally on. At the set's first start slot 0 reads
+alone. One of a tick below 6.25 ms is refused, as it leaves less than
+the 4 ms of w any engine requires. An engine requires those 4 ms plus
+the round trip and its jitter. At 120 a second w can rise to 6.08 ms,
+so `MfdkMarginCeiling` fires there once the two need more than 2.08 ms.
+At the set's first start slot 0 reads
 every input's flow first, waiting up to 120 s for one not there yet, its
 start held `inputs_pending` meanwhile: M is the largest floor of the
 inputs ([Margin floor](verification.md#margin-floor)), a followed input

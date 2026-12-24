@@ -246,7 +246,7 @@ fn rates_of(
 }
 
 /// The contact window w the admission checks take, in nanoseconds: the
-/// longest a set starts with.
+/// longest a set starts with, before measurements raise it.
 pub const CONTACT_WINDOW_NS: i128 = mfdk_time::WINDOW_NS as i128;
 /// The longest hold D, in nanoseconds.
 pub const MAX_HOLD_NS: i128 = mfdk_time::MAX_HOLD_NS as i128;
@@ -363,7 +363,8 @@ impl Admission {
             return Err((
                 "depth",
                 format!(
-                    "depth 1 holds a grain in place, which needs a tick of 16 ms or more, at {at}"
+                    "depth 1 holds a grain in place, which needs a tick of {} ms or more, at {at}",
+                    2 * w / 1_000_000
                 ),
             ));
         }
@@ -463,7 +464,7 @@ impl Admission {
     /// let rate = Rational::new(48_000, 1);
     /// assert!(audio.check_copy(rate, 48, 1_000_000).is_ok());
     /// assert!(audio.check_copy(rate, 48, 1_000_001).is_err());
-    /// // 50/1 video at half a tick: 20 ms - 10 ms - 8 ms, 4 MB.
+    /// // 50/1 video at half a tick: 20 ms - 10 ms - 6 ms, 8 MB.
     /// let video = Admission {
     ///     compute_us: 10_000,
     ///     block_max: 1,
@@ -471,8 +472,8 @@ impl Admission {
     ///     ..audio
     /// };
     /// let rate = Rational::new(50, 1);
-    /// assert!(video.check_copy(rate, 1, 4_000_000).is_ok());
-    /// assert!(video.check_copy(rate, 1, 4_000_001).is_err());
+    /// assert!(video.check_copy(rate, 1, 8_000_000).is_ok());
+    /// assert!(video.check_copy(rate, 1, 8_000_001).is_err());
     /// ```
     pub fn check_copy(&self, rate: Rational, block: u64, bytes: u64) -> Result<(), String> {
         let at = format!(
@@ -518,7 +519,7 @@ impl Admission {
     /// use mfdk_describe::declare::Rational;
     /// use mfdk_describe::descriptor::Admission;
     ///
-    /// // 18 ms at 48 kHz is 864 samples.
+    /// // 16 ms at 48 kHz is 768 samples.
     /// let audio = Admission {
     ///     compute_us: 9_000,
     ///     block_max: 1024,
@@ -527,7 +528,7 @@ impl Admission {
     ///     half_tick: true,
     /// };
     /// let rate = Rational::new(48_000, 1);
-    /// assert_eq!(audio.copy_blocks(rate, &(512..=1024)), [512, 1024, 864, 865]);
+    /// assert_eq!(audio.copy_blocks(rate, &(512..=1024)), [512, 1024, 768, 769]);
     /// assert_eq!(audio.copy_blocks(rate, &(48..=480)), [48, 480]);
     /// ```
     pub fn copy_blocks(&self, rate: Rational, blocks: &RangeInclusive<u64>) -> Vec<u64> {
@@ -1292,9 +1293,9 @@ mod tests {
             ..a(compute_us, depth, false, false)
         };
         // A blocking commit leaves a discrete domain tau - w above depth 1:
-        // 40 ms - 8 ms at 25/1 and 20 ms - 8 ms at 50/1, at depth 2. A
-        // discrete hold at 60000/1001: 16.683 ms - 8 ms =
-        // 8.683 ms. Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick
+        // 40 ms - 6 ms at 25/1 and 20 ms - 6 ms at 50/1, at depth 2. A
+        // discrete hold is 10 ms at 60000/1001 and 12.5 ms - 6 ms = 6.5 ms
+        // at 80/1. Audio holds 10 ms. A tick of 2w is 250/3. Half a tick
         // at 100/1 is 5 ms, below the 10 ms audio holds. An unbounded
         // component offering lockstep or 2 + W runs at depth 1 only.
         // Audio at depth 2 and block 256 allows 5.33 ms + 10 ms of
@@ -1308,16 +1309,18 @@ mod tests {
             Err(("depth", "runs at depth 1")),
         );
         for (admission, rate, expected) in [
-            (a(32_000, 2, true, false), r(25, 1), Ok(())),
-            (a(32_001, 2, true, false), r(25, 1), blocked),
-            (a(8_683, 1, true, false), r(60000, 1001), Ok(())),
-            (a(8_684, 1, true, false), r(60000, 1001), latency),
+            (a(34_000, 2, true, false), r(25, 1), Ok(())),
+            (a(34_001, 2, true, false), r(25, 1), blocked),
+            (a(10_000, 1, true, false), r(60000, 1001), Ok(())),
+            (a(10_001, 1, true, false), r(60000, 1001), latency),
+            (a(6_500, 1, true, false), r(80, 1), Ok(())),
+            (a(6_501, 1, true, false), r(80, 1), latency),
             (a(10_000, 1, false, false), r(50, 1), Ok(())),
             (a(10_001, 1, false, false), r(50, 1), latency),
-            (a(1, 1, true, false), r(125, 2), Ok(())),
-            (a(1, 1, true, false), r(63, 1), held),
-            (a(1, 1, false, false), r(63, 1), Ok(())),
-            (a(1, 2, true, false), r(63, 1), Ok(())),
+            (a(1, 1, true, false), r(250, 3), Ok(())),
+            (a(1, 1, true, false), r(84, 1), held),
+            (a(1, 1, false, false), r(84, 1), Ok(())),
+            (a(1, 2, true, false), r(84, 1), Ok(())),
             (a(5_000, 1, false, true), r(100, 1), Ok(())),
             (a(5_001, 1, false, true), r(100, 1), half),
             (a(1, 2, false, true), r(50, 1), deep),
@@ -1325,8 +1328,8 @@ mod tests {
             (a(20_001, 2, false, false), r(50, 1), throughput),
             (block_48(1_000), r(48_000, 1), Ok(())),
             (block_48(1_001), r(48_000, 1), throughput),
-            (a(12_000, 2, true, false), r(50, 1), Ok(())),
-            (a(12_001, 2, true, false), r(50, 1), blocked),
+            (a(14_000, 2, true, false), r(50, 1), Ok(())),
+            (a(14_001, 2, true, false), r(50, 1), blocked),
             (block_256(5_333, 2), r(48_000, 1), Ok(())),
             (block_256(5_334, 2), r(48_000, 1), throughput),
             (block_256(15_333, 2), r(48_000, 1), throughput),
@@ -1342,7 +1345,7 @@ mod tests {
     }
 
     // The compute may leave 2.25 ms of the hold a set starts with, and no
-    // less: 10 ms at 25 and 50 ticks a second, 8.683 ms at 59.94. Audio
+    // less: 10 ms at 25, 50 and 59.94 ticks a second, 6.5 ms at 80. Audio
     // holds 10 ms at any block, and takes the compute scaled to it. Above
     // depth 1 a tick has more than its hold to compute in.
     #[test]
@@ -1354,7 +1357,8 @@ mod tests {
         for (audio, rate, max, block, most) in [
             (false, (25, 1), 1, 1, 7_750),
             (false, (50, 1), 1, 1, 7_750),
-            (false, (60_000, 1_001), 1, 1, 6_433),
+            (false, (60_000, 1_001), 1, 1, 7_750),
+            (false, (80, 1), 1, 1, 4_250),
             (true, khz48, 48, 48, 7_750),
             (true, khz48, 960, 960, 7_750),
             (true, khz48, 960, 480, 15_500),
@@ -1424,17 +1428,17 @@ mod tests {
         let audio = Rational::new(48_000, 1);
         // 1 ms blocks at half a tick: 1 ms - 0.5 ms.
         // 512-sample blocks at 5 ms: 10 ms - 5 ms, not 10.67 ms - 5 ms.
-        // 1024-sample blocks at 5 ms: 21.33 ms - 5 ms - 8 ms, not 10 ms - 5 ms.
-        // 50/1 at half a tick: 20 ms - 10 ms - 8 ms.
-        // 25/1 at 1 ms of compute: 40 ms - 1 ms - 8 ms.
-        // 60000/1001 at half a tick: 16_683_333 - 8_341_000 - 8_000_000 ns.
+        // 1024-sample blocks at 5 ms: 21.33 ms - 5 ms - 6 ms, not 10 ms - 5 ms.
+        // 50/1 at half a tick: 20 ms - 10 ms - 6 ms.
+        // 25/1 at 1 ms of compute: 40 ms - 1 ms - 6 ms.
+        // 60000/1001 at half a tick: 16_683_333 - 8_341_000 - 6_000_000 ns.
         for (admission, rate, block, edge) in [
             (a(500, 48, false), audio, 48, 1_000_000),
             (a(5_000, 512, false), audio, 512, 10_000_000),
-            (a(5_000, 1024, false), audio, 1024, 16_666_666),
-            (a(10_000, 1, true), Rational::new(50, 1), 1, 4_000_000),
-            (a(1_000, 1, true), Rational::new(25, 1), 1, 62_000_000),
-            (a(8_341, 1, true), Rational::new(60_000, 1001), 1, 684_666),
+            (a(5_000, 1024, false), audio, 1024, 20_666_666),
+            (a(10_000, 1, true), Rational::new(50, 1), 1, 8_000_000),
+            (a(1_000, 1, true), Rational::new(25, 1), 1, 66_000_000),
+            (a(8_341, 1, true), Rational::new(60_000, 1001), 1, 4_684_666),
         ] {
             assert_eq!(admission.check(rate, block), Ok(()), "{admission:?}");
             assert!(admission.check_copy(rate, block, edge).is_ok(), "{edge}");
@@ -1446,9 +1450,9 @@ mod tests {
     }
 
     // Audio in blocks of 512 to 1024 samples, 9 ms of compute at 1024: the
-    // copy's slack falls to 2_406_250 ns at 864 samples, an 18 ms tick,
-    // below its 5.5 ms at 512 and its 4.33 ms at 1024, so the two extremes
-    // alone admit a copy that makes the tick after it late at 864.
+    // copy's slack falls to 3_250_000 ns at 768 samples, a 16 ms tick,
+    // below its 5.5 ms at 512 and its 6.33 ms at 1024, so the two extremes
+    // alone admit a copy that makes the tick after it late at 768.
     #[test]
     fn the_audio_copy_is_checked_where_its_slack_is_least() {
         let audio = Admission {
@@ -1460,15 +1464,15 @@ mod tests {
         };
         let rate = Rational::new(48_000, 1);
         let blocks = audio.copy_blocks(rate, &(512..=1024));
-        assert_eq!(blocks, [512, 1024, 864, 865]);
+        assert_eq!(blocks, [512, 1024, 768, 769]);
         for block in blocks {
             assert_eq!(audio.check(rate, block), Ok(()), "{block}");
         }
-        for block in [512, 865, 1024] {
-            assert!(audio.check_copy(rate, block, 4_812_501).is_ok(), "{block}");
+        for block in [512, 769, 1024] {
+            assert!(audio.check_copy(rate, block, 6_500_001).is_ok(), "{block}");
         }
-        assert!(audio.check_copy(rate, 864, 4_812_500).is_ok());
-        assert!(audio.check_copy(rate, 864, 4_812_501).is_err());
+        assert!(audio.check_copy(rate, 768, 6_500_000).is_ok());
+        assert!(audio.check_copy(rate, 768, 6_500_001).is_err());
         let video = Admission {
             discrete: true,
             ..audio

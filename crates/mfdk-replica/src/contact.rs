@@ -53,8 +53,8 @@ const TAILS: usize = 8;
 
 /// Tick statuses held without allocating. A status stays until its
 /// `until`, `D + w + 2g` past its tick's `due + K`, so an output keeps
-/// `(D + w + 2g) / tau + 1` at most: 31 at the design's values (D 10 ms,
-/// w 8 ms, g 6 ms) and 1 ms ticks, so 256 hold eight such outputs. More
+/// `(D + w + 2g) / tau + 1` at most: 29 at the design's values (D 10 ms,
+/// w 6 ms, g 6 ms) and 1 ms ticks, so 256 hold eight such outputs. More
 /// allocate; none is dropped before its `until`.
 const TICKS: usize = 256;
 

@@ -3723,7 +3723,7 @@ mod tests {
         assert_eq!(e.message, "the state declares no maxBytes");
     }
 
-    // A set starts at w 8 ms and the descriptor's clock guard, 6 ms when it
+    // A set starts at w 6 ms and the descriptor's clock guard, 6 ms when it
     // declares none, with the margin the inputs need; a video tick of
     // 20 ms holds D = min(10 ms, tau - w). The guard is a function-level
     // key, where describe renders `clock_guard_ms`.
@@ -3731,14 +3731,22 @@ mod tests {
     fn a_set_starts_at_the_table_w_and_the_declared_guard() {
         let none = json!({"components": [{}]});
         let t = floor(&none, 2 * MS, 20 * MS, true).unwrap();
-        assert_eq!((t.w, t.g, t.m, t.d), (8 * MS, 6 * MS, 2 * MS, 10 * MS));
+        assert_eq!((t.w, t.g, t.m, t.d), (6 * MS, 6 * MS, 2 * MS, 10 * MS));
         let declared = json!({"clock": {"guardMs": 3}, "components": [{}]});
         assert_eq!(floor(&declared, 0, 20 * MS, true).unwrap().g, 3 * MS);
-        assert_eq!(floor(&none, 0, 16 * MS, true).unwrap().d, 8 * MS);
+        assert_eq!(floor(&none, 0, 14 * MS, true).unwrap().d, 8 * MS);
     }
 
-    // At 120 a second 8 ms leave a video tick a third of a millisecond: the
-    // set starts at the longest w that leaves the least hold instead. A tick
+    // An engine requires two report periods, 2 ms, the round trip and the
+    // lateness of a period: the w a set starts with leaves 2 ms for the last
+    // two before the leader has to raise it.
+    #[test]
+    fn the_starting_w_leaves_2_ms_for_the_round_trip_and_the_lateness() {
+        assert_eq!(mfdk_time::WINDOW_NS, LEAST_WINDOW + 2 * MS);
+    }
+
+    // At 144 a second 6 ms leave a video tick less than the least hold: the
+    // set starts at the longest w that leaves it instead. A tick
     // that leaves less than any engine requires has no timing. Audio holds
     // a tick 10 ms at any w.
     #[test]
@@ -3747,11 +3755,12 @@ mod tests {
             let t = floor(&json!({"components": [{}]}), 0, tau, video)?;
             Some((t.w, t.d))
         };
-        assert_eq!(at(8_333_333, true), Some((6_083_333, 2_250_000)));
-        assert_eq!(at(10_250_000, true), Some((8 * MS, 2_250_000)));
+        assert_eq!(at(8_333_333, true), Some((6 * MS, 2_333_333)));
+        assert_eq!(at(6_944_444, true), Some((4_694_444, 2_250_000)));
         assert_eq!(at(8_250_000, true), Some((6 * MS, 2_250_000)));
-        assert_eq!(at(8_249_999, true), None);
-        assert_eq!(at(MS, false), Some((8 * MS, 10 * MS)));
+        assert_eq!(at(6_250_000, true), Some((4 * MS, 2_250_000)));
+        assert_eq!(at(6_249_999, true), None);
+        assert_eq!(at(MS, false), Some((6 * MS, 10 * MS)));
     }
 
     /// A marker another start creates, carrying `0`, between this start's

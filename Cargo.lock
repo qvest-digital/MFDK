@@ -1757,6 +1757,7 @@ name = "mfdk-sim"
 version = "0.0.0"
 dependencies = [
  "heapless",
+ "mfdk-describe",
  "mfdk-replica",
  "mfdk-time",
  "openraft",
