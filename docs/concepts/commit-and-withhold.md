@@ -140,14 +140,17 @@ resume on a unit before it applies, or commit unheard by the leader. The
 class-3 engine named first then stays out, as if it had learned the naming
 late, where it hears that engine commit (`Contact::leaves_naming`): it
 resumes on a unit, or at a later naming. While its own state is in doubt,
-that holds beside an engine that commits by its rank alone too, since others
-resume on that one's units. It hears nobody while it is cut off, so it
-resumes only once it passed the fence for the tick. Where it withheld a tick
-of that naming, another can have committed that one by its rank, so it also
-waits until each engine it hears told what became of it
-(`Contact::withheld_untold`). The newest report of an
-engine not held silent can trail the tick by `2 (w + D + g)`, and counts up
-to that.
+that holds beside an engine that told it committed a tick the one named first
+withheld too, also by its rank alone, since others resume on that one's
+units. The newest report of an engine not
+held silent can trail the tick by `2 (w + D + g)`, and counts up to that.
+
+A commit by rank can also be under way, unheard, as the naming applies. The
+engine named first therefore resumes only once it passed the fence for the
+tick, since it hears nobody while it is cut off, and each engine it hears told
+what became of every tick it withheld (`Contact::withheld_untold`). It waits
+up to the bound of each tick. A tick it held already as the naming applied can
+still go to another, so that one resumes it only by committing through.
 
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.

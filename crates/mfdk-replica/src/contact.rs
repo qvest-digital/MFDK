@@ -274,8 +274,7 @@ struct Peer {
     /// what this voter had committed as it entered the peer, which can hold
     /// one.
     unseen: Option<LogId<NodeId>>,
-    /// The end of the last tick it had processed when a report last told
-    /// the newest one it decided committed ([`Contact::on_air`]).
+    /// The end of the last tick it told committed that this voter withheld.
     on_air_to: Option<u64>,
 }
 
@@ -2929,19 +2928,15 @@ impl Contact {
             let i = self.learn(l.log_id, l.apply_ns, now);
             self.known[i].retimes = l.retimes;
         }
-        if self.on_air(report.from)
-            && let Some(p) = self.peers.iter_mut().find(|p| p.id == report.from)
-        {
-            p.on_air_to = report.own.processed;
-        }
         self.note_other(report);
         self.compare_awaited();
     }
 
     /// Notes each tick the sender of `report` withheld, or committed under the
-    /// same digest as this voter. One this voter withheld and the sender
-    /// committed under another counts as missed ([`Contact::missed`]): the
-    /// sender read other inputs, or runs on another state.
+    /// same digest as this voter, and the end of the last it committed that
+    /// this voter withheld. Such a tick committed under another digest counts
+    /// as missed ([`Contact::missed`]): the sender read other inputs, or runs
+    /// on another state.
     fn note_other(&mut self, report: &Report) {
         if self.stateless {
             return;
@@ -2949,7 +2944,7 @@ impl Contact {
         // What a version made of the tick says nothing of another's state.
         let other_key = report.own.key != self.own.key;
         let from = mix(0, report.from);
-        let mut other = None;
+        let (mut other, mut on_air_to) = (None, None);
         for s in self.ticks.iter_mut().filter(|s| !s.settled) {
             let of = |r: &&Run| r.output == s.output && (r.from..r.to).contains(&s.index);
             // In doubt itself, only what the two read counts, not whose state
@@ -2958,7 +2953,11 @@ impl Contact {
                 0 => r.digest == s.digest,
                 a => [0, from].contains(&(r.digest ^ s.digest ^ a)),
             };
-            match report.status.iter().find(of) {
+            let told = report.status.iter().find(of);
+            if s.kind == Kind::Withheld && told.is_some_and(|r| r.kind == Kind::Committed) {
+                on_air_to = on_air_to.max(Some(s.end));
+            }
+            match told {
                 // What one committed is the set's content of the tick.
                 Some(r) if r.kind == Kind::Committed && (other_key || same(r)) => s.settled = true,
                 Some(r) if r.kind == Kind::Committed && s.kind == Kind::Withheld => {
@@ -2969,6 +2968,9 @@ impl Contact {
                 }
                 _ => {}
             }
+        }
+        if let Some(p) = self.peers.iter_mut().find(|p| p.id == report.from) {
+            p.on_air_to = p.on_air_to.max(on_air_to);
         }
         if let Some(end) = other {
             self.missed(end);
@@ -3856,19 +3858,17 @@ impl Contact {
     /// hears an engine commit that processed up to `t`, less what the newest
     /// report of one not silent can trail by. That one resumed after the
     /// naming was stamped, or the leader does not hear it, and this voter's
-    /// state may differ from its. One on air by its rank alone counts too
-    /// where this voter's state is in doubt: others resume on its units.
-    /// What counts is the tick before `t`: a report tells of a tick for
-    /// less than a long tick lasts, and that one can stand down as the
-    /// naming applies.
+    /// state may differ from its. Where this voter's state is in doubt, one
+    /// that committed a tick this voter withheld, that long ago at most,
+    /// counts too: others resume on its units.
     pub fn leaves_naming(&mut self, t: u64, now: u64) -> bool {
         let trail = self.trail(t);
+        let near = |end: Option<u64>| end.is_some_and(|e| e + trail >= t);
         let commits = |p: &Peer| {
             p.last.as_ref().is_some_and(|r| {
                 r.own.role == Role::Engine
-                    && (self.committing(&r.own, now)
-                        && r.own.processed.is_some_and(|e| e + trail >= t)
-                        || self.apart() != 0 && p.on_air_to.is_some_and(|e| e + trail >= t))
+                    && (self.committing(&r.own, now) && near(r.own.processed)
+                        || self.apart() != 0 && near(p.on_air_to))
             })
         };
         let leaves = !self.stateless
@@ -3883,12 +3883,11 @@ impl Contact {
 
     /// Whether an engine this voter hears processed up to `t`, less what its
     /// report can trail by, and has not told what it did with a tick this
-    /// voter withheld since the naming in force at `t` applied. It can have
-    /// committed that one by its rank.
+    /// voter withheld. It can have committed that one by its rank, before
+    /// the naming in force applied or since.
     pub fn withheld_untold(&self, t: u64, now: u64) -> bool {
-        let at = self.baseline_at(t).map_or(0, |o| o.at);
         let trail = self.trail(t);
-        let withheld = |s: &&Status| s.kind == Kind::Withheld && !s.settled && s.end > at;
+        let withheld = |s: &&Status| s.kind == Kind::Withheld && !s.settled;
         let hides = |s: &Status, r: &Report| {
             r.own.role == Role::Engine
                 && r.own.processed.is_some_and(|p| p + trail >= t)

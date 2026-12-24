@@ -5,7 +5,7 @@
 use mfdk_replica::baseline::INFLIGHT;
 use mfdk_replica::contact::{Held, Timing};
 use mfdk_sim::{
-    Cancel, Case, Cut, Elect, Install, MS, Name, Outcome, Part, Raise, Rng, Stall, run,
+    Cancel, Case, Cut, Elect, Install, MS, Name, Outage, Outcome, Part, Raise, Rng, Stall, run,
 };
 use mfdk_time::Rate;
 
@@ -393,6 +393,35 @@ fn a_set_all_in_shadow_is_back_on_air_after_a_naming() {
     let o = run(&case);
     assert!(o.conflicts.is_empty(), "{:?}", o.conflicts);
     assert!(o.gap_ms <= LONGEST, "dark for {} ms", o.gap_ms);
+}
+
+// The input stops, and its last grain reaches only some engines, so every
+// state is in doubt. As a naming applies, another engine commits by its rank:
+// word of it is under way, or the engine named first holds that tick still.
+// The third resumes on that commit, and the one named first stays out.
+#[test]
+fn an_engine_named_first_waits_for_word_of_a_commit_under_way() {
+    for (seed, from, until, reached) in [
+        (7_102_995, 225, 227, vec![1, 2]),
+        (7_100_038, 13, 14, vec![1, 2]),
+    ] {
+        let mut case = random(seed);
+        case.class3 = Some(mfdk_sim::Class3 {
+            core: true,
+            prepared: 30 * MS,
+            speed: (3, 1),
+            history: 1_000 * MS,
+            snapshots: None,
+        });
+        case.outage = Some(Outage {
+            from,
+            until,
+            reached,
+        });
+        let o = run(&case);
+        let first = o.conflicts.first();
+        assert!(o.conflicts.is_empty(), "seed {seed}: {first:?}");
+    }
 }
 
 // A leader holds commands back past their apply point, and its snapshot is

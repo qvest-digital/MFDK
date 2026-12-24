@@ -320,16 +320,19 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if contact.named(t.output).is_some_and(|k| k <= t.index) && contact.withdrawn().is_none() {
         contact.withdraw(t.start);
     }
-    if contact.named_from(t.start) && !contact.leaves_naming(t.start, now) {
-        // Deaf, it cannot tell whether another commits: it resumes once it
-        // passed the fence, which takes reports of a majority, and knows
-        // that no other committed a tick it withheld under this naming.
-        let heard =
-            contact.passed(t.start, t.end, t.due, now) && !contact.withheld_untold(t.start, now);
-        if held.is_some() || heard {
-            contact.resume();
-        } else if now < bound {
-            return None;
+    let first = contact.named_from(t.start) && !contact.leaves_naming(t.start, now);
+    // It resumes once it knows that no other committed a tick it withheld.
+    let told = first && !contact.withheld_untold(t.start, now);
+    if first {
+        // Deaf, it cannot tell whether another commits: it passes the fence
+        // first, which takes reports of a majority. A tick held already can
+        // still go to another: only its commit resumes this voter, below.
+        if held.is_none() {
+            if told && contact.passed(t.start, t.end, t.due, now) {
+                contact.resume();
+            } else if now < bound {
+                return None;
+            }
         }
     } else if let Some(at) = contact.named_other_from(t.start) {
         contact.missed_naming(at);
@@ -417,6 +420,9 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         Decision::Withheld => (Kind::Withheld, Ids::new()),
     };
     contact.set_status(t, kind, digest, rank, silence, until);
+    if told && kind == Kind::Committed {
+        contact.resume_through(t.end);
+    }
     // In shadow every tick is withheld; a matching unit resumes the voter
     // all the same, and it commits from the next tick. A unit this voter
     // has not recorded yet, or no peer that committed it has reported, is
@@ -1416,15 +1422,16 @@ mod tests {
         }
     }
 
-    // It waits for no word of a tick withheld before that naming applied, nor
-    // of an engine that is silent or that hangs: neither commits any more.
+    // It waits for word of a tick withheld before that naming applied too: its
+    // commit can be under way. It waits for none of an engine that is silent
+    // or that hangs: neither commits any more.
     #[test]
     fn an_engine_named_first_waits_for_no_word_that_cannot_come() {
         use crate::store::Change;
         let c = at_tick(3);
         for (withheld, second, processed, decision) in [
             (2, "heard", 40 * MS, None),
-            (1, "heard", 40 * MS, Some(Decision::Committed)),
+            (1, "heard", 40 * MS, None),
             (2, "hung", 0, Some(Decision::Committed)),
             (2, "silent", 40 * MS, Some(Decision::Committed)),
         ] {
@@ -2507,17 +2514,72 @@ mod tests {
         }
     }
 
+    // Engine 1 holds tick 2 in doubt as a naming that puts it first applies.
+    // The tick can still go to another, so engine 1 stays in doubt until it
+    // commits it through, and beyond where it does not, or where engine 2 did
+    // not tell yet what became of tick 1, which engine 1 withheld.
+    #[test]
+    fn a_tick_held_before_a_naming_resumes_its_first_engine_only_by_its_commit() {
+        use crate::store::Change;
+        let c = at_tick(2);
+        for (others, before, decision) in [
+            (
+                Kind::Withheld,
+                Kind::Withheld,
+                Decision::Through(Ids::new()),
+            ),
+            (Kind::Withheld, Kind::Held, Decision::Through(Ids::new())),
+            (Kind::Held, Kind::Withheld, Decision::Withheld),
+        ] {
+            let mut cs = in_contact();
+            for e in &mut cs {
+                e.set_built(true, false);
+                e.missed(1);
+                e.set_processed(Some(c.tick.start), None);
+            }
+            let earlier = at_tick(1).tick;
+            for (e, kind) in cs.iter_mut().zip([Kind::Withheld, before, Kind::Withheld]) {
+                let apart = e.apart();
+                e.set_status(&earlier, kind, apart, 0, Ids::new(), u64::MAX);
+            }
+            for now in (TICK.due..c.tick.due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            assert_eq!(step(&mut cs[0], &c, c.tick.due), None);
+            cs[0].follow(Change::Committed(&naming(&[1], 0, 40 * MS, 7)), 0);
+            assert_eq!(step(&mut cs[0], &c, c.tick.due), None, "held");
+            assert_ne!(cs[0].apart(), 0, "{others:?}: not resumed on a held tick");
+            for e in &mut cs[1..] {
+                e.set_status(&c.tick, others, e.apart(), 0, Ids::new(), u64::MAX);
+            }
+            cs[2].set_status(&c.tick, Kind::Withheld, 0, 0, Ids::new(), u64::MAX);
+            // Engine 2 holds it at a better rank than the one engine 1 held
+            // it at, and the word of its commit is still under way.
+            let end = c.tick.due + T.d + T.w;
+            let mut last = None;
+            for now in (c.tick.due + PERIOD..=end).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+                last = last.or_else(|| step(&mut cs[0], &c, now));
+            }
+            assert_eq!(last, Some(decision), "{others:?}");
+            let over = (others, before) == (Kind::Withheld, Kind::Withheld);
+            assert_eq!(cs[0].apart() == 0, over, "{others:?} {before:?}");
+        }
+    }
+
     // Engine 1 keeps the output by its rank, withdrawn as its state is in
     // doubt, and others resume on its units. Engine 3, named first before
-    // that, stays out beside it while its own state is in doubt too. Between
-    // two long ticks no report tells of one, and engine 1 can stand down as
-    // the naming applies: neither lets engine 3 resume.
+    // that, stays out beside it while its own state is in doubt too: also
+    // between two long ticks, where no report tells of one, and where the
+    // report that tells of the commit tells that engine 1 withheld the next.
+    // A commit longer ago than a report can trail does not count.
     #[test]
     fn an_engine_named_first_stays_out_beside_one_on_air_by_rank() {
         for (kind, then, in_doubt, leaves) in [
             (Kind::Committed, "on", true, true),
             (Kind::Committed, "between ticks", true, true),
             (Kind::Committed, "stood down", true, true),
+            (Kind::Committed, "long ago", true, false),
             (Kind::Withheld, "on", true, false),
             (Kind::Committed, "on", false, false),
         ] {
@@ -2529,19 +2591,22 @@ mod tests {
             cs[0].set_processed(Some(TICK.end), None);
             cs[0].missed(1);
             cs[0].set_status(&TICK, kind, 7, 0, Ids::new(), now);
+            cs[2].set_status(&TICK, Kind::Withheld, 7, 0, Ids::new(), u64::MAX);
+            if then == "stood down" {
+                let next = at_tick(1).tick;
+                cs[0].set_status(&next, Kind::Withheld, 7, 0, Ids::new(), u64::MAX);
+            }
             round(&mut cs, now, &[]);
-            if then != "on" {
+            if then == "between ticks" {
                 now += PERIOD;
-                if then == "stood down" {
-                    let next = at_tick(1).tick;
-                    cs[0].set_status(&next, Kind::Withheld, 7, 0, Ids::new(), u64::MAX);
-                }
                 round(&mut cs, now, &[]);
             }
             if in_doubt {
                 cs[2].missed(1);
             }
-            let left = cs[2].leaves_naming(TICK.end, now);
+            let trail = 2 * (T.w + T.d + T.g);
+            let t = TICK.end + if then == "long ago" { trail + 1 } else { 0 };
+            let left = cs[2].leaves_naming(t, now);
             assert_eq!(left, leaves, "{kind:?} {then} {in_doubt}");
         }
     }
