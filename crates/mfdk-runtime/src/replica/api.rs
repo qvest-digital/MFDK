@@ -1341,7 +1341,9 @@ impl<R: Route> Backend for Served<R> {
                 let on = c.admission().is_enabled(name, digest);
                 (name.clone(), on)
             });
-            let pending = c.pending().filter(|_| pending);
+            // The view shows a command the reducer took out only once it
+            // recorded the state it leads to, so it is listed until then.
+            let pending = c.unrecorded().filter(|_| pending);
             let pending = pending
                 .filter(|(_, e)| e.name != CANCEL && own(&e.name))
                 .filter_map(|(slot, e)| {
@@ -1937,6 +1939,11 @@ mod tests {
             let listed = served.records(Some("scheduled"), None);
             assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
             assert!(ids.iter().all(|id| served.record(*id).is_some()));
+            // Taken out and not recorded yet, they are not in the view: a
+            // stream that starts then lists them still.
+            assert_eq!(served.commands.get().take(1200 * S, |_| false).len(), 2);
+            let pending = served.admission(true).pending;
+            assert_eq!(pending.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
         }
     }
 
