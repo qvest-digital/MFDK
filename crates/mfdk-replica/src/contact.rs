@@ -2416,7 +2416,6 @@ impl Contact {
             key: *key,
             versions: *versions,
         };
-        self.namings.retain(|n| n.0.index != log_id.index);
         if self.namings.is_full() {
             self.namings.remove(0);
         }

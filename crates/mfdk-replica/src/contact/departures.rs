@@ -620,6 +620,11 @@ fn a_committing_donor_commits_on_any_key_and_stays() {
     cs[1].withdraw(0);
     rounds(&mut cs, 22 * MS, 30 * MS, &[]);
     assert!(!cs[0].committing_donor(30 * MS), "built, not committing");
+    cs[1].resume();
+    rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+    assert!(cs[0].committing_donor(40 * MS));
+    let silent = 40 * MS + T.silence();
+    assert!(!cs[0].committing_donor(silent), "silent");
 }
 
 // 1 leads and diverged, and 2, whose state is sound, departs: 1 hands the
@@ -669,6 +674,38 @@ fn the_last_sound_engine_departs_after_a_resync_took_its_state() {
     built(&mut cs[3..]);
     rounds(&mut cs, 72 * MS, 90 * MS, &[2]);
     assert_eq!(cs[2].grant(90 * MS, &[]), [(1, Class::Roll)], "4 is sound");
+}
+
+// 1 is evicted and 3 is diverged. 2 is sound, but silent it counts for
+// nothing: it may be gone, and 1 keeps the last sound state 3 can take.
+#[test]
+fn a_silent_engine_does_not_keep_the_sound_state() {
+    let mut cs = mesh(None);
+    built(&mut cs);
+    cs[0].depart(Some(Class::Eviction), false);
+    cs[2].diverge();
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert_eq!(cs[2].grant(20 * MS, &[]), [(1, Class::Eviction)]);
+    let silent = 20 * MS + T.silence();
+    rounds(&mut cs, 22 * MS, silent, &[2]);
+    assert_eq!(cs[2].grant(silent, &[]), []);
+}
+
+// The log holds the eviction of 1, the last sound engine: its departure no
+// longer waits for a resync, so 2's resync waits for it as for any other,
+// or both engines would leave.
+#[test]
+fn a_resync_waits_for_the_last_sound_engines_logged_departure() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs[..2]);
+    cs[1].diverge();
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(cs[1].ask_resync(20 * MS));
+    cs[0].depart(Some(Class::Eviction), false);
+    rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+    assert_eq!(cs[2].grant(40 * MS, &[]), [(2, Class::Resync)]);
+    cs[2].note_departure(id(4), departure(1, Class::Eviction), false);
+    assert_eq!(cs[2].grant(40 * MS, &[]), []);
 }
 
 // Entry 9 reaches 2 too late, and 1, which departs, held it in time. The

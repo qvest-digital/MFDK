@@ -191,8 +191,12 @@ fn a_resync_passes_while_the_engines_run_two_keys() {
     assert!(cs[1].ask_resync(40 * MS));
     rounds(&mut cs, 42 * MS, 60 * MS, &[]);
     assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+    cs[2].set_processed(None, None);
+    rounds(&mut cs, 62 * MS, 70 * MS, &[]);
+    assert_eq!(cs[0].grant(70 * MS, &[]), [], "3 runs no tick yet");
+    cs[2].set_processed(Some(70 * MS), None);
     cs[2].set_built(false, false);
-    rounds(&mut cs, 62 * MS, 80 * MS, &[]);
+    rounds(&mut cs, 72 * MS, 80 * MS, &[]);
     assert_eq!(cs[0].grant(80 * MS, &[]), [], "3 fills");
 }
 
@@ -313,11 +317,17 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     assert!(!cs[2].rebuild(40 * MS), "its timeline contradicts the log");
     cs[2].set_contradicted(false);
     assert!(cs[2].rebuild(40 * MS));
+    // The set's state replaces the one a decision contradicted.
+    cs[2].set_contradicted(true);
+    cs[2].took_state();
+    cs[2].diverge();
+    assert!(cs[2].rebuild(40 * MS));
 }
 
 // Entry 9 applies at 100 ms, 2 held it in time and 1 did not. Where 2
 // diverged before that point, no tick with the entry went out, and it does
-// not stand for 2. Where 2 diverged after it, one may have.
+// not stand for 2, whatever diverges 2 again later. Where 2 diverged after
+// it, one may have. Once 2 took the set's state, its divergence is over.
 #[test]
 fn an_engine_that_diverged_before_an_entry_applied_does_not_count() {
     let (a, nine) = (100 * MS, id(1, 9));
@@ -329,7 +339,7 @@ fn an_engine_that_diverged_before_an_entry_applied_does_not_count() {
             for c in &mut cs {
                 c.set_processed(Some(now), None);
             }
-            if now == diverges {
+            if now >= diverges {
                 cs[1].diverge();
             }
             if now == a + PERIOD {
@@ -340,6 +350,8 @@ fn an_engine_that_diverged_before_an_entry_applied_does_not_count() {
         for c in &cs[..2] {
             assert_eq!(c.applied_by_some(9, a, 120 * MS), counts, "{}", c.me);
         }
+        cs[1].took_state();
+        assert!(cs[1].applied_by_some(9, a, 120 * MS));
     }
 }
 
@@ -3444,6 +3456,25 @@ fn a_full_list_of_orders_keeps_the_first_naming_of_each_key() {
         c.set_identity([2; 32], Default::default(), [0; 32]);
         assert!(c.version_mismatch(299 * MS) && !c.version_mismatch(300 * MS));
     }
+}
+
+// A snapshot can bring a naming older than all of a full list. It pushes
+// none of them out: each names a key the ticks since are of.
+#[test]
+fn a_full_list_of_orders_takes_no_older_one() {
+    let mut c = Contact::new(1, Role::Engine, T);
+    for i in 2..=ORDERS as u64 + 1 {
+        c.follow(
+            Change::Committed(&naming(&[1], i as u8, i * 100 * MS, i)),
+            0,
+        );
+    }
+    let before = c.baselines.clone();
+    c.restore(&crate::observe::Observed {
+        baselines: vec![(100 * MS, named(&[1]))],
+        ..Default::default()
+    });
+    assert_eq!(c.baselines, before);
 }
 
 // The key the log names last, and where the outputs switched to it: at the

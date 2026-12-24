@@ -1292,6 +1292,42 @@ mod tests {
         assert_eq!(of(&[ready(1), k3(4), last]), Some(3));
     }
 
+    // The last ready replica of the key in force departs, and the one of
+    // another key is not ready. The departure waits for it only where it
+    // could commit once it is ready again.
+    #[test]
+    fn a_departure_awaits_only_an_engine_that_could_commit_again() {
+        let last = Candidate {
+            departing: true,
+            ..newer(3)
+        };
+        let lapsed = Candidate {
+            ready: false,
+            ..ready(1)
+        };
+        let awaits = |c| awaits_successor(&[c, last], K2, |_| true);
+        assert!(awaits(lapsed));
+        assert!(!awaits_successor(&[lapsed, last], K2, |_| false), "gone");
+        let never = [
+            ("of the same key", newer(1)),
+            ("unbuilt", ready(1)),
+            ("excluded", ready(1)),
+            ("diverged", ready(1)),
+            ("departing", ready(1)),
+        ];
+        for (what, c) in never {
+            let c = Candidate {
+                ready: false,
+                built: what != "unbuilt",
+                excluded: what == "excluded",
+                diverged: what == "diverged",
+                departing: what == "departing",
+                ..c
+            };
+            assert!(!awaits(c), "{what}");
+        }
+    }
+
     /// The baseline in force stalled: it, and all of its key, commit nothing.
     fn stalled(named: &Named) -> Current<'_> {
         Current {
@@ -1332,6 +1368,21 @@ mod tests {
         assert_eq!(to(&[gone(ready(1)), diverged], stalled(&base)), back(&[1]));
         let stays = [gone(ready(1)), ready(2), diverged];
         assert_eq!(to(&stays, stalled(&base)).unwrap().0[0], 2);
+        // One that stays goes first, also where the departing one still
+        // reports itself ready, and where another key has more replicas.
+        let leaves = |c| Candidate {
+            departing: true,
+            ..c
+        };
+        let stays = [leaves(ready(1)), ready(2), diverged];
+        assert_eq!(to(&stays, stalled(&base)).unwrap().0[0], 2);
+        let k3 = |id| Candidate {
+            key: Some([3; 32]),
+            versions: Some(Versions { compute: 3, ..V1 }),
+            ..gone(ready(id))
+        };
+        let more = [ready(1), k3(2), k3(4), diverged];
+        assert_eq!(to(&more, stalled(&base)), back(&[1]));
         assert_eq!(to(&shadow, current(&base)), None, "about to commit");
         let runs = Candidate {
             committing: true,
