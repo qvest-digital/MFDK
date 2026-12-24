@@ -103,6 +103,14 @@ fn engines_that_missed_different_reads_all_commit_again() {
             scattered(input, n.min(missing), tick);
         });
     }
+    // Closer together, the next misses before the one before is in shadow.
+    for missing in 2..=3 {
+        recovers((0, 0, 0), false, |input, n, tick| {
+            input.missed = (0..n.min(missing))
+                .map(|v| (v, tick(800 + 20 * v as u64)))
+                .collect();
+        });
+    }
 }
 
 // A grain went bad under every engine at once, on each with other bytes.
