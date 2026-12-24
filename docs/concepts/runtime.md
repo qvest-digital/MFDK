@@ -642,7 +642,7 @@ environment:
 | `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | the log's and the contact listener's addresses |
 | `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, comma separated: an engine by its ordinal, the witness as `w`; the engine skips its own slot |
 | `MFDK_PEER_CA` | the directory of the instance CA, `ca.crt` and `ca.key` |
-| `MFDK_PEER_HOST` | its host name, which its leaf names |
+| `MFDK_PEER_HOST` | its host name, which its leaf names and its peers dial its log at |
 | `MFDK_API_LISTEN` | optional: the command API's address ([Command HTTP API](../reference/http-api.md)) |
 | `MFDK_AUTH_MODE` | optional: who may use the command API, with the variables [its mode](../reference/http-api.md#identity-and-roles) needs |
 

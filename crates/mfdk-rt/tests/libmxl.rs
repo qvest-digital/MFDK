@@ -5207,7 +5207,8 @@ impl<'l> Holder<'l> {
 }
 
 impl Holder<'_> {
-    /// Commits the `count` samples that end at `end`, exclusive.
+    /// Commits the `count` samples that end at `end`, exclusive, every byte
+    /// of the first channel 0x5a.
     fn commit_samples(&self, end: u64, count: usize) {
         let mut slices = mxl_sys::mxlMutableWrappedMultiBufferSlice::default();
         // SAFETY: the writer is live and the out-pointer is valid; the
@@ -5217,6 +5218,9 @@ impl Holder<'_> {
                 .libmxl
                 .mxlFlowWriterOpenSamples(self.writer, end, count, &mut slices);
             assert_eq!(status, MXL_STATUS_OK);
+            for part in slices.base.fragments {
+                ptr::write_bytes(part.pointer.cast::<u8>(), 0x5a, part.size);
+            }
             assert_eq!(
                 self.libmxl.mxlFlowWriterCommitSamples(self.writer),
                 MXL_STATUS_OK
@@ -5331,6 +5335,118 @@ fn a_held_member_flow_is_taken_over_and_its_earlier_commits_are_not_foreign() {
     assert_eq!(foreign, []);
     let r = domain.reader(&id, Format::Video, rate()).unwrap();
     assert_eq!(r.head(), Ok(committed.last().unwrap().0));
+}
+
+/// The ticks between the last one a writer left and the first of the lane
+/// that takes its flow over.
+const SKIPPED: u64 = 3;
+
+/// Runs `lane` from `start` to the due time of the tick 4 past `first`,
+/// every output byte 0x11 and the outcome of `first` `outcome`.
+fn run_from<'l>(
+    lane: &mut Lane<'_, 'l, u8, Mxl<'l>>,
+    schedule: &Schedule<Mxl<'l>>,
+    start: u64,
+    first: u64,
+    outcome: Outcome,
+) {
+    let end = schedule.times(first + 4).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let step = |k, t: &mut Tick<'_>, _: &u8| {
+        let (_, mut outs) = t.split();
+        if schedule.block() == 1 {
+            outs.get_mut(OUT).fill(0x11);
+        } else {
+            for part in outs.samples(AUDIO).channel(0) {
+                part.fill(0x11);
+            }
+        }
+        if k == first { outcome } else { Outcome::Write }
+    };
+    assert_eq!(hard::run(lane, step, &clock, &stop), Stop::Stopped);
+}
+
+// A lane that takes a flow over starts some ticks past the last one the
+// writer before left. The slots between still hold that writer's grains of a
+// ring earlier, flagged valid; they read as INVALID.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_grains_a_takeover_skips_read_as_invalid() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "takeover-gap");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let start = math.now();
+    let video = schedule(math);
+    let first = video.first_tick(start, 20 * MS).unwrap();
+    let spec = output(Fill::None);
+    let id = spec.def.id.clone();
+    let holder = Holder::new(&libmxl, &dir.0, &spec.def);
+    let (_feeder, taker) = params(&video, first, u64::MAX, start);
+    let (mut lane, _reports, _opener) =
+        Lane::new(&domain, video, 1, first, taker, vec![], vec![spec], None).unwrap();
+    let reader = domain.reader(&id, Format::Video, rate()).unwrap();
+    let grains = reader.depth().unwrap() + 1;
+    for index in first - SKIPPED - grains..first - SKIPPED {
+        holder.commit(index);
+    }
+    run_from(&mut lane, &video, start, first, Outcome::Write);
+    for index in first - SKIPPED..first {
+        assert_eq!(reader.grain(index).err(), Some(Failure::Invalid));
+    }
+    assert!(
+        reader
+            .grain(first)
+            .unwrap()
+            .payload
+            .iter()
+            .all(|&b| b == 0x11)
+    );
+}
+
+// As for grains: the ring still holds samples of a ring earlier between the
+// last ones left and the first tick, which libmxl reads as good. They read
+// as zeros, whether that tick is committed or withheld.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_samples_a_takeover_skips_read_as_zeros() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "takeover-gap-audio");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let start = math.now();
+
+    let rate = Rate::new(48000, 1).unwrap();
+    let audio = Schedule::new(math, rate, 480, 1, true, Profile::Singleton, timing()).unwrap();
+    let first = audio.first_tick(start, 20 * MS).unwrap();
+    let withheld = (Outcome::Suspect("withheld"), first + 1);
+    for (outcome, written) in [(Outcome::Write, first), withheld] {
+        let holder = Holder::new(&libmxl, &dir.0, &audio_output().def);
+        let (_feeder, taker) = params(&audio, first, u64::MAX, start);
+        let out = vec![audio_output()];
+        let (mut lane, _reports, _opener) =
+            Lane::new(&domain, audio, 1, first, taker, vec![], out, None).unwrap();
+        let reader = domain
+            .reader(&audio_output().def.id, Format::Audio, rate)
+            .unwrap();
+        let half = reader.depth().unwrap();
+        let left = (first - SKIPPED) * 480;
+        holder.commit_samples(left - half, half as usize);
+        holder.commit_samples(left, half as usize);
+        run_from(&mut lane, &audio, start, first, outcome);
+        let bytes = |from, to| {
+            let [a, b] = reader.samples(from..to).unwrap().channel(0);
+            [a, b].concat()
+        };
+        assert!(bytes(left - 480, left).iter().all(|&b| b == 0x5a));
+        assert!(bytes(left, written * 480).iter().all(|&b| b == 0));
+        assert!(
+            bytes(written * 480, (written + 1) * 480)
+                .iter()
+                .all(|&b| b == 0x11)
+        );
+    }
 }
 
 // Another process's commit after the lane's first commit on an output is a

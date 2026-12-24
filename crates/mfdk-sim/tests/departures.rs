@@ -146,3 +146,50 @@ fn at_2_plus_w_the_witness_rolls_first_and_the_engine_after_its_replacement() {
         assert!(o.committed_by[0] >= 95, "seed {seed}: {o:?}");
     }
 }
+
+// At 2 + W a drain evicts an engine as the witness rolls. The eviction
+// takes no gate, and the witness waits at it until the engine's
+// replacement joined: gone at once, they would leave the leader without a
+// majority and the set without its state.
+#[test]
+fn at_2_plus_w_a_roll_waits_for_an_evicted_engines_replacement() {
+    for (seed, witness_ms) in (0..4).flat_map(|seed| [500, 510, 520].map(|ms| (seed, ms))) {
+        let mut case = Case::new(seed);
+        case.witness = true;
+        case.offsets = vec![0; 5];
+        case.replace_ms = Some(200);
+        case.departs = vec![
+            depart(1, 500, Class::Eviction),
+            depart(2, witness_ms, Class::Roll),
+        ];
+        let o = safe(&case);
+        assert_eq!(o.gone_at_once, 1, "seed {seed}, {witness_ms} ms: {o:?}");
+        assert!(o.departed_ms[1] < o.departed_ms[2], "seed {seed}: {o:?}");
+        assert!(o.departed_ms[2].is_some(), "seed {seed}: {o:?}");
+        assert!(o.committed_by[0] >= 95, "seed {seed}: {o:?}");
+    }
+}
+
+// A drain evicts the leading engine of 2 + W as the other engine rolls,
+// so neither can take the leadership over. The leader leads on until the
+// other's replacement joined, which takes the leadership over: gone at
+// once, the engines would take the state with them.
+#[test]
+fn at_2_plus_w_an_evicted_leader_waits_for_a_rolled_engines_replacement() {
+    for (seed, roll_ms) in (0..4).flat_map(|seed| [490, 500, 600].map(|ms| (seed, ms))) {
+        let mut case = Case::new(seed);
+        case.witness = true;
+        case.offsets = vec![0; 5];
+        case.run_ms = 4_000;
+        case.replace_ms = Some(200);
+        case.departs = vec![
+            depart(0, 500, Class::Eviction),
+            depart(1, roll_ms, Class::Roll),
+        ];
+        let o = safe(&case);
+        assert_eq!(o.gone_at_once, 1, "seed {seed}, {roll_ms} ms: {o:?}");
+        let joined = o.joined_ms[3].expect("the rolled engine's replacement joined");
+        assert!(o.departed_ms[1] < Some(joined), "seed {seed}: {o:?}");
+        assert!(o.departed_ms[0] > Some(joined), "seed {seed}: {o:?}");
+    }
+}

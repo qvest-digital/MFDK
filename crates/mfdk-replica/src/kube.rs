@@ -13,7 +13,8 @@
 //!
 //! GET /apis/apps/v1/namespaces/<ns>/statefulsets/<set>
 //!   spec.replicas, status.updateRevision, metadata.deletionTimestamp
-//!   -> depart::Api
+//!   -> depart::Api, read again while status.observedGeneration is below
+//!      metadata.generation
 //!   status.updateRevision -> baseline::revision_digest
 //!
 //! the remedy, each StatefulSet with currentRevision == updateRevision:
@@ -70,6 +71,10 @@ const MAX_ANSWER: u64 = 1 << 20;
 /// How long a request may take, from the connect to the end of its
 /// answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long after a StatefulSet's status that lags its spec it is read
+/// again.
+const STATUS_POLL: Duration = Duration::from_millis(50);
 
 /// How long a pod a revert left behind stays not ready before the engine
 /// leader deletes it, in ns.
@@ -158,28 +163,52 @@ impl Kube {
     }
 
     /// What the API says of the pod's StatefulSet now. One that is gone was
-    /// deleted, its pods after it.
+    /// deleted, its pods after it. The controller deletes a roll's first pod
+    /// before it writes the update revision to the status, so a status of an
+    /// earlier generation than the spec is read again, for at most 10 s,
+    /// unless the spec alone says the pod stops.
     pub async fn statefulset(&self) -> io::Result<Api> {
+        let end = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        loop {
+            let (api, observed) = self.read_statefulset().await?;
+            if observed || api.replicas == 0 || api.deleting {
+                return Ok(api);
+            }
+            if tokio::time::Instant::now() >= end {
+                let e = "the StatefulSet's status is behind its spec";
+                return Err(io::Error::new(io::ErrorKind::TimedOut, e));
+            }
+            tokio::time::sleep(STATUS_POLL).await;
+        }
+    }
+
+    /// One read of the pod's StatefulSet, and whether its status is of its
+    /// spec's generation.
+    async fn read_statefulset(&self) -> io::Result<(Api, bool)> {
         let (status, body) = self.request("GET", &self.set_path(&self.set), "").await?;
         if status == 404 {
-            return Ok(Api {
+            let gone = Api {
                 current: true,
                 replicas: 0,
                 ordinal: self.ordinal,
                 deleting: true,
-            });
+            };
+            return Ok((gone, true));
         }
         let set = json(ok(status, body)?)?;
         let missing = |name: &str| io::Error::other(format!("the StatefulSet has no {name}"));
         let replicas = set["spec"]["replicas"].as_u64();
         let update = set["status"]["updateRevision"].as_str();
-        Ok(Api {
+        let observed =
+            set["status"]["observedGeneration"].as_u64() >= set["metadata"]["generation"].as_u64();
+        let api = Api {
             current: update.ok_or_else(|| missing("status.updateRevision"))? == self.revision,
             replicas: u32::try_from(replicas.ok_or_else(|| missing("spec.replicas"))?)
                 .unwrap_or(u32::MAX),
             ordinal: self.ordinal,
             deleting: !set["metadata"]["deletionTimestamp"].is_null(),
-        })
+        };
+        Ok((api, observed))
     }
 
     /// The digest of the revision the pod's StatefulSet moves its pods to.
@@ -680,6 +709,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::depart::{Class, classify};
 
     // The API answers with chunks, or with a length; either body is read
     // whole, with its status.
@@ -847,6 +877,50 @@ mod tests {
         assert_eq!(requests.len(), 2);
     }
 
+    // The controller deletes a roll's first pod before it writes the update
+    // revision to the status. Read in between, the status still names the
+    // pod's own revision: taken as it is, the roll would pass for an
+    // eviction, which no gate holds. A stop does not wait for the status.
+    #[tokio::test]
+    async fn a_roll_whose_status_is_late_is_no_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers = Mutex::new(vec![
+            r#"{"metadata":{"generation":3},"spec":{"replicas":0},
+                "status":{"observedGeneration":2,"updateRevision":"tc-2"}}"#,
+            r#"{"metadata":{"generation":2},"spec":{"replicas":2},
+                "status":{"observedGeneration":2,"updateRevision":"tc-1"}}"#,
+            r#"{"metadata":{"generation":2},"spec":{"replicas":2},
+                "status":{"observedGeneration":1,"updateRevision":"tc-1"}}"#,
+            r#"{"metadata":{"generation":2},"spec":{"replicas":3},
+                "status":{"observedGeneration":2,"updateRevision":"tc-2"}}"#,
+            r#"{"metadata":{"generation":2},"spec":{"replicas":3},
+                "status":{"observedGeneration":1,"updateRevision":"tc-1"}}"#,
+        ]);
+        let answer = move |_: &str| (200, answers.lock().unwrap().pop().unwrap().to_owned());
+        let (var, _requests) = api(dir.path(), answer).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        for class in [Class::Roll, Class::ScaleIn, Class::Stop] {
+            let read = kube.statefulset().await.unwrap();
+            assert_eq!(classify(Some(&read), false), class);
+        }
+    }
+
+    // A status that does not catch up within the classifier's budget leaves
+    // the departure unknown, which waits at the gate.
+    #[tokio::test]
+    async fn a_status_that_stays_late_leaves_the_departure_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = r#"{"metadata":{"generation":2},"spec":{"replicas":3},
+            "status":{"observedGeneration":1,"updateRevision":"tc-1"}}"#;
+        let (var, _requests) = api(dir.path(), move |_| (200, late.to_owned())).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let budget = Duration::from_nanos(crate::depart::CLASSIFY_BUDGET);
+        let read = tokio::time::timeout(budget, kube.statefulset()).await;
+        let class = classify(read.ok().map(Result::unwrap).as_ref(), false);
+        assert_eq!(class, Class::Unknown);
+        assert!(class.gated());
+    }
+
     // An uninstall that deletes in the background removes the StatefulSet
     // before its pods: they stop, rather than waiting at the gate. An
     // answer that is refused says nothing of the kind.
@@ -858,10 +932,7 @@ mod tests {
         let (var, _requests) = api(dir.path(), answer).await;
         let kube = Kube::from_env(var, provider()).unwrap().unwrap();
         let gone = kube.statefulset().await.unwrap();
-        assert_eq!(
-            crate::depart::classify(Some(&gone), false),
-            crate::depart::Class::Stop
-        );
+        assert_eq!(classify(Some(&gone), false), Class::Stop);
         assert!(kube.statefulset().await.is_err());
     }
 

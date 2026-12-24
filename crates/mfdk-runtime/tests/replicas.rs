@@ -1656,6 +1656,12 @@ fn two_engines_and_a_witness_form_a_set() {
         .collect();
     let slots = [("0", 1), ("1", 2), (mfdk_replica::witness::SLOT, 3)];
     assert_eq!(members, slots.map(|(s, n)| (s.to_owned(), n)).into());
+    // Each under the address its peers dial, the founder too.
+    let nodes = m.membership_config.membership().nodes();
+    let addrs: BTreeSet<_> = nodes.map(|(_, n)| n.addr.clone()).collect();
+    let peers = set.peers();
+    let log = |p: &str| p.split(['=', '/']).nth(1).unwrap().to_owned();
+    assert_eq!(addrs, peers.split(',').map(log).collect());
     for r in replicas {
         r.stop();
     }

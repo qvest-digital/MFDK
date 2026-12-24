@@ -70,6 +70,9 @@ pub struct GrainWriter<'d, 'l> {
     size: u32,
     data: bool,
     last: Option<u64>,
+    /// The last index another writer left in the flow, until the first
+    /// commit: [`GrainWriter::written_to`].
+    before: Option<u64>,
     staging: Vec<Staging>,
     /// The grain held open: its header and its payload in the slot.
     held: Option<(mxlGrainInfo, *mut u8)>,
@@ -101,6 +104,7 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
             size,
             data,
             last: None,
+            before: None,
             staging: Vec::new(),
             held: None,
         }
@@ -131,6 +135,12 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
         self.last
     }
 
+    /// Tells a writer that has committed nothing that another writer left
+    /// the flow's head at `head`: 0 for a flow nobody wrote.
+    pub fn written_to(&mut self, head: u64) {
+        self.before = Some(head).filter(|&head| head > 0);
+    }
+
     /// Opens grain `index` for writing in place: [`GrainWriter::begin`],
     /// with a guard that commits it.
     pub fn open(&mut self, index: u64) -> Result<Grain<'_, 'd, 'l>, WriteError> {
@@ -145,10 +155,30 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
     /// and a step's shorter write leaves zeros behind on every replica. The
     /// grain's size is the writer's, never the `grainSize` the slot's last
     /// writer left in its header. A grain held open before is abandoned.
+    ///
+    /// Before this writer's first commit, the grains between
+    /// [`GrainWriter::written_to`]'s head and `index` are committed as
+    /// INVALID, as far back as a reader reaches: libmxl flags skipped grains
+    /// only behind a whole grain of the same writer, and their slots hold
+    /// valid grains of the ring's turn before.
     pub fn begin(&mut self, index: u64) -> Result<(), WriteError> {
         if let Some(last) = self.last.filter(|&last| index <= last) {
             return Err(WriteError::Overlap { index, last });
         }
+        if let (None, Some(before)) = (self.last, self.before) {
+            for skipped in before
+                .saturating_add(1)
+                .max(index.saturating_sub(self.depth()))..index
+            {
+                self.open_slot(skipped)?;
+                self.finish(false)?;
+            }
+        }
+        self.open_slot(index)
+    }
+
+    /// Opens grain `index` and holds it open.
+    fn open_slot(&mut self, index: u64) -> Result<(), WriteError> {
         self.held = None;
         let mut info = mxlGrainInfo::default();
         let mut payload: *mut u8 = ptr::null_mut();
@@ -347,6 +377,9 @@ pub struct SampleWriter<'d, 'l> {
     /// The samples of each channel's ring.
     ring: u64,
     last: Option<u64>,
+    /// The exclusive end of what another writer left in the flow, until the
+    /// first commit: [`SampleWriter::written_to`].
+    before: Option<u64>,
 }
 
 // SAFETY: as for GrainWriter.
@@ -374,6 +407,7 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
             config,
             ring: u64::from(continuous(&config).bufferLength),
             last: None,
+            before: None,
         }
     }
 
@@ -399,8 +433,20 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
         self.depth()
     }
 
+    /// Tells a writer that has committed nothing that another writer left
+    /// the flow's head at `head`: 0 for a flow nobody wrote.
+    pub fn written_to(&mut self, head: u64) {
+        self.before = Some(head).filter(|&head| head > 0);
+    }
+
     /// Opens the samples `range`, at least one, ending within
     /// [`sample_count`]'s bound, for writing in place.
+    ///
+    /// Before this writer's first commit, the samples from
+    /// [`SampleWriter::written_to`]'s head to the range are written as zeros,
+    /// as far back as a reader reaches: libmxl clears a gap only between two
+    /// commits of one writer, and the ring holds samples of its turn before
+    /// there.
     pub fn open(&mut self, range: Range<u64>) -> Result<Samples<'_, 'd, 'l>, WriteError> {
         let Some(count) = sample_count(&range, self.ring) else {
             return Err(WriteError::BadRange {
@@ -419,9 +465,24 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
                 last,
             });
         }
+        if let Some(before) = self.before.filter(|&before| before < range.start) {
+            let from = before.max(range.start.saturating_sub(self.depth()));
+            self.open_ring(from..range.start, (range.start - from) as usize)?
+                .zero()?;
+        }
+        self.open_ring(range, count)
+    }
+
+    /// Opens the `count` samples `range`, which [`sample_count`] admitted.
+    fn open_ring(
+        &mut self,
+        range: Range<u64>,
+        count: usize,
+    ) -> Result<Samples<'_, 'd, 'l>, WriteError> {
         let mut slices = mxlMutableWrappedMultiBufferSlice::default();
         // SAFETY: the writer is live and `slices` is a valid out-pointer.
-        // `sample_count` admitted the range.
+        // `sample_count` admitted the range, or one that starts where this
+        // one ends.
         check("mxlFlowWriterOpenSamples", unsafe {
             self.domain
                 .libmxl
@@ -454,13 +515,7 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
     /// Writes `range` as zeros, the bytes libmxl's own gap fill writes: the
     /// replica cannot prove the block.
     pub fn write_zeros(&mut self, range: Range<u64>) -> Result<(), WriteError> {
-        let mut samples = self.open(range)?;
-        for channel in 0..samples.channels() {
-            let [a, b] = samples.channel(channel);
-            a.fill(0);
-            b.fill(0);
-        }
-        samples.commit()
+        self.open(range)?.zero()
     }
 }
 
@@ -491,6 +546,16 @@ impl Samples<'_, '_, '_> {
         }
     }
 
+    /// Commits the range as zeros.
+    fn zero(mut self) -> Result<(), WriteError> {
+        for channel in 0..self.channels() {
+            let [a, b] = self.channel(channel);
+            a.fill(0);
+            b.fill(0);
+        }
+        self.commit()
+    }
+
     pub fn commit(self) -> Result<(), WriteError> {
         let w = self.writer;
         // SAFETY: the writer is live and holds the range open.
@@ -500,6 +565,7 @@ impl Samples<'_, '_, '_> {
             rtsan::allow(|| unsafe { w.domain.libmxl.mxlFlowWriterCommitSamples(w.raw) }),
         )?;
         w.last = Some(self.end);
+        w.before = None;
         Ok(())
     }
 }

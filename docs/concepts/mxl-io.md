@@ -370,9 +370,22 @@ a committed index in place would escape a reader's index guard. The
 lane advances its start if needed and logs `output.taken_over` when it
 does. The first grain index must exceed the last committed grain index.
 The first sample block can start at the sample head, the exclusive end
-of the last write, or later. Only commits by another writer after this
-process's first commit trigger `foreign_writer`. The flow stays open
-when the other writer releases it.
+of the last write, or later.
+
+What lies between that head and the first tick written still holds the
+ring's turn before: old samples, and grains flagged valid under an old
+index. libmxl clears a gap only between two commits of one writer. So the
+first write fills it, as far back as a reader reaches: samples with zeros,
+grains flagged INVALID.
+
+```
+   other writer        filled       this process
+|-- its samples --|0 0 0 0 0 0 0|-- first tick --
+                  head          start
+```
+
+Only commits by another writer after this process's first commit trigger
+`foreign_writer`. The flow stays open when the other writer releases it.
 
 libmxl opens each flow's data file with `O_NOATIME` to test whether a
 process holds it. That open fails on another uid's file without

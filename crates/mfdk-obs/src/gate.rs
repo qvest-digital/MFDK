@@ -232,9 +232,32 @@ pub fn settled(
     Ok(())
 }
 
-/// The voter's `/replicas` page; `Ok(None)` when it gives no answer or
-/// is no voter.
-fn fetch(addr: &str, witness: bool) -> Result<Option<Page>, String> {
+/// Whether the engines may roll while none of them is up. One that gives
+/// no answer may be starting again in its pod, on a store that holds the
+/// state, which the roll would delete: it counts as down for good only
+/// once it is in `gone`, silent at every poll for half the limit. One that
+/// answers as no voter holds nothing the set needs.
+pub fn stateless(
+    a: &Args,
+    engines: &[Option<Page>],
+    silent: &[bool],
+    gone: &[bool],
+) -> Result<(), String> {
+    if !a.engines_roll || engines.iter().any(Option::is_some) {
+        return Ok(());
+    }
+    let mut waits = (a.engines.iter().zip(silent).zip(gone)).filter(|((_, s), g)| **s && !**g);
+    match waits.next() {
+        None => Ok(()),
+        Some(((addr, _), _)) => Err(format!(
+            "no engine is up, and {addr} may be starting again on the set's state"
+        )),
+    }
+}
+
+/// The voter's `/replicas` page: `None` when it gives no answer,
+/// `Some(None)` when it is no voter.
+fn fetch(addr: &str, witness: bool) -> Result<Option<Option<Page>>, String> {
     let get = || -> Option<String> {
         let to = addr.to_socket_addrs().ok()?.next()?;
         let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(1)).ok()?;
@@ -252,29 +275,47 @@ fn fetch(addr: &str, witness: bool) -> Result<Option<Page>, String> {
         return Ok(None);
     };
     let page: Value = serde_json::from_str(&body).map_err(|e| format!("{addr}: {e}"))?;
-    Page::read(&page, witness).map_err(|e| format!("{addr}: /replicas: {e}"))
+    let page = Page::read(&page, witness).map_err(|e| format!("{addr}: /replicas: {e}"))?;
+    Ok(Some(page))
 }
 
-/// One poll of every voter, `every` after the last; `since` holds when
-/// each engine answered ready at every poll from.
-fn poll(a: &Args, every: Duration, since: &mut [Option<Instant>]) -> Result<(), String> {
-    let engines = a
+/// When an engine's answers have been the same from, at every poll.
+#[derive(Clone, Copy, Default)]
+struct Since {
+    ready: Option<Instant>,
+    silent: Option<Instant>,
+}
+
+/// One poll of every voter, `every` after the last; an engine silent for
+/// `gone` is down for good.
+fn poll(a: &Args, every: Duration, gone: Duration, since: &mut [Since]) -> Result<(), String> {
+    let answers = a
         .engines
         .iter()
         .map(|addr| fetch(addr, false))
         .collect::<Result<Vec<_>, _>>()?;
     let witness = a.witness.as_deref().map(|w| fetch(w, true)).transpose()?;
-    let witness = witness.flatten();
+    let witness = witness.flatten().flatten();
     let now = Instant::now();
+    let silent: Vec<bool> = answers.iter().map(Option::is_none).collect();
+    let gone: Vec<bool> = (silent.iter().zip(since.iter_mut()))
+        .map(|(silent, s)| {
+            s.silent = silent.then(|| s.silent.unwrap_or(now));
+            s.silent.is_some_and(|s| now - s >= gone)
+        })
+        .collect();
+    let engines: Vec<_> = answers.into_iter().map(Option::flatten).collect();
     // Ready for `--min-ready` and one poll more: the readiness probe, every
     // 1 s with a 1 s timeout, marks a ready process Ready within a poll.
     let available: Vec<bool> = (engines.iter().zip(since.iter_mut()))
         .map(|(p, s)| {
-            *s = p.as_ref().filter(|p| p.ready).map(|_| s.unwrap_or(now));
-            s.is_some_and(|s| now - s >= a.min_ready + every)
+            let ready = p.as_ref().is_some_and(|p| p.ready);
+            s.ready = ready.then(|| s.ready.unwrap_or(now));
+            s.ready.is_some_and(|s| now - s >= a.min_ready + every)
         })
         .collect();
     decide(a, &engines, witness.as_ref())?;
+    stateless(a, &engines, &silent, &gone)?;
     settled(a, &engines, &available, witness.as_ref())
 }
 
@@ -282,9 +323,9 @@ fn poll(a: &Args, every: Duration, since: &mut [Option<Instant>]) -> Result<(), 
 /// `Ok` to roll, else the last reason it may not.
 pub fn wait(a: &Args, every: Duration, limit: Duration) -> Result<(), String> {
     let end = Instant::now() + limit;
-    let mut since = vec![None; a.engines.len()];
+    let mut since = vec![Since::default(); a.engines.len()];
     loop {
-        let why = match poll(a, every, &mut since) {
+        let why = match poll(a, every, limit / 2, &mut since) {
             Ok(()) => return Ok(()),
             Err(why) => why,
         };
@@ -629,6 +670,43 @@ mod tests {
         let started = Instant::now();
         assert_eq!(wait(&a, ms(20), ms(3000)), Ok(()));
         assert!(started.elapsed() >= ms(1020), "{:?}", started.elapsed());
+    }
+
+    // Engines that all give no answer may be starting again in their pods,
+    // on the stores that hold the state: the roll that would delete them
+    // waits until they were silent for half the limit. One that answers as
+    // no voter, or whose set does not roll, holds nothing up.
+    #[test]
+    fn engines_silent_for_a_moment_are_not_down_for_good() {
+        let a = w2("engines");
+        let none = [None, None];
+        let err = stateless(&a, &none, &[true; 2], &[true, false]).unwrap_err();
+        assert!(err.contains("b:1"), "{err}");
+        assert_eq!(stateless(&a, &none, &[true; 2], &[true; 2]), Ok(()));
+        assert_eq!(stateless(&a, &none, &[false; 2], &[false; 2]), Ok(()));
+        let witness = w2("witness");
+        assert_eq!(stateless(&witness, &none, &[true; 2], &[false; 2]), Ok(()));
+        // An answer, here of no voter, ends the silence: the next one is new.
+        use crate::ops::{Response, bind, serve};
+        let page = json!({"ready": false, "voters": []});
+        let routes = move |path: &str| (path == "/replicas").then(|| Response::json(200, &page));
+        let addr = serve(
+            bind(Some("127.0.0.1:0")).unwrap(),
+            std::sync::Arc::new(routes),
+        )
+        .unwrap();
+        let back = Args::parse(&["--rolling=engines".into(), format!("--engines={addr}")]).unwrap();
+        let mut since = [Since {
+            silent: Some(Instant::now()),
+            ..Since::default()
+        }];
+        assert_eq!(poll(&back, POLL, T_HOOK, &mut since), Ok(()));
+        assert!(since[0].silent.is_none());
+        let ms = Duration::from_millis;
+        let down = Args::parse(&["--rolling=engines", "--engines=127.0.0.1:1,127.0.0.1:1"]);
+        let started = Instant::now();
+        assert_eq!(wait(&down.unwrap(), ms(20), ms(1000)), Ok(()));
+        assert!(started.elapsed() >= ms(500), "{:?}", started.elapsed());
     }
 
     // The gate reads live pages: it waits for a cut to heal, and refuses

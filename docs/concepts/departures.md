@@ -36,9 +36,14 @@ skipped from there.
 
 ## Classes
 
-The API read that classifies a departure has 500 ms
-(`CLASSIFY_BUDGET`). All departing, from the contact reports, overrides
-any answer but a stop or a roll; without an answer by then the class is
+The API read that classifies a departure has 500 ms (`CLASSIFY_BUDGET`).
+The StatefulSet controller deletes the first pod of a roll before it
+writes the update revision to the status, so while
+`status.observedGeneration` is below `metadata.generation` the voter
+reads again every 50 ms, unless it stops: a status taken early would
+make the roll an eviction, which has no gate. All departing, from the
+contact reports, overrides any answer but a stop or a roll; without an
+answer by then the class is
 all departing or `Unknown`. A StatefulSet the API no longer has was
 deleted, a stop, also where its pods were orphaned to run on: one of
 them evicted then leaves without handing over. An `Unknown` departure looks again at each step until
@@ -80,7 +85,8 @@ each request `Contact::grant` passes:
 
 ```text
 ungated request ----------------------------------------> Departure
-gated request --(none outstanding; a roll or unknown:
+gated request --(none outstanding, for a resync no
+                 gated one; a roll or unknown:
                  every voter of the newest configuration
                  in contact; a resync: the voters heard
                  without it a majority of every set, a
@@ -90,7 +96,8 @@ gated request --(none outstanding; a roll or unknown:
                  its key alone)-------------------------> one Departure:
                                                           witness first,
                                                           then lowest id
-the leader's own, while another voter asks -------------> waits
+the leader's own, gated or not, while another voter
+asks or its Departure is outstanding -------------------> waits
 a resync while a voter departs for another cause -------> not asking
 the last engine of sound state beside a diverged one ---> not asking
 ```
@@ -105,12 +112,28 @@ decision. The same holds for an engine whose reports could not show the
 command, as where its log fell behind and brings the command and the
 decision at once.
 
-A gated `Departure` is outstanding while the configuration still names
+A `Departure` is outstanding while the configuration still names
 its voter and the leader's log holds it, the leader stamped it in this
 term, or the voter reports it committed. A rolled voter leaves the
 configuration only once its replacement is swapped in, so the next roll
 waits for the replacement, unless the voter itself
-[starts again on its store](#a-start-on-the-store-it-departed-with).
+[starts again on its store](#a-start-on-the-store-it-departed-with). It
+waits for an evicted voter's replacement in the same way: at 2 + W the
+witness's StatefulSet and the engines' each roll on their own, and the
+evicted engine is in contact until it left.
+
+An evicted leader without a successor waits too, for the replacement of
+a voter whose `Departure` is outstanding: at 2 + W the two engines would
+otherwise take the state with them. It waits up to the end of its drain,
+66 s.
+
+An eviction takes no gate, so the gate does not keep a voter from
+leaving while a rolled one is away. For an eviction through the API the
+PodDisruptionBudget does: it covers engines and witness together, counts
+no pod being deleted as healthy, and admits an eviction only while a
+majority stays. It does not cover a pod deleted directly, a node
+shutdown or an eviction by the kubelet, and the disruption controller
+learns of a delete a moment after it.
 
 Phase 1 of a Parallel StatefulSet roll deletes every old-revision pod
 that is not available; the gate keeps those deletes from taking two

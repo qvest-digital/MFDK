@@ -283,7 +283,10 @@ impl Set {
             Some(match name {
                 "MFDK_CLUSTER_ID" => self.cluster.into(),
                 "MFDK_STORE" => self.path(&k.to_string()).display().to_string(),
-                "MFDK_PEER_LISTEN" => more(name).unwrap_or_else(|| log.clone()),
+                // Every address, as the chart's pods listen on.
+                "MFDK_PEER_LISTEN" => {
+                    more(name).unwrap_or_else(|| log.replace("127.0.0.1", "0.0.0.0"))
+                }
                 "MFDK_CONTACT_LISTEN" => contact.clone(),
                 "MFDK_PEERS" => peers.clone(),
                 "MFDK_PEER_CA" => self.path("peer-ca").display().to_string(),

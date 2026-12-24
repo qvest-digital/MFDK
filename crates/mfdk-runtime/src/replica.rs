@@ -40,7 +40,8 @@
 //!                      other voter, comma separated: an engine by its
 //!                      ordinal, the witness as `w`
 //! MFDK_PEER_CA         directory of the instance CA: ca.crt and ca.key
-//! MFDK_PEER_HOST       this voter's host name, which its leaf names
+//! MFDK_PEER_HOST       this voter's host name, which its leaf names and its
+//!                      peers dial its log at
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -745,10 +746,15 @@ impl Replica {
         };
         let (log_listener, contact_listener) =
             (bind("MFDK_PEER_LISTEN")?, bind("MFDK_CONTACT_LISTEN")?);
-        let own_log = log_listener
+        // The set's peers dial it, and the listener may bind every address.
+        let port = log_listener
             .local_addr()
             .map_err(|e| Exit::error(e.to_string()))?
-            .to_string();
+            .port();
+        let own_log = match host.contains(':') {
+            true => format!("[{host}]:{port}"),
+            false => format!("{host}:{port}"),
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("replica")

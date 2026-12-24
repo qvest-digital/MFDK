@@ -1398,6 +1398,20 @@ impl Writing<'_, '_> {
         }
     }
 
+    /// Before the first own commit, tells the writer where the flow's head
+    /// stands, so what lies between it and the first tick written does not
+    /// read as content. The writer before may still commit up to then.
+    fn follow_head(&mut self) {
+        if self.done.is_none()
+            && let Ok(head) = self.own.head()
+        {
+            match &mut self.writer {
+                Writer::Grains(w) => w.written_to(head),
+                Writer::Samples(w) => w.written_to(head),
+            }
+        }
+    }
+
     /// Whether nothing of tick `k` is written: another writer took the
     /// flow, or the output is disabled.
     fn silent(&self, k: u64) -> bool {
@@ -1424,6 +1438,9 @@ impl Writing<'_, '_> {
     /// scratch when the flow cannot take it.
     fn grain(&mut self, k: u64, staged: bool) -> &mut [u8] {
         let silent = self.silent(k);
+        if !silent {
+            self.follow_head();
+        }
         let n = self.opened.len() as u64;
         self.opened[(k % n) as usize] = k;
         let Writer::Grains(w) = &mut self.writer else {
@@ -1478,6 +1495,7 @@ impl Writing<'_, '_> {
         if self.silent(k) {
             return Ok(());
         }
+        self.follow_head();
         self.arm(k, &range);
         let n = self.opened.len() as u64;
         let opened = self.opened[(k % n) as usize] == k;
@@ -1505,6 +1523,7 @@ impl Writing<'_, '_> {
         if self.silent(k) {
             return Ok(());
         }
+        self.follow_head();
         self.arm(k, &range);
         let mut valid = false;
         let result = match (&mut self.writer, fill) {

@@ -541,11 +541,13 @@ fn an_eviction_during_a_roll_keeps_the_node(reg: &Reg, name: &str) {
     });
     // An engine started again is back before the case goes on.
     run.join_and_commit_alike(&[], 0);
-    for (k, class) in [(0, "roll, gated"), (1, "eviction")] {
+    // The evicted engine leads and waits for engine 0's replacement, which
+    // never comes here, up to the end of its drain, 66 s.
+    for (k, class, ends) in [(0, "roll, gated", 25), (1, "eviction", 90)] {
         sigterm(&run.engines.0[k].0);
         let said = &run.engines.0[k].1;
         wait_for(said, &format!("mfdk: departing: {class}"));
-        run.ended(k, Duration::from_secs(25));
+        run.ended(k, Duration::from_secs(ends));
         present(reg, &id, k as u32);
     }
     reg.none_deleted();
