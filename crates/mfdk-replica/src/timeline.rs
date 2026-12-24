@@ -1749,10 +1749,13 @@ impl Commands {
 
     /// Brings the keyless records in line with a state just loaded: each
     /// command pending there has one that says so, and one that ended
-    /// unseen, its record still waiting, has none.
+    /// unseen, its record still waiting, has none. Nor has one a pending
+    /// cancel names that the state does not hold as gone: this replica may
+    /// have cancelled it in time, but the state loaded applied it.
     fn reload_records(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         let slots: BTreeMap<_, _> = pending.iter().map(|(s, e)| (e.id, s)).collect();
+        let targets: BTreeSet<_> = pending.values().filter_map(Envelope::cancels).collect();
         let mut records = std::mem::take(&mut self.records);
         records.retain(|id, r| {
             if let Some(slot) = slots.get(id) {
@@ -1760,7 +1763,7 @@ impl Commands {
                 r.apply_at = slot.0;
                 r.restamps = self.restamps(slot).into();
                 r.fate = None;
-            } else if r.fate.is_none() {
+            } else if r.fate.is_none() || targets.contains(id) && !self.gone.contains(id) {
                 self.record_bytes -= r.bytes();
                 return false;
             }
@@ -2638,6 +2641,31 @@ pub(crate) mod tests {
             c.apply(at(4), Some(&stands(3))).unwrap();
             assert!(c.diverged());
         }
+    }
+
+    // The joiner's cancel came in time and the donor's late. The joiner takes
+    // the donor's state, which applied the target, so its own record of the
+    // target as cancelled holds no longer.
+    #[test]
+    fn a_cancel_that_stands_diverges_an_engine_that_had_cancelled_the_target_itself() {
+        let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        let cancel = cancel_of_one(2, 3 * S);
+        let (mut donor, mut joined) = (enabled(), enabled());
+        for c in [&mut donor, &mut joined] {
+            c.apply(at(2), Some(&target)).unwrap();
+        }
+        donor.advance(6 * S, |_| false, |_| vec![1]);
+        for c in [&mut donor, &mut joined] {
+            c.apply(at(3), Some(&cancel)).unwrap();
+        }
+        joined.advance(6 * S, |_| false, |_| vec![]);
+        joined.install(&donor.encode(), Some(at(3))).unwrap();
+        for c in [&mut donor, &mut joined] {
+            c.apply(at(4), Some(&stands(3))).unwrap();
+            assert!(c.diverged());
+        }
+        let bytes: u64 = joined.records.values().map(CommandRecord::bytes).sum();
+        assert_eq!(joined.record_bytes, bytes);
     }
 
     // A snapshot holds a command its replica held back past its apply point.
