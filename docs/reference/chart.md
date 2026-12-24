@@ -369,23 +369,30 @@ through the peer Service and refuses while
 - taking a rolling voter that is up leaves no majority of the voters up;
 - the rolling engines that are up but not yet available leave no
   majority of the voters up, taken all at once and with the witness
-  when it rolls too.
+  when it rolls too;
+- the engines roll, none of them is up, and one has given no answer for
+  less than 60 s.
 
 The voters are as many as their addresses, or as an answering voter's
 configuration names where that is more. An engine is up when it answers
 as a voter of its own configuration, the witness when it also is ready
 and not measuring. A voter that is not up, such as one that gives no
 answer or a learner still joining, counts as down, and taking it costs
-nothing, so a Job that reaches none passes. An engine is available once
-it has answered ready at every poll for `--min-ready`, the engines'
-`minReadySeconds` of 10, and one poll more: a Parallel roll deletes
-every engine that is not available at once, and the witness, one
+nothing while a majority stays up. With no engine up, one that gives no
+answer may be starting again in its pod, on a store that holds the set's
+state, which the roll would delete. The Job therefore passes only once
+it got no answer from it at every poll for 60 s. A set whose engines
+keep crashing and starting again sooner than that upgrades with
+`mfdk.rollGate.skipOnce`, which can lose the state. An engine is
+available once it has answered ready at every poll for `--min-ready`,
+the engines' `minReadySeconds` of 10, and one poll more: a Parallel roll
+deletes every engine that is not available at once, and the witness, one
 replica with no `minReadySeconds`, rolls at once too. The Job sees an
 engine ready only from its own first poll, so every upgrade that rolls
 engines waits at least `minReadySeconds` and one poll, 12 s, a settled
 set included; one begun right after an install or a whole-set restart
-waits until the engines are available. Its arguments are
-`--name=value` tokens only, and a binary skips a name it does not know.
+waits until the engines are available. Its arguments are `--name=value`
+tokens only, and a binary skips a name it does not know.
 
 ## Share a flow between two functions
 
