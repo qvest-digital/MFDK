@@ -273,7 +273,6 @@ fn an_engine_on_air_that_loses_its_clock_leaves_the_output_to_another() {
             let mut case = case(4, None, 3, |input, _, _| {
                 input.missed = vec![(0, 43), (1, 40), (2, 44)];
             });
-            case.verify_clocks = true;
             case.run_ms = 6_500;
             case.elect = Some(Elect {
                 at_ms: 600,

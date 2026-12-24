@@ -361,7 +361,7 @@ pub struct Case {
     /// The last voter is a witness: it votes and reports, and decides no
     /// tick.
     pub witness: bool,
-    /// Each voter's clock offset, in ns; drawn within g of each other when
+    /// Each voter's clock offset, in ns; drawn within g of one voter's when
     /// empty.
     pub offsets: Vec<i64>,
     pub stalls: Vec<Stall>,
@@ -2303,8 +2303,9 @@ fn config_of(voters: &[usize]) -> Config {
     config
 }
 
-/// Voter `v` of `role`, its clock offset drawn within g/2 unless the case
-/// gives it.
+/// Voter `v` of `role`, its clock offset, unless the case gives it, 0 for
+/// one voter and for the others drawn within g less 1 ms, for the delay, of
+/// that one: each verifies its clock with it, and two can be nearly 2g apart.
 fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
     let mut contact = Contact::new(v as NodeId + 1, role, case.timing);
     if role == Role::Engine {
@@ -2312,11 +2313,11 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         contact.set_stateless(case.class3.is_none());
     }
     let g = case.timing.g;
-    let offset = case
-        .offsets
-        .get(v)
-        .copied()
-        .unwrap_or_else(|| rng.range(0, g) as i64 - g as i64 / 2);
+    let offset = case.offsets.get(v).copied().unwrap_or_else(|| {
+        let drawn = rng.range(0, 2 * (g - MS)) as i64 - (g - MS) as i64;
+        let middle = v == case.seed as usize % case.voters;
+        if middle { 0 } else { drawn }
+    });
     let local = ORIGIN.checked_add_signed(offset).unwrap();
     let mut voter = Voter {
         contact,
