@@ -81,8 +81,15 @@ pub struct Computed {
     /// The compute allowance K, in ns.
     pub k: u64,
     /// A digest of the inputs whose read failed or that repeat a grain, and
-    /// of the entries applied without their build; 0 when none.
+    /// of the entries applied without their build; 0 when none. With the
+    /// commands `reduce` faulted on, as [`Commands::digest`] adds them.
+    ///
+    /// [`Commands::digest`]: crate::timeline::Commands::digest
     pub digest: u64,
+    /// What the tick was read with ([`Commands::read_at`]).
+    ///
+    /// [`Commands::read_at`]: crate::timeline::Commands::read_at
+    pub read: u64,
     /// False for a `Suspect` result or an output missing its writer,
     /// pipeline, encoder or model: such a tick never commits through,
     /// since equal digests of nothing prove nothing.
@@ -198,12 +205,15 @@ pub fn hold_cap(timing: &Timing, due: u64, k: u64) -> u64 {
     due + k + timing.d + timing.w + 2 * timing.g
 }
 
-/// What degrades `c` at `now`: 0 when nothing does.
+/// What degrades `c` at `now`, with what the tick was read with and this
+/// voter's key: 0 when nothing does.
 fn degraded(contact: &Contact, c: &Computed, now: u64) -> u64 {
-    match (c.digest, contact.unresolved_digest(c.tick.start, now)) {
-        (d, 0) => d,
-        (0, u) => u,
-        (d, u) => crate::contact::mix(d, u),
+    match c.digest == 0 && !contact.in_doubt(c.tick.start, now) {
+        true => 0,
+        false => contact.keyed(crate::contact::mix(
+            crate::contact::mix(0, c.digest),
+            c.read,
+        )),
     }
 }
 
@@ -272,8 +282,7 @@ pub fn for_key_alone(contact: &Contact, c: &Computed, branch: Branch, now: u64) 
                     && c.clock_verified
                     && !c.halted
                     && c.may_commit_through
-                    && c.digest == 0
-                    && contact.unresolved_digest(t.start, now) == 0
+                    && degraded(contact, c, now) == 0
                     && now < t.due + c.k + contact.timing(t.start).d
                     && contact.majority_contact(now)
             }
@@ -474,6 +483,7 @@ mod tests {
             tick: TICK,
             k: 0,
             digest,
+            read: 0,
             may_commit_through: true,
             rank: 1,
             halted: false,
@@ -760,7 +770,7 @@ mod tests {
         ] {
             let mut cs = in_contact();
             hold_ahead(&mut cs[0], &c, now);
-            assert_eq!(cs[0].held(&TICK), held.then_some(c.digest), "{c:?}");
+            assert_eq!(cs[0].held(&TICK).is_some(), held, "{c:?}");
         }
         let mut cs = in_contact();
         cs[0].withdraw(0);
@@ -1852,7 +1862,8 @@ mod tests {
             payload: EntryPayload::Normal(decide.encode().unwrap()),
         };
         cs[0].follow(Change::Committed(&raft), TICK.due);
-        assert_eq!(cs[0].unresolved_digest(TICK.start, TICK.due), 0);
+        let next = TICK.due + cs[0].timing(TICK.start).guard() + 1;
+        assert!(!cs[0].in_doubt(next, TICK.due));
         for c in &mut cs[1..] {
             assert_eq!(step(c, &computed(0), TICK.due), Some(Decision::Committed));
         }

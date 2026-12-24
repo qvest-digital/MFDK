@@ -2740,9 +2740,9 @@ impl Decider {
     /// Steps the oldest tick handed over, if any, and answers it once it
     /// is decided; whether it answered or dropped it.
     fn step(&mut self, math: &impl IndexMath) -> bool {
-        let open = self.open.front().copied();
+        let mut open = self.open.front().copied();
         let mut later = Vec::new();
-        let (fault, halted, diverged, applied) = {
+        let (fault, halted, diverged, applied, read) = {
             let mut c = self.commands.get();
             // The tick was processed before the fence asked; one halted
             // was not, and its fault keeps the state from before it. A
@@ -2760,11 +2760,18 @@ impl Decider {
                     *now = self.hashed[o] && self.senders.get(o).is_none_or(on);
                 }
             }
+            if let Some((held, _)) = &mut open {
+                held.digest = c.digest(held.times.start, held.digest);
+            }
             // The later ticks are only read here: each is processed at its
             // own turn.
-            let after = self.open.iter().skip(1);
-            later.extend(after.map(|&(h, skipped)| (h, skipped || c.halts(h.times.start))));
-            (c.fault(), halted, c.diverged(), c.applied())
+            later.extend(self.open.iter().skip(1).map(|&(mut h, skipped)| {
+                h.digest = c.digest(h.times.start, h.digest);
+                let start = h.times.start;
+                (h, (skipped || c.halts(start), c.read_at(start)))
+            }));
+            let read = open.map_or(0, |(h, _)| c.read_at(h.times.start));
+            (c.fault(), halted, c.diverged(), c.applied(), read)
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
@@ -2835,7 +2842,7 @@ impl Decider {
             {
                 contact.set_shadow(true);
             }
-            let computed = |contact: &Contact, held: &Held, halted, output: usize| {
+            let computed = |contact: &Contact, held: &Held, (halted, read), output: usize| {
                 let t = held.times;
                 let switch = splices[output].switch_at(held.tick);
                 Computed {
@@ -2848,6 +2855,7 @@ impl Decider {
                     },
                     k: held.allowance,
                     digest: held.digest,
+                    read,
                     may_commit_through: held.may_commit_through,
                     rank: contact.rank(t.start),
                     halted,
@@ -2863,7 +2871,7 @@ impl Decider {
                 }
             };
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
-                let computed = computed(contact, &held, halted, output);
+                let computed = computed(contact, &held, (halted, read), output);
                 alone &= !contact.named_at(&computed.tick)
                     && contact.held(&computed.tick).is_none_or(|d| d == 0);
                 let decision = withhold::step(contact, &computed, now);
@@ -2882,9 +2890,9 @@ impl Decider {
             // While this tick waits, the later ones report what they are
             // held with, so each has the others' statuses by its turn.
             if decided.contains(&None) {
-                for (tick, halted) in &later {
+                for (tick, seen) in &later {
                     for output in 0..decided.len() {
-                        let c = computed(contact, tick, *halted, output);
+                        let c = computed(contact, tick, *seen, output);
                         withhold::hold_ahead(contact, &c, now);
                     }
                 }

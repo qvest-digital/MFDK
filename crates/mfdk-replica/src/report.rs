@@ -82,8 +82,9 @@ pub struct Report {
     /// The lowest apply point of an entry that did not fit in `listed`.
     pub unlisted_min: Option<u64>,
     /// The last entry up to which the sender cannot list every one above
-    /// the addressee's commit index: a snapshot stands for them, or it
-    /// stopped keeping them. The addressee withholds until its log holds
+    /// the addressee's commit index: a snapshot stands for them, it stopped
+    /// keeping them, or a decision that takes a command back has no apply
+    /// point to list. The addressee withholds until its log holds
     /// this entry.
     pub unlisted_through: Option<LogId<NodeId>>,
     /// The highest stamping floor P the sender has seen, in ns.

@@ -148,6 +148,8 @@ pub enum Part {
     Control,
     /// Hands no commit to the contact core.
     Commit,
+    /// Reads no tick.
+    Read,
     /// All of the above, and decides no tick.
     Process,
 }
@@ -188,6 +190,8 @@ pub struct Install {
     pub voter: usize,
     pub at_ms: u64,
     pub len: u64,
+    /// The engine whose snapshot it takes, the leader's without.
+    pub donor: Option<usize>,
 }
 
 /// The component is class 3, and how the installing voter's join runs.
@@ -327,6 +331,14 @@ pub struct Resize {
     pub to: usize,
 }
 
+/// An input flow the leader observes at this true time, applying at
+/// `apply_ms`, both in ms after the start.
+#[derive(Clone, Copy, Debug)]
+pub struct Flow {
+    pub at_ms: u64,
+    pub apply_ms: u64,
+}
+
 /// A cancel of the command of explicit stamp `of`, stamped at this true
 /// time, applying at `apply_ms`, both in ms after the start.
 #[derive(Clone, Copy, Debug)]
@@ -387,6 +399,17 @@ pub struct Case {
     /// Its real write path stamps these, E, lead and slack included.
     pub presses: Vec<u64>,
     pub cancels: Vec<Cancel>,
+    /// Flows of one input. A tick's content then holds the flow in force
+    /// where it was read.
+    pub flows: Vec<Flow>,
+    /// A tick's content holds the margin M in force where it was read, as
+    /// that of an input whose history the need of M decides on.
+    pub margin_shows: bool,
+    /// The function faults at this voter on the first explicit stamp.
+    pub faults: Option<usize>,
+    /// The entry of an explicit stamp holds a second command, which applies
+    /// at this time, in ms after the start.
+    pub second_ms: Option<u64>,
     /// Every command asks to be refused when late: a decision voids it
     /// where it would restamp it.
     pub refuse_late: bool,
@@ -444,6 +467,10 @@ impl Case {
             stamps: vec![],
             presses: vec![],
             cancels: vec![],
+            flows: vec![],
+            margin_shows: false,
+            faults: None,
+            second_ms: None,
             refuse_late: false,
             resync_ms: None,
             hidden_ms: 0,
@@ -762,6 +789,7 @@ struct Sim<'a> {
     /// A baseline is named from now on.
     named: bool,
     cancels: Vec<Cancel>,
+    flows: Vec<Flow>,
     /// The commands stamped so far, which number their ids.
     commands: u64,
     /// The id of each press the leader accepted, and the tick it applied
@@ -826,7 +854,7 @@ impl Sim<'_> {
         if self.t < ORIGIN + i.at_ms * MS {
             return;
         }
-        if self.install_into(i.voter, i.len) {
+        if self.install_into(i.voter, i.len, i.donor) {
             self.install = None;
             self.installed = Some(i.voter);
         }
@@ -836,13 +864,14 @@ impl Sim<'_> {
     /// where that is a witness or `v` itself, and decides no tick for `len`
     /// ns. A tick it read before keeps the content read. As the log does, it
     /// takes no snapshot older than what it committed: false then.
-    fn install_into(&mut self, v: usize, len: u64) -> bool {
+    fn install_into(&mut self, v: usize, len: u64, donor: Option<usize>) -> bool {
         let donates = |&u: &usize| {
             let d = &self.voters[u];
             let diverged = d.contact.diverged() || d.commands.diverged();
             u != v && !d.gone && d.contact.role() == Role::Engine && !diverged
         };
-        let mut donors = std::iter::once(self.leader).chain(self.config.iter().copied());
+        let first = donor.unwrap_or(self.leader);
+        let mut donors = std::iter::once(first).chain(self.config.iter().copied());
         // Amid a roll a voter joins on the leader's snapshot alone, which a
         // diverged leader sends as well.
         let donor = match self.case.roll {
@@ -1195,6 +1224,23 @@ impl Sim<'_> {
         }
     }
 
+    /// Observes a flow of the input for `apply_ms`.
+    fn flow(&mut self, apply_ms: u64) {
+        let apply_ns = self.case.grid(ORIGIN + apply_ms * MS, 0);
+        let floor_ns = self.raise_floor();
+        self.append(Some(Logged {
+            e_ns: self.e_ns(),
+            floor_ns,
+            body: Body::InputFlow {
+                input: 0,
+                digest: apply_ns,
+                definition: None,
+                apply_ns,
+            },
+        }));
+        self.replicate();
+    }
+
     /// The leader accepts the press whose time came and takes a turn, as
     /// the runtime's leader does once a command arrives.
     fn press(&mut self) {
@@ -1222,6 +1268,26 @@ impl Sim<'_> {
         self.replicate();
     }
 
+    /// The leader's verdicts on the command the function faulted on.
+    fn faults(&mut self) {
+        let case = self.case;
+        let v = &mut self.voters[self.leader];
+        let now = v.local(self.t);
+        let log: Vec<(u64, Logged)> = (v.log.iter())
+            .filter_map(|(&i, e)| Some((i, e.logged.clone()?)))
+            .collect();
+        let capped = |c: &Contact, a: u64| {
+            now >= withhold::hold_cap(&c.timing(a), a + case.tau() + c.timing(a).m, 0)
+        };
+        let (entries, _) =
+            (self.core).faults(&Harness, &mut v.contact, &log, capped, self.term, now);
+        for e in entries {
+            self.append(Some(e));
+            self.replicate();
+            self.out.decisions += 1;
+        }
+    }
+
     /// Stamps a command, or a cancel of `cancels`, to apply at `apply`, or
     /// at the floor or up to the case's extra ticks past it.
     fn stamp(
@@ -1246,10 +1312,15 @@ impl Sim<'_> {
             late_by: 0,
             term: self.term,
         };
+        let mut commands = vec![(envelope, stamp)];
+        if let (Some(ms), Some(_), None) = (self.case.second_ms, apply, cancels) {
+            let apply_at = self.case.grid(ORIGIN + ms * MS, 0);
+            commands.push((self.envelope(None), Stamp { apply_at, ..stamp }));
+        }
         let log_id = self.append(Some(Logged {
             e_ns: self.e_ns(),
             floor_ns,
-            body: Body::Commands(vec![(envelope, stamp)]),
+            body: Body::Commands(commands),
         }));
         self.out.entries += 1;
         self.replicate();
@@ -1318,9 +1389,13 @@ impl Sim<'_> {
     /// Voter `v` reads each tick once its clock is within the apply guard
     /// of the tick's start.
     fn read(&mut self, v: usize) {
-        if self.stalled(v, Part::Process).is_some() {
+        let stalled = |part| self.stalled(v, part).is_some();
+        if stalled(Part::Process) || stalled(Part::Read) {
             return;
         }
+        let case = self.case;
+        let faulty = (case.faults == Some(v)).then(|| self.explicit.first().map(|e| e.1));
+        let faulty = faulty.flatten();
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
         loop {
@@ -1334,7 +1409,8 @@ impl Sim<'_> {
                 start,
                 |index| entries.holds_back(index),
                 |due| {
-                    for (_, e) in due {
+                    let fault = due.iter().position(|(_, e)| Some(e.id) == faulty);
+                    for (_, e) in &due[..fault.unwrap_or(due.len())] {
                         *state = mix(*state, u128::from_le_bytes(e.id.0) as u64);
                         if let Some((_, at)) = presses.iter_mut().find(|p| p.0 == e.id) {
                             at.get_or_insert(voter.next_read);
@@ -1342,11 +1418,22 @@ impl Sim<'_> {
                     }
                     Reduced {
                         state: (!due.is_empty()).then(|| state.to_le_bytes().to_vec()),
+                        fault,
                         ..Reduced::default()
                     }
                 },
             );
-            voter.reads.entry(voter.next_read).or_insert(voter.state);
+            let m = voter.contact.timing(start).m;
+            voter.commands.read(start, m);
+            let observed = voter.commands.observed();
+            let mut read = voter.state;
+            if !case.flows.is_empty() {
+                read = mix(read, observed.flow_at(0, start).map_or(0, |f| f.digest));
+            }
+            if case.margin_shows {
+                read = mix(read, observed.timing_at(start).map_or(0, |t| t.m));
+            }
+            voter.reads.entry(voter.next_read).or_insert(read);
             voter.next_read += 1;
         }
     }
@@ -1363,7 +1450,7 @@ impl Sim<'_> {
         }
         let since = self.t - self.voters[v].diverged_at.unwrap();
         if self.case.resync_ms.is_some_and(|ms| since >= ms * MS) {
-            self.install_into(v, 40 * MS);
+            self.install_into(v, 40 * MS, None);
         }
     }
 
@@ -1773,7 +1860,7 @@ impl Sim<'_> {
             for &u in &self.config {
                 self.voters[u].contact.set_config(config.clone(), &[]);
             }
-            self.install_into(v, 50 * MS);
+            self.install_into(v, 50 * MS, None);
         }
     }
 
@@ -1834,7 +1921,14 @@ impl Sim<'_> {
             let of = self.explicit[c.of].1;
             self.stamp(Some(ORIGIN + c.apply_ms * MS), Some(of));
         }
+        if let Some(i) = self.flows.iter().position(|f| start >= f.at_ms * MS) {
+            let f = self.flows.remove(i);
+            self.flow(f.apply_ms);
+        }
         if self.t.is_multiple_of(MS) {
+            if case.faults.is_some() {
+                self.faults();
+            }
             self.decide();
             if case.roll.is_none() {
                 self.name();
@@ -1931,6 +2025,7 @@ impl Sim<'_> {
                 return;
             };
             voter.contact.set_processed(Some(end), None);
+            voter.contact.set_fault(voter.commands.fault());
             let state = match start < ORIGIN + case.hidden_ms * MS {
                 true => 0,
                 false => state,
@@ -1953,6 +2048,7 @@ impl Sim<'_> {
                 None => state,
             };
             let digest = case.digest(v, i, &mut voter.grain);
+            let digest = voter.commands.digest(start, digest);
             if case.outage.is_some() {
                 content = mix(content, voter.grain.map_or(0, |g| g + 1));
             }
@@ -1977,10 +2073,11 @@ impl Sim<'_> {
                 },
                 k: 0,
                 digest,
+                read: voter.commands.read_at(start),
                 may_commit_through: true,
                 rank: rank(&voter.contact, start),
                 // As the runtime's reducer: the state installed is past it.
-                halted: start < voter.loaded_at,
+                halted: start < voter.loaded_at || voter.commands.halts(start),
                 diverged: voter.commands.diverged(),
                 clock_verified: if case.verify_clocks {
                     voter.contact.clock_verified(now)
@@ -2010,9 +2107,10 @@ impl Sim<'_> {
                             due,
                             ..computed.tick
                         },
-                        digest: case.digest(v, j, &mut grain),
+                        digest: (voter.commands).digest(start, case.digest(v, j, &mut grain)),
+                        read: voter.commands.read_at(start),
                         rank: rank(&voter.contact, start),
-                        halted: start < voter.loaded_at,
+                        halted: start < voter.loaded_at || voter.commands.halts(start),
                         unit: None,
                         boundary: Harness.time_of(case.rate, switch),
                         ..computed
@@ -2266,6 +2364,7 @@ pub fn run(case: &Case) -> Outcome {
         explicit: vec![],
         named: false,
         cancels: case.cancels.clone(),
+        flows: case.flows.clone(),
         commands: 0,
         presses: vec![],
         core: core(case),

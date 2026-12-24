@@ -19,6 +19,7 @@ fn case(seed: u64, class3: Class3) -> Case {
         voter: 2,
         at_ms: 600,
         len: 40 * MS,
+        donor: None,
     });
     case.class3 = Some(class3);
     case

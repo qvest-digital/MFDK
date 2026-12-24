@@ -11,6 +11,7 @@ pub(super) fn computed(c: &Contact, tick: Tick, now: u64) -> Computed {
         tick,
         k: 0,
         digest: 0,
+        read: 0,
         may_commit_through: true,
         rank: c.me() as u8,
         halted: false,
@@ -109,7 +110,7 @@ fn a_tick_read_before_an_install_is_withheld() {
             assert_eq!(held(&cs[1], nine), Some(Held::Unresolved));
             cs[1].follow(Change::Installed(nine), at - 13 * MS);
         }
-        assert_eq!(cs[1].unresolved_digest(at, at), 0);
+        assert!(!cs[1].in_doubt(at, at));
         assert!(cs[1].outdated(at) && !cs[1].outdated(at + 20 * MS));
         assert!(!cs[1].read_whole(at, at) && cs[1].read_whole(at + 20 * MS, at));
         let tick = Tick {
@@ -135,13 +136,12 @@ fn a_tick_read_before_an_install_is_withheld() {
 
 // The replica whose snapshot 2 installs held entry 7 back. 2 holds it
 // unresolved too, so the ticks from its apply point on are degraded, until
-// the leader decides it. Its digest equals no other voter's.
+// the leader decides it.
 #[test]
 fn an_entry_a_snapshot_held_back_is_unresolved_until_decided() {
     let (at, now) = (START + A, START + A + 10 * MS);
     // Read after the install.
     let later = now + 100 * MS;
-    let mut digests = vec![];
     for me in [2, 3] {
         let mut c = Contact::new(me, Role::Engine, T);
         c.set_config(config(&[&[1, 2, 3]]), &[]);
@@ -154,15 +154,14 @@ fn an_entry_a_snapshot_held_back_is_unresolved_until_decided() {
             c.restore(&observed);
             assert_eq!(c.unresolved_here().collect::<Vec<_>>(), [7]);
         }
-        digests.push(c.unresolved_digest(at, now));
-        assert_eq!(c.unresolved_digest(at - 1, now), 0);
+        assert!(c.in_doubt(at, now));
+        assert!(!c.in_doubt(at - 1, now));
         assert!(!c.outdated(later) && !c.read_whole(later, now));
         c.follow(Change::Committed(&decided(9, 7)), now);
         assert_eq!(c.unresolved_here().count(), 0);
-        assert_eq!(c.unresolved_digest(at, now), 0);
+        assert!(c.outdated(at), "read before");
         assert!(c.read_whole(later, now));
     }
-    assert!(digests[0] != 0 && digests[1] != 0 && digests[0] != digests[1]);
 }
 
 // w falls from 12 to 8 ms, and the change is learned only after it applies:

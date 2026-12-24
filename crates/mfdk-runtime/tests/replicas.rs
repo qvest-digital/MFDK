@@ -134,10 +134,10 @@ fn three_lockstep_engines_form_a_set() {
             );
             tick += 1;
         }
-        let held = |start: u64| -> Vec<(u8, u64)> {
+        let held = |start: u64| -> Vec<(u8, bool)> {
             let at = |r: &Replica| {
                 r.exchange
-                    .with(|c, now| (c.rank(start), c.unresolved_digest(start, now)))
+                    .with(|c, now| (c.rank(start), c.in_doubt(start, now)))
             };
             replicas.iter().map(at).collect()
         };
@@ -3773,9 +3773,8 @@ fn an_engine_late_on_the_first_timing_entry_commits_once_the_leader_decided_it()
     let mut lanes = fences(&replicas);
     // Whether engine 1 holds the entry unresolved, past its apply point.
     let late = |lane: &Lane| {
-        lane.2.with(|c, now| {
-            c.unresolved_here().next().is_some() && c.unresolved_digest(now, now) != 0
-        })
+        lane.2
+            .with(|c, now| c.unresolved_here().next().is_some() && c.in_doubt(now, now))
     };
     let deadline = Instant::now() + STUCK;
     while !late(&lanes[1]) {
@@ -4003,6 +4002,8 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
     let first = all_commit(&mut lanes, 0);
     let (fence, decider, exchange) = &mut lanes[0];
     let from = tai_now();
+    let commands = replicas[0].commands.timeline();
+    commands.lock().unwrap().read(from, 1);
     let ticks: Vec<Held> = (0..4)
         .map(|i| {
             let start = from + i * MS;
@@ -4018,7 +4019,7 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
                     withhold: end + TIMING.d + TIMING.w,
                 },
                 allowance: 0,
-                digest: 7 + i,
+                digest: 7 + i / 2 * i,
                 may_commit_through: true,
                 suspect: 0,
             }
@@ -4039,8 +4040,9 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
         };
         exchange.with(|c, _| c.held(&tick))
     };
-    let digests: Vec<_> = ticks.iter().map(held).collect();
-    assert_eq!(digests, [Some(7), Some(8), Some(9), Some(10)]);
+    let digests: Vec<_> = ticks.iter().filter_map(held).collect();
+    assert_eq!((digests.len(), digests[0]), (4, digests[1]), "read alike");
+    assert_eq!(BTreeSet::from_iter(&digests).len(), 3, "{digests:?}");
 }
 
 /// One HTTP/1.1 request to `addr`: the status and the JSON body.

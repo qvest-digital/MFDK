@@ -224,6 +224,7 @@ and the other lacks. Where it cannot, it says so, and the other withholds:
 | up to 64 entries | lists them, decided and applied ones too |
 | more than 64 | lists the 64 with the lowest apply points, and names the next one: ticks from there on are degraded |
 | one of more than 1024 kept entries, lowest log index dropped first | `unlisted_through` that entry: every tick is degraded |
+| a decision or a fault's Void that takes a command back | `unlisted_through` that entry, which has no apply point to list, from when the sender stores it |
 | an entry at or below the snapshot the sender installed or restarted on | `unlisted_through` the snapshot's last entry, since the sender's log no longer holds them all |
 
 An `unlisted_through` counts only while the addressee's log lacks that
@@ -235,8 +236,7 @@ no tick. The log holds the entry once its commit index reaches it, or once
 it stores an entry the same leader wrote at or after it.
 
 The sender stops naming the entry once the addressee reports a commit index
-at or past it. The digest of a tick degraded so counts the addressee's own
-commit index, since two voters told so may lack different entries.
+at or past it.
 
 A voter that installs a snapshot while it runs withholds every tick its
 reducer may have read before: those that start up to the old `w + 2g` past
@@ -267,8 +267,40 @@ A peer cut off just before e was logged can pass the fence of S by the w
 of c. Were e judged by the w before c alone, this voter could take e in
 after that and commit S with it.
 
+### A decision on ticks already read
+
+The leader can take back a command that a voter it does not hear applied: a
+decision moves or drops it, or a fault's Void does. The ticks one voter read
+without the command then stand beside ticks another read with it.
+
+```text
+apply point      decision commits on R      R's newest read tick
+     |-- R lacks the command --|------ still lacks it ------|-- clean
+     |-- Q has it, and has not heard of the decision ---------...
+```
+
+- A voter that commits the decision or the Void has every tick its reducer
+  may have read by then in doubt, up to the apply guard past the commit
+  (`Contact::in_doubt`).
+- A voter whose log lacks it is told of it by each voter that stores it, so
+  each tick is in doubt there until its log holds it.
+- A voter that stores it has every tick in doubt until it commits: it may
+  have applied the command.
+
+The reducer reads an observation of an input, and a change of M, once it
+commits, whatever is held unresolved. One that commits past its apply
+deadline puts the ticks read by then in doubt from its apply point on, also
+once its decision lets it stand.
+
+A tick in doubt commits [on evidence](commit-and-withhold.md) alone. Its
+digest names what the tick was read with (`Commands::read`): each command
+applied to the state so far, in order, the observations in force and M. Two
+voters compute equal digests only where they read the tick alike, whichever
+entries put it in doubt.
+
 A change held unresolved stands once the leader decides it. The voter
-then takes it from its apply point on. A voter that has not stored the
+then takes it from its apply point on; where it changes M, the ticks read
+by then stay degraded. A voter that has not stored the
 change yet keeps the old values, and is listed the change until it
 reports it committed: it holds it unresolved and withholds. Where that
 lowers the guard, an entry whose old deadline had passed by then keeps

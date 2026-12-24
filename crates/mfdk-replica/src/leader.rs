@@ -496,6 +496,16 @@ impl Leader {
             if commands_of.any(|s| faults.iter().any(|(_, f)| f.covers(s))) {
                 continue;
             }
+            // A fault's Void in this log that is not applied to `commands` yet
+            // takes a command out that is still pending there: a decision
+            // now would let it stand.
+            let voids = |e: &Entry| {
+                matches!(e.body, Body::FaultVerdict { slot, void: Some(_) }
+                    if commands.pending_of(index).any(|(s, _)| *s == slot))
+            };
+            if log.iter().any(|(_, e)| voids(e)) {
+                continue;
+            }
             let mut verdicts = Vec::new();
             for (slot, envelope) in commands.pending_of(index) {
                 let position = slot.2 as usize;
@@ -2471,6 +2481,19 @@ mod tests {
         // A decision the log does not hold, as one whose write stopped or
         // failed, is made again; one it holds is not.
         assert_eq!(decide(&mut c, &commands), decided, "not written");
+        // A fault's Void in the log that `commands` has not applied takes the
+        // command out first.
+        let void = Entry {
+            e_ns: NOW,
+            floor_ns: NOW,
+            body: Body::FaultVerdict {
+                slot,
+                void: Some((crate::decide::Stage::Process, NOW + 90 * MS)),
+            },
+        };
+        let voided = [log[0].clone(), log[1].clone(), (3, void)];
+        let waits = l.decide(&Harness, &mut c, &commands, &voided, |_| vec![], 1, NOW);
+        assert!(waits.is_empty(), "{waits:?}");
         l.handing(decision);
         let held = l.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
         assert!(held.is_empty(), "handed, its write still out");
@@ -2510,8 +2533,9 @@ mod tests {
         assert_eq!(moved, [(apply_ns, 3, 0)]);
         assert_eq!(commands.restamps(&moved[0]), 1);
         c.follow(Change::Committed(&raft(3, decision)), NOW + 20 * MS);
-        assert!(!c.known().iter().any(|k| k.log_id.index == 2));
+        assert!(c.unresolved_here().all(|i| i != 2));
         assert!(c.unresolved_anywhere(NOW).is_empty());
+        assert!(c.applied_by_some(2, NOW, NOW), "settled, as before");
     }
 
     // A target and its cancel that every voter learned past their
@@ -2719,10 +2743,10 @@ mod tests {
             },
         };
         // Its commit is known only past its deadline.
+        c.follow(Change::Stored(&raft(1, &flow)), NOW);
         c.follow(Change::Committed(&raft(1, &flow)), apply);
-        assert!(c.unresolved_through(apply, apply));
-        assert_eq!(c.unresolved_digest(apply - 1, apply), 0);
-        assert_ne!(c.unresolved_digest(apply, apply), 0);
+        assert!(!c.in_doubt(apply - 1, apply));
+        assert!(c.in_doubt(apply, apply));
         c.set_processed(Some(apply), None);
         let log = [(1, flow.clone())];
         let decided = l.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
@@ -2737,8 +2761,9 @@ mod tests {
             }
         );
         c.follow(Change::Committed(&raft(2, decision)), apply);
-        assert!(!c.unresolved_through(apply, apply));
-        assert_eq!(c.unresolved_digest(apply, apply), 0);
+        assert!(c.in_doubt(apply, apply), "read without it");
+        let next = apply + c.timing(apply).guard() + 1;
+        assert!(!c.in_doubt(next, apply));
     }
 
     // A building flow every engine voter learned past its deadline is

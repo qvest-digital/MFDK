@@ -33,16 +33,20 @@ stateDiagram-v2
   withheld --> [*]
 ```
 
-A tick is degraded by an input read that failed, an input that [repeats a
-grain](mxl-io.md#input-state-and-source), an entry held unresolved or still
-awaited past its apply deadline, a peer in contact that left an apply point
-up to the tick unlisted, or an entry the replica decided a tick without. Its
-digest names what degraded it, and replicas of one key degraded alike
-compute equal digests; an entry degrades replicas of two keys with a digest
-each, since it can be the naming that parts them. A tick first looked at
-past its commit bound is withheld even if it passed the fence: the bound is
-what the other replicas count on. A tick whose result is suspect, or whose
-output lacks its writer, never commits through.
+A tick is degraded by an input read that failed, an input that [repeats
+a grain](mxl-io.md#input-state-and-source), an entry held unresolved or
+still awaited past its apply deadline, a peer in contact that left an
+apply point up to the tick unlisted, an entry the replica decided a
+tick without, or a command `reduce`
+[faulted on](faults.md#retrying-past-an-undecided-fault) that awaits its
+verdict. Its digest names what [it was read
+with](contact.md#a-decision-on-ticks-already-read) and the replica's key:
+replicas of one key that read it alike compute equal digests, and replicas
+of two keys never do, since an entry one lacks can be the naming that parts
+them. A tick first looked at past its commit bound is withheld even if it
+passed the fence: the bound is what the other replicas count on. A tick
+whose result is suspect, or whose output lacks its writer, never commits
+through.
 
 The sequence of one tick on replica R, degraded alike on R and L, with
 Q stalled:
@@ -456,8 +460,8 @@ in whatever order namings, departures, resyncs and elections come:
   the key named before still commits.
 - A replica that lacks a naming holds each tick it could apply to as
   degraded. It commits none of them as equal to a tick of another key,
-  since the digest of what it lacks holds its own key, and by rank only
-  one of two replicas commits.
+  since the digest of a degraded tick holds the replica's key, and by rank
+  only one of two replicas commits.
 - Each leader has the newest log of a majority, a diverged one and a
   departing one too, so a hand-over between them drops no naming that
   committed.
@@ -541,6 +545,9 @@ An entry an engine voter holds unresolved stays out of that voter's
 timeline. After a restart empty, a peer can still report indices from
 the previous group. The leader waits until its own log has committed
 the index before deciding it, so a report cannot settle a future entry.
+While its log holds a fault's Void of a command of the entry that it has
+not applied, it waits for the Void: a decision before would let the
+voided command stand.
 
 The leader decides each such entry once, in a `Decide` entry
 with a verdict per command, once each command is decidable: some voter
@@ -577,7 +584,9 @@ is never restamped: a command admitted since may set what it sets. A
 restamped command
 moves to its new apply point under the deciding entry, which the fence
 holds like any other. The decision's commit settles the decided entry in
-the contact core. A replica whose state a decision contradicts, a
+the contact core, except that one which restamps or voids a command
+[degrades the ticks read before
+it](contact.md#a-decision-on-ticks-already-read). A replica whose state a decision contradicts, a
 command it applied restamped or voided, or one it held back past its
 apply point standing, is diverged: the first tick it steps from that
 state diverges its contact core, which withholds every tick until a

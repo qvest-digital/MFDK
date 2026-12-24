@@ -202,7 +202,7 @@ no call, or of a call a replay thread entered, halts nothing. `Record::clear` em
 | Condition | What happens |
 |---|---|
 | Processing halted | The replica withholds ticks but continues reducing commands. |
-| A later tick applies a command | Processing retries from that tick. A corrective command can let it resume. |
+| A later tick applies a command | Processing retries from that tick. A corrective command can let it resume. Past a fault in `reduce` the ticks lack its command, and [commit only on evidence](#retrying-past-an-undecided-fault) until the verdict. |
 | Startup finds an unsupported [fault record](#the-fault-record) format | The process exits 78. |
 
 `timeline::Commands` holds the halt from the faulting tick:
@@ -303,6 +303,26 @@ after the fault that applied a command, including one the reducer
 applied before the fault was raised, so a corrective command is a way
 out. A later fault halts again; the first stays the one reported until
 the leader decides it.
+
+### Retrying past an undecided fault
+
+A tick retried after a fault in `reduce` is computed without the command
+`reduce` faulted on, while a replica that applied the command commits the
+tick with it. Until the verdict the digest of such a tick names each
+command held back so (`Commands::digest`), and the tick
+[commits on evidence](commit-and-withhold.md) alone:
+
+| the others | the retried tick |
+|---|---|
+| faulted on the same commands | commits through on equal digests |
+| one committed it with the command | withheld |
+| a majority holds them silent | commits through on their silence |
+
+The leader's verdict ends this: a Void takes the command out on every
+replica, and a command that stands diverges the replica, which resyncs.
+A fault in `derive` or `process` leaves the tick's commands applied, so a
+retried tick names none. A singleton has no replica beside it and commits
+its retried ticks as they are.
 
 The timeline keeps the state from before each tick that applied
 commands, off the tick thread, until `Commands::processed` reports the

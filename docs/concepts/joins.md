@@ -374,7 +374,7 @@ snapshot:
 ```text
 SNAPSHOT_FORMAT | config hash | admission | pending commands |
 boundary | function state | last applied | restamps | fault Voids |
-diverged | observations | changed | unapplied
+diverged | observations | changed | unapplied | commands applied
 ```
 
 - **Format.** A build reads and writes one snapshot format. A snapshot

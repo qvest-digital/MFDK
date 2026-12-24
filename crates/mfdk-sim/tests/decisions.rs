@@ -81,6 +81,7 @@ fn a_voter_that_hears_only_one_with_a_newer_snapshot_withholds() {
             voter: 1,
             at_ms: 1_100,
             len: 40 * MS,
+            donor: None,
         });
         case.run_ms = 1_600;
         let o = safe(&case);
@@ -286,6 +287,36 @@ fn random(seed: u64) -> Case {
     case
 }
 
+/// [`random`], with an engine's reducer stalled around the deadline of a
+/// command nothing cancels, so it reads the command's first ticks late. In half
+/// the runs the function faults on the command at another engine. In the others
+/// that engine's log learns it just past the deadline, the third's long after,
+/// and the leader, which applies it, falls silent.
+fn late_reads(seed: u64) -> Case {
+    let mut r = Rng::new(seed ^ 0x5ead);
+    let mut case = random(seed);
+    let faults = r.range(0, 1) == 1;
+    let of = if faults { 0 } else { r.range(0, 5) as usize };
+    let (at, apply) = case.stamps[of];
+    case.cancels.retain(|c| c.of != of);
+    let deadline = apply - case.timing.guard() / MS;
+    let late = r.range(1, 2) as usize;
+    if faults {
+        case.faults = Some(0);
+        let len = r.range(40, 90);
+        case.stalls.push(stall(late, Part::Read, deadline - 5, len));
+        return case;
+    }
+    let len = r.range(4, 40);
+    case.stalls.push(stall(late, Part::Read, deadline - 2, len));
+    let len = deadline + r.range(1, 8) - at;
+    case.stalls.push(stall(late, Part::Commit, at, len));
+    case.stalls.push(stall(3 - late, Part::Commit, at, 250));
+    let from = deadline + r.range(3, 10);
+    case.stalls.push(stall(0, Part::Process, from, 120));
+    case
+}
+
 /// The longest a run of [`random`] may commit nothing, in ms. Its faults
 /// lie between 200 and 1020 ms. A naming whose baseline withdraws or
 /// diverges again before it applies is known lost only [`INFLIGHT`] later,
@@ -401,6 +432,7 @@ fn a_snapshot_taken_right_after_a_late_restamp_splits_no_tick() {
                     voter: 2,
                     at_ms: end + after,
                     len: 0,
+                    donor: None,
                 });
                 case.hidden_ms = 3_500;
                 case.run_ms = 4_500;
@@ -435,6 +467,7 @@ fn a_snapshot_of_a_voter_that_just_installed_one_splits_no_tick() {
             voter: 2,
             at_ms,
             len: 0,
+            donor: None,
         });
         case.run_ms = 1_100;
         let o = safe(&case);
@@ -451,4 +484,20 @@ fn random_faults_never_split_a_tick() {
 #[ignore = "takes minutes"]
 fn many_random_faults_never_split_a_tick() {
     randoms(1_000..4_000, 100);
+}
+
+/// Splits alone: a fault here can silence the set until the run ends.
+#[test]
+fn random_late_reads_never_split_a_tick() {
+    for seed in 0..60 {
+        safe(&late_reads(seed));
+    }
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_late_reads_never_split_a_tick() {
+    for seed in 1_000..4_000 {
+        safe(&late_reads(seed));
+    }
 }

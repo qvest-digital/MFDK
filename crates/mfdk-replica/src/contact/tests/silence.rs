@@ -478,9 +478,10 @@ fn a_tick_held_ahead_keeps_its_first_digest() {
         hold_ahead(&mut n.cs[1], &c, now);
         n.cs[1].held(&LAST)
     };
-    assert_eq!(hold(&mut n, LAST.due), Some(7));
+    let first = hold(&mut n, LAST.due);
+    assert!(first.is_some());
     n.cs[1].stored(id(1, 9), LAST.start, None, LAST.due + MS);
-    assert_eq!(hold(&mut n, LAST.due + MS), Some(7));
+    assert_eq!(hold(&mut n, LAST.due + MS), first);
 }
 
 // 2 holds X silent from between two of its reports on, and commits at once

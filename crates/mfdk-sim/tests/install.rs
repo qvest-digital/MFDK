@@ -24,6 +24,7 @@ fn a_voter_lacking_entries_commits_again_once_it_installed_a_snapshot() {
             voter: 2,
             at_ms: 600,
             len: 40 * MS,
+            donor: None,
         });
         let with = run(&case);
         assert!(with.conflicts.is_empty(), "seed {seed}: {with:?}");
@@ -47,6 +48,7 @@ fn an_installed_voter_in_step_with_the_others_leaves_shadow() {
                 voter: 2,
                 at_ms: 600,
                 len: len * MS,
+                donor: None,
             });
             let out = run(&case);
             assert!(out.conflicts.is_empty(), "{len} ms, seed {seed}: {out:?}");
@@ -81,6 +83,7 @@ fn an_install_beside_a_voter_that_lags_a_commit_withholds_none_of_its_ticks() {
             voter: 2,
             at_ms: 606,
             len: 10 * MS,
+            donor: None,
         });
         let with = run(&case);
         assert!(with.conflicts.is_empty(), "seed {seed}: {with:?}");

@@ -177,11 +177,6 @@ pub struct Known {
     /// Whether it was restored at a restart with its apply point passed:
     /// it is awaited until its commit is known, past its deadline too.
     pub restored: bool,
-    /// Whether it is stored and carries a cancel. A voter whose log had
-    /// committed it when its reducer read a tick held the target back, one
-    /// whose log had not applied it: held unresolved alike, their content
-    /// can still differ.
-    pub cancels: bool,
 }
 
 /// The contact measurements over their window: the send jitter J_c, and
@@ -399,6 +394,15 @@ pub struct Contact {
     /// The latest start of a tick the reducer may have read before this
     /// voter installed a snapshot.
     read_before_install: Option<u64>,
+    /// The ticks the reducer may have read before an entry that applies there
+    /// committed here past its deadline, or a decision that takes a command
+    /// back, from the first start to the last: another voter may commit them
+    /// with other content.
+    doubted: Option<(u64, u64)>,
+    /// The last decision this voter stores that takes a command back. It has
+    /// no apply point a report could list, so a voter whose log may lack it
+    /// is told so as with `unlisted_through`.
+    taken_back: Option<LogId<NodeId>>,
     /// The latest start of a tick the reducer read.
     read: Option<u64>,
     config: Config,
@@ -607,6 +611,8 @@ impl Contact {
             largest: timing,
             lowered: Vec::new(),
             read_before_install: None,
+            doubted: None,
+            taken_back: None,
             read: None,
             config: Config::default(),
             earlier: Vec::with_capacity(8),
@@ -2103,7 +2109,6 @@ impl Contact {
             raise: None,
             retimes: false,
             restored: false,
-            cancels: false,
         };
         if now >= self.deadline(&k) {
             k.held = Held::Unresolved;
@@ -2334,11 +2339,12 @@ impl Contact {
                 let decoded = self.decode(entry);
                 self.naming_in(entry.log_id, decoded.as_ref());
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
-                let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
+                if decoded.as_ref().is_some_and(|e| e.body.takes_back()) {
+                    self.taken_back = Some(entry.log_id);
+                }
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
-                    let i = self.learn(entry.log_id, a, now);
-                    self.known[i].cancels = cancels;
+                    self.learn(entry.log_id, a, now);
                 }
             }
             Change::Restored(entry) => {
@@ -2349,11 +2355,12 @@ impl Contact {
                 let decoded = self.decode(entry);
                 self.naming_in(entry.log_id, decoded.as_ref());
                 self.departure_in(entry.log_id, decoded.as_ref(), false);
-                let cancels = decoded.as_ref().is_some_and(|e| e.body.cancels());
+                if decoded.as_ref().is_some_and(|e| e.body.takes_back()) {
+                    self.taken_back = Some(entry.log_id);
+                }
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
                     let i = self.learn(entry.log_id, a, now);
-                    self.known[i].cancels = cancels;
                     if a <= now {
                         self.known[i].held = Held::Awaited;
                         self.known[i].restored = true;
@@ -2371,6 +2378,7 @@ impl Contact {
                 let decoded = self.decode(entry);
                 self.naming_in(entry.log_id, decoded.as_ref());
                 self.departure_in(entry.log_id, decoded.as_ref(), true);
+                let taken = decoded.as_ref().is_some_and(|e| e.body.takes_back());
                 match decoded.as_ref().map(|e| &e.body) {
                     Some(crate::entry::Body::Decide { index, .. }) => {
                         self.take_decided(*index, now);
@@ -2420,6 +2428,15 @@ impl Contact {
                     None => self.note_commit(entry.log_id),
                 }
                 self.take_naming(entry.log_id);
+                // The reducer reads an observation once it commits.
+                let late = self.known.iter().find(|k| k.log_id == entry.log_id);
+                let late = late.filter(|k| k.held == Held::Unresolved);
+                if let Some(from) = late.map(|k| k.apply_ns).or(taken.then_some(0)) {
+                    // A tick is held for less than `EARLIER` past its start.
+                    let open = |(_, to): &(u64, u64)| to.saturating_add(EARLIER) >= now;
+                    let before = self.doubted.filter(open).map_or(from, |(f, _)| f);
+                    self.doubted = Some((from.min(before), self.read_by(now)));
+                }
             }
         }
     }
@@ -2492,6 +2509,10 @@ impl Contact {
         }
         if let Some(last) = self.tails.last_mut() {
             last.index = last.index.min(from.saturating_sub(1));
+        }
+        // An earlier decision may be the last now: the whole log stands for it.
+        if self.taken_back.is_some_and(|id| id.index >= from) {
+            self.taken_back = self.tails.last().copied();
         }
         while self.config.id.is_some_and(|id| id.index >= from)
             && let Some((config, _)) = self.earlier.pop()
@@ -2604,7 +2625,6 @@ impl Contact {
                 raise: None,
                 retimes: false,
                 restored: false,
-                cancels: true,
             };
             let i = self.known.partition_point(|c| place(c) < place(&k));
             self.known.insert(i, k);
@@ -2643,9 +2663,7 @@ impl Contact {
     ///   the core through [`Contact::restore`], which sets none. A voter
     ///   that runs on needs none: the ticks withheld here withdraw it.
     pub fn installed(&mut self, last: LogId<NodeId>, now: u64) {
-        let guard = self.largest_from(now).guard();
-        let lowered = self.lowered.iter().map(|(keys, _)| keys.end.0);
-        self.read_before_install = lowered.chain([now.saturating_add(guard)]).max();
+        self.read_before_install = Some(self.read_by(now));
         self.known.retain(|k| k.log_id.index > last.index);
         self.settled.retain(|k| k.log_id.index > last.index);
         self.unlisted_through = self.unlisted_through.max(Some(last));
@@ -2655,6 +2673,15 @@ impl Contact {
         self.note_commit(last);
         self.unsettle(last.index, last);
         self.undiverge();
+    }
+
+    /// The latest start of a tick the reducer may have read by `now`, or did
+    /// read before the clock stepped back.
+    fn read_by(&self, now: u64) -> u64 {
+        let guard = self.largest_from(now).guard();
+        let lowered = self.lowered.iter().map(|(keys, _)| keys.end.0);
+        let read = lowered.chain(self.read);
+        read.fold(now.saturating_add(guard), u64::max)
     }
 
     /// The reducer reads the tick that starts at `start`: what it takes
@@ -2685,7 +2712,7 @@ impl Contact {
     /// log gives it, as far as is known at `now`: after the last install,
     /// and with none unresolved.
     pub fn read_whole(&self, start: u64, now: u64) -> bool {
-        !self.outdated(start) && self.unresolved_digest(start, now) == 0
+        !self.outdated(start) && !self.in_doubt(start, now)
     }
 
     /// This engine took a signal state replayed to the set's state and
@@ -3133,50 +3160,32 @@ impl Contact {
         direct.into_iter().chain(relayed).max_by_key(|(at, _)| *at)
     }
 
-    /// Whether a tick holding apply points up to `t` is degraded at `now`
-    /// by an entry this voter cannot resolve: one unresolved, or one a
-    /// voter it hears could not list.
-    #[cfg(test)]
-    pub(crate) fn unresolved_through(&self, t: u64, now: u64) -> bool {
-        self.known
-            .iter()
-            .any(|k| k.held == Held::Unresolved && k.apply_ns <= t)
+    /// Whether another voter may commit the tick that starts at `t` with
+    /// other content than this voter read: it holds an entry that applies
+    /// by then unresolved, or awaits one past its deadline, a voter it hears
+    /// could not list one, it stores a decision that takes a command back
+    /// and does not know it committed, or it read the tick before such a
+    /// decision or a late entry committed here. What it read says whether two
+    /// voters hold the same ([`crate::timeline::Commands::read`]).
+    pub fn in_doubt(&self, t: u64, now: u64) -> bool {
+        let mut before = 0;
+        self.doubted.is_some_and(|(from, to)| from <= t && t <= to)
+            || self.taken_back > self.committed
             || self.left_out(t, now).is_some()
+            || self.known.iter().any(|k| {
+                let late = k.held == Held::Unresolved
+                    || k.held == Held::Awaited && now >= self.deadline_under(k, before);
+                before = before.max(unsettled(k));
+                late && k.apply_ns <= t
+            })
     }
 
-    /// A digest of the entries that degrade a tick holding apply points up
-    /// to `t` at `now`: those unresolved or still awaited past their
-    /// deadline, and the lowest apply point a peer in contact left
-    /// unlisted with this voter's commit index, since two voters told so
-    /// may lack different entries, and this voter's id with an entry that
-    /// cancels ([`Known::cancels`]); 0 when none does. Replicas of one key
-    /// that hold the same entries unresolved, none of them a cancel,
-    /// compute the same digest, and replicas of two keys never do: one of
-    /// the entries can be the naming that parts them.
-    pub fn unresolved_digest(&self, t: u64, now: u64) -> u64 {
-        let (mut digest, mut before) = (0, 0);
-        for k in &self.known {
-            let late = k.held == Held::Unresolved
-                || k.held == Held::Awaited && now >= self.deadline_under(k, before);
-            before = before.max(unsettled(k));
-            if late && k.apply_ns <= t {
-                digest = mix(digest, k.log_id.index);
-                if k.cancels {
-                    digest = mix(digest, self.me);
-                }
-            }
-        }
-        if let Some(a) = self.left_out(t, now) {
-            let own = self.committed.map_or(0, |c| c.index);
-            digest = mix(mix(digest ^ 1, a), own);
-        }
-        match self.own.key {
-            Some(key) if digest != 0 => {
-                let words = key.as_chunks().0.iter();
-                words.fold(digest, |d, b| mix(d, u64::from_le_bytes(*b)))
-            }
-            _ => digest,
-        }
+    /// `digest` under this voter's key: two voters of two keys never compute
+    /// one digest, since a naming one of them lacks can part them.
+    pub(crate) fn keyed(&self, digest: u64) -> u64 {
+        let key = self.own.key.unwrap_or_default();
+        let words = key.as_chunks().0.iter();
+        words.fold(digest, |d, b| mix(d, u64::from_le_bytes(*b)))
     }
 
     /// Records the branch of [`crate::withhold::step`] that decided a
@@ -4386,8 +4395,8 @@ impl Contact {
                     break;
                 }
             }
-            out.unlisted_through =
-                (self.unlisted_through).filter(|id| above.is_none_or(|c| c < id.index));
+            out.unlisted_through = (self.unlisted_through.max(self.taken_back))
+                .filter(|id| above.is_none_or(|c| c < id.index));
             send(to, out);
         }
         self.slack.clear();

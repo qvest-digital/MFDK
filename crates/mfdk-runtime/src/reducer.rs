@@ -831,7 +831,8 @@ where
             .map(|s| s.def.clone())
             .collect();
         let config = reducer.reduction.config;
-        let commands = replica.commands.get();
+        let mut commands = replica.commands.get();
+        commands.read(start, read.m);
         let observed = commands.observed();
         let m = observed
             .timing_at(start)
