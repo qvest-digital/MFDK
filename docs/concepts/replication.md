@@ -389,7 +389,9 @@ such peer commits, it computes the timeline again before it reads the next
 tick: from the snapshot its store holds, then its log up to the last entry
 applied, where each decision comes before the commands are taken. No
 command is lost, and engines that do so at once arrive at the same state,
-since they hold the same log.
+since they hold the same log. An engine halted on a fault does not: a
+command that faulted on it alone and stands would fault there again, so it
+waits for a peer's state.
 
 ```
 a decision contradicts the timeline   diverged, withholds every tick
@@ -402,11 +404,12 @@ a decision contradicts the timeline   diverged, withholds every tick
 
 Where this hits every engine, the output pauses until that naming and then
 goes on with the commands the log holds. The replay adds to the pause: it
-encodes the state once for each tick with commands since the snapshot. A command that an engine had
-applied and the log dropped is undone, and one it lacked takes effect: the
-content can change at once there. Signal state that ran on the other
-commands is kept, and counts as one that may differ
-([joins](joins.md#shadow)).
+encodes the state once for each tick with commands since the snapshot, so
+it grows with the state and with the log, which can hold more than 4096
+entries while a snapshot is put off. A command that an engine had applied
+and the log dropped is undone, and one it lacked takes effect: the content
+can change at once there. Signal state that ran on the other commands is
+kept, and counts as one that may differ ([joins](joins.md#shadow)).
 
 A snapshot taken between a command's apply point and its decision already
 holds the wrong state, and no log above it corrects that. So a voter puts

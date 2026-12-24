@@ -1425,6 +1425,7 @@ impl Sim<'_> {
         let now = voter.local(self.t);
         if self.case.no_recompute
             || !voter.commands.diverged()
+            || voter.commands.fault().is_some()
             || voter.contact.committing_donor(now)
         {
             return;

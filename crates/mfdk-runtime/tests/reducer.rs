@@ -1522,6 +1522,27 @@ fn an_engine_beside_a_donor_does_not_recompute() {
     stop_all(replicas);
 }
 
+// The same with no engine committing yet. Computed again, the command would
+// fault here again with its verdict already in the log: the engine would
+// halt for good, no longer diverged, and so never ask for another's state.
+#[test]
+fn an_engine_a_command_faulted_on_alone_does_not_recompute_without_a_donor() {
+    let (_set, replicas, leads, _) = set();
+    let out = (leads + 1) % 3;
+    let slot = applied(&replicas);
+    let timeline = replicas[out].commands.timeline();
+    timeline.lock().unwrap().halt(Stage::Derive, slot.0, None);
+    let stands = Body::FaultVerdict { slot, void: None };
+    write(
+        &current_thread(),
+        &replicas[leads],
+        &entry(tai_now(), stands),
+    );
+    contradicted(&replicas[out]);
+    back_on_air(&replicas, Some(out), 9);
+    stop_all(replicas);
+}
+
 // The leader is lost right after its decision hit every engine: the two
 // that stay elect one and come back.
 #[test]
