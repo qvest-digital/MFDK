@@ -1710,7 +1710,7 @@ impl Contact {
         self.awaited.retain(|a| !sampled(a) && !passed(a));
         // A unit that differs short of a majority neither diverges the
         // voter nor lets an equal one resume it.
-        let (mut resume, mut diverged, mut held) = (false, false, false);
+        let (mut resume, mut diverged, mut held) = (None, false, false);
         for i in 0..self.awaited.len() {
             let (output, tick, unit) = (self.awaited[i].0, self.awaited[i].1, self.awaited[i].2);
             for id in self.committers(output, tick) {
@@ -1721,7 +1721,12 @@ impl Contact {
             }
             let seen = &self.awaited[i].3;
             match self.compare_on(output, unit, seen) {
-                Resume::Resume => resume = true,
+                Resume::Resume => {
+                    // Its status gone, so are those of the ticks before.
+                    let of = |s: &&Status| s.output == output && s.index == tick;
+                    let end = self.ticks.iter().find(of).map_or(unit.start, |s| s.end);
+                    resume = resume.max(Some(end));
+                }
                 Resume::Diverged if self.outvoted(output, unit, seen) => diverged = true,
                 Resume::Diverged => held = true,
                 Resume::Wait => {}
@@ -1729,8 +1734,8 @@ impl Contact {
         }
         if diverged {
             self.diverge();
-        } else if resume && !held {
-            self.resume();
+        } else if let Some(end) = resume.filter(|_| !held) {
+            self.resume_through(end);
         }
     }
 
@@ -2933,14 +2938,21 @@ impl Contact {
     /// another counts as missed ([`Contact::missed`]): the sender read other
     /// inputs, or runs on another state.
     fn note_other(&mut self, report: &Report) {
-        if self.stateless || self.apart() != 0 {
+        if self.stateless {
             return;
         }
+        let from = mix(0, report.from);
         let mut other = None;
         for s in self.ticks.iter_mut().filter(|s| !s.settled) {
             let of = |r: &&Run| r.output == s.output && (r.from..r.to).contains(&s.index);
+            // In doubt itself, only what the two read counts, not whose state
+            // is in doubt.
+            let same = |r: &Run| match s.apart {
+                0 => r.digest == s.digest,
+                a => [0, from].contains(&(r.digest ^ s.digest ^ a)),
+            };
             match report.status.iter().find(of) {
-                Some(r) if r.kind != Kind::Held && r.digest == s.digest => s.told = true,
+                Some(r) if r.kind != Kind::Held && same(r) => s.told = true,
                 Some(r) if r.kind == Kind::Committed && s.kind == Kind::Withheld => {
                     other = other.max(Some(s.end));
                 }
@@ -3430,7 +3442,8 @@ impl Contact {
         let whole = self.shadow && units.all(whole);
         let missed = self.lost && !self.stateless;
         if whole && !missed {
-            self.resume();
+            // Nothing compared the state.
+            self.resume_through(0);
         } else if whole && self.committing_donor(now) {
             self.diverge();
         }
@@ -3443,13 +3456,22 @@ impl Contact {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn.
+    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn. Its
+    /// state is the set's, whatever a peer committed so far.
     pub fn resume(&mut self) {
+        self.resume_through(u64::MAX);
+    }
+
+    /// [`Contact::resume`] on a state shown to be the set's at `end`: a tick
+    /// that ends later and that a peer committed from other reads still puts
+    /// it in doubt.
+    pub(crate) fn resume_through(&mut self, end: u64) {
         if !self.diverged {
             self.own.withdrawn = None;
             self.missed_end = 0;
             self.lost = false;
-            self.ticks.iter_mut().for_each(|s| s.settled = true);
+            let equal = self.ticks.iter_mut().filter(|s| s.end <= end);
+            equal.for_each(|s| s.settled = true);
             self.shadow = false;
             self.awaited.clear();
             self.shadow_units.clear();

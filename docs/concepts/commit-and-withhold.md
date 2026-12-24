@@ -158,6 +158,9 @@ contents, until a unit is compared:
 - A naming resumes the engine it puts first unverified. One that does not
   hear the engine that commits, over a link that loses reports, commits
   beside it.
+- The engine on air misses a read just as another resumes on a unit from
+  before it. The other commits beside it until a report tells it of that
+  tick, and is in doubt again then.
 - An output of L2 alone has no comparison that ends such a split.
 
 A tick the engine on air misses a read of needs the word of every other

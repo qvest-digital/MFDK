@@ -420,7 +420,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // compared again as records and reports arrive.
     if shadow || decision != Decision::Withheld {
         match unit {
-            Some((_, Resume::Resume)) => contact.resume(),
+            Some((_, Resume::Resume)) => contact.resume_through(t.end),
             Some((u, Resume::Wait)) => contact.await_unit(t, u),
             _ => {}
         }
@@ -2483,6 +2483,40 @@ mod tests {
             round(&mut cs, TICK.due + 2 * PERIOD, &[]);
             let case = format!("{digest} {resumed} {stateless}");
             assert_eq!(cs[2].apart() != 0, doubt, "{case}");
+        }
+    }
+
+    // Engine 3 in shadow withheld two ticks, the second read well. A unit
+    // shows its state equal after the first. Engine 1 committed the second
+    // from another read, so engine 3 is in doubt again, and it is not where
+    // engine 1 read the same, in doubt itself or not.
+    #[test]
+    fn a_bad_read_on_air_after_the_unit_compared_puts_the_state_in_doubt() {
+        let doubt = |c: &Contact| c.apart();
+        for (bad, peer_in_doubt) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut cs = in_contact();
+            for c in &mut cs {
+                c.set_built(true, false);
+            }
+            cs[2].missed(1);
+            cs[2].set_shadow(true);
+            if peer_in_doubt {
+                cs[0].missed(1);
+            }
+            let (own, peer) = (doubt(&cs[2]), doubt(&cs[0]));
+            let next = at_tick(2).tick;
+            for t in [&TICK, &next] {
+                cs[2].set_status(t, Kind::Withheld, own, 0, Ids::new(), u64::MAX);
+            }
+            cs[0].set_status(&TICK, Kind::Committed, peer, 0, Ids::new(), u64::MAX);
+            let digest = peer ^ if bad { 7 } else { 0 };
+            cs[0].set_status(&next, Kind::Committed, digest, 0, Ids::new(), u64::MAX);
+            cs[2].resume_through(TICK.end);
+            assert_eq!(doubt(&cs[2]), 0);
+            for k in 1..=2 {
+                round(&mut cs, next.due + k * PERIOD, &[]);
+            }
+            assert_eq!(doubt(&cs[2]) != 0, bad, "bad {bad}, {peer_in_doubt}");
         }
     }
 

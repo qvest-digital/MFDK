@@ -178,3 +178,33 @@ fn an_engine_cut_off_while_the_others_missed_a_read_takes_their_state() {
         }
     }
 }
+
+// Engine 0 is in shadow and engine 1 alone on air. Engine 1 misses a read
+// up to 40 ms before engine 0 commits again on a unit from before that read.
+// A report later engine 0 is out again: the two never run on apart.
+#[test]
+fn a_read_missed_on_air_as_another_comes_back_splits_no_more_than_a_report_takes() {
+    for (block, step) in [(None, 1), (Some(48), 3)] {
+        for seed in 0..3 {
+            let first = |input: &mut Input, _, tick: &dyn Fn(u64) -> u64| {
+                input.missed = vec![(0, tick(800))];
+            };
+            let mut case = case(seed, block, 2, first);
+            let ms = case.tau();
+            let both = |o: &Outcome, t: u64| o.committers.get(&t).map_or(0, Vec::len) == 2;
+            let o = run(&case);
+            let from = 1_000 * MS / ms;
+            let back = (from..).find(|&t| both(&o, t)).unwrap();
+            for before in (0..=(40 * MS).div_ceil(ms)).step_by(step) {
+                case.input.as_mut().unwrap().missed = vec![(0, 800 * MS / ms), (1, back - before)];
+                let o = run(&case);
+                let split = o.conflicts.len() as u64 * ms;
+                assert!(
+                    split <= 10 * MS,
+                    "{block:?}, seed {seed}, {before} before {back}"
+                );
+                assert!(measure(&case, &o, 2).1, "an engine stays out");
+            }
+        }
+    }
+}
