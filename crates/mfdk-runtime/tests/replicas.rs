@@ -1113,27 +1113,14 @@ fn every_engine_restarted_on_an_empty_store_forms_a_fresh_group() {
         runtime.block_on(set.marker.claim(&set.inputs(0))).unwrap(),
         "the set started"
     );
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     assert!(replicas[0].emptied);
+    // A vote lapses where a loaded host proposes again before it was heard:
+    // its voter exits 75 and starts again.
+    restart_empty(&set, &mut replicas);
     let voters: BTreeSet<NodeId> = replicas.iter().map(|r| r.id).collect();
     formed(&replicas, &voters);
-    let restarted = |r: &Replica| {
-        log(r).into_iter().find_map(|e| match e.payload {
-            EntryPayload::Normal(body) => match Entry::decode(&body).ok()?.body {
-                Body::Restart { cause, .. } => Some(cause),
-                _ => None,
-            },
-            _ => None,
-        })
-    };
-    let deadline = Instant::now() + STUCK;
-    let cause = loop {
-        if let Some(cause) = replicas.iter().find_map(restarted) {
-            break cause;
-        }
-        assert!(Instant::now() < deadline, "no Restart appended");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let (_, cause) = restarts(&replicas[0])[0];
     assert_eq!(cause, Cause::AllRestarted);
     for r in replicas {
         r.stop();
