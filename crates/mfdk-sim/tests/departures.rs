@@ -146,3 +146,26 @@ fn at_2_plus_w_the_witness_rolls_first_and_the_engine_after_its_replacement() {
         assert!(o.committed_by[0] >= 95, "seed {seed}: {o:?}");
     }
 }
+
+// At 2 + W a drain evicts an engine as the witness rolls. The eviction
+// takes no gate, and the witness waits at it until the engine's
+// replacement joined: gone at once, they would leave the leader without a
+// majority and the set without its state.
+#[test]
+fn at_2_plus_w_a_roll_waits_for_an_evicted_engines_replacement() {
+    for (seed, witness_ms) in (0..4).flat_map(|seed| [500, 510, 520].map(|ms| (seed, ms))) {
+        let mut case = Case::new(seed);
+        case.witness = true;
+        case.offsets = vec![0; 5];
+        case.replace_ms = Some(200);
+        case.departs = vec![
+            depart(1, 500, Class::Eviction),
+            depart(2, witness_ms, Class::Roll),
+        ];
+        let o = safe(&case);
+        assert_eq!(o.gone_at_once, 1, "seed {seed}, {witness_ms} ms: {o:?}");
+        assert!(o.departed_ms[1] < o.departed_ms[2], "seed {seed}: {o:?}");
+        assert!(o.departed_ms[2].is_some(), "seed {seed}: {o:?}");
+        assert!(o.committed_by[0] >= 95, "seed {seed}: {o:?}");
+    }
+}

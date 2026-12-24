@@ -1032,9 +1032,10 @@ impl Contact {
     /// yet. Every voter of the newest configuration that asks for one,
     /// itself included, and is not held silent gets it at once when it
     /// is not gated. A gated one waits at the departure gate: it passes
-    /// only while no gated `Departure` is outstanding, one the log holds or
-    /// a voter reports committed for a voter the configuration still
-    /// names, and, for a roll or an unknown one, every voter of the newest
+    /// only while no `Departure`, for a resync no gated one, is outstanding,
+    /// one the log holds, `granted` or this call names, or a voter reports
+    /// committed, for a voter the configuration still names, and, for a
+    /// roll or an unknown one, every voter of the newest
     /// configuration is in contact, for a resync the voters it leaves keep
     /// a quorum beside a donor (`Contact::resync_passes`) and no voter
     /// reports departing for another cause, so a roll goes first. Of several
@@ -1088,19 +1089,18 @@ impl Contact {
         }
         let mut out: Vec<_> = asking.iter().filter(|a| !a.2).map(|a| (a.0, a.1)).collect();
         let reported = |v: NodeId| {
-            self.departing_of(v)
-                .is_some_and(|(d, _)| d.committed && d.class.is_some_and(Class::gated))
+            let (d, _) = self.departing_of(v)?;
+            Some((v, d.class.filter(|_| d.committed)?))
         };
-        let outstanding = self
-            .departures
-            .iter()
-            .map(|(_, d, _)| (d.voter, d.class))
-            .chain(granted.iter().copied())
-            .any(|(v, c)| c.gated() && voters.contains(&v))
-            || voters.iter().any(|&v| reported(v));
+        let outstanding = |class: Class| {
+            (self.departures.iter().map(|(_, d, _)| (d.voter, d.class)))
+                .chain(granted.iter().chain(&out).copied())
+                .chain(voters.iter().filter_map(|&v| reported(v)))
+                .any(|(v, c)| (c.gated() || class != Class::Resync) && voters.contains(&v))
+        };
         let passes = |&(v, class, gated, _): &(NodeId, Class, bool, Role)| {
             gated
-                && !outstanding
+                && !outstanding(class)
                 && match class {
                     Class::Resync => self.resync_passes(v, now),
                     _ => voters.iter().all(|&v| self.in_contact(v, now)),

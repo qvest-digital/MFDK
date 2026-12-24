@@ -378,6 +378,35 @@ fn the_gate_passes_one_roll_at_a_time_and_an_eviction_at_once() {
     assert_eq!(cs[0].grant(30 * MS, &[]), [(3, Class::Eviction)]);
 }
 
+// An evicted voter is in contact until it left: a roll waits from its
+// request on, as it would take the majority with it.
+#[test]
+fn the_gate_holds_a_roll_while_an_evicted_voter_leaves() {
+    let mut cs = mesh(Some(3));
+    cs[1].depart(Some(Class::Eviction), false);
+    cs[2].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    let now = 20 * MS;
+    let evicted = (2, Class::Eviction);
+    assert_eq!(cs[0].grant(now, &[]), [evicted]);
+    assert_eq!(cs[0].grant(now, &[evicted]), []);
+    for c in cs.iter_mut() {
+        c.note_departure(id(4), departure(2, Class::Eviction), true);
+    }
+    assert_eq!(cs[0].grant(now, &[]), []);
+    let mut swapped = Config::default();
+    swapped
+        .sets
+        .push(Fixed::from_slice(&[1, 3, 4]).unwrap())
+        .unwrap();
+    cs.push(Contact::new(4, Role::Engine, T));
+    for c in cs.iter_mut() {
+        c.set_config(swapped.clone(), &[]);
+    }
+    rounds(&mut cs, 22 * MS, 40 * MS, &[2]);
+    assert_eq!(cs[0].grant(40 * MS, &[]), [(3, Class::Roll)], "replaced");
+}
+
 // A voter out of contact closes the gate to a roll, which would leave
 // the set without a majority; once it is heard again the roll passes.
 #[test]
