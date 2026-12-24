@@ -322,8 +322,11 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     }
     if contact.named_from(t.start) && !contact.leaves_naming(t.start, now) {
         // Deaf, it cannot tell whether another commits: it resumes once it
-        // passed the fence, which takes reports of a majority.
-        if held.is_some() || contact.passed(t.start, t.end, t.due, now) {
+        // passed the fence, which takes reports of a majority, and knows
+        // that no other committed a tick it withheld under this naming.
+        let heard =
+            contact.passed(t.start, t.end, t.due, now) && !contact.withheld_untold(t.start, now);
+        if held.is_some() || heard {
             contact.resume();
         } else if now < bound {
             return None;
@@ -1373,6 +1376,77 @@ mod tests {
             let now = if heard { back } else { due + T.d };
             assert_eq!(step(&mut cs[0], &c, now), decision, "{commits} {heard}");
             assert_eq!(cs[0].apart() != 0, commits, "{commits} {heard}");
+        }
+    }
+
+    // Engine 1, named first from tick 2 on, withheld that tick, and engine 2
+    // commits it by its rank just before engine 1 decides tick 3. Engine 1
+    // waits for what the others did with tick 2: it stays out beside engine
+    // 2, and resumes where both withheld it.
+    #[test]
+    fn an_engine_named_first_that_withheld_a_tick_waits_for_word_of_it() {
+        use crate::store::Change;
+        let (before, c) = (at_tick(2).tick, at_tick(3));
+        let (due, told) = (c.tick.due, c.tick.due + PERIOD);
+        for (kind, decision) in [
+            (Kind::Committed, None),
+            (Kind::Withheld, Some(Decision::Committed)),
+        ] {
+            let mut cs = in_contact();
+            for e in &mut cs {
+                e.set_built(true, false);
+                e.missed(1);
+                e.set_processed(Some(before.start), None);
+            }
+            cs[0].follow(Change::Committed(&naming(&[1], 0, 40 * MS, 7)), 0);
+            let status = |c: &mut Contact, kind| {
+                c.set_status(&before, kind, c.apart(), 0, Ids::new(), u64::MAX);
+            };
+            status(&mut cs[0], Kind::Withheld);
+            for now in (TICK.due..=due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            assert_eq!(step(&mut cs[0], &c, due), None, "{kind:?}: not told");
+            assert_ne!(cs[0].apart(), 0, "{kind:?}");
+            status(&mut cs[1], kind);
+            status(&mut cs[2], Kind::Withheld);
+            round(&mut cs, told, &[]);
+            assert_eq!(step(&mut cs[0], &c, told), decision, "{kind:?}");
+            assert_eq!(cs[0].apart() == 0, decision.is_some(), "{kind:?}");
+        }
+    }
+
+    // It waits for no word of a tick withheld before that naming applied, nor
+    // of an engine that is silent or that hangs: neither commits any more.
+    #[test]
+    fn an_engine_named_first_waits_for_no_word_that_cannot_come() {
+        use crate::store::Change;
+        let c = at_tick(3);
+        for (withheld, second, processed, decision) in [
+            (2, "heard", 40 * MS, None),
+            (1, "heard", 40 * MS, Some(Decision::Committed)),
+            (2, "hung", 0, Some(Decision::Committed)),
+            (2, "silent", 40 * MS, Some(Decision::Committed)),
+        ] {
+            let mut cs = in_contact();
+            let before = at_tick(withheld).tick;
+            for e in &mut cs {
+                e.set_built(true, false);
+                e.missed(1);
+                e.set_processed(Some(40 * MS), None);
+            }
+            cs[1].set_processed(Some(processed), None);
+            cs[0].follow(Change::Committed(&naming(&[1], 0, 40 * MS, 7)), 0);
+            for i in [0, 2] {
+                let apart = cs[i].apart();
+                cs[i].set_status(&before, Kind::Withheld, apart, 0, Ids::new(), u64::MAX);
+            }
+            for now in (TICK.due..=c.tick.due).step_by(PERIOD as usize) {
+                let silent = second == "silent" && now > TICK.due + PERIOD;
+                round(&mut cs, now, if silent { &[(2, 1)] } else { &[] });
+            }
+            let case = format!("{withheld} {second}");
+            assert_eq!(step(&mut cs[0], &c, c.tick.due), decision, "{case}");
         }
     }
 

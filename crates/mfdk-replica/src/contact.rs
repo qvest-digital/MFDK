@@ -3833,6 +3833,15 @@ impl Contact {
         self.baseline_at(now)?.ids.first().copied()
     }
 
+    /// How far what the newest report of an engine not held silent shows
+    /// processed can trail the tick at `t`: it was sent within w + D of now,
+    /// on a clock within 2g, and at its send every tick past its hold end,
+    /// w + D after the instant this voter decides a tick at the earliest,
+    /// was processed.
+    fn trail(&self, t: u64) -> u64 {
+        2 * (self.timing(t).silence() + self.timing(t).g)
+    }
+
     /// Whether this voter, whose component carries state, leaves the naming
     /// in force at `t` that puts it first, as if learned late: at `now` it
     /// hears an engine commit that processed up to `t`, less what the newest
@@ -3840,13 +3849,8 @@ impl Contact {
     /// naming was stamped, or the leader does not hear it, and this voter's
     /// state may differ from its. One on air by its rank alone counts too
     /// where this voter's state is in doubt: others resume on its units.
-    ///
-    /// The report was sent within w + D of `now`, on a clock within 2g, and
-    /// at its send every tick past its hold end, w + D after the instant
-    /// this voter decides a tick at the earliest, was processed.
     pub fn leaves_naming(&mut self, t: u64, now: u64) -> bool {
-        let timing = self.timing(t);
-        let trail = 2 * (timing.silence() + timing.g);
+        let trail = self.trail(t);
         let commits = |r: &Report| {
             r.own.role == Role::Engine
                 && r.own.processed.is_some_and(|p| p + trail >= t)
@@ -3861,6 +3865,28 @@ impl Contact {
             o.late = true;
         }
         leaves
+    }
+
+    /// Whether an engine this voter hears processed up to `t`, less what its
+    /// report can trail by, and has not told what it did with a tick this
+    /// voter withheld since the naming in force at `t` applied. It can have
+    /// committed that one by its rank.
+    pub fn withheld_untold(&self, t: u64, now: u64) -> bool {
+        let at = self.baseline_at(t).map_or(0, |o| o.at);
+        let trail = self.trail(t);
+        let withheld = |s: &&Status| s.kind == Kind::Withheld && !s.settled && s.end > at;
+        let hides = |s: &Status, r: &Report| {
+            r.own.role == Role::Engine
+                && r.own.processed.is_some_and(|p| p + trail >= t)
+                && !s.told.contains(&r.from)
+        };
+        !self.stateless
+            && (self.ticks.iter().filter(withheld)).any(|s| {
+                (self.peers.iter())
+                    .filter(|p| !self.silent(p.id, now))
+                    .filter_map(|p| p.last.as_ref())
+                    .any(|r| hides(s, r))
+            })
     }
 
     /// When the rank order in force at `t` applied, if that was since this
