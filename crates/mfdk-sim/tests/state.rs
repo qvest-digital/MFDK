@@ -1,5 +1,7 @@
-//! A function that keeps state from its input, under the rule in force:
-//! what the simulation reports of a read that failed on one engine.
+//! A function that keeps state from its input: what a read that failed, a
+//! lost link and an engine that stops or hangs do to its output. A case
+//! declares that state only where it says so ([`declared`]); without, the
+//! engines take the function for a stateless one.
 
 use mfdk_sim::{Case, Class3, Cut, Input, MS, Outcome, Part, Rng, Stall, run};
 use mfdk_time::Rate;
@@ -102,18 +104,27 @@ fn a_leader_lost_with_an_open_entry_leaves_a_1_ms_output_running() {
     }
 }
 
-// The rule in force: one engine whose read failed withholds that tick,
-// then commits the next through on digest 0, from another state.
+// One engine misses a read. Declared, its state is in doubt from that tick
+// on: it commits nothing beside the others until it is shown equal again, and
+// then every tick. Declared stateless though it keeps state, it withholds
+// that tick alone and commits the next from another state: two contents.
 #[test]
-fn a_read_failed_on_one_engine_splits_under_the_rule_in_force() {
+fn a_read_failed_on_one_engine_splits_only_a_function_wrongly_declared_stateless() {
     for (block, tau) in OUTPUTS {
         let tick = 800 / tau;
-        let case = stateful(1, block, &[(1, tick)]);
-        assert_eq!(case.timing.d, 10 * MS);
-        let o = run(&case);
+        let mut case = stateful(1, block, &[(1, tick)]);
+        case.run_ms = 4_500;
+        let wrong = run(&case);
+        let o = run(&declared(case));
+        assert!(o.conflicts.is_empty(), "{block:?}: {:?}", o.conflicts);
         assert!(!o.committers[&tick].contains(&1), "{block:?}");
-        let first = o.conflicts.iter().map(|c| c.0).min();
-        assert_eq!(first, Some(tick + 1), "{block:?}: {:?}", o.apart);
+        for t in 4_000 / tau..4_400 / tau {
+            assert_eq!(o.committers[&t].len(), 3, "{block:?}, tick {t}");
+        }
+
+        assert!(!wrong.committers[&tick].contains(&1), "{block:?}");
+        let first = wrong.conflicts.iter().map(|c| c.0).min();
+        assert_eq!(first, Some(tick + 1), "{block:?}: {:?}", wrong.apart);
     }
 }
 
