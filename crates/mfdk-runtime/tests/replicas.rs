@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, TOLERANCE, again,
-    all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
-    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, start_set, tend,
-    with_witness, with_witness_of,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, Stop, TIMING, TOLERANCE,
+    again, all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
+    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, leading,
+    start_set, tend, with_witness, with_witness_of,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -28,7 +28,7 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::Slot;
 use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
-use mfdk_rt::schedule::{Profile, Schedule, Times};
+use mfdk_rt::schedule::Times;
 use mfdk_runtime::bounds::Failed;
 use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{INVARIANT, REFUSED, UNREACHABLE};
@@ -46,29 +46,6 @@ fn log(r: &Replica) -> Vec<LogEntry> {
         .build()
         .unwrap();
     runtime.block_on(store.try_get_log_entries(0..)).unwrap()
-}
-
-/// The lane schedule of the sets here: 50 ticks a second, one in flight,
-/// at [`TIMING`].
-fn schedule() -> Schedule<mfdk_time::Harness> {
-    let timing = mfdk_rt::schedule::Timing {
-        margin: TIMING.m,
-        hold: TIMING.d,
-        window: TIMING.w,
-        compute: 0,
-        jitter: 0,
-    };
-    let rate = mfdk_time::Rate::new(50, 1).unwrap();
-    Schedule::new(
-        mfdk_time::Harness,
-        rate,
-        1,
-        1,
-        false,
-        Profile::Replicated,
-        timing,
-    )
-    .unwrap()
 }
 
 /// Whether `e` is the timing entry of [`TIMING`].
@@ -206,6 +183,89 @@ fn three_lockstep_engines_form_a_set() {
     for r in replicas {
         r.stop();
     }
+}
+
+// Five engines form a set and commit a tick alike. A majority of five is
+// three: with two engines gone the three left commit on, and with a third
+// gone the two left commit nothing.
+#[test]
+fn five_lockstep_engines_commit_while_three_are_left() {
+    let set = Set::new(5, false);
+    let mut replicas = start_set(&set);
+    let mut lanes = fences(&replicas);
+    let mut tick = 0;
+    /// Decides ticks from `tick` on until every lane says `want`.
+    fn until<const N: usize>(lanes: &mut [Lane], tick: &mut u64, want: bool) {
+        let deadline = Instant::now() + STUCK;
+        while decide(lanes, *tick, [0; N]).0 != [want; N] {
+            assert!(Instant::now() < deadline, "{N} engines never all {want}");
+            *tick += 1;
+        }
+        *tick += 1;
+    }
+    leading(&replicas, || until::<5>(&mut lanes, &mut tick, true));
+    let leave = |lanes: &mut Vec<Lane>, replicas: &mut Vec<Replica>| {
+        lanes.pop();
+        replicas.pop().unwrap().stop();
+    };
+    leave(&mut lanes, &mut replicas);
+    leave(&mut lanes, &mut replicas);
+    // Past the time the two engines' last reports hold a majority of
+    // more than three together.
+    std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
+    leading(&replicas, || until::<3>(&mut lanes, &mut tick, true));
+    leave(&mut lanes, &mut replicas);
+    std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
+    leading(&replicas, || {
+        for _ in 0..3 {
+            assert_eq!(decide(&mut lanes, tick, [0; 2]).0, [false; 2]);
+            tick += 1;
+        }
+    });
+    drop(lanes);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The log of a leader that lost its majority only grows. The write that
+// passes the store's bound is refused and ends the engine with exit 70,
+// its store emptied, so its next start is not refused again.
+#[test]
+fn an_engine_whose_store_is_full_exits_70_and_starts_again() {
+    let set = Set::new(3, false);
+    let mut replicas = start_set(&set);
+    let k = leader(&replicas);
+    let r = replicas.remove(k);
+    replicas.into_iter().for_each(Replica::stop);
+    let body = Body::InputFlow {
+        input: 0,
+        digest: 0,
+        definition: Some("x".repeat(100 << 10)),
+        apply_ns: 0,
+    };
+    let entry = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body,
+    };
+    let bytes = entry.encode().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + STUCK;
+    let e = loop {
+        if let Some(e) = r.stopped() {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "{} bytes held", r.store.bytes());
+        // Nothing commits it, so only the append is waited for.
+        let write = r.raft.client_write(bytes.clone());
+        let _ = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_millis(20), write).await });
+    };
+    assert_eq!(e.code, INVARIANT, "{}", e.message);
+    assert!(r.store.is_empty());
+    r.stop();
+    again(&set, k as u32).stop();
 }
 
 // Once formed() returns, the leader's newest configuration has one half
@@ -1586,15 +1646,6 @@ fn a_diverged_leader_hands_over_and_leaves_to_join_fresh() {
     }
 }
 
-/// Sets its flag when dropped.
-struct Stop<'a>(&'a AtomicBool);
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 // Two engines and the witness form a set of three voters. Slot 0, which
 // created the bootstrap marker, started it under a group epoch of its own,
 // which the other engine took from the first call it admitted; each
@@ -2213,30 +2264,6 @@ fn a_raise_learned_late() -> Result<(), String> {
         r.stop();
     }
     Ok(())
-}
-
-/// Runs `f` with each replica's leader thread taking its turns.
-fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
-    let rate = mfdk_time::Rate::new(50, 1).unwrap();
-    let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        // Ends the leader threads also when a check fails, so the scope
-        // can join them.
-        let _stop = Stop(&stop);
-        for r in replicas {
-            let (splices, stop) = (&splices, &stop);
-            s.spawn(move || {
-                r.lead(
-                    &schedule(),
-                    splices,
-                    (rate, TIMING.lead_min(), &[], &|_, _, _| true),
-                    stop,
-                )
-            });
-        }
-        f()
-    })
 }
 
 /// The replica that leads the set, by its index in `replicas`.
@@ -4477,7 +4504,21 @@ fn a_connection_patched_on_one_replica_is_every_replicas() {
         }
         let (status, why) = patched(2, json!({"master_enable": false})).unwrap_err();
         assert_eq!(status, 423, "{why}");
-        let (status, doc) = patched(2, json!({"activation": {"mode": null}})).unwrap();
+        // A cancel not known to be committed in time answers 500. Sent again,
+        // it reads what is staged first, and writes only while the activation
+        // is still pending. One that crosses the first is answered 500 as too
+        // late, and so sent again too.
+        let mut unknown = false;
+        let deadline = Instant::now() + STUCK;
+        let (status, doc) = loop {
+            match patched(2, json!({"activation": {"mode": null}})) {
+                Err((500, why)) if unknown || why.starts_with("not known to be applied") => {
+                    unknown = true;
+                    assert!(Instant::now() < deadline, "{why}");
+                }
+                answer => break answer.unwrap(),
+            }
+        };
         assert_eq!(status, 200, "{doc}");
         all("cancelled", &|s| s.pending.is_none() && s.active.is_none());
 

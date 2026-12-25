@@ -7,6 +7,7 @@
 mod process;
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -197,9 +198,30 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
     b.set("MFDK_API_LISTEN", "127.0.0.1:0");
     b.set("MFDK_AUTH_MODE", "off");
     let _sources = Sources::start(&b.dir.join("mxl"));
-    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let mut command = b.command();
+    // Every memory lock is refused, so what an input opens is not locked.
+    // SAFETY: both calls are async-signal-safe and read their arguments.
+    unsafe {
+        command.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            const CAP_IPC_LOCK: libc::c_ulong = 14;
+            libc::prctl(libc::PR_CAPBSET_DROP, CAP_IPC_LOCK, 0, 0, 0);
+            match libc::setrlimit(libc::RLIMIT_MEMLOCK, &none) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let rest = lines(&mut child);
     let said = wait_for(&rest, "mfdk: ready");
+    let off = "mfdk: sign-in is off: every request is the admin's";
+    assert!(said.lines().any(|l| l == off), "{said}");
+    let refused = |l: &str| l.starts_with("mfdk: ") && l.contains("mlock: degraded: ");
+    assert!(said.lines().any(refused), "{said}");
     let mut engines = Engines(vec![(child, rest)]);
     members_on_their_channels(&b.dir.join("mxl"), &[FLOW.to_string()], &mut || {});
     let mut lines = said.lines();
@@ -212,7 +234,11 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
         assert_eq!(read(&info), 1.0);
         let offset = format!("mfdk_input_offset_seconds{{input=\"{port}\"}}");
         assert_eq!(read(&offset), 0.0);
+        // The flow its source writes names no lateness.
+        let source = format!("mfdk_input_floor_source{{input=\"{port}\",source=\"untagged\"}}");
+        assert_eq!(read(&source), 1.0);
     }
+    assert!(read("mfdk_rt_unlocked_buffers_total") > 0.0);
     let info = format!(
         "mfdk_output_info{{output=\"{PORT}\",member_flow_id=\"{FLOW}\",output_flow_id=\"{FLOW}\",\
          identity=\"L3\",preference=\"\"}}"

@@ -980,8 +980,9 @@ fn child() -> bool {
 }
 
 /// Runs case `name` as a child in phase `phase` on `dir`, aborted by the
-/// `park` of `at`: the signal it died of, if one killed it.
-fn spawn(name: &str, dir: &Path, phase: &str, at: u32) -> Option<i32> {
+/// `park` of `at`: the signal it died of, if one killed it, and what it
+/// logged.
+fn spawn(name: &str, dir: &Path, phase: &str, at: u32) -> (Option<i32>, String) {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, dir)
@@ -990,15 +991,13 @@ fn spawn(name: &str, dir: &Path, phase: &str, at: u32) -> Option<i32> {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let log = String::from_utf8_lossy(&out.stdout).into_owned();
     match out.status.signal() {
         None => assert_eq!(out.status.code(), Some(0), "{phase}: {stderr}"),
         // Shown where the test then fails.
-        Some(signal) => {
-            let log = String::from_utf8_lossy(&out.stdout);
-            eprintln!("{phase}: signal {signal}: {stderr}{log}");
-        }
+        Some(signal) => eprintln!("{phase}: signal {signal}: {stderr}{log}"),
     }
-    out.status.signal()
+    (out.status.signal(), log)
 }
 
 /// Case `name`: the child dies of the `park` of `at` in `stage`, the
@@ -1006,14 +1005,16 @@ fn spawn(name: &str, dir: &Path, phase: &str, at: u32) -> Option<i32> {
 /// die again.
 fn crash_and_restart(name: &str, at: u32, stage: Stage) {
     let dir = memory();
-    assert_eq!(spawn(name, dir.path(), "crash", at), Some(libc::SIGABRT));
+    let crashed = spawn(name, dir.path(), "crash", at).0;
+    assert_eq!(crashed, Some(libc::SIGABRT));
     let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
     let recorded = recorded.expect("the crash is recorded");
     assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
     let call = recorded.call.expect("in a call");
     assert_eq!((call.stage, call.count), (stage, 1));
-    let restarted = spawn(name, dir.path(), "restart", at);
+    let (restarted, log) = spawn(name, dir.path(), "restart", at);
     assert_eq!(restarted, None, "no crash again");
+    assert!(log.contains(r#""event":"fault.record""#), "{log}");
 }
 
 // A command whose `reduce` aborts the process is recorded in the fault
@@ -1057,7 +1058,7 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
     let name = "a_crash_in_process_is_recorded_and_the_restart_halts_its_tick";
     let dir = memory();
     assert_eq!(
-        spawn(name, dir.path(), "crash-process", 0),
+        spawn(name, dir.path(), "crash-process", 0).0,
         Some(libc::SIGABRT)
     );
     let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
@@ -1066,7 +1067,7 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
     let call = recorded.call.expect("in a call");
     assert_eq!((call.stage, call.count), (Stage::Process, 1));
     assert_eq!(
-        spawn(name, dir.path(), "restart", 0),
+        spawn(name, dir.path(), "restart", 0).0,
         None,
         "no crash again"
     );

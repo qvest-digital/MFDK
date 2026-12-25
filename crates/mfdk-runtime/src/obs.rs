@@ -322,6 +322,7 @@ pub struct Obs {
     pressure: Gauge,
     ring_shortfall: Gauge,
     read_cgroup: Mutex<Option<Instant>>,
+    cgroup: String,
     function: String,
     events: Vec<(String, Vec<String>)>,
     records: Mutex<Option<Consumer<Record>>>,
@@ -499,6 +500,7 @@ impl Obs {
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             ring_shortfall: r.gauge("mfdk_process_ring_shortfall_bytes", &[]),
             read_cgroup: Mutex::default(),
+            cgroup: cgroup::ROOT.into(),
             build: {
                 let mut build = json!({
                     "mfdkVersion": mfdk_obs::VERSION,
@@ -1001,7 +1003,7 @@ impl Obs {
         let mut read = self.read_cgroup.lock().unwrap_or_else(|e| e.into_inner());
         if read.is_none_or(|at| at.elapsed() >= CGROUP_EVERY) {
             *read = Some(Instant::now());
-            let (throttled, pressure) = cgroup::read(cgroup::ROOT);
+            let (throttled, pressure) = cgroup::read(&self.cgroup);
             if let Some(t) = throttled {
                 self.throttled.fetch_max(t, Ordering::Relaxed);
             }
@@ -2488,6 +2490,25 @@ mod tests {
         assert_eq!(shortfall(Some(&bytes.to_string())), 0.0);
     }
 
+    // The throttled time, in seconds, and the pressure of the container's
+    // cgroup reach their series at a turn.
+    #[test]
+    fn the_cgroups_throttling_and_pressure_reach_their_series() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| std::fs::write(cgroup.path().join(name), text).unwrap();
+        file("cpu.stat", "throttled_usec 2500000\n");
+        file("cpu.pressure", "some avg10=12.50\n");
+        let mut o = obs("singleton");
+        o.cgroup = cgroup.path().to_str().unwrap().into();
+        o.sample(Sample::default());
+        let text = o.registry.render();
+        assert_eq!(
+            value(&text, "mfdk_process_cpu_throttled_seconds_total"),
+            2.5
+        );
+        assert_eq!(value(&text, "mfdk_process_cpu_pressure_ratio"), 0.125);
+    }
+
     // Every set-up step mfdk-rt reports is a value of mfdk_rt_setup's step
     // set, its spaces underscores, so that none is skipped.
     #[test]
@@ -2752,6 +2773,34 @@ mod tests {
             (0, 25, 5, [1, 2, 3, 4, 5])
         );
         assert!(ring.as_mut().unwrap().pop().is_none());
+    }
+
+    // Each count of lost records reaches the series of its name: those the
+    // logger did not write, and those the tick thread's ring had no room
+    // for. The tests here share the logger, so a count may grow beside.
+    #[test]
+    fn lost_log_records_reach_their_series() {
+        let o = obs("lockstep");
+        let logger = log::logger();
+        let counts = [
+            ("mfdk_log_records_suppressed_total", logger.suppressed()),
+            (
+                "mfdk_log_records_dropped_total{thread_class=\"control\"}",
+                logger.dropped(),
+            ),
+            ("mfdk_audit_records_dropped_total", logger.audit_dropped()),
+        ];
+        for (series, count) in counts {
+            let lost = 1 << 40;
+            let before = value(&o.registry.render(), series);
+            count.fetch_add(lost, Ordering::Relaxed);
+            let after = value(&o.registry.render(), series);
+            assert!(after - before >= lost as f64, "{series}");
+        }
+        let r = o.records(&descriptor()).unwrap();
+        (0..RECORDS as u64 + 3).for_each(|k| r.log("wrapped", k, &[]));
+        let rt = "mfdk_log_records_dropped_total{thread_class=\"rt\"}";
+        assert_eq!(value(&o.registry.render(), rt), 3.0);
     }
 
     // A turn hands the newest value of a topic to the streams and counts

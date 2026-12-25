@@ -1,8 +1,8 @@
 name: sim-nightly
 
 # The simulator's runs that take too long for every pull request: random
-# faults over 3000 seeds, of which ci runs 60, and every roll of a set to
-# another key, of which ci runs a few per test.
+# faults and random late reads over 3000 seeds each, of which ci runs 60,
+# and every roll of a set to another key, of which ci runs a few per test.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -18,7 +18,7 @@ jobs:
   random-faults:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: never
     steps:
@@ -40,6 +40,14 @@ jobs:
           cargo test --release --locked -p mfdk-sim --test decisions many_random_faults_never_split_a_tick \
             -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/seeds.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/seeds.log"
+
+      - name: Random late reads
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p mfdk-sim --test decisions many_random_late_reads_never_split_a_tick \
+            -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/late-reads.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/late-reads.log"
 
       # A release build makes every run of these tests.
       - name: Rolls

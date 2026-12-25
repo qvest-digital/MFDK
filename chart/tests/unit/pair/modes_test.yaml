@@ -47,3 +47,18 @@ tests:
         documentSelector: {path: metadata.name, value: ns1.r.aux-2}
       - hasDocuments: {count: 3, filterAware: true}
         documentSelector: {path: kind, value: MxlFlowRedundancySet, matchMany: true}
+  - it: hands the configured resources, placement and identity to the engines
+    set:
+      resources: {cpu: "3", memoryBaseMiB: 512}
+      identity: {uid: 1001, gid: 1002}
+      nodeSelector: {disk: fast}
+      tolerations: [{key: media, operator: Exists, effect: NoSchedule}]
+      imagePullSecrets: [{name: pull}]
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-pair')].kind"}
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.requests', value: {cpu: "3", memory: 575Mi}}
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits', value: {memory: 575Mi}}
+      - isSubset: {path: spec.template.spec.securityContext, content: {runAsUser: 1001, runAsGroup: 1002, fsGroup: 1002}}
+      - equal: {path: spec.template.spec.nodeSelector, value: {disk: fast}}
+      - equal: {path: spec.template.spec.tolerations, value: [{key: media, operator: Exists, effect: NoSchedule}]}
+      - equal: {path: spec.template.spec.imagePullSecrets, value: [{name: pull}]}

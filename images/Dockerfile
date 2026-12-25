@@ -62,7 +62,7 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
  && rustup target add "$musl" \
  && cargo auditable build --release --locked -p mfdk-c -p mfdk-libm -p mfdk-c-harness --lib \
  && cargo auditable build --release --locked -p mfdk-rt --bin mfdk-preflight \
- && cargo auditable build --release --locked -p mfdk-example-timecode -p mfdk-example-count --bins \
+ && cargo auditable build --release --locked -p mfdk-example-timecode -p mfdk-example-count --bin mfdk-example-timecode --bin mfdk-example-count \
  && cargo auditable build --release --locked -p mfdk-witness --target "$musl" \
  && for f in /target/release/mfdk-example-timecode /target/release/mfdk-example-count; do \
       readelf -S "$f" | grep -q '\.dep-v0' || { echo "$f carries no crate list" >&2; exit 1; }; \
