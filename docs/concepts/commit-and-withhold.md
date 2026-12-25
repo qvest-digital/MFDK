@@ -116,7 +116,7 @@ The state on air is the set's. The engines in doubt come back with it:
   so a repair takes a start of the process and the join. The kubelet backs
   off a container that restarts often.
 - With every state in doubt, one engine commits by its rank, at equal ranks
-  the lowest id. The content can jump there once. It keeps its state unless
+  the lowest id. The content can jump there. It keeps its state unless
   every engine it hears missed a read; then it
   [resets it](#a-reset-of-the-memory) first.
   The next naming puts that engine first, which ends its doubt, and the
@@ -145,7 +145,8 @@ resumes on a unit, or at a later naming. While its own state is in doubt,
 that holds beside an engine that told it committed a tick the one named first
 withheld too, also by its rank alone, since others resume on that one's
 units. The newest report of an engine not
-held silent can trail the tick by `2 (w + D + g)`, and counts up to that.
+held silent can trail the tick by `2 (w + D + min(M, 2 ms) + g)`, and counts
+up to that.
 
 A commit by rank can also be under way, unheard, as the naming applies. The
 engine named first therefore resumes only once it passed the fence for the
@@ -266,7 +267,10 @@ engine 2    misread   withheld         withheld shadow,    first whole unit
 - From R on it still commits by its rank alone, and the others take its
   state. Two engines that reset at one tick compute equal units and need no
   transfer. An engine that reset and then sees a better one commit takes
-  that one's state.
+  that one's state. At ticks of 1 ms engines can go on air from resets a
+  few ticks apart before one hears that another committed, so the content can
+  jump once per engine that resets, all within
+  `2 (w + D + min(M, 2 ms) + g)`.
 - A naming that applied by R says nothing of the state from R on, so it
   resumes no engine that reset. A later one does.
 - The commands keep their effect, those applied before R too: they are in

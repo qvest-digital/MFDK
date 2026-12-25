@@ -115,21 +115,36 @@ fn engines_that_missed_different_reads_all_commit_again() {
 
 // A grain went bad under every engine at once, on each with other bytes.
 // No state is free of it, so one starts from the initial one, within
-// 100 ms, and the others take it. No engine resets twice.
+// 100 ms, and the others take it. No engine resets twice. At ticks of 1 ms
+// the others can go on air from their own resets before they hear of the
+// first: the content jumps up to once per engine, as with seed 230, no
+// later than a report can trail a tick.
 #[test]
 fn a_set_whose_every_state_took_a_misread_goes_on_from_the_initial_one() {
     let bad = |input: &mut Input, n: usize, tick: &dyn Fn(u64) -> u64| {
         input.suspect = (0..n).map(|v| (v, tick(800))).collect();
     };
-    recovers((100, 1, 0), false, bad);
+    recovers((100, 3, 0), false, bad);
     for block in OUTPUTS {
         for engines in [3, 2] {
-            let case = case(0, block, engines, bad);
-            let o = run(&case);
-            let on = (800 * MS / case.tau()..).find(|t| o.jumps.contains(t));
-            let at = |v| o.resets.iter().filter(|r| r.0 == v).count();
-            assert!(on.is_some_and(|t| o.resets.iter().any(|r| r.1 == t)));
-            assert!((0..engines).all(|v| at(v) <= 1), "{:?}", o.resets);
+            for seed in (0..6).chain([230]) {
+                let case = case(seed, block, engines, bad);
+                let o = run(&case);
+                let what = format!("{block:?}, {engines} engines, seed {seed}");
+                let from = 800 * MS / case.tau();
+                let jumps: Vec<u64> = o.jumps.iter().copied().filter(|&t| t >= from).collect();
+                let reset = |t: &u64| o.resets.iter().any(|r| r.1 == *t);
+                assert!(
+                    !jumps.is_empty() && jumps.iter().all(reset),
+                    "{what}: {jumps:?}"
+                );
+                let trail = 2 * (case.timing.silence() + case.timing.g);
+                let apart = if block.is_some() { trail } else { 0 };
+                let last = (jumps[jumps.len() - 1] - jumps[0]) * case.tau();
+                assert!(last <= apart, "{what}: {jumps:?}");
+                let at = |v| o.resets.iter().filter(|r| r.0 == v).count();
+                assert!((0..engines).all(|v| at(v) <= 1), "{what}: {:?}", o.resets);
+            }
         }
     }
 }
