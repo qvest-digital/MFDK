@@ -522,16 +522,15 @@ mod tests {
         }
     }
 
-    // A voter judged out reads `clockOut: true` in /replicas, and false
-    // once cleared.
-    #[test]
-    fn replicas_shows_a_voter_judged_out_by_its_clock() {
-        use mfdk_replica::entry::{Body, Entry};
-        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-        use std::time::Duration;
+    fn listen() -> std::net::TcpListener {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    }
 
-        let dir = std::env::temp_dir().join(format!("mfdk-witness-out-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// What starts a witness of no engines on a fresh `dir`.
+    fn alone(dir: &Path, series: &Series) -> Params {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+
+        let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir.join("store")).unwrap();
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -543,33 +542,151 @@ mod tests {
             reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
         )]
         let provider = Arc::new(ring::default_provider());
-        let registry = Arc::new(Registry::new());
-        let mut series = Series::new(&registry, []);
         let at = ("w", witness::SLOT);
         let (every, watch) = (pki::Renew::default(), series.peer_tls.clone());
-        let (acceptor, connector) =
-            pki::tls(provider, &dir, at, "127.0.0.1", every, watch).unwrap();
-        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let params = Params {
+        let (acceptor, connector) = pki::tls(provider, dir, at, "127.0.0.1", every, watch).unwrap();
+        Params {
             cluster: "w".into(),
             store: dir.join("store"),
             peers: Vec::new(),
-            listener: bind(),
-            contact: bind(),
+            listener: listen(),
+            contact: listen(),
             acceptor,
             connector,
             timing: START,
             draw: mfdk_replica::fresh,
+        }
+    }
+
+    /// Starts the witness of `params` as the leader of itself alone.
+    async fn leading(params: Params) -> Witness {
+        let w = Witness::start(params).await.unwrap();
+        let own = std::collections::BTreeMap::from([(w.id, Default::default())]);
+        w.raft.initialize::<_>(own).await.unwrap();
+        let leads = w.raft.wait(Some(std::time::Duration::from_secs(10)));
+        leads.current_leader(w.id, "it leads").await.unwrap();
+        w
+    }
+
+    // The two alerts on the witness compare its log's bytes with their cap,
+    // and read whether its measurements ask for a longer w than the one in
+    // force.
+    #[test]
+    fn the_witness_exports_its_log_and_whether_it_is_late() {
+        use mfdk_replica::report::{Config, Echo, Report};
+
+        let dir = std::env::temp_dir().join(format!("mfdk-witness-late-{}", std::process::id()));
+        let registry = Registry::new();
+        let mut series = Series::new(&registry, []);
+        let params = alone(&dir, &series);
+        let health = Health::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut sample = |w: &Witness| {
+            series.sample(w, &health, "producing");
+            let text = registry.render();
+            ["bytes", "cap_bytes", "late"].map(|s| {
+                let name = match s {
+                    "late" => "mfdk_witness_late ".to_owned(),
+                    s => format!("mfdk_witness_log_{s} "),
+                };
+                let line = text.lines().find_map(|l| l.strip_prefix(&name));
+                line.expect(&name).parse::<f64>().unwrap()
+            })
         };
+        runtime.block_on(async {
+            let w = leading(params).await;
+            let held = w.store.bytes();
+            assert!(held > 0);
+            assert_eq!(sample(&w), [held as f64, LOG_CAP as f64, 0.0]);
+            // An engine that answers each report at once, over the 10,000
+            // samples a measurement takes: with no send jitter the
+            // measurement lies under w, with one of w above it. The rounds go
+            // on until the sample falls while the engine is in contact.
+            const ENGINE: u64 = 1;
+            let mut seq = 0;
+            let mut rounds = |n: u64, jitter: u64| {
+                w.exchange.with(|c, now| {
+                    let mut config = Config::default();
+                    config.sets.push(Default::default()).unwrap();
+                    config.sets[0].extend([w.id, ENGINE]);
+                    c.set_config(config, &[]);
+                    for _ in 0..n {
+                        seq += 1;
+                        let mut sent = None;
+                        c.period(now, |_, r| sent = Some((r.process, r.seq)));
+                        let (process, echoed) = sent.expect("a report to the engine");
+                        let answer = Report {
+                            from: ENGINE,
+                            seq,
+                            sent_at: now,
+                            echo: Some(Echo {
+                                process,
+                                seq: echoed,
+                                received_at: now,
+                                silent_at: None,
+                            }),
+                            ..Report::default()
+                        };
+                        c.fold(&answer, now, now);
+                        c.record_jitter(jitter, now);
+                    }
+                });
+            };
+            let measured = || w.exchange.with(|c, now| c.measured_w(now)).is_some();
+            let within = std::time::Duration::from_secs(10);
+            rounds(10_000, 0);
+            let deadline = std::time::Instant::now() + within;
+            loop {
+                let before = measured();
+                let late = sample(&w)[2];
+                assert_eq!(late, 0.0, "a measurement under w");
+                if before && measured() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "never measured");
+                rounds(1, 0);
+            }
+            rounds(10_000, START.w);
+            let deadline = std::time::Instant::now() + within;
+            while sample(&w)[2] != 1.0 {
+                assert!(std::time::Instant::now() < deadline, "never late");
+                rounds(1, START.w);
+            }
+            w.raft.shutdown().await.unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Records the logger did not write count in the series of the reason.
+    #[test]
+    fn lost_log_records_reach_their_series() {
+        let r = Registry::new();
+        let _series = Series::new(&r, []);
+        let logger = mfdk_obs::log::logger();
+        logger.suppressed().fetch_add(1000, Ordering::Relaxed);
+        let text = r.render();
+        assert!(!text.contains("mfdk_log_records_suppressed_total 0\n"));
+        assert!(text.contains("mfdk_log_records_dropped_total{thread_class=\"control\"} 0\n"));
+        logger.dropped().fetch_add(1000, Ordering::Relaxed);
+        let dropped = "mfdk_log_records_dropped_total{thread_class=\"control\"} 1000\n";
+        assert!(r.render().contains(dropped));
+    }
+
+    // A voter judged out reads `clockOut: true` in /replicas, and false
+    // once cleared.
+    #[test]
+    fn replicas_shows_a_voter_judged_out_by_its_clock() {
+        use mfdk_replica::entry::{Body, Entry};
+
+        let dir = std::env::temp_dir().join(format!("mfdk-witness-out-{}", std::process::id()));
+        let registry = Arc::new(Registry::new());
+        let mut series = Series::new(&registry, []);
+        let params = alone(&dir, &series);
         let health = Arc::new(Health::default());
-        let ops = mfdk_obs::ops::serve(bind(), health.clone().routes(registry.clone())).unwrap();
+        let ops = mfdk_obs::ops::serve(listen(), health.clone().routes(registry.clone())).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let w = Witness::start(params).await.unwrap();
-            let own = std::collections::BTreeMap::from([(w.id, Default::default())]);
-            w.raft.initialize::<_>(own).await.unwrap();
-            let leads = w.raft.wait(Some(Duration::from_secs(10)));
-            leads.current_leader(w.id, "it leads").await.unwrap();
+            let w = leading(params).await;
             for out in [true, false] {
                 let body = Body::ClockVerdict { voter: w.id, out };
                 let entry = Entry {
