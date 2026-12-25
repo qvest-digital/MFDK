@@ -1,6 +1,8 @@
 //! The cases of the kind step.
 
 mod control;
+mod roll;
+pub use roll::{REFUSED_S, ROLLED_S, key_change, red_002, restarting};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -277,23 +279,9 @@ pub fn cfg_003(run: &Run) -> Outcome {
         // others then refuse: every engine commits and is available first.
         // A roll started while the engines were Ready for less than the
         // StatefulSet's minReadySeconds replaced every engine at once.
-        let start = Instant::now();
-        let engine = loop {
-            let set = engine_set(run.cluster, rel)?;
-            // Availability can lag a restart. Establish both conditions
-            // in the same attempt before changing the revision.
-            let why = if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
-                match advancing(run.cluster, ns, &engines)? {
-                    Ok(()) => break set,
-                    Err(why) => why,
-                }
-            } else {
-                "not every engine available".into()
-            };
-            if start.elapsed() >= READY_WITHIN {
-                return Ok(Err(format!("the set did not settle: {why}")));
-            }
-            thread::sleep(Duration::from_secs(2));
+        let engine = match settled(run.cluster, rel, &engines)? {
+            Ok(set) => set,
+            Err(why) => return Ok(Err(why)),
         };
         let old = engine["status"]["currentRevision"]
             .as_str()
@@ -1001,10 +989,19 @@ fn advancing(
     }
 }
 
-/// Why `now`, a `/status`, has not committed past `before`: an output
-/// without ticks past its earlier count, or whose member is not
-/// committing. A status with no output has committed nothing.
+/// Why `now`, a `/status`, has not committed past `before` or does not
+/// commit now: [`idle`], or an output whose member is not committing.
 fn behind(before: &Value, now: &Value) -> Option<String> {
+    let mut outputs = now["outputs"].as_array().into_iter().flatten();
+    let not = outputs.find(|o| o["member"] != "committing");
+    not.map(|o| format!("{}'s member is {}", o["name"], o["member"]))
+        .or_else(|| idle(before, now))
+}
+
+/// Why no tick was committed from `before` to `now`: an output without
+/// ticks past its earlier count. A status with no output has committed
+/// nothing.
+fn idle(before: &Value, now: &Value) -> Option<String> {
     let outputs = now["outputs"]
         .as_array()
         .map(Vec::as_slice)
@@ -1022,9 +1019,6 @@ fn behind(before: &Value, now: &Value) -> Option<String> {
     };
     for o in outputs {
         let port = o["name"].as_str().unwrap_or_default();
-        if o["member"] != "committing" {
-            return Some(format!("{port}'s member is {}", o["member"]));
-        }
         let (was, is) = (
             ticks(before, port).unwrap_or(0),
             ticks(now, port).unwrap_or(0),
@@ -1044,6 +1038,32 @@ fn delete(cluster: &Cluster, namespace: &str, pod: &str) -> Result<String, Infra
         .to_owned();
     cluster.kubectl(&["delete", "pod", pod, "-n", namespace, "--wait=false"])?;
     Ok(uid)
+}
+
+/// Waits up to [`READY_WITHIN`] until every engine is available and
+/// commits, and returns the engine StatefulSet. Availability can lag a
+/// restart, so one attempt establishes both.
+fn settled(
+    cluster: &Cluster,
+    rel: &Release,
+    engines: &[String],
+) -> Result<Result<Value, String>, Infra> {
+    let start = Instant::now();
+    loop {
+        let set = engine_set(cluster, rel)?;
+        let why = if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
+            match advancing(cluster, &rel.namespace, engines)? {
+                Ok(()) => return Ok(Ok(set)),
+                Err(why) => why,
+            }
+        } else {
+            "not every engine available".into()
+        };
+        if start.elapsed() >= READY_WITHIN {
+            return Ok(Err(format!("the set did not settle: {why}")));
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
 }
 
 /// Waits up to [`READY_WITHIN`] until `pod` is a Ready pod other than
@@ -1391,7 +1411,8 @@ mod tests {
                 .filter(|id| eligible(d, id))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(selected(&d), ids);
+        assert_eq!(selected(&d), ids[..9]);
+        assert_eq!(ids[9..], [RED_002]);
         d["parameters"] = json!({});
         d["components"][0]["profile"] = json!({"values":["lockstep"]});
         assert_eq!(
