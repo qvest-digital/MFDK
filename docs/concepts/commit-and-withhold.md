@@ -285,6 +285,28 @@ sees one `replica.memory_reset` and one step of
 `mfdk_replica_memory_resets_total` a minute per engine at most, and between
 them content that holds the fills of the missed reads.
 
+### No engine with a memory
+
+An engine that starts, also again on its own store, has no memory: it takes
+the set's from an engine that has one. Once the last such engine is gone, or
+the processes of all start again at once, no engine can hand a memory over. An
+engine without one then starts from the initial signal state, as in a reset
+(`Contact::ask_first`), after 1 s, at any tick rate, in which
+
+- it heard of no engine with a memory, of any key, directly or through another
+  voter, nor of one that [replays a copy](joins.md) of it; and
+- a majority of the voters heard it.
+
+It counts as an engine in doubt: one commits, by its rank, and the others take
+its state. An engine of a key the set does not run then can also be first: the
+leader names its key ([Handing the output back](#handing-the-output-back)). A
+`Restart` still to apply gives a whole new
+[group](replication.md#restart-empty) its memory instead.
+
+An engine that stands still or is cut off for less than 1 s keeps its memory.
+After longer its memory may be replaced: it hears another commit, stays out and
+takes that one's state.
+
 ## Evidence
 
 A held tick commits through once every other engine voter of each set
@@ -652,7 +674,8 @@ none. So a set whose leader cannot name a baseline stays ready too.
 A replica of a function with signal state takes that state from a peer
 of its own key. The first replica of a new key has none, so it is never
 built and never ready, and the roll stops at it with the old key still
-committing.
+committing. If the engines of the old key are then lost, it starts from the
+[initial state](#no-engine-with-a-memory) and the output passes to its key.
 
 ## The leader's turn
 

@@ -103,7 +103,10 @@ sequenceDiagram
   the replay computes.
 - **Donor.** `Contact::donor` names an engine heard and not held silent,
   of the joiner's key and config hash, built and not diverged, a
-  committing one first. The core travels on the transfer channel
+  committing one first. Where no engine heard has a signal state for 1 s,
+  the joiner starts from the
+  [initial one](commit-and-withhold.md#no-engine-with-a-memory).
+  The core travels on the transfer channel
   (`Network::core`, `Endpoint::donate`): a head, then the bytes in
   chunks of 1 MiB. A core of more than the declared
   `state.signalMaxBytes`, which is at most `CORE_MAX` (256 MiB), or of

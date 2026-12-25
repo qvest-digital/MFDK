@@ -378,8 +378,8 @@ store in place and leaves with the cause `diverged`, and its next start
 joins through a snapshot or, for an unbounded state, a core. A diverged
 leader hands the lead over by silence first, as a departing leader
 does, to an engine voter that is not diverged, and leaves once it
-follows. A diverged engine with no such peer, and that does not depart,
-rebuilds in place instead: it takes its own state as the set's,
+follows. A diverged engine with no such peer rebuilds in place instead,
+unless the log holds its `Departure`: it takes its own state as the set's,
 withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
 
 That state must be one the log leads to. An engine whose

@@ -444,6 +444,32 @@ fn only_the_engine_that_started_an_unbounded_set_commits() {
     }
 }
 
+// The engine that started an unbounded set is lost before another took its
+// state: nobody can hand it over, so the others ask for the initial one.
+#[test]
+fn an_unbounded_set_that_lost_its_only_state_asks_for_the_initial_one() {
+    let set = Set::of("unbounded", 3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    replicas.remove(0).stop();
+    let mut fences = fences(&replicas);
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let resets = |r: &Replica| r.exchange.with(|c, now| c.place_reset(now));
+        for tick in 0.. {
+            decide(&mut fences, tick, [0; 3]);
+            if replicas.iter().any(resets) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no engine asked for a reset");
+        }
+    });
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
 // Slot 0 restarted on a store emptied when full, after it held the set,
 // finds the set's bootstrap marker and does not start the set again.
 // Started anew, it would be the one voter of a set of its own and commit

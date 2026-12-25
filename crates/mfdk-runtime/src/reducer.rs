@@ -55,7 +55,7 @@
 //! The same plan resets the signal state of one replica in a running group,
 //! at the tick just stepped, where its contact core asks for it: no engine
 //! it hears holds a state without a misread
-//! ([`mfdk_replica::contact::Contact::ask_reset`]).
+//! ([`mfdk_replica::contact::Contact::ask_reset`]), or none holds a state.
 //!
 //! A replica that restarts with a fault record a fatal signal wrote runs
 //! the same reset first, up to the tick boundary before the faulted
@@ -873,7 +873,7 @@ where
             log::log(
                 events::REPLICA_MEMORY_RESET,
                 &format!(
-                    "the signal state is the initial one from tick {k}: no engine heard holds one without a misread"
+                    "the signal state is the initial one from tick {k}: no engine heard holds a sound one"
                 ),
                 json!({"tick": k}),
             );
