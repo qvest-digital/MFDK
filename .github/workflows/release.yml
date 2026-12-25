@@ -197,11 +197,11 @@ jobs:
           esac
           bin=$RUNNER_TEMP/bin
           mkdir -p "$bin"
-          curl -fsSL -o "$bin/cosign" \
+          curl -fsSL --retry 5 -o "$bin/cosign" \
             "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-$arch"
           echo "$cosign_sha  $bin/cosign" | sha256sum -c -
           chmod +x "$bin/cosign"
-          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" \
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/trivy.tgz" \
             "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_$trivy.tar.gz"
           echo "$trivy_sha  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$bin" trivy
@@ -381,7 +381,7 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL -o "$RUNNER_TEMP/bin/cosign" \
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/bin/cosign" \
             "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
           echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bin/cosign"
@@ -468,10 +468,10 @@ jobs:
           set -eu
           bin=$RUNNER_TEMP/bin
           mkdir -p "$bin"
-          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
           echo "$HELM_SHA256  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$bin" --strip-components 1 linux-amd64/helm
-          curl -fsSL -o "$bin/cosign" \
+          curl -fsSL --retry 5 -o "$bin/cosign" \
             "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
           echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  $bin/cosign" | sha256sum -c -
           chmod +x "$bin/cosign"
