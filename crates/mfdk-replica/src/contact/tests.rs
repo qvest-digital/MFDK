@@ -698,7 +698,7 @@ fn a_commit_known_before_the_deadline_holds_the_entry_in_time() {
     assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
     c.committed(id(1, 5), A, None, DEADLINE - 1);
     assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
-    assert!(!c.unresolved_through(A, DEADLINE));
+    assert!(!c.in_doubt(A, DEADLINE));
 }
 
 // An entry that builds the lane is held in time only where the lane
@@ -741,8 +741,8 @@ fn a_commit_known_at_the_deadline_leaves_the_entry_unresolved() {
     c.stored(id(1, 5), A, None, 10 * MS);
     c.committed(id(1, 5), A, None, DEADLINE);
     assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
-    assert!(c.unresolved_through(A, DEADLINE));
-    assert!(!c.unresolved_through(A - 1, DEADLINE));
+    assert!(c.in_doubt(A, DEADLINE));
+    assert!(!c.in_doubt(A - 1, DEADLINE));
     // Its reducer holds the entry; one held in time it applies.
     c.committed(id(1, 6), A, None, DEADLINE - 1);
     assert_eq!(c.unresolved_here().collect::<Vec<_>>(), [5]);
@@ -778,7 +778,7 @@ fn a_commit_learned_only_from_the_other_follower_leaves_the_entry_unresolved() {
     assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
     c.period(DEADLINE, |_, _| {});
     assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
-    assert_ne!(c.unresolved_digest(A, DEADLINE), 0);
+    assert!(c.in_doubt(A, DEADLINE));
     // Its own log's commit in time counts, also after the listing.
     let mut c = Contact::new(1, Role::Engine, T);
     c.fold(&listing, 10 * MS, 10 * MS);
@@ -890,7 +890,7 @@ fn a_fault_void_is_held_from_its_apply_point() {
     assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
     assert_eq!(held(&c, id(1, 6)), None);
     c.follow(Change::Committed(&void), DEADLINE);
-    assert!(c.unresolved_through(A, DEADLINE));
+    assert!(c.in_doubt(A, DEADLINE));
 }
 
 #[test]
@@ -958,11 +958,11 @@ fn an_entry_a_peer_could_not_list_holds_ticks_from_its_apply_point() {
     let mut r = report(2, 1, &[], None);
     r.unlisted_min = Some(A);
     c.fold(&r, 10 * MS, 10 * MS);
-    assert!(c.unresolved_through(A, 11 * MS));
-    assert!(!c.unresolved_through(A - 1, 11 * MS));
+    assert!(c.in_doubt(A, 11 * MS));
+    assert!(!c.in_doubt(A - 1, 11 * MS));
     // A later report that lists everything clears it.
     c.fold(&report(2, 2, &[], None), 12 * MS, 12 * MS);
-    assert!(!c.unresolved_through(A, 13 * MS));
+    assert!(!c.in_doubt(A, 13 * MS));
 }
 
 #[test]
@@ -1084,13 +1084,22 @@ fn a_change_of_timing_is_held_by_the_earlier_of_its_deadlines() {
 /// The committed entry at `index` that decides the entry at `of`, with no
 /// verdict: one that carries no command stands.
 pub(super) fn decided(index: u64, of: u64) -> openraft::Entry<crate::TypeConfig> {
+    with_verdicts(index, of, vec![])
+}
+
+/// Entry `index` decides the entry at `of` with `verdicts`.
+fn with_verdicts(
+    index: u64,
+    of: u64,
+    verdicts: Vec<crate::entry::Verdict>,
+) -> openraft::Entry<crate::TypeConfig> {
     use crate::entry::{Body, Entry};
     let entry = Entry {
         e_ns: 0,
         floor_ns: 0,
         body: Body::Decide {
             index: of,
-            verdicts: vec![],
+            verdicts,
         },
     };
     openraft::Entry {
@@ -1109,10 +1118,10 @@ fn a_change_learned_late_takes_effect_once_its_decision_commits() {
         let mut c = Contact::new(1, Role::Engine, from);
         c.committed(id(1, 7), A, Some(to), 3 * A);
         assert_eq!(c.timing(3 * A), from, "undecided");
-        assert!(c.unresolved_through(A, 3 * A));
+        assert!(c.in_doubt(A, 3 * A));
         c.follow(Change::Committed(&decided(8, 7)), 3 * A);
         assert_eq!((c.timing(A - 1), c.timing(A)), (from, to));
-        assert!(!c.unresolved_through(u64::MAX, 3 * A));
+        assert!(!c.in_doubt(u64::MAX, 3 * A));
         // An entry that changes no timing, and one held in time, whose
         // change is in force already, leave the values as they are.
         c.committed(id(1, 9), 5 * A, Some(from), 3 * A);
@@ -1208,6 +1217,7 @@ fn a_voter_that_learned_a_change_late_never_commits_other_content() {
                 tick,
                 k: 0,
                 digest: 0,
+                read: 0,
                 may_commit_through: true,
                 rank: 0,
                 halted: false,
@@ -1276,6 +1286,7 @@ fn an_entry_after_an_undecided_change_is_applied_by_no_voter_that_knew_it_late()
                     tick,
                     k: 0,
                     digest: 0,
+                    read: 0,
                     may_commit_through: true,
                     rank: 0,
                     halted: false,
@@ -3070,62 +3081,13 @@ fn statuses_travel_as_runs_and_unresolved_entries_by_index() {
 }
 
 #[test]
-fn the_unresolved_digest_is_equal_for_equal_unresolved_entries() {
-    let mut a = mesh(2).remove(0);
-    let mut b = mesh(2).remove(1);
-    assert_eq!(a.unresolved_digest(A, DEADLINE), 0);
-    for c in [&mut a, &mut b] {
-        c.stored(id(1, 5), A, None, 10 * MS);
-        c.committed(id(1, 5), A, None, DEADLINE);
-    }
-    let d = a.unresolved_digest(A, DEADLINE);
-    assert_ne!(d, 0);
-    assert_eq!(d, b.unresolved_digest(A, DEADLINE));
-    b.stored(id(1, 6), A, None, 10 * MS);
-    b.committed(id(1, 6), A, None, DEADLINE);
-    assert_ne!(d, b.unresolved_digest(A, DEADLINE));
-    assert_eq!(b.unresolved_digest(A - 1, DEADLINE), 0);
-}
-
-// Two voters hold a cancel unresolved. The one that had committed it when
-// its reducer read the tick held the target back, the other applied it: the
-// digest keeps them from committing the tick as alike.
-#[test]
-fn voters_that_hold_a_cancel_unresolved_differ() {
-    use crate::entry::{Batch, CANCEL, Envelope, Late, Receipt, Stamp, When};
-    let cancel = Envelope {
-        id: crate::entry::CommandId([1; 16]),
-        idem: None,
-        principal: Default::default(),
-        name: CANCEL.into(),
-        digest: [0; 32],
-        args: [5; 16].to_vec(),
-        requested: When::Immediate,
-        late: Late::Earliest,
-        expires: None,
-        preempt: false,
-        received: Receipt { replica: 1, tai: 0 },
-    };
-    let stamp = Stamp {
-        apply_at: A,
-        floor: 0,
-        lead: 0,
-        late_by: 0,
-        term: 1,
-    };
-    let mut batch = Batch::new(0, 0);
-    batch.push(cancel, stamp).unwrap();
-    let entry = openraft::Entry::<crate::TypeConfig> {
-        log_id: id(1, 5),
-        payload: EntryPayload::Normal(batch.finish().encode().unwrap()),
-    };
-    let digests = [0, 1].map(|v| {
-        let mut c = mesh(2).remove(v);
-        c.follow(Change::Stored(&entry), 10 * MS);
-        c.unresolved_digest(A, DEADLINE)
-    });
-    assert!(digests.iter().all(|d| *d != 0));
-    assert_ne!(digests[0], digests[1]);
+fn a_tick_is_in_doubt_from_the_apply_point_of_an_unresolved_entry() {
+    let mut c = mesh(2).remove(0);
+    assert!(!c.in_doubt(A, DEADLINE));
+    c.stored(id(1, 5), A, None, 10 * MS);
+    c.committed(id(1, 5), A, None, DEADLINE);
+    assert!(c.in_doubt(A, DEADLINE));
+    assert!(!c.in_doubt(A - 1, DEADLINE));
 }
 
 // A 50p output beside a 1 ms one whose status changes every tick: more
@@ -3193,7 +3155,7 @@ fn an_entry_restored_above_the_snapshot_and_applied_before_the_restart_degrades_
     c.follow(Change::Restored(&stored_entry(id(1, 6), 0, now + MS)), now);
     c.follow(Change::Committed(&stored_entry(id(1, 5), 0, 50 * MS)), now);
     assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
-    assert_eq!(c.unresolved_digest(now, now), 0);
+    assert!(!c.in_doubt(now, now));
     assert_eq!(held(&c, id(1, 6)), Some(Held::Unresolved));
     let mut listed = None;
     c.set_config(config(&[&[1, 2]]), &[]);
@@ -3230,7 +3192,7 @@ fn a_restored_entry_committed_after_a_tick_was_processed_is_unresolved() {
     c.follow(Change::Restored(&e), now);
     c.period(now + 20 * MS, |_, _| {});
     assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
-    assert_ne!(c.unresolved_digest(now, now + 20 * MS), 0);
+    assert!(c.in_doubt(now, now + 20 * MS));
     c.set_processed(Some(now + 20 * MS), None);
     c.follow(Change::Committed(&e), now + 30 * MS);
     assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
@@ -3247,10 +3209,10 @@ fn an_installed_snapshot_settles_the_entries_it_covers() {
     let above = stored_entry(id(1, 7), 0, 400 * MS);
     c.follow(Change::Restored(&covered), now);
     c.follow(Change::Stored(&above), now);
-    assert_ne!(c.unresolved_digest(now, now + 20 * MS), 0);
+    assert!(c.in_doubt(now, now + 20 * MS));
     c.follow(Change::Installed(id(1, 6)), now + 10 * MS);
     assert_eq!(held(&c, id(1, 5)), None);
-    assert_eq!(c.unresolved_digest(now, now + 20 * MS), 0);
+    assert!(!c.in_doubt(now, now + 20 * MS));
     assert_eq!(held(&c, id(1, 7)), Some(Held::Awaited));
     assert_eq!(c.last_committed(), Some(id(1, 6)));
 }
@@ -3523,12 +3485,12 @@ fn a_naming_only_reports_call_committed_degrades_its_ticks() {
         }
         c.fold(&listing, MS, MS);
         assert!(!c.version_mismatch(at), "its log did not commit it");
-        assert_eq!(c.unresolved_digest(at, deadline - 1), 0);
-        assert_eq!(c.unresolved_digest(at - 1, deadline), 0);
-        assert_ne!(c.unresolved_digest(at, deadline), 0);
+        assert!(!c.in_doubt(at, deadline - 1));
+        assert!(!c.in_doubt(at - 1, deadline));
+        assert!(c.in_doubt(at, deadline));
         c.follow(Change::Committed(&entry), deadline - 1);
         assert!(!c.version_mismatch(at - 1) && c.version_mismatch(at));
-        assert_eq!(c.unresolved_digest(at, deadline), 0);
+        assert!(!c.in_doubt(at, deadline));
     }
 
     let mut c = Contact::new(1, Role::Engine, T);
@@ -3536,7 +3498,7 @@ fn a_naming_only_reports_call_committed_degrades_its_ticks() {
     c.set_identity([1; 32], Default::default(), [0; 32]);
     c.follow(Change::Restored(&entry), 50 * MS);
     c.fold(&listing, 51 * MS, 51 * MS);
-    assert_ne!(c.unresolved_digest(52 * MS, 52 * MS), 0, "restored");
+    assert!(c.in_doubt(52 * MS, 52 * MS), "restored");
 }
 
 // A voter that installs a snapshot past a naming its log only stored holds

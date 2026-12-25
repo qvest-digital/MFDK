@@ -227,26 +227,10 @@ fn entries_past_the_kept_ones_withhold_instead_of_growing() {
         }
         assert!(cs[0].known().len() < 50);
         round(&mut cs, at, &[]);
-        assert_ne!(cs[2].unresolved_digest(0, at), 0);
+        assert!(cs[2].in_doubt(0, at));
         assert!(told(&mut cs[0], 3, at + PERIOD).is_some());
         assert_eq!(told(&mut cs[0], 2, at + 2 * PERIOD), None);
     }
-}
-
-// Two voters are told alike that entries are left out, but one committed
-// more of them: they never take each other's tick for the same content.
-#[test]
-fn voters_told_that_entries_are_left_out_differ_by_their_commits() {
-    let digest = |commit| {
-        let mut c = mesh(3).remove(0);
-        c.note_commit(id(1, commit));
-        let mut r = report(2, 1, &[], Some(id(1, 9)));
-        r.unlisted_through = Some(id(1, 9));
-        c.fold(&r, A, A);
-        c.unresolved_digest(A, A)
-    };
-    assert_eq!(digest(5), digest(5));
-    assert_ne!(digest(5), digest(6));
 }
 
 // 2 installs a snapshot through entry 9, or restarts on one. 3 stored 9 in
@@ -294,9 +278,7 @@ fn a_mark_counts_until_the_log_holds_its_entry() {
         let mut r = report(2, 1, &[], None);
         r.unlisted_through = Some(id(1, 9));
         c.fold(&r, A, A);
-        let digest = c.unresolved_digest(A, A);
-        assert_eq!(c.unresolved_through(A, A), digest != 0);
-        digest != 0
+        c.in_doubt(A, A)
     };
     fn entry(term: u64, index: u64) -> openraft::Entry<crate::TypeConfig> {
         openraft::Entry {
@@ -342,6 +324,193 @@ fn an_entry_left_out_and_stored_late_still_degrades() {
     let mut r = report(2, 1, &[], None);
     r.unlisted_through = Some(id(1, 9));
     c.fold(&r, DEADLINE, DEADLINE);
-    assert_ne!(c.unresolved_digest(A, A), 0);
-    assert_eq!(c.unresolved_digest(A - 1, A), 0);
+    assert!(c.in_doubt(A, A));
+    assert!(!c.in_doubt(A - 1, A));
+}
+
+/// Entry 10 drops the command of entry 9.
+fn dropped() -> openraft::Entry<crate::TypeConfig> {
+    use crate::entry::{Verdict, Void};
+    with_verdicts(10, 9, vec![Verdict::Void(Void::Late)])
+}
+
+// The reducer read the ticks up to A without 9, and a voter that lacks the
+// decision may commit them with it. The first tick read after the decision
+// committed is clean again.
+#[test]
+fn an_entry_taken_back_degrades_the_ticks_read_before_the_decision() {
+    let now = A - 10 * MS;
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.committed(id(1, 9), now, None, now);
+    assert!(c.in_doubt(now, now));
+    c.follow(Change::Stored(&dropped()), now);
+    c.follow(Change::Committed(&dropped()), now);
+    let read = now + T.guard();
+    for t in [now, read] {
+        assert!(c.in_doubt(t, now));
+    }
+    assert!(!c.in_doubt(read + 1, now));
+    assert!(c.unresolved_here().next().is_none(), "decided");
+}
+
+// This voter applied 9 in time. From when it stores the decision that drops
+// 9 until that commits or is overwritten, no tick of it is clean.
+#[test]
+fn a_stored_decision_against_an_applied_entry_degrades_every_tick() {
+    use crate::entry::{Verdict, Void};
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.committed(id(1, 9), A, None, 0);
+    c.follow(Change::Stored(&with_verdicts(10, 9, vec![])), 0);
+    assert!(!c.in_doubt(A, 0), "nothing taken back");
+    c.follow(Change::Truncated(10), 0);
+    c.follow(Change::Stored(&dropped()), 0);
+    assert!(c.in_doubt(A, 0));
+    c.follow(Change::Truncated(10), 0);
+    assert!(!c.in_doubt(A, 0));
+    // Of two stored, the earlier one stays in the log.
+    c.follow(Change::Stored(&dropped()), 0);
+    let later = with_verdicts(11, 8, vec![Verdict::Void(Void::Late)]);
+    c.follow(Change::Stored(&later), 0);
+    c.follow(Change::Truncated(11), 0);
+    assert!(c.in_doubt(A, 0));
+}
+
+// 1 stores the decision that drops 9, 2 restarted on it, and 3, which applied
+// 9, lacks it.
+// 3 hears of it from their reports and commits nothing until its log holds it.
+#[test]
+fn a_voter_is_told_of_a_decision_that_takes_an_entry_back() {
+    let (at, nine) = (START + A, id(1, 9));
+    let mut cs = mesh(3);
+    staggered(&mut cs, [0; 3], at - 60 * MS, at - 50 * MS, &[]);
+    for c in &mut cs {
+        c.committed(nine, at, None, at - 50 * MS);
+    }
+    staggered(&mut cs, [0; 3], at - 50 * MS, at - 40 * MS, &[]);
+    assert!(!cs[2].in_doubt(at, at - 40 * MS));
+    cs[0].follow(Change::Stored(&dropped()), at - 40 * MS);
+    cs[1].follow(Change::Restored(&dropped()), at - 40 * MS);
+    staggered(&mut cs, [0; 3], at - 40 * MS, at - 38 * MS, &[(1, 3)]);
+    assert!(cs[2].in_doubt(at, at - 38 * MS), "2 says so");
+    staggered(&mut cs, [0; 3], at - 40 * MS, at - 30 * MS, &[]);
+    assert!(cs[2].in_doubt(at, at - 30 * MS));
+}
+
+// A flow stands when its decision is empty, and the reducer read ticks
+// without it up to its commit: those stay in doubt.
+#[test]
+fn a_flow_that_stands_degrades_the_ticks_read_without_it() {
+    use crate::entry::{Body, Entry};
+    let flow = |index, apply_ns| {
+        let flow = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::InputFlow {
+                input: 0,
+                digest: 7,
+                definition: None,
+                apply_ns,
+            },
+        };
+        openraft::Entry {
+            log_id: id(1, index),
+            payload: openraft::EntryPayload::Normal(flow.encode().unwrap()),
+        }
+    };
+    let entry = flow(9, A);
+    let now = A - 10 * MS;
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.follow(Change::Stored(&entry), now);
+    c.follow(Change::Committed(&entry), now);
+    assert!(c.in_doubt(A, now));
+    let later = A + 5 * MS;
+    c.follow(Change::Committed(&with_verdicts(10, 9, vec![])), later);
+    assert!(c.in_doubt(now + T.guard(), later));
+    assert!(!c.in_doubt(now + T.guard() + 1, later));
+    // Much later another one: the ticks before its apply point are clean.
+    let at = A + 10 * EARLIER;
+    c.follow(Change::Stored(&flow(11, at)), at);
+    c.follow(Change::Committed(&flow(11, at)), at);
+    assert!(c.in_doubt(at, at) && !c.in_doubt(at - 1, at));
+}
+
+// Entry 9 holds two commands. A fault's Void takes one, and the decision lets
+// the other stand: the ticks read before still lack the first. Without the
+// Void they lack nothing a voter not diverged has.
+#[test]
+fn an_entry_a_fault_took_one_command_of_degrades_the_ticks_read_before() {
+    use crate::entry::Verdict;
+    let now = A - 10 * MS;
+    for void in [true, false] {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.committed(id(1, 9), now, None, now);
+        assert!(c.in_doubt(now, now));
+        if void {
+            c.follow(Change::Committed(&voided(now)), now);
+        }
+        let stand = with_verdicts(11, 9, vec![Verdict::Stands; 2]);
+        c.follow(Change::Committed(&stand), now);
+        assert_eq!(c.in_doubt(now, now), void);
+        assert!(!c.in_doubt(now + T.guard() + 1, now));
+    }
+}
+
+/// A fault's Void of the first command of entry 9, which applies at `at`.
+fn voided(at: u64) -> openraft::Entry<crate::TypeConfig> {
+    use crate::entry::{Body, Entry};
+    let void = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::FaultVerdict {
+            slot: (at, 9, 0),
+            void: Some((crate::decide::Stage::Reduce, A + 500 * MS)),
+        },
+    };
+    openraft::Entry {
+        log_id: id(1, 10),
+        payload: openraft::EntryPayload::Normal(void.encode().unwrap()),
+    }
+}
+
+// This voter held 9 in time, or took a snapshot that holds it pending, and its
+// reducer is late: it reads the ticks from A on once a decision or a fault's
+// Void took 9 back, and others committed them with it.
+#[test]
+fn a_command_taken_back_before_it_was_read_degrades_the_ticks_read_late() {
+    let now = A - 10 * MS;
+    let last = now + T.guard();
+    for by in [dropped(), voided(A)] {
+        for snapshot in [false, true] {
+            let mut c = Contact::new(1, Role::Engine, T);
+            c.committed(id(1, 9), A, None, 0);
+            if snapshot {
+                c.follow(Change::Installed(id(1, 9)), 0);
+            }
+            assert!(!c.in_doubt(last, now));
+            c.follow(Change::Committed(&by), now);
+            assert!(c.in_doubt(last, now) && !c.in_doubt(last + 1, now));
+        }
+    }
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.committed(id(1, 9), A, None, 0);
+    c.follow(Change::Committed(&with_verdicts(10, 9, vec![])), now);
+    assert!(!c.in_doubt(A, now), "nothing taken back");
+}
+
+// The reducer read a tick, then the clock stepped back by less than is noted:
+// the tick lies past the apply guard now, and still lacks what the decision
+// took back or the snapshot brought.
+#[test]
+fn a_tick_read_before_the_clock_stepped_back_counts_as_read() {
+    let now = A - 10 * MS;
+    let read = now + T.guard() + MS;
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.committed(id(1, 9), now, None, now);
+    c.read(read);
+    c.follow(Change::Committed(&dropped()), now);
+    assert!(c.in_doubt(read, now) && !c.in_doubt(read + 1, now));
+    let mut c = Contact::new(1, Role::Engine, T);
+    c.read(read);
+    c.follow(Change::Installed(id(1, 9)), now);
+    assert!(c.outdated(read) && !c.outdated(read + 1));
 }

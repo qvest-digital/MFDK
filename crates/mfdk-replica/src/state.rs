@@ -504,7 +504,7 @@ mod tests {
             assert_eq!(c.last_committed(), Some(at(2)), "3 is not committed");
             assert_eq!((c.baseline(100), c.rank(100)), (Some(2), 1));
             assert_eq!(c.baseline(40), Some(1));
-            assert_eq!(c.unresolved_digest(200, 200), 0);
+            assert!(!c.in_doubt(200, 200));
         }
         sm.apply([log[2].clone()]).await.unwrap();
         assert_eq!(contact.lock().unwrap().last_committed(), Some(at(3)));

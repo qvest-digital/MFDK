@@ -1021,7 +1021,7 @@ mod tests {
         assert!(!passes(&learner), "no voter asks a learner");
         learner.set_config(config(&[1, 2, 3]), &[]);
         assert!(passes(&learner));
-        assert_ne!(learner.unresolved_digest(100 * MS, 110 * MS), 0);
+        assert!(learner.in_doubt(100 * MS, 110 * MS));
     }
 
     #[test]
@@ -1103,7 +1103,7 @@ mod tests {
             assert_eq!(receive(&mut c, &old, group, 101).standing, old.standing);
             c.note_commit(id(23));
             c.took_state();
-            assert_eq!(c.unresolved_digest(200, 200), 0);
+            assert!(!c.in_doubt(200, 200));
         }
     }
 }

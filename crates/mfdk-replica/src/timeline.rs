@@ -15,7 +15,8 @@
 //! ```text
 //! snapshot: SNAPSHOT_FORMAT | config hash | admission | pending |
 //!           boundary | function state | last applied | restamps |
-//!           fault Voids | diverged | observed | changed | unapplied
+//!           fault Voids | diverged | observed | changed | unapplied |
+//!           commands applied | commands faulted on
 //! ```
 //!
 //! A replica refuses a snapshot of another format or another config hash
@@ -49,13 +50,14 @@
 //!   it falls on no command, a later tick processed --> resumed
 //! ```
 
-use crate::observe::{Activations, Observed};
+use crate::observe::{self, Activations, Observed};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use openraft::LogId;
 use serde::{Deserialize, Serialize};
 
 use crate::admission::{Admission, Admitted, KEY_BYTES, RETENTION, entry_lacking};
+use crate::contact::mix;
 use crate::decide::Stage;
 use crate::entry::{
     Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, IS05, IS12, Stamp, Verdict,
@@ -67,7 +69,11 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 13;
+pub const SNAPSHOT_FORMAT: u16 = 14;
+
+/// How long what a tick was read with is kept, in ns: longer than a tick is
+/// read ahead and held.
+const READ_NS: u64 = 2_000_000_000;
 
 /// How many IS-12 writes a replica keeps the records of. A session reads
 /// its write's once it applied, and has one write under way.
@@ -104,6 +110,12 @@ pub struct Commands {
     keeping: bool,
     /// The id of the last command applied to that state.
     last: Option<CommandId>,
+    /// Every command applied to that state, in order, by log index and
+    /// position.
+    applied_all: u64,
+    /// What each tick read lately was read with, from the first tick on
+    /// that differs from the one before ([`Commands::read`]).
+    reads: Vec<(u64, u64)>,
     /// Restamp counts of the commands restamped, by (log index, position)
     /// of their slot.
     restamps: BTreeMap<(u64, u32), u8>,
@@ -205,6 +217,7 @@ struct Prior {
     through: u64,
     product: Vec<u8>,
     last: Option<CommandId>,
+    applied_all: u64,
     changed: u64,
     activations: Activations,
 }
@@ -427,6 +440,8 @@ type After = (
     Observed,
     u64,
     BTreeSet<CommandId>,
+    u64,
+    BTreeSet<Slot>,
 );
 
 fn undecodable(e: postcard::Error) -> Error {
@@ -636,6 +651,8 @@ impl Commands {
             changes: Vec::new(),
             keeping: false,
             last: None,
+            applied_all: 0,
+            reads: Vec::new(),
             restamps: BTreeMap::new(),
             voids: BTreeMap::new(),
             diverged: false,
@@ -898,6 +915,9 @@ impl Commands {
         }
         if let Some((_, envelope)) = due.last() {
             let last = self.last.replace(envelope.id);
+            let applied_all = self.applied_all;
+            let slots = due.iter().map(|(s, _)| s);
+            self.applied_all = slots.fold(applied_all, |d, s| mix(mix(d, s.1), u64::from(s.2)));
             // A Void of the fault awaiting its verdict restores the state
             // from before the fault's tick, so a later one is not kept.
             let restores = self
@@ -910,6 +930,7 @@ impl Commands {
                     through: self.through,
                     product: before,
                     last,
+                    applied_all,
                     changed,
                     activations,
                 }),
@@ -1099,6 +1120,38 @@ impl Commands {
                 .hold
                 .as_ref()
                 .is_some_and(|h| h.from <= t && (t < h.until || !h.voids.is_empty()))
+    }
+
+    /// The tick at boundary `t` was read, with this state and the margin
+    /// `m`: names what went into it, for its decision
+    /// ([`Commands::read_at`]).
+    pub fn read(&mut self, t: u64, m: u64) {
+        let name = mix(self.observed.name(self.applied_all, t), m);
+        if self.reads.last().is_none_or(|(_, n)| *n != name) {
+            observe::prune(&mut self.reads, t.saturating_sub(READ_NS));
+            observe::keep(&mut self.reads, t, name);
+        }
+    }
+
+    /// The name of what the tick at boundary `t` was read with: the
+    /// commands applied to the state by then, the observations in force and
+    /// the margin, both the one the log holds and the one the lane gets.
+    /// Replicas that read a tick alike name it alike.
+    pub fn read_at(&self, t: u64) -> u64 {
+        observe::at(&self.reads, t).copied().unwrap_or(0)
+    }
+
+    /// The `digest` of the tick at boundary `t`, with each command `reduce`
+    /// faulted on that applies by then and awaits its verdict: a retried
+    /// tick is computed without them, beside a replica that applied them.
+    /// Replicas that faulted alike compute the same. A tick
+    /// [`Commands::halts`] names keeps `digest`: none commits it.
+    pub fn digest(&self, t: u64, digest: u64) -> u64 {
+        if self.halts(t) {
+            return digest;
+        }
+        let lacks = self.held.range(..=(t, u64::MAX, u32::MAX));
+        lacks.fold(digest, |d, s| mix(mix(d, s.1), u64::from(s.2)))
     }
 
     /// The tick boundaries [`Commands::halts`] is true at, as at most two
@@ -1464,6 +1517,7 @@ impl Commands {
             self.through = before.through;
             (self.product, self.last) = (before.product, before.last);
             self.changed = before.changed;
+            self.applied_all = before.applied_all;
             self.changes.clear();
             self.resets += 1;
         }
@@ -1696,10 +1750,13 @@ impl Commands {
 
     /// Brings the keyless records in line with a state just loaded: each
     /// command pending there has one that says so, and one that ended
-    /// unseen, its record still waiting, has none.
+    /// unseen, its record still waiting, has none. Nor has one a pending
+    /// cancel names that the state does not hold as gone: this replica may
+    /// have cancelled it in time, but the state loaded applied it.
     fn reload_records(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         let slots: BTreeMap<_, _> = pending.iter().map(|(s, e)| (e.id, s)).collect();
+        let targets: BTreeSet<_> = pending.values().filter_map(Envelope::cancels).collect();
         let mut records = std::mem::take(&mut self.records);
         records.retain(|id, r| {
             if let Some(slot) = slots.get(id) {
@@ -1707,7 +1764,7 @@ impl Commands {
                 r.apply_at = slot.0;
                 r.restamps = self.restamps(slot).into();
                 r.fate = None;
-            } else if r.fate.is_none() {
+            } else if r.fate.is_none() || targets.contains(id) && !self.gone.contains(id) {
                 self.record_bytes -= r.bytes();
                 return false;
             }
@@ -1857,6 +1914,8 @@ impl State for Commands {
             &self.observed,
             self.changed,
             gone,
+            self.applied_all,
+            &self.held,
         );
         postcard::to_stdvec(&state).expect("the state encodes")
     }
@@ -1871,7 +1930,7 @@ impl State for Commands {
             return Err(Error::ConfigHash { of: "snapshot" });
         }
         let (product, rest): (Vec<u8>, _) = postcard::take_from_bytes(rest).map_err(undecodable)?;
-        let (last, restamps, voids, diverged, observed, changed, gone): After =
+        let (last, restamps, voids, diverged, observed, changed, gone, applied_all, held): After =
             postcard::from_bytes(rest).map_err(undecodable)?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
@@ -1887,11 +1946,20 @@ impl State for Commands {
         self.observed = observed;
         self.changed = changed;
         self.gone = gone;
+        self.applied_all = applied_all;
         self.changes.clear();
         self.outcomes.clear();
         self.kept.clear();
-        self.fault = None;
-        self.held.clear();
+        // The state lacks what `reduce` faulted on where it was taken: that
+        // fault awaits its verdict here too.
+        self.fault = held.first().map(|slot| Halt {
+            stage: Stage::Reduce,
+            at: slot.0,
+            awaited: vec![*slot],
+            voided: Vec::new(),
+            voids: Vec::new(),
+        });
+        self.held = held;
         self.stands.clear();
         self.taken_over = self.observed.held_back.keys().copied().collect();
         self.halt = None;
@@ -2583,6 +2651,31 @@ pub(crate) mod tests {
             c.apply(at(4), Some(&stands(3))).unwrap();
             assert!(c.diverged());
         }
+    }
+
+    // The joiner's cancel came in time and the donor's late. The joiner takes
+    // the donor's state, which applied the target, so its own record of the
+    // target as cancelled holds no longer.
+    #[test]
+    fn a_cancel_that_stands_diverges_an_engine_that_had_cancelled_the_target_itself() {
+        let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        let cancel = cancel_of_one(2, 3 * S);
+        let (mut donor, mut joined) = (enabled(), enabled());
+        for c in [&mut donor, &mut joined] {
+            c.apply(at(2), Some(&target)).unwrap();
+        }
+        donor.advance(6 * S, |_| false, |_| vec![1]);
+        for c in [&mut donor, &mut joined] {
+            c.apply(at(3), Some(&cancel)).unwrap();
+        }
+        joined.advance(6 * S, |_| false, |_| vec![]);
+        joined.install(&donor.encode(), Some(at(3))).unwrap();
+        for c in [&mut donor, &mut joined] {
+            c.apply(at(4), Some(&stands(3))).unwrap();
+            assert!(c.diverged());
+        }
+        let bytes: u64 = joined.records.values().map(CommandRecord::bytes).sum();
+        assert_eq!(joined.record_bytes, bytes);
     }
 
     // A snapshot holds a command its replica held back past its apply point.
@@ -3608,6 +3701,138 @@ pub(crate) mod tests {
         let refused = (2, CommandId([2; 16]), Admitted::Refused("reduce_fault"));
         assert!(c.take_outcomes().contains(&refused));
         assert!(!c.diverged());
+    }
+
+    // Replicas name a tick alike when they read it from the same commands, in
+    // whatever steps they took them, the same flow and the same margin: one
+    // that holds 2 back is told apart until it applied it as the others did.
+    // A tick keeps its name whatever is read or decided later, and a snapshot
+    // carries the commands.
+    #[test]
+    fn a_tick_is_named_by_what_it_was_read_with() {
+        let mut both = enabled();
+        let one = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+        ]));
+        both.apply(at(2), Some(&one)).unwrap();
+        let mut late = {
+            let mut c = enabled();
+            c.apply(at(2), Some(&one)).unwrap();
+            c
+        };
+        let mut skips = {
+            let mut c = enabled();
+            c.apply(at(2), Some(&one)).unwrap();
+            c
+        };
+        let read = |c: &mut Commands, t: u64, held: &[u64]| {
+            reduce_holding(c, t, held);
+            c.read(t, 1);
+            c.read_at(t)
+        };
+        assert_eq!(read(&mut both, S, &[]), read(&mut late, S, &[]));
+        let first = both.read_at(S);
+        let second = read(&mut both, 2 * S, &[]);
+        assert_ne!(second, read(&mut late, 2 * S, &[2]), "2 lacks a command");
+        assert_eq!(second, read(&mut skips, 2 * S, &[]), "both in one step");
+        assert_eq!(both.read_at(S), first, "frozen at its read");
+        assert_ne!(second, first);
+        let mut installed = enabled();
+        installed.install(&both.encode(), Some(at(2))).unwrap();
+        assert_eq!(
+            read(&mut installed, 3 * S, &[]),
+            read(&mut both, 3 * S, &[])
+        );
+        both.read(4 * S, 2);
+        assert_ne!(both.read_at(4 * S), second, "another margin");
+        let timing = crate::contact::Timing {
+            w: S,
+            g: 0,
+            d: 0,
+            m: 1,
+            cap: S,
+        };
+        let known = body(Body::Timing {
+            timing,
+            apply_ns: 4 * S,
+        });
+        late.apply(at(3), Some(&known)).unwrap();
+        assert_ne!(read(&mut late, 4 * S, &[]), second, "its log holds M");
+        let flow = body(Body::InputFlow {
+            input: 0,
+            digest: 7,
+            definition: None,
+            apply_ns: 5 * S,
+        });
+        skips.apply(at(3), Some(&flow)).unwrap();
+        assert_eq!(read(&mut skips, 4 * S, &[]), second, "not in force yet");
+        assert_ne!(read(&mut skips, 5 * S, &[]), second, "a flow");
+        for seen in [
+            Body::InputLiveness {
+                input: 0,
+                live: false,
+                apply_ns: 5 * S,
+            },
+            Body::InputHistory {
+                input: 0,
+                history_ns: 9,
+                apply_ns: 5 * S,
+            },
+        ] {
+            let mut c = enabled();
+            c.install(&both.encode(), Some(at(3))).unwrap();
+            c.apply(at(4), Some(&body(seen))).unwrap();
+            assert_ne!(read(&mut c, 5 * S, &[]), second);
+        }
+    }
+
+    // Command 1 at S and 3 at 2 S. `reduce` faults on 1, and on 3 as well
+    // where `both`; 4 at 3 S lets the replica retry. Its ticks lack what it
+    // faulted on until the verdicts, and their digest says so: replicas that
+    // faulted alike share it, one that applied 3 or both does not.
+    #[test]
+    fn a_retried_tick_names_every_command_reduce_faulted_on() {
+        let retried = |faults: &[u8]| {
+            let mut c = enabled();
+            for (index, id, a) in [(2, 1, S), (3, 3, 2 * S), (4, 4, 3 * S)] {
+                let one = body(Body::Commands(vec![command(id, None, a)]));
+                c.apply(at(index), Some(&one)).unwrap();
+            }
+            for t in [S, 2 * S, 3 * S] {
+                c.advance(
+                    t,
+                    |_| false,
+                    |due| Reduced {
+                        state: Some(ids(due)),
+                        fault: due.iter().position(|(_, e)| faults.contains(&e.args[0])),
+                        ..Reduced::default()
+                    },
+                );
+            }
+            c
+        };
+        let (none, one, both) = (retried(&[]), retried(&[1]), retried(&[1, 3]));
+        let digests = |t| [&none, &one, &both].map(|c| c.digest(t, 0));
+        assert_eq!(one.digest(S, 0), 0, "halted, no tick to commit");
+        assert!(!both.halts(S), "3 moved the halt on");
+        assert_ne!(both.digest(S, 0), 0, "though its tick lacks 1");
+        let [clean, first, second] = digests(3 * S);
+        assert!(clean == 0 && first != 0 && second != 0 && first != second);
+        assert_eq!(first, retried(&[1]).digest(3 * S, 0), "faulted alike");
+        assert_ne!(first, one.digest(3 * S, 7), "beside a failed read");
+        // One that installs its snapshot lacks the command and awaits the
+        // verdict as it does.
+        let mut installed = enabled();
+        installed.install(&one.encode(), Some(at(4))).unwrap();
+        for mut c in [one, installed] {
+            reduce_holding(&mut c, 3 * S, &[]);
+            assert_eq!(c.digest(3 * S, 0), first);
+            assert_eq!(c.fault().unwrap().commands, Some(((S, 2, 0), (S, 2, 0))));
+            fault_verdict(&mut c, 5, (S, 2, 0), Some((Stage::Reduce, 5 * S)));
+            assert!(c.halts(4 * S));
+            assert_eq!(c.digest(5 * S, 0), 0, "decided");
+        }
     }
 
     // A panic in process at 2 S, the tick that applied commands 1 and 2.

@@ -1763,6 +1763,7 @@ async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
             tick,
             k: 0,
             digest: 0,
+            read: 0,
             may_commit_through: true,
             rank: 0,
             halted: false,

@@ -518,12 +518,13 @@ impl Body {
         }
     }
 
-    /// Whether it carries a cancel.
-    pub fn cancels(&self) -> bool {
-        let Body::Commands(commands) = self else {
-            return false;
-        };
-        commands.iter().any(|(e, _)| e.name == CANCEL)
+    /// Whether it is a decision that moves or drops a command.
+    pub fn takes_back(&self) -> bool {
+        match self {
+            Body::Decide { verdicts, .. } => verdicts.iter().any(|v| *v != Verdict::Stands),
+            Body::FaultVerdict { void, .. } => void.is_some(),
+            _ => false,
+        }
     }
 
     /// The earliest apply point of a body that changes what a tick

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use mfdk_time::longest_window;
 
 use crate::NodeId;
-use crate::contact::{Contact, Timing};
+use crate::contact::{Contact, Timing, mix};
 use crate::entry::{Body, Entry, Is12, Verdict, size};
 use crate::report::InputRecord;
 
@@ -786,19 +786,19 @@ pub(crate) fn retimed(a: &str, b: &str) -> bool {
 /// departure, or [`crate::baseline::DEPARTED`] without one of its key.
 pub(crate) const KEYS: usize = 16;
 
-fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
+pub(crate) fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
     let i = schedule.partition_point(|(a, _)| *a <= at);
     schedule.insert(i, (at, value));
 }
 
 /// Drops the changes no tick from `through` on reads: each whose successor
 /// applies at or before `through`.
-fn prune<T>(schedule: &mut Vec<(u64, T)>, through: u64) {
+pub(crate) fn prune<T>(schedule: &mut Vec<(u64, T)>, through: u64) {
     let i = schedule.partition_point(|(a, _)| *a <= through);
     schedule.drain(..i.saturating_sub(1));
 }
 
-fn at<T>(schedule: &[(u64, T)], t: u64) -> Option<&T> {
+pub(crate) fn at<T>(schedule: &[(u64, T)], t: u64) -> Option<&T> {
     let i = schedule.partition_point(|(a, _)| *a <= t);
     i.checked_sub(1).map(|i| &schedule[i].1)
 }
@@ -997,6 +997,25 @@ impl Observed {
             }
             _ => {}
         }
+    }
+
+    /// `digest` with the observations of the inputs a tick that starts at
+    /// `t` is read with.
+    pub(crate) fn name(&self, digest: u64, t: u64) -> u64 {
+        fn add<T>(d: u64, of: &BTreeMap<u16, Vec<(u64, T)>>, t: u64, v: impl Fn(&T) -> u64) -> u64 {
+            of.iter().fold(d, |d, (input, s)| {
+                let i = s.partition_point(|(a, _)| *a <= t);
+                let Some((a, x)) = i.checked_sub(1).map(|i| &s[i]) else {
+                    return d;
+                };
+                [u64::from(*input), *a, v(x)].into_iter().fold(d, mix)
+            })
+        }
+        let d = add(mix(digest, 1), &self.live, t, |l| u64::from(*l));
+        let d = add(mix(d, 2), &self.history, t, |h| *h);
+        let d = add(mix(d, 3), &self.flow, t, |f| f.digest);
+        // The inputs of a tick are fitted by this M.
+        mix(d, self.timing_at(t).map_or(0, |t| t.m))
     }
 
     /// The timing for a tick that starts at `t`.

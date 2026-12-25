@@ -33,7 +33,7 @@ use mfdk_replica::report::Role;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
 use mfdk_replica::store::Change;
-use mfdk_replica::timeline::Commands;
+use mfdk_replica::timeline::{Commands, Reduced};
 use mfdk_rt::host::Class3;
 use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
@@ -918,6 +918,8 @@ fn an_engine_on_an_emptied_store_takes_the_commands_the_set_applied() {
             }
             assert!(Instant::now() < deadline, "tick {k} without the command");
         }
+        let commands = emptied.commands.timeline();
+        assert_ne!(commands.lock().unwrap().read_at(t(k)), 0, "tick {k} named");
     });
     for r in replicas.into_iter().chain([emptied]) {
         r.stop();
@@ -1253,6 +1255,49 @@ fn an_engine_whose_log_stalls_never_commits_a_tick_without_a_command_its_peers_a
         );
         assert!(committed[leader], "{committed:?}");
     });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// `reduce` faults on a command on one engine alone, and the command after
+// it lets the engine process again. No leader decides the fault here, so the
+// engine lacks the first command, and commits no tick beside its peers.
+#[test]
+fn an_engine_that_retries_past_its_own_fault_commits_no_tick_its_peers_commit() {
+    let (_set, replicas, leader, term) = form(Set::unled());
+    let runtime = current_thread();
+    let faulted = (leader + 1) % 3;
+    let mut lanes = fences(&replicas);
+    all_commit(&mut lanes, 0);
+    write(&runtime, &replicas[leader], &enable());
+    let now = tai_now();
+    let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
+    let points = [(Cmd::Set { to: 9 }, t(k - 1)), (Cmd::Add { by: 1 }, t(k))];
+    let index = write(&runtime, &replicas[leader], &commands(now, term, &points));
+    for (e, r) in replicas.iter().enumerate() {
+        wait("the engine holds the commands", || {
+            r.exchange
+                .with(|c, _| c.last_committed().is_some_and(|l| l.index >= index))
+        });
+        let mut c = r.commands.timeline().lock().unwrap();
+        for tick in [k - 1, k] {
+            let taken = c.advance(
+                t(tick),
+                |_| false,
+                |due| Reduced {
+                    state: Some(vec![due.len() as u8]),
+                    fault: (e == faulted && tick < k).then_some(0),
+                    ..Reduced::default()
+                },
+            );
+            assert_eq!(taken.len(), usize::from(e != faulted || tick == k));
+        }
+        assert!(!c.halts(t(k)), "engine {e}");
+    }
+    let (committed, _) = decide_from(&mut lanes, k, t(k), [0; 3], [9; 3]);
+    let peers: Vec<bool> = (0..3).map(|e| e != faulted).collect();
+    assert_eq!(committed, peers);
     for r in replicas {
         r.stop();
     }

@@ -88,6 +88,7 @@ fn an_engine_that_joins_during_an_outage_commits_once_the_input_is_back() {
             voter: 2,
             at_ms: 700,
             len: 40 * MS,
+            donor: None,
         });
         let out = run(&case);
         let what = format!("seed {seed}");
