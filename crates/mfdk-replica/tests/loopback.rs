@@ -3405,6 +3405,32 @@ mod two_plus_w {
             }
         };
         within_for(4 * WAIT.unwrap(), "the witness is late", late).await;
+        // The series of a peer holds its round trip once that is measured.
+        let registry = mfdk_obs::metrics::Registry::new();
+        let slots = ["0".to_owned(), "1".to_owned()];
+        let mut peers = mfdk_replica::series::Peers::register(&registry, slots);
+        peers.sample(&s.witness.exchange);
+        let page = registry.render();
+        let rtt = |slot: u64| -> f64 {
+            let series = format!("mfdk_peer_rtt_seconds{{peer=\"{slot}\"}} ");
+            let line = page.lines().find_map(|l| l.strip_prefix(&series));
+            line.expect(&series).parse().unwrap()
+        };
+        let measured = |slot: u64| {
+            let peer = s.engines[slot as usize].id;
+            s.witness.exchange.with(|c, _| c.round_trip(peer))
+        };
+        let slot = (0..2).find(|&k| measured(k).is_some()).unwrap();
+        // One above the histogram's range, as on a loaded host, reads as such.
+        let want = match measured(slot).unwrap() {
+            u64::MAX => f64::INFINITY,
+            ns => ns as f64 / 1e9,
+        };
+        let got = rtt(slot);
+        assert!(
+            got == want || (got - want).abs() < want / 2.0,
+            "{want}\n{page}"
+        );
 
         // A turn a loaded runner makes out of contact is made again.
         let mut t = tai_now();
