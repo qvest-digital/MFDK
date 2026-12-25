@@ -98,6 +98,8 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
     for k in [1, 2] {
         let faults = count(&run.said[k]);
         assert!((1..=joined(k)).contains(&faults), "{}", run.said[k]);
+        let joins = "\nmfdk: joined, the replayed state taken at tick ";
+        assert!(run.said[k].contains(joins), "{}", run.said[k]);
     }
     assert_eq!(count(&run.said[0]), 0, "{}", run.said[0]);
     run.end();
