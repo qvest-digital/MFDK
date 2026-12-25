@@ -229,9 +229,10 @@ and the other lacks. Where it cannot, it says so, and the other withholds:
 | an entry at or below the snapshot the sender installed or restarted on | `unlisted_through` the snapshot's last entry, since the sender's log no longer holds them all |
 
 Either entry counts only while the addressee's log lacks it. A log that
-holds it holds every entry before it in the sender's log too: the addressee
-stored each entry left out, and holds each unresolved if it came past its
-deadline. So a commit index that lags, or a sender that has not heard the
+holds it holds every entry before it in the sender's log too, or its commit
+index is past them, and those it does not hold lost their place: the
+addressee stored each entry left out that can still commit, and holds each
+unresolved if it came past its deadline. So a commit index that lags, or a sender that has not heard the
 addressee yet, degrades no tick, however long the log is. The log holds the
 entry once its commit index reaches it, or once it stores an entry the same
 leader wrote at or after it.

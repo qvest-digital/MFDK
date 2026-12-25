@@ -3167,10 +3167,10 @@ impl Contact {
     /// Whether another voter may commit the tick that starts at `t` with
     /// other content than this voter read: it holds an entry that applies
     /// by then unresolved, or awaits one past its deadline, a voter it hears
-    /// could not list one, it stores a decision that takes a command back
-    /// and does not know it committed, or it read the tick before such a
-    /// decision or a late entry committed here. What it read says whether two
-    /// voters hold the same ([`crate::timeline::Commands::read`]).
+    /// could not list one and this voter's log lacks what was left out, it
+    /// stores a decision that takes a command back and does not know it
+    /// committed, or it read the tick before such a decision or a late entry
+    /// committed here. What it read says whether two voters hold the same ([`crate::timeline::Commands::read`]).
     pub fn in_doubt(&self, t: u64, now: u64) -> bool {
         let mut before = 0;
         self.doubted.is_some_and(|(from, to)| from <= t && t <= to)

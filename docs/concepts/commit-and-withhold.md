@@ -36,8 +36,8 @@ stateDiagram-v2
 A tick is degraded by an input read that failed, an input that [repeats
 a grain](mxl-io.md#input-state-and-source), an entry held unresolved or
 still awaited past its apply deadline, a peer in contact that left an
-apply point up to the tick unlisted, an entry the replica decided a
-tick without, or a command `reduce`
+apply point up to the tick unlisted while the replica's log lacks what it
+left out, an entry the replica decided a tick without, or a command `reduce`
 [faulted on](faults.md#retrying-past-an-undecided-fault) that awaits its
 verdict. Its digest names what [it was read
 with](contact.md#a-decision-on-ticks-already-read) and the replica's key:
