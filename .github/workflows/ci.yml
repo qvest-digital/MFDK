@@ -405,7 +405,7 @@ jobs:
           bin=$RUNNER_TEMP/bin
           mkdir -p "$bin"
           cd "$RUNNER_TEMP"
-          fetch() { curl -fsSL -o "$2" "$1" && echo "$3  $2" | sha256sum -c -; }
+          fetch() { curl -fsSL --retry 5 -o "$2" "$1" && echo "$3  $2" | sha256sum -c -; }
           fetch "https://get.helm.sh/helm-$HELM_VERSION-linux-$arch.tar.gz" helm.tgz "$helm_sha"
           tar -xzf helm.tgz -C "$bin" --strip-components 1 "linux-$arch/helm"
           fetch "https://github.com/yannh/kubeconform/releases/download/$KUBECONFORM_VERSION/kubeconform-linux-$arch.tar.gz" kubeconform.tgz "$kubeconform_sha"
@@ -503,7 +503,7 @@ jobs:
             x86_64) arch=amd64 sha=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 ;;
             aarch64) arch=arm64 sha=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6 ;;
           esac
-          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" \
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/actionlint.tgz" \
             "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_$arch.tar.gz"
           echo "$sha  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
@@ -603,7 +603,7 @@ jobs:
             X64) name=Linux-64bit sha=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 ;;
             ARM64) name=Linux-ARM64 sha=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595 ;;
           esac
-          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" \
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/trivy.tgz" \
             "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_$name.tar.gz"
           echo "$sha  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/bin"
@@ -740,7 +740,7 @@ jobs:
             ARM64) arch=arm64 sha=78803142087a0069fa4b50d3f32a84d3ef25c14d1ee8a40fbccf86a6216d2f36 ;;
           esac
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-$arch.tar.gz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-$arch.tar.gz"
           echo "$sha  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP/bin" --strip-components 1 "linux-$arch/helm"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
@@ -755,7 +755,7 @@ jobs:
         run: |
           gunzip -c "$RUNNER_TEMP/kind-images.tar.gz" | docker load
           docker tag mfdk-witness:ci ghcr.io/qvest-digital/mfdk-witness:0.0.0
-          curl -fsSL -o "$RUNNER_TEMP/crd.yaml" \
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/crd.yaml" \
             "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$MXL_K8S_REF/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
 
       # The handle over the StatefulSets the chart renders in each mode.
@@ -1107,7 +1107,7 @@ jobs:
       - name: crane
         run: |
           set -eu
-          curl -fsSL -o "$RUNNER_TEMP/crane.tgz" \
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/crane.tgz" \
             "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_x86_64.tar.gz"
           echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  $RUNNER_TEMP/crane.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/bin"
@@ -1152,7 +1152,7 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
           echo "9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP/bin" --strip-components 1 linux-amd64/helm
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
@@ -1305,7 +1305,7 @@ jobs:
             ARM64) arch=arm64 sha=$PROMETHEUS_SHA256_ARM64 ;;
           esac
           name="prometheus-$PROMETHEUS_VERSION.linux-$arch"
-          curl -fsSL -o prometheus.tgz \
+          curl -fsSL --retry 5 -o prometheus.tgz \
             "https://github.com/prometheus/prometheus/releases/download/v$PROMETHEUS_VERSION/$name.tar.gz"
           echo "$sha  prometheus.tgz" | sha256sum -c -
           tar -xzf prometheus.tgz -C "$RUNNER_TEMP" --strip-components=1 "$name/promtool"

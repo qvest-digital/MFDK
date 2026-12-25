@@ -15,7 +15,7 @@ use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, REORDER, RETAKE, commands, commit, defaults, derives,
     enable, entry, timeline,
 };
-use common::{MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed};
+use common::{MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed, start_set};
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
 use mfdk_describe::tick::Outcome;
@@ -28,7 +28,6 @@ use mfdk_replica::entry::{Body, CANCEL, CommandId, Entry, Verdict};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::join::Failed;
 use mfdk_replica::leader::Passes;
-use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::Role;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
@@ -755,12 +754,16 @@ fn set() -> (Set, Vec<Replica>, usize, u64) {
 
 /// As [`set`], with the engines of `set`.
 fn form(set: Set) -> (Set, Vec<Replica>, usize, u64) {
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let leader = replicas
         .iter()
         .position(|r| r.raft.metrics().borrow().current_leader == Some(r.id))
         .unwrap();
+    // The tests write through this leader: on a loaded host the others can
+    // miss its heartbeats past their election timeout.
+    for (_, r) in replicas.iter().enumerate().filter(|(k, _)| *k != leader) {
+        r.raft.runtime_config().elect(false);
+    }
     let term = replicas[leader].raft.metrics().borrow().current_term;
     (set, replicas, leader, term)
 }
@@ -881,6 +884,8 @@ fn an_engine_on_an_emptied_store_takes_the_commands_the_set_applied() {
     std::fs::remove_dir_all(set.path(&slot.to_string())).unwrap();
     wait("the command's apply point passed", || tai_now() > apply);
     let emptied = set.engine(slot as u32, [7; 32]).unwrap();
+    // It takes no lead over either: the decision is written through `leads`.
+    emptied.raft.runtime_config().elect(false);
     let first = Harness.first_index_from(rate(), tai_now());
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
@@ -938,8 +943,6 @@ fn run_from_held(replicas: Vec<Replica>, indices: &[u64], runs: impl Fn(u64) -> 
     });
     let first = Harness.first_index_from(rate(), tai_now());
     let splices = [Splice::new(0, rate(), 1, false)];
-    // c times 100 like TIMING, so the restamp is known in time.
-    let lead_min = 100 * COMMIT_NS + TIMING.guard();
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         let _stop = Stop(&stop);
@@ -948,7 +951,8 @@ fn run_from_held(replicas: Vec<Replica>, indices: &[u64], runs: impl Fn(u64) -> 
             let (splices, stop) = (&splices, &stop);
             takers.push(start(s, r, first, stop));
             s.spawn(move || {
-                let leading: (_, _, &[u16], Passes<'_>) = (rate(), lead_min, &[], &|_, _, _| true);
+                let leading: (_, _, &[u16], Passes<'_>) =
+                    (rate(), TIMING.lead_min(), &[], &|_, _, _| true);
                 r.lead(&schedule(), splices, leading, stop)
             });
         }
@@ -1647,11 +1651,16 @@ fn an_engine_hands_its_lane_the_margin_in_force_at_each_tick() {
 // same raise committed in time reaches the lanes from its apply point.
 #[test]
 fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
-    let (_set, replicas, leader, _) = set();
+    // At no margin the old timing clears the build lead at a known tick.
+    let mut set = Set::new(3, false);
+    set.local = |_| mfdk_replica::contact::Timing { m: 0, ..TIMING };
+    set.starting = (set.local)(0);
+    let old = set.starting;
+    let (_set, replicas, leader, _) = form(set);
     let runtime = current_thread();
     let raised = mfdk_replica::contact::Timing {
-        m: TIMING.m + 150 * MS,
-        ..TIMING
+        m: old.m + 150 * MS,
+        ..old
     };
     let spec = InputSpec {
         name: "in".into(),
@@ -1668,7 +1677,7 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
         frame: None,
     };
     let need = |m| Fit::new(&schedule(), m).need(&spec, None);
-    let history_ns = need(TIMING.m) + 10 * MS;
+    let history_ns = need(old.m) + 10 * MS;
     assert!(history_ns < need(raised.m));
     let now = tai_now();
     let history = Body::InputHistory {
@@ -1679,7 +1688,7 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
     // Its apply deadline, w + 2g before it, passed before it commits.
     let late = Harness.first_index_from(rate(), now + 1000 * MS);
     assert!(t(late) < now + raised.guard());
-    let in_time = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard());
+    let in_time = Harness.first_index_from(rate(), now + old.cap + old.guard());
     let raise = |k| Body::Timing {
         timing: raised,
         apply_ns: t(k),
@@ -1697,13 +1706,13 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
     assert!(
         replicas
             .iter()
-            .all(|r| r.exchange.with(|c, _| c.timing(t(late))) == TIMING)
+            .all(|r| r.exchange.with(|c, _| c.timing(t(late))) == old)
     );
     // At 50 Hz the old margin needs three tick ends to clear the
     // build lead. A timely raise can clear it at the apply tick itself.
     for r in &replicas {
         for (now, minimum, expected, margin) in [
-            (t(late), 0, late + 2, TIMING.m),
+            (t(late), 0, late + 2, old.m),
             (t(in_time), 0, in_time, raised.m),
             (t(in_time - 1), 0, in_time, raised.m),
             (t(late), in_time + 1, in_time + 1, raised.m),
@@ -1751,7 +1760,7 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
                 if k < late + 3 || k >= in_time {
                     assert_eq!(absent[e], k >= late, "engine {e} tick {k} absent");
                 }
-                let m = if k < in_time { TIMING.m } else { raised.m };
+                let m = if k < in_time { old.m } else { raised.m };
                 assert_eq!(rx.margin(k), Some(m), "engine {e} tick {k}");
             }
         }

@@ -3497,6 +3497,9 @@ mod two_plus_w {
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
         let state = || Shared::new(Commands::new(BTreeMap::new(), [1; 32], Default::default()));
         let v = seated_engines(&ca, &dirs, state).await;
+        // Engine 1 leads throughout: a loaded host can leave engine 2 without
+        // a heartbeat past its election timeout.
+        v[1].raft.runtime_config().elect(false);
         write(&v[0].raft, &v.iter().collect::<Vec<_>>(), &timing(ENGINES)).await;
         v[0].log.get().advance(1, |_| false, |_| STATE.repeat(64));
         let leader = &v[0].raft;

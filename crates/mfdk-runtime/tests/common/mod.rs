@@ -55,12 +55,14 @@ pub const KEY: [u8; 32] = [3; 32];
 /// any wait a runner under load takes at [`TIMING`].
 pub const STUCK: Duration = Duration::from_secs(60);
 /// The design's start timing times 100, so a stall of a runner without
-/// real-time scheduling changes no outcome.
+/// real-time scheduling changes no outcome. The leader's lead holds the
+/// time a commit takes unscaled, so M makes up for it: an engine that learns
+/// a commit past its apply deadline, which others applied, diverges.
 pub const TIMING: Timing = Timing {
     w: 2000 * MS,
     g: 1000 * MS,
     d: 1000 * MS,
-    m: 0,
+    m: 100 * mfdk_replica::observe::COMMIT_NS,
     cap: 5000 * MS,
 };
 /// The tolerance of a merge in order at [`TIMING`], in ns.
@@ -450,32 +452,63 @@ pub fn again(set: &Set, k: u32) -> Replica {
     }
 }
 
-/// Waits up to [`STUCK`] for a leader that applied a configuration of
-/// one half, `voters`. A joint configuration names both halves' voters
-/// but still needs its old half's majority: one that grows a set from
-/// its first voter leaves the others no quorum once that voter stops.
+/// Starts the three engines of `set`, new, and waits until they formed it.
+/// A vote lapses where a loaded host proposes again before it was heard:
+/// its engine exits 75 and starts again under a new id, as its pod does.
+pub fn start_set(set: &Set) -> Vec<Replica> {
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    let deadline = Instant::now() + STUCK;
+    while !leads(&replicas, &replicas.iter().map(|r| r.id).collect()) {
+        assert!(Instant::now() < deadline, "the set never formed");
+        for e in replicas.iter().filter_map(Replica::stopped) {
+            assert_eq!(e.code, 75, "{}", e.message);
+            eprintln!("started again while its set forms: {}", e.message);
+        }
+        tend(set, &mut replicas, |k| again(set, k));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    replicas
+}
+
+/// Gives each of `replicas`, slot `k` at index `k`, what a read of its
+/// inputs gives where it asked, as the supervisor does, and starts again
+/// with `start` each the restart rules stopped, as its pod restarts.
+pub fn tend(set: &Set, replicas: &mut Vec<Replica>, start: impl Fn(u32) -> Replica) {
+    for k in 0..replicas.len() {
+        replicas[k].read_inputs(|| Some(set.inputs(k as u32)));
+        if replicas[k].stopped().is_some() {
+            replicas.remove(k).stop();
+            replicas.insert(k, start(k as u32));
+        }
+    }
+}
+
+/// Waits up to [`STUCK`] until one of `replicas` [`leads`] `voters`.
 pub fn formed(replicas: &[Replica], voters: &std::collections::BTreeSet<NodeId>) {
     let deadline = Instant::now() + STUCK;
-    loop {
-        let found = replicas.iter().any(|r| {
-            let m = r.raft.metrics().borrow().clone();
-            let config = &m.membership_config;
-            let have: std::collections::BTreeSet<NodeId> =
-                config.membership().voter_ids().collect();
-            m.current_leader == Some(r.id)
-                && config.membership().get_joint_config().len() == 1
-                && config.log_id() <= &m.last_applied
-                && &have == voters
-        });
-        if found {
-            return;
-        }
+    while !leads(replicas, voters) {
         assert!(
             Instant::now() < deadline,
             "no leader with voters {voters:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Whether one of `replicas` leads and applied a configuration of
+/// one half, `voters`. A joint configuration names both halves' voters
+/// but still needs its old half's majority: one that grows a set from
+/// its first voter leaves the others no quorum once that voter stops.
+fn leads(replicas: &[Replica], voters: &std::collections::BTreeSet<NodeId>) -> bool {
+    replicas.iter().any(|r| {
+        let m = r.raft.metrics().borrow().clone();
+        let config = &m.membership_config;
+        let have: std::collections::BTreeSet<NodeId> = config.membership().voter_ids().collect();
+        m.current_leader == Some(r.id)
+            && config.membership().get_joint_config().len() == 1
+            && config.log_id() <= &m.last_applied
+            && &have == voters
+    })
 }
 
 /// The fence and the decider of a replica's lane, with the exchange of

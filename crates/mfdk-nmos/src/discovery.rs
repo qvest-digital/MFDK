@@ -571,9 +571,14 @@ mod tests {
 
     #[test]
     fn truncated_udp_retries_the_same_question_over_tcp() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).unwrap();
+        // A port free for UDP can be taken for TCP.
+        let (socket, addr, tcp) = (0..100)
+            .find_map(|_| {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap();
+                Some((socket, addr, TcpListener::bind(addr).ok()?))
+            })
+            .unwrap();
         tcp.set_nonblocking(true).unwrap();
         let name = Name::from_ascii("r.test.").unwrap();
         thread::scope(|s| {
