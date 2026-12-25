@@ -671,6 +671,7 @@ impl Set {
         for ((_, lines), said) in children.0.iter().zip(&said) {
             resumed(lines, said);
         }
+        let shown = self.series_follow(&said);
         children.end();
         // Each engine's store holds the log the leader replicated to it,
         // whose last configuration names every engine. An engine turns
@@ -694,7 +695,87 @@ impl Set {
                 named.is_some_and(|n: BTreeSet<u64>| n.is_superset(&engines)),
                 "engine {k}"
             );
+            // The metrics named an entry of this log as committed and one as
+            // applied, at or past the first configuration with every engine,
+            // and the term and the role of the leader that wrote it.
+            let formed = log.iter().find_map(|e| match &e.payload {
+                EntryPayload::Membership(m) => {
+                    let ids: BTreeSet<u64> = m.voter_ids().collect();
+                    ids.is_superset(&engines).then_some(e.log_id.index)
+                }
+                _ => None,
+            });
+            let formed = formed.expect("a configuration of every engine");
+            let (leads, [term, commit, applied]) = shown[k];
+            for index in [commit, applied] {
+                assert!(index >= formed, "engine {k}: {index}, formed at {formed}");
+                let entry = log.iter().find(|e| e.log_id.index == index);
+                let entry = entry.unwrap_or_else(|| panic!("engine {k} holds no {index}"));
+                let by = entry.log_id.leader_id;
+                let own = by.node_id == self.voters[k].0;
+                assert_eq!((by.term, own), (term, leads), "engine {k}: {index}");
+            }
         }
+    }
+
+    /// Waits until each engine's metrics say what is known of it elsewhere,
+    /// at the ops listeners `said` names: its verified clock as every other
+    /// engine heard it from it, the guard its descriptor declares and the
+    /// kernel's TAI offset. Returns whether each engine's role is leader,
+    /// and its term, commit index and applied index.
+    fn series_follow(&self, said: &[String]) -> Vec<(bool, [u64; 3])> {
+        let ops: Vec<&str> = said
+            .iter()
+            .map(|s| {
+                let mut at = s
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("mfdk: ops listener on "));
+                at.next().unwrap()
+            })
+            .collect();
+        let descriptor = fs::read(Path::new(DIR).join("mfdk.descriptor.json")).unwrap();
+        let descriptor = serde_json::from_slice(&descriptor).unwrap();
+        let guard = mfdk::__private::mfdk_describe::timing::guard(&descriptor);
+        // SAFETY: zeroes are a valid timex, whose modes 0 only reads.
+        let tai = unsafe {
+            let mut now: libc::timex = std::mem::zeroed();
+            assert!(libc::adjtimex(&mut now) >= 0);
+            now.tai
+        };
+        let heard = |by: &str, k: usize| {
+            let page: serde_json::Value = serde_json::from_str(&ops_get(by, "/replicas")).unwrap();
+            let id = self.voters[k].0.to_string();
+            let mut voters = page["voters"].as_array().unwrap().iter();
+            voters.find(|v| v["id"] == id).unwrap()["heard"].clone()
+        };
+        let follows = |k: usize| {
+            let mut others = (0..ops.len()).filter(|&j| j != k);
+            others.all(|j| heard(ops[j], k)["clockVerified"] == true)
+                && series(ops[k], "mfdk_clock_verified") == 1.0
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (k, addr) in ops.iter().enumerate() {
+            while !follows(k) {
+                assert!(
+                    Instant::now() < deadline,
+                    "engine {k}: {}",
+                    ops_get(addr, "/metrics")
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            let of = |name| series(addr, name);
+            assert_eq!(of("mfdk_clock_guard_seconds"), guard as f64 / 1e9);
+            let offset = of("mfdk_clock_kernel_tai_offset_seconds");
+            assert_eq!(offset, f64::from(tai));
+        }
+        let shown = |addr: &&str| {
+            let of = |name: &str| series(addr, &format!("mfdk_replica_{name}"));
+            let indexes = ["term", "commit_index", "applied_index"].map(|n| of(n) as u64);
+            let role = |role: &str| of(&format!("role{{role=\"{role}\"}}")) == 1.0;
+            assert_ne!(role("leader"), role("follower"), "{addr}");
+            (role("leader"), indexes)
+        };
+        ops.iter().map(shown).collect()
     }
 
     /// Waits up to 10 s for ten ticks each of the first `committing`

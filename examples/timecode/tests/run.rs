@@ -32,7 +32,9 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Set, lines, ops_code, ops_get, past_budget, refused, wait, wait_for};
+use process::{
+    Booking, Set, lines, ops_code, ops_get, ops_read, past_budget, refused, wait, wait_for,
+};
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
 // one, with no environment at all.
@@ -821,7 +823,8 @@ fn the_roll_gate_lets_a_whole_set_roll() {
 // unready while it still runs. A stall of the host can end engine 2 past
 // its catch-up budget once the others are gone, and its listener then
 // answers nothing, which proves nothing either way: the test tries again
-// on a new set, three attempts at most. Any other exit fails it.
+// on a new set, three attempts at most. Any other exit fails it. Alone, it
+// has no majority to verify its clock against, and its series says so.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_replica_without_its_majority_turns_unready_after_t_unready() {
@@ -839,7 +842,11 @@ fn a_replica_without_its_majority_turns_unready_after_t_unready() {
         }
         let lost = Instant::now();
         let unready = loop {
-            if ops_code(ops, "/readyz") == Some(503) {
+            if ops_code(ops, "/readyz") == Some(503)
+                && let Ok(page) = ops_read(ops, "/metrics")
+            {
+                let unverified = page.lines().any(|l| l == "mfdk_clock_verified 0");
+                assert!(unverified, "{page}");
                 break Some(lost.elapsed());
             }
             let (child, lines) = &mut children.0[2];
