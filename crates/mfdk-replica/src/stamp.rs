@@ -35,6 +35,12 @@ const MINUTE: u64 = 60_000_000_000;
 /// The slack history the lead reads, and how long it must allow a lower
 /// lead before it falls.
 const HISTORY: u64 = 10 * MINUTE;
+/// Slack short of the least lead within this of the first is put down to
+/// one stall, in ns: what waited for its end is reported together.
+const STALL: u64 = 1_000_000_000;
+/// How long the worst stall holds the lead up alone, in ns: time for the
+/// entries after it to show whether they are late too.
+const HELD: u64 = 2_000_000_000;
 
 /// The time `ticks` ticks of `rate` take from the epoch.
 fn ns(math: &impl IndexMath, rate: Rate, ticks: u64) -> u64 {
@@ -65,6 +71,9 @@ pub fn start_tick(math: &impl IndexMath, rate: Rate, block: u64, at: u64) -> u64
 /// report at or above [`TARGET_SLACK`], up to its cap, and falls by one
 /// tick a minute, no further than that quantile allows, once a lower one
 /// would have done so for ten minutes.
+/// Below 10,000 samples that quantile is the worst of them, and one stall
+/// would hold the lead up long after it. So two seconds after the worst
+/// stall of the history, the lead goes back to what the others need.
 /// Each slack sample counts less the lead its entry was stamped with, so a
 /// rise does not count the samples before it twice.
 pub struct Lead {
@@ -79,11 +88,22 @@ pub struct Lead {
     window: BTreeMap<u64, BTreeMap<i64, (u64, NodeId)>>,
     /// The lead of each entry stamped in this term, and when.
     stamped: BTreeMap<u64, (u64, u64)>,
+    /// The stalls of the history: when each was first reported, and the
+    /// most lead it needs.
+    stalls: Vec<(u64, u64)>,
+    /// The lead before the rises a stall alone may have asked for.
+    before: Option<u64>,
     capped: Option<NodeId>,
     /// The rises not taken yet, by the replica whose slack asked for them.
     raised: BTreeMap<NodeId, u64>,
     lower_since: Option<u64>,
     fell_at: u64,
+}
+
+/// The lead that gives the samples of bucket `b` the target slack. They are
+/// at least its lower bound.
+fn short(b: i64) -> u64 {
+    (TARGET_SLACK - b * BUCKET).max(0) as u64
 }
 
 /// The cap of the lead of a set whose least lead is `lead_min` and whose
@@ -109,6 +129,8 @@ impl Lead {
             cap: 0,
             window: BTreeMap::new(),
             stamped: BTreeMap::new(),
+            stalls: vec![],
+            before: None,
             capped: None,
             raised: BTreeMap::new(),
             lower_since: None,
@@ -167,17 +189,42 @@ impl Lead {
         let at = self.window.entry(now / MINUTE).or_default();
         let sample = at.entry(bucket).or_insert((0, from));
         *sample = (sample.0 + 1, from);
-        let (needed, by) = self.needed();
+        let needs = short(bucket);
+        if needs > self.min {
+            match self.stalls.last_mut() {
+                Some((at, most)) if now.abs_diff(*at) < STALL => *most = needs.max(*most),
+                _ => self.stalls.push((now, needs)),
+            }
+        }
+        let (needed, by) = self.needed(now);
         let lead = self.lead.max(needed).min(self.cap);
         if lead > self.lead {
+            self.before.get_or_insert(self.lead);
             *self.raised.entry(by.unwrap_or(from)).or_default() += 1;
         }
         self.lead = lead;
         self.capped = by.filter(|_| needed > self.cap);
     }
 
-    /// The lead the window's 0.01 % quantile needs, and who reported it.
-    fn needed(&self) -> (u64, Option<NodeId>) {
+    /// The most lead a stall may ask for at `now`: any while the worst one
+    /// is recent, then what the next worst needs.
+    fn most(&self, now: u64) -> u64 {
+        let (mut worst, mut next) = ((0, 0), 0);
+        for &(at, needs) in &self.stalls {
+            next = next.max(needs.min(worst.1));
+            if needs > worst.1 {
+                worst = (at, needs);
+            }
+        }
+        match now.abs_diff(worst.0) < HELD {
+            true => u64::MAX,
+            false => next,
+        }
+    }
+
+    /// The lead the window's 0.01 % quantile needs, no more than
+    /// [`Lead::most`], and who reported it.
+    fn needed(&self, now: u64) -> (u64, Option<NodeId>) {
         let mut merged: BTreeMap<i64, (u64, NodeId)> = BTreeMap::new();
         for minute in self.window.values() {
             for (&b, &(n, from)) in minute {
@@ -191,16 +238,16 @@ impl Lead {
         for (b, (n, from)) in merged {
             seen += n;
             if seen >= rank {
-                // The bucket's lower bound: its samples are at least this.
-                let short = TARGET_SLACK - b * BUCKET;
-                return (self.min.max(short.max(0) as u64), Some(from));
+                let needs = short(b).min(self.most(now));
+                return (self.min.max(needs), Some(from));
             }
         }
         (self.min, None)
     }
 
     /// Drops history older than ten minutes, clears the cap mark once the
-    /// history left needs no more than the cap, and lets the lead fall by
+    /// history left needs no more than the cap, takes back what the worst
+    /// stall alone raised once its time is over, and lets the lead fall by
     /// one tick a minute, or to what is needed, once less has been enough
     /// for ten minutes.
     pub fn advance(&mut self, now: u64) {
@@ -208,7 +255,13 @@ impl Lead {
         self.window = self.window.split_off(&oldest);
         let horizon = now.saturating_sub(HISTORY);
         self.stamped.retain(|_, (_, at)| *at >= horizon);
-        let (needed, _) = self.needed();
+        self.stalls.retain(|(at, _)| at / MINUTE >= oldest);
+        let (needed, _) = self.needed(now);
+        if self.most(now) < u64::MAX
+            && let Some(before) = self.before.take()
+        {
+            self.lead = self.lead.min(needed.max(before));
+        }
         if needed <= self.cap {
             self.capped = None;
         }
@@ -227,6 +280,7 @@ impl Lead {
     /// lead.
     pub fn new_term(&mut self) {
         self.window.clear();
+        self.stalls.clear();
         self.stamped.clear();
         self.capped = None;
         self.lower_since = None;
@@ -324,11 +378,11 @@ mod tests {
         }
     }
 
-    // One entry stored 60 ms late raises the lead to its cap, and it stays
-    // there until the entry left the history and a lower lead would have
-    // done for as long again.
+    // Two entries stored 60 ms late, a second apart, raise the lead to its
+    // cap, and it stays there until they left the history and a lower lead
+    // would have done for as long again.
     #[test]
-    fn one_late_entry_holds_the_lead_at_its_cap_for_over_twenty_minutes() {
+    fn two_late_entries_hold_the_lead_at_its_cap_for_over_twenty_minutes() {
         let mut l = Lead::new(&Harness, rate(50, 1), 30 * MS);
         let on_time = |l: &mut Lead, index, now| {
             let stamp = l.stamp(
@@ -345,6 +399,7 @@ mod tests {
         };
         on_time(&mut l, 0, T0);
         l.record(2, 0, -60 * MS as i64, T0);
+        l.record(2, 0, -60 * MS as i64, T0 + STALL);
         let cap = l.cap;
         assert_eq!(l.ns(), cap);
         let mut fell = None;
@@ -459,6 +514,91 @@ mod tests {
         l
     }
 
+    /// `slack` of entry 1 from `from`, twice a second apart, the last at 0:
+    /// no lone stall.
+    fn twice(l: &mut Lead, from: NodeId, slack: i64) {
+        l.record(from, 1, slack, STALL);
+        l.record(from, 1, slack, 0);
+        l.advance(STALL + HELD);
+    }
+
+    // Replicas report what a stall held back within a second: the lead goes
+    // to its cap at once and is back after two seconds. Another stall in
+    // ten minutes keeps it there, and one that needs 3 ms more than the
+    // least lead keeps that, whichever of the two came first.
+    #[test]
+    fn a_lone_stall_raises_the_lead_for_two_seconds() {
+        let (late, little) = (-50 * MS as i64, 9 * MS as i64);
+        let first = 5 * MINUTE;
+        let s = 1_000 * MS;
+        for (again, slack, lead) in [
+            (None, 0, 30 * MS),
+            (Some(first + s), late, 50 * MS),
+            (Some(first + 2 * s), late, 50 * MS),
+            (Some(first + 10 * MINUTE - 2 * s), late, 50 * MS),
+            (Some(first + 11 * MINUTE), late, 30 * MS),
+            (Some(first + s), little, 33 * MS),
+            (Some(first - s), little, 33 * MS),
+        ] {
+            let mut l = Lead::new(&Harness, rate(50, 1), 30 * MS);
+            stamp_into(&mut l, 1, 0, first - s);
+            // A lesser report of the same stall leaves its worst.
+            let one = [(0, late), (1, late), (s - 1, -late / 5)];
+            let one = one.map(|(after, slack)| (first + after, slack));
+            let mut all: Vec<_> = one.into_iter().chain(again.map(|at| (at, slack))).collect();
+            all.sort_unstable();
+            for &(at, slack) in &all {
+                l.advance(at);
+                // Pruned with the history, the entry is stamped again.
+                l.stamped.insert(1, (40 * MS, at));
+                l.record(2, 1, slack, at);
+                if slack == late {
+                    assert_eq!((l.ns(), l.raised_by()), (50 * MS, Some(2)));
+                }
+            }
+            let worst = match slack == late {
+                true => again.unwrap(),
+                false => first,
+            };
+            l.advance(worst + 2 * s - 1);
+            assert_eq!(l.ns(), 50 * MS, "{again:?}/{slack}");
+            l.advance(worst + 2 * s);
+            let by = (lead == 50 * MS).then_some(2);
+            assert_eq!((l.ns(), l.raised_by()), (lead, by), "{again:?}/{slack}");
+        }
+    }
+
+    // A lead on its way down from a higher least one falls no faster for a
+    // stall.
+    #[test]
+    fn a_lone_stall_leaves_the_lead_where_it_was() {
+        let mut l = Lead::new(&Harness, rate(50, 1), 45 * MS);
+        l.least(30 * MS);
+        stamp_into(&mut l, 1, 0, 0);
+        l.record(2, 1, -50 * MS as i64, 0);
+        assert_eq!(l.ns(), 50 * MS);
+        l.advance(HELD);
+        assert_eq!(l.ns(), 45 * MS);
+    }
+
+    // A stall counts for the one after it, but not for one in a new term.
+    #[test]
+    fn a_new_term_forgets_the_stalls_before_it() {
+        for (term, lead) in [(false, 50 * MS), (true, 30 * MS)] {
+            let mut l = fifty();
+            l.record(2, 1, -50 * MS as i64, 0);
+            l.advance(HELD);
+            assert_eq!(l.ns(), 30 * MS);
+            if term {
+                l.new_term();
+            }
+            stamp_into(&mut l, 1, 0, HELD);
+            l.record(2, 1, -50 * MS as i64, HELD);
+            l.advance(2 * HELD);
+            assert_eq!(l.ns(), lead, "{term}");
+        }
+    }
+
     #[test]
     fn the_lead_rises_at_once_by_the_slack_short_of_the_target() {
         let mut l = fifty();
@@ -501,7 +641,7 @@ mod tests {
     #[test]
     fn the_cap_mark_clears_once_its_sample_leaves_the_window() {
         let mut l = fifty();
-        l.record(3, 1, -30 * MS as i64, 0);
+        twice(&mut l, 3, -30 * MS as i64);
         l.advance(10 * MINUTE);
         assert_eq!(l.raised_by(), Some(3), "still in the window");
         l.advance(11 * MINUTE);
@@ -513,7 +653,7 @@ mod tests {
     #[test]
     fn the_lead_falls_one_tick_a_minute_after_ten_minutes_of_room() {
         let mut l = fifty();
-        l.record(3, 1, MS as i64, 0);
+        twice(&mut l, 3, MS as i64);
         assert_eq!(l.ns(), 41 * MS);
         // Past ten minutes the late sample leaves the window.
         let mut now = 0;
@@ -523,7 +663,7 @@ mod tests {
         }
         assert_eq!(l.ns(), 30 * MS, "back at its minimum, never below");
         let mut l = fifty();
-        l.record(3, 1, MS as i64, 0);
+        twice(&mut l, 3, MS as i64);
         l.advance(11 * MINUTE);
         l.advance(15 * MINUTE);
         assert_eq!(l.ns(), 41 * MS, "room for only four minutes");

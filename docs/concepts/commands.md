@@ -130,7 +130,9 @@ A  = P + build time of the slowest engine, on the grid
 - E and the lead are in ns, and only P is moved to the grid, so an
   immediate command waits for the grid once. The lead rises at once when
   the 0.01 % quantile of the slack replicas report falls below 2 ms, and
-  falls by up to one tick a minute after ten minutes with room. It is
+  falls by up to one tick a minute after ten minutes with room. 2 s
+  after the worst stall in ten minutes, the slack short of the lead within
+  1 s, it goes back to what the other stalls need. The lead is
   capped at the larger of 50 ms and one tick over its minimum. While
   capped, commands take 64 ms more, and the replica whose slack holds the
   lead there is named. A new term clears the slack history and keeps the

@@ -229,8 +229,8 @@ groups:
           ) > 0
         for: 1m
         labels: {severity: warning}
-      # The lead is NaN on a replica that does not lead. One late entry
-      # holds it at its cap for 21 min.
+      # The lead is NaN on a replica that does not lead. Late entries
+      # a second apart hold it at its cap for 21 min.
       - alert: MfdkApplyLeadAtCap
         expr: |
           max by (namespace, release) (

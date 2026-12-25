@@ -152,6 +152,38 @@ fn clocks_apart_within_the_guard_cost_no_tick() {
     }
 }
 
+// One engine learns its commits up to 50 ms late once, as after one slow
+// write: from 2 s on, half of the commands show within 90 ms again. A lead
+// that followed that one stall would stay at its cap, where a command takes
+// 100 ms more: a tick of lead and the extra 64 ms, four ticks on the grid.
+#[test]
+fn one_stall_leaves_the_commands_after_it_as_fast() {
+    for witness in [false, true] {
+        for len in [30 * MS, 50 * MS] {
+            let mut took = vec![];
+            for seed in 0..20 {
+                let mut c = case(seed, (50, 1), 3, margin(false));
+                c.witness = witness;
+                c.stalls.push(Stall {
+                    voter: 1,
+                    part: Part::Commit,
+                    at_ms: 1_000 + 7 * seed,
+                    len,
+                });
+                let o = run(&c);
+                assert!(o.conflicts.is_empty(), "{witness}/{len}/{seed}");
+                let after = c.presses.iter().zip(&o.pressed);
+                let after = after.filter(|(at, _)| **at > 3_300 * MS);
+                took.extend(after.map(|(_, p)| p.expect("shown")));
+            }
+            took.sort_unstable();
+            let median = took[took.len() / 2];
+            println!("witness {witness}, {len}: {median}");
+            assert!(median < 90 * MS, "witness {witness}, {len}: {median}");
+        }
+    }
+}
+
 // The contact thread of one engine stops for 20 or 30 ms four times. A
 // command that reached the others late would hold them, and then the
 // engine that missed it, unresolved for long after the stall.

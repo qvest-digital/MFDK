@@ -412,7 +412,7 @@ namespace has no recorded offset.
 | `MfdkClockUnverified` | warning | a replica's clock is unverified for 1 min |
 | `MfdkClockOffsetHigh` | warning | a voter measures a peer's clock more than half the guard g from its own for 2 min |
 | `MfdkFenceHeld` | warning | a replica's fence lags by more than twice the apply lead cap for 1 min: the echoes of a majority do not reach it |
-| `MfdkApplyLeadAtCap` | warning | the leader has stamped commands with the largest lead for 30 min, longer than the 21 min one late entry holds it there: `mfdk_replica_apply_lead_raised_total` names the engines whose slack raised it |
+| `MfdkApplyLeadAtCap` | warning | the leader has stamped commands with the largest lead for 30 min, longer than the 21 min late entries a second apart hold it there: `mfdk_replica_apply_lead_raised_total` names the engines whose slack raised it |
 | `MfdkCommandLatencyHigh` | warning | the p99 of `mfdk_command_latency_seconds{stage="end_to_end"}` over 5 min is above three times the apply lead cap plus `mfdk_command_build_lead_seconds` for 5 min. A singleton has no cap and never fires it |
 | `MfdkCpuThrottled` | warning | the cgroup throttles a process for 5 min |
 | `MfdkRtDegraded` | warning | an RT set-up step degraded |
