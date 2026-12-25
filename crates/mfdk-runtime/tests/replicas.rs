@@ -2163,6 +2163,10 @@ fn a_start_check_waits_for_the_log_and_a_pass_stands() {
 // one timing.
 #[test]
 fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
+    retried(a_raise_learned_late);
+}
+
+fn a_raise_learned_late() -> Result<(), String> {
     let mut set = Set::new(3, false);
     // No merge has a tolerance that g could pass.
     set.tolerance = |_| None;
@@ -2181,6 +2185,22 @@ fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
     }
     replicas.push(again(&set, 2));
     formed(&replicas, &set.ids());
+    // The leader can append the raise before the third's contact core reads
+    // its log. The third, which computed no tick since its start, then holds
+    // the raise in time.
+    let deadline = Instant::now() + STUCK;
+    while replicas[2]
+        .exchange
+        .with(|c, _| c.unresolved_here().count())
+        == 0
+    {
+        if raised(&replicas[2..]) {
+            replicas.into_iter().for_each(Replica::stop);
+            return Err("the third engine took the raise in time".into());
+        }
+        assert!(Instant::now() < deadline, "{}", states(&replicas));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let behind = || {
         let unresolved = || {
             replicas[2]
@@ -2193,7 +2213,6 @@ fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    behind();
     // A peer's report lists the raise before the third's log holds it, and
     // the two vote for no engine whose log lacks an entry of theirs.
     let last = |r: &Replica| r.raft.metrics().borrow().last_log_index;
@@ -2230,6 +2249,7 @@ fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
     for r in replicas {
         r.stop();
     }
+    Ok(())
 }
 
 /// Runs `f` with each replica's leader thread taking its turns.
