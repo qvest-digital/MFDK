@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, TOLERANCE, again,
-    all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
-    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, start_set, tend,
-    with_witness, with_witness_of,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, Stop, TIMING, TOLERANCE,
+    again, all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
+    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, leading,
+    start_set, tend, with_witness, with_witness_of,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -28,7 +28,7 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::Slot;
 use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
-use mfdk_rt::schedule::{Profile, Schedule, Times};
+use mfdk_rt::schedule::Times;
 use mfdk_runtime::bounds::Failed;
 use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{INVARIANT, REFUSED, UNREACHABLE};
@@ -46,29 +46,6 @@ fn log(r: &Replica) -> Vec<LogEntry> {
         .build()
         .unwrap();
     runtime.block_on(store.try_get_log_entries(0..)).unwrap()
-}
-
-/// The lane schedule of the sets here: 50 ticks a second, one in flight,
-/// at [`TIMING`].
-fn schedule() -> Schedule<mfdk_time::Harness> {
-    let timing = mfdk_rt::schedule::Timing {
-        margin: TIMING.m,
-        hold: TIMING.d,
-        window: TIMING.w,
-        compute: 0,
-        jitter: 0,
-    };
-    let rate = mfdk_time::Rate::new(50, 1).unwrap();
-    Schedule::new(
-        mfdk_time::Harness,
-        rate,
-        1,
-        1,
-        false,
-        Profile::Replicated,
-        timing,
-    )
-    .unwrap()
 }
 
 /// Whether `e` is the timing entry of [`TIMING`].
@@ -1643,15 +1620,6 @@ fn a_diverged_leader_hands_over_and_leaves_to_join_fresh() {
     }
 }
 
-/// Sets its flag when dropped.
-struct Stop<'a>(&'a AtomicBool);
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 // Two engines and the witness form a set of three voters. Slot 0, which
 // created the bootstrap marker, started it under a group epoch of its own,
 // which the other engine took from the first call it admitted; each
@@ -2270,30 +2238,6 @@ fn a_raise_learned_late() -> Result<(), String> {
         r.stop();
     }
     Ok(())
-}
-
-/// Runs `f` with each replica's leader thread taking its turns.
-fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
-    let rate = mfdk_time::Rate::new(50, 1).unwrap();
-    let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        // Ends the leader threads also when a check fails, so the scope
-        // can join them.
-        let _stop = Stop(&stop);
-        for r in replicas {
-            let (splices, stop) = (&splices, &stop);
-            s.spawn(move || {
-                r.lead(
-                    &schedule(),
-                    splices,
-                    (rate, TIMING.lead_min(), &[], &|_, _, _| true),
-                    stop,
-                )
-            });
-        }
-        f()
-    })
 }
 
 /// The replica that leads the set, by its index in `replicas`.

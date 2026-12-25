@@ -14,6 +14,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mfdk_nmos::connection::{Port, Role};
@@ -28,7 +29,7 @@ use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
-use mfdk_rt::schedule::Times;
+use mfdk_rt::schedule::{Profile, Schedule, Times};
 use mfdk_runtime::bounds::Checks;
 use mfdk_runtime::nmos::{Ceiling, Connect};
 use mfdk_runtime::replica;
@@ -546,6 +547,62 @@ pub fn with_witness_of(
     runtime.block_on(witness.turn(tai_now())).unwrap();
     formed(&replicas, &set.ids());
     (replicas, witness)
+}
+
+/// The lane schedule of the sets here: 50 ticks a second, one in flight,
+/// at [`TIMING`].
+fn schedule() -> Schedule<mfdk_time::Harness> {
+    let timing = mfdk_rt::schedule::Timing {
+        margin: TIMING.m,
+        hold: TIMING.d,
+        window: TIMING.w,
+        compute: 0,
+        jitter: 0,
+    };
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    Schedule::new(
+        mfdk_time::Harness,
+        rate,
+        1,
+        1,
+        false,
+        Profile::Replicated,
+        timing,
+    )
+    .unwrap()
+}
+
+/// Sets its flag when dropped.
+pub struct Stop<'a>(pub &'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Runs `f` with each replica's leader thread taking its turns.
+pub fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Ends the leader threads also when a check fails, so the scope
+        // can join them.
+        let _stop = Stop(&stop);
+        for r in replicas {
+            let (splices, stop) = (&splices, &stop);
+            s.spawn(move || {
+                r.lead(
+                    &schedule(),
+                    splices,
+                    (rate, TIMING.lead_min(), &[], &|_, _, _| true),
+                    stop,
+                )
+            });
+        }
+        f()
+    })
 }
 
 /// The fence and the decider of a replica's lane, with the exchange of
