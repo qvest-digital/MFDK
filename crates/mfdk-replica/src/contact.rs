@@ -4116,12 +4116,14 @@ impl Contact {
     /// Whether an engine this voter hears processed up to `t`, less what its
     /// report can trail by, and has not told what it did with a tick this
     /// voter withheld. It can have committed that one by its rank, before
-    /// the naming in force applied or since.
+    /// the naming in force applied or since. One that replays its log at a
+    /// start commits none, and tells of none.
     pub fn withheld_untold(&self, t: u64, now: u64) -> bool {
         let trail = self.trail(t);
         let withheld = |s: &&Status| s.kind == Kind::Withheld && !s.settled;
         let hides = |s: &Status, r: &Report| {
             r.own.role == Role::Engine
+                && !r.own.replaying
                 && r.own.processed.is_some_and(|p| p + trail >= t)
                 && !s.told.contains(&r.from)
         };
