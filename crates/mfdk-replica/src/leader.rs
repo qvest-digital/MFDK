@@ -1795,6 +1795,47 @@ mod tests {
         assert_eq!(order, Vec::<crate::NodeId>::new(), "named by rank");
     }
 
+    // The baseline, engine 2, hangs, though it reports that it commits. The
+    // leader names past it, to an engine of its key, or, where every other is
+    // of another key as in a roll, to that key. At work it stays named.
+    #[test]
+    fn a_baseline_that_hangs_passes_to_an_engine_at_work() {
+        use crate::contact::tests::naming;
+        use crate::store::Change;
+        let video = Splice {
+            output: 0,
+            rate: Rate::new(50, 1).unwrap(),
+            ticks: 1,
+        };
+        for (others, hangs) in [([1; 32], true), ([2; 32], true), ([2; 32], false)] {
+            let mut cs = three_hashes([7; 32]);
+            for c in &mut cs {
+                let old = naming(&[2], 1, NOW - 100 * MS, 1);
+                c.follow(Change::Committed(&old), NOW - 200 * MS);
+            }
+            for i in [0, 2] {
+                cs[i].set_identity(others, Default::default(), [7; 32]);
+            }
+            let at = NOW + 200 * MS;
+            for now in (NOW + 12 * MS..=at).step_by(crate::contact::PERIOD as usize) {
+                for (i, c) in cs.iter_mut().enumerate() {
+                    if i != 1 || !hangs {
+                        c.set_processed(Some(now), None);
+                    }
+                }
+                crate::contact::departures::exchange(&mut cs, now, &[]);
+            }
+            let mut l = leader();
+            l.with_base = Some(vec![1, 2, 3]);
+            let named = l.name(&Harness, &mut cs[0], &[video], None, at);
+            let named = named.map(|e| match e.body {
+                Body::Baseline { order, key, .. } => (order, key),
+                body => panic!("{body:?}"),
+            });
+            assert_eq!(named, hangs.then(|| (vec![1, 3], others)), "{others:?}");
+        }
+    }
+
     // A digest every voter announces is enabled in an entry before the
     // commands under it; one only some announce is not, and its commands
     // are refused.

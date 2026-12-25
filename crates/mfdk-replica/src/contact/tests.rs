@@ -3859,10 +3859,12 @@ fn a_baseline_committing_nothing_past_its_start_bound_is_stalled() {
 }
 
 // An engine hangs once what it processed lies further behind the newest end
-// processed than a whole tick, a hold and the age of two reports take, on
+// processed than a whole tick, a hold and the age of a report take, on
 // clocks 2g apart, at every tick length. It is judged alike where it is
 // heard, relayed, or this voter itself. An engine that replays its log, or
-// whose clock is unverified or judged out, sets no newest end.
+// whose clock is unverified or judged out, sets no newest end, nor does this
+// voter while its own clock is unverified: a leader whose clock ran ahead
+// would take every engine at work for one that hangs.
 #[test]
 fn an_engine_hangs_once_it_trails_by_more_than_one_at_work_can() {
     const NOW: u64 = 100 * MS;
@@ -3904,6 +3906,17 @@ fn an_engine_hangs_once_it_trails_by_more_than_one_at_work_can() {
         round(cs, NOW, &[]);
     }));
     assert!(!ahead(&|cs| cs[0].clock_out.push(3).unwrap()));
+
+    for steps in [false, true] {
+        let mut cs = mesh(3);
+        cs[0].set_processed(Some(NOW + 1_000 * MS), None);
+        cs[1].set_processed(Some(NOW), None);
+        rounds(&mut cs, 0, NOW, &[]);
+        if steps {
+            cs[0].clock_step(NOW);
+        }
+        assert_eq!(cs[0].hangs(2, MS, NOW), !steps);
+    }
 }
 
 // The leader heeds that another voter relays an engine on air only where the
