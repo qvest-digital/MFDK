@@ -3262,7 +3262,8 @@ impl Contact {
     }
 
     /// A majority of every set of this voter's configuration, this voter
-    /// included where named, echoed a report sent within w of `now`.
+    /// included where named, is in contact at `now`
+    /// ([`Contact::in_contact`]).
     pub fn majority_contact(&self, now: u64) -> bool {
         let heard = |&&v: &&NodeId| self.in_contact(v, now);
         !self.config.sets.is_empty()
@@ -3279,7 +3280,7 @@ impl Contact {
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
     }
 
-    /// Initial readiness requires direct contact within w of `now` with
+    /// Initial readiness requires direct contact at `now` with
     /// a majority of the configured slots. Only current voters count,
     /// including this node if it votes. Reports can arrive before a
     /// peer joins or while it is a learner. Each peer names its slot
@@ -3298,12 +3299,31 @@ impl Contact {
         2 * (own + self.peers.iter().enumerate().filter(first).count()) > self.booked
     }
 
-    /// Whether `voter` echoed a report sent less than w ago. The
-    /// local voter always counts where named.
+    /// Whether `voter` echoed a report sent less than w ago, or less than
+    /// [`Timing::silence`] ago while each of the last 128 exchanges with it
+    /// places its clock within g and leaves its echo time to come. A tick
+    /// waits for its echoes up to its bound, so beside a voter that far away
+    /// this one still commits. The best exchange alone would let one fast
+    /// report vouch for a voter whose others come too late. The local voter
+    /// always counts where named.
     pub fn in_contact(&self, voter: NodeId, now: u64) -> bool {
-        let w = self.timing(now).w;
-        let from = now.saturating_add(1).saturating_sub(w);
-        voter == self.me || self.voter_echo(voter, from).is_some()
+        let t = self.timing(now);
+        let silence = t.silence();
+        let within = |age: u64| {
+            let from = now.saturating_add(1).saturating_sub(age);
+            self.voter_echo(voter, from).is_some()
+        };
+        // An echo ages by the round trip, the period the peer answers in and
+        // the one until the next; the third is for a report that is late.
+        let fits = |x: &Exchange| {
+            x.offset.unsigned_abs().saturating_add(x.rtt / 2) <= t.g
+                && x.rtt.saturating_add(3 * PERIOD) <= silence
+        };
+        let steady = || {
+            self.peer(voter)
+                .is_some_and(|p| p.exchanges.is_full() && p.exchanges.iter().all(fits))
+        };
+        voter == self.me || within(t.w) || within(silence) && steady()
     }
 
     /// The newest `own` of `voter` this voter holds, heard directly or

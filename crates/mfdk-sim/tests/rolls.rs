@@ -618,3 +618,57 @@ fn a_drawn_roll_leaves_one_content_to_a_tick() {
     }
     assert!(lost.len() <= 1, "{lost:?}");
 }
+
+// A witness 5 ms away each way answers later than w, but in time for every
+// tick's bound: the roll passes the departure gate and no tick is missing
+// while one engine is alone with it. At 8 ms one way no engine can place its
+// clock within g, so an engine alone would withhold: no engine leaves.
+#[test]
+fn a_roll_beside_a_far_witness_misses_no_tick_or_does_not_start() {
+    for seed in runs(0..24, &[0, 1]) {
+        for tau in [10 * MS, 20 * MS, 40 * MS] {
+            let mut case = rolling(seed, (2, true), tau, None);
+            case.offsets = vec![0; case.offsets.len()];
+            case.far = Some((2, 5 * MS, 5 * MS));
+            let o = run(&case);
+            assert!(o.conflicts.is_empty(), "seed {seed}: {o:?}");
+            assert_rolled(&case, &o);
+            assert_eq!(missing(&case, &o), 0, "seed {seed}: {o:?}");
+
+            case.far = Some((2, 8 * MS, 0));
+            let o = run(&case);
+            assert!(o.conflicts.is_empty(), "seed {seed}: {o:?}");
+            assert_eq!(o.gone_at_once, 0, "seed {seed}: {o:?}");
+            assert_eq!(missing(&case, &o), 0, "seed {seed}: {o:?}");
+        }
+    }
+}
+
+// At 120/1 without a margin the tick's bound comes before the clock guard: 2
+// ms away each way the roll misses no tick, and from 2.5 ms on an engine
+// alone with the witness would miss some, so no engine leaves, though single
+// echoes still come in time.
+#[test]
+fn a_roll_at_short_ticks_does_not_start_beside_a_witness_past_the_bound() {
+    for seed in runs(0..24, &[0, 1, 2, 3]) {
+        let mut case = rolling(seed, (2, true), 10 * MS, None);
+        case.rate = Rate::new(120, 1).unwrap();
+        case.timing.m = 0;
+        case.timing.d = case.tau() - case.timing.w;
+        case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+        case.offsets = vec![0; case.offsets.len()];
+        case.far = Some((2, 2 * MS, 2 * MS));
+        let o = run(&case);
+        assert!(o.conflicts.is_empty(), "seed {seed}: {o:?}");
+        assert_rolled(&case, &o);
+        assert_eq!(missing(&case, &o), 0, "seed {seed}: {o:?}");
+
+        for (sends, hears) in [(2_500, 2_500), (3_000, 3_000), (0, 5_400)] {
+            case.far = Some((2, sends * MS / 1_000, hears * MS / 1_000));
+            let o = run(&case);
+            assert!(o.conflicts.is_empty(), "seed {seed}: {o:?}");
+            assert_eq!(o.gone_at_once, 0, "seed {seed}: {sends} {hears} {o:?}");
+            assert_eq!(missing(&case, &o), 0, "seed {seed}: {o:?}");
+        }
+    }
+}

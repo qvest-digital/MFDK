@@ -98,6 +98,53 @@ their ticks without it, and a longer w leaves them less of a short tick to
 decide in. A late witness stays ready and `MfdkWitnessLate` fires:
 [what that means for an upgrade](../reference/chart.md#a-late-witness).
 
+### How far away it may be
+
+Keep the round trip between the witness and every engine, with its delay
+split evenly, below:
+
+| ticks | without a margin M | M of 2 ms or more |
+|---|---|---|
+| 50/1, 60000/1001, audio | 12 ms | 12 ms |
+| 100/1 | 7 ms | 9 ms |
+| 120/1 | 5.3 ms | 7.3 ms |
+
+Where all of the delay is in one direction, 6 ms is the most, or the figure
+above where that is lower.
+The clocks' real offset takes twice itself off the 12 ms and once off the
+6 ms. The slowest of the last 128 exchanges counts, about 128 ms of them, so
+a single late report takes a far witness out of contact for that long. A
+witness that answers within w is in contact whatever came before.
+
+The figures are for the starting w and g of 6 ms each. They come from two
+conditions, which every one of those exchanges has to meet:
+
+- clock offset + half the round trip <= g. Past it neither side can tell
+  whether the other's clock is within the guard. A delay in one direction
+  alone reads as a clock offset of half of it: the four timestamps cannot
+  tell it from a wrong clock.
+- round trip + 3 report periods of 1 ms <= w + D + min(M, 2 ms), with D the
+  hold a tick waits past its due time: 10 ms, or the tick less w where that
+  is shorter. Past it the witness's echo can miss a tick's bound.
+
+Past either, an engine left alone would withhold ticks until the
+replacement commits, so no engine is let go. Out of contact for 5 s, the
+witness turns unready, and the roll gate refuses an upgrade that rolls an
+engine. `MfdkClockUnverified` fires after 1 min past the first condition.
+For the second only `MfdkNotReady` does, after 5 min and where
+kube-state-metrics is scraped. A witness in contact now and then stays
+ready, and neither may fire; an engine told to stop then goes on writing
+until an instant of contact lets it go, or its bound is over.
+
+With ticks of 1 ms, little or no margin and frequent commands, a witness or
+an engine whose round trip is longer than 4 ms + M makes the output lose
+ticks when a replacement joins: that is all the time a command has to
+commit. No gate refuses such an upgrade.
+
+Between engines the clock condition is the same. Their w rises with their
+round trip, up to the raise allowance (`timing.raiseMs`); past that
+`MfdkMarginCeiling` fires.
+
 ## Leading and handing over
 
 The witness stays electable, since it can hold a newer log than a

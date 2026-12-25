@@ -328,7 +328,9 @@ witness's Role grants `get` on its own StatefulSet only.
 
 At n and 2w the engines require one node each by hostname anti-affinity
 and one architecture by `kubernetes.io/arch` affinity, and spread over
-zones where they can. The witness avoids every engine's node. A function
+zones where they can. The witness avoids every engine's node; the network
+between them has to stay within
+[its limits](../concepts/witness.md#how-far-away-it-may-be). A function
 built for one platform pins `kubernetes.io/arch` on the engines.
 
 ## Roll gate
@@ -420,6 +422,16 @@ While it fires during a production, do not upgrade:
    network.
 3. Wait for the alert to clear, up to 300 s after the last slow report and
    1 min more.
+
+A witness [too far away](../concepts/witness.md#how-far-away-it-may-be) is
+not ready, and the gate refuses every upgrade that rolls an engine, with
+`the witness is not ready` in the Job's termination message. If
+`MfdkClockUnverified` fires with it, compare `mfdk_clock_offset_seconds`
+and `mfdk_peer_rtt_seconds` on the witness with the guard: a wrong clock
+gives a high offset alone, a delay in one direction an offset of half the
+round trip. Mend the clock or the network, or move the witness to a node
+closer to the engines. `mfdk.rollGate.skipOnce` does not help: the engine
+left alone withholds.
 
 ## Share a flow between two functions
 
