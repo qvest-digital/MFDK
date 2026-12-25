@@ -46,14 +46,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --release --locked -p mfdk-sim --test rolls
 
-      # The test prints each failing seed with what it hit, a line with every
-      # seed whose engines all diverged or went dark, and the limit exceeded.
+      # The test prints each failing seed with what it hit, and a line with
+      # every seed whose engines all diverged or went dark.
       - name: Failing seeds
         if: always()
         run: |
           {
             echo '```text'
-            grep -E 'seed [0-9]+:|^contradicted |[0-9]+ split;|^seeds \[|^[0-9]+ > |^test result' \
+            grep -E 'seed [0-9]+:|^recomputed |[0-9]+ split;|^seeds \[|^test result' \
               "$RUNNER_TEMP/seeds.log" || echo 'the test did not run'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
