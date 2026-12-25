@@ -2202,10 +2202,11 @@ fn a_leader_that_learned_a_raise_late_settles_it_for_every_engine() {
         assert!(Instant::now() < deadline, "{}", states(&replicas));
         std::thread::sleep(Duration::from_millis(20));
     }
-    for k in [0, 1] {
-        replicas[k].raft.runtime_config().elect(false);
+    // Either may lead by now, and its heartbeats keep the third from it.
+    for r in &replicas[..2] {
+        r.raft.runtime_config().elect(false);
+        r.raft.runtime_config().tick(false);
     }
-    replicas[0].raft.runtime_config().tick(false);
     let deadline = Instant::now() + STUCK;
     while leader(&replicas) != 2 {
         assert!(Instant::now() < deadline, "{}", states(&replicas));
