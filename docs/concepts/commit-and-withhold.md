@@ -214,6 +214,11 @@ engine. One in contact that decides the tick too late, as it is taking a
 state, leaves that tick dark. Reads missed faster than a repair cost such
 ticks.
 
+A command that commits past its apply deadline at the only engine that
+writes, while the other engine hangs, keeps the output dark until the hang
+ends: the leader decides such a command only once every engine it hears
+processed past it.
+
 A state that holds garbage, such as a filter fed a grain that went bad
 while it was read, is carried on where an engine resets no more within the
 60 s, or where a tick from a missed read was committed: it leaves the output
