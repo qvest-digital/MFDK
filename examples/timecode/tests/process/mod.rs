@@ -571,9 +571,9 @@ impl Set {
         }
     }
 
-    /// Starts every engine and waits until each writes its member flow.
-    pub fn spawn(&self) -> Engines {
-        let children = Engines(
+    /// Starts every engine.
+    pub fn launch(&self) -> Engines {
+        Engines(
             self.engines
                 .iter()
                 .map(|b| {
@@ -582,7 +582,12 @@ impl Set {
                     (child, lines)
                 })
                 .collect(),
-        );
+        )
+    }
+
+    /// Starts every engine and waits until each writes its member flow.
+    pub fn spawn(&self) -> Engines {
+        let children = self.launch();
         let deadline = Instant::now() + Duration::from_secs(10);
         for k in 0..self.engines.len() {
             let member = member_flow_id(FLOW, k as u32);

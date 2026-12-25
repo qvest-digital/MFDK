@@ -33,7 +33,8 @@ const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
 use process::{
-    Booking, Set, lines, ops_code, ops_get, ops_read, past_budget, refused, wait, wait_for,
+    Booking, Restarting, Set, copied, lines, ops_code, ops_get, ops_read, past_budget, refused,
+    wait, wait_for,
 };
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
@@ -889,14 +890,54 @@ fn a_replica_without_its_majority_turns_unready_after_t_unready() {
 // member flow removed. If it leads, it hands the leadership over first,
 // and its successor may stamp the Departure before it waits. Every grain
 // two engines committed is the same, and the other two commit through A
-// and on, so the merge reads no splice.
+// and on, so the merge reads no splice. A stall of the host can end another
+// engine past its catch-up budget. While the set starts, that engine is
+// started again, as its pod is. During the roll it leaves too few to commit
+// on, which proves nothing either way: the test tries again on a new set,
+// three attempts at most.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_rolled_departs_while_the_set_commits_on() {
+    let rolled = (0..3).any(|attempt| {
+        let rolled = roll(attempt);
+        if !rolled {
+            eprintln!("attempt {attempt}: another engine ended past its catch-up budget");
+        }
+        rolled
+    });
+    assert!(rolled, "three attempts in a row saw a stall");
+}
+
+/// Rolls one engine of a new set. Returns false once a stall ended another
+/// engine meanwhile, or any after the set formed and before the roll.
+fn roll(attempt: u32) -> bool {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut set = Set::new("roll", 3, false);
+    let mut set = Set::new(&format!("roll-{attempt}"), 3, false);
     set.api(&runtime, "tc-2");
-    let (mut children, said) = set.start();
+    let mut run = Restarting::from_engines(&set, set.launch());
+    run.join_and_commit_alike(&[], 0);
+    let exits = run.exits.len();
+    let k = 2;
+    let started = Instant::now();
+    let ops = loop {
+        // An engine started again says its new address last.
+        let ops = (run.said[k].lines().rev())
+            .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+            .unwrap();
+        if ops_code(ops, "/readyz") == Some(200) {
+            break ops.to_owned();
+        }
+        run.tend();
+        if run.exits.len() > exits {
+            return false;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            run.said
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
@@ -915,30 +956,31 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
         for (i, r) in readers.iter().enumerate() {
             let Ok(head) = r.head() else { continue };
             for t in head.saturating_sub(8)..=head {
-                if let Ok(g) = r.grain(t) {
-                    grains.entry(t).or_default()[i] = Some(g.payload.to_vec());
+                if let Some(g) = copied(r, t) {
+                    let of = grains.entry(t).or_default();
+                    of[i] = Some(g);
+                    let committed: Vec<&Vec<u8>> = of.iter().flatten().collect();
+                    assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {t}");
                 }
             }
         }
     };
-    let k = 2;
-    let (child, lines) = &mut children.0[k];
-    let ops = said[k]
-        .lines()
-        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
-        .unwrap();
-    assert_eq!(ops_code(ops, "/readyz"), Some(200));
     // Only a hang reaches it: a departure ends within its grace, 196 s.
     let hang = Duration::from_secs(300);
     let sent = Instant::now();
+    let pid = run.engines.0[k].0.id() as i32;
     // SAFETY: kill reads its two integer arguments.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     // The departing engine answers unready before it stops answering.
     let mut unready = false;
     let status = loop {
         read(&mut grains);
-        unready = unready || ops_code(ops, "/readyz") == Some(503);
-        if let Some(status) = child.try_wait().unwrap() {
+        unready = unready || ops_code(&ops, "/readyz") == Some(503);
+        run.tend_but(k);
+        if run.exits.len() > exits {
+            return false;
+        }
+        if let Some(status) = run.engines.0[k].0.try_wait().unwrap() {
             break status;
         }
         assert!(sent.elapsed() < hang, "engine {k} hangs in its departure");
@@ -955,12 +997,16 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
         if both >= 10 {
             break;
         }
+        run.tend_but(k);
+        if run.exits.len() > exits {
+            return false;
+        }
         assert!(n < 1000, "the others committed {both} ticks after the exit");
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(status.code(), Some(0));
+    let said: Vec<String> = run.engines.0[k].1.iter().collect();
+    assert_eq!(status.code(), Some(0), "{said:#?}");
     assert!(unready, "engine {k} never answered /readyz 503");
-    let said: Vec<String> = lines.iter().collect();
     let departing = said
         .iter()
         .position(|l| l == "mfdk: departing: roll, gated")
@@ -1016,8 +1062,6 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
             .exists()
     );
     for (t, g) in &grains {
-        let committed: Vec<&Vec<u8>> = g.iter().flatten().collect();
-        assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {t}");
         if g[k].is_some() {
             assert!(mxl.time_of(rate, *t) < a, "tick {t} committed from A on");
         }
@@ -1033,6 +1077,7 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
         starts.iter().any(|&s| s >= a),
         "no tick committed from A on"
     );
+    true
 }
 
 /// The ops listener a process logged, from what it said up to now.
