@@ -3827,8 +3827,13 @@ fn unverified_recovery_excludes_divergence_and_a_different_key() {
             tick = all_commit(&mut lanes, tick);
         }
     });
-    lanes[1].2.with(|c, _| c.diverge());
-    lanes[2].2.with(|c, now| {
+    // A naming resumes the engine it puts first, unless that one diverged.
+    let (diverged, other) = match named_first(&lanes[2], replicas[2].id) {
+        true => (2, 1),
+        false => (1, 2),
+    };
+    lanes[diverged].2.with(|c, _| c.diverge());
+    lanes[other].2.with(|c, now| {
         c.set_identity([99; 32], Default::default(), [7; 32]);
         assert!(c.version_mismatch(now));
         c.withdraw(0);
