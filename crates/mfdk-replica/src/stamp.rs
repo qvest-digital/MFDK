@@ -277,7 +277,8 @@ impl Lead {
     }
 
     /// A new term voids the slack history and the cap mark, and keeps the
-    /// lead.
+    /// lead but for a rise one stall alone made: the next
+    /// [`Lead::advance`] takes that back.
     pub fn new_term(&mut self) {
         self.window.clear();
         self.stalls.clear();
@@ -543,7 +544,7 @@ mod tests {
             let mut l = Lead::new(&Harness, rate(50, 1), 30 * MS);
             stamp_into(&mut l, 1, 0, first - s);
             // A lesser report of the same stall leaves its worst.
-            let one = [(0, late), (1, late), (s - 1, -late / 5)];
+            let one = [(0, little), (1, late), (s - 1, -late / 5)];
             let one = one.map(|(after, slack)| (first + after, slack));
             let mut all: Vec<_> = one.into_iter().chain(again.map(|at| (at, slack))).collect();
             all.sort_unstable();
@@ -582,6 +583,7 @@ mod tests {
     }
 
     // A stall counts for the one after it, but not for one in a new term.
+    // A rise that one stall made less than two seconds before goes with it.
     #[test]
     fn a_new_term_forgets_the_stalls_before_it() {
         for (term, lead) in [(false, 50 * MS), (true, 30 * MS)] {
@@ -597,6 +599,13 @@ mod tests {
             l.advance(2 * HELD);
             assert_eq!(l.ns(), lead, "{term}");
         }
+        let mut l = fifty();
+        stamp_into(&mut l, 1, 0, MINUTE);
+        l.record(2, 1, -50 * MS as i64, MINUTE);
+        assert_eq!(l.ns(), 50 * MS);
+        l.new_term();
+        l.advance(MINUTE + MS);
+        assert_eq!(l.ns(), 30 * MS);
     }
 
     #[test]

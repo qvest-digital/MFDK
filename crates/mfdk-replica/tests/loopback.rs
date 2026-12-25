@@ -3395,7 +3395,7 @@ mod two_plus_w {
                 c.record_jitter(TIMING.w, now);
             }
         });
-        // The round trips count from 10 000 reports on, 20 s of them.
+        // The round trips count from 10 000 reports on, 10 s of them.
         let late = async {
             while !s.witness.exchange.with(|c, now| {
                 let required = c.measured_w(now);
