@@ -51,6 +51,7 @@ pub mod secrets;
 pub mod selfcheck;
 pub mod single;
 pub mod start;
+mod supervisor;
 #[cfg(test)]
 mod test_support;
 pub mod verifier;
@@ -73,11 +74,10 @@ use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, check_scan, geometry,
 use mfdk_mxl::member_flow_id;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
-use mfdk_replica::depart::{Class, Drain, MARGIN, SWITCH_MAX, Step, Unfinished};
+use mfdk_replica::depart::{Class, MARGIN, SWITCH_MAX, Step, Unfinished};
 use mfdk_replica::leader::building_lead;
 use mfdk_replica::observe::{Observed, Timings};
 use mfdk_replica::report::UNITS;
-use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
 use mfdk_rt::fault::{Armed, InCall};
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
@@ -89,7 +89,7 @@ use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{hard, opener};
-use mfdk_time::{ClockStatus, IndexMath, Mxl, Rate};
+use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::monitoring::LIBMXL_MONITORING_PATH;
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::{Value, json};
@@ -101,6 +101,7 @@ use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::instance::Instance;
 use crate::reducer::Reduction;
 use crate::start::Booked;
+use crate::supervisor::{State, Supervisor};
 use crate::verifier::Hashed;
 
 /// The argument that prints the descriptor and exits.
@@ -1206,7 +1207,7 @@ where
         monitoring,
     )?;
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
-    let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
+    let handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
     drop(live);
     // A kept lane can cross a timing change before the record settles.
     lane.set_margin(schedule.timing().margin);
@@ -1339,486 +1340,30 @@ where
             drop(lane);
             ended
         });
-        let instance = &instance;
-        let (inputs, tau) = (&instance.inputs, instance.tau);
-        let read_inputs = || instance.read_inputs();
-        let definition = |r: Option<&replica::Replica>, i, now| instance.definition(r, i, now);
-        let floor_sources = |r: Option<&replica::Replica>, singleton: &[String]| {
-            instance.floor_sources(r, singleton)
-        };
-        let replay_schedule = schedule;
-        let mut schedule = schedule;
-        let (mut probe, mut bound) = (build.probe, build.bound);
-        let (mut reports, mut reported) = (reports, reported);
-        let mut settled = Settled::default();
-        let monitors = (nmos.as_ref()).and_then(|(n, _)| n.monitors.clone());
-        let mut clock_verified = replica.as_ref().map(|_| true);
-        let mut building = built.is_some();
-        // Ready past the first start's wait while the lane waited.
-        let (mut was_ready, mut lane_ready) = (obs.health.ready(), obs.health.ready());
-        // What /readyz answers is logged on a change; the lane's own
-        // readiness, less the start check's hold, is told to the set's
-        // peers, whose order of baselines ranks a ready replica first.
-        let mut report_ready = |ready: bool, is_ready: bool| {
-            if ready != was_ready {
-                let msg = if ready { "ready" } else { "not ready" };
-                log(events::READINESS, msg, json!({"ready": ready}));
-                was_ready = ready;
-            }
-            if is_ready != lane_ready {
-                lane_ready = is_ready;
-                if let Some((r, _)) = &replica {
-                    r.exchange.with(|c, _| c.set_ready(is_ready));
-                }
-            }
-        };
-        // When the lane was asked to stop, and how long its thread and the
-        // release of its writers may take from then.
-        let mut term: Option<(Instant, Duration)> = None;
-        let mut was_withdrawn = false;
-        let mut unhashed = Unhashed::default();
-        let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
-        let mut told_late = 0;
-        let mut told_steps = 0;
-        // A commit's margin is taken above the earliest commit in force
-        // less one tick period, set anew, with its least, at each change of
-        // the timing.
-        let mut in_force = None;
-        let mut draining: Option<(Drain, Instant)> = None;
-        let departs = |d: &Drain| {
-            // Only a stop of the whole set takes the Node off the registry;
-            // a roll keeps it.
-            if let (Some((n, _)), Class::Stop | Class::AllDeparting) = (&nmos, d.class()) {
-                n.delete();
-            }
-            let gate = if d.gated() { ", gated" } else { "" };
-            let class = class_name(d.class());
-            log(
-                events::DEPARTURE_CLASS,
-                &format!("departing: {class}{gate}"),
-                json!({"class": class, "gated": d.gated()}),
-            );
-        };
-        let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
-        let mut published: Option<Instant> = None;
-        obs.health.start((8 * tau).max(1_000_000_000));
-        // Once the lane was asked to stop, the arrival observer ends within
-        // the same bound.
-        while !lane_end.is_finished() || term.is_some() && control.runs(ARRIVALS) {
-            // A revised record can move only an unstarted lane on the same
-            // definitions. Even with enough build lead, a tick below the
-            // takeover limit would reopen committed data. The replica
-            // diverges if it cannot adopt the revision.
-            if let (Some((r, _)), Some(on)) = (&replica, &handed)
-                && let now = recorded(r.commands.get().observed())
-                && now != *on
-            {
-                let mut candidate = replay_schedule;
-                let to = move_start(
-                    on.as_ref(),
-                    now.as_ref(),
-                    &start,
-                    |i| r.first_tick(&mut candidate, math.now(), i),
-                    past,
-                    |at| start_tick(&math, rate, block, at),
-                );
-                if let Some(i) = to {
-                    log(
-                        events::OUTPUT_BUILT,
-                        &format!("the lane handed over starts at tick {i}"),
-                        json!({"tick": i, "first": i}),
-                    );
-                    handed = Some(now);
-                } else {
-                    log(
-                        events::REPLICA_START_MOVED,
-                        "the record moved after the lane started, to a start tick too soon \
-                         to start at, or onto other definitions: diverged",
-                        json!({"at": on.as_ref().map(|r| r.0), "moved_to": now.map(|r| r.0)}),
-                    );
-                    r.exchange.with(|c, _| c.diverge());
-                    handed = None;
-                }
-            }
-            if let Some((at, bound)) = term {
-                if Instant::now().duration_since(at) > bound {
-                    let joined = joined.load(Ordering::Acquire);
-                    let released = lane_end.is_finished();
-                    drained_out(execution, joined, released, bound, unfinished);
-                }
-                thread::sleep(POLL);
-                continue;
-            }
-            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
-                stop.store(true, Ordering::Release);
-                let _ = lane_end.join();
-                return threads.refused.get().cloned().unwrap_or(stopped);
-            }
-            if let (Some((d, signalled)), Some((r, _))) = (draining.as_mut(), &replica) {
-                let (class, waited_out) = (d.class(), d.timed_out());
-                let step = r.drain(d);
-                // Counted as the wait ends: the process has T_drain left,
-                // in which a scrape reads it.
-                if d.timed_out() && !waited_out {
-                    obs.gate_timed_out();
-                }
-                if d.class() != class {
-                    departs(d);
-                }
-                let line = departure(&step, d.timed_out());
-                if line != told {
-                    log(
-                        events::DEPARTURE_STEP,
-                        &format!("departure: {line}"),
-                        Value::Null,
-                    );
-                    told = line;
-                }
-                match step {
-                    Step::HandOver => {}
-                    Step::Wait { .. } | Step::Write { .. } => {
-                        unready = true;
-                        obs.health.drain();
-                    }
-                    Step::Leave(left) => {
-                        obs.health.drain();
-                        report_ready(false, false);
-                        unfinished = left;
-                        stop.store(true, Ordering::Release);
-                        let now = Instant::now();
-                        term = Some((now, release(r.departure.grace, *signalled, now)));
-                        continue;
-                    }
-                }
-                thread::sleep(POLL);
-            } else if let Some(signal) = wait_signal(signals, POLL) {
-                let signalled = Instant::now();
-                log(
-                    events::SIGNAL,
-                    &format!("signal {signal}, draining"),
-                    json!({"signal": signal}),
-                );
-                obs.set_lifecycle("draining");
-                extensions.drain("signal", T_DRAIN);
-                match &replica {
-                    Some((r, _)) => {
-                        let d = r.depart(|n| env::var(n).ok(), r.departure);
-                        departs(&d);
-                        draining = Some((d, signalled));
-                    }
-                    None => {
-                        obs.health.drain();
-                        report_ready(false, false);
-                        // The last page, as the loop publishes no more.
-                        let clock = ClockStatus::read(&math).ok();
-                        let rt = (threads.strict, threads.require_fifo);
-                        obs.publish_status(false, clock, steps.count(), rt);
-                        stop.store(true, Ordering::Release);
-                        term = Some((Instant::now(), T_DRAIN));
-                    }
-                }
-                continue;
-            }
-            // Read before the reports, so that a tick reported by `now`
-            // counts.
-            let now = math.now();
-            if let Some(m) = &monitors {
-                m.follow(logged.get().observed());
-            }
-            while let Some(report) = reports.pop() {
-                if let (
-                    Some(c),
-                    Report::Tick {
-                        tick,
-                        fate: Fate::Committed,
-                        ..
-                    },
-                ) = (&committed, report)
-                {
-                    unhashed.queue(c, tick);
-                }
-                logged
-                    .on_air()
-                    .report(&schedule, &report, replica.is_none());
-                if let Some((end, lateness)) = commit_lateness(&schedule, &report) {
-                    obs.committed(end, lateness);
-                }
-                if let (
-                    Some(r),
-                    Report::Tick {
-                        tick,
-                        fate: Fate::Committed,
-                        ..
-                    },
-                ) = (&mut reported, report)
-                {
-                    let _ = r.push(tick);
-                }
-                if let Report::Foreign { output, .. } = report {
-                    verified[output].foreign.store(true, Ordering::Release);
-                }
-                if let Report::Margin { input, margin } = report {
-                    let name = &booking.inputs[input].name;
-                    log(
-                        events::INPUT_MARGIN,
-                        &format!(
-                            "input {name}: margin {} us at its flow's rate",
-                            margin / 1000
-                        ),
-                        json!({"input": name, "margin_ns": margin}),
-                    );
-                }
-                obs.report(&report);
-                if let Some(m) = &monitors {
-                    m.report(
-                        &report,
-                        &schedule,
-                        || obs.input_filled(),
-                        now,
-                        clock_verified,
-                    );
-                }
-                if let Some((event, line)) = settled.take(report, &booking.outputs) {
-                    log(event, &line, Value::Null);
-                }
-            }
-            if let Some(line) = unhashed.line(Instant::now()) {
-                log(events::VERIFIER_BEHIND, &line, Value::Null);
-            }
-            if let Some(n) = late.as_ref().map(|l| l.load(Ordering::Relaxed))
-                && n > told_late
-            {
-                log(
-                    events::REPLICA_COMMITTED_LATE,
-                    &format!(
-                        "{n} ticks committed on the contact core after the lane withheld them"
-                    ),
-                    json!({"ticks": n}),
-                );
-                told_late = n;
-            }
-            let stepped = steps.count();
-            if stepped > told_steps {
-                log(
-                    events::CLOCK_STEPPED,
-                    &format!("the clock stepped, {stepped} steps so far"),
-                    json!({"steps": stepped}),
-                );
-                told_steps = stepped;
-            }
-            while let Some((input, absent)) = reports.refused() {
-                let name = &booking.inputs[input].name;
-                log(
-                    events::INPUT_UNOPENED,
-                    &format!("input {name}: {}", not_opened(&absent)),
-                    json!({"input": name}),
-                );
-            }
-            // The lane moved it, past no overflow, and a report saying so
-            // may be dropped.
-            let _ = schedule.set_margin(margin_in_force.load(Ordering::Acquire));
-            let timing = (
-                schedule.timing(),
-                replica
-                    .as_ref()
-                    .map(|(r, _)| r.exchange.with(|c, at| c.timing(at))),
-            );
-            if in_force != Some(timing) {
-                // A replica's margin is the replicated one in force.
-                let m = timing.1.map_or(timing.0.margin, |t| t.m);
-                obs.timing_changed(commit_edge(&schedule, m, math.now()));
-            }
-            in_force = Some(timing);
-            let mut verified = true;
-            let mut applying = false;
-            let mut voters = Vec::new();
-            let mut engines = Vec::new();
-            let mut configuration = Value::Null;
-            if let Some((r, _)) = &replica {
-                r.read_inputs(read_inputs);
-                let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
-                if withdrawn != was_withdrawn {
-                    let msg = if withdrawn { "withdrawn" } else { "resumed" };
-                    log(
-                        events::REPLICA_WITHDRAWAL,
-                        msg,
-                        json!({"withdrawn": withdrawn}),
-                    );
-                    was_withdrawn = withdrawn;
-                }
-                let m = r.raft.metrics().borrow().clone();
-                let config = m.membership_config.membership();
-                voters = config.voter_ids().collect::<Vec<_>>();
-                engines = (config.nodes())
-                    .filter(|(id, n)| n.slot != mfdk_replica::witness::SLOT && voters.contains(id))
-                    .map(|(id, n)| (*id, n.slot.clone()))
-                    .collect();
-                let halves = config
-                    .get_joint_config()
-                    .iter()
-                    .map(|half| half.iter().map(|id| id.to_string()).collect::<Vec<_>>());
-                let learners = config.learner_ids().map(|id| id.to_string());
-                configuration = json!({
-                    "halves": halves.collect::<Vec<_>>(),
-                    "learners": learners.collect::<Vec<_>>(),
-                    "committed": m.last_applied >= *m.membership_config.log_id(),
-                });
-                let sample = r.exchange.with(|c, at| obs::ReplicaSample {
-                    role: role_name(m.state),
-                    term: m.current_term,
-                    commit: c.last_committed().map_or(0, |l| l.index),
-                    applied: m.last_applied.map_or(0, |l| l.index),
-                    verified: c.clock_verified(at),
-                    guard_ns: c.timing(at).g,
-                    diverged: c.diverged(),
-                    committed_late: r.committed_late.load(Ordering::Relaxed),
-                    restarted: r.commands.get().observed().restarted.map(|(cause, at, _)| {
-                        // Unix seconds: the TAI instant less the kernel's
-                        // TAI offset in force.
-                        let offset = ClockStatus::read(&math).map_or(0, |c| c.kernel_tai_offset_s);
-                        (cause.as_str(), at as f64 / 1e9 - f64::from(offset))
-                    }),
-                    raise_refused: r.raise_refused.load(Ordering::Relaxed),
-                    raise_capped: r.raise_capped.load(Ordering::Relaxed),
-                });
-                verified = sample.verified;
-                applying = (r.exchange).with(|c, _| c.behind(m.last_applied));
-                obs.replica(sample);
-                let mut nodes = config.nodes();
-                let witness = nodes.find(|(_, n)| n.slot == mfdk_replica::witness::SLOT);
-                obs.contact(&r.exchange, witness.map(|(id, _)| *id));
-                obs.store(&r.store);
-                obs.membership(configuration.clone());
-            }
-            clock_verified = replica.as_ref().map(|_| verified);
-            if let Some(m) = &monitors {
-                m.turn(schedule.tick_ns(), now, clock_verified);
-                if let Some((r, _)) = &replica {
-                    m.share(now, &engines, |own| {
-                        r.exchange.with(|c, at| {
-                            c.set_ports(own);
-                            (c.me(), c.port_records(at))
-                        })
-                    });
-                }
-            }
-            let clock = ClockStatus::read(&math).ok();
-            obs.sample(obs::Sample {
-                steps: stepped,
-                dropped: reports.dropped(),
-                unlocked: reports.unlocked(),
-                leaked: reports.leaked(),
-                kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
-            });
-            let keyed = (replica.as_ref()).map_or(0, |(r, _)| r.keyed.load(Ordering::Acquire));
-            // Its connections name the domain, so a port serves none before
-            // the domain's id is read.
-            let connects = (nmos.as_ref()).is_none_or(|(n, _)| n.domain_read());
-            let able = !unready && connects && threads.fifo();
-            let standing = settled.standing(&schedule, keyed, able, now);
-            // A built lane starts once every output wrote its first tick,
-            // or withheld it for the replica's key alone.
-            if building && standing.started {
-                building = false;
-                obs.hold_start(None);
-            }
-            let is_ready = standing.ready;
-            let (majority, booked) = (replica.as_ref()).map_or((true, true), |(r, _)| {
-                r.exchange
-                    .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
-            });
-            // The start check holds the readiness the probe and the peers
-            // see, not the lane: it commits on.
-            let free = is_ready && !start_bound(replica.as_ref(), &mut bound, is_ready, obs);
-            let probed = probed(&mut probe, free, majority, booked, now);
-            // Published before a change is logged: /readyz, unready while
-            // draining, answers as the last readiness line says.
-            obs.health.set_ready(probed);
-            report_ready(obs.health.ready(), free);
-            let current = obs.lifecycle();
-            let member = current == Some("restart_wait")
-                && replica
-                    .as_ref()
-                    .is_some_and(|(r, _)| r.exchange.with(|c, _| c.member(r.id)));
-            obs.set_lifecycle(lane_lifecycle(
-                current,
-                member,
-                is_ready,
-                was_withdrawn,
-                verified,
-                applying,
-            ));
-            if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
-                published = Some(Instant::now());
-                let rt = (threads.strict, threads.require_fifo);
-                floor_sources(replica.as_ref().map(|(r, _)| r), &singleton_default);
-                for (i, spec) in (0..).zip(inputs) {
-                    let command = routes::command("receiver", &spec.name);
-                    let route = routes::route_at(logged.get().observed(), &command, now);
-                    let flow = route.map_or_else(|| Some(spec.flow.clone()), |r| r.flow);
-                    let def = definition(replica.as_ref().map(|(r, _)| r), i, now);
-                    let offset = content_offset(spec, def.as_deref(), (rate, block));
-                    let reads = flow.map(|flow| (flow, instance.domain_id.clone()));
-                    obs.input_reads(usize::from(i), reads, offset);
-                }
-                obs.publish_status(obs.health.ready(), clock, stepped, rt);
-                let outputs: Vec<Value> = (0..)
-                    .zip(&booking.outputs)
-                    .map(|(i, o)| {
-                        let command = routes::command("sender", &o.name);
-                        let on = routes::written_at(logged.get().observed(), &command, now);
-                        obs.output_off(i, !on);
-                        json!({"name": o.name, "newestWritten": settled.newest.filter(|_| on),
-                               "atClock": standing.at_clock, "disabled": !on})
-                    })
-                    .collect();
-                obs.health
-                    .publish("/delivering", json!({ "outputs": outputs }));
-                if let Some((r, _)) = &replica {
-                    let set = r.exchange.with(|c, at| {
-                        voters
-                            .iter()
-                            .map(|&id| {
-                                let heard = c.heard(id).map(|(sent, own)| {
-                                    json!({
-                                        "agoNs": at.saturating_sub(sent),
-                                        "role": format!("{:?}", own.role).to_lowercase(),
-                                        "ready": own.ready,
-                                        "withdrawn": own.withdrawn.is_some(),
-                                        "clockVerified": own.clock_verified,
-                                        "diverged": own.diverged,
-                                    })
-                                });
-                                json!({
-                                    "id": id.to_string(),
-                                    "self": id == r.id,
-                                    "direct": c.in_contact(id, at),
-                                    "clockOut": c.clock_out(id),
-                                    "heard": heard,
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    let ready = obs.health.ready();
-                    obs.health.publish(
-                        "/replicas",
-                        json!({
-                            "ready": ready,
-                            "voters": set,
-                            "configuration": configuration,
-                            "unheard": r.exchange.unheard(),
-                        }),
-                    );
-                }
-            }
+        let ready = obs.health.ready();
+        Supervisor {
+            run: &run,
+            execution,
+            extensions: &mut extensions,
+            reports,
+            committed,
+            reported,
+            steps,
+            singleton_default: &singleton_default,
+            joined: &joined,
+            start,
+            past,
+            handed,
+            probe: build.probe,
+            bound: build.bound,
+            schedule,
+            clock_verified: replica.as_ref().map(|_| true),
+            building: built.is_some(),
+            was_ready: ready,
+            lane_ready: ready,
+            state: State::default(),
         }
-        let ended = lane_end
-            .join()
-            .unwrap_or_else(|_| Exit::error("the lane's release panicked"));
-        match unfinished {
-            Some(left) if ended.code == CLEAN => Exit::new(CLEAN, left.message()),
-            _ => ended,
-        }
+        .run(&mut control, lane_end)
     });
     if let Some((r, _)) = replica {
         r.stop();
