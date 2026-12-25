@@ -1263,12 +1263,7 @@ impl Replica {
                 })
             });
             if let Some(obs) = crate::obs::get() {
-                let raises = leader.take_raises();
-                let slots = m.membership_config.nodes();
-                let raises: Vec<_> = slots
-                    .filter_map(|(id, n)| Some((n.slot.as_str(), *raises.get(id)?)))
-                    .collect();
-                obs.apply_lead(Some(leader.lead().ns()), &raises);
+                report_lead(leader, &m, obs);
             }
             for (id, why) in turn.iter().flat_map(|t| &t.refused) {
                 self.intake.answer(*id, Err(Forward::Refused(*why)));
@@ -1601,6 +1596,16 @@ impl Replica {
         let _ = self.runtime.block_on(self.raft.shutdown());
         self.runtime.shutdown_background();
     }
+}
+
+/// Exports the leader's lead, and what raised it since the last turn.
+fn report_lead(leader: &mut Leader, m: &RaftMetrics<NodeId, Member>, obs: &crate::obs::Obs) {
+    let raises = leader.take_raises();
+    let slots = m.membership_config.nodes();
+    let raises: Vec<_> = slots
+        .filter_map(|(id, n)| Some((n.slot.as_str(), *raises.get(id)?)))
+        .collect();
+    obs.apply_lead(Some(leader.lead().ns()), &raises);
 }
 
 /// The most times a restamp doubles the lead it stamps with: 64 lead caps.
@@ -3173,6 +3178,7 @@ fn store_identity(
 mod tests {
     use super::*;
     use crate::catch::HALTED;
+    use crate::obs::tests::{obs, value};
     use crate::verifier::Hashed;
     use mfdk_describe::tick::Outcome;
     use mfdk_rt::schedule::Profile;
@@ -3444,6 +3450,42 @@ mod tests {
         assert_eq!(missed(r, past - 1, &t, || true), None, "not yet past");
         assert_eq!(missed(r, past, &t, || false), None, "a voter holds it");
         assert_eq!(missed(r, past, &t, || true), Some((Cause::MajorityLost, 7)));
+    }
+
+    // Each raise of the lead counts for the slot of the replica whose
+    // slack raised it, once.
+    #[test]
+    fn a_raised_lead_counts_for_the_slot_that_raised_it() {
+        let member = |slot: &str| Member {
+            slot: slot.into(),
+            ..Default::default()
+        };
+        let nodes = BTreeMap::from([(1, member("1")), (2, member("0")), (3, member("2"))]);
+        let voters = nodes.keys().copied().collect();
+        let mut m = RaftMetrics::new_initial(1);
+        let membership = openraft::Membership::new(vec![voters], nodes);
+        m.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
+        let mut lead = Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30_000_000);
+        let floor = lead.floor(&Harness, 0, 0);
+        let when = mfdk_replica::entry::When::Immediate;
+        let stamp = lead.stamp(&Harness, floor, 0, when, false, 1);
+        lead.stamped(1, 0, &stamp, 0, 0);
+        lead.record(3, 1, 1_000_000, 0);
+        lead.record(2, 1, 0, 0);
+        lead.record(2, 1, -1_000_000, 0);
+        let (ns, mut leader) = (lead.ns(), Leader::new(lead, Default::default()));
+        let o = obs("lockstep");
+        for _ in 0..2 {
+            report_lead(&mut leader, &m, &o);
+            let text = o.registry.render();
+            let raised = |slot| {
+                let series = format!("mfdk_replica_apply_lead_raised_total{{peer=\"{slot}\"}}");
+                value(&text, &series)
+            };
+            assert_eq!((raised(0), raised(2)), (2.0, 1.0));
+            let lead = value(&text, "mfdk_replica_apply_lead_seconds");
+            assert_eq!(lead, ns as f64 / 1e9);
+        }
     }
 
     // Each restamp doubles the lead it stamps with, so a commit and apply

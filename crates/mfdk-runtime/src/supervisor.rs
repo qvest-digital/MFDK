@@ -711,3 +711,70 @@ fn replica_sample(
         raise_capped: r.raise_capped.load(Ordering::Relaxed),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::Set;
+    use crate::obs::tests::{obs, value};
+    use mfdk_replica::depart::T_GATE;
+    use mfdk_replica::exchange::tai_now;
+
+    /// Slot 0 of a set of three, alone.
+    fn engine() -> (Set, replica::Replica) {
+        let set = Set::new(3, false);
+        let r = set.engine(0, [7; 32]).unwrap();
+        (set, r)
+    }
+
+    // What the replica counts reaches the series of its own name.
+    #[test]
+    fn a_replicas_counts_reach_their_series() {
+        let (_set, r) = engine();
+        let o = obs("lockstep");
+        let export = || {
+            let m = r.raft.metrics().borrow().clone();
+            o.replica(replica_sample(&r, &m, || 37));
+            let text = o.registry.render();
+            [
+                "mfdk_replica_diverged{output=\"out\"}",
+                "mfdk_replica_committed_late_total",
+                "mfdk_replica_raise_refused_total{field=\"margin_ceiling\"}",
+                "mfdk_replica_raise_capped{field=\"margin_ceiling\"}",
+            ]
+            .map(|series| value(&text, series))
+        };
+        assert_eq!(export(), [0.0; 4]);
+        r.committed_late.store(6, Ordering::Relaxed);
+        assert_eq!(export(), [0.0, 6.0, 0.0, 0.0]);
+        r.raise_refused.store(2, Ordering::Relaxed);
+        assert_eq!(export(), [0.0, 6.0, 2.0, 0.0]);
+        r.raise_capped.store(true, Ordering::Relaxed);
+        assert_eq!(export(), [0.0, 6.0, 2.0, 1.0]);
+        r.exchange.with(|c, _| c.diverge());
+        assert_eq!(export(), [1.0, 6.0, 2.0, 1.0]);
+        r.stop();
+    }
+
+    // A gate that ends at its bound counts once, at the step that ends it.
+    #[test]
+    fn a_departure_past_its_gate_counts_one_timeout() {
+        let (_set, r) = engine();
+        let o = obs("lockstep");
+        let timeouts = || {
+            let text = o.registry.render();
+            value(&text, "mfdk_replica_departure_gate_timeouts_total")
+        };
+        let gated = Step::Wait { gated: true };
+        let mut waiting = Drain::new(Class::Roll, false, r.departure, tai_now());
+        assert_eq!(drain_step(&r, &mut waiting, &o), gated);
+        assert_eq!(timeouts(), 0.0);
+        let mut late = Drain::new(Class::Roll, false, r.departure, tai_now() - T_GATE);
+        for _ in 0..2 {
+            let step = drain_step(&r, &mut late, &o);
+            assert_eq!(step, Step::Wait { gated: false });
+            assert_eq!(timeouts(), 1.0);
+        }
+        r.stop();
+    }
+}
