@@ -36,6 +36,7 @@ pub mod class3;
 pub mod exit;
 pub mod ext;
 pub mod inputs;
+mod instance;
 mod is12;
 mod monitor;
 pub mod nmos;
@@ -66,34 +67,29 @@ use mfdk_describe::descriptor::{self, compute_at, hold_refusal, within_half_tick
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{
-    Essence, FlowDef, Format, Mismatch, Unresolved, check_scan, geometry, lateness, media,
-};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, check_scan, geometry, lateness, media};
 use mfdk_mxl::member_flow_id;
 use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, SWITCH_MAX, Step, Unfinished};
-use mfdk_replica::kube::Starting;
 use mfdk_replica::leader::{Passes, building_lead};
 use mfdk_replica::observe::{Observed, Timings};
 use mfdk_replica::report::UNITS;
 use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
-use mfdk_rt::accept::judge;
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{Armed, InCall};
-use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
+use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, Report, Reports, Stop,
-    continuous_rate,
 };
 use mfdk_rt::params::{PENDING, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::ring::ring;
-use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing, catch_up_budget};
+use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
-use mfdk_rt::{donor, handoff, hard, opener};
+use mfdk_rt::{hard, opener};
 use mfdk_time::{ClockStatus, IndexMath, Mxl, Rate};
 use mxl_sys::monitoring::LIBMXL_MONITORING_PATH;
 use mxl_sys::{LIBMXL_PATH, Libmxl};
@@ -101,6 +97,7 @@ use serde_json::{Value, json};
 
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
+use crate::instance::{Instance, follows};
 use crate::on_air::Observer;
 use crate::reducer::{Reducer, Reduction};
 use crate::start::Booked;
@@ -1024,43 +1021,9 @@ where
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.map_err(|e| Exit::error(e.to_string()))?;
     let var = |name: &str| env::var(name).ok();
     let monitoring = monitor::needed(&booking.descriptor, var, LIBMXL_MONITORING_PATH)?;
-    // Once libmxl is loaded, so that the build info names the one the
-    // process mapped.
-    let obs = obs::start(
-        &obs::Booking {
-            descriptor: &booking.descriptor,
-            profile,
-            slot: booking.replica.as_ref().map_or(0, |r| r.slot),
-            key: key.iter().map(|b| format!("{b:02x}")).collect(),
-            config_hash: (booking.replica.as_ref())
-                .map(|r| r.config_hash.iter().map(|b| format!("{b:02x}")).collect()),
-            peers: match &booking.replica {
-                Some(r) => {
-                    let list = env::var("MFDK_PEERS").unwrap_or_default();
-                    let peers = replica::peers(&list, &r.slot.to_string())?;
-                    peers.into_iter().map(|p| p.slot).collect()
-                }
-                None => Vec::new(),
-            },
-            inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
-            outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
-            input_histogram: booking.input_histogram,
-            tick_ns: tick_ns(rate, block),
-        },
-        env::var("MFDK_OPS_LISTEN").ok().as_deref(),
-    )
-    .map_err(Exit::refused)?;
-    // Read before the function's code runs, and every RELOAD after.
-    let secrets_dir = match obs.secrets.is_empty() {
-        true => None,
-        false => {
-            let dir = env::var("MFDK_SECRETS").map_err(|_| {
-                Exit::refused("MFDK_SECRETS is not set; the function declares secrets")
-            })?;
-            obs.secrets.reload(Path::new(&dir));
-            Some(dir)
-        }
-    };
+    let key = key.iter().map(|b| format!("{b:02x}")).collect();
+    let obs = start_obs(&booking, profile, key, tick_ns(rate, block))?;
+    let secrets_dir = read_secrets(obs)?;
     // Built before RT set-up, so that the memory lock holds what it
     // allocates.
     let mut signal = Signal::<F>::default();
@@ -1083,223 +1046,16 @@ where
         .collect_stale()
         .map_err(|e| Exit::new(e.exit_code(), e.to_string()))?;
     let math = Mxl::new(&libmxl);
-    let constant = |port: Port<'_>| F::constant(port, &booking.config);
-    let inputs = inputs(
-        &booking.descriptor,
-        &booking.timing,
-        &booking.inputs,
-        rate,
-        |input| booking.plan.entry(input),
-        constant,
-    )?;
-    // What the arrival observer polls, the lane's order.
-    let watched = inputs.clone();
-    // The booked outputs as declared, and the inputs an output takes its
-    // geometry from, the lane's order.
-    let declared: Vec<&Value> = booking
-        .outputs
-        .iter()
-        .map(|b| &component["outputs"][b.entry])
-        .collect();
-    for (b, out) in booking.outputs.iter().zip(&declared) {
-        let (member, preference) = match &booking.replica {
-            Some(r) => (member_flow_id(&b.id, r.slot), descriptor::preference(out)),
-            None => (b.id.clone(), ""),
-        };
-        let identity = out["identity"].as_str().unwrap_or_default();
-        obs.output_writes(&b.name, (&member, &b.id), (identity, preference));
-    }
-    let follows = |out: &Value, spec: &InputSpec| out["geometry"]["follow"] == spec.name.as_str();
-    let followed: Vec<u16> = (0..)
-        .zip(&inputs)
-        .filter(|(_, spec)| declared.iter().any(|out| follows(out, spec)))
-        .map(|(i, _)| i)
-        .collect();
-    let continuous = declared.iter().copied().any(audio_output);
-    let tau = tick_ns(rate, block);
-    let guard = replica::guard(&booking.descriptor);
-    // Every output is pending until the lane runs, from before the first
-    // read and the wait for the log's starting timing on.
-    let undelivered: Vec<Value> = booking
-        .outputs
-        .iter()
-        .map(|o| json!({"name": o.name, "pending": true}))
-        .collect();
-    let undelivered = json!({ "outputs": undelivered });
-    obs.health.publish("/delivering", undelivered.clone());
-    // The first read of every input, held `inputs_pending` while it waits
-    // for a flow: a set's first start, or a singleton's start.
-    let first_read = || {
-        let deadline = Instant::now() + INPUTS_WAIT;
-        let mut signalled = None;
-        obs.health.start(0);
-        let read = starting_margin(
-            &inputs,
-            &followed,
-            (rate, block, guard),
-            |flow| domain.flow_def(flow).ok(),
-            |absent| {
-                obs.health.beat(Beat::Supervisor);
-                let absent = absent.iter().map(|n| json!({"name": n, "cause": "absent"}));
-                obs.hold_start(Some(obs::Hold::InputsPending(absent.collect())));
-                obs.set_lifecycle("held");
-                let clock = ClockStatus::read(&math).ok();
-                obs.publish_status(false, clock, 0, (threads.strict, threads.require_fifo));
-                signalled = wait_signal(signals, PUBLISH);
-                signalled.is_none() && Instant::now() < deadline
-            },
-        );
-        obs.hold_start(None);
-        match signalled {
-            Some(signal) => {
-                let line = format!("signal {signal} in the first read of the inputs");
-                log(events::SIGNAL, &line, json!({"signal": signal}));
-                Err(Exit::clean())
-            }
-            None => Ok(read),
-        }
-    };
-    // A read of every input that waits for no flow, for a `Restart` that
-    // finds no bootstrap marker: an absent input takes the default floor.
-    let read_inputs = || {
-        let read = |flow: &str| domain.flow_def(flow).ok();
-        let (rbg, wait) = ((rate, block, guard), |_: &[&str]| false);
-        let (m, default_floor) = starting_margin(&inputs, &followed, rbg, read, wait);
-        let timing = replica::floor(&booking.descriptor, m, tau, !continuous)?;
-        Some(Starting {
-            timing,
-            default_floor,
-        })
-    };
-    // Each input's floor source in `/status`, from the default-floor
-    // inputs and the definition of the flow it reads: a replica's from
-    // its log, a singleton's from what it sees of its inputs.
-    let single_seen = std::sync::Mutex::<Vec<arrivals::Seen>>::default();
-    let domain_id = nmos::domain_id(&booking.domain).unwrap_or_default();
-    let definition = |r: Option<&replica::Replica>, input: u16, now: u64| match r {
-        Some(r) => {
-            (r.commands.get().observed().flow_at(input, now)).and_then(|f| f.definition.clone())
-        }
-        None => (single_seen.lock().unwrap_or_else(|e| e.into_inner()))
-            .get(usize::from(input))
-            .and_then(|s| s.def.clone()),
-    };
-    let floor_sources = |r: Option<&replica::Replica>, singleton: &[String]| {
-        let default = match r {
-            Some(r) => r.default_floor(),
-            None => Some(singleton.to_vec()),
-        };
-        let now = math.now();
-        let sources: Vec<Option<&str>> = (0..)
-            .zip(&inputs)
-            .map(|(i, spec)| {
-                let def = definition(r, i, now);
-                let absent = default.as_ref().is_some_and(|d| d.contains(&spec.name));
-                floor_source(absent, spec.floor.is_some(), def.as_deref())
-            })
-            .collect();
-        obs.set_floor_sources(&sources);
-    };
-    // The margin each input needs reading a flow of a definition.
-    let input_floors = || -> replica::InputFloor {
-        let (specs, g) = (inputs.clone(), replica::guard(&booking.descriptor));
-        Box::new(move |input, def| {
-            let spec = specs.get(usize::from(input));
-            spec.map_or_else(Default::default, |spec| {
-                replica::input_floor(spec, def, (rate, block), g)
-            })
-        })
-    };
-    // The booking's raise allowance Y.
-    let raise = booking.timing["raiseMs"].as_u64().unwrap_or(0) * 1_000_000;
-    // The replica's control plane, before the lane: its timing is the
-    // schedule's hold and window.
-    let no_timing = || Exit::refused(format!("domain {name}: no contact timing"));
-    // The starting values a first read gives, which the bootstrap marker
-    // carries.
-    let starting_values = || {
-        let (m, default_floor) = first_read()?;
-        let timing =
-            replica::floor(&booking.descriptor, m, tau, !continuous).ok_or_else(no_timing)?;
-        Ok(Starting {
-            timing,
-            default_floor,
-        })
-    };
+    let instance = describe_ports(&booking, &clock, &threads, signals, obs, (&libmxl, &domain))?;
+    let Instance {
+        ref declared,
+        continuous,
+        raise,
+        ..
+    } = instance;
     let ui = start::ui::<F>();
     let replica = match &booking.replica {
-        Some(r) => {
-            // Until the log gives one, where this start does not
-            // initialise the set.
-            let local = margin(&inputs, |flow| {
-                let def = domain.flow_def(flow).ok()?;
-                continuous_rate(&def, rate, block).ok()
-            });
-            let timing = replica::floor(&booking.descriptor, local, tau, !continuous)
-                .ok_or_else(no_timing)?;
-            let video = !continuous;
-            let setup = replica::Setup {
-                replica: r,
-                descriptor: &booking.descriptor,
-                timing,
-                first_read: Box::new(starting_values),
-                ahead_ns: ahead_ns(&booking.timing),
-                followed: followed.clone(),
-                is05: is05_commands(&booking),
-                authenticate: auth::authenticator(|n| env::var(n).ok(), &obs.auth)
-                    .map_err(Exit::refused)?,
-                ui: ui.clone(),
-                fixed: fixed(&booking),
-                timings: {
-                    // Schedule::new refuses the overflow.
-                    let budget = catch_up_budget(rate, block, continuous).unwrap_or(1);
-                    observer(tau, video, budget, raise, compute)
-                },
-                floor: input_floors(),
-                checks: bounds::Checks::of(&declared),
-            };
-            let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
-            obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
-            let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
-            obs.rejoins(&r.store.record().unwrap_or_default().rejoins);
-            r.remedy(|n| env::var(n).ok(), replica::REMEDY);
-            if r.emptied {
-                obs.set_lifecycle("restart_wait");
-                log(
-                    events::REPLICA_RESTART_WAIT,
-                    "slot 0 started on an empty store after the set started: \
-                     waiting for restart empty or to be added, \
-                     every tick withheld meanwhile",
-                    Value::Null,
-                );
-            }
-            // Every start takes the set's starting timing from the log
-            // before its schedule and member flows exist; slot 0 starting
-            // the set enters it once it initialised the set.
-            obs.health.start(0);
-            let starting = loop {
-                r.read_inputs(read_inputs);
-                if let Some(t) = r.commands.get().observed().starting {
-                    break t;
-                }
-                if let Some(exit) = r.stopped() {
-                    r.stop();
-                    return Ok(exit);
-                }
-                obs.health.beat(Beat::Supervisor);
-                let clock = ClockStatus::read(&math).ok();
-                let rt = (threads.strict, threads.require_fifo);
-                floor_sources(Some(&r), &[]);
-                obs.publish_status(false, clock, 0, rt);
-                if let Some(signal) = wait_signal(signals, PUBLISH) {
-                    let line = format!("signal {signal} before the log gave the timing");
-                    log(events::SIGNAL, &line, json!({"signal": signal}));
-                    r.stop();
-                    return Ok(Exit::clean());
-                }
-            };
-            Some((r, starting))
-        }
+        Some(r) => Some(instance.start_replica(r, ui.clone())?),
         None => None,
     };
     // A singleton's replacement takes its starting values from the
@@ -1307,37 +1063,18 @@ where
     let (m, singleton_default, singleton_first) = match &replica {
         Some((_, t)) => (t.m, Vec::new(), false),
         None => {
-            let (s, first) = replica::singleton_starting(starting_values, |n| env::var(n).ok())?;
+            let (s, first) =
+                replica::singleton_starting(|| instance.starting_values(), |n| env::var(n).ok())?;
             (s.timing.m, s.default_floor, first)
         }
     };
-    // A class-3 replica copies its state for a peer's core request, a
-    // joiner takes the set's state over, and a reset plan swaps the
-    // reducer's `Default` state in, all on the tick thread. The donor's
-    // buffer is made before the memory lock.
-    let (mut donation, mut joining, mut plans) = (None, None, None);
-    if let Some((r, _)) = &replica
-        && component["state"]["class"] == "unbounded"
-    {
-        let max = component["state"]["signalMaxBytes"].as_u64().unwrap_or(0) as usize;
-        let (d, copier) = donor::donor(max);
-        let (giver, taker) = handoff::slot();
-        if !r.built.load(Ordering::Acquire) {
-            joining = Some((giver, max));
+    // The donor's buffer is made before the memory lock.
+    let (mut donation, joining, plans) = match &replica {
+        Some((r, _)) if component["state"]["class"] == "unbounded" => {
+            class3::hand_over(r, component, &mut signal)
         }
-        let (giver, reset) = handoff::slot();
-        plans = Some(giver);
-        signal = Signal::class3(Class3 {
-            copier,
-            taker,
-            reset,
-            snapshot: F::mfdk_signal,
-            built: r.built.clone(),
-        });
-        let (cores, calls) = tokio::sync::mpsc::channel(1);
-        r.donate(cores, max);
-        donation = Some((d, calls));
-    }
+        _ => (None, None, None),
+    };
     let timing = Timing {
         margin: m,
         hold: replica.as_ref().map_or(0, |(_, t)| t.d),
@@ -1353,86 +1090,24 @@ where
     let mut schedule = clock.schedule(math, continuous, profile, timing, raise, ahead)?;
     obs.write_ahead(ahead);
     let (tick_rate, discrete, splices) =
-        output_timing(name, rate, block, &declared, replica.is_some())?;
-    // The leader's copy, which gives each tick's instants: set up as the
-    // lane's is, its margin moved to each entry's.
-    let led = schedule;
-    let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
-    // A singleton's log of one: its journal, replayed here, and the command
-    // API served from it.
+        output_timing(name, rate, block, declared, replica.is_some())?;
     let mut single = match &replica {
         Some(_) => None,
-        None => {
-            let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
-                .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
-            // No peer to wait for: no window, no clock skew, no hold.
-            let timing = mfdk_replica::contact::Timing {
-                w: 0,
-                g: 0,
-                d: 0,
-                ..timing
-            };
-            let start = single::Start {
-                descriptor: &booking.descriptor,
-                timing,
-                tick_rate,
-                tau,
-                config_hash: booking.config_hash,
-                followed: followed.clone(),
-                is05: is05_commands(&booking),
-                authenticate: auth::authenticator(|n| env::var(n).ok(), &obs.auth)
-                    .map_err(Exit::refused)?,
-                ui,
-                fixed: fixed(&booking),
-            };
-            let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
-            obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
-            Some(single::Single::start(start, |n| env::var(n).ok())?)
-        }
+        None => Some(instance.start_single(m, tick_rate, ui)?),
     };
     let logged = (replica.as_ref().map(|(r, _)| &r.commands))
         .or(single.as_ref().map(|s| &s.commands))
         .cloned()
         .ok_or_else(|| Exit::error("no log of one"))?;
-    // A lane whose outputs follow inputs builds where the entry applies
-    // that applies the last of their flows to pass, alike on every
-    // replica. Until then a replica runs its leader and the arrival
-    // observer, a singleton its log of one, and no output runs.
-    // Why an input's flow of `digest` and definition `def` does not build
-    // the lane, if it does not: the frame cap, `accept` and each
-    // following output's geometry take it.
-    let refusal = |input: u16, digest: u64, def: &str| {
-        let spec = &watched[usize::from(input)];
-        let accept = |d: &_| F::accept(&spec.name, d, &booking.config);
-        let cap = spec.frame.unwrap_or((u32::MAX, u32::MAX));
-        let media = media(def);
-        let unfit = |out: &&Value| {
-            let format = out["format"].as_str().unwrap_or_default();
-            let def = Some((media.as_str(), cap));
-            match geometry(&out["geometry"], format, &booking.values, def) {
-                Err(Unresolved::Config { field } | Unresolved::Follow(Mismatch { field, .. })) => {
-                    Some(field.to_owned())
-                }
-                Ok(_) => None,
-            }
-        };
-        let judged = judge(spec, (rate, block), digest, Some(def), None, &[], accept);
-        let refused = judged.refused.map(|r| r.reason().to_owned());
-        refused.or_else(|| {
-            declared
-                .iter()
-                .filter(|out| follows(out, spec))
-                .find_map(unfit)
-        })
-    };
-    let passes = |input: u16, digest: u64, def: &str| refusal(input, digest, def).is_none();
+    let passes =
+        |input: u16, digest: u64, def: &str| instance.refusal(input, digest, def).is_none();
     // The set's first start refuses an input whose flow holds less history
     // than its reader needs at the starting M; any other start, a joiner
     // on an empty store included, refuses it from the log, as `Absent`:
     // exiting, a joiner would only start again into the same refusal.
     if replica.as_ref().is_none_or(|(r, _)| r.starts) {
         let m = replica.as_ref().map_or(m, |(_, t)| t.m);
-        inputs::history_short(&inputs, inputs::Fit::new(&schedule, m), |spec| {
+        inputs::history_short(&instance.inputs, inputs::Fit::new(&schedule, m), |spec| {
             let (reader, at, def) = mfdk_rt::lane::reader(&domain, spec, rate, block).ok()?;
             Some((arrivals::span_ns(reader.depth()?, at), def))
         })?;
@@ -1440,8 +1115,19 @@ where
     let seed = booking.replica.as_ref().map_or(0, |r| {
         u64::from_le_bytes(r.config_hash[..8].try_into().expect("eight bytes"))
     });
-    // A build the MXL domain failed, on its record, when, why, and how
-    // often on that record: the start stays held.
+    let (inputs, watched, followed) = (&instance.inputs, &instance.inputs, &instance.followed);
+    let (undelivered, domain_id, tau) = (&instance.undelivered, &instance.domain_id, instance.tau);
+    let constant = |port: Port<'_>| F::constant(port, &booking.config);
+    let read_inputs = || instance.read_inputs();
+    let refusal = |input: u16, digest: u64, def: &str| instance.refusal(input, digest, def);
+    let definition = |r: Option<&replica::Replica>, i, now| instance.definition(r, i, now);
+    let floor_sources =
+        |r: Option<&replica::Replica>, singleton: &[String]| instance.floor_sources(r, singleton);
+    let input_floors = || instance.input_floors();
+    let led = schedule;
+    let seen_store = replica
+        .as_ref()
+        .map_or(&instance.single_seen, |(r, _)| &r.seen);
     let mut failed: Option<(Record, Instant, String, u8)> = None;
     // The replica's build failed after the lane started elsewhere: it is
     // a joiner, held `opening` and unready.
@@ -1487,15 +1173,13 @@ where
             let wait = AtomicBool::new(false);
             let built = thread::scope(|s| {
                 let mut control = Control::new(&wait);
-                let (path, watched, libmxl, wait) =
-                    (booking.domain.as_path(), &watched, &libmxl, &wait);
-                let (r, logged) = (replica.as_ref(), &logged);
+                let wait = &wait;
+                let (instance, r, logged) = (&instance, replica.as_ref(), &logged);
                 control.spawn(s, ARRIVALS, move || {
-                    let (at, r) = ((rate, block, tau), (r.map(|(r, _)| r), logged));
-                    observe(libmxl, path, watched, at, r, obs, seen_store, wait)
+                    instance.observe((r.map(|(r, _)| r), logged), seen_store, wait)
                 })?;
                 if let Some((r, t)) = r {
-                    let (led, splices, followed) = (&led, &splices, &followed);
+                    let (led, splices, followed) = (&led, &splices, followed);
                     let leading: (_, _, &[u16], Passes<'_>) =
                         (tick_rate, t.lead_min(), followed, &passes);
                     control.spawn(s, "leader", move || r.lead(led, splices, leading, wait))?;
@@ -1524,7 +1208,7 @@ where
                                 break Err(e);
                             }
                             let observed = log.observed();
-                            inputs::build_at(&observed, &followed, passes).map(owned)
+                            inputs::build_at(&observed, followed, passes).map(owned)
                         }
                     };
                     let recorded = built.is_some();
@@ -1534,7 +1218,7 @@ where
                         // no engine built on in time, and the lane builds on
                         // the record that decision leaves.
                         let unresolved = r.is_some_and(|(r, _)| {
-                            let building = r.commands.get().observed().building(&followed);
+                            let building = r.commands.get().observed().building(followed);
                             // The kept lane is built for the record.
                             let kept = kept.as_ref().is_some_and(|(defs, _)| *defs == built.1);
                             let waits = if kept { Vec::new() } else { building.clone() };
@@ -1665,12 +1349,12 @@ where
         let essences: Vec<Vec<Essence>> = watched
             .iter()
             .map(|spec| {
-                let following = outputs.iter().zip(&declared);
+                let following = outputs.iter().zip(declared);
                 let following = following.filter(|(_, out)| follows(out, spec));
                 following.map(|(o, _)| o.def.essence.clone()).collect()
             })
             .collect();
-        let (published, shifts) = record(schedule.lateness(), raise, &inputs)
+        let (published, shifts) = record(schedule.lateness(), raise, inputs)
             .ok_or_else(|| Exit::refused("a write lateness past the timeline"))?;
         let outputs: Vec<OutputSpec> = outputs
             .into_iter()
@@ -1787,7 +1471,7 @@ where
                         let (record, building) = {
                             let commands = r.commands.get();
                             let observed = commands.observed();
-                            (recorded(observed), observed.building(&followed))
+                            (recorded(observed), observed.building(followed))
                         };
                         let unresolved = r
                             .exchange
@@ -1840,42 +1524,20 @@ where
         },
         |(_, t)| *t,
     );
-    let path = (replica.as_ref().and_then(|(r, _)| r.path.clone()))
-        .or_else(|| single.as_ref().and_then(|s| s.path.clone()));
-    let link = match (&replica, &single) {
-        (Some((r, _)), _) => Some((r.commands.clone(), r.is12.clone())),
-        (None, Some(s)) => Some((s.commands.clone(), s.is12.clone())),
-        (None, None) => None,
-    };
-    let rings = sent.iter().map(|(_, def)| domain.flow_bytes(&def.id));
-    obs.rings(rings.sum(), mfdk_obs::cgroup::ROOT);
+    let engine = replica.as_ref().map(|(r, _)| r);
     let nmos = nmos_node(
-        &booking,
+        &instance,
+        (engine, single.as_ref()),
         &sent,
-        (raise, base),
-        (rate, block),
-        (replica.as_ref().map(|(r, _)| r), path, input_floors()),
-        link,
-        (monitoring, &watched),
+        base,
+        monitoring,
     )?;
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
     let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
     drop(live);
     // A kept lane can cross a timing change before the record settles.
     built_lane.0.set_margin(schedule.timing().margin);
-    // A flow taken over from a writer still ahead of the first tick is
-    // written from past that writer's head.
-    let past = built_lane.0.past_heads(first);
-    if past > first {
-        log(
-            events::OUTPUT_TAKEN_OVER,
-            &format!(
-                "an output's flow holds commits from another writer up to before tick {past}: \
-                 the lane starts there, not at tick {first}"
-            ),
-            json!({"tick": first, "first": past}),
-        );
-    }
+    let past = past_heads(&mut built_lane.0, first);
     let first = past;
     built_lane.0.start_at(first);
     let start = built_lane.0.start();
@@ -1890,41 +1552,9 @@ where
         let histories: Vec<u64> = (lane.depths().into_iter())
             .map(|n| math.time_of(rate, n) - math.time_of(rate, 0))
             .collect();
-        let guard = replica::guard(&booking.descriptor);
+        let guard = instance.guard;
         if let Some((o, bound)) = ring_short(&replay_schedule, guard, &histories) {
-            let name = &booking.outputs[o].name;
-            obs.set_lifecycle("starting");
-            obs.ring_short();
-            log(
-                events::REPLICA_START_HELD,
-                &format!(
-                    "output {name}: ring bound {} us below the write-ahead {} us: \
-                     not writing until stopped",
-                    bound / 1000,
-                    ahead / 1000
-                ),
-                json!({"reason": "ring_short", "output": name, "ring_ns": bound, "ahead_ns": ahead}),
-            );
-            // The wait for the inputs can have turned it ready, and a start on
-            // a restored marker reaches this hold without having started.
-            if obs.health.ready() {
-                obs.health.set_ready(false);
-                log(events::READINESS, "not ready", json!({"ready": false}));
-            }
-            obs.health.start(0);
-            let signal = loop {
-                obs.health.beat(Beat::Supervisor);
-                let clock = ClockStatus::read(&math).ok();
-                obs.publish_status(false, clock, 0, (threads.strict, threads.require_fifo));
-                if let Some(signal) = wait_signal(signals, PUBLISH) {
-                    break signal;
-                }
-            };
-            log(
-                events::SIGNAL,
-                &format!("signal {signal} while a short ring held the start"),
-                json!({"signal": signal}),
-            );
+            instance.hold_short_ring(&booking.outputs[o].name, bound, ahead);
             extensions.stop()?;
             return Ok(Exit::clean());
         }
@@ -2105,7 +1735,7 @@ where
         }
         if let Some((r, t)) = &replica {
             let lead_min = t.lead_min();
-            let (stop, splices, followed, passes) = (&stop, &splices, &followed, &passes);
+            let (stop, splices, followed, passes) = (&stop, &splices, followed, &passes);
             let spawned = control.spawn(s, "leader", move || {
                 r.lead(&led, splices, (tick_rate, lead_min, followed, passes), stop)
             });
@@ -2119,7 +1749,7 @@ where
         if let Some((r, _)) = &replica {
             // A grain arrives each index, audio each tick.
             r.exchange.with(|c, now| {
-                for (i, spec) in (0..).zip(&watched) {
+                for (i, spec) in (0..).zip(watched) {
                     let every = if spec.format.discrete() {
                         tick_ns(rate, 1)
                     } else {
@@ -2130,21 +1760,9 @@ where
             });
         }
         {
-            let (stop, libmxl, watched) = (&stop, &libmxl, &watched);
-            let path = booking.domain.as_path();
+            let (instance, stop) = (&instance, &stop);
             let r = (replica.as_ref().map(|(r, _)| r), &logged);
-            let spawned = control.spawn(s, ARRIVALS, move || {
-                observe(
-                    libmxl,
-                    path,
-                    watched,
-                    (rate, block, tau),
-                    r,
-                    obs,
-                    seen_store,
-                    stop,
-                )
-            });
+            let spawned = control.spawn(s, ARRIVALS, move || instance.observe(r, seen_store, stop));
             if let Err(e) = spawned {
                 return e;
             }
@@ -2625,7 +2243,7 @@ where
                 published = Some(Instant::now());
                 let rt = (threads.strict, threads.require_fifo);
                 floor_sources(replica.as_ref().map(|(r, _)| r), &singleton_default);
-                for (i, spec) in (0..).zip(&inputs) {
+                for (i, spec) in (0..).zip(inputs) {
                     let command = routes::command("receiver", &spec.name);
                     let route = routes::route_at(logged.get().observed(), &command, now);
                     let flow = route.map_or_else(|| Some(spec.flow.clone()), |r| r.flow);
@@ -2699,78 +2317,150 @@ where
     Ok(with_extensions(ended, extensions.stop()))
 }
 
+/// The first tick no other writer committed, `first` or later: a flow taken
+/// over from a writer still ahead of the first tick is written from past
+/// that writer's head.
+fn past_heads<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, first: u64) -> u64 {
+    let past = lane.past_heads(first);
+    if past > first {
+        log(
+            events::OUTPUT_TAKEN_OVER,
+            &format!(
+                "an output's flow holds commits from another writer up to before tick {past}: \
+                 the lane starts there, not at tick {first}"
+            ),
+            json!({"tick": first, "first": past}),
+        );
+    }
+    past
+}
+
+/// Starts the observability of the process, once libmxl is loaded, so that
+/// the build info names the one the process mapped.
+fn start_obs<F: mfdk_describe::describe::Component>(
+    booking: &start::Booking<F>,
+    profile: &str,
+    key: String,
+    tick_ns: u64,
+) -> Result<&'static obs::Obs, Exit> {
+    obs::start(
+        &obs::Booking {
+            descriptor: &booking.descriptor,
+            profile,
+            slot: booking.replica.as_ref().map_or(0, |r| r.slot),
+            key,
+            config_hash: (booking.replica.as_ref())
+                .map(|r| r.config_hash.iter().map(|b| format!("{b:02x}")).collect()),
+            peers: match &booking.replica {
+                Some(r) => {
+                    let list = env::var("MFDK_PEERS").unwrap_or_default();
+                    let peers = replica::peers(&list, &r.slot.to_string())?;
+                    peers.into_iter().map(|p| p.slot).collect()
+                }
+                None => Vec::new(),
+            },
+            inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
+            outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
+            input_histogram: booking.input_histogram,
+            tick_ns,
+        },
+        env::var("MFDK_OPS_LISTEN").ok().as_deref(),
+    )
+    .map_err(Exit::refused)
+}
+
+/// Reads the secrets the function declares, before its code runs, and
+/// returns the directory every later reload reads.
+fn read_secrets(obs: &obs::Obs) -> Result<Option<String>, Exit> {
+    Ok(match obs.secrets.is_empty() {
+        true => None,
+        false => {
+            let dir = env::var("MFDK_SECRETS").map_err(|_| {
+                Exit::refused("MFDK_SECRETS is not set; the function declares secrets")
+            })?;
+            obs.secrets.reload(Path::new(&dir));
+            Some(dir)
+        }
+    })
+}
+
+/// Describes the booked ports: the inputs the lane reads, the outputs as
+/// declared, and which inputs those follow.
+fn describe_ports<'a, 'l, F: Entry>(
+    booking: &'a start::Booking<F>,
+    clock: &'a ClockDomain,
+    threads: &'a Threads,
+    signals: &'a libc::sigset_t,
+    obs: &'static obs::Obs,
+    (libmxl, domain): (&'l Libmxl, &'a Domain<'l>),
+) -> Result<Instance<'a, 'l, F>, Exit> {
+    let ClockDomain { rate, block, .. } = *clock;
+    let component = &booking.descriptor["components"][0];
+    let constant = |port: Port<'_>| F::constant(port, &booking.config);
+    let inputs = inputs(
+        &booking.descriptor,
+        &booking.timing,
+        &booking.inputs,
+        rate,
+        |input| booking.plan.entry(input),
+        constant,
+    )?;
+    let declared: Vec<&Value> = booking
+        .outputs
+        .iter()
+        .map(|b| &component["outputs"][b.entry])
+        .collect();
+    for (b, out) in booking.outputs.iter().zip(&declared) {
+        let (member, preference) = match &booking.replica {
+            Some(r) => (member_flow_id(&b.id, r.slot), descriptor::preference(out)),
+            None => (b.id.clone(), ""),
+        };
+        let identity = out["identity"].as_str().unwrap_or_default();
+        obs.output_writes(&b.name, (&member, &b.id), (identity, preference));
+    }
+    let followed: Vec<u16> = (0..)
+        .zip(&inputs)
+        .filter(|(_, spec)| declared.iter().any(|out| instance::follows(out, spec)))
+        .map(|(i, _)| i)
+        .collect();
+    let continuous = declared.iter().copied().any(audio_output);
+    // Every output is pending until the lane runs, from before the first
+    // read and the wait for the log's starting timing on.
+    let undelivered: Vec<Value> = booking
+        .outputs
+        .iter()
+        .map(|o| json!({"name": o.name, "pending": true}))
+        .collect();
+    let undelivered = json!({ "outputs": undelivered });
+    obs.health.publish("/delivering", undelivered.clone());
+    Ok(Instance {
+        booking,
+        clock,
+        threads,
+        signals,
+        obs,
+        libmxl,
+        domain,
+        math: Mxl::new(libmxl),
+        inputs,
+        declared,
+        followed,
+        undelivered,
+        continuous,
+        tau: tick_ns(rate, block),
+        guard: replica::guard(&booking.descriptor),
+        raise: booking.timing["raiseMs"].as_u64().unwrap_or(0) * 1_000_000,
+        single_seen: Mutex::default(),
+        domain_id: nmos::domain_id(&booking.domain).unwrap_or_default(),
+    })
+}
+
 /// The process's exit once the lane `ended` and its extensions stopped: a
 /// failure of theirs only where the lane's end names none.
 fn with_extensions(ended: Exit, extensions: Result<(), Exit>) -> Exit {
     match extensions {
         Err(e) if ended.code == CLEAN => e,
         _ => ended,
-    }
-}
-
-/// The arrival observer until `stop`. It measures how late each input
-/// becomes readable, for each input's commit window and, on a replica,
-/// for the margin the replica reports it needs; a replica also reports
-/// each flow's digest and history and which inputs it reads; on any
-/// process it keeps what it sees of its inputs in `seen`.
-#[allow(clippy::too_many_arguments)]
-fn observe(
-    libmxl: &Libmxl,
-    path: &std::path::Path,
-    watched: &[InputSpec],
-    (rate, block, tau): (Rate, u64, u64),
-    (replica, logged): (Option<&replica::Replica>, &replica::Live),
-    obs: &obs::Obs,
-    seen: &std::sync::Mutex<Vec<arrivals::Seen>>,
-    stop: &AtomicBool,
-) {
-    let names: Vec<String> = (watched.iter())
-        .map(|spec| routes::command("receiver", &spec.name))
-        .collect();
-    let routes = |now| {
-        let commands = logged.get();
-        let route = |name: &String| routes::route_at(commands.observed(), name, now);
-        names.iter().map(route).collect()
-    };
-    let arrival = |input: u16, end, late: i64| {
-        obs.input_committed(usize::from(input), end, late);
-        if let Some(r) = replica {
-            // A margin covers lateness only: an index readable before its
-            // end needs none.
-            let late = late.max(0) as u64;
-            obs.arrival(usize::from(input), late as f64 / tau as f64);
-            r.exchange.with(|c, now| c.record_arrival(input, late, now));
-        }
-    };
-    let report = |now: &[arrivals::Seen]| {
-        if let Some(r) = replica {
-            let records = arrivals::records(now);
-            let readable = (0..64)
-                .zip(now)
-                .filter(|(_, s)| s.readable)
-                .fold(0u64, |mask, (i, _)| mask | 1 << i);
-            r.exchange.with(|c, _| {
-                c.set_inputs(&records);
-                c.set_readable(readable);
-            });
-        }
-        *seen.lock().unwrap_or_else(|e| e.into_inner()) = now.to_vec();
-    };
-    let observed = arrivals::observe(
-        libmxl,
-        path,
-        (watched, routes),
-        (rate, block),
-        stop,
-        arrival,
-        report,
-    );
-    if let Err(e) = observed {
-        log(
-            events::ARRIVALS_FAILED,
-            &format!("the arrival observer's MXL domain: {e}"),
-            Value::Null,
-        );
     }
 }
 
@@ -2858,23 +2548,22 @@ fn role_name(state: openraft::ServerState) -> &'static str {
 }
 
 /// With NMOS IS-04 on, its configuration with the function's ports, whose
-/// member flows include the raise allowance `raise` and were built from the
-/// timing `base`, and the documents the Node API answers, which it serves
-/// from here on. With IS-12 on, `monitoring` monitors them; `inputs` are
-/// the lane's.
+/// member flows include the raise allowance and were built from the timing
+/// `base`, and the documents the Node API answers, which it serves from
+/// here on. With IS-12 on, `monitoring` monitors them.
 fn nmos_node<F: mfdk_describe::describe::Component>(
-    instance: &start::Booking<F>,
+    process: &Instance<'_, '_, F>,
+    (replica, single): (Option<&replica::Replica>, Option<&single::Single>),
     outputs: &[(String, mfdk_mxl::flow::FlowDef)],
-    (raise, base): (u64, mfdk_replica::contact::Timing),
-    rate: (Rate, u64),
-    (replica, path, floor): (
-        Option<&replica::Replica>,
-        Option<replica::api::Path>,
-        replica::InputFloor,
-    ),
-    link: Option<(replica::Live, Option<replica::api::Is12Submit>)>,
-    (monitoring, inputs): (Option<mxl_sys::monitoring::LibmxlMonitoring>, &[InputSpec]),
+    base: mfdk_replica::contact::Timing,
+    monitoring: Option<mxl_sys::monitoring::LibmxlMonitoring>,
 ) -> Result<Option<(nmos::Nmos, Arc<nmos::Served>)>, Exit> {
+    let (instance, inputs, raise) = (process.booking, &process.inputs, process.raise);
+    let (path, link) = match (replica, single) {
+        (Some(r), _) => (r.path.clone(), Some((r.commands.clone(), r.is12.clone()))),
+        (None, Some(s)) => (s.path.clone(), Some((s.commands.clone(), s.is12.clone()))),
+        (None, None) => (None, None),
+    };
     let started = mfdk_replica::exchange::tai_now();
     let Some(mut n) = nmos::Nmos::from_env(&instance.descriptor, |v| env::var(v).ok(), started)?
     else {
@@ -2926,7 +2615,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
                 base,
                 raise,
                 published: published.unwrap_or_default(),
-                floor,
+                floor: process.input_floors(),
             };
             let inputs = (instance.inputs.iter())
                 .map(|b| routes::command("receiver", &b.name))
@@ -2936,7 +2625,7 @@ fn nmos_node<F: mfdk_describe::describe::Component>(
                 instance.domain.clone(),
                 caps,
                 inputs,
-                rate,
+                (process.clock.rate, process.clock.block),
                 ceiling,
                 ports,
             );
@@ -3581,6 +3270,9 @@ impl ClockDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mfdk_mxl::flow::Mismatch;
+    use mfdk_replica::stamp::start_tick;
+    use mfdk_rt::params::feed;
     use std::sync::Arc;
 
     #[test]
