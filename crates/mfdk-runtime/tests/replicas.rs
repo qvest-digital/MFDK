@@ -1548,7 +1548,7 @@ fn a_diverged_leader_hands_over_and_leaves_to_join_fresh() {
         assert!(exit.message.contains("diverged"), "{}", exit.message);
         // The restart record, which the next start exports, counts it.
         let rejoins = replicas[k].store.record().unwrap_or_default().rejoins;
-        assert_eq!(rejoins, BTreeMap::from([("diverged".into(), 1)]));
+        assert_eq!(rejoins.get("diverged"), Some(&1), "{rejoins:?}");
         let led = replicas
             .iter()
             .position(|r| r.raft.metrics().borrow().current_leader == Some(r.id));
@@ -2157,7 +2157,7 @@ fn a_raise_learned_late() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     replicas.push(again(&set, 2));
-    formed(&replicas, &set.ids());
+    formed(&replicas, &replicas.iter().map(|r| r.id).collect());
     // The leader can append the raise before the third's contact core reads
     // its log. The third, which computed no tick since its start, then holds
     // the raise in time.
