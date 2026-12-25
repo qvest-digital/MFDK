@@ -155,8 +155,9 @@ impl Timing {
     }
 
     /// A voter not heard for this long is held silent: w + D, and up to
-    /// [`PATIENCE`] of M more. A voter lost just before a tick's fence point
-    /// is so still held silent by the tick's bound, `M + D` past its end.
+    /// 2 ms of M more. A voter lost just before the fence point of a tick
+    /// under this timing is so still held silent by the tick's bound,
+    /// `M + D` past its end.
     pub fn silence(&self) -> u64 {
         self.w + self.d + self.m.min(PATIENCE)
     }
