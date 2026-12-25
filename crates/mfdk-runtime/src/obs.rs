@@ -322,6 +322,7 @@ pub struct Obs {
     pressure: Gauge,
     ring_shortfall: Gauge,
     read_cgroup: Mutex<Option<Instant>>,
+    cgroup: String,
     function: String,
     events: Vec<(String, Vec<String>)>,
     records: Mutex<Option<Consumer<Record>>>,
@@ -499,6 +500,7 @@ impl Obs {
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             ring_shortfall: r.gauge("mfdk_process_ring_shortfall_bytes", &[]),
             read_cgroup: Mutex::default(),
+            cgroup: cgroup::ROOT.into(),
             build: {
                 let mut build = json!({
                     "mfdkVersion": mfdk_obs::VERSION,
@@ -1001,7 +1003,7 @@ impl Obs {
         let mut read = self.read_cgroup.lock().unwrap_or_else(|e| e.into_inner());
         if read.is_none_or(|at| at.elapsed() >= CGROUP_EVERY) {
             *read = Some(Instant::now());
-            let (throttled, pressure) = cgroup::read(cgroup::ROOT);
+            let (throttled, pressure) = cgroup::read(&self.cgroup);
             if let Some(t) = throttled {
                 self.throttled.fetch_max(t, Ordering::Relaxed);
             }
@@ -2486,6 +2488,25 @@ mod tests {
         assert_eq!(shortfall(Some("max\n")), 0.0);
         assert_eq!(shortfall(Some("4096\n")), (bytes - 4096) as f64);
         assert_eq!(shortfall(Some(&bytes.to_string())), 0.0);
+    }
+
+    // The throttled time, in seconds, and the pressure of the container's
+    // cgroup reach their series at a turn.
+    #[test]
+    fn the_cgroups_throttling_and_pressure_reach_their_series() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| std::fs::write(cgroup.path().join(name), text).unwrap();
+        file("cpu.stat", "throttled_usec 2500000\n");
+        file("cpu.pressure", "some avg10=12.50\n");
+        let mut o = obs("singleton");
+        o.cgroup = cgroup.path().to_str().unwrap().into();
+        o.sample(Sample::default());
+        let text = o.registry.render();
+        assert_eq!(
+            value(&text, "mfdk_process_cpu_throttled_seconds_total"),
+            2.5
+        );
+        assert_eq!(value(&text, "mfdk_process_cpu_pressure_ratio"), 0.125);
     }
 
     // Every set-up step mfdk-rt reports is a value of mfdk_rt_setup's step

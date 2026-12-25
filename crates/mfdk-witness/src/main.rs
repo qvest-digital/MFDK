@@ -186,6 +186,8 @@ struct Series {
     log_bytes: Gauge,
     late: Gauge,
     roll_departed: Gauge,
+    /// Where the cgroup it reads is mounted.
+    cgroup: String,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
     rejoins: Vec<(&'static str, Counter)>,
@@ -244,6 +246,7 @@ impl Series {
             log_bytes: r.gauge("mfdk_witness_log_bytes", &[]),
             late: r.gauge("mfdk_witness_late", &[]),
             roll_departed: r.gauge("mfdk_replica_roll_departed", &[]),
+            cgroup: mfdk_obs::cgroup::ROOT.into(),
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             rejoins: (mfdk_replica::rejoin::CAUSES.iter())
@@ -377,7 +380,7 @@ impl Series {
             }),
         );
         self.log_bytes.set(w.store.bytes() as f64);
-        let (throttled, pressure) = mfdk_obs::cgroup::read(mfdk_obs::cgroup::ROOT);
+        let (throttled, pressure) = mfdk_obs::cgroup::read(&self.cgroup);
         if let Some(t) = throttled {
             self.throttled.fetch_max(t, Ordering::Relaxed);
         }
@@ -568,17 +571,20 @@ mod tests {
         w
     }
 
-    // The two alerts on the witness compare its log's bytes with their cap,
+    // The two alerts on its log and its timing compare its log's bytes with their cap,
     // and read whether its measurements ask for a longer w than the one in
-    // force.
+    // force. The third reads the time its container was throttled.
     #[test]
-    fn the_witness_exports_its_log_and_whether_it_is_late() {
+    fn the_witness_exports_its_log_its_cpu_and_whether_it_is_late() {
         use mfdk_replica::report::{Config, Echo, Report};
 
         let dir = std::env::temp_dir().join(format!("mfdk-witness-late-{}", std::process::id()));
         let registry = Registry::new();
         let mut series = Series::new(&registry, []);
         let params = alone(&dir, &series);
+        std::fs::write(dir.join("cpu.stat"), "throttled_usec 2500000\n").unwrap();
+        std::fs::write(dir.join("cpu.pressure"), "some avg10=12.50\n").unwrap();
+        series.cgroup = dir.to_str().unwrap().into();
         let health = Health::default();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut sample = |w: &Witness| {
@@ -598,6 +604,13 @@ mod tests {
             let held = w.store.bytes();
             assert!(held > 0);
             assert_eq!(sample(&w), [held as f64, LOG_CAP as f64, 0.0]);
+            // The throttled time, in seconds, and the pressure of its cgroup.
+            for line in [
+                "mfdk_process_cpu_throttled_seconds_total 2.5\n",
+                "mfdk_process_cpu_pressure_ratio 0.125\n",
+            ] {
+                assert!(registry.render().contains(line), "{line}");
+            }
             // An engine that answers each report at once, over the 10,000
             // samples a measurement takes: with no send jitter the
             // measurement lies under w, with one of w above it. The rounds go
