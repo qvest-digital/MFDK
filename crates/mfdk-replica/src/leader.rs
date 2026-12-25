@@ -165,6 +165,16 @@ pub struct Leader {
     /// The latest apply point of a followed flow this leader stamped in its
     /// term while the lane was building.
     followed_at: Option<u64>,
+    /// The latest apply point an immediate command got: the next one
+    /// applies no earlier, though the lead may have fallen since.
+    immediate_at: u64,
+}
+
+/// Whether `envelope` applies in the order it was accepted in: a command of
+/// the function for no instant of its own. The framework's own hold no other
+/// up: a cancel may still pass its target, an activation locks its port.
+fn in_order(envelope: &Envelope) -> bool {
+    envelope.requested == When::Immediate && !envelope.name.starts_with("mfdk.")
 }
 
 /// Marks each candidate off base whose hash differed from the baseline's
@@ -201,7 +211,15 @@ impl Leader {
             clocks: ClockJudge::default(),
             restamped: None,
             followed_at: None,
+            immediate_at: 0,
         }
+    }
+
+    /// Takes up the order of the commands an earlier leader stamped:
+    /// `commands` holds every one that committed.
+    pub fn resume(&mut self, commands: &Commands) {
+        let pending = commands.pending().filter(|(_, e)| in_order(e));
+        self.immediate_at = pending.map(|(slot, _)| slot.0).max().unwrap_or(0);
     }
 
     /// The stamping floor for the estimate `e`, the lead at least that of
@@ -320,7 +338,11 @@ impl Leader {
                 true => self.build.max(BUILD_NS),
                 false => self.build,
             };
-            let stamp = self.lead.stamp(math, floor, build, requested, false, term);
+            let mut stamp = self.lead.stamp(math, floor, build, requested, false, term);
+            let ordered = in_order(&envelope);
+            if ordered {
+                stamp.apply_at = stamp.apply_at.max(self.immediate_at);
+            }
             let max_ahead = self.decl(&envelope.name).max_ahead;
             if let Some(why) = refusal(&envelope, &stamp, floor, max_ahead) {
                 turn.refused.push((envelope.id, why));
@@ -346,6 +368,9 @@ impl Leader {
                     .push(std::mem::replace(&mut batch, Batch::new(e, floor)).finish());
                 index += 1;
                 position = 0;
+            }
+            if ordered {
+                self.immediate_at = stamp.apply_at;
             }
             if batch.push(envelope, stamp).is_err() {
                 unreachable!("an envelope `receive` took fits an empty entry");
@@ -507,6 +532,7 @@ impl Leader {
                 continue;
             }
             let mut verdicts = Vec::new();
+            let mut moved = false;
             for (slot, envelope) in commands.pending_of(index) {
                 let position = slot.2 as usize;
                 if verdicts.len() <= position {
@@ -550,6 +576,11 @@ impl Leader {
                     keys: &own,
                 };
                 verdicts[position] = verdict(&c, later.iter().map(|k| &k[..]), restamp_at);
+                moved |=
+                    in_order(envelope) && matches!(verdicts[position], Verdict::Restamp { .. });
+            }
+            if moved {
+                self.immediate_at = self.immediate_at.max(restamp_at);
             }
             entries.push(Entry {
                 e_ns: e,
@@ -2103,6 +2134,95 @@ mod tests {
         assert_eq!(Refused::TooSoon { earliest: 0 }.code(), "too_soon");
     }
 
+    // The lead is at its cap for a stall, so the first command takes the
+    // extra lead, and back 2 s after the worst sample, while the first is
+    // still to apply. The next immediate command applies with it, after it
+    // in the log; a cancel, an activation and a command for an instant of
+    // its own do not wait for it. Nor does a new leader pass it.
+    #[test]
+    fn an_immediate_command_never_applies_before_the_one_accepted_before_it() {
+        use openraft::{CommittedLeaderId, LogId};
+
+        use crate::state::State;
+
+        let port = format!("{IS05}receiver.in");
+        let all = vec![("cut".to_string(), [1; 32]), (port.clone(), [1; 32])];
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(all.clone()),
+        };
+        let known = all.iter().cloned().collect();
+        let mut commands = Commands::new(known, [0; 32], Default::default());
+        let store = |commands: &mut Commands, index, e: &Entry| {
+            let id = LogId::new(CommittedLeaderId::new(1, 1), index);
+            commands.apply(id, Some(&e.encode().unwrap())).unwrap();
+        };
+        store(&mut commands, 1, &enable);
+        let (mut l, mut c) = (leader(), contact());
+        let turn = |l: &mut Leader, c: &mut Contact, commands: &Commands, now, es: Vec<_>| {
+            c.set_processed(Some(now), None);
+            es.into_iter().for_each(|e| l.receive(e).unwrap());
+            let a = commands.admission();
+            let turn = l.turn(&Harness, c, a, &[&all], 1, 2, now);
+            assert!(turn.refused.is_empty(), "{:?}", turn.refused);
+            turn.entries.into_iter().next().unwrap()
+        };
+        let applies = |e: &Entry| match &e.body {
+            Body::Commands(stamped) => stamped.iter().map(|(_, s)| s.apply_at).collect::<Vec<_>>(),
+            body => panic!("{body:?}"),
+        };
+        let first = turn(
+            &mut l,
+            &mut c,
+            &commands,
+            NOW,
+            vec![envelope(1, None, NOW, 0)],
+        );
+        l.written(2, &first, NOW);
+        l.lead.record(2, 2, -50 * MS as i64, NOW);
+        let now = NOW + 1_990 * MS;
+        let raised = turn(
+            &mut l,
+            &mut c,
+            &commands,
+            now,
+            vec![envelope(2, None, now, 0)],
+        );
+        let at = applies(&raised)[0];
+        store(&mut commands, 2, &raised);
+        let now = NOW + 2_000 * MS;
+        let next = || {
+            let mut cancel = envelope(4, None, now, 0);
+            (cancel.name, cancel.digest) = (CANCEL.into(), [0; 32]);
+            cancel.args = vec![2; 16];
+            let mut port_on = envelope(5, None, now, 0);
+            port_on.name = port.clone();
+            let mut timed = envelope(6, None, now, 0);
+            timed.requested = When::Absolute(at - 20 * MS);
+            vec![envelope(3, None, now, 0), cancel, port_on, timed]
+        };
+        let same = turn(&mut l, &mut c, &commands, now, next());
+        assert_eq!(l.lead.raised_by(), None, "the extra lead went");
+        let mut new = leader();
+        new.resume(&commands);
+        let other = turn(&mut new, &mut c, &commands, now, next());
+        for entry in [same, other] {
+            let got = applies(&entry);
+            assert_eq!(got[0], at, "{got:?}");
+            assert!(got[1..].iter().all(|a| *a < at), "{got:?} before {at}");
+        }
+        // Once it applied, a command takes the earliest instant again.
+        let later = turn(
+            &mut l,
+            &mut c,
+            &commands,
+            at,
+            vec![envelope(7, None, at, 0)],
+        );
+        assert_eq!(applies(&later), [later.floor_ns]);
+    }
+
     // An immediate activation applies a build lead after the floor, where
     // every replica has its flow open; a command that opens none applies at
     // the floor.
@@ -2527,6 +2647,13 @@ mod tests {
             panic!("{verdicts:?}");
         };
         assert!(apply_ns >= decision.floor_ns + crate::stamp::EXTRA_LEAD);
+        // A command stamped after the decision applies no earlier than the
+        // one it moved.
+        let mut after = leader();
+        after.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
+        after.receive(envelope(9, None, NOW, 0)).unwrap();
+        let turn = after.turn(&Harness, &mut c, commands.admission(), &[], 1, 4, NOW);
+        assert_eq!(turn.entries[0].body.apply_min(), Some(apply_ns));
         // A decision the log does not hold, as one whose write stopped or
         // failed, is made again; one it holds is not.
         assert_eq!(decide(&mut c, &commands), decided, "not written");

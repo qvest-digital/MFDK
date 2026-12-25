@@ -98,7 +98,8 @@ E  most advanced processed end of the counted engines, the leader included,
    those engines less M, but at most one lead cap past that processed end
 P  = max(E + lead, on the grid, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
-     or the requested instant, on the grid, when it is not earlier
+     or the requested instant, on the grid, when it is not earlier;
+     an immediate command's no earlier than the immediate one before it
 ```
 
 - M is the margin in force. A tick that is due now ends M ago, so E does
@@ -138,6 +139,13 @@ A  = P + build time of the slowest engine, on the grid
   capped, commands take 64 ms more, and the replica whose slack holds the
   lead there is named. A new term clears the slack history and keeps the
   lead, but takes back a rise that one stall made less than 2 s before.
+- The immediate commands of the function apply in the order the leader
+  accepted them, across leaders too: where the lead or the build time
+  fell since the one before, the next one applies with it and after it.
+  A late one that a [decision](commit-and-withhold.md#decisions) moves
+  applies after those accepted before the decision and before those
+  accepted after it. A command for an instant applies at that instant, or
+  at the earliest, whatever was accepted before it.
 
 Stamped envelopes go into one entry (`entry::Batch`). The entry closes
 before the next envelope would take it past 128 KiB, which keeps every

@@ -1709,6 +1709,7 @@ impl Sim<'_> {
         self.acked.fill(0);
         self.append(None);
         self.core = core(self.case);
+        self.core.resume(&self.voters[self.leader].commands);
         self.target = None;
         self.granted.clear();
         self.silence = Silence::new(false);

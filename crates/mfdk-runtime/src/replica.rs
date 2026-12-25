@@ -1138,7 +1138,9 @@ impl Replica {
             if leader.as_ref().is_none_or(|(t, _)| *t != term) {
                 let lead = Lead::new(math, tick_rate, lead_min);
                 self.intake.drop_parked();
-                *leader = Some((term, Leader::new(lead, self.intake.decls.clone())));
+                let mut new = Leader::new(lead, self.intake.decls.clone());
+                new.resume(&self.commands.get());
+                *leader = Some((term, new));
             }
             let Some((_, leader)) = leader.as_mut() else {
                 continue;
