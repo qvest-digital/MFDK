@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+default-run = "mfdk-example-count"
+
+# The counter with a fault in a join's replay alone, for the process tests.
+[[bin]]
+name = "count-replay-fault"
+path = "tests/fixture/bin.rs"
+test = false
+doc = false
 
 [dependencies]
 mfdk = { path = "../../crates/mfdk" }

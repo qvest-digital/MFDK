@@ -67,6 +67,42 @@ fn engines_that_join_by_replay_commit_the_same_count() {
     run.end();
 }
 
+// A fault in a joiner's replay that the set does not share fails that
+// attempt alone and is logged with its stage. A later attempt succeeds, and
+// the joiner commits the grains the set commits.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
+    let mut set = Set::new("replay-fault", 3, false);
+    let fixture = env!("CARGO_BIN_EXE_count-replay-fault");
+    let lock = set.dir.join("lock.json");
+    // The fixture's own descriptor and lock, as blessing writes them.
+    let out = std::process::Command::new(fixture)
+        .arg("--lock")
+        .arg(&lock)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let digest = String::from_utf8(out.stdout).unwrap();
+    for b in &mut set.engines {
+        b.bin = fixture.into();
+        b.set("MFDK_LOCK", lock.to_str().unwrap());
+        b.set("MFDK_DESCRIPTOR_DIGEST", digest.trim());
+    }
+    let mut run = Restarting::new(&set);
+    run.join_and_commit_alike(&[1, 2], 0);
+    let faulted = "mfdk: the replay faulted in process at tick ";
+    let count = |said: &String| said.lines().filter(|l| l.starts_with(faulted)).count();
+    // An engine started again faults once more.
+    let joined = |k| 1 + run.exits.iter().filter(|(j, _)| *j == k).count();
+    for k in [1, 2] {
+        let faults = count(&run.said[k]);
+        assert!((1..=joined(k)).contains(&faults), "{}", run.said[k]);
+    }
+    assert_eq!(count(&run.said[0]), 0, "{}", run.said[0]);
+    run.end();
+}
+
 // Two of three engines lose their stores at once: killed, they start
 // again on fresh stores, and with the third, which kept the old group,
 // form a new group by restart empty. Its `Restart` names a start tick

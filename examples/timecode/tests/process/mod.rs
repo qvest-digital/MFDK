@@ -55,6 +55,8 @@ fn domain(dir: &Path) {
 /// An instance as the chart hands it over, in a directory of its own.
 pub struct Booking {
     pub dir: PathBuf,
+    /// The binary it runs, the example's unless a test names another.
+    pub bin: String,
     pub env: Vec<(&'static str, String)>,
 }
 
@@ -88,6 +90,7 @@ impl Booking {
                 ("MFDK_POD_IP", "127.0.0.1".into()),
             ],
             dir,
+            bin: bin().to_string(),
         };
         booking.write(
             "parameters.json",
@@ -109,7 +112,7 @@ impl Booking {
     }
 
     pub fn command(&self) -> Command {
-        let mut c = Command::new(bin());
+        let mut c = Command::new(&self.bin);
         c.env_clear().envs(self.env.iter().map(|(n, v)| (n, v)));
         c
     }
