@@ -4135,3 +4135,35 @@ mod log_order;
 mod net;
 mod returns;
 mod silence;
+
+// Every tick of a stand is compared with every status held, so a stand of
+// 10 s at ticks of 1 ms keeps only those a report can tell of.
+#[test]
+fn a_long_stand_keeps_few_statuses() {
+    let tick = Tick {
+        output: 0,
+        index: 10_001,
+        start: 10_001 * MS,
+        end: 10_002 * MS,
+        due: 10_012 * MS,
+    };
+    let c = crate::withhold::Computed {
+        tick,
+        k: 0,
+        digest: 0,
+        read: 0,
+        may_commit_through: true,
+        rank: 0,
+        halted: false,
+        diverged: false,
+        clock_verified: true,
+        unit: None,
+        boundary: tick.start,
+    };
+    let mut e = Contact::alone(1, T);
+    e.set_stateless(false);
+    crate::withhold::passed_over(&mut e, &c, 10_000, MS, tick.due);
+    assert_eq!(e.withdrawn(), Some(MS));
+    // Three holds of 30 ms and the first tick.
+    assert_eq!(e.ticks.len(), 91);
+}

@@ -21,7 +21,7 @@ use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry, Envelope};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::{Found, Marker, Memory};
-use mfdk_replica::report::{Ballot, Names};
+use mfdk_replica::report::{Ballot, Kind, Names, Run};
 use mfdk_replica::restart::Cause;
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::Slot;
@@ -3599,26 +3599,50 @@ fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
     assert_eq!(committed, [true; 3]);
 }
 
-// The lanes withheld a tick themselves, so no fence decided it. The engine
-// that carries state withdraws over it, as another may have committed it from
-// its own state; those that carry none commit on.
+// The lanes withheld ticks themselves, so no fence decided them. The engine
+// that carries state withdraws over them from the first on and reports each
+// withheld on every output, as another may have committed it from its own
+// state; those that carry none commit on.
 #[test]
-fn an_engine_with_state_withdraws_over_a_tick_its_lane_withheld() {
+fn an_engine_with_state_withdraws_over_the_ticks_its_lane_withheld() {
     let set = Set::unled();
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
-    let mut lanes = fences(&replicas);
+    let splice = mfdk_replica::baseline::Splice::new(0, common::rate(), 1, false);
+    let mut lanes: Vec<Lane> = replicas
+        .iter()
+        .map(|r| {
+            let (fence, decider, _) = mfdk_runtime::replica::fence(
+                r,
+                vec![splice; 2],
+                vec![true; 2],
+                1,
+                mfdk_rt::ring::ring(1).1,
+                Shadow::new(vec![Some(common::DATA); 2], 0, common::rate()),
+            );
+            (fence, decider, r.exchange.clone())
+        })
+        .collect();
     lanes[2].2.with(|c, _| c.set_stateless(false));
     let tick = all_commit(&mut lanes, 0);
-    let withdrawn = |l: &Lane| l.2.with(|c, _| c.withdrawn().is_some());
+    let withdrawn = |l: &Lane| l.2.with(|c, _| c.withdrawn());
     let (set, own) = ([5; DATA_BYTES], [6; DATA_BYTES]);
     decide_apart(&mut lanes, tick, [&set, &set, &own], [0; 3]);
-    assert_eq!([0, 1, 2].map(|i| withdrawn(&lanes[i])), [false; 3]);
-    decide_apart(&mut lanes, tick + 2, [&set, &set, &own], [0; 3]);
-    assert_eq!(
-        [0, 1, 2].map(|i| withdrawn(&lanes[i])),
-        [false, false, true]
-    );
+    let last = lanes[2].2.with(|c, _| c.own().processed);
+    assert!(last.is_some());
+    assert_eq!([0, 1, 2].map(|i| withdrawn(&lanes[i])), [None; 3]);
+    decide_apart(&mut lanes, tick + 3, [&set, &set, &own], [0; 3]);
+    assert_eq!([0, 1].map(|i| withdrawn(&lanes[i])), [None; 2]);
+    assert_eq!(withdrawn(&lanes[2]), last, "from the end of the last");
+    let mut runs = Vec::new();
+    lanes[2].2.with(|c, now| {
+        c.period(now, |_, r| runs = r.status.to_vec());
+    });
+    for (output, over) in [(0, tick + 1), (0, tick + 2), (1, tick + 1), (1, tick + 2)] {
+        let of = |r: &&Run| r.output == output && (r.from..r.to).contains(&over);
+        let kind = runs.iter().find(of).map(|r| r.kind);
+        assert_eq!(kind, Some(Kind::Withheld), "{output} {over} {runs:?}");
+    }
 }
 
 // A voter in shadow hashes a tick only when shadow alone withholds it: a

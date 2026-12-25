@@ -295,30 +295,47 @@ pub fn for_key_alone(contact: &Contact, c: &Computed, branch: Branch, now: u64) 
         }
 }
 
-/// Counts the tick `back` before that of `c`, which the runtime withheld
-/// itself and never hands over, as [`step`] counts one it looks at past its
-/// bound: a peer can have committed it from another state, on this voter's
-/// silence. Its bad reads the next tick handed over names
-/// ([`Contact::misread`]). A function without state commits on.
-pub fn passed_over(contact: &mut Contact, c: &Computed, back: u64, now: u64) {
+/// Counts the `over` ticks before that of `c`, the first of which started at
+/// `from`, as [`step`] counts one it looks at past its bound: the runtime
+/// withheld them itself and never hands them over, and a peer can have
+/// committed one from another state, on this voter's silence. They are judged
+/// here, before the voter decides `c`. Their bad reads the next tick handed
+/// over names ([`Contact::misread`]). A function without state commits on.
+pub fn passed_over(contact: &mut Contact, c: &Computed, over: u64, from: u64, now: u64) {
     if contact.stateless() {
         return;
     }
-    let ago = back * (c.tick.end - c.tick.start);
-    let t = Tick {
-        index: c.tick.index - back,
-        start: c.tick.start - ago,
-        end: c.tick.end - ago,
-        due: c.tick.due - ago,
-        ..c.tick
-    };
-    let until = hold_cap(&contact.timing(t.start), t.due, c.k);
-    let (digest, rank) = (contact.apart(), contact.rank(t.start));
-    contact.withdraw(t.start);
-    if contact.in_doubt(t.start, now) {
-        contact.missed(t.end);
+    let (tau, timing) = (c.tick.end - c.tick.start, contact.timing(c.tick.start));
+    let hold = hold_cap(&timing, 0, 0);
+    // A long stand costs no more than two holds: the reports at hand tell of
+    // one hold, so where they tell of the first tick and of the newest
+    // expired, they tell of no tick left out between, and else those two put
+    // the state in doubt.
+    let until = hold_cap(&timing, c.tick.due, c.k);
+    let near = ((until + 2 * hold).saturating_sub(now) / tau).max(1);
+    let first = (over > near).then_some(over);
+    for back in first.into_iter().chain((1..=over.min(near)).rev()) {
+        let ago = back * tau;
+        let t = Tick {
+            index: c.tick.index - back,
+            start: if back == over {
+                from
+            } else {
+                c.tick.start - ago
+            },
+            end: c.tick.end - ago,
+            due: c.tick.due - ago,
+            ..c.tick
+        };
+        let until = hold_cap(&contact.timing(t.start), t.due, c.k);
+        let (digest, rank) = (contact.apart(), contact.rank(t.start));
+        contact.withdraw(t.start);
+        if contact.in_doubt(t.start, now) {
+            contact.missed(t.end);
+        }
+        contact.set_status(&t, Kind::Withheld, digest, rank, Ids::new(), until);
     }
-    contact.set_status(&t, Kind::Withheld, digest, rank, Ids::new(), until);
+    contact.judge_withheld(now);
 }
 
 /// Decides `c` at `now`, or `None` while it waits. A decided tick's status
@@ -1508,8 +1525,140 @@ mod tests {
             cs[0].set_stateless(false);
             let id = LogId::new(CommittedLeaderId::new(1, 1), 5);
             cs[0].committed(id, at, None, at);
-            passed_over(&mut cs[0], &at_tick(3), 1, 0);
+            passed_over(&mut cs[0], &at_tick(3), 1, 40 * MS, 0);
             assert_eq!(cs[0].apart() != 0, doubted, "{at}");
+        }
+    }
+
+    /// Tick `index` of 1 ms.
+    fn at_ms(index: u64) -> Computed {
+        let start = index * MS;
+        let tick = Tick {
+            index,
+            start,
+            end: start + MS,
+            due: start + 11 * MS,
+            ..TICK
+        };
+        Computed {
+            tick,
+            boundary: start,
+            ..computed(0)
+        }
+    }
+
+    /// Engine 1 of three that carry state, each of the other two having
+    /// reported by `now` what `told` says it did with each tick of `ticks`.
+    fn told_by_all(ticks: &[Tick], told: impl Fn(u64) -> Option<(Kind, u64)>, now: u64) -> Contact {
+        let mut cs = in_contact();
+        cs[0].set_stateless(false);
+        for e in &mut cs[1..] {
+            for t in ticks {
+                if let Some((kind, digest)) = told(t.index) {
+                    e.set_status(t, kind, digest, 0, Ids::new(), u64::MAX);
+                }
+            }
+        }
+        for now in (now - 20 * MS..=now).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        cs.remove(0)
+    }
+
+    // The reports that tell what became of a tick passed over can be in
+    // before it is counted, and its time can be past: both are judged before
+    // the next tick is decided. Tick 2 expires at 100 ms.
+    #[test]
+    fn a_tick_passed_over_is_judged_at_once() {
+        let committed = |digest| Some((Kind::Committed, digest));
+        let withheld = Some((Kind::Withheld, 0));
+        for (told, now, doubted) in [
+            (committed(7), 90 * MS, true),
+            (committed(0), 90 * MS, false),
+            (withheld, 90 * MS, false),
+            (None, 90 * MS, false),
+            (committed(7), 101 * MS, true),
+            (committed(0), 101 * MS, false),
+            (withheld, 101 * MS, false),
+            (None, 101 * MS, true),
+        ] {
+            let mut c = told_by_all(&[at_tick(2).tick], |_| told, now);
+            passed_over(&mut c, &at_tick(3), 1, 40 * MS, now);
+            assert_eq!(c.apart() != 0, doubted, "{told:?} {now}");
+        }
+    }
+
+    // Engine 1 stood still over 100 ticks of 1 ms and
+    // over a naming of engine 2 that applied as they began. It is withdrawn
+    // from the first on, so it takes the next tick for one after a naming of
+    // another, on whose digest it does not commit.
+    #[test]
+    fn a_naming_during_a_long_stand_puts_the_state_in_doubt() {
+        use crate::store::Change;
+        let ticks: std::vec::Vec<_> = (200..=300).map(|i| at_ms(i).tick).collect();
+        let (c, from) = (at_ms(300), 200 * MS - 7);
+        for (at, doubted) in [(from, true), (from - 1, false)] {
+            let now = c.tick.due;
+            let told = |i| match i < 300 {
+                true => Some((Kind::Withheld, 0)),
+                false => Some((Kind::Committed, 0)),
+            };
+            let mut e = told_by_all(&ticks, told, now);
+            e.follow(Change::Committed(&naming(&[2], 0, at, 7)), 0);
+            // At a fractional rate the start counted back can be off.
+            passed_over(&mut e, &c, 100, from, now);
+            assert_eq!(e.withdrawn(), Some(from));
+            assert_eq!(e.apart(), 0, "told of every tick");
+            let through = matches!(step(&mut e, &c, now), Some(Decision::Through(_)));
+            assert_eq!((through, e.apart() != 0), (!doubted, doubted), "{at}");
+        }
+    }
+
+    // Of the ticks of a stand, one of long ago can be the one a peer
+    // committed from another state, and the newest the only one it never told
+    // of.
+    #[test]
+    fn each_tick_of_a_stand_a_report_can_tell_of_counts() {
+        let ticks: std::vec::Vec<_> = (1..=80).map(|i| at_ms(i).tick).collect();
+        let (c, withheld) = (at_ms(81), (Kind::Withheld, 0));
+        for other in [None, Some(1), Some(5), Some(30), Some(80)] {
+            let told = |i| match Some(i) == other {
+                true => Some((Kind::Committed, 7)),
+                false => Some(withheld),
+            };
+            let mut e = told_by_all(&ticks, told, c.tick.due);
+            passed_over(&mut e, &c, 80, MS, c.tick.due);
+            assert_eq!(e.apart() != 0, other.is_some(), "{other:?}");
+        }
+        for last in [79, 80] {
+            let late = c.tick.due + 1_000 * MS;
+            let told = |i| (i <= last).then_some(withheld);
+            let mut e = told_by_all(&ticks, told, late);
+            passed_over(&mut e, &c, 80, MS, late);
+            assert_eq!(e.apart() != 0, last < 80, "{last}");
+        }
+    }
+
+    // The status of a tick passed over tells the peers under its own index
+    // that it was withheld, and that the state it was computed from is in
+    // doubt: read as sound, it would keep them from a reset.
+    #[test]
+    fn a_tick_passed_over_is_reported_withheld_and_apart() {
+        for doubted in [false, true] {
+            let now = 119 * MS;
+            let mut c = told_by_all(&[], |_| None, now);
+            if doubted {
+                c.misread(1);
+            }
+            let apart = c.apart();
+            passed_over(&mut c, &at_tick(5), 2, 60 * MS, now);
+            let mut runs = std::vec::Vec::new();
+            c.period(now, |_, r| runs = r.status.to_vec());
+            let [run] = &runs[..] else {
+                panic!("{runs:?}");
+            };
+            let told = (run.from, run.to, run.kind, run.digest);
+            assert_eq!(told, (3, 5, Kind::Withheld, apart));
         }
     }
 
@@ -1557,7 +1706,7 @@ mod tests {
                 }
             }
             if over {
-                passed_over(&mut cs[0], &c, 1, 0);
+                passed_over(&mut cs[0], &c, 1, 40 * MS, 0);
             }
             for now in (TICK.due..=c.tick.due).step_by(PERIOD as usize) {
                 round(&mut cs, now, &[]);

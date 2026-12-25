@@ -3507,6 +3507,33 @@ impl Contact {
         self.lost = lost;
     }
 
+    /// Counts a withheld tick whose status expired by `now` as missed where an
+    /// engine did not tell what became of it: that one may have committed it
+    /// from other reads.
+    fn judge_untold(&mut self, now: u64) {
+        let engine = |p: &&Peer| p.last.as_ref().is_none_or(|r| r.own.role == Role::Engine);
+        let told = |s: &Status| (self.peers.iter().filter(engine)).all(|p| s.told.contains(&p.id));
+        let unheard =
+            |s: &&Status| s.until < now && s.kind == Kind::Withheld && !s.settled && !told(s);
+        let end = self.ticks.iter().filter(unheard).map(|s| s.end).max();
+        if let Some(end) = end.filter(|_| self.apart() == 0) {
+            self.missed(end);
+        }
+    }
+
+    /// Judges at `now` the ticks whose status this voter set only after their
+    /// time: against the newest reports, which came before that, and as the
+    /// next report would ([`Contact::judge_untold`]).
+    pub(crate) fn judge_withheld(&mut self, now: u64) {
+        for i in 0..self.peers.len() {
+            if let Some(report) = self.peers[i].last.take() {
+                self.note_other(&report);
+                self.peers[i].last = Some(report);
+            }
+        }
+        self.judge_untold(now);
+    }
+
     /// What a digest of this voter's ticks is combined with (xor) while its
     /// state may differ from the set's since [`Contact::missed`], 0 while
     /// it does not: a digest covers what a tick read, not the state it ran
@@ -4934,16 +4961,7 @@ pub(crate) mod departures;
 impl Contact {
     fn prepare_report(&mut self, now: u64, silence: u64) {
         self.judge_bad_reads(now, false);
-        // What became of a withheld tick is unknown while an engine did not
-        // tell of it in time: that one may have committed it from other reads.
-        let engine = |p: &&Peer| p.last.as_ref().is_none_or(|r| r.own.role == Role::Engine);
-        let told = |s: &Status| (self.peers.iter().filter(engine)).all(|p| s.told.contains(&p.id));
-        let unheard =
-            |s: &&Status| s.until < now && s.kind == Kind::Withheld && !s.settled && !told(s);
-        let end = self.ticks.iter().filter(unheard).map(|s| s.end).max();
-        if let Some(end) = end.filter(|_| self.apart() == 0) {
-            self.missed(end);
-        }
+        self.judge_untold(now);
         let out = &mut *self.out;
         out.from = self.me;
         out.process = self.process;

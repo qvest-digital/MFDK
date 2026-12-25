@@ -2878,10 +2878,7 @@ impl Decider {
             if over > 0 {
                 for output in 0..decided.len() {
                     let c = computed(contact, &held, (halted, read), output);
-                    // Of one longer ago no report tells any more.
-                    for back in (1..=over.min(32)).rev() {
-                        withhold::passed_over(contact, &c, back, now);
-                    }
+                    withhold::passed_over(contact, &c, over, self.stepped, now);
                 }
             }
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
