@@ -3845,6 +3845,20 @@ mod tests {
     // flood stderr every 10 ms loop.
     #[test]
     fn a_tick_the_verifier_has_no_room_for_is_counted_and_told_once_a_second() {
+        let descriptor = json!({"function": {"name": "f", "computeVersion": 1}});
+        let booking = obs::Booking {
+            descriptor: &descriptor,
+            profile: "lockstep",
+            slot: 0,
+            key: String::new(),
+            config_hash: None,
+            peers: vec![],
+            inputs: vec![],
+            outputs: vec!["out"],
+            input_histogram: false,
+            tick_ns: 20_000_000,
+        };
+        let obs = obs::start(&booking, Some("127.0.0.1:0")).unwrap();
         let (committed, ticks) = std::sync::mpsc::sync_channel(2);
         let mut unhashed = Unhashed::default();
         for tick in 0..5 {
@@ -3858,6 +3872,8 @@ mod tests {
             ))
         };
         assert_eq!(unhashed.line(at), line(3));
+        let counted = "\nmfdk_replica_unhashed_ticks_total 3\n";
+        assert!(obs.registry.render().contains(counted));
         for tick in 5..8 {
             unhashed.queue(&committed, tick);
         }
