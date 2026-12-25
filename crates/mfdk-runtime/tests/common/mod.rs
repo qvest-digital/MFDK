@@ -452,11 +452,13 @@ pub fn again(set: &Set, k: u32) -> Replica {
     }
 }
 
-/// Starts the three engines of `set`, new, and waits until they formed it.
+/// Starts the engines of `set`, new, and waits until they formed it.
 /// A vote lapses where a loaded host proposes again before it was heard:
 /// its engine exits 75 and starts again under a new id, as its pod does.
 pub fn start_set(set: &Set) -> Vec<Replica> {
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    let mut replicas: Vec<Replica> = (0..set.engines)
+        .map(|k| set.engine(k, [7; 32]).unwrap())
+        .collect();
     let deadline = Instant::now() + STUCK;
     while !leads(&replicas, &replicas.iter().map(|r| r.id).collect()) {
         assert!(Instant::now() < deadline, "the set never formed");
@@ -614,7 +616,11 @@ pub fn shadow() -> Shadow {
 /// [`decide_hashed`] with each engine's hash of the grain equal to the
 /// digest it computed the tick under: engines that compute alike hash
 /// alike.
-pub fn decide(fences: &mut [Lane], tick: u64, digests: [u64; 3]) -> (Vec<bool>, u64) {
+pub fn decide<const N: usize>(
+    fences: &mut [Lane],
+    tick: u64,
+    digests: [u64; N],
+) -> (Vec<bool>, u64) {
     decide_hashed(fences, tick, digests, digests)
 }
 
@@ -629,22 +635,22 @@ pub fn decide(fences: &mut [Lane], tick: u64, digests: [u64; 3]) -> (Vec<bool>, 
 /// each unit it committed. An engine withdrawn on a withheld tick resumes
 /// on a unit equal to every peer's that committed it, and without the
 /// records it would stay withdrawn until a naming puts it first.
-pub fn decide_hashed(
+pub fn decide_hashed<const N: usize>(
     fences: &mut [Lane],
     tick: u64,
-    digests: [u64; 3],
-    hashes: [u64; 3],
+    digests: [u64; N],
+    hashes: [u64; N],
 ) -> (Vec<bool>, u64) {
     decide_from(fences, tick, tai_now() + 20 * MS, digests, hashes)
 }
 
 /// [`decide_hashed`] for a tick of 20 ms that starts at `start`.
-pub fn decide_from(
+pub fn decide_from<const N: usize>(
     fences: &mut [Lane],
     tick: u64,
     start: u64,
-    digests: [u64; 3],
-    hashes: [u64; 3],
+    digests: [u64; N],
+    hashes: [u64; N],
 ) -> (Vec<bool>, u64) {
     let end = start + 20 * MS;
     let times = Times {
@@ -675,22 +681,22 @@ pub fn decide_from(
 }
 
 /// As [`decide`], for a tick of `times`.
-pub fn decide_at(
+pub fn decide_at<const N: usize>(
     fences: &mut [Lane],
     tick: u64,
     times: Times,
-    digests: [u64; 3],
+    digests: [u64; N],
 ) -> (Vec<bool>, u64) {
-    decide_after(fences, tick, times, digests, [0; 3])
+    decide_after(fences, tick, times, digests, [0; N])
 }
 
 /// As [`decide_at`], each engine's newest suspect tick ending at `suspects`.
-pub fn decide_after(
+pub fn decide_after<const N: usize>(
     fences: &mut [Lane],
     tick: u64,
     times: Times,
-    digests: [u64; 3],
-    suspects: [u64; 3],
+    digests: [u64; N],
+    suspects: [u64; N],
 ) -> (Vec<bool>, u64) {
     let mut decided = vec![None; fences.len()];
     let mut allocations = 0;
@@ -833,21 +839,21 @@ pub fn api(
 /// one to its fence before writing it INVALID. Returns whether each
 /// committed it and the allocations the fences made on the calling
 /// thread, as [`decide_at`] does.
-pub fn decide_computed(
+pub fn decide_computed<const N: usize>(
     lanes: &mut [Lane],
     tick: u64,
     grain: &[u8],
-    digests: [u64; 3],
+    digests: [u64; N],
 ) -> (Vec<bool>, u64) {
     decide_apart(lanes, tick, [grain; 3], digests)
 }
 
 /// As [`decide_computed`], each engine with a grain of its own.
-pub fn decide_apart(
+pub fn decide_apart<const N: usize>(
     lanes: &mut [Lane],
     tick: u64,
     grains: [&[u8]; 3],
-    digests: [u64; 3],
+    digests: [u64; N],
 ) -> (Vec<bool>, u64) {
     let start = tai_now() + 20 * MS;
     let end = start + 20 * MS;

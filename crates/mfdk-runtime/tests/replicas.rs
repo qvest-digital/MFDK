@@ -208,6 +208,89 @@ fn three_lockstep_engines_form_a_set() {
     }
 }
 
+// Five engines form a set and commit a tick alike. A majority of five is
+// three: with two engines gone the three left commit on, and with a third
+// gone the two left commit nothing.
+#[test]
+fn five_lockstep_engines_commit_while_three_are_left() {
+    let set = Set::new(5, false);
+    let mut replicas = start_set(&set);
+    let mut lanes = fences(&replicas);
+    let mut tick = 0;
+    /// Decides ticks from `tick` on until every lane says `want`.
+    fn until<const N: usize>(lanes: &mut [Lane], tick: &mut u64, want: bool) {
+        let deadline = Instant::now() + STUCK;
+        while decide(lanes, *tick, [0; N]).0 != [want; N] {
+            assert!(Instant::now() < deadline, "{N} engines never all {want}");
+            *tick += 1;
+        }
+        *tick += 1;
+    }
+    leading(&replicas, || until::<5>(&mut lanes, &mut tick, true));
+    let leave = |lanes: &mut Vec<Lane>, replicas: &mut Vec<Replica>| {
+        lanes.pop();
+        replicas.pop().unwrap().stop();
+    };
+    leave(&mut lanes, &mut replicas);
+    leave(&mut lanes, &mut replicas);
+    // Past the time the two engines' last reports hold a majority of
+    // more than three together.
+    std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
+    leading(&replicas, || until::<3>(&mut lanes, &mut tick, true));
+    leave(&mut lanes, &mut replicas);
+    std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
+    leading(&replicas, || {
+        for _ in 0..3 {
+            assert_eq!(decide(&mut lanes, tick, [0; 2]).0, [false; 2]);
+            tick += 1;
+        }
+    });
+    drop(lanes);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The log of a leader that lost its majority only grows. The write that
+// passes the store's bound is refused and ends the engine with exit 70,
+// its store emptied, so its next start is not refused again.
+#[test]
+fn an_engine_whose_store_is_full_exits_70_and_starts_again() {
+    let set = Set::new(3, false);
+    let mut replicas = start_set(&set);
+    let k = leader(&replicas);
+    let r = replicas.remove(k);
+    replicas.into_iter().for_each(Replica::stop);
+    let body = Body::InputFlow {
+        input: 0,
+        digest: 0,
+        definition: Some("x".repeat(100 << 10)),
+        apply_ns: 0,
+    };
+    let entry = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body,
+    };
+    let bytes = entry.encode().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + STUCK;
+    let e = loop {
+        if let Some(e) = r.stopped() {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "{} bytes held", r.store.bytes());
+        // Nothing commits it, so only the append is waited for.
+        let write = r.raft.client_write(bytes.clone());
+        let _ = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_millis(20), write).await });
+    };
+    assert_eq!(e.code, INVARIANT, "{}", e.message);
+    assert!(r.store.is_empty());
+    r.stop();
+    again(&set, k as u32).stop();
+}
+
 // Once formed() returns, the leader's newest configuration has one half
 // and is applied, so a majority's logs hold it and any two engines elect
 // without slot 0. Slot 0 grows the set through a joint configuration

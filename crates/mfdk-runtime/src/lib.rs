@@ -4807,7 +4807,8 @@ mod tests {
     // periods of its rate and at least 12 ms, named among the inputs on
     // the default floor. A tagged flow counts the
     // upstream's write lateness, here 30 ms plus 2g + J_w + 2 ms and the
-    // ordered-merge tolerance, and a flow written 50 ms ahead none.
+    // ordered-merge tolerance, and a flow written 50 ms ahead none. A
+    // configured floor takes the place of the default alone.
     #[test]
     fn the_first_read_waits_for_each_flow_and_takes_its_floor() {
         const MS: u64 = 1_000_000;
@@ -4839,16 +4840,22 @@ mod tests {
             .to_json()
         };
         let g = replica::G_NS;
-        for (n, w, followed, want) in [
-            (5, 30, true, 64_200_000),
-            (5, -50, true, 0),
-            (5, -50, false, 400 * MS),
-            (120, 30, true, 64_200_000),
-            (120, -50, true, 0),
-            (120, -50, false, 16_666_666),
+        for (n, w, followed, floor, want) in [
+            (5, 30, true, None, 64_200_000),
+            (5, -50, true, None, 0),
+            (5, -50, false, None, 400 * MS),
+            (5, -50, false, Some(90 * MS), 90 * MS),
+            (120, 30, true, None, 64_200_000),
+            (120, -50, true, None, 0),
+            (120, -50, false, None, 16_666_666),
+            (120, -50, false, Some(90 * MS), 90 * MS),
+            (120, 30, false, Some(50 * MS), 64_200_000),
         ] {
             let rate = Rate::new(n, 1).unwrap();
-            let specs = [spec("a", rate), spec("b", rate)];
+            let specs = ["a", "b"].map(|name| InputSpec {
+                floor,
+                ..spec(name, rate)
+            });
             let followed: &[u16] = if followed { &[1] } else { &[] };
             let (reads, mut waited) = (std::cell::Cell::new(0), Vec::new());
             let read =

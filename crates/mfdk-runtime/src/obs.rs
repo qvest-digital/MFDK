@@ -2754,6 +2754,34 @@ mod tests {
         assert!(ring.as_mut().unwrap().pop().is_none());
     }
 
+    // Each count of lost records reaches the series of its name: those the
+    // logger did not write, and those the tick thread's ring had no room
+    // for. The tests here share the logger, so a count may grow beside.
+    #[test]
+    fn lost_log_records_reach_their_series() {
+        let o = obs("lockstep");
+        let logger = log::logger();
+        let counts = [
+            ("mfdk_log_records_suppressed_total", logger.suppressed()),
+            (
+                "mfdk_log_records_dropped_total{thread_class=\"control\"}",
+                logger.dropped(),
+            ),
+            ("mfdk_audit_records_dropped_total", logger.audit_dropped()),
+        ];
+        for (series, count) in counts {
+            let lost = 1 << 40;
+            let before = value(&o.registry.render(), series);
+            count.fetch_add(lost, Ordering::Relaxed);
+            let after = value(&o.registry.render(), series);
+            assert!(after - before >= lost as f64, "{series}");
+        }
+        let r = o.records(&descriptor()).unwrap();
+        (0..RECORDS as u64 + 3).for_each(|k| r.log("wrapped", k, &[]));
+        let rt = "mfdk_log_records_dropped_total{thread_class=\"rt\"}";
+        assert_eq!(value(&o.registry.render(), rt), 3.0);
+    }
+
     // A turn hands the newest value of a topic to the streams and counts
     // the values its ring dropped beside the lane's reports. A topic the
     // function did not declare, or declared as another type, is counted
