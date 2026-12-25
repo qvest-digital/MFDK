@@ -154,14 +154,15 @@ pub fn red_009(run: &Run) -> Outcome {
 
 /// MFDK-RED-001: in each replicated mode the profile offers, an engine
 /// pod is deleted. The other engines keep committing, the StatefulSet's
-/// replacement turns Ready and commits again, and the release is ready.
+/// replacement turns Ready and commits again. Then the node of an engine
+/// is drained, and the release is ready.
 pub fn red_001(run: &Run) -> Outcome {
     let modes: Vec<Mode> = Mode::offered(run.descriptor)
         .into_iter()
         .filter(|m| *m != Mode::Singleton)
         .collect();
     let expected = format!(
-        "in modes {:?}: with an engine deleted the others keep committing, its replacement commits, the release ready",
+        "in modes {:?}: with an engine deleted, then the node of one drained, the others keep committing, its replacement commits, the release ready",
         modes.iter().map(|m| m.name()).collect::<Vec<_>>()
     );
     if modes.is_empty() {
@@ -197,6 +198,9 @@ pub fn red_001(run: &Run) -> Outcome {
                 if let Err(why) = advancing(run.cluster, ns, &engines)? {
                     return Ok(Err(format!("after {victim} came back: {why}")));
                 }
+                if let Err(why) = drained(run.cluster, ns, &engines)? {
+                    return Ok(Err(why));
+                }
                 ready(run, rel)
             },
         );
@@ -205,6 +209,57 @@ pub fn red_001(run: &Run) -> Outcome {
         }
     }
     Outcome::pass(RED_001, expected)
+}
+
+/// Drains the node of the first of `engines` as node maintenance does. The
+/// others keep committing, and while it is away the disruption budget
+/// refuses the eviction of the second. With the node back in service the
+/// engine turns Ready and every engine commits.
+fn drained(cluster: &Cluster, ns: &str, engines: &[String]) -> Result<Result<(), String>, Infra> {
+    let pod = |name: &str| cluster.get(&["get", "pod", name, "-n", ns]);
+    let node = |pod: &Value| {
+        pod["spec"]["nodeName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let [away, next, ..] = engines else {
+        return Ok(Err(format!("{} engines, not a set", engines.len())));
+    };
+    let leaving = pod(away)?;
+    let (at, other) = (node(&leaving), node(&pod(next)?));
+    let drain = |node: &str, more: &[&str]| {
+        let args = [
+            "drain",
+            node,
+            "--ignore-daemonsets",
+            "--delete-emptydir-data",
+        ];
+        cluster.kubectl(&[&args, more].concat())
+    };
+    let away_checked = || {
+        drain(&at, &["--timeout=120s"])?;
+        if let Err(why) = advancing(cluster, ns, &engines[1..])? {
+            return Ok(Err(format!("with the node of {away} drained: {why}")));
+        }
+        // Refused, kubectl asks again until its timeout.
+        Ok(match drain(&other, &["--dry-run=server", "--timeout=1s"]) {
+            Err(e) if e.0.contains("disruption budget") => Ok(()),
+            Err(e) => return Err(e),
+            Ok(_) => Err(format!("{next} could be evicted while {away} was away")),
+        })
+    };
+    let checked = away_checked();
+    // The later cases need the node, whatever was found.
+    cluster.kubectl(&["uncordon", &at])?;
+    if let Err(why) = checked? {
+        return Ok(Err(why));
+    }
+    let uid = leaving["metadata"]["uid"].as_str().unwrap_or_default();
+    if let Err(why) = replaced(cluster, ns, away, uid)? {
+        return Ok(Err(why));
+    }
+    advancing(cluster, ns, engines)
 }
 
 /// MFDK-RED-007: at 2 + W the witness pod is deleted. Both engines keep
