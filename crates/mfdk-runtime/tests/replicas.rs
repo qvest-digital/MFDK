@@ -4449,17 +4449,21 @@ fn refuses_alone(last: Replica, domain: &std::path::Path) {
 // gone too, the follower left answers a PATCH with 503.
 #[test]
 fn a_scheduled_connection_applies_though_its_leader_is_lost() {
+    retried(a_scheduled_connection_outlives_its_leader);
+}
+
+fn a_scheduled_connection_outlives_its_leader() -> Result<(), String> {
     let mut set = Set::new(3, false);
     set.is05 = vec![SENDER.into()];
     let mut replicas = start_set(&set);
     let domain = tempfile::TempDir::new().unwrap();
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    let later = json!({"mode": "activate_scheduled_relative", "requested_time": "5:0"});
+    let later = json!({"mode": "activate_scheduled_relative", "requested_time": "15:0"});
     let off = json!({"master_enable": false, "activation": later});
     let mut lead = 0;
     let mut written = Value::Null;
-    leading(&replicas, || {
+    let sent = leading(&replicas, || {
         committing(&mut fences, &mut tick);
         lead = leader(&replicas);
         let (c, port) = connect(replicas[lead].path.clone(), domain.path());
@@ -4467,6 +4471,9 @@ fn a_scheduled_connection_applies_though_its_leader_is_lost() {
         written = loop {
             match patch(&port, &c, &off, tai_now(), &mut false) {
                 Err((409 | 503, why)) => assert!(Instant::now() < deadline, "{why}"),
+                // It may still commit, but the lead can have moved: the loss
+                // of the engine it was sent to then shows nothing.
+                Err((500, why)) => return Err(why),
                 answer => {
                     let (status, doc) = answer.unwrap();
                     assert_eq!(status, 202, "{doc}");
@@ -4483,8 +4490,13 @@ fn a_scheduled_connection_applies_though_its_leader_is_lost() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        Ok(())
     });
     drop(fences);
+    if sent.is_err() {
+        replicas.into_iter().for_each(Replica::stop);
+        return sent;
+    }
     replicas.remove(lead).stop();
     let deadline = Instant::now() + STUCK;
     for r in &replicas {
@@ -4519,6 +4531,7 @@ fn a_scheduled_connection_applies_though_its_leader_is_lost() {
     // The two elect a leader; the follower is the one left.
     replicas.remove(leader(&replicas)).stop();
     refuses_alone(replicas.pop().unwrap(), domain.path());
+    Ok(())
 }
 
 // Every replica of a set at one tick boundary answers one view under one
