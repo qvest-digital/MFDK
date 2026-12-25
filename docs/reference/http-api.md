@@ -464,7 +464,7 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 
 | `activation.mode` | `requested_time` | Apply point |
 | --- | --- | --- |
-| absent, or `activate_immediate` | none | the earliest the set can make |
+| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it |
 | `activate_scheduled_absolute` | an instant | that instant |
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it |
 

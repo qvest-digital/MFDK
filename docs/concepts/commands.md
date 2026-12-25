@@ -120,7 +120,7 @@ A  = P + build time of the slowest engine, on the grid
 
   | Request | Outcome |
   | --- | --- |
-  | immediate | the earliest instant |
+  | immediate | the earliest instant, but no earlier than the immediate command before it |
   | an instant at or after the earliest | that instant, on the grid |
   | an instant before the earliest, `late: earliest` | the earliest, with `late_by`, how late it is |
   | an instant before the earliest, `late: reject` | refused `too_soon`, naming the earliest |
