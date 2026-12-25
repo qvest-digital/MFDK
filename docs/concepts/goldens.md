@@ -181,7 +181,8 @@ flowchart TD
 `mfdk bless [--arch host|all] [--dry-run] [--prune] [--from-ci <dir>]
 [--base <ref>] [--manifest-path <Cargo.toml>]`:
 
-- builds the binary with `cargo build --release --target <triple>` for
+- builds the crate's binary, the one `default-run` names where it has
+  several, with `cargo build --release --target <triple>` for
   each triple of the descriptor's `platforms`, with no flags of its own,
   and refuses a build that compiles `mfdk-time` with the feature
   `harness`. The host's triple runs natively. With `--arch all`, the

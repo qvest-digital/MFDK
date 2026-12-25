@@ -400,16 +400,20 @@ impl Function {
             .ok_or_else(|| Fail(2, format!("{}: no package", manifest.display())))?;
         let name = package["name"].as_str().unwrap_or_default().to_owned();
         let version = package["version"].as_str().unwrap_or_default().to_owned();
-        let bin = package["targets"]
+        let mut bins = package["targets"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|t| {
+            .filter(|t| {
                 t["kind"]
                     .as_array()
                     .is_some_and(|k| k.iter().any(|k| k == "bin"))
             })
-            .and_then(|t| t["name"].as_str())
+            .filter_map(|t| t["name"].as_str());
+        // The one `cargo run` takes, where the crate has several.
+        let bin = package["default_run"]
+            .as_str()
+            .or_else(|| bins.next())
             .ok_or_else(|| {
                 Fail(
                     2,
@@ -791,6 +795,19 @@ mod tests {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    // cargo lists a test's fixture among the binaries, here first.
+    #[test]
+    fn the_default_binary_runs_golden_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = b"[package]\nname = \"demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+            default-run = \"demo\"\n\n[[bin]]\nname = \"a-fixture\"\npath = \"main.rs\"\n\n\
+            [[bin]]\nname = \"demo\"\npath = \"main.rs\"\n\n[workspace]\n";
+        put(tmp.path(), "Cargo.toml", manifest);
+        put(tmp.path(), "main.rs", b"fn main() {}\n");
+        let f = Function::locate(&tmp.path().join("Cargo.toml")).unwrap();
+        assert_eq!(f.bin, "demo");
     }
 
     // git quotes a non-ASCII path unless it separates names by NUL.
