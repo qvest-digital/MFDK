@@ -1343,8 +1343,11 @@ impl<R: Route> Backend for Served<R> {
             });
             // The view shows a command the reducer took out only once it
             // recorded the state it leads to, so it is listed until then.
-            let pending = c.unrecorded().filter(|_| pending);
-            let pending = pending
+            // Taken ones come after the others there, though they apply first.
+            let mut unrecorded: Vec<_> = c.unrecorded().filter(|_| pending).collect();
+            unrecorded.sort_unstable_by_key(|(slot, _)| *slot);
+            let pending = unrecorded
+                .into_iter()
                 .filter(|(_, e)| e.name != CANCEL && own(&e.name))
                 .filter_map(|(slot, e)| {
                     let record = to_record(e.id, &c.record_of(e.id)?);
@@ -1940,9 +1943,19 @@ mod tests {
             assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
             assert!(ids.iter().all(|id| served.record(*id).is_some()));
             // Taken out and not recorded yet, they are not in the view: a
-            // stream that starts then lists them still.
-            assert_eq!(served.commands.get().take(1200 * S, |_| false).len(), 2);
+            // stream that starts then lists them still, before a later one.
+            let entry = Entry {
+                e_ns: now,
+                floor_ns: now,
+                body: Body::Commands(vec![(envelope(5, 1), at(1210 * S))]),
+            };
+            let log_id = LogId::new(CommittedLeaderId::new(1, 1), 6);
+            let mut c = served.commands.get();
+            c.apply(log_id, Some(&entry.encode().unwrap())).unwrap();
+            assert_eq!(c.take(1200 * S, |_| false).len(), 2);
+            drop(c);
             let pending = served.admission(true).pending;
+            let ids = [1, 2, 5].map(|i| CommandId([i; 16]));
             assert_eq!(pending.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
         }
     }
