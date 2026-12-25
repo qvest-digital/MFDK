@@ -1513,6 +1513,22 @@ mod tests {
         }
     }
 
+    // The naming that ends a mismatch puts an engine it does not name first in
+    // shadow once: committed again above a state that holds it, it does not
+    // put back one that left shadow since.
+    #[test]
+    fn a_naming_held_already_puts_no_engine_in_shadow_again() {
+        use crate::store::Change;
+        let mut cs = in_contact();
+        cs[0].set_identity([7; 32], Default::default(), [0; 32]);
+        cs[0].follow(Change::Committed(&naming(&[2], 1, 20 * MS, 1)), 0);
+        cs[0].follow(Change::Committed(&naming(&[2], 7, 40 * MS, 2)), 0);
+        assert!(cs[0].shadow());
+        cs[0].set_shadow(false);
+        cs[0].follow(Change::Committed(&naming(&[2], 7, 40 * MS, 2)), 0);
+        assert!(!cs[0].shadow());
+    }
+
     // Engine 1 stood still over tick 2, which its runtime withheld without a
     // step. Engine 2 may have committed it on that silence, so engine 1 stays
     // out of tick 3 until engine 2 tells, also where every state missed a read
