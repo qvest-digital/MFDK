@@ -119,7 +119,7 @@ fn on_lane(
     let timing = Timing {
         margin: 10 * MS,
         hold: 10 * MS,
-        window: 8 * MS,
+        window: mfdk_time::WINDOW_NS,
         compute: 2 * MS,
         jitter: 0,
     };
