@@ -316,8 +316,8 @@ fn a_raise_of_w_withholds_no_tick() {
 }
 
 // Ticks of 10 ms. w rises from 8 to 44 ms at 480 ms, and a command logged
-// after the raise applies at 470 ms. 0's and 1's clocks are 2g behind 2's.
-// 1's log stalls until shortly before the command's deadline, so its
+// after the raise applies at 470 ms. 0's and 1's clocks are 5.4 ms behind
+// 2's. 1's log stalls until shortly before the command's deadline, so its
 // reports to 2 do not list it. 2 hears neither the leader nor its log, and
 // goes deaf before 1's log runs on. It withholds the ticks before the raise
 // and is named the baseline about where it applies: it passes the fence of
@@ -334,33 +334,33 @@ fn a_command_logged_after_a_raise_and_applying_before_it_splits_no_tick() {
         case.lead_ticks = 8;
         case.every = 10_000 * MS;
         case.run_ms = 700;
-        let g = case.timing.g as i64;
-        case.offsets = vec![-g, -g, g];
+        let off = 2_700_000;
+        case.offsets = vec![-off, -off, off];
         case.name = Some(Name {
-            at_ms: r.range(396, 404),
+            at_ms: r.range(388, 396),
             first: 2,
         });
         case.raises = vec![Raise {
-            at_ms: 406,
+            at_ms: 398,
             to: Timing {
                 w: 44 * MS,
                 ..case.timing
             },
         }];
-        case.stamps = vec![(414, 470)];
+        case.stamps = vec![(406, 470)];
         case.cuts = [(0, 2), (2, 0)]
             .map(|(from, to)| Cut {
                 from,
                 to,
-                at_ms: 412,
+                at_ms: 404,
                 len: 150 * MS,
             })
             .to_vec();
-        let resumed = r.range(446, 453);
+        let resumed = r.range(447, 454);
         let deaf = resumed - r.range(0, 2);
         case.stalls = [
-            (1, Part::Control, 412, resumed),
-            (2, Part::Control, 412, 560),
+            (1, Part::Control, 404, resumed),
+            (2, Part::Control, 404, 560),
             (2, Part::Contact, deaf, 560),
         ]
         .map(|(voter, part, at_ms, until)| Stall {
@@ -389,7 +389,7 @@ fn a_command_logged_after_a_raise_and_applying_before_it_splits_no_tick() {
 // with it.
 #[test]
 fn a_command_logged_after_raises_beside_a_witness_splits_no_tick() {
-    let steps: [&[(u64, u64)]; 2] = [&[(406, 44)], &[(390, 44), (400, 20), (407, 44)]];
+    let steps: [&[(u64, u64)]; 2] = [&[(400, 44)], &[(386, 44), (396, 20), (401, 44)]];
     for steps in steps {
         let mut split = vec![];
         let mut deaf_committed = false;
@@ -401,10 +401,10 @@ fn a_command_logged_after_raises_beside_a_witness_splits_no_tick() {
             case.lead_ticks = 8;
             case.every = 10_000 * MS;
             case.run_ms = 700;
-            let g = case.timing.g as i64;
-            case.offsets = vec![-g, g, -g];
+            let off = 2_700_000;
+            case.offsets = vec![-off, off, -off];
             case.name = Some(Name {
-                at_ms: r.range(370, 410),
+                at_ms: r.range(364, 404),
                 first: 1,
             });
             let to = |w| Timing {
@@ -414,20 +414,20 @@ fn a_command_logged_after_raises_beside_a_witness_splits_no_tick() {
             let raises = steps.iter().map(|&(at_ms, w)| Raise { at_ms, to: to(w) });
             case.raises = raises.collect();
             let apply = r.range(454, 486);
-            case.stamps = vec![(414, apply)];
+            case.stamps = vec![(408, apply)];
             case.cuts = [(0, 1), (1, 0)]
                 .map(|(from, to)| Cut {
                     from,
                     to,
-                    at_ms: 412,
+                    at_ms: 406,
                     len: 150 * MS,
                 })
                 .to_vec();
             let resumed = apply - r.range(10, 30);
             let deaf = resumed - r.range(0, 2);
             case.stalls = [
-                (2, Part::Control, 412, resumed),
-                (1, Part::Control, 412, 560),
+                (2, Part::Control, 406, resumed),
+                (1, Part::Control, 406, 560),
                 (1, Part::Contact, deaf, 560),
             ]
             .map(|(voter, part, at_ms, until)| Stall {
@@ -461,7 +461,7 @@ fn a_raise_of_g_lets_the_voter_that_required_it_commit() {
         case.raises = vec![Raise {
             at_ms: 500,
             to: Timing {
-                g: 6 * MS,
+                g: 7 * MS,
                 ..case.timing
             },
         }];

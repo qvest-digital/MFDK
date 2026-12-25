@@ -228,6 +228,28 @@ fn two_withdrawn_engines_never_resync_on_a_lone_committer_that_differs() {
     }
 }
 
+// 1 is in shadow, and its unit differs from that of 2, the only one that
+// commits. On air on the set's state, 2 outvotes it. On air by its rank
+// alone, its own state in doubt, 2 does not: a naming puts it first before.
+#[test]
+fn a_lone_engine_on_air_outvotes_one_in_shadow_unless_in_doubt_itself() {
+    for in_doubt in [false, true] {
+        let mut cs = mesh(3);
+        super::departures::built(&mut cs);
+        cs[0].set_shadow(true);
+        cs[0].set_status(&TICK, Kind::Withheld, 0, 0, Ids::new(), u64::MAX);
+        if in_doubt {
+            cs[1].missed(1);
+        }
+        cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        cs[1].record_unit(unit(TICK.index, 5));
+        cs[0].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        round(&mut cs, 0, &[]);
+        cs[0].record_unit(unit(TICK.index, 6));
+        assert_eq!(cs[0].diverged(), !in_doubt);
+    }
+}
+
 // In a set of two engines the one committing peer outvotes a resuming
 // engine only as the baseline in force and once a committed verdict
 // agreed with it: a fresh or rebuilt baseline leaves it withdrawn.
@@ -310,6 +332,7 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     cs[0].set_built(true, false);
     assert!(cs[0].rebuild(40 * MS));
     assert!(!cs[0].diverged() && cs[0].withdrawn() == Some(0));
+    assert!(cs[0].lost, "its own state is not shown to be the set's");
     assert!(!cs[0].rebuild(40 * MS), "once");
     cs[1].depart(Some(Class::Resync), true);
     assert!(!cs[1].rebuild(40 * MS), "it leaves");
@@ -1910,6 +1933,7 @@ fn a_verdict_without_a_majority_withdraws_the_engine_it_names() {
     cs[0].follow(Change::Committed(&entry), MS);
     assert!(!cs[0].diverged());
     assert_eq!(cs[0].withdrawn(), Some(0));
+    assert_ne!(cs[0].apart(), 0, "its state is in doubt");
     assert!(cs[0].verified(2) && !cs[0].verified(1));
 }
 
@@ -2471,6 +2495,32 @@ fn a_shadow_voter_resumes_on_its_first_matching_unit() {
     );
 }
 
+// A unit begun before a memory was reset mixes two of them, such as an audio
+// page over that tick: it neither resumes the voter nor diverges it.
+#[test]
+fn a_unit_begun_before_a_reset_is_compared_with_none() {
+    let mut cs = mesh(2);
+    let next = Tick {
+        index: 2,
+        start: END,
+        end: 2 * END,
+        due: END + DUE,
+        ..TICK
+    };
+    cs[0].misread(1);
+    cs[0].set_shadow(true);
+    for (c, kind) in cs.iter_mut().zip([Kind::Withheld, Kind::Committed]) {
+        c.set_status(&next, kind, c.apart(), 0, Fixed::new(), u64::MAX);
+        c.record_unit(unit(next.index, 5));
+    }
+    round(&mut cs, 0, &[]);
+    let compared = |c: &Contact| c.unit_resume(&next, Unit::at(next.index, next.start));
+    assert_eq!(compared(&cs[0]), crate::verify::Resume::Resume);
+    // By then the peer is silent, and none without a misread is heard.
+    assert!(cs[0].ask_reset(&next, 1_000 * DUE) && cs[0].place_reset(next.end));
+    assert_eq!(compared(&cs[0]), crate::verify::Resume::Wait);
+}
+
 // A voter in shadow with no hashed output leaves it at a unit that
 // started at or after the first tick of its output reported there,
 // once established: not before that tick is reported, not on a unit
@@ -2487,27 +2537,30 @@ fn an_unverified_voter_leaves_shadow_at_a_unit_whole_there_once_joined() {
     };
     let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
     c.set_shadow(true);
-    assert!(!c.leave_shadow_unverified(at(first.start)), "none reported");
+    assert!(
+        !c.leave_shadow_unverified(0, at(first.start)),
+        "none reported"
+    );
     c.set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
     assert!(
-        !c.leave_shadow_unverified(at(first.start - 1)),
+        !c.leave_shadow_unverified(0, at(first.start - 1)),
         "begun before"
     );
-    assert!(!c.leave_shadow_unverified([(1, Some(Unit::at(0, first.start)))].into_iter()));
+    assert!(!c.leave_shadow_unverified(0, [(1, Some(Unit::at(0, first.start)))].into_iter()));
     assert!(
-        !c.leave_shadow_unverified([(0, None)].into_iter()),
+        !c.leave_shadow_unverified(0, [(0, None)].into_iter()),
         "no unit"
     );
     c.set_joined(first.start + 1);
     assert!(
-        !c.leave_shadow_unverified(at(first.start)),
+        !c.leave_shadow_unverified(0, at(first.start)),
         "before the join"
     );
     assert!(c.shadow());
-    assert!(c.leave_shadow_unverified(at(first.start + 1)));
+    assert!(c.leave_shadow_unverified(0, at(first.start + 1)));
     assert!(!c.shadow());
     assert!(
-        !c.leave_shadow_unverified(at(first.start + 1)),
+        !c.leave_shadow_unverified(0, at(first.start + 1)),
         "outside shadow"
     );
 }
@@ -2534,17 +2587,17 @@ fn an_unverified_voter_leaves_shadow_on_no_unit_begun_before_a_hand_off() {
         c.set_joined(first.start);
         if missing {
             assert!(
-                !c.leave_shadow_unverified(at(first.start)),
+                !c.leave_shadow_unverified(0, at(first.start)),
                 "joined missing its state"
             );
         }
         c.took_state();
         c.set_joined(first.start + 2 * MS);
         assert!(
-            !c.leave_shadow_unverified(at(first.start + MS)),
+            !c.leave_shadow_unverified(0, at(first.start + MS)),
             "begun before the hand-off, missing {missing}"
         );
-        assert!(c.leave_shadow_unverified(at(first.start + 2 * MS)));
+        assert!(c.leave_shadow_unverified(0, at(first.start + 2 * MS)));
     }
     // A state no longer built drops the join.
     let mut cs = mesh(1);
@@ -2572,28 +2625,62 @@ fn an_unverified_joiner_leaves_shadow_at_its_first_whole_unit_once_joined() {
     c.took_state();
     assert!(c.shadow(), "a hand-off puts it in shadow");
     c.set_joined(TICK.end + MS);
-    assert!(!c.leave_shadow_unverified(at(TICK.start)), "begun before");
-    assert!(!c.leave_shadow_unverified(at(TICK.end)), "before the join");
-    assert!(c.leave_shadow_unverified(at(TICK.end + MS)));
+    assert!(
+        !c.leave_shadow_unverified(0, at(TICK.start)),
+        "begun before"
+    );
+    assert!(
+        !c.leave_shadow_unverified(0, at(TICK.end)),
+        "before the join"
+    );
+    assert!(c.leave_shadow_unverified(0, at(TICK.end + MS)));
     assert!(!c.shadow());
     assert_eq!(c.withdrawn(), None);
 }
 
-// Already in shadow, a voter told of a bad tick leaves it unverified only
-// at a unit begun after that tick.
+// Already in shadow, a voter told of a bad tick never leaves it unverified:
+// after a unit begun past that tick it diverges, to take the state of a
+// peer that commits. One that just took a state leaves.
 #[test]
-fn an_unverified_voter_told_of_a_bad_tick_waits_for_a_unit_after_it() {
-    let mut cs = mesh(1);
-    let c = &mut cs[0];
+fn an_unverified_voter_told_of_a_bad_tick_takes_the_state_of_a_committer() {
     let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
-    c.set_built(true, false);
-    c.set_joined(0);
-    c.set_shadow(true);
-    c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
-    c.missed(TICK.end);
-    assert_eq!(c.withdrawn(), Some(TICK.end));
-    assert!(!c.leave_shadow_unverified(at(TICK.start)), "begun before");
-    assert!(c.leave_shadow_unverified(at(TICK.end)));
+    for (commits, taken) in [(true, false), (false, false), (true, true)] {
+        let mut cs = mesh(2);
+        for c in &mut cs {
+            c.set_identity([1; 32], Default::default(), [0; 32]);
+            c.set_built(true, false);
+        }
+        if commits {
+            cs[1].set_processed(Some(TICK.end), None);
+        }
+        let mut sent = vec![];
+        cs[1].period(TICK.due, |to, r| sent.push((to, r.clone())));
+        let c = &mut cs[0];
+        for (_, r) in sent.iter().filter(|(to, _)| *to == 1) {
+            c.fold(r, TICK.due, TICK.due);
+        }
+        c.set_shadow(true);
+        c.missed(TICK.end);
+        if taken {
+            c.took_state();
+        }
+        c.set_joined(0);
+        c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        let case = format!("{commits} {taken}");
+        if !taken {
+            assert!(!c.leave_shadow_unverified(TICK.due, at(TICK.start)));
+            assert!(!c.diverged(), "{case}: begun before");
+        }
+        let left = c.leave_shadow_unverified(TICK.due, at(TICK.end));
+        assert_eq!((left, c.diverged()), (taken, commits && !taken), "{case}");
+        // No unit was compared, so a tick it withheld still counts.
+        if left {
+            let now = TICK.due + PERIOD;
+            cs[1].set_status(&TICK, Kind::Committed, 7, 0, Ids::new(), u64::MAX);
+            round(&mut cs, now, &[]);
+            assert_ne!(cs[0].apart(), 0, "{case}");
+        }
+    }
 }
 
 // A hash of a tick withheld in shadow is compared to resume the voter
@@ -3559,6 +3646,43 @@ pub(crate) fn naming(
     }
 }
 
+// Three leaders name one after another for the apply point of the first:
+// engine 3, then 1, then 3 again. An engine that followed the log and one
+// restored from a snapshot, pruned or not, both take the last.
+#[test]
+fn a_naming_logged_again_for_one_apply_point_counts_last() {
+    let at = 40 * MS;
+    let mut followed = Contact::new(1, Role::Engine, T);
+    let mut state = crate::observe::Observed::default();
+    for (index, order) in [[3, 1, 2], [1, 2, 3], [3, 1, 2]].iter().enumerate() {
+        let entry = naming(order, 7, at, index as u64 + 1);
+        followed.follow(Change::Committed(&entry), 0);
+        let EntryPayload::Normal(body) = &entry.payload else {
+            panic!("{entry:?}");
+        };
+        state.apply(&crate::entry::Entry::decode(body).unwrap().body);
+    }
+    for pruned in [false, true] {
+        if pruned {
+            state.prune(at);
+        }
+        let mut restored = Contact::new(2, Role::Engine, T);
+        restored.restore(&state);
+        assert_eq!(restored.baseline(at), Some(3), "pruned {pruned}");
+    }
+    assert_eq!(followed.baseline(at), Some(3));
+    // One that followed the first two alone takes the last from a snapshot
+    // that lost them.
+    let mut behind = Contact::new(2, Role::Engine, T);
+    for (index, order) in [[3, 1, 2], [1, 2, 3]].iter().enumerate() {
+        let entry = naming(order, 7, at, index as u64 + 1);
+        behind.follow(Change::Committed(&entry), 0);
+    }
+    assert_eq!(behind.baseline(at), Some(1));
+    behind.restore(&state);
+    assert_eq!(behind.baseline(at), Some(3));
+}
+
 fn keyed(order: &[NodeId], key: u8, at: u64) -> openraft::Entry<crate::TypeConfig> {
     naming(order, key, at, at / MS)
 }
@@ -4011,3 +4135,43 @@ mod log_order;
 mod net;
 mod returns;
 mod silence;
+
+// Every tick of a stand is compared with every status held, so a stand of
+// 10 s at ticks of 1 ms keeps only those a report can tell of.
+#[test]
+fn a_long_stand_keeps_few_statuses() {
+    let tick = Tick {
+        output: 0,
+        index: 10_001,
+        start: 10_001 * MS,
+        end: 10_002 * MS,
+        due: 10_012 * MS,
+    };
+    let c = crate::withhold::Computed {
+        tick,
+        k: 0,
+        digest: 0,
+        read: 0,
+        may_commit_through: true,
+        rank: 0,
+        halted: false,
+        diverged: false,
+        clock_verified: true,
+        unit: None,
+        boundary: tick.start,
+    };
+    let mut e = Contact::alone(1, T);
+    e.set_stateless(false);
+    crate::withhold::passed_over(&mut e, &c, 10_000, MS, tick.due);
+    assert_eq!(e.withdrawn(), Some(MS));
+    // Three holds of 30 ms; the doubt is of the newest tick left out, and
+    // tells of no bad read.
+    assert_eq!(e.ticks.len(), 90);
+    assert_eq!((e.missed_end, e.misread_end), (9_911 * MS, 0));
+    // So late that no status is kept.
+    let mut e = Contact::alone(1, T);
+    e.set_stateless(false);
+    crate::withhold::passed_over(&mut e, &c, 1, 10_000 * MS, tick.due + 1_000 * MS);
+    assert_eq!(e.ticks.len(), 0);
+    assert_eq!(e.missed_end, tick.start);
+}

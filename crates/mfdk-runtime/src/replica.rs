@@ -2468,6 +2468,9 @@ pub struct Decider {
     clean_from: u64,
     /// The end of the newest tick stepped.
     stepped: u64,
+    /// The newest tick stepped: the lane withheld those between it and the
+    /// next one handed over itself.
+    newest: Option<u64>,
 }
 
 /// The fence of `replica`'s lane, its decider and its tick thread's
@@ -2543,6 +2546,7 @@ pub fn fence(
         told_diverged: false,
         clean_from: 0,
         stepped: 0,
+        newest: None,
     };
     let catch = Catch::new(replica.record, view, (fault, skip), applied);
     (fence, decider, catch)
@@ -2799,6 +2803,7 @@ impl Decider {
         let mut shadow = false;
         // A suspect tick never handed over: one that was is decided.
         let missed = held.suspect > self.stepped;
+        let over = self.newest.map_or(0, |n| held.tick.saturating_sub(n + 1));
         let (mut divergence, mut withheld) = (None, false);
         let now = self.exchange.with(|contact, now| {
             // An entry applied since the timeline was read can have
@@ -2813,7 +2818,7 @@ impl Decider {
             let diverged = diverged || !contact.built();
             clock.set_g(contact.timing(now).g);
             if missed {
-                contact.missed(held.suspect);
+                contact.misread(held.suspect);
             }
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.
@@ -2870,6 +2875,12 @@ impl Decider {
                     },
                 }
             };
+            if over > 0 {
+                for output in 0..decided.len() {
+                    let c = computed(contact, &held, (halted, read), output);
+                    withhold::passed_over(contact, &c, over, self.stepped, now);
+                }
+            }
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
                 let computed = computed(contact, &held, (halted, read), output);
                 alone &= !contact.named_at(&computed.tick)
@@ -2916,7 +2927,7 @@ impl Decider {
                             .filter(|u| u.start >= self.clean_from),
                     )
                 });
-                contact.leave_shadow_unverified(units);
+                contact.leave_shadow_unverified(now, units);
             }
             divergence = contact.diverged().then(|| contact.diverged_by());
             Some(now)
@@ -2925,6 +2936,7 @@ impl Decider {
             return false;
         };
         self.stepped = t.end;
+        self.newest = Some(held.tick);
         match divergence {
             None => self.told_diverged = false,
             Some(by) if !self.told_diverged && withheld => {

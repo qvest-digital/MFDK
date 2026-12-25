@@ -52,6 +52,11 @@
 //! passed i and resets nothing: its class-3 replica stays unbuilt and
 //! joins like any joiner, by a core from a replica that reset at i.
 //!
+//! The same plan resets the signal state of one replica in a running group,
+//! at the tick just stepped, where its contact core asks for it: no engine
+//! it hears holds a state without a misread
+//! ([`mfdk_replica::contact::Contact::ask_reset`]).
+//!
 //! A replica that restarts with a fault record a fatal signal wrote runs
 //! the same reset first, up to the tick boundary before the faulted
 //! tick, and halts there when its state applied the command the record
@@ -70,6 +75,7 @@ use mfdk_describe::declare::{Commands as _, Vocabulary};
 use mfdk_describe::describe::{Component, Domain};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply, derive};
 use mfdk_describe::vocab::Type;
+use mfdk_obs::log::{self, events};
 use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{CommandId, Envelope, When};
 use mfdk_replica::exchange::tai_now;
@@ -80,6 +86,7 @@ use mfdk_rt::params::{Feeder, Margin, Refused, Slot, W_ARM_NS};
 use mfdk_rt::ring::Producer;
 use mfdk_rt::schedule::Schedule;
 use mfdk_time::{IndexMath, Rate};
+use serde_json::json;
 
 use crate::catch::Applied;
 use crate::exit::Exit;
@@ -459,11 +466,8 @@ where
         let reset = i == Some(k);
         // A plan held for an earlier start tick a restamp moved is never
         // taken: the replica then joins.
-        if reset && let Some((plans, fresh)) = &mut self.plans {
-            drop(plans.answer());
-            if !plans.out() {
-                plans.offer(k, fresh());
-            }
+        if reset && self.plan_free() {
+            self.offer(k);
         }
         let prepared = self.prepared.take();
         let params = if halts || i.is_some_and(|i| k < i) {
@@ -498,6 +502,33 @@ where
             self.next = Some(Slot { from: k, params });
         }
         Ok(())
+    }
+
+    /// Whether the reset plan offered last, if any, is answered.
+    fn plan_free(&mut self) -> bool {
+        self.plans.as_mut().is_some_and(|(plans, _)| {
+            drop(plans.answer());
+            !plans.out()
+        })
+    }
+
+    /// Offers a reset plan at tick `k`, which its params do not cover yet.
+    fn offer(&mut self, k: u64) {
+        if let Some((plans, fresh)) = &mut self.plans {
+            plans.offer(k, fresh());
+        }
+    }
+
+    /// Resets the signal state at tick `k`, stepped and not pushed yet,
+    /// where `place` says the contact core asked for it
+    /// ([`mfdk_replica::contact::Contact::place_reset`]). A halted tick
+    /// runs no `process`, so none is placed there.
+    pub fn reset_memory(&mut self, k: u64, place: impl FnOnce() -> bool) -> bool {
+        let resets = !self.halted && self.plan_free() && place();
+        if resets {
+            self.offer(k);
+        }
+        resets
     }
 
     /// Steps tick `k` without taking a command or moving the state: it
@@ -824,6 +855,18 @@ where
             if caught_up {
                 replica.exchange.with(|c, now| c.replaying(now));
             }
+        }
+        if reducer.reset_memory(k, || replica.exchange.with(|c, _| c.place_reset(start))) {
+            if let Some(o) = crate::obs::get() {
+                o.memory_reset();
+            }
+            log::log(
+                events::REPLICA_MEMORY_RESET,
+                &format!(
+                    "the signal state is the initial one from tick {k}: no engine heard holds one without a misread"
+                ),
+                json!({"tick": k}),
+            );
         }
         let own: Vec<Option<String>> = (replica.seen.lock())
             .unwrap_or_else(|e| e.into_inner())

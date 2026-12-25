@@ -581,6 +581,28 @@ fn a_reducer_that_knows_a_restart_after_its_start_tick_resets_nothing() {
     assert!((0..10).all(|k| !plans.take(k, &mut state)));
 }
 
+// The contact core asks for a fresh signal state in a running group: the
+// plan is offered for the tick just stepped, the params stay those of every
+// command before it, and a halted tick, which runs no `process`, gets none.
+#[test]
+fn a_memory_is_reset_at_the_tick_stepped_and_the_commands_stay() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 7 }, t(3))])]);
+    let (mut r, mut rx, mut plans) = class3_reducer(&c);
+    run(&mut r, &mut rx, &c, 0..5, |_| false);
+    assert!(!r.reset_memory(4, || false));
+    r.step(&c, 5, t(5), |_| false, None).unwrap();
+    assert!(r.reset_memory(5, || true));
+    assert!(r.push(5, t(5), t(5)));
+    assert!(!r.reset_memory(5, || panic!("one plan is out")));
+    assert!(matches!(rx.take(5), Take::Params(&7)));
+    let mut state = Box::new(Counter { sum: 9 });
+    assert!(!plans.take(4, &mut state));
+    assert!(plans.take(5, &mut state));
+    assert_eq!(state.sum, 0);
+    r.hold(6);
+    assert!(!r.reset_memory(6, || panic!("the tick is halted")));
+}
+
 /// A class-3 replica: its reducer over its own timeline, and its tick
 /// thread's step on `state`, which adds each tick's params plus one.
 struct Engine {

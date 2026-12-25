@@ -23,7 +23,7 @@ fn stateful(seed: u64, block: Option<u64>, missed: &[(usize, u64)]) -> Case {
     case.input = Some(Input {
         block,
         missed: missed.to_vec(),
-        crashes: vec![],
+        ..Input::default()
     });
     case
 }

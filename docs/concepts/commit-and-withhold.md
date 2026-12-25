@@ -82,51 +82,77 @@ state it ran on.
 ```mermaid
 stateDiagram-v2
     [*] --> commits
-    commits --> apart: withheld a bad tick,<br/>or one a peer committed<br/>under another digest
-    apart --> apart: no peer commits:<br/>commits through by rank alone
-    apart --> shadow: saw a peer commit
-    shadow --> commits: a whole unit equal,<br/>or a naming puts it first
-    shadow --> diverged: a whole unit differs<br/>from a majority's
+    commits --> doubt: withheld a bad tick,<br/>or one a peer committed<br/>under another digest
+    doubt --> doubt: hears no better engine:<br/>commits through by rank alone
+    doubt --> shadow: saw a peer commit
+    shadow --> doubt: hears no better engine
+    shadow --> commits: a whole unit equal,<br/>or a new naming puts it first
+    shadow --> diverged: a whole unit differs<br/>from the one on air
     diverged --> shadow: takes the set's state
-    apart --> commits: a whole unit equal,<br/>or a naming puts it first
+    doubt --> commits: a new naming puts it first
 ```
 
-A class-3 engine that withheld a bad tick counts its state as possibly
-wrong (`Contact::missed`). Until it resumes, it holds its ticks under a
-digest no peer has (`Contact::apart`), so no peer's commit is evidence for
-its own, nor its commit for a peer's. A tick it had already
-[reported held](#evidence) before it knew of the bad one carries the digest
-a peer may have committed it on, so the engine withholds that one. Beside a peer that commits it goes
-into [shadow](joins.md#shadow). Only a whole unit begun after the bad tick
-or a naming takes it out.
+A class-3 engine that withheld a bad tick counts its state as in doubt
+(`Contact::missed`). So does one that withheld a tick for any other cause,
+such as lateness, once a report shows it committed under another digest,
+or once the tick left the reports and neither a peer told that it
+committed it alike nor every other engine that it withheld it: an engine
+that was cut off cannot know what the others committed meanwhile.
+So does one that took a state from a donor and has not compared a unit yet.
+Until it resumes, it holds its ticks under a digest no peer has
+(`Contact::apart`), so no peer's commit is evidence for its own, nor its
+commit for a peer's. A tick it had already [reported held](#evidence)
+before it knew of the bad one carries the digest a peer may have committed
+it on, so the engine withholds that one.
 
-What this costs:
+The state on air is the set's. The engines in doubt come back with it:
 
-- An engine with a right state stays out until the first whole unit too: a
-  tick or a page where every unit is hashed whole, up to 1 s for video
-  hashed whole once a second.
-- With the states of several engines in doubt, one commits by its rank, at
-  equal ranks the lowest id, and the others stay in shadow until a unit
-  equals its unit or a naming puts one of them first. In a set of three
-  or more a unit that differs from that of one peer alone diverges none of
-  them, so they do not take its state either: started again, one joins
-  from it.
-- If the engine that commits stops meanwhile, the output is dark until a
-  naming its first engine learned in time. A naming without a baseline ends
-  no shadow, and the next follows about 1 s later. Each naming made while
-  nobody commits applies later than the last
-  ([below](#the-rank-order)).
+- Beside a peer that commits, an engine in doubt goes into
+  [shadow](joins.md#shadow) and compares the first whole unit begun after
+  the bad tick. Equal, it commits again. Different, it diverges, also where
+  that peer is the only one that commits, and takes that peer's state as a
+  [joiner](joins.md#a-class-3-join) does, one engine at a time. For that it
+  [exits 75](replication.md#restart-empty) and its container starts again,
+  so a repair takes a start of the process and the join. The kubelet backs
+  off a container that restarts often.
+- With every state in doubt, one engine commits by its rank, at equal ranks
+  the lowest id. The content can jump there once. It keeps its state unless
+  every engine it hears missed a read; then it
+  [resets it](#a-reset-of-the-memory) first.
+  The next naming puts that engine first, which ends its doubt, and the
+  others then take its state.
+- An engine in shadow over a doubt commits by its rank again once it hears
+  no better engine (`Contact::shadowed`): none that reports a tick
+  committed, and none whose state is not in doubt. One of another key, one
+  that departs or one whose clock is not verified cannot commit and is no
+  better engine. If the engine on air
+  stops, the output is dark until its silence counts, not until a naming.
 
-A naming can also end the shadow of an engine whose state is wrong. A
-class-3 engine withdrawn when a naming that puts another first applies
-therefore counts its state as possibly wrong too, whatever it withheld:
-it commits by its rank alone, and goes into shadow once a peer commits.
+What this costs: an engine with a right state stays out until the first
+whole unit too, up to 1 s for video hashed whole once a second. Reads missed
+more often than that keep an engine out, since no unit is whole.
+
+A naming resumes the engine it puts first without a comparison. A class-3
+engine withdrawn when a naming that puts another first applies is therefore
+in doubt too. A naming an engine knew before it took a state never resumes
+it.
 
 A naming is stamped while no engine is heard committing, and one can
 resume on a unit before it applies, or commit unheard by the leader. The
 class-3 engine named first then stays out, as if it had learned the naming
 late, where it hears that engine commit (`Contact::leaves_naming`): it
-resumes on a unit, or at a later naming.
+resumes on a unit, or at a later naming. While its own state is in doubt,
+that holds beside an engine that told it committed a tick the one named first
+withheld too, also by its rank alone, since others resume on that one's
+units. The newest report of an engine not
+held silent can trail the tick by `2 (w + D + g)`, and counts up to that.
+
+A commit by rank can also be under way, unheard, as the naming applies. The
+engine named first therefore resumes only once it passed the fence for the
+tick, since it hears nobody while it is cut off, and each engine it hears told
+what became of every tick it withheld (`Contact::withheld_untold`). It waits
+up to the bound of each tick. A tick it held already as the naming applied can
+still go to another, so that one resumes it only by committing through.
 
 A class-1 engine carries nothing, so its next tick is right again: it
 withholds the bad tick and commits through on equal digests after it.
@@ -134,24 +160,102 @@ withholds the bad tick and commits through on equal digests after it.
 A tick the runtime withholds itself, done after its bound or computed
 without its params or the denormal mode, is not handed to the fence. The
 next tick that is names the end of the newest bad tick before it, and an
-engine that never decided that one counts it as withheld.
+engine that never decided that one counts it as withheld. An engine that
+carries state is withdrawn from the first such tick on, so a naming of another
+that applied since puts it in doubt, and reports the ticks withheld, as one its
+fence finds late (`withhold::passed_over`): another can have committed one from
+its own state on this one's silence. Before it decides the next tick it
+compares them with the newest reports, and is in doubt where a peer committed
+one on another digest, or where one's time has passed and an engine did not
+tell what it did with it. A run of such ticks longer than about three holds,
+90 ticks of 1 ms, puts the state in doubt whatever the reports tell: they no
+longer list its oldest ticks.
 
-The comparison needs a hash. A class-3 function whose outputs are all L2
-leaves shadow [unverified](joins.md#shadow), so its engine can then commit
-from a wrong state.
+The comparison needs a hash. An engine of a class-3 function whose outputs
+are all L2 has none, so after a bad tick it always diverges and takes the
+state of a peer that commits.
 
-Two cases are not covered, and a class-3 set can still commit a tick with
-two contents in them:
+Known limits, in which a class-3 set can still commit a tick with two
+contents, until a unit is compared:
 
-- an engine withheld a good tick for another cause, such as lateness, while
-  a peer committed it from a bad read;
-- a naming resumes the engine it puts first unverified, also from shadow
-  over a bad tick. A peer withdrawn for any cause is in doubt then, but
-  one that learns the naming late, or that withdraws only after it
-  applied, can commit through beside it on equal digests. So can one that
-  resumes on a unit at the same instant, that the engine named first does
-  not hear, or whose reports trail the tick, as with ticks of 1 ms, commit
-  beside it. That lasts until a unit is compared.
+- A naming resumes the engine it puts first unverified. One that does not
+  hear the engine that commits, over a link that loses reports, commits
+  beside it.
+- The engine on air misses a read just as another resumes on a unit from
+  before it. The other commits beside it until a report tells it of that
+  tick, and is in doubt again then.
+- An output of L2 alone has no comparison that ends such a split.
+
+A tick the engine on air misses a read of needs the word of every other
+engine. One in contact that decides the tick too late, as it is taking a
+state, leaves that tick dark. Reads missed faster than a repair cost such
+ticks.
+
+A state that holds garbage, such as a filter fed a grain that went bad
+while it was read, is carried on where an engine resets no more within the
+60 s, or where a tick from a missed read was committed: it leaves the output
+as fast as the function forgets its input.
+
+### A reset of the memory
+
+A misread is a withheld tick that the engine may have computed otherwise
+than the set did:
+
+| The tick was computed from | A misread |
+|---|---|
+| a grain that went bad while it was read | always |
+| anything, and `process` returned `Suspect`, such as for a device error | always |
+| a read that failed or repeated a grain, in a tick the [runtime withheld itself](#bad-ticks-and-carried-state) | always |
+| a read that failed or repeated a grain, and a peer committed the tick on another digest | yes |
+| the same, and a peer committed it on the same digest | no: both filled the gap alike |
+| the same, and every other engine withheld it, or a majority held it silent since before the fence | no: the tick was never on air |
+| the same, and an engine never told what it did with the tick | yes: it may have committed it |
+
+A tick computed without a command that `reduce` faulted on counts as one from a
+failed read.
+
+An engine whose state holds one tells its peers so in the digest of its ticks.
+While one engine heard has a state without a misread, no engine resets. When
+none has, the engine about to go on air, by its rank or by a naming, starts
+again from the initial signal state, the `Default` of the function
+(`Contact::ask_reset`):
+
+```text
+tick        T-1       T                R-1      R          R+1 ...
+engine 1    misread   would commit:    withheld initial    commits by
+            withheld  withheld, asks            state,     its rank
+                      for a reset               commits
+engine 2    misread   withheld         withheld shadow,    first whole unit
+            withheld                            sees the   differs: takes
+                                                commit     engine 1's state
+```
+
+- R is the next tick the engine's reducer steps, which the tick thread has
+  not begun. The swap is that of a [restart
+  empty](reducer.md#restart-empty).
+- The engine withholds every tick before R, and no naming or equal unit
+  resumes it until then. So no peer can resume on a unit of the old state.
+- From R on it still commits by its rank alone, and the others take its
+  state. Two engines that reset at one tick compute equal units and need no
+  transfer. An engine that reset and then sees a better one commit takes
+  that one's state.
+- A naming that applied by R says nothing of the state from R on, so it
+  resumes no engine that reset. A later one does.
+- The commands keep their effect, those applied before R too: they are in
+  the product state, which the log decides and a reset does not touch. Lost
+  is what `process` gathered in the signal state: the gain of a limiter, the
+  pictures of a delay, a held picture.
+
+The output is dark from T until R, or until the engine that commits first
+reaches its own R: 3 ticks at 50 ticks a second and about 45 ms at 1 ms
+ticks in the simulator, with M 10, w 8 and g 6 ms.
+
+An engine resets at most once in 60 s. In between it goes on air with the
+state it has, as if a peer had one without a misread. So where reads are
+missed all the time the output does not pause again and again: an operator
+sees one `replica.memory_reset` and one step of
+`mfdk_replica_memory_resets_total` a minute per engine at most, and between
+them content that holds the fills of the missed reads.
 
 ## Evidence
 
@@ -270,11 +374,14 @@ first:     none named yet: a committing replica that reports a key,
            once it stalled: the same; it stalled when it withheld for
            a cause from the apply point, or when a counted replica
            processed past the start bound while it committed nothing
-           with none heard committing and no other named: the
+           with none heard committing: the engine whose newest tick is
+           committed all the same, by its rank, since any other
+           stays out beside it; with none, and no other named: the
            baseline, named again unchanged, since only a naming newer
            than its withdrawal resumes a voter; one diverged or gone
            is never named again; from the third naming in a row that
-           nobody commits after, any other candidate, on base or not
+           nobody commits after and with none on air by its rank, any
+           other candidate, on base or not
 apply at:  the floor the entry is stamped at; for each further naming in
            a row made while no engine heard commits, 1, 3, then 7 leads
            past it, so an engine slow to learn one learns the next in

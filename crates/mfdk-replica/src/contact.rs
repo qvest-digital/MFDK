@@ -91,6 +91,11 @@ const PLACED: u64 = 1_000_000_000;
 /// then has arrived or counts no more ([`plausible`]).
 const DROPPED: u64 = 2_000_000_000;
 
+/// The least time between two resets of a voter's memory, in ns
+/// ([`Contact::ask_reset`]): with reads missed all the time, the output
+/// pauses for one no more often.
+pub(crate) const RESET_EVERY: u64 = 60_000_000_000;
+
 /// How long past M and the reach of a fence point
 /// ([`Contact::fence_reach`]) an earlier configuration is kept once a later one
 /// committed, in ns: longer than a tick is held. A tick held longer still
@@ -274,6 +279,8 @@ struct Peer {
     /// what this voter had committed as it entered the peer, which can hold
     /// one.
     unseen: Option<LogId<NodeId>>,
+    /// The end of the last tick it told committed that this voter withheld.
+    on_air_to: Option<u64>,
 }
 
 impl Peer {
@@ -295,6 +302,24 @@ struct Status {
     silence: Ids,
     /// Past this instant every other voter has decided the tick.
     until: u64,
+    end: u64,
+    /// The voter resumed since, so its state is the set's whatever a peer
+    /// committed for the tick.
+    settled: bool,
+    /// The peers whose reports showed that they withheld it.
+    told: Ids,
+}
+
+/// A tick this voter withheld over a read that failed or repeated a grain,
+/// until it is known whether a peer committed it on other inputs.
+#[derive(Clone, Debug)]
+struct BadRead {
+    tick: Tick,
+    digest: u64,
+    /// Past this instant every other voter has decided the tick.
+    until: u64,
+    /// The peers that withheld it too.
+    withheld: Ids,
 }
 
 /// A tick of one output: its index, its range and its due time, TAI ns.
@@ -523,6 +548,23 @@ pub struct Contact {
     /// the set's ([`Contact::missed`]), 0 once it resumed: no unit begun
     /// before it, of any output, resumes the voter.
     missed_end: u64,
+    /// The end of the newest tick this voter computed from a read that
+    /// failed and that did not go on air ([`Contact::misread`]), 0 when its
+    /// memory holds none.
+    misread_end: u64,
+    bad_reads: Vec<BadRead>,
+    /// The start of the tick from which this voter's memory is the
+    /// function's initial one, until it decides that tick: `u64::MAX` while
+    /// asked for ([`Contact::ask_reset`]) and not placed yet.
+    reset: Option<u64>,
+    /// Since the last reset: a naming that applied before says nothing of
+    /// this voter's memory.
+    memory_from: u64,
+    /// When this voter asked for a reset last.
+    reset_asked: Option<u64>,
+    /// The state itself is in doubt, not only unproven as one just taken
+    /// from a donor is: with no output hashed, only another one ends that.
+    lost: bool,
     /// The component carries nothing from tick to tick.
     stateless: bool,
     /// The units this voter, withdrawn or in shadow, decided before it
@@ -666,6 +708,12 @@ impl Contact {
             building: Vec::new(),
             withheld_end: Vec::with_capacity(UNITS),
             missed_end: 0,
+            misread_end: 0,
+            bad_reads: Vec::with_capacity(TICKS),
+            reset: None,
+            memory_from: 0,
+            reset_asked: None,
+            lost: false,
             stateless: false,
             awaited: Fixed::new(),
             shadow: false,
@@ -1240,6 +1288,10 @@ impl Contact {
         }
     }
 
+    pub(crate) fn stateless(&self) -> bool {
+        self.stateless
+    }
+
     /// Whether the component carries nothing from tick to tick, so that no
     /// tick it withheld can make a later one wrong.
     pub fn set_stateless(&mut self, stateless: bool) {
@@ -1620,6 +1672,15 @@ impl Contact {
         if peers.iter().any(|&(_, h)| h != hash) {
             return false;
         }
+        // What is on air is the set's content. A state in shadow is one no
+        // unit showed equal to it, so one engine on air outvotes it.
+        let on_air = |id: NodeId| {
+            let last = self.peer(id).and_then(|p| p.last.as_ref());
+            last.is_some_and(|r| r.own.withdrawn.is_none())
+        };
+        if self.shadow && !self.stateless && peers.iter().any(|&(id, _)| on_air(id)) {
+            return true;
+        }
         match self.engines() {
             e if e <= 2 => {
                 self.verified(first)
@@ -1691,7 +1752,7 @@ impl Contact {
         self.awaited.retain(|a| !sampled(a) && !passed(a));
         // A unit that differs short of a majority neither diverges the
         // voter nor lets an equal one resume it.
-        let (mut resume, mut diverged, mut held) = (false, false, false);
+        let (mut resume, mut diverged, mut held) = (None, false, false);
         for i in 0..self.awaited.len() {
             let (output, tick, unit) = (self.awaited[i].0, self.awaited[i].1, self.awaited[i].2);
             for id in self.committers(output, tick) {
@@ -1702,7 +1763,12 @@ impl Contact {
             }
             let seen = &self.awaited[i].3;
             match self.compare_on(output, unit, seen) {
-                Resume::Resume => resume = true,
+                Resume::Resume => {
+                    // Its status gone, so are those of the ticks before.
+                    let of = |s: &&Status| s.output == output && s.index == tick;
+                    let end = self.ticks.iter().find(of).map_or(unit.start, |s| s.end);
+                    resume = resume.max(Some(end));
+                }
                 Resume::Diverged if self.outvoted(output, unit, seen) => diverged = true,
                 Resume::Diverged => held = true,
                 Resume::Wait => {}
@@ -1710,8 +1776,8 @@ impl Contact {
         }
         if diverged {
             self.diverge();
-        } else if resume && !held {
-            self.resume();
+        } else if let Some(end) = resume.filter(|_| !held) {
+            self.resume_through(end);
         }
     }
 
@@ -2250,15 +2316,15 @@ impl Contact {
             late,
             ..order.clone()
         };
-        // The state this voter restored can hold it already.
-        if let Some(o) = self.baselines.iter_mut().find(|o| o.same(&order)) {
-            o.late = late;
-            return;
-        }
+        // The state this voter restored can hold it already, or it was logged
+        // before another for the same apply point: the last logged counts.
+        let held = self.baselines.iter().any(|o| o.same(&order));
+        self.baselines.retain(|o| !o.same(&order));
         // A naming of this voter's key that ends its mismatch without
         // naming it first puts it in shadow: only the first named commits
         // unverified.
-        if self.version_mismatch(order.at)
+        if !held
+            && self.version_mismatch(order.at)
             && self.own.key == Some(order.key)
             && order.ids.first() != Some(&self.me)
         {
@@ -2410,7 +2476,11 @@ impl Contact {
                                     self.diverged_by = Some((*unit, entry.log_id.index));
                                 }
                                 true => {}
-                                false => self.withdraw(0),
+                                // Its state is not the baseline's.
+                                false => {
+                                    self.missed(1);
+                                    self.withdraw(0);
+                                }
                             }
                         }
                     }
@@ -2603,17 +2673,21 @@ impl Contact {
                 Err(i) => self.timings.insert(i, (key, timing)),
             }
         }
-        for (at, named) in &observed.baselines {
-            let order = Order::new(*at, named, false);
-            if self.baselines.iter().any(|o| o.same(&order)) {
-                continue;
-            }
-            if self.baselines.is_full() && order.at < self.baselines[0].at {
-                continue;
-            }
+        // Of two for one apply point the last logged counts. One held that the
+        // snapshot lacks was pruned from it, so it was logged before.
+        let held = std::mem::take(&mut self.baselines);
+        let taken: std::vec::Vec<_> = (observed.baselines.iter())
+            .map(|(at, named)| {
+                let order = Order::new(*at, named, false);
+                (held.iter().find(|o| o.same(&order)).cloned()).unwrap_or(order)
+            })
+            .collect();
+        let pruned = held.iter().filter(|o| !taken.iter().any(|t| t.same(o)));
+        let mut orders: std::vec::Vec<_> = pruned.cloned().chain(taken.iter().cloned()).collect();
+        orders.sort_by_key(|o| o.at);
+        for order in orders {
             self.forget_order();
-            let i = self.baselines.partition_point(|o| o.at <= *at);
-            let _ = self.baselines.insert(i, order);
+            let _ = self.baselines.push(order);
         }
         for (&index, &apply_ns) in &observed.held_back {
             if self.known.iter().any(|k| k.log_id.index == index) {
@@ -2725,15 +2799,24 @@ impl Contact {
     /// divergence ends as on an install, and it is withdrawn from tick 0
     /// and in shadow: it commits again once a unit it computed there
     /// equals a committed one, or a rank order names it first
-    /// ([`Contact::set_shadow`]). Its join counts again from the next
+    /// ([`Contact::set_shadow`]). Until then its state counts as one that
+    /// may differ ([`Contact::missed`]), and no naming it knew before
+    /// resumes it. Its join counts again from the next
     /// [`Contact::set_joined`]: a unit begun before the hand-off holds
     /// samples computed without the state.
     pub fn took_state(&mut self) {
+        self.memory_sound(u64::MAX);
         self.set_built(true, false);
         self.contradicted = false;
         self.undiverge();
+        self.missed(1);
+        self.lost = false;
         self.withdraw(0);
         self.shadow = true;
+        // A naming stamped before it says nothing of this state.
+        if !self.stateless {
+            self.baselines.iter_mut().for_each(|o| o.late = true);
+        }
         self.joined = None;
     }
 
@@ -2886,7 +2969,54 @@ impl Contact {
             let i = self.learn(l.log_id, l.apply_ns, now);
             self.known[i].retimes = l.retimes;
         }
+        self.note_other(report);
+        self.note_bad_reads(report);
         self.compare_awaited();
+    }
+
+    /// Notes each tick the sender of `report` withheld, or committed under the
+    /// same digest as this voter, and the end of the last it committed that
+    /// this voter withheld. Such a tick committed under another digest counts
+    /// as missed ([`Contact::missed`]): the sender read other inputs, or runs
+    /// on another state.
+    fn note_other(&mut self, report: &Report) {
+        if self.stateless {
+            return;
+        }
+        // What a version made of the tick says nothing of another's state.
+        let other_key = report.own.key != self.own.key;
+        let from = mix(0, report.from);
+        let (mut other, mut on_air_to) = (None, None);
+        for s in self.ticks.iter_mut().filter(|s| !s.settled) {
+            let of = |r: &&Run| r.output == s.output && (r.from..r.to).contains(&s.index);
+            // In doubt itself, only what the two read counts, not whose state
+            // is in doubt.
+            let same = |r: &Run| match s.apart {
+                0 => r.digest == s.digest,
+                a => [0, from].contains(&(r.digest ^ s.digest ^ a)),
+            };
+            let told = report.status.iter().find(of);
+            if s.kind == Kind::Withheld && told.is_some_and(|r| r.kind == Kind::Committed) {
+                on_air_to = on_air_to.max(Some(s.end));
+            }
+            match told {
+                // What one committed is the set's content of the tick.
+                Some(r) if r.kind == Kind::Committed && (other_key || same(r)) => s.settled = true,
+                Some(r) if r.kind == Kind::Committed && s.kind == Kind::Withheld => {
+                    other = other.max(Some(s.end));
+                }
+                Some(r) if r.kind == Kind::Withheld && !s.told.contains(&report.from) => {
+                    let _ = s.told.push(report.from);
+                }
+                _ => {}
+            }
+        }
+        if let Some(p) = self.peers.iter_mut().find(|p| p.id == report.from) {
+            p.on_air_to = p.on_air_to.max(on_air_to);
+        }
+        if let Some(end) = other {
+            self.missed(end);
+        }
     }
 
     /// Notes which of the newest changes of timing the sender of `report`
@@ -2957,6 +3087,7 @@ impl Contact {
                     diverged_from: None,
                     settling: None,
                     unseen: self.committed,
+                    on_air_to: None,
                 });
                 self.peers.len() - 1
             }
@@ -3213,17 +3344,205 @@ impl Contact {
         if !self.stateless {
             self.withdraw(end);
             self.missed_end = self.missed_end.max(end);
+            self.lost = true;
         }
+    }
+
+    /// Counts a tick that ended at `end`, computed from a read that failed
+    /// or bytes that went bad and not on air, as missed
+    /// ([`Contact::missed`]): this voter's memory holds what the read gave.
+    pub fn misread(&mut self, end: u64) {
+        self.missed(end);
+        if !self.stateless {
+            self.misread_end = self.misread_end.max(end);
+        }
+    }
+
+    /// Whether this voter, whose state is in doubt and which no better one
+    /// keeps off the air at `now`, resets its memory before it goes on air
+    /// with `tick`: its memory holds a misread, and so does that of every
+    /// engine it hears. A reset pending counts. At most one in
+    /// 60 s: in between the voter goes on with what it has.
+    pub fn ask_reset(&mut self, tick: &Tick, now: u64) -> bool {
+        let sound = |p: &Peer| {
+            let Some(r) = p.last.as_ref() else {
+                return false;
+            };
+            let runs = r.status.iter().filter(|s| s.output == tick.output);
+            let newest = runs.max_by_key(|s| s.to);
+            r.own.role == Role::Engine
+                && r.own.built
+                && !r.own.diverged
+                && newest.is_none_or(|s| {
+                    s.kind == Kind::Committed || [0, mark(p.id, false)].contains(&s.digest)
+                })
+        };
+        self.judge_bad_reads(now, true);
+        if self.reset.is_none()
+            && self.misread_end != 0
+            && (self.reset_asked).is_none_or(|at| now.saturating_sub(at) >= RESET_EVERY)
+            && !(self.peers.iter()).any(|p| !self.silent(p.id, now) && sound(p))
+        {
+            (self.reset, self.reset_asked) = (Some(u64::MAX), Some(now));
+        }
+        self.reset.is_some()
+    }
+
+    /// Places the reset asked for, if any, at the tick that starts at
+    /// `start`, which the reducer reads and the tick thread has not begun:
+    /// whether the caller swaps the initial memory in there. No unit begun
+    /// before resumes the voter.
+    pub fn place_reset(&mut self, start: u64) -> bool {
+        let places = self.reset == Some(u64::MAX);
+        if places {
+            self.reset = Some(start);
+            self.missed(start);
+        }
+        places
+    }
+
+    /// Whether a tick that starts at `t` comes before a pending reset.
+    pub fn resets_after(&self, t: u64) -> bool {
+        self.reset.is_some_and(|r| t < r)
+    }
+
+    /// This voter decides the tick that starts at `t`. At the tick of a
+    /// reset its memory is the initial one, and no naming applied by then
+    /// resumes it; `halted` there, the tick was not computed and the reset
+    /// is asked for again.
+    pub(crate) fn note_reset(&mut self, t: u64, halted: bool) {
+        let Some(r) = self.reset.filter(|&r| t >= r) else {
+            return;
+        };
+        self.reset = halted.then_some(u64::MAX);
+        if halted {
+            return;
+        }
+        self.memory_sound(r);
+        self.memory_from = r + 1;
+    }
+
+    /// The memory this voter has at `end` is the set's, whatever it holds.
+    pub(crate) fn memory_sound(&mut self, end: u64) {
+        if self.misread_end <= end {
+            self.misread_end = 0;
+        }
+        self.bad_reads.retain(|b| b.tick.end > end);
+    }
+
+    /// Counts a withheld `tick`, read as `digest` tells, as missed
+    /// ([`Contact::missed`]). It counts as a misread too
+    /// ([`Contact::misread`]) unless no peer committed it on other inputs:
+    /// filled alike, or never on air, it leaves the memory no worse than
+    /// the set's.
+    pub(crate) fn bad_read(&mut self, tick: &Tick, digest: u64, until: u64) {
+        self.missed(tick.end);
+        if !self.stateless {
+            self.bad_reads.push(BadRead {
+                tick: *tick,
+                digest,
+                until,
+                withheld: Ids::new(),
+            });
+        }
+    }
+
+    fn note_bad_reads(&mut self, report: &Report) {
+        if report.own.role != Role::Engine {
+            return;
+        }
+        let from = report.from;
+        let mut misread = 0;
+        self.bad_reads
+            .retain_mut(|b| match status_of(report, &b.tick) {
+                Some(r) if r.kind == Kind::Committed => {
+                    let own = r.digest ^ b.digest;
+                    if ![0, mark(from, false), mark(from, true)].contains(&own) {
+                        misread = misread.max(b.tick.end);
+                    }
+                    false
+                }
+                Some(r) if r.kind == Kind::Withheld && !b.withheld.contains(&from) => {
+                    b.withheld.push(from).is_ok()
+                }
+                _ => true,
+            });
+        if misread != 0 {
+            self.misread(misread);
+        }
+    }
+
+    /// Judges the bad reads decided everywhere by `now`, or `all`: one that
+    /// some engine may have committed on other inputs is a misread.
+    fn judge_bad_reads(&mut self, now: u64, all: bool) {
+        let judged = |b: &&BadRead| all || b.until < now;
+        let may_be_on_air = |b: &&BadRead| {
+            let configs = self.in_force(b.tick.end, now);
+            configs.is_none_or(|mut c| {
+                c.any(|c| {
+                    c.sets.iter().flatten().any(|&v| {
+                        let last = self.peer(v).and_then(|p| p.last.as_ref());
+                        v != self.me
+                            && last.is_none_or(|r| r.own.role != Role::Witness)
+                            && !b.withheld.contains(&v)
+                            && !self.held_silent(v, &b.tick, now)
+                    })
+                })
+            })
+        };
+        let bad = self.bad_reads.iter().filter(judged).filter(may_be_on_air);
+        let end = bad.map(|b| b.tick.end).max();
+        self.bad_reads.retain(|b| !judged(&b));
+        if let Some(end) = end {
+            self.misread(end);
+        }
+    }
+
+    /// Counts a naming of another that applied at `at` as missed
+    /// ([`Contact::missed`]): that one's state may not be this voter's. A
+    /// state in doubt before is no more lost by it.
+    pub fn missed_naming(&mut self, at: u64) {
+        let lost = self.lost || self.apart() == 0;
+        self.missed(at);
+        self.lost = lost;
+    }
+
+    /// Counts a withheld tick whose status expired by `now` as missed where an
+    /// engine did not tell what became of it: that one may have committed it
+    /// from other reads.
+    fn judge_untold(&mut self, now: u64) {
+        let engine = |p: &&Peer| p.last.as_ref().is_none_or(|r| r.own.role == Role::Engine);
+        let told = |s: &Status| (self.peers.iter().filter(engine)).all(|p| s.told.contains(&p.id));
+        let unheard =
+            |s: &&Status| s.until < now && s.kind == Kind::Withheld && !s.settled && !told(s);
+        let end = self.ticks.iter().filter(unheard).map(|s| s.end).max();
+        if let Some(end) = end.filter(|_| self.apart() == 0) {
+            self.missed(end);
+        }
+    }
+
+    /// Judges at `now` the ticks whose status this voter set only after their
+    /// time: against the newest reports, which came before that, and as the
+    /// next report would ([`Contact::judge_untold`]).
+    pub(crate) fn judge_withheld(&mut self, now: u64) {
+        for i in 0..self.peers.len() {
+            if let Some(report) = self.peers[i].last.take() {
+                self.note_other(&report);
+                self.peers[i].last = Some(report);
+            }
+        }
+        self.judge_untold(now);
     }
 
     /// What a digest of this voter's ticks is combined with (xor) while its
     /// state may differ from the set's since [`Contact::missed`], 0 while
     /// it does not: a digest covers what a tick read, not the state it ran
-    /// on.
+    /// on. Its value tells the peers whether the memory holds a misread
+    /// ([`Contact::ask_reset`]).
     pub fn apart(&self) -> u64 {
         match self.missed_end {
             0 => 0,
-            _ => mix(0, self.me),
+            _ => mark(self.me, self.misread_end != 0),
         }
     }
 
@@ -3252,6 +3571,9 @@ impl Contact {
             rank,
             silence,
             until,
+            end: tick.end,
+            settled: false,
+            told: Ids::new(),
         };
         let bound = self
             .withheld_end
@@ -3289,6 +3611,31 @@ impl Contact {
         self.shadow
     }
 
+    /// Whether shadow keeps this voter from committing at `now`. A state
+    /// that may differ from the set's ([`Contact::apart`]) leaves the output
+    /// to a peer it hears that committed a tick, or whose state does not:
+    /// one that reports a tick under digest 0, or none yet. With none left
+    /// it commits through by its rank alone, so the output is not dark until
+    /// a naming.
+    pub fn shadowed(&self, now: u64) -> bool {
+        let better = |r: &Report| {
+            let of = |s: &Run| s.kind == Kind::Committed || s.digest == 0;
+            let state = r.own.role == Role::Engine
+                && r.own.built
+                && !r.own.diverged
+                && r.own.clock_verified
+                && r.departing.is_none()
+                && !self.other_key(r.own.key, now);
+            state && (r.status.is_empty() || r.status.iter().any(of))
+        };
+        self.shadow
+            && (self.apart() == 0
+                || (self.peers.iter())
+                    .filter(|p| !self.silent(p.id, now))
+                    .filter_map(|p| p.last.as_ref())
+                    .any(better))
+    }
+
     /// The join of this voter is done at `now`: its log applied through
     /// the newest commit it knew, and its state built
     /// ([`Contact::built`]). The first such call counts.
@@ -3316,9 +3663,12 @@ impl Contact {
     /// computed whole in shadow and after its state was established
     /// ([`Contact::established`]). A unit is whole in shadow once it
     /// started at or after `Contact::withheld_end` and the last
-    /// [`Contact::missed`]. Whether it left.
+    /// [`Contact::missed`]. One whose state is lost has no
+    /// hash to show its state equal again: it diverges instead, once a peer
+    /// commits whose state it can take. Whether it left.
     pub fn leave_shadow_unverified(
         &mut self,
+        now: u64,
         mut units: impl Iterator<Item = (u16, Option<Unit>)>,
     ) -> bool {
         let whole = |(o, u): (u16, Option<Unit>)| {
@@ -3328,11 +3678,15 @@ impl Contact {
                     && self.established(u.start)
             })
         };
-        let leave = self.shadow && units.all(whole);
-        if leave {
-            self.resume();
+        let whole = self.shadow && units.all(whole);
+        let missed = self.lost && !self.stateless;
+        if whole && !missed {
+            // Nothing compared the state.
+            self.resume_through(0);
+        } else if whole && self.committing_donor(now) {
+            self.diverge();
         }
-        leave
+        whole && !missed
     }
 
     /// Withdraws this voter from the tick starting at `from` on, every
@@ -3341,11 +3695,24 @@ impl Contact {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn.
+    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn, and
+    /// so does one whose memory is reset at a tick to come. Its state is the
+    /// set's, whatever a peer committed so far.
     pub fn resume(&mut self) {
-        if !self.diverged {
+        self.resume_through(u64::MAX);
+    }
+
+    /// [`Contact::resume`] on a state shown to be the set's at `end`: a tick
+    /// that ends later and that a peer committed from other reads still puts
+    /// it in doubt.
+    pub(crate) fn resume_through(&mut self, end: u64) {
+        if !self.diverged && self.reset.is_none() {
             self.own.withdrawn = None;
             self.missed_end = 0;
+            self.memory_sound(end);
+            self.lost = false;
+            let equal = self.ticks.iter_mut().filter(|s| s.end <= end);
+            equal.for_each(|s| s.settled = true);
             self.shadow = false;
             self.awaited.clear();
             self.shadow_units.clear();
@@ -3674,7 +4041,8 @@ impl Contact {
         !self.diverged
             && self
                 .baseline_at(t)
-                .is_some_and(|o| o.at >= w && !o.late && o.ids.first() == Some(&self.me))
+                .filter(|o| o.at >= w.max(self.memory_from) && !o.late)
+                .is_some_and(|o| o.ids.first() == Some(&self.me))
     }
 
     /// Whether a committed verdict agreed with `voter` since the last that
@@ -3699,26 +4067,62 @@ impl Contact {
         self.baseline_at(now)?.ids.first().copied()
     }
 
+    /// How far what the newest report of an engine not held silent shows
+    /// processed can trail the tick at `t`: it was sent within w + D of now,
+    /// on a clock within 2g, and at its send every tick past its hold end,
+    /// w + D after the instant this voter decides a tick at the earliest,
+    /// was processed.
+    fn trail(&self, t: u64) -> u64 {
+        2 * (self.timing(t).silence() + self.timing(t).g)
+    }
+
     /// Whether this voter, whose component carries state, leaves the naming
     /// in force at `t` that puts it first, as if learned late: at `now` it
-    /// hears an engine commit that processed up to `t`. That one resumed
-    /// after the naming was stamped, or the leader does not hear it, and
-    /// this voter's state may differ from its.
+    /// hears an engine commit that processed up to `t`, less what the newest
+    /// report of one not silent can trail by. That one resumed after the
+    /// naming was stamped, or the leader does not hear it, and this voter's
+    /// state may differ from its. Where this voter's state is in doubt, one
+    /// that committed a tick this voter withheld, that long ago at most,
+    /// counts too: others resume on its units.
     pub fn leaves_naming(&mut self, t: u64, now: u64) -> bool {
-        let commits = |r: &Report| {
-            r.own.role == Role::Engine
-                && r.own.processed.is_some_and(|p| p >= t)
-                && self.committing(&r.own, now)
+        let trail = self.trail(t);
+        let near = |end: Option<u64>| end.is_some_and(|e| e + trail >= t);
+        let commits = |p: &Peer| {
+            p.last.as_ref().is_some_and(|r| {
+                r.own.role == Role::Engine
+                    && (self.committing(&r.own, now) && near(r.own.processed)
+                        || self.apart() != 0 && near(p.on_air_to))
+            })
         };
         let leaves = !self.stateless
             && (self.peers.iter())
                 .filter(|p| !self.silent(p.id, now))
-                .filter_map(|p| p.last.as_ref())
                 .any(commits);
         if leaves && let Some(o) = self.baselines.iter_mut().rev().find(|o| o.at <= t) {
             o.late = true;
         }
         leaves
+    }
+
+    /// Whether an engine this voter hears processed up to `t`, less what its
+    /// report can trail by, and has not told what it did with a tick this
+    /// voter withheld. It can have committed that one by its rank, before
+    /// the naming in force applied or since.
+    pub fn withheld_untold(&self, t: u64, now: u64) -> bool {
+        let trail = self.trail(t);
+        let withheld = |s: &&Status| s.kind == Kind::Withheld && !s.settled;
+        let hides = |s: &Status, r: &Report| {
+            r.own.role == Role::Engine
+                && r.own.processed.is_some_and(|p| p + trail >= t)
+                && !s.told.contains(&r.from)
+        };
+        !self.stateless
+            && (self.ticks.iter().filter(withheld)).any(|s| {
+                (self.peers.iter())
+                    .filter(|p| !self.silent(p.id, now))
+                    .filter_map(|p| p.last.as_ref())
+                    .any(|r| hides(s, r))
+            })
     }
 
     /// When the rank order in force at `t` applied, if that was since this
@@ -3792,6 +4196,7 @@ impl Contact {
                 verified: self.verified(v),
                 off_base: false,
                 committing: self.committing(&own, now),
+                on_air: self.on_air(v),
                 key: own.key,
                 versions: own.versions,
                 revision,
@@ -3806,6 +4211,20 @@ impl Contact {
     /// roll moves the engines to.
     pub fn mixed_keys(&self, now: u64) -> bool {
         (self.candidates(now).iter()).any(|c| c.heard && self.other_key(c.key, now))
+    }
+
+    /// Whether the newest tick `voter` decided is committed, by its index,
+    /// as its status or its newest report says.
+    fn on_air(&self, voter: NodeId) -> bool {
+        let newest = |ticks: &mut dyn Iterator<Item = (u64, Kind)>| {
+            let decided = ticks.filter(|(_, k)| *k != Kind::Held);
+            decided.max_by_key(|(t, _)| *t).map(|(_, k)| k) == Some(Kind::Committed)
+        };
+        match voter == self.me {
+            true => newest(&mut self.ticks.iter().map(|s| (s.index, s.kind))),
+            false => (self.peer(voter).and_then(|p| p.last.as_ref()))
+                .is_some_and(|r| newest(&mut r.status.iter().map(|r| (r.to, r.kind)))),
+        }
     }
 
     /// The peer this engine takes a class-3 core from at `now`: an engine
@@ -3961,7 +4380,11 @@ impl Contact {
             && self.departing.is_none()
             && !self.committing_donor(now);
         if rebuilds {
+            self.judge_bad_reads(now, true);
+            let misread = self.misread_end;
             self.took_state();
+            self.missed(1);
+            self.misread_end = misread;
         }
         rebuilds
     }
@@ -4504,6 +4927,17 @@ fn status_of<'a>(report: &'a Report, tick: &Tick) -> Option<&'a Run> {
         .find(|r| r.output == tick.output && r.from <= tick.index && tick.index < r.to)
 }
 
+/// What voter `id` marks the digests of its ticks with while its state is
+/// in doubt ([`Contact::apart`]), `misread` where its memory holds one. No
+/// two marks are near each other or 0, so none turns one digest into another
+/// that differs in a few bits.
+pub(crate) fn mark(id: NodeId, misread: bool) -> u64 {
+    match mix(0, id) {
+        sound if misread => mix(sound, 1),
+        sound => sound,
+    }
+}
+
 /// FNV-1a over the bytes of `value`, continuing from `digest`; never 0
 /// once anything is mixed in.
 pub(crate) fn mix(digest: u64, value: u64) -> u64 {
@@ -4526,6 +4960,8 @@ pub(crate) mod departures;
 
 impl Contact {
     fn prepare_report(&mut self, now: u64, silence: u64) {
+        self.judge_bad_reads(now, false);
+        self.judge_untold(now);
         let out = &mut *self.out;
         out.from = self.me;
         out.process = self.process;

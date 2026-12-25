@@ -112,6 +112,9 @@ pub struct Candidate {
     /// It commits its ticks: it processes, is not withdrawn, and computes
     /// under the key of the naming in force.
     pub committing: bool,
+    /// Its newest decided tick is committed, also while it is withdrawn: one
+    /// whose state is in doubt commits by its rank.
+    pub on_air: bool,
     pub key: Option<[u8; 32]>,
     pub versions: Option<Versions>,
     /// A digest of the revision its pod runs.
@@ -429,18 +432,26 @@ impl Naming {
                 // candidate it is named again, since only a naming newer
                 // than a voter's withdrawal resumes it.
                 again = kept.is_none() && dark;
-                kept.or_else(|| {
-                    let others =
-                        (pool.iter()).filter(|c| Some(&c.id) != base && (any || !c.off_base));
-                    let mut others = others.peekable();
-                    let top = others.peek().copied();
-                    others.find(committing).or(top)
-                })
-                .or_else(|| {
+                // The one on air by its rank keeps the output, so its
+                // content does not change again with the naming.
+                let on_air = || {
                     pool.iter()
-                        .find(|c| Some(&c.id) == base && !c.diverged)
-                        .filter(|_| again)
-                })
+                        .filter(|_| dark)
+                        .find(|c| c.on_air && !c.diverged)
+                };
+                kept.or_else(on_air)
+                    .or_else(|| {
+                        let others =
+                            (pool.iter()).filter(|c| Some(&c.id) != base && (any || !c.off_base));
+                        let mut others = others.peekable();
+                        let top = others.peek().copied();
+                        others.find(committing).or(top)
+                    })
+                    .or_else(|| {
+                        pool.iter()
+                            .find(|c| Some(&c.id) == base && !c.diverged)
+                            .filter(|_| again)
+                    })
             }
             Some(_) => {
                 (pool.iter().find(|c| c.stays())).or_else(|| pool.iter().find(|c| c.commits_yet()))
@@ -617,6 +628,36 @@ mod tests {
             stalled: false,
             engines: 3,
         }
+    }
+
+    // With every state in doubt one engine commits by its rank. Named, it
+    // keeps the output, so the content does not change a second time. Any
+    // other stays out beside it, so it is named however many namings brought
+    // no commit before.
+    #[test]
+    fn an_engine_on_air_by_rank_is_named_in_place_of_a_lost_baseline() {
+        let order = named(&[1, 2, 3], K1, V1);
+        let lost = Current {
+            silent: true,
+            ..current(&order)
+        };
+        let on_air = Candidate {
+            on_air: true,
+            ..ready(3)
+        };
+        for (unheeded, first) in [(0, 3), (2, 3)] {
+            let mut naming = Naming {
+                unheeded,
+                ..Naming::default()
+            };
+            let set = [ready(2), on_air];
+            let n = naming.name(&set, Some(lost), None, 0, 0).unwrap();
+            assert_eq!(n.order[0], first, "{unheeded} unheeded");
+        }
+        // One that commits on a state in no doubt goes before it.
+        let set = [Candidate { id: 2, ..on_air }, committing(3)];
+        let n = Naming::default().name(&set, Some(lost), None, 0, 0);
+        assert_eq!(n.unwrap().order[0], 3);
     }
 
     #[test]

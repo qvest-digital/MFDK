@@ -7,12 +7,13 @@ use mfdk_replica::depart::Class;
 use mfdk_sim::{Case, Depart, MS, Outcome, Rng, run};
 
 /// A case whose clocks are within g of each other. Two voters that stay
-/// further apart than that may withhold once the third is gone.
+/// further apart than that may withhold once the third is gone. Their
+/// replacements are given a clock too.
 fn close(seed: u64) -> Case {
     let mut case = Case::new(seed);
     let g = case.timing.g;
     let mut rng = Rng::new(!seed);
-    case.offsets = (0..case.voters)
+    case.offsets = (0..2 * case.voters)
         .map(|_| rng.range(0, g) as i64 - g as i64 / 2)
         .collect();
     case
@@ -106,7 +107,7 @@ fn the_gate_refuses_a_second_roll_that_would_lose_the_quorum() {
 #[test]
 fn a_roll_of_every_voter_departs_one_at_a_time_and_the_state_survives() {
     for seed in 0..4 {
-        let mut case = Case::new(seed);
+        let mut case = close(seed);
         case.run_ms = 4_000;
         case.replace_ms = Some(200);
         case.departs = (0..3).map(|v| depart(v, 500, Class::Roll)).collect();

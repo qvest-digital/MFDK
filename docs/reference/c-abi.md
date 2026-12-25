@@ -157,7 +157,9 @@ kind is `MFDK_ERR_PORT`.
 An event output `process` wrote nothing to carries an empty envelope.
 `mfdk_tick_signal` returns the signal state. A `process` that returns
 `MFDK_SUSPECT` names the reason with `mfdk_tick_suspect`, a string of
-static storage duration.
+static storage duration. Under `MFDK_STATE_UNBOUNDED` the signal state can
+be zero again while the function runs:
+[A reset of the memory](../concepts/commit-and-withhold.md#a-reset-of-the-memory).
 
 A function whose domain is soft-rt pull runs its own loop:
 `mfdk_runtime_run_pull` calls `body` on the pull thread, and `body`
