@@ -2204,6 +2204,22 @@ mod tests {
         };
         let same = turn(&mut l, &mut c, &commands, now, next());
         assert_eq!(l.lead.raised_by(), None, "the extra lead went");
+        // A command for an instant far ahead holds none up, nor does an
+        // earlier one take the place of the latest.
+        let mut others = raised.clone();
+        let Body::Commands(stamped) = &mut others.body else {
+            unreachable!()
+        };
+        let mut far = stamped[0].clone();
+        (far.0.id, far.0.requested) = (
+            envelope(8, None, NOW, 0).id,
+            When::Absolute(at + 60_000 * MS),
+        );
+        far.1.apply_at = at + 60_000 * MS;
+        stamped[0].0.id = envelope(9, None, NOW, 0).id;
+        stamped[0].1.apply_at = at - 20 * MS;
+        stamped.push(far.clone());
+        store(&mut commands, 3, &others);
         let mut new = leader();
         new.resume(&commands);
         let other = turn(&mut new, &mut c, &commands, now, next());
@@ -2218,9 +2234,9 @@ mod tests {
             &mut c,
             &commands,
             at,
-            vec![envelope(7, None, at, 0)],
+            vec![far.0, envelope(7, None, at, 0)],
         );
-        assert_eq!(applies(&later), [later.floor_ns]);
+        assert_eq!(applies(&later), [far.1.apply_at, later.floor_ns]);
     }
 
     // An immediate activation applies a build lead after the floor, where
