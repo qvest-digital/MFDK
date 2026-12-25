@@ -31,8 +31,10 @@
 pub mod arrivals;
 pub mod auth;
 pub mod bounds;
+mod build;
 pub mod catch;
 pub mod class3;
+mod control;
 pub mod exit;
 pub mod ext;
 pub mod inputs;
@@ -67,26 +69,23 @@ use mfdk_describe::descriptor::{self, compute_at, hold_refusal, within_half_tick
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, check_scan, geometry, lateness, media};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, check_scan, geometry, lateness};
 use mfdk_mxl::member_flow_id;
-use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, SWITCH_MAX, Step, Unfinished};
-use mfdk_replica::leader::{Passes, building_lead};
+use mfdk_replica::leader::building_lead;
 use mfdk_replica::observe::{Observed, Timings};
 use mfdk_replica::report::UNITS;
 use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
-use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{Armed, InCall};
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, Report, Reports, Stop,
 };
-use mfdk_rt::params::{PENDING, Taker, feed};
+use mfdk_rt::params::Taker;
 use mfdk_rt::pull::{self, Puller};
-use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{hard, opener};
@@ -95,11 +94,13 @@ use mxl_sys::monitoring::LIBMXL_MONITORING_PATH;
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::{Value, json};
 
+use crate::build::{Build, BuiltLane};
 use crate::catch::Catch;
+use crate::control::{Control, Plane};
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
-use crate::instance::{Instance, follows};
+use crate::instance::Instance;
 use crate::on_air::Observer;
-use crate::reducer::{Reducer, Reduction};
+use crate::reducer::Reduction;
 use crate::start::Booked;
 use crate::verifier::{Hashed, Verifier};
 
@@ -1087,7 +1088,7 @@ where
         None => Profile::Singleton,
     };
     let ahead = ahead_ns(&booking.timing);
-    let mut schedule = clock.schedule(math, continuous, profile, timing, raise, ahead)?;
+    let schedule = clock.schedule(math, continuous, profile, timing, raise, ahead)?;
     obs.write_ahead(ahead);
     let (tick_rate, discrete, splices) =
         output_timing(name, rate, block, declared, replica.is_some())?;
@@ -1115,35 +1116,6 @@ where
     let seed = booking.replica.as_ref().map_or(0, |r| {
         u64::from_le_bytes(r.config_hash[..8].try_into().expect("eight bytes"))
     });
-    let (inputs, watched, followed) = (&instance.inputs, &instance.inputs, &instance.followed);
-    let (undelivered, domain_id, tau) = (&instance.undelivered, &instance.domain_id, instance.tau);
-    let constant = |port: Port<'_>| F::constant(port, &booking.config);
-    let read_inputs = || instance.read_inputs();
-    let refusal = |input: u16, digest: u64, def: &str| instance.refusal(input, digest, def);
-    let definition = |r: Option<&replica::Replica>, i, now| instance.definition(r, i, now);
-    let floor_sources =
-        |r: Option<&replica::Replica>, singleton: &[String]| instance.floor_sources(r, singleton);
-    let input_floors = || instance.input_floors();
-    let led = schedule;
-    let seen_store = replica
-        .as_ref()
-        .map_or(&instance.single_seen, |(r, _)| &r.seen);
-    let mut failed: Option<(Record, Instant, String, u8)> = None;
-    // The replica's build failed after the lane started elsewhere: it is
-    // a joiner, held `opening` and unready.
-    let mut opening = false;
-    // A lane built past its building entry's deadline, or for a record
-    // that moved while it built, and the definitions it is built for: kept
-    // until the record settles, then started from the record's start tick
-    // where the record's definitions build it, else released.
-    let mut kept: Option<(Vec<String>, _)> = None;
-    // Where the supervisor hands a singleton each tick its lane committed,
-    // for the catch of the lane built last.
-    let mut reported = None;
-    // An established replica's probe stays ready through T_unready
-    // unhealthy, from the hold on.
-    let mut probe = Readiness::default();
-    let mut bound = bounds::Hold::default();
     // What the state is reduced at, and a joiner's replay copy of the
     // state, constructed before any start tick is chosen as the live
     // reducer's is.
@@ -1154,361 +1126,61 @@ where
     };
     let replay = joining
         .as_ref()
-        .map(|_| Reduction::new(&booking.config, at, &math));
-    // Each output's name and flow definition, of the lane built last.
-    let mut sent: Vec<(String, mfdk_mxl::flow::FlowDef)> = Vec::new();
-    let (mut built_lane, built, first, mut reducer, verified, mut decider, catch, halted, steps) = loop {
-        let built = if followed.is_empty() {
-            None
-        } else {
-            // A process holding its start has started: its liveness counts
-            // the supervisor's heartbeat from now, and no tick's yet.
-            obs.health.start(0);
-            let waits = match (&replica, &single) {
-                (Some((r, _)), _) => r.first_start,
-                (None, Some(s)) => singleton_first && s.first_start,
-                (None, None) => singleton_first,
-            };
-            let waits = waits.then_some(started);
-            let wait = AtomicBool::new(false);
-            let built = thread::scope(|s| {
-                let mut control = Control::new(&wait);
-                let wait = &wait;
-                let (instance, r, logged) = (&instance, replica.as_ref(), &logged);
-                control.spawn(s, ARRIVALS, move || {
-                    instance.observe((r.map(|(r, _)| r), logged), seen_store, wait)
-                })?;
-                if let Some((r, t)) = r {
-                    let (led, splices, followed) = (&led, &splices, followed);
-                    let leading: (_, _, &[u16], Passes<'_>) =
-                        (tick_rate, t.lead_min(), followed, &passes);
-                    control.spawn(s, "leader", move || r.lead(led, splices, leading, wait))?;
-                }
-                let owned = |(at, defs): (u64, Vec<&str>)| {
-                    (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
-                };
-                let (mut told, mut published) = (Vec::new(), None::<Instant>);
-                let built = loop {
-                    if let Some(signal) = wait_signal(signals, POLL) {
-                        let line = format!("signal {signal} before the lane was built");
-                        log(events::SIGNAL, &line, json!({"signal": signal}));
-                        break Err(Exit::clean());
-                    }
-                    if let Some(exit) = control.stopped(r.map(|(r, _)| r)) {
-                        break Err(exit);
-                    }
-                    obs.health.beat(Beat::Supervisor);
-                    let built = match r {
-                        Some((r, _)) => recorded(r.commands.get().observed()),
-                        None => {
-                            let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            let now = math.now();
-                            let log = single.as_mut().expect("a singleton has its log");
-                            if let Err(e) = log.observe(&seen, now, now) {
-                                break Err(e);
-                            }
-                            let observed = log.observed();
-                            inputs::build_at(&observed, followed, passes).map(owned)
-                        }
-                    };
-                    let recorded = built.is_some();
-                    if let Some(built) = built {
-                        // A replica builds only where it holds no entry that
-                        // builds the lane unresolved: the leader decides one
-                        // no engine built on in time, and the lane builds on
-                        // the record that decision leaves.
-                        let unresolved = r.is_some_and(|(r, _)| {
-                            let building = r.commands.get().observed().building(followed);
-                            // The kept lane is built for the record.
-                            let kept = kept.as_ref().is_some_and(|(defs, _)| *defs == built.1);
-                            let waits = if kept { Vec::new() } else { building.clone() };
-                            r.exchange.with(|c, now| {
-                                c.set_building(waits, now);
-                                c.unresolved_here().any(|i| building.contains(&i))
-                            })
-                        });
-                        // A failed build runs again where the record moved,
-                        // a decision's restamp the retry. A singleton, its
-                        // own leader, restamps it as a leader does; a joiner
-                        // whose entry stood, the lane started elsewhere,
-                        // creates the refused flow again with backoff.
-                        let failed_on = failed.as_ref().map(|f| &f.0);
-                        opening =
-                            r.is_some() && self::opening(&built, failed_on, unresolved, math.now());
-                        let again = failed.as_ref().is_none_or(|(on, when, _, n)| {
-                            let wait = retry_wait(r.is_none(), opening, *n);
-                            *on != built || wait.is_some_and(|wait| when.elapsed() >= wait)
-                        });
-                        if !unresolved && again {
-                            break Ok(built);
-                        }
-                    }
-                    if published.is_some_and(|at| at.elapsed() < PUBLISH) {
-                        continue;
-                    }
-                    published = Some(Instant::now());
-                    let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let input_specs = (watched.as_slice(), followed.as_slice());
-                    let mut pending =
-                        |o: &Observed| inputs::pending(o, input_specs, &seen, refusal, &mut told);
-                    let pending = match r {
-                        Some((r, _)) => pending(r.commands.get().observed()),
-                        None => {
-                            pending(&single.as_ref().expect("a singleton has its log").observed())
-                        }
-                    };
-                    obs.hold_start(Some(match &failed {
-                        _ if !recorded => obs::Hold::InputsPending(pending),
-                        Some((_, _, why, _)) if opening => obs::Hold::Opening(why.clone()),
-                        failed => obs::Hold::LaneBuilding(failed.as_ref().map(|f| f.2.clone())),
-                    }));
-                    obs.health.publish("/delivering", undelivered.clone());
-                    let (majority, booked) = r.map_or((true, true), |(r, _)| {
-                        r.exchange
-                            .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
-                    });
-                    let held = !opening && held_ready(waits, Instant::now(), majority);
-                    let bound = start_bound(r, &mut bound, held, obs);
-                    let ready = probe.observe(held && booked && !bound, held, math.now());
-                    obs.set_lifecycle("held");
-                    if ready != obs.health.ready() {
-                        obs.health.set_ready(ready);
-                        let msg = if ready { "ready" } else { "not ready" };
-                        log(events::READINESS, msg, json!({"ready": ready}));
-                        if let Some((r, _)) = r {
-                            r.exchange.with(|c, _| c.set_ready(ready));
-                        }
-                    }
-                    let clock = ClockStatus::read(&math).ok();
-                    let rt = (threads.strict, threads.require_fifo);
-                    floor_sources(r.map(|(r, _)| r), &singleton_default);
-                    obs.publish_status(obs.health.ready(), clock, 0, rt);
-                };
-                wait.store(true, Ordering::Release);
-                if !opening {
-                    let why = failed.as_ref().map(|f| f.2.clone());
-                    obs.hold_start(Some(obs::Hold::LaneBuilding(why)));
-                }
-                built
-            });
-            match built {
-                Ok(built) => Some(built),
-                Err(exit) => {
-                    if let Some((r, _)) = replica {
-                        r.stop();
-                    }
-                    return Ok(with_extensions(exit, extensions.stop()));
-                }
-            }
-        };
-        let start = |at| start_tick(&math, rate, block, at);
-        let engine = replica.as_ref().map(|(r, _)| r);
-        if let Some((defs, bundle)) = kept.take()
-            && let Some(i) = built
-                .as_ref()
-                .and_then(|record| kept_start(&defs, record, start))
-        {
-            let (lane, _, _, reducer, verified, decider, catch, halted, steps) = bundle;
-            let first = select_first(engine, &mut schedule, math.now(), i)?;
-            log(
-                events::OUTPUT_BUILT,
-                &format!("the lane built is kept for tick {i}, from tick {first}"),
-                json!({"tick": i, "first": first}),
-            );
-            break (
-                lane, built, first, reducer, verified, decider, catch, halted, steps,
-            );
-        }
-        // A followed output's geometry is that of its input's flow where the
-        // lane builds, from the definition's media alone, as every replica
-        // judges a flow ([`judge`]).
-        let defs: Option<Vec<String>> = built
+        .map(|_| Reduction::new(&booking.config, at, &instance.math));
+    let plane = Plane {
+        instance: &instance,
+        replica: replica.as_ref(),
+        logged: &logged,
+        seen: replica
             .as_ref()
-            .map(|(_, defs)| defs.iter().map(|d| media(d)).collect());
-        let committed = |input: &str| {
-            let k = followed
-                .iter()
-                .position(|&i| watched[usize::from(i)].name == input)?;
-            let cap = watched[usize::from(followed[k])].frame;
-            Some((
-                defs.as_ref()?[k].as_str(),
-                cap.unwrap_or((u32::MAX, u32::MAX)),
-            ))
-        };
-        let outputs = outputs(
-            &booking.descriptor,
-            &booking.values,
-            &booking.outputs,
-            booking.replica.as_ref().map(|r| r.slot),
-            rate,
-            constant,
-            committed,
-        )?;
-        // The essences of the outputs that follow each input, which its later
-        // flows keep.
-        let essences: Vec<Vec<Essence>> = watched
-            .iter()
-            .map(|spec| {
-                let following = outputs.iter().zip(declared);
-                let following = following.filter(|(_, out)| follows(out, spec));
-                following.map(|(o, _)| o.def.essence.clone()).collect()
-            })
-            .collect();
-        let (published, shifts) = record(schedule.lateness(), raise, inputs)
-            .ok_or_else(|| Exit::refused("a write lateness past the timeline"))?;
-        let outputs: Vec<OutputSpec> = outputs
-            .into_iter()
-            .map(|mut o| {
-                o.def.lateness = Some(published);
-                o.def.its_shift = shifts.clone();
-                o
-            })
-            .collect();
-        let (feeder, taker) = feed();
-        // The commands each tick applies, from a replica's reducer to the
-        // fault record its tick thread enters each call in.
-        let (told, applied) = ring(PENDING);
-        // The reducer pushes the params of each tick from the live state of
-        // the timeline: a replica's, which its set's log applies to, or a
-        // singleton's, which its journal does. Constructed, and the params of
-        // its state derived, before the start tick is chosen, a state that
-        // takes long to construct or derive delays the start rather than
-        // making the ticks then due late.
-        let mut reducer = {
-            let (commands, record, recorded) = match (&replica, &single) {
-                (Some((r, _)), _) => (r.commands.get(), r.record, r.recorded.as_ref()),
-                (None, Some(s)) => (s.commands.get(), s.record, s.recorded.as_ref()),
-                (None, None) => return Err(Exit::error("no log of one")),
-            };
-            let ring = (feeder, told);
-            let mut reducer = Reducer::<F>::prepared(
-                (&commands, record, recorded),
-                &booking.config,
-                at,
-                &math,
-                ring,
-            )?;
-            reducer.inputs = inputs::InputChanges::new(watched.clone(), (rate, block));
-            reducer.inputs.follow(essences);
-            reducer
-        };
-        let now = math.now();
-        let minimum = built.as_ref().map(|(at, _)| start(*at));
-        let first = select_first(engine, &mut schedule, now, minimum.unwrap_or(0))?;
-        reducer.outputs(outputs.iter().map(|o| o.name.as_str()));
-        let routed = {
-            let start = schedule.times(first).map_or(now, |t| t.start);
-            reducer.inputs.start(logged.get().observed(), start)
-        };
-        if let Some(i) = minimum {
-            log(
-                events::OUTPUT_BUILT,
-                &format!("the lane builds on its followed inputs at tick {i}, from tick {first}"),
-                json!({"tick": i, "first": first}),
-            );
-        }
-        let verified = verification_outputs(&outputs, &booking.outputs, component);
-        let (fence, decider, catch) = match &replica {
-            Some((r, _)) => {
-                let hashed = verified.iter().map(|o| o.hashed).collect();
-                let shadow = verifier::Shadow::new(hashed, seed, rate);
-                let (fence, mut decider, catch) =
-                    replica::fence(r, splices.clone(), discrete.clone(), block, applied, shadow);
-                let senders = outputs.iter().map(|o| routes::command("sender", &o.name));
-                decider.senders(senders.collect());
-                (
-                    Some(Box::new(fence) as Box<dyn Fence + Send>),
-                    Some(decider),
-                    Some(catch),
-                )
+            .map_or(&instance.single_seen, |(r, _)| &r.seen),
+        led: schedule,
+        splices: &splices,
+        tick_rate,
+        passes: &passes,
+    };
+    let first_start = match (&replica, &single) {
+        (Some((r, _)), _) => r.first_start,
+        (None, Some(s)) => singleton_first && s.first_start,
+        (None, None) => singleton_first,
+    };
+    let mut build = Build {
+        plane: &plane,
+        discrete: &discrete,
+        seed,
+        at,
+        waits: first_start.then_some(started),
+        singleton_default: &singleton_default,
+        schedule,
+        probe: Readiness::default(),
+        bound: bounds::Hold::default(),
+        failed: None,
+        opening: false,
+        kept: None,
+    };
+    let built_lane = match build.lane(&mut single)? {
+        Ok(lane) => lane,
+        Err(exit) => {
+            if let Some((r, _)) = replica {
+                r.stop();
             }
-            None => {
-                let alone = single.as_mut().expect("a singleton has its log");
-                let (catch, committed) = alone.catch(applied);
-                reported = Some(committed);
-                (None, None, Some(catch))
-            }
-        };
-        let halted = catch.as_ref().map(Catch::halted_flag);
-        // A replica's fence counts the steps its scheduler detects; a
-        // singleton's lane counts them here.
-        let steps = fence
-            .as_ref()
-            .and_then(|f| f.clock())
-            .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
-        sent = outputs
-            .iter()
-            .map(|o| (o.name.clone(), o.def.clone()))
-            .collect();
-        let lane = lane(
-            &domain,
-            schedule,
-            (depth, first, block),
-            taker,
-            routed,
-            (outputs, &booking.outputs),
-            fence,
-        );
-        match (lane, built) {
-            (Ok(lane), built) => {
-                let bundle = (
-                    lane,
-                    built.clone(),
-                    first,
-                    reducer,
-                    verified,
-                    decider,
-                    catch,
-                    halted,
-                    steps,
-                );
-                // Built past the building entry's deadline, the replica
-                // holds the entry unresolved for the leader's decision.
-                let unsettled = replica
-                    .as_ref()
-                    .zip(built.as_ref())
-                    .is_some_and(|((r, _), on)| {
-                        let (record, building) = {
-                            let commands = r.commands.get();
-                            let observed = commands.observed();
-                            (recorded(observed), observed.building(followed))
-                        };
-                        let unresolved = r
-                            .exchange
-                            .with(|c, _| c.unresolved_here().any(|i| building.contains(&i)));
-                        unsettled(on, record.as_ref(), unresolved)
-                    });
-                match built {
-                    Some((_, defs)) if unsettled => {
-                        (failed, kept) = (None, Some((defs, bundle)));
-                    }
-                    _ => break bundle,
-                }
-            }
-            // A lane that builds on its followed inputs refused for their
-            // definitions, a member flow held with another definition
-            // included: the process does not exit, so a later definition
-            // clears it.
-            (Err((true, e)), Some(on)) => {
-                log(
-                    events::OUTPUT_BUILD_FAILED,
-                    &format!("the lane did not build: {}", e.message),
-                    json!({"tick": on.0, "error": e.message}),
-                );
-                let why = e.message.clone();
-                obs.hold_start(Some(if opening {
-                    obs::Hold::Opening(why)
-                } else {
-                    obs::Hold::LaneBuilding(Some(why))
-                }));
-                let n = failed
-                    .filter(|f| f.0 == on)
-                    .map_or(1, |f| f.3.saturating_add(1));
-                failed = Some((on, Instant::now(), e.message, n));
-            }
-            (Err((_, e)), _) => return Err(e),
+            return Ok(with_extensions(exit, extensions.stop()));
         }
     };
+    let BuiltLane {
+        lane: (mut lane, reports, opener_end),
+        built,
+        first,
+        mut reducer,
+        verified,
+        mut decider,
+        catch,
+        halted,
+        steps,
+        sent,
+        reported,
+    } = built_lane;
+    let mut schedule = build.schedule;
     if let Some((r, _)) = &replica {
         r.exchange.with(|c, now| c.set_building(Vec::new(), now));
     }
@@ -1524,6 +1196,8 @@ where
         },
         |(_, t)| *t,
     );
+    let rings = sent.iter().map(|(_, def)| domain.flow_bytes(&def.id));
+    obs.rings(rings.sum(), mfdk_obs::cgroup::ROOT);
     let engine = replica.as_ref().map(|(r, _)| r);
     let nmos = nmos_node(
         &instance,
@@ -1536,14 +1210,12 @@ where
     let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
     drop(live);
     // A kept lane can cross a timing change before the record settles.
-    built_lane.0.set_margin(schedule.timing().margin);
-    let past = past_heads(&mut built_lane.0, first);
+    lane.set_margin(schedule.timing().margin);
+    let past = past_heads(&mut lane, first);
     let first = past;
-    built_lane.0.start_at(first);
-    let start = built_lane.0.start();
+    lane.start_at(first);
+    let start = lane.start();
     reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
-    let replay_schedule = schedule;
-    let (lane, mut reports, opener_end) = built_lane;
     let mut lane = lane.with_members(booking.members.clone());
     // Written ahead, every output's ring must hold what a reference reader
     // reads behind the clock; where one does not, nothing is written.
@@ -1553,7 +1225,7 @@ where
             .map(|n| math.time_of(rate, n) - math.time_of(rate, 0))
             .collect();
         let guard = instance.guard;
-        if let Some((o, bound)) = ring_short(&replay_schedule, guard, &histories) {
+        if let Some((o, bound)) = ring_short(&schedule, guard, &histories) {
             instance.hold_short_ring(&booking.outputs[o].name, bound, ahead);
             extensions.stop()?;
             return Ok(Exit::clean());
@@ -1582,6 +1254,7 @@ where
         ),
         None => None,
     };
+    let replay_schedule = schedule;
     let mut joiner = match (joining, &replay_domain, &replica, replay) {
         (Some((giver, max)), Some(domain), Some((r, _)), Some(reduction)) => Some(class3::Joiner {
             replica: r,
@@ -1597,6 +1270,16 @@ where
         _ => None,
     };
 
+    let (inputs, watched, tau) = (&instance.inputs, &instance.inputs, instance.tau);
+    let domain_id = &instance.domain_id;
+    let read_inputs = || instance.read_inputs();
+    let definition = |r: Option<&replica::Replica>, i, now| instance.definition(r, i, now);
+    let floor_sources =
+        |r: Option<&replica::Replica>, singleton: &[String]| instance.floor_sources(r, singleton);
+    let input_floors = || instance.input_floors();
+    let seen_store = plane.seen;
+    let (mut probe, mut bound) = (build.probe, build.bound);
+    let (mut reports, mut reported) = (reports, reported);
     let stop = AtomicBool::new(false);
     let joined = AtomicBool::new(false);
     let function_thread = Thread {
@@ -1733,15 +1416,8 @@ where
                 return e;
             }
         }
-        if let Some((r, t)) = &replica {
-            let lead_min = t.lead_min();
-            let (stop, splices, followed, passes) = (&stop, &splices, followed, &passes);
-            let spawned = control.spawn(s, "leader", move || {
-                r.lead(&led, splices, (tick_rate, lead_min, followed, passes), stop)
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
+        if let Err(e) = plane.leader(s, &mut control, &stop) {
+            return e;
         }
         // The arrival observer measures how late each input becomes
         // readable, for the margin a replica reports it needs, and sees
@@ -1759,13 +1435,8 @@ where
                 }
             });
         }
-        {
-            let (instance, stop) = (&instance, &stop);
-            let r = (replica.as_ref().map(|(r, _)| r), &logged);
-            let spawned = control.spawn(s, ARRIVALS, move || instance.observe(r, seen_store, stop));
-            if let Err(e) = spawned {
-                return e;
-            }
+        if let Err(e) = plane.arrivals(s, &mut control, &stop) {
+            return e;
         }
         // Reads the flows consumers read, for the requests that wait for
         // their command to be on air.
@@ -2461,77 +2132,6 @@ fn with_extensions(ended: Exit, extensions: Result<(), Exit>) -> Exit {
     match extensions {
         Err(e) if ended.code == CLEAN => e,
         _ => ended,
-    }
-}
-
-/// A replica's control threads, each running until the stop: one that
-/// ends before it stops the replica, as `the <name> thread ended`.
-/// Dropped, it sets the stop and joins them, so none outlives a start that
-/// failed, the scope raises no panic of theirs again and the process keeps
-/// its exit code.
-struct Control<'s> {
-    stop: &'s AtomicBool,
-    threads: Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>,
-}
-
-impl<'s> Control<'s> {
-    fn new(stop: &'s AtomicBool) -> Control<'s> {
-        let threads = Vec::new();
-        Control { stop, threads }
-    }
-
-    /// Runs `body` on a thread named `name`.
-    fn spawn<'e>(
-        &mut self,
-        s: &'s thread::Scope<'s, 'e>,
-        name: &'static str,
-        body: impl FnOnce() + Send + 's,
-    ) -> Result<(), Exit> {
-        let h = thread::Builder::new()
-            .name(name.into())
-            .spawn_scoped(s, body)
-            .map_err(|e| Exit::error(format!("the {name} thread: {e}")))?;
-        self.threads.push((name, h));
-        Ok(())
-    }
-
-    /// Whether the thread named `name` runs.
-    fn runs(&self, name: &str) -> bool {
-        self.threads
-            .iter()
-            .any(|(n, h)| *n == name && !h.is_finished())
-    }
-
-    /// The exit `replica`'s log stopped with, or else, joined, the first
-    /// control thread that ended before the stop was set: each runs until
-    /// the stop, so one that ended before it panicked, and its ticks would
-    /// otherwise be withheld unseen. The exit is the one it panicked with,
-    /// if any, else `the <name> thread ended`, 1. Once the lane or a
-    /// thread that refused set the stop, the threads end on it, and the
-    /// lane's exit names the cause instead. The stop is read after the
-    /// threads are looked at, so a thread seen ended with the stop still
-    /// unset ended before it.
-    fn stopped(&mut self, replica: Option<&replica::Replica>) -> Option<Exit> {
-        if let Some(exit) = replica.and_then(replica::Replica::stopped) {
-            return Some(exit);
-        }
-        let at = self.threads.iter().position(|(_, h)| h.is_finished())?;
-        if self.stop.load(Ordering::Acquire) {
-            return None;
-        }
-        let (name, h) = self.threads.swap_remove(at);
-        // A thread that found an invariant broken panics with its exit.
-        let exit = h.join().err().and_then(|p| p.downcast::<Exit>().ok());
-        Some(exit.map_or_else(|| Exit::error(format!("the {name} thread ended")), |e| *e))
-    }
-}
-
-impl Drop for Control<'_> {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        for (_, h) in self.threads.drain(..) {
-            let _ = h.join();
-        }
     }
 }
 
