@@ -1089,7 +1089,7 @@ mod tests {
         };
         old.standing.group_epoch = Some(7);
         old.config = config(&[1, 2, 3]);
-        old.unlisted_min = Some(120);
+        old.unlisted_min = Some((120, id(24)));
         old.listed
             .push(Listed {
                 log_id: id(24),

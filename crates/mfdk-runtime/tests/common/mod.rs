@@ -289,7 +289,7 @@ impl Set {
                 "MFDK_PEER_LISTEN" => {
                     more(name).unwrap_or_else(|| log.replace("127.0.0.1", "0.0.0.0"))
                 }
-                "MFDK_CONTACT_LISTEN" => contact.clone(),
+                "MFDK_CONTACT_LISTEN" => more(name).unwrap_or_else(|| contact.clone()),
                 "MFDK_PEERS" => peers.clone(),
                 "MFDK_PEER_CA" => self.path("peer-ca").display().to_string(),
                 "MFDK_PEER_HOST" => "127.0.0.1".into(),

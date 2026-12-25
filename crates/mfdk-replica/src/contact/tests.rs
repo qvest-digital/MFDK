@@ -956,7 +956,7 @@ fn an_entry_applied_and_forgotten_is_not_learned_again() {
 fn an_entry_a_peer_could_not_list_holds_ticks_from_its_apply_point() {
     let mut c = mesh(2).remove(0);
     let mut r = report(2, 1, &[], None);
-    r.unlisted_min = Some(A);
+    r.unlisted_min = Some((A, id(1, 9)));
     c.fold(&r, 10 * MS, 10 * MS);
     assert!(c.in_doubt(A, 11 * MS));
     assert!(!c.in_doubt(A - 1, 11 * MS));
@@ -976,7 +976,7 @@ fn a_full_listing_names_the_lowest_apply_point_left_out() {
     let r = seen.unwrap();
     assert_eq!(r.listed.len(), 64);
     assert_eq!(r.listed[0].apply_ns, MS);
-    assert_eq!(r.unlisted_min, Some(65 * MS));
+    assert_eq!(r.unlisted_min, Some((65 * MS, id(1, 70))));
 }
 
 #[test]

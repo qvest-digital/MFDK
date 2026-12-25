@@ -74,7 +74,7 @@ round trip and not of the period lateness.
 | `committed` | the sender's commit index |
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w, and whether each changes the timing: at most 64, lowest apply point first |
-| `unlisted_min` | the lowest apply point left out of a full listing |
+| `unlisted_min` | the lowest apply point left out of a full listing, and the last entry left out of it |
 | `unlisted_through` | the last entry up to which the sender cannot list every one above the addressee's commit index |
 | `floor` | the highest stamping floor the sender has seen |
 | `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender's log committed it |
@@ -213,8 +213,9 @@ holds: entries the log drops for a new leader's are no longer listed.
 Committing an entry, with an apply point or without, drops every other
 entry known at its index.
 A tick is degraded from the apply point of an unresolved entry on, from
-the `unlisted_min` of a voter not held silent on, and where this voter's
-log lacks the `unlisted_through` of one.
+the `unlisted_min` of a voter not held silent on while this voter's log
+lacks the entry it names, and where the log lacks the `unlisted_through`
+of one.
 
 The fence is safe only if the voter that echoes lists each entry it stores
 and the other lacks. Where it cannot, it says so, and the other withholds:
@@ -222,18 +223,18 @@ and the other lacks. Where it cannot, it says so, and the other withholds:
 | the addressee lacks | the report |
 |---|---|
 | up to 64 entries | lists them, decided and applied ones too |
-| more than 64 | lists the 64 with the lowest apply points, and names the next one: ticks from there on are degraded |
+| more than 64 | lists the 64 with the lowest apply points, and names the next apply point and the last entry left out: ticks from there on are degraded |
 | one of more than 1024 kept entries, lowest log index dropped first | `unlisted_through` that entry: every tick is degraded |
 | a decision or a fault's Void that takes a command back | `unlisted_through` that entry, which has no apply point to list, from when the sender stores it |
 | an entry at or below the snapshot the sender installed or restarted on | `unlisted_through` the snapshot's last entry, since the sender's log no longer holds them all |
 
-An `unlisted_through` counts only while the addressee's log lacks that
-entry. The entry is committed, so a log that holds it holds every entry
-before it too, and never drops one: the addressee stored each entry left
-out, and holds each unresolved if it came past its deadline. So a commit
-index that lags, or a sender that has not heard the addressee yet, degrades
-no tick. The log holds the entry once its commit index reaches it, or once
-it stores an entry the same leader wrote at or after it.
+Either entry counts only while the addressee's log lacks it. A log that
+holds it holds every entry before it in the sender's log too: the addressee
+stored each entry left out, and holds each unresolved if it came past its
+deadline. So a commit index that lags, or a sender that has not heard the
+addressee yet, degrades no tick, however long the log is. The log holds the
+entry once its commit index reaches it, or once it stores an entry the same
+leader wrote at or after it.
 
 The sender stops naming the entry once the addressee reports a commit index
 at or past it.

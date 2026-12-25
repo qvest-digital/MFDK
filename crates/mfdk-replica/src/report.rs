@@ -79,8 +79,10 @@ pub struct Report {
     /// Entries the sender stores above the addressee's commit index, lowest
     /// apply point first.
     pub listed: Vec<Listed, LISTED>,
-    /// The lowest apply point of an entry that did not fit in `listed`.
-    pub unlisted_min: Option<u64>,
+    /// The lowest apply point of an entry that did not fit in `listed`, and
+    /// the last such entry in the sender's log. The addressee withholds from
+    /// that point on until its log holds this entry.
+    pub unlisted_min: Option<(u64, LogId<NodeId>)>,
     /// The last entry up to which the sender cannot list every one above
     /// the addressee's commit index: a snapshot stands for them, it stopped
     /// keeping them, or a decision that takes a command back has no apply
@@ -479,7 +481,7 @@ pub(crate) fn full() -> Report {
             id: Some(id(1)),
             sets: Vec::from_slice(&[set(), set()]).unwrap(),
         },
-        unlisted_min: Some(u64::MAX),
+        unlisted_min: Some((u64::MAX, id(1))),
         unlisted_through: Some(id(2)),
         floor: Some(u64::MAX),
         own,
@@ -600,7 +602,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_780, 532));
+        assert_eq!((len, MAX_REPORT - len), (12_810, 502));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 
