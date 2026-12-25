@@ -4478,7 +4478,21 @@ fn a_connection_patched_on_one_replica_is_every_replicas() {
         }
         let (status, why) = patched(2, json!({"master_enable": false})).unwrap_err();
         assert_eq!(status, 423, "{why}");
-        let (status, doc) = patched(2, json!({"activation": {"mode": null}})).unwrap();
+        // A cancel not known to be committed in time answers 500. Sent again,
+        // it reads what is staged first, and writes only while the activation
+        // is still pending. One that crosses the first is answered 500 as too
+        // late, and so sent again too.
+        let mut unknown = false;
+        let deadline = Instant::now() + STUCK;
+        let (status, doc) = loop {
+            match patched(2, json!({"activation": {"mode": null}})) {
+                Err((500, why)) if unknown || why.starts_with("not known to be applied") => {
+                    unknown = true;
+                    assert!(Instant::now() < deadline, "{why}");
+                }
+                answer => break answer.unwrap(),
+            }
+        };
         assert_eq!(status, 200, "{doc}");
         all("cancelled", &|s| s.pending.is_none() && s.active.is_none());
 
