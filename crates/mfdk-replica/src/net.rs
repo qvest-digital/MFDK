@@ -50,6 +50,13 @@ use crate::{Error, Member, NodeId, Raft, TypeConfig, pki};
 /// gives up on a silent acceptor.
 pub(crate) const HELLO_WITHIN: Duration = Duration::from_secs(5);
 
+/// The time one address has to take a dial. The address of a pod that is
+/// gone may answer nothing, and only the next dial looks its successor's
+/// up: a replaced engine hears no peer until then. Shorter than the second
+/// after which the kernel repeats a lost SYN, as a new dial sends one
+/// sooner.
+const CONNECT_WITHIN: Duration = Duration::from_millis(250);
+
 /// How long this voter dials no peer after the peer refused it, doubling
 /// with each refusal in a row up to the second value.
 const REFUSED_FIRST: Duration = Duration::from_secs(1);
@@ -1006,7 +1013,7 @@ pub(crate) async fn connect(
         return Err(Fail::Unreachable(e));
     }
     let deadline = Instant::now() + HELLO_WITHIN;
-    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
+    let tcp = tokio::time::timeout_at(deadline, reach(addr))
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         .map_err(|e| match e.kind() {
@@ -1026,6 +1033,20 @@ pub(crate) async fn connect(
         })?;
     endpoint.meet(theirs.clone()).map_err(Fail::Unreachable)?;
     Ok((stream, theirs))
+}
+
+/// Looks `addr` up and connects to the first of its addresses that takes
+/// the dial within [`CONNECT_WITHIN`].
+async fn reach(addr: &str) -> io::Result<TcpStream> {
+    let mut last = io::ErrorKind::NotFound.into();
+    for at in tokio::net::lookup_host(addr).await? {
+        match tokio::time::timeout(CONNECT_WITHIN, TcpStream::connect(at)).await {
+            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = io::ErrorKind::TimedOut.into(),
+        }
+    }
+    Err(last)
 }
 
 /// The TLS handshake and the `Hello` exchange of a dialed connection. A
@@ -2192,6 +2213,32 @@ mod tests {
         assert!(matches!(dialed, Ok(None)), "the dial ends within the bound");
         assert!(started.elapsed() >= HELLO_WITHIN);
         drop(listener);
+    }
+
+    // The address of a pod that is gone may answer nothing, here a listener
+    // whose queue is full. The dial leaves it long before HELLO_WITHIN, so
+    // the next one looks up where the pod's successor is.
+    #[tokio::test]
+    async fn a_dial_leaves_an_address_that_never_answers() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(tcp) =
+            tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(at)).await
+        {
+            queued.push(tcp.unwrap());
+        }
+        let endpoint = Endpoint::new(hello(1, WIRE), false).0;
+        let started = Instant::now();
+        let dialed = crate::exchange::dial(&tls(), &endpoint, "2", &at.to_string()).await;
+        assert!(dialed.is_none());
+        assert!(
+            started.elapsed() < HELLO_WITHIN / 2,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     // A dial for the log knows the node, not the slot: its failure counts

@@ -122,6 +122,11 @@ own within 5 s, the bound the acceptor gives the handshake and
 `Hello`: a call that openraft gives up on while the dial runs leaves
 it going, and the next call takes the connection it makes.
 
+An address has 250 ms to take a dial, here and for the contact reports.
+The address of a pod that is gone may answer nothing. Each dial looks the
+peer's name up again, so the next one reaches the pod's successor once
+DNS names it.
+
 openraft gives each append one heartbeat interval and may ask for up to
 300 entries in it. An append carries only the entries that fit in its
 budget of at most 1 MiB, and at least one entry; a success then matches
