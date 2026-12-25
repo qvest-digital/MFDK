@@ -489,7 +489,8 @@ fn a_log_that_lags_past_a_naming_leaves_one_key_to_a_tick() {
 // in time, while that one departs. The set keeps that state: the departure
 // waits for the resync even where the leader has yet to notice that it
 // diverged, and the leader hands the lead to the departing engine first,
-// whose state a resync then takes.
+// whose state a resync then takes. One whose store leads to a sound timeline
+// computes its own again instead.
 #[test]
 fn a_diverged_leader_amid_a_roll_ends_with_every_engine_committing() {
     for (seed, block, then, lost, lag_ms) in [
@@ -512,13 +513,20 @@ fn a_diverged_leader_amid_a_roll_ends_with_every_engine_committing() {
             at_ms: roll.at_ms + lost - lag_ms.0,
             len: lag_ms.1 * MS,
         });
-        let o = run(&case);
-        let what = format!("seed {seed}: {:?}", o.steps);
-        assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
-        assert!(o.diverged > 0, "{what}");
-        let runs = |l: &&Option<u64>| l.is_some_and(|l| l + END_MS >= case.run_ms);
-        assert_eq!(o.last_ms.iter().filter(runs).count(), 2, "{what}");
-        assert!(missing(&case, &o) == 0 || lost_leader_gap(&case, &o));
+        for resync in [true, false] {
+            case.no_recompute = resync;
+            let o = run(&case);
+            let what = format!("seed {seed}, resync {resync}: {:?}", o.steps);
+            assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+            assert_eq!(
+                (o.diverged > 0, o.recomputed > 0),
+                (resync, !resync),
+                "{what}"
+            );
+            let runs = |l: &&Option<u64>| l.is_some_and(|l| l + END_MS >= case.run_ms);
+            assert_eq!(o.last_ms.iter().filter(runs).count(), 2, "{what}");
+            assert!(missing(&case, &o) == 0 || lost_leader_gap(&case, &o));
+        }
     }
 }
 

@@ -382,28 +382,46 @@ follows. A diverged engine with no such peer, and that does not depart,
 rebuilds in place instead: it takes its own state as the set's,
 withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
 
-That ends a divergence a unit verdict caused. An engine whose
-[command timeline](commands.md) a decision contradicted lacks what the
-log decided. It is not rebuilt in place, since its next tick would diverge
-it again. A set whose engines all
-diverged that way stays dark: no engine commits a tick. It takes the loss
-of the last sound engine without a completed departure, such as a crash
-while the others wait for their resync. Each logs `replica.diverged` with
-a null `unit`, and `MfdkReplicaDiverged` fires. Nothing in the set ends
-this. The
-operator does, by one of:
+That state must be one the log leads to. An engine whose
+[command timeline](commands.md) a decision contradicted has applied a
+command the log moved or dropped, or lacks one it lets stand. While no
+such peer commits, it computes the timeline again before it reads the next
+tick: from the snapshot its store holds, then its log up to the last entry
+applied, where each decision comes before the commands are taken. No
+command is lost, and engines that do so at once arrive at the same state,
+since they hold the same log. An engine halted on a fault does not: a
+command that faulted on it alone and stands would fault there again, so it
+waits for a peer's state.
 
-- restarting the container of one engine: it replays its log on the
-  snapshot its store holds;
-- deleting the pod of one engine: its new incarnation replays the
-  leader's log on the leader's snapshot.
+```
+a decision contradicts the timeline   diverged, withholds every tick
+  a donor commits                     resync, as above
+  none does
+    snapshot + log --> timeline       replica.recomputed
+    its state is the set's            replica.rebuilt, in shadow until a
+                                      naming puts one engine first
+```
 
-Either works only if the state in that snapshot ends before the apply
-point of the command the decision contradicted. A later one lacks a
-command the log lets stand there, or has applied one the log moved or
-dropped, so the engine diverges again. Where neither works on any
-engine, only deleting every pod of the set is left, which starts it on
-the default state.
+Where this hits every engine, the output pauses until that naming and then
+goes on with the commands the log holds. The replay adds to the pause: it
+encodes the state once for each tick with commands since the snapshot, so
+it grows with the state and with the log, which can hold more than 4096
+entries while a snapshot is put off. A command that an engine had applied
+and the log dropped is undone, and one it lacked takes effect: the content
+can change at once there. Signal state that ran on the other commands is
+kept, and counts as one that may differ ([joins](joins.md#shadow)).
+
+A snapshot taken between a command's apply point and its decision already
+holds the wrong state, and no log above it corrects that. So a voter puts
+its own snapshot off while a decision contradicted its state or it holds a
+command back, until the log used up its share of the store bound. An
+engine that applied the command in time does not know that a decision will
+drop it, and can still take such a snapshot. It then stays diverged
+(`replica.recomputed` with `recomputed` false) until it takes a peer's
+state. Only a set whose engines are all in that case stays dark. Each logs
+`replica.diverged` with a null `unit`, and `MfdkReplicaDiverged` fires.
+Then only deleting every pod of the set is left, which starts it on the
+default state.
 
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.

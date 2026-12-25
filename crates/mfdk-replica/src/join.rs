@@ -32,6 +32,7 @@
 //! so at the hand-off only the signal state moves.
 
 use std::io;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use openraft::EntryPayload;
@@ -510,6 +511,10 @@ impl Replay {
         if self.hold.deferred() {
             return Err(Failed::SnapshotDue);
         }
+        self.apply_through(store, through)
+    }
+
+    fn apply_through(&mut self, store: &Store, through: u64) -> Result<(), Failed> {
         while self.applied < through {
             let next = self.applied + 1;
             let entry = store.entry(next).ok_or(Failed::MissingEntry(next))?;
@@ -600,6 +605,39 @@ impl Replay {
     /// The last entry applied to the copy.
     pub fn applied(&self) -> u64 {
         self.applied
+    }
+}
+
+/// Computes the timeline of `live`, which a decision contradicted, again
+/// from `store`: its snapshot, then its log up to the entry `live` applied
+/// last, where each decision comes before the reducer takes what it
+/// decides. False, `live` left as it is, when it is contradicted no
+/// longer, or the store leads to no sound one: its snapshot was taken past
+/// the apply point of a command decided after it, or its log no longer
+/// reaches back to it. `live` is locked for the swap alone, not for the
+/// replay. A snapshot put off while `live` is contradicted stays due
+/// ([`crate::state::State::sound`]) and ends no replay here.
+pub fn recompute(store: &Store, live: &Mutex<Commands>) -> Result<bool, Error> {
+    let lock = || live.lock().unwrap_or_else(|e| e.into_inner());
+    let empty = lock().emptied();
+    let Some(mut replay) = Replay::seed(store, empty)? else {
+        return Ok(false);
+    };
+    loop {
+        let applied = lock().applied();
+        match replay.apply_through(store, applied) {
+            Ok(()) => {}
+            Err(Failed::Exit(e)) => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        let mut live = lock();
+        if !live.diverged() {
+            return Ok(false);
+        }
+        if live.applied() == replay.applied {
+            live.retake(replay.commands);
+            return Ok(true);
+        }
     }
 }
 
@@ -697,6 +735,135 @@ mod tests {
         assert!(c.diverged());
         let (_d, s) = store(vec![], Some((&c, 3)));
         assert!(Replay::seed(&s, known()).unwrap().is_none());
+    }
+
+    // Command 1 applied, command 2 was held back; the leader voids 1 and
+    // lets 2 stand, so the timeline is contradicted twice. Computed again
+    // it applies 2 alone, still holds back 3, which no decision came for,
+    // and says of 1 what the log says. A snapshot from before the commands
+    // leads there too; one taken once 1 applied leads nowhere, and the
+    // timeline stays as it was.
+    #[test]
+    fn a_contradicted_timeline_comes_again_from_the_store() {
+        let entries = || {
+            let one = |id| body(Body::Commands(vec![command(id, None, S)]));
+            let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
+            vec![
+                normal(1, body(enable)),
+                normal(2, one(1)),
+                normal(3, one(2)),
+                normal(4, decide(2, vec![Verdict::Void(Void::Late)])),
+                normal(5, decide(3, vec![Verdict::Stands])),
+                normal(6, one(3)),
+                normal(7, body(Body::Commands(vec![command(4, None, 2 * S)]))),
+            ]
+        };
+        let reduce = |due: &[(Slot, Envelope)]| ids(due);
+        let apply = |c: &mut Commands, e: &Entry<TypeConfig>| {
+            let EntryPayload::Normal(b) = &e.payload else {
+                unreachable!()
+            };
+            c.apply(e.log_id, Some(b)).unwrap();
+        };
+        for (snapshot, sound) in [(None, true), (Some(1), true), (Some(3), false)] {
+            let mut live = known();
+            let mut seed = None;
+            for e in entries() {
+                let index = e.log_id.index;
+                if index == 4 {
+                    live.advance(2 * S, |i| i == 3, reduce);
+                    live.processed(2 * S);
+                }
+                apply(&mut live, &e);
+                if snapshot == Some(index) {
+                    let mut c = known();
+                    entries()[..index as usize]
+                        .iter()
+                        .for_each(|e| apply(&mut c, e));
+                    if index == 3 {
+                        c.advance(2 * S, |i| i == 3, reduce);
+                    }
+                    seed = Some((c, index));
+                }
+            }
+            assert!(live.diverged());
+            let (_dir, store) = store(entries(), seed.as_ref().map(|(c, i)| (c, *i)));
+            let before = (live.resets(), live.applied());
+            let live = Mutex::new(live);
+            assert_eq!(recompute(&store, &live).unwrap(), sound, "{snapshot:?}");
+            assert!(!recompute(&store, &live).unwrap(), "once");
+            let mut live = live.into_inner().unwrap();
+            assert_eq!(live.diverged(), !sound);
+            if !sound {
+                assert_eq!(live.product(), (2 * S, &[1][..]));
+                assert_eq!((live.resets(), live.applied()), before);
+                continue;
+            }
+            assert_eq!((live.resets(), live.applied()), (before.0 + 1, before.1));
+            let outcomes = live.take_outcomes().len();
+            assert_eq!((outcomes, live.take_settled().len()), (4, 1), "kept once");
+            live.keep_changes();
+            live.advance(S, |i| i == 6, reduce);
+            live.advance(2 * S, |i| i == 6, reduce);
+            assert_eq!(live.take_changes().len(), 1, "of a state passed again");
+            assert_eq!(live.product(), (2 * S, &[4][..]));
+            assert!(live.observed().held_back.contains_key(&6));
+            assert_eq!(live.unprocessed(), Some(6), "a processed tick is kept");
+            let fate = |id| live.record_of(CommandId([id; 16])).unwrap().fate;
+            assert!(matches!(fate(1), Some(crate::timeline::Fate::Refused(_))));
+            assert_eq!(fate(2), Some(crate::timeline::Fate::Applied));
+        }
+    }
+
+    // The log goes on while the timeline is computed again: entries reach
+    // the store and the live timeline, and the snapshot put off since the
+    // decision is due. The replay takes them all.
+    #[test]
+    fn a_timeline_is_computed_again_while_the_log_goes_on() {
+        let one = |id, at| body(Body::Commands(vec![command(id, None, at)]));
+        let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
+        let void = decide(2, vec![Verdict::Void(Void::Late)]);
+        let mut entries = vec![normal(1, body(enable)), normal(2, one(1, S))];
+        entries.push(normal(3, void));
+        entries.extend((4..4_000).map(|i| normal(i, vec![])));
+        for e in &mut entries[3..] {
+            e.payload = EntryPayload::Blank;
+        }
+        let apply = |c: &mut Commands, e: &Entry<TypeConfig>| {
+            let bytes = match &e.payload {
+                EntryPayload::Normal(b) => Some(&b[..]),
+                _ => None,
+            };
+            c.apply(e.log_id, bytes).unwrap();
+        };
+        let mut live = known();
+        apply(&mut live, &entries[0]);
+        apply(&mut live, &entries[1]);
+        live.advance(S, |_| false, ids);
+        entries[2..].iter().for_each(|e| apply(&mut live, e));
+        assert!(live.diverged());
+        let (_dir, store) = store(entries, None);
+        store.snapshot_every(1);
+        let live = Mutex::new(live);
+        let _core = store.hold_purges();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 4_000..4_200 {
+                    let e = normal(i, one((i - 4_000) as u8 + 2, 2 * S));
+                    store.keep(vec![e.clone()]).unwrap();
+                    apply(&mut live.lock().unwrap(), &e);
+                }
+            });
+            while store.entry(4_001).is_none() {
+                std::thread::yield_now();
+            }
+            assert!(recompute(&store, &live).unwrap());
+        });
+        let mut live = live.into_inner().unwrap();
+        assert_eq!(live.applied(), 4_199);
+        live.advance(2 * S, |_| false, ids);
+        let all: Vec<u8> = (0..200).map(|i| i + 2).collect();
+        assert_eq!(live.product().1, all, "every command but the voided one");
     }
 
     // The copy takes commands in apply order, not log order, and follows

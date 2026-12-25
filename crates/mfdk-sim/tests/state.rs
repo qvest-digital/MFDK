@@ -1,7 +1,9 @@
-//! A function that keeps state from its input, under the rule in force:
-//! what the simulation reports of a read that failed on one engine.
+//! A function that keeps state from its input: what a read that failed, a
+//! lost link and an engine that stops or hangs do to its output. A case
+//! declares that state only where it says so ([`declared`]); without, the
+//! engines take the function for a stateless one.
 
-use mfdk_sim::{Case, Cut, Input, MS, Rng, run};
+use mfdk_sim::{Case, Class3, Cut, Input, MS, Outcome, Part, Rng, Stall, run};
 use mfdk_time::Rate;
 
 /// Three engines at 50 fps, or at 1 ms audio of `block` samples, any two
@@ -102,18 +104,27 @@ fn a_leader_lost_with_an_open_entry_leaves_a_1_ms_output_running() {
     }
 }
 
-// The rule in force: one engine whose read failed withholds that tick,
-// then commits the next through on digest 0, from another state.
+// One engine misses a read. Declared, its state is in doubt from that tick
+// on: it commits nothing beside the others until it is shown equal again, and
+// then every tick. Declared stateless though it keeps state, it withholds
+// that tick alone and commits the next from another state: two contents.
 #[test]
-fn a_read_failed_on_one_engine_splits_under_the_rule_in_force() {
+fn a_read_failed_on_one_engine_splits_only_a_function_wrongly_declared_stateless() {
     for (block, tau) in OUTPUTS {
         let tick = 800 / tau;
-        let case = stateful(1, block, &[(1, tick)]);
-        assert_eq!(case.timing.d, 10 * MS);
-        let o = run(&case);
+        let mut case = stateful(1, block, &[(1, tick)]);
+        case.run_ms = 4_500;
+        let wrong = run(&case);
+        let o = run(&declared(case));
+        assert!(o.conflicts.is_empty(), "{block:?}: {:?}", o.conflicts);
         assert!(!o.committers[&tick].contains(&1), "{block:?}");
-        let first = o.conflicts.iter().map(|c| c.0).min();
-        assert_eq!(first, Some(tick + 1), "{block:?}: {:?}", o.apart);
+        for t in 4_000 / tau..4_400 / tau {
+            assert_eq!(o.committers[&t].len(), 3, "{block:?}, tick {t}");
+        }
+
+        assert!(!wrong.committers[&tick].contains(&1), "{block:?}");
+        let first = wrong.conflicts.iter().map(|c| c.0).min();
+        assert_eq!(first, Some(tick + 1), "{block:?}: {:?}", wrong.apart);
     }
 }
 
@@ -156,6 +167,166 @@ fn an_engine_cut_off_as_it_commits_is_never_counted_silent() {
             // witness's word where one engine is left.
             let what = format!("{voters} voters, witness {witness}, {block:?}");
             assert!(clean > 0 && silent > 0, "{what}: {clean}, {silent}");
+        }
+    }
+}
+
+/// The function declares its state, so an engine in doubt keeps to its rank.
+fn declared(mut case: Case) -> Case {
+    case.resync_ms = Some(300);
+    case.class3 = Some(Class3 {
+        core: true,
+        prepared: 30 * MS,
+        speed: (3, 1),
+        history: 1_000 * MS,
+        snapshots: None,
+    });
+    case
+}
+
+/// How long the output may be silent, in ms: until a naming. An engine whose
+/// memory every engine it hears holds in doubt with it resets that first, and
+/// only a naming newer than the reset puts it on air: the leader stamps that
+/// one once the first is known lost, 1 s on.
+fn silence(o: &Outcome) -> u64 {
+    if o.resets.is_empty() { 500 } else { 1_500 }
+}
+
+// Two engines and a witness: the link between the engines is lost for good,
+// then a read fails on the leader, and in some runs one on the other engine
+// later. While that one commits, which the leader hears from the witness
+// alone, the leader stays out and names nobody. Once both withdrew, a naming
+// brings one back, none from before being in flight.
+#[test]
+fn two_engines_that_lost_their_link_commit_one_content_and_go_on() {
+    for seed in 0..8 {
+        for (block, tau) in OUTPUTS {
+            for second in [None, Some(840), Some(1_500)] {
+                let missed = [Some(800), second].into_iter().enumerate();
+                let missed: Vec<_> = missed.filter_map(|(v, at)| Some((v, at? / tau))).collect();
+                let mut case = declared(stateful(seed, block, &missed));
+                case.witness = true;
+                case.run_ms = 3_000;
+                case.cuts = [(0, 1), (1, 0)]
+                    .map(|(from, to)| Cut {
+                        from,
+                        to,
+                        at_ms: 700,
+                        len: 10_000 * MS,
+                    })
+                    .to_vec();
+                let o = run(&case);
+                let what = format!("seed {seed}, {block:?}, second {second:?}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+                assert!(o.gap_ms < silence(&o), "{what}: silent for {} ms", o.gap_ms);
+            }
+        }
+    }
+}
+
+// The same cut, and the engine on air stops processing while its reports go
+// on. The leader does not wait for it, and commits again itself.
+#[test]
+fn an_engine_that_hangs_behind_a_lost_link_does_not_keep_the_other_out() {
+    for seed in 0..8 {
+        for (block, tau) in OUTPUTS {
+            let mut case = declared(stateful(seed, block, &[(0, 800 / tau)]));
+            case.witness = true;
+            case.run_ms = 3_000;
+            case.cuts = [(0, 1), (1, 0)]
+                .map(|(from, to)| Cut {
+                    from,
+                    to,
+                    at_ms: 700,
+                    len: 10_000 * MS,
+                })
+                .to_vec();
+            case.stalls = vec![Stall {
+                voter: 1,
+                part: Part::Read,
+                at_ms: 1_200,
+                len: 10_000 * MS,
+            }];
+            let o = run(&case);
+            let what = format!("seed {seed}, {block:?}");
+            assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+            assert!(o.gap_ms < silence(&o), "{what}: silent for {} ms", o.gap_ms);
+        }
+    }
+}
+
+// An engine stops processing while its reports go on, and the only one that
+// writes, or that could next, decides a tick late. The one that hangs gives
+// no evidence and commits nothing: it is not waited for, nor named, whether
+// it leads or not.
+#[test]
+fn an_engine_that_hangs_heard_directly_does_not_keep_the_other_out() {
+    for tau in [1, 5, 10, 20, 40] {
+        for (witness, state, hung) in (0..8).map(|i| (i & 1 == 0, i & 2 == 0, i >> 2)) {
+            for seed in 0..2 {
+                let block = (tau < 20).then_some(48 * tau);
+                let mut case = stateful(seed, block, &[]);
+                if state {
+                    case = declared(case);
+                }
+                case.rate = Rate::new(1_000 / tau as i64, 1).unwrap();
+                case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+                case.witness = witness;
+                if !witness {
+                    case.input.as_mut().unwrap().crashes = vec![(2, 300)];
+                }
+                case.run_ms = 5_000;
+                let stall = |voter, part, at_ms, len| Stall {
+                    voter,
+                    part,
+                    at_ms,
+                    len: len * MS,
+                };
+                case.stalls = vec![
+                    stall(hung, Part::Read, 1_000, 10_000),
+                    stall(1 - hung, Part::Decide, 1_200, 12 + tau),
+                ];
+                let o = run(&case);
+                let what = format!("{tau} ms, witness {witness}, state {state}, {hung}, {seed}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+                assert!(o.gap_ms < 300, "{what}: silent for {} ms", o.gap_ms);
+            }
+        }
+    }
+}
+
+// Of three engines one hangs, or replays its log, and the other two decide
+// one tick late each. Both withdraw, and their ticks before a naming give way
+// on both: the one named first waits for word of every tick it withheld.
+#[test]
+fn two_engines_withdrawn_beside_one_that_tells_nothing_come_back() {
+    for (part, tau, most) in [
+        (Part::Read, 1, 1_500),
+        (Part::Read, 5, 1_500),
+        (Part::Replay, 1, 3_000),
+        (Part::Replay, 5, 3_000),
+        (Part::Replay, 10, 3_000),
+    ] {
+        for seed in 0..4 {
+            let mut case = declared(stateful(seed, Some(48 * tau), &[]));
+            case.rate = Rate::new(1_000 / tau as i64, 1).unwrap();
+            case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+            case.run_ms = 6_000;
+            let stall = |voter, part, at_ms, len| Stall {
+                voter,
+                part,
+                at_ms,
+                len: len * MS,
+            };
+            case.stalls = vec![
+                stall(1, part, 1_000, 10_000),
+                stall(0, Part::Decide, 1_200, 12 + tau),
+                stall(2, Part::Decide, 1_200, 12 + tau),
+            ];
+            let o = run(&case);
+            let what = format!("{part:?}, {tau} ms, seed {seed}");
+            assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+            assert!(o.gap_ms < most, "{what}: silent for {} ms", o.gap_ms);
         }
     }
 }

@@ -15,7 +15,9 @@ use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, REORDER, RETAKE, commands, commit, defaults, derives,
     enable, entry, timeline,
 };
-use common::{MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed, start_set};
+use common::{
+    MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed, start_set, with_witness,
+};
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
 use mfdk_describe::tick::Outcome;
@@ -24,7 +26,7 @@ use mfdk_replica::admission::Admitted;
 use mfdk_replica::baseline::Splice;
 use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::Stage;
-use mfdk_replica::entry::{Body, CANCEL, CommandId, Entry, Verdict};
+use mfdk_replica::entry::{Body, CANCEL, CommandId, Entry, Verdict, Void};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::join::Failed;
 use mfdk_replica::leader::Passes;
@@ -32,7 +34,7 @@ use mfdk_replica::report::Role;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
 use mfdk_replica::store::Change;
-use mfdk_replica::timeline::{Commands, Reduced};
+use mfdk_replica::timeline::{Commands, Reduced, Slot};
 use mfdk_rt::host::Class3;
 use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
@@ -742,9 +744,8 @@ fn reading<'s>(
 ) -> Taker<u64> {
     let (feeder, taker) = feed();
     let at = (1 << 20, Domain::new("tick"), rate(), 1);
-    // A set just formed: its timeline holds no state yet.
     let mut r = Reducer::<Counter>::new(
-        &timeline(),
+        &replica.commands.timeline().lock().unwrap(),
         &CONFIG,
         at,
         &Harness,
@@ -1324,9 +1325,262 @@ fn an_engine_that_retries_past_its_own_fault_commits_no_tick_its_peers_commit() 
     let (committed, _) = decide_from(&mut lanes, k, t(k), [0; 3], [9; 3]);
     let peers: Vec<bool> = (0..3).map(|e| e != faulted).collect();
     assert_eq!(committed, peers);
+}
+
+fn leader(replicas: &[Replica]) -> &Replica {
+    let leads = |r: &&Replica| r.raft.metrics().borrow().current_leader == Some(r.id);
+    replicas.iter().find(leads).unwrap()
+}
+
+/// The slot of a command every engine of `replicas` applied in time: from
+/// then on the params are 9, and 5 from another one before.
+fn applied(replicas: &[Replica]) -> Slot {
+    let (runtime, leader) = (current_thread(), leader(replicas));
+    let term = leader.raft.metrics().borrow().current_term;
+    let now = tai_now();
+    let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard());
+    let two = [
+        (Cmd::Set { to: 5 }, t(apply - 1)),
+        (Cmd::Set { to: 9 }, t(apply)),
+    ];
+    write(&runtime, leader, &enable());
+    let index = write(&runtime, leader, &commands(now, term, &two));
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let first = Harness.first_index_from(rate(), now);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        for (e, rx) in takers.iter_mut().enumerate() {
+            wait("the engine applied the command", || match rx.take(apply) {
+                Take::Params(p) => {
+                    assert_eq!(*p, 9, "engine {e}");
+                    true
+                }
+                _ => false,
+            });
+        }
+    });
+    wait("the apply point passed", || tai_now() > t(apply));
+    (t(apply), index, 1)
+}
+
+/// Voids the command in `slot`, as one that missed its deadline on an
+/// engine that counts no more, and so contradicts every engine that
+/// applied it. The index of the decision.
+fn void(replicas: &[Replica], slot: Slot) -> u64 {
+    let decide = Body::Decide {
+        index: slot.1,
+        verdicts: vec![Verdict::Stands, Verdict::Void(Void::Late)],
+    };
+    let decided = write(
+        &current_thread(),
+        leader(replicas),
+        &entry(tai_now(), decide),
+    );
+    replicas.iter().for_each(contradicted);
+    decided
+}
+
+fn contradicted(r: &Replica) {
+    wait("the decision contradicts the engine", || {
+        r.commands.timeline().lock().unwrap().diverged()
+    });
+}
+
+/// Runs `replicas` with a leader until every engine but `out` commits a
+/// tick, each with the params `params`.
+fn back_on_air(replicas: &[Replica], out: Option<usize>, params: u64) {
+    let mut lanes = fences(replicas);
+    let splices = [Splice::new(0, rate(), 1, false)];
+    let lead_min = 100 * mfdk_replica::observe::COMMIT_NS + TIMING.guard();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let first = Harness.first_index_from(rate(), tai_now());
+        let mut takers = Vec::new();
+        for r in replicas {
+            let (splices, stop) = (&splices, &stop);
+            takers.push(start(s, r, first, stop));
+            s.spawn(move || {
+                let leading: (_, _, &[u16], Passes<'_>) = (rate(), lead_min, &[], &|_, _, _| true);
+                r.lead(&schedule(), splices, leading, stop)
+            });
+        }
+        let deadline = Instant::now() + STUCK;
+        loop {
+            assert!(Instant::now() < deadline, "the set stays off air");
+            let k = Harness.first_index_from(rate(), tai_now() + 20 * MS);
+            let mut hashes = [u64::MAX; 3];
+            for (hash, rx) in hashes.iter_mut().zip(&mut takers) {
+                while tai_now() < t(k + 1) {
+                    match rx.take(k) {
+                        Take::Params(p) => {
+                            *hash = *p;
+                            break;
+                        }
+                        Take::Halted => break,
+                        Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            }
+            // A lane withholds a tick without params and asks nobody.
+            let without = |e: usize| hashes[e] == u64::MAX && Some(e) != out;
+            if (0..replicas.len()).any(without) {
+                continue;
+            }
+            let digests = hashes.map(|h| u64::from(h == u64::MAX));
+            let (committed, _) = decide_from(&mut lanes, k, t(k), digests, hashes);
+            for (e, _) in committed.iter().enumerate().filter(|(_, c)| **c) {
+                assert_eq!(hashes[e], params, "engine {e} commits tick {k}");
+                assert_ne!(Some(e), out, "tick {k}");
+            }
+            let back = |(e, c): (usize, &bool)| *c || Some(e) == out;
+            if committed.iter().enumerate().all(back) {
+                break;
+            }
+        }
+    });
+    for (e, r) in replicas.iter().enumerate() {
+        let diverged = r.commands.timeline().lock().unwrap().diverged();
+        assert_eq!(diverged, Some(e) == out, "engine {e}");
+    }
+}
+
+fn stop_all(replicas: Vec<Replica>) {
     for r in replicas {
         r.stop();
     }
+}
+
+/// Has `r` build a snapshot of its state.
+fn snapshot(r: &Replica) {
+    let applied = r.raft.metrics().borrow().last_applied;
+    current_thread()
+        .block_on(r.raft.trigger().snapshot())
+        .unwrap();
+    wait("the snapshot is built", || {
+        r.raft.metrics().borrow().snapshot >= applied
+    });
+}
+
+// A decision contradicts what every engine applied, so none has a state to
+// give. Each computes its timeline again from its store and the set commits
+// on without the voided command: from the log alone, and above a snapshot.
+// A tick it read before counts as outdated, so none commits late.
+#[test]
+fn a_set_contradicted_on_every_engine_comes_back_from_its_own_stores() {
+    for snapshots in [false, true] {
+        let (_set, replicas, ..) = set();
+        if snapshots {
+            replicas.iter().for_each(snapshot);
+        }
+        let slot = applied(&replicas);
+        void(&replicas, slot);
+        back_on_air(&replicas, None, 5);
+        for r in &replicas {
+            let outdated = r.exchange.with(|c, _| c.outdated(slot.0));
+            assert!(outdated, "a tick read with the voided command");
+        }
+        stop_all(replicas);
+    }
+}
+
+// One engine took its snapshot between the command and its decision. Its
+// store leads to no sound state, so it writes nothing, while the others
+// come back.
+#[test]
+fn an_engine_with_a_snapshot_of_the_voided_command_stays_out() {
+    let (_set, replicas, leader, _) = set();
+    let out = (leader + 1) % 3;
+    let slot = applied(&replicas);
+    snapshot(&replicas[out]);
+    void(&replicas, slot);
+    back_on_air(&replicas, Some(out), 5);
+    stop_all(replicas);
+}
+
+// The timeline of one engine alone is contradicted. The others commit, so it
+// keeps its timeline and its divergence until it takes the state of one.
+#[test]
+fn an_engine_beside_a_donor_does_not_recompute() {
+    let (_set, replicas, leads, _) = set();
+    all_commit(&mut fences(&replicas), 0);
+    let out = &replicas[(leads + 1) % 3];
+    let slot = applied(&replicas);
+    let decide = Body::Decide {
+        index: slot.1,
+        verdicts: vec![Verdict::Stands, Verdict::Void(Void::Late)],
+    };
+    let last = out.raft.metrics().borrow().last_applied.unwrap();
+    let mut timeline = out.commands.timeline().lock().unwrap();
+    let decide = entry(tai_now(), decide).encode().unwrap();
+    timeline.apply(last, Some(&decide)).unwrap();
+    assert!(timeline.diverged());
+    drop(timeline);
+    back_on_air(&replicas, Some((leads + 1) % 3), 9);
+    stop_all(replicas);
+}
+
+// A command faulted on one engine alone, and the leader lets it stand before
+// any engine commits. Computed again, it would fault here again with its
+// verdict already in the log: the engine would halt for good, no longer
+// diverged, and so never ask for another's state.
+#[test]
+fn an_engine_a_command_faulted_on_alone_does_not_recompute() {
+    let (_set, replicas, leads, _) = set();
+    let out = (leads + 1) % 3;
+    let slot = applied(&replicas);
+    let timeline = replicas[out].commands.timeline();
+    timeline.lock().unwrap().halt(Stage::Derive, slot.0, None);
+    let stands = Body::FaultVerdict { slot, void: None };
+    write(
+        &current_thread(),
+        leader(&replicas),
+        &entry(tai_now(), stands),
+    );
+    contradicted(&replicas[out]);
+    back_on_air(&replicas, Some(out), 9);
+    stop_all(replicas);
+}
+
+// The leader is lost right after its decision hit every engine: the two
+// that stay elect one and come back.
+#[test]
+fn a_contradicted_set_that_loses_its_leader_comes_back() {
+    let (_set, mut replicas, leader, _) = set();
+    void(&replicas, applied(&replicas));
+    replicas.remove(leader).stop();
+    back_on_air(&replicas, None, 5);
+    stop_all(replicas);
+}
+
+// An engine restarts on its store between the decision and the first tick
+// of the others: its start and their timelines computed again lead to one
+// state.
+#[test]
+fn an_engine_restarted_on_its_store_agrees_with_those_that_recomputed() {
+    let (set, mut replicas, leader, _) = set();
+    let decided = void(&replicas, applied(&replicas));
+    let slot = (leader + 1) % 3;
+    replicas.remove(slot).stop();
+    replicas.insert(slot, again(&set, slot as u32));
+    wait("it applied its log", || {
+        let applied = replicas[slot].raft.metrics().borrow().last_applied;
+        applied.is_some_and(|a| a.index >= decided)
+    });
+    back_on_air(&replicas, None, 5);
+    stop_all(replicas);
+}
+
+// Two engines and a witness, which holds no state to take either.
+#[test]
+fn two_contradicted_engines_and_a_witness_come_back() {
+    let set = Set::new(2, true);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (replicas, _witness) = with_witness(&set, &runtime);
+    void(&replicas, applied(&replicas));
+    back_on_air(&replicas, None, 5);
+    stop_all(replicas);
 }
 
 /// What a reducer made of a log: each tick's params, `None` for a tick

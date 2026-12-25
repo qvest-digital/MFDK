@@ -656,6 +656,13 @@ impl Store {
         self.lock().due()
     }
 
+    /// Whether the log above the last snapshot reached its share of the
+    /// store bound: past it no snapshot can be put off.
+    pub(crate) fn log_share_used(&self) -> bool {
+        let g = self.lock();
+        g.since.0 >= g.every
+    }
+
     /// Asks `raft` for a snapshot each time one comes due, until `raft`
     /// shuts down. openraft then purges the log below it, keeping
     /// [`RETAINED`] entries.

@@ -6,11 +6,12 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mfdk_replica::quorum::{CheckQuorum, check};
-use mfdk_replica::state::StateMachine;
+use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
 use mfdk_replica::{Member, NodeId, Raft, TypeConfig, config};
 use openraft::error::{
@@ -318,6 +319,64 @@ async fn a_snapshot_is_built_only_when_asked_for() {
             .metrics(|m| m.snapshot.is_some_and(|s| s.index > 200), "asked for")
             .await
             .unwrap();
+    }
+}
+
+/// A [`Log`] whose voter puts its snapshots off while the flag says so.
+struct Unsound(Log, Arc<AtomicBool>);
+
+impl State for Unsound {
+    fn apply(&mut self, id: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), mfdk_replica::Error> {
+        self.0.apply(id, body)
+    }
+    fn encode(&self) -> Vec<u8> {
+        self.0.encode()
+    }
+    fn decode(&mut self, bytes: &[u8]) -> Result<(), mfdk_replica::Error> {
+        self.0.decode(bytes)
+    }
+    fn sound(&self) -> bool {
+        !self.1.load(Ordering::Relaxed)
+    }
+}
+
+// openraft takes the held snapshot's meta, or an empty one, for no newer
+// snapshot: it goes on, purges nothing, and builds again when asked again.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_put_off_purges_nothing_and_can_be_asked_for_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path());
+    let unsound = Arc::new(AtomicBool::new(true));
+    let state = Unsound(Log::default(), unsound.clone());
+    let state = StateMachine::new(s.clone(), state).unwrap();
+    let net = Net(1, Router::default());
+    let raft = Raft::new(1, Arc::new(config()), net, s.clone(), state)
+        .await
+        .unwrap();
+    raft.initialize(BTreeSet::from([1])).await.unwrap();
+    raft.wait(WAIT)
+        .state(ServerState::Leader, "leads")
+        .await
+        .unwrap();
+    let mut held = None;
+    for put_off in [true, false, true, false] {
+        unsound.store(put_off, Ordering::Relaxed);
+        let mut last = 0;
+        for i in 0..50u32 {
+            let written = raft.client_write(i.to_le_bytes().to_vec()).await;
+            last = written.unwrap().log_id.index;
+        }
+        let purged = s.purged();
+        raft.trigger().snapshot().await.unwrap();
+        idle(Duration::from_secs(10)).await;
+        if put_off {
+            assert_eq!(s.purged(), purged);
+        } else {
+            held = Some(last);
+            assert!(s.purged() > purged);
+        }
+        assert_eq!(s.snapshot_index(), held, "put off: {put_off}");
+        assert_eq!(raft.metrics().borrow().snapshot.map(|l| l.index), held);
     }
 }
 

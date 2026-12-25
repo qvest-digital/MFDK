@@ -2741,7 +2741,7 @@ impl Contact {
     ///   the core through [`Contact::restore`], which sets none. A voter
     ///   that runs on needs none: the ticks withheld here withdraw it.
     pub fn installed(&mut self, last: LogId<NodeId>, now: u64) {
-        self.read_before_install = Some(self.read_by(now));
+        self.outdate(now);
         self.known.retain(|k| k.log_id.index > last.index);
         self.settled.retain(|k| k.log_id.index > last.index);
         self.unlisted_through = self.unlisted_through.max(Some(last));
@@ -2760,6 +2760,13 @@ impl Contact {
         let lowered = self.lowered.iter().map(|(keys, _)| keys.end.0);
         let read = lowered.chain(self.read);
         read.fold(now.saturating_add(guard), u64::max)
+    }
+
+    /// The timeline was replaced at `now`: every tick the reducer read
+    /// before, up to the apply guard past `now`, is withheld
+    /// ([`Contact::outdated`]).
+    pub fn outdate(&mut self, now: u64) {
+        self.read_before_install = Some(self.read_by(now));
     }
 
     /// The reducer reads the tick that starts at `start`: what it takes
@@ -4078,12 +4085,13 @@ impl Contact {
 
     /// Whether this voter, whose component carries state, leaves the naming
     /// in force at `t` that puts it first, as if learned late: at `now` it
-    /// hears an engine commit that processed up to `t`, less what the newest
-    /// report of one not silent can trail by. That one resumed after the
-    /// naming was stamped, or the leader does not hear it, and this voter's
-    /// state may differ from its. Where this voter's state is in doubt, one
-    /// that committed a tick this voter withheld, that long ago at most,
-    /// counts too: others resume on its units.
+    /// hears an engine commit, or a voter it hears relays that one does, that
+    /// processed up to `t`, less what the newest report of one not silent can
+    /// trail by. That one resumed after the naming was stamped, or the leader
+    /// does not hear it, and this voter's state may differ from its. Where
+    /// this voter's state is in doubt, one that committed a tick this voter
+    /// withheld, that long ago at most, counts too: others resume on its
+    /// units.
     pub fn leaves_naming(&mut self, t: u64, now: u64) -> bool {
         let trail = self.trail(t);
         let near = |end: Option<u64>| end.is_some_and(|e| e + trail >= t);
@@ -4095,9 +4103,10 @@ impl Contact {
             })
         };
         let leaves = !self.stateless
-            && (self.peers.iter())
+            && ((self.peers.iter())
                 .filter(|p| !self.silent(p.id, now))
-                .any(commits);
+                .any(commits)
+                || (self.relayed(now)).any(|(_, o)| self.committing(&o, now) && near(o.processed)));
         if leaves && let Some(o) = self.baselines.iter_mut().rev().find(|o| o.at <= t) {
             o.late = true;
         }
@@ -4107,12 +4116,14 @@ impl Contact {
     /// Whether an engine this voter hears processed up to `t`, less what its
     /// report can trail by, and has not told what it did with a tick this
     /// voter withheld. It can have committed that one by its rank, before
-    /// the naming in force applied or since.
+    /// the naming in force applied or since. One that replays its log at a
+    /// start commits none, and tells of none.
     pub fn withheld_untold(&self, t: u64, now: u64) -> bool {
         let trail = self.trail(t);
         let withheld = |s: &&Status| s.kind == Kind::Withheld && !s.settled;
         let hides = |s: &Status, r: &Report| {
             r.own.role == Role::Engine
+                && !r.own.replaying
                 && r.own.processed.is_some_and(|p| p + trail >= t)
                 && !s.told.contains(&r.from)
         };
@@ -4123,6 +4134,67 @@ impl Contact {
                     .filter_map(|p| p.last.as_ref())
                     .any(|r| hides(s, r))
             })
+    }
+
+    /// The engines this voter holds silent while one it hears, such as the
+    /// witness, relays their `own`.
+    fn relayed(&self, now: u64) -> impl Iterator<Item = (NodeId, Own)> + '_ {
+        (self.peers.iter())
+            .filter(move |p| self.silent(p.id, now))
+            .filter_map(move |p| Some((p.id, self.fresh(p.id, now)?)))
+            .filter(|(_, own)| own.role == Role::Engine)
+    }
+
+    /// Whether engine `voter` hangs at `now`: it reports on, or another voter
+    /// relays that it does, and processes no more. What it last processed lies
+    /// further behind the newest end an engine heard processed than that of one
+    /// at work can: a tick of `tick` ns, which it processes as one, its hold
+    /// and the age of its report, on a clock within 2g. Heard through another
+    /// voter alone, its word can be older still. In a roll that changes the
+    /// depth, one at work whose compute allowance is a tick longer than that
+    /// engine's can trail by more, at ticks above 32 ms. As for [`Contact::estimate`], an engine whose clock is unverified or
+    /// judged out sets no newest end, nor does one that replays its log, which
+    /// counts as processed up to now.
+    pub fn hangs(&self, voter: NodeId, tick: u64, now: u64) -> bool {
+        let sets = |id: NodeId, o: &Own| {
+            let verified = match id == self.me {
+                true => self.clock_verified(now),
+                false => o.clock_verified,
+            };
+            verified && !o.replaying && !self.clock_out.contains(&id)
+        };
+        let newest = (self.counted_own(now))
+            .filter(|(id, o)| sets(*id, o))
+            .filter_map(|(_, o)| o.processed)
+            .max();
+        let own = match voter == self.me {
+            true => Some(self.own),
+            false => self.fresh(voter, now),
+        };
+        let processed = own.and_then(|o| o.processed);
+        processed.is_some_and(|p| newest.is_some_and(|n| p + tick + self.trail(now) < n))
+    }
+
+    /// Whether an engine voter that is not silent gives no evidence: it is
+    /// heard through another voter alone, it decides no tick yet, as it
+    /// starts or replays its log, or none any more, as it hangs. A tick
+    /// lasts `tick` ns.
+    pub(crate) fn engine_untelling(&self, tick: u64, now: u64) -> bool {
+        let voters = self.peers.iter().map(|p| p.id).filter(|&v| self.member(v));
+        let mut owns = voters.filter_map(|v| Some((v, self.fresh(v, now)?)));
+        owns.any(|(v, o)| {
+            let undecided = o.replaying || o.processed.is_none() || self.hangs(v, tick, now);
+            o.role == Role::Engine && (undecided || self.silent(v, now))
+        })
+    }
+
+    /// Where the next rank order after `t` applies, for a voter that is
+    /// withdrawn, whichever engine it names first: that one resumes only once
+    /// it is told what every other did with each tick it withheld
+    /// ([`Contact::withheld_untold`]).
+    pub(crate) fn named_next(&self, t: u64) -> Option<u64> {
+        self.own.withdrawn?;
+        self.baselines.iter().map(|o| o.at).find(|&at| at > t)
     }
 
     /// When the rank order in force at `t` applied, if that was since this
@@ -4164,6 +4236,8 @@ impl Contact {
     /// them, this voter included, for [`crate::baseline::Naming::name`].
     /// A voter not heard yet is left out.
     pub fn candidates(&self, now: u64) -> Vec<crate::baseline::Candidate> {
+        let on_air_unheard =
+            |v: NodeId| (self.relayed(now)).any(|(id, o)| id == v && self.committing(&o, now));
         let mut seen = Ids::new();
         let mut out = Vec::new();
         for &v in self.config.sets.iter().flatten() {
@@ -4197,6 +4271,7 @@ impl Contact {
                 off_base: false,
                 committing: self.committing(&own, now),
                 on_air: self.on_air(v),
+                unheard: !self.stateless && on_air_unheard(v),
                 key: own.key,
                 versions: own.versions,
                 revision,

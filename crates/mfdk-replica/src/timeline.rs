@@ -188,6 +188,10 @@ pub struct Commands {
     processed: u64,
     /// The Voids for a fault of commands this replica had applied.
     reversals: u64,
+    /// The highest boundary processed before [`Commands::retake`]: the
+    /// commands applied again up to it keep no state from before them, and
+    /// of their changes the last alone.
+    retaken: u64,
     /// What becomes of the commands is counted here from this TAI instant
     /// on, so a log replayed after a restart counts nothing again: what an
     /// entry decides by the log's floor, a command by its apply point.
@@ -674,12 +678,46 @@ impl Commands {
             hold: None,
             processed: 0,
             reversals: 0,
+            retaken: 0,
             series: None,
             flight: None,
             resets: 0,
             applied: 0,
             installed: 0,
         }
+    }
+
+    /// An empty log of this one's build and config, to compute this
+    /// timeline again into: it keeps the records of the commands that
+    /// ended, which the snapshot and the log above it may not name.
+    pub(crate) fn emptied(&self) -> Commands {
+        let mut empty = Commands::new(self.known.clone(), self.config_hash, self.decls.clone());
+        empty.followed = self.followed.clone();
+        empty.keep = false;
+        empty.records = self.records.clone();
+        empty.records.retain(|_, r| r.name != IS12);
+        empty.record_order = self.record_order.clone();
+        empty.record_bytes = self.record_bytes;
+        empty
+    }
+
+    /// Takes over `copy`, this timeline computed again from this replica's
+    /// snapshot and its log through the same entry
+    /// ([`crate::join::recompute`]). The reducer loads the state there and
+    /// applies the commands since again, as after an install. Unlike an
+    /// install it settles nothing: an entry the contact core holds
+    /// unresolved stays held back until the leader decides it. What the
+    /// commands applied again become is counted no second time.
+    pub fn retake(&mut self, copy: Commands) {
+        let old = std::mem::replace(self, copy);
+        self.series = (old.series).map(|(series, since)| (series, since.max(old.through + 1)));
+        (self.applied, self.installed) = (old.applied, old.installed);
+        self.resets = old.resets + 1;
+        (self.outcomes, self.settled) = (old.outcomes, old.settled);
+        (self.keep, self.keeping) = (old.keep, old.keeping);
+        (self.processed, self.reversals) = (old.processed, old.reversals);
+        self.retaken = old.processed;
+        self.reload_records();
     }
 
     /// Counts what becomes of the commands from the TAI instant `since` on
@@ -911,6 +949,10 @@ impl Commands {
             let prior = if replaced { &before } else { &self.product };
             let span = (self.through, through);
             let changes = changes_of(&self.observed, span, prior, &self.product, &voided, moved);
+            // Of the changes a retake passes again, the last holds the state.
+            if through <= self.retaken && !changes.is_empty() {
+                self.changes.clear();
+            }
             self.changes.extend(changes);
         }
         if let Some((_, envelope)) = due.last() {
@@ -924,19 +966,21 @@ impl Commands {
                 .fault
                 .as_ref()
                 .is_some_and(|f| f.stage != Stage::Reduce && !f.awaited.is_empty());
-            self.kept.push(Kept {
-                through,
-                before: (!restores).then_some(Prior {
-                    through: self.through,
-                    product: before,
-                    last,
-                    applied_all,
-                    changed,
-                    activations,
-                }),
-                raised,
-                taken: due.clone(),
-            });
+            if through > self.retaken {
+                self.kept.push(Kept {
+                    through,
+                    before: (!restores).then_some(Prior {
+                        through: self.through,
+                        product: before,
+                        last,
+                        applied_all,
+                        changed,
+                        activations,
+                    }),
+                    raised,
+                    taken: due.clone(),
+                });
+            }
             if let Some((from, retry)) = &mut self.halt
                 && through > *from
             {
@@ -1968,6 +2012,12 @@ impl State for Commands {
         self.resets += 1;
         self.reload_records();
         Ok(())
+    }
+
+    /// Not while a decision contradicted the state, nor while it holds a
+    /// command back past its apply point, which the leader may let stand.
+    fn sound(&self) -> bool {
+        !self.diverged && self.observed.held_back.is_empty()
     }
 
     fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
@@ -3078,6 +3128,52 @@ pub(crate) mod tests {
         // The restamped one applies at 3 S, after a start in between.
         assert_eq!(counted(&page(S + 1)), [0.0, 0.0, 0.0, 0.0, 1.0, 2.0]);
         assert_eq!(counted(&page(3 * S + 1)), [0.0; 6]);
+    }
+
+    // Taking over a copy computed again from the snapshot and the log keeps
+    // the record of a command that ended below the snapshot, lists one that
+    // waits again as not ended, keeps the last install, and counts no
+    // command it applies again a second time. IS-12 records come from the
+    // log alone.
+    #[test]
+    fn a_timeline_taken_over_keeps_its_records_and_counts_nothing_again() {
+        let r = mfdk_obs::metrics::Registry::new();
+        let mut c = known();
+        c.install(&enabled().encode(), Some(at(1))).unwrap();
+        c.report_to(crate::series::Timeline::register(&r, &[]), S);
+        let one = |id, at| {
+            let (envelope, stamp) = command(id, None, at);
+            let late = Stamp {
+                late_by: 5,
+                ..stamp
+            };
+            body(Body::Commands(vec![(envelope, late)]))
+        };
+        let (mut is12, stamp) = command(9, None, S);
+        is12.name = IS12.into();
+        c.remember(1, &is12, &stamp);
+        c.settle((is12.id, Settled::Applied));
+        c.apply(at(2), Some(&one(1, S))).unwrap();
+        c.advance(S, |_| false, |_| vec![]);
+        let snapshot = c.encode();
+        c.apply(at(3), Some(&one(2, 2 * S))).unwrap();
+        c.advance(2 * S, |_| false, |_| vec![]);
+        let mut copy = c.emptied();
+        copy.decode(&snapshot).unwrap();
+        copy.apply(at(3), Some(&one(2, 2 * S))).unwrap();
+        c.retake(copy);
+        let fate = |c: &Commands, id| c.record_of(CommandId([id; 16])).map(|r| r.fate);
+        assert_eq!(fate(&c, 1), Some(Some(Fate::Applied)));
+        assert_eq!(fate(&c, 2), Some(None));
+        assert_eq!(fate(&c, 9), None);
+        assert_eq!((c.record_order.len(), c.installed), (1, 1));
+        c.advance(2 * S, |_| false, |_| vec![]);
+        assert_eq!(fate(&c, 2), Some(Some(Fate::Applied)));
+        let page = r.render();
+        assert!(
+            page.contains("mfdk_command_late_seconds_count 2\n"),
+            "{page}"
+        );
     }
 
     // What the leader found of a unit counts once, for its output, and not

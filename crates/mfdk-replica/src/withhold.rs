@@ -15,6 +15,9 @@
 //! arrive ([`Contact::await_unit`]): a tick in shadow is decided at once.
 //! Ticks are decided in order, and while one waits the later ones that
 //! would be held are reported held already ([`hold_ahead`]).
+//! While an engine that is not silent gives no evidence, none of a
+//! withdrawn voter waits past the due time of the tick the next naming
+//! applies at.
 //!
 //! A digest covers what a tick read, not the state it ran on. A voter of a
 //! component that carries state, which withheld a tick with a digest, a
@@ -171,7 +174,8 @@ pub enum Branch {
     Through,
     /// Withheld on evidence.
     Evidence,
-    /// Withheld: no evidence by the hold end.
+    /// Withheld: no evidence by the hold end, or, withdrawn, by the due time
+    /// of the tick the next naming applies at.
     Expired,
     /// Withheld: committed but for its key or version.
     Mismatch,
@@ -413,6 +417,14 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if unit.is_some_and(|(_, r)| r == Resume::Diverged) {
         contact.diverge();
     }
+    // Ticks shorter than the hold wait behind each other. Once the tick the
+    // next naming applies at is due, the ones a withdrawn voter holds from
+    // before it give way: held to their own end, they would make that tick too
+    // late here, and leave the engine named first untold what became of them.
+    // Only beside an engine whose evidence cannot arrive.
+    let gives_way = (contact.named_next(t.start))
+        .is_some_and(|at| now >= at + (t.due - t.start) + c.k)
+        && contact.engine_untelling(t.end - t.start, now);
     let held = held.is_some();
     let (decision, branch) = if let Some(b) = cause(contact, c, now) {
         (Decision::Withheld, b)
@@ -442,7 +454,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
                 (Decision::Through(silence), Branch::Through)
             }
             Evidence::Withhold => (Decision::Withheld, Branch::Evidence),
-            Evidence::Wait if now >= hold_end => (Decision::Withheld, Branch::Expired),
+            Evidence::Wait if now >= hold_end || gives_way => (Decision::Withheld, Branch::Expired),
             Evidence::Wait => {
                 contact.set_status(t, Kind::Held, digest, rank, Ids::new(), until);
                 return None;
@@ -574,6 +586,144 @@ mod tests {
             clock_verified: true,
             unit: None,
             boundary: TICK.start,
+        }
+    }
+
+    // Ticks of 1 ms wait behind each other, each up to its hold end 18 ms
+    // past its due time. A naming that applies meanwhile resumes the voter
+    // at the tick it applies at. Beside an engine that starts or hangs, whose
+    // evidence cannot arrive, the ticks before it give way, so it commits in
+    // time.
+    // Beside one that decides its ticks each waits its hold.
+    #[test]
+    fn a_naming_resumes_a_voter_beside_an_engine_that_starts_or_hangs() {
+        const BAD: u64 = 40;
+        const NAMED: u64 = 70;
+        let tick = |index: u64| Computed {
+            tick: Tick {
+                output: 0,
+                index,
+                start: index * MS,
+                end: (index + 1) * MS,
+                due: (index + 11) * MS,
+            },
+            boundary: index * MS,
+            ..computed(if index == BAD { 7 } else { 0 })
+        };
+        type Tells = fn(&mut Contact, u64);
+        let cases: [(Tells, bool); 4] = [
+            (|c, _| c.set_processed(None, None), true),
+            (|c, now| c.replaying(now), true),
+            // It hangs.
+            (|c, _| c.set_processed(Some(0), None), true),
+            (|c, now| c.set_processed(Some(now), None), false),
+        ];
+        for (case, (tells, resumes)) in cases.into_iter().enumerate() {
+            let mut cs = mesh_of([Role::Engine, Role::Engine, Role::Witness]);
+            cs[0].set_stateless(true);
+            let mut next = 30;
+            for now in (0..120 * MS).step_by(MS as usize) {
+                if now.is_multiple_of(PERIOD) {
+                    cs[0].set_processed(Some(next * MS), None);
+                    tells(&mut cs[1], now);
+                    round(&mut cs, now, &[]);
+                }
+                if now == 45 * MS {
+                    let order = naming(&[1], 0, NAMED * MS, 7);
+                    cs[0].follow(crate::store::Change::Committed(&order), now);
+                }
+                while step(&mut cs[0], &tick(next), now).is_some() {
+                    next += 1;
+                }
+                for later in next + 1..next + 30 {
+                    hold_ahead(&mut cs[0], &tick(later), now);
+                }
+            }
+            assert_eq!(cs[0].withdrawn().is_none(), resumes, "case {case}");
+        }
+    }
+
+    // A withdrawn voter's held tick gives way once the tick the next naming
+    // applies at is due, its compute allowance included, and no earlier: 10 ms
+    // before its own hold end here, whichever engine the naming puts first. It
+    // waits for that end where the voter is not withdrawn, where the naming
+    // applies at this very tick, and where the evidence of the engines may
+    // still arrive: only a learner starts, or the third engine trails the
+    // second by no more than the tick of 1 ms and 48 ms that one at work can.
+    #[test]
+    fn a_held_tick_gives_way_only_to_the_naming_after_it() {
+        const NAMED: u64 = 70;
+        const K: u64 = 5;
+        let tick = |index: u64| Computed {
+            tick: Tick {
+                output: 0,
+                index,
+                start: index * MS,
+                end: (index + 1) * MS,
+                due: (index + 11) * MS,
+            },
+            boundary: index * MS,
+            k: K * MS,
+            ..computed(0)
+        };
+        enum Third {
+            Starts,
+            Learns,
+            Trails(u64),
+        }
+        use Third::{Learns, Starts, Trails};
+        for (held, first, withdrawn, third, gives_way) in [
+            (60, 1, true, Starts, true),
+            (60, 2, true, Starts, true),
+            (60, 2, false, Starts, false),
+            (NAMED, 1, true, Starts, false),
+            (60, 1, true, Learns, false),
+            (60, 1, true, Trails(49), false),
+            (60, 1, true, Trails(50), true),
+        ] {
+            let mut cs = mesh();
+            if matches!(third, Learns) {
+                let mut config = Config::default();
+                let set = Fixed::from_slice(&[1, 2]).unwrap();
+                config.sets.push(set).unwrap();
+                for c in &mut cs {
+                    c.set_config(config.clone(), &[3]);
+                }
+            }
+            cs[0].set_stateless(true);
+            let mut decided = None;
+            for now in (0..120 * MS).step_by(MS as usize) {
+                if now.is_multiple_of(PERIOD) {
+                    cs[1].set_processed(Some(now), None);
+                    if let Trails(by) = third {
+                        cs[2].set_processed(Some(now.saturating_sub(by * MS)), None);
+                    }
+                    round(&mut cs, now, &[]);
+                }
+                if now == 40 * MS {
+                    if withdrawn {
+                        cs[0].withdraw(40 * MS);
+                    }
+                    let order = naming(&[first], 0, NAMED * MS, 7);
+                    cs[0].follow(crate::store::Change::Committed(&order), now);
+                }
+                if now == (held + 11 + K) * MS {
+                    let digest = degraded(&cs[0], &tick(held), now);
+                    let until = hold_cap(&T, tick(held).tick.due, K * MS);
+                    cs[0].set_status(&tick(held).tick, Kind::Held, digest, 1, Ids::new(), until);
+                }
+                if now >= (held + 11 + K) * MS && decided.is_none() {
+                    decided = step(&mut cs[0], &tick(held), now).map(|d| (d, now / MS));
+                }
+            }
+            let end = held + 11 + K + (T.d + T.w) / MS;
+            let at = if gives_way { NAMED + 11 + K } else { end };
+            let trails = match third {
+                Trails(by) => by,
+                _ => 0,
+            };
+            let what = format!("{held} {first} {withdrawn} {trails}");
+            assert_eq!(decided, Some((Decision::Withheld, at)), "{what}");
         }
     }
 
@@ -2238,6 +2388,61 @@ mod tests {
         );
     }
 
+    // Ticks of 1 ms wait behind each other, each up to its hold end 18 ms
+    // past its due time. A naming that applies meanwhile resumes the voter
+    // at the tick it applies at: the ones before it, which nobody gives
+    // evidence for, are withheld by then, and it commits in time. So it is
+    // where engine 2 is heard through engine 3 alone; otherwise its evidence
+    // may still arrive, and each tick waits its hold.
+    #[test]
+    fn a_naming_resumes_a_voter_behind_a_queue_of_short_ticks() {
+        use crate::store::Change;
+        const BAD: u64 = 40;
+        const NAMED: u64 = 70;
+        let tick = |index: u64| Computed {
+            tick: Tick {
+                output: 0,
+                index,
+                start: index * MS,
+                end: (index + 1) * MS,
+                due: (index + 11) * MS,
+            },
+            boundary: index * MS,
+            ..computed(if index == BAD { 7 } else { 0 })
+        };
+        for cut in [&[(2, 1)][..], &[]] {
+            let mut cs = mesh_of([Role::Engine, Role::Engine, Role::Witness]);
+            cs[0].set_stateless(true);
+            let (mut next, mut withheld) = (30, vec![]);
+            for now in (0..120 * MS).step_by(MS as usize) {
+                if now.is_multiple_of(PERIOD) {
+                    cs[1].set_processed(Some(now), None);
+                    round(&mut cs, now, cut);
+                }
+                if now == 45 * MS {
+                    let order = naming(&[1], 0, NAMED * MS, 7);
+                    cs[0].follow(Change::Committed(&order), now);
+                }
+                while let Some(d) = step(&mut cs[0], &tick(next), now) {
+                    if d == Decision::Withheld {
+                        withheld.push(next);
+                    }
+                    next += 1;
+                }
+                for later in next + 1..next + 30 {
+                    hold_ahead(&mut cs[0], &tick(later), now);
+                }
+            }
+            let through = (BAD..NAMED).collect::<std::vec::Vec<_>>();
+            assert_eq!(
+                withheld == through,
+                !cut.is_empty(),
+                "{cut:?}: {withheld:?}"
+            );
+            assert_eq!(cs[0].withdrawn().is_none(), !cut.is_empty(), "{cut:?}");
+        }
+    }
+
     // An order committed in time and naming a withdrawn replica its
     // baseline resumes it where the order applies; one naming it second,
     // or learned past its deadline, resumes nothing.
@@ -2777,7 +2982,7 @@ mod tests {
     // unit before it applies. The engine named first then stays in shadow,
     // since it would commit another state beside that one: a peer that
     // withdrew, hangs or is silent, or a stateless component, holds it back
-    // from nothing.
+    // from nothing. One that only another voter hears counts as well.
     #[test]
     fn an_engine_named_first_stays_in_shadow_beside_a_peer_that_commits() {
         let at = 60 * MS;
@@ -2791,13 +2996,17 @@ mod tests {
         let first = TICK.due + PERIOD;
         // Short ticks wait for their decision, so a report trails them.
         let trailing = at - 2 * (T.silence() + T.g);
-        for (stateless, processed, withdrawn, heard, resumes) in [
-            (false, Some(at), None, tick.due, false),
-            (true, Some(at), None, tick.due, true),
-            (false, Some(trailing), None, tick.due, false),
-            (false, Some(trailing - 1), None, tick.due, true),
-            (false, Some(at), Some(at), tick.due, true),
-            (false, Some(at), None, first, true),
+        for (stateless, processed, withdrawn, heard, relayed, resumes) in [
+            (false, Some(at), None, tick.due, true, false),
+            (true, Some(at), None, tick.due, true, true),
+            (false, Some(trailing), None, tick.due, true, false),
+            (false, Some(trailing - 1), None, tick.due, true, true),
+            (false, Some(at), Some(at), tick.due, true, true),
+            (false, Some(at), None, first, false, true),
+            (false, Some(trailing), None, first, true, false),
+            (false, Some(trailing - 1), None, first, true, true),
+            (true, Some(at), None, first, true, true),
+            (false, Some(at), Some(at), first, true, true),
         ] {
             let mut cs = in_contact();
             cs[0].set_built(true, false);
@@ -2806,8 +3015,9 @@ mod tests {
                 cs[0].withdraw(w);
             }
             for now in (TICK.due..=tick.due).step_by(PERIOD as usize) {
-                let cut: &[_] = if now > heard { &[(1, 3)] } else { &[] };
-                round(&mut cs, now, cut);
+                let cut = [(1, 3), (1, 2)];
+                let cut = &cut[..1 + usize::from(!relayed)];
+                round(&mut cs, now, if now > heard { cut } else { &[] });
             }
             let c = &mut cs[2];
             c.set_stateless(stateless);
@@ -2822,7 +3032,7 @@ mod tests {
                 ..computed(0)
             };
             step(c, &computed, tick.due);
-            let case = format!("{stateless} {processed:?} {withdrawn:?} {heard}");
+            let case = format!("{stateless} {processed:?} {withdrawn:?} {heard} {relayed}");
             assert_eq!(!c.shadow(), resumes, "{case}");
             // Nor does it resume there once the peer stops.
             assert!(!c.named_from(at), "{case}");
