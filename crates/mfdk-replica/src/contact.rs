@@ -96,6 +96,11 @@ const DROPPED: u64 = 2_000_000_000;
 /// pauses for one no more often.
 pub(crate) const RESET_EVERY: u64 = 60_000_000_000;
 
+/// How long a voter without a memory hears of no engine that has one before it
+/// starts from the initial one, in ns ([`Contact::ask_first`]): longer than an
+/// engine that stands still for a moment, whose memory is the set's.
+const NO_DONOR: u64 = 1_000_000_000;
+
 /// How long past M and the reach of a fence point
 /// ([`Contact::fence_reach`]) an earlier configuration is kept once a later one
 /// committed, in ns: longer than a tick is held. A tick held longer still
@@ -562,6 +567,8 @@ pub struct Contact {
     memory_from: u64,
     /// When this voter asked for a reset last.
     reset_asked: Option<u64>,
+    /// Since when no engine heard of has a memory, this voter included.
+    no_donor: Option<u64>,
     /// The state itself is in doubt, not only unproven as one just taken
     /// from a donor is: with no output hashed, only another one ends that.
     lost: bool,
@@ -713,6 +720,7 @@ impl Contact {
             reset: None,
             memory_from: 0,
             reset_asked: None,
+            no_donor: None,
             lost: false,
             stateless: false,
             awaited: Fixed::new(),
@@ -1286,6 +1294,12 @@ impl Contact {
         if !built {
             self.joined = None;
         }
+    }
+
+    /// Whether this engine, its state not built, fills it from a copy of a
+    /// donor's it took: the set's memory, also once that donor is gone.
+    pub fn set_filling(&mut self, filling: bool) {
+        self.own.filling = filling;
     }
 
     pub(crate) fn stateless(&self) -> bool {
@@ -3395,6 +3409,23 @@ impl Contact {
         self.reset.is_some()
     }
 
+    /// Asks for the initial memory where this voter has none and, for
+    /// [`NO_DONOR`], heard of no engine that has or [fills](Self::set_filling)
+    /// one, while a majority hears this voter: the one that held the set's is
+    /// gone, and no other can hand it over. A `Restart` still to apply builds
+    /// the engines itself.
+    pub(crate) fn ask_first(&mut self, now: u64) {
+        let has = |(_, o): (NodeId, Own)| o.built || o.filling;
+        let none = self.restart.is_none_or(|start| now >= start)
+            && self.heard_after(now.saturating_sub(NO_DONOR))
+            && !self.counted_own(now).any(has)
+            && !self.relayed(now).any(has);
+        self.no_donor = none.then(|| self.no_donor.unwrap_or(now));
+        if self.reset.is_none() && self.no_donor.is_some_and(|at| now >= at + NO_DONOR) {
+            (self.reset, self.reset_asked, self.no_donor) = (Some(u64::MAX), Some(now), None);
+        }
+    }
+
     /// Places the reset asked for, if any, at the tick that starts at
     /// `start`, which the reducer reads and the tick thread has not begun:
     /// whether the caller swaps the initial memory in there. No unit begun
@@ -4447,14 +4478,16 @@ impl Contact {
     /// state as the set's ([`Contact::took_state`]), withdrawn from tick 0
     /// and a naming candidate again, so where every engine is diverged the
     /// set names a baseline again. An unbuilt one joins as it does, and one
-    /// that departs leaves. Whether it rebuilt.
+    /// whose `Departure` is in the log leaves. Whether it rebuilt.
     pub fn rebuild(&mut self, now: u64) -> bool {
         let rebuilds = self.diverged
             && self.own.built
             && !self.contradicted
-            && self.departing.is_none()
+            && self.departure().is_none()
             && !self.committing_donor(now);
         if rebuilds {
+            // The donor whose state it asked to leave for is gone.
+            (self.departing).take_if(|d| d.class == Some(Class::Resync));
             self.judge_bad_reads(now, true);
             let misread = self.misread_end;
             self.took_state();

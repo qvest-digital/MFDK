@@ -352,6 +352,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     contact.set_contradicted(c.diverged);
     if c.diverged {
         contact.diverge();
+        // As an engine without a memory does on every tick.
+        contact.ask_first(now);
     }
     let t = &c.tick;
     contact.note_reset(t.start, c.halted);

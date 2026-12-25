@@ -258,6 +258,24 @@ pub struct Input {
     pub crashes: Vec<(usize, u64)>,
 }
 
+/// From this true time, ms after the start, `voter` stops with no departure.
+/// Nothing happens where it does not run then.
+#[derive(Clone, Copy, Debug)]
+pub struct Stop {
+    pub voter: usize,
+    pub at_ms: u64,
+    pub back: Option<Back>,
+}
+
+/// How an engine that stopped comes back, this many ms later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// Its process starts again on the store it kept. The signal state is lost.
+    Store(u64),
+    /// A fresh engine takes its slot, in a roll of the revision that goes to.
+    Fresh(u64),
+}
+
 /// From this true time, ms after the start, every engine slot is replaced
 /// by a voter of compatibility key 2, as a StatefulSet does it: a slot at
 /// a time, the last one first, and one that is not ready before the rest.
@@ -383,6 +401,7 @@ pub struct Case {
     /// the runtime's decider does.
     pub look: u64,
     pub departs: Vec<Depart>,
+    pub stops: Vec<Stop>,
     /// The leader stamps departures with the gate open whatever it finds,
     /// as a leader without the gate would.
     pub no_gate: bool,
@@ -471,6 +490,7 @@ impl Case {
             class3: None,
             look: STEP,
             departs: vec![],
+            stops: vec![],
             no_gate: false,
             no_recompute: false,
             replace_ms: None,
@@ -747,6 +767,8 @@ struct Voter {
     states: BTreeMap<u64, u64>,
     join: Option<Join>,
     drain: Option<Drain>,
+    /// How often its process started again.
+    process: u64,
     /// It left: it sends, folds and decides nothing more.
     gone: bool,
     /// The revision its pod runs, which numbers the compatibility key it
@@ -760,6 +782,29 @@ struct Voter {
 }
 
 impl Voter {
+    /// The timeline its store leads to: its snapshot, if it holds one, and its
+    /// log above that.
+    fn replayed(&self) -> Commands {
+        let mut copy = commands();
+        let from = match &self.snapshot {
+            Some((index, bytes)) => {
+                copy.decode(bytes).unwrap();
+                index + 1
+            }
+            None => 0,
+        };
+        let applied = |e: &(&u64, &Entry)| *e.0 <= self.commands.applied();
+        for (_, e) in self.log.range(from..).take_while(applied) {
+            let raw = e.raw();
+            let body = match &raw.payload {
+                EntryPayload::Normal(body) => Some(&body[..]),
+                _ => None,
+            };
+            copy.apply(e.log_id, body).unwrap();
+        }
+        copy
+    }
+
     fn local(&self, t: u64) -> u64 {
         t.checked_add_signed(self.offset).unwrap()
     }
@@ -850,6 +895,8 @@ struct Sim<'a> {
     /// Voters that left, each with the true time its replacement joins and
     /// the revision that runs, `None` for the one the set moves to.
     replacing: Vec<(u64, usize, Option<u8>)>,
+    /// Voters that start again on their store, each with the true time.
+    starting: Vec<(u64, usize)>,
     /// The key, and the revision, the set moves to, and what the leader
     /// read of it.
     to: u8,
@@ -960,11 +1007,82 @@ impl Sim<'_> {
         if self.case.class3.is_some() {
             voter.signal = 0;
         }
+        self.seek_core(v);
+        true
+    }
+
+    /// Stops the engines whose time came, and brings back those that start
+    /// again on their store.
+    fn stop(&mut self) {
+        for s in &self.case.stops {
+            let at = ORIGIN + s.at_ms * MS;
+            if self.t == at && s.voter < self.voters.len() && !self.voters[s.voter].gone {
+                self.voters[s.voter].gone = true;
+                match s.back {
+                    Some(Back::Store(after)) => self.starting.push((at + after * MS, s.voter)),
+                    Some(Back::Fresh(after)) => {
+                        self.replacing.push((at + after * MS, s.voter, None));
+                    }
+                    None => {}
+                }
+            }
+        }
+        while let Some(i) = self.starting.iter().position(|s| self.t >= s.0) {
+            let (_, v) = self.starting.remove(i);
+            self.start(v);
+        }
+    }
+
+    /// Engine `v` starts again on its store, as the runtime does: what its log
+    /// applied is there, its first tick starts 50 ms later, and one with signal
+    /// state is not built.
+    fn start(&mut self, v: usize) {
+        let mut voter = new_voter(self.case, &mut self.rng, v, Role::Engine);
+        let old = &mut self.voters[v];
+        voter.offset = old.offset;
+        voter.process = old.process + 1;
+        voter.contact.set_process(voter.process);
+        voter.identify(old.key, self.case.roll);
+        voter.contact.set_config(config_of(&self.config), &[]);
+        let now = voter.local(self.t);
+        voter.next_period = now;
+        (voter.term, voter.committed) = (old.term, old.committed);
+        let replayed = old.replayed();
+        voter.log = std::mem::take(&mut old.log);
+        voter.commits = std::mem::take(&mut old.commits);
+        let last = old.contact.last_committed();
+        voter.commands.install(&replayed.encode(), last).unwrap();
+        voter.snapshot = old.snapshot.take();
+        voter.contact.restore(voter.commands.observed());
+        if let Some(last) = last {
+            voter.contact.follow(Change::Installed(last), now);
+        }
+        for (_, e) in voter.log.range(last.map_or(0, |l| l.index) + 1..) {
+            voter.contact.follow(Change::Stored(&e.raw()), now);
+        }
+        let (through, product) = voter.commands.product();
+        voter.state = product.try_into().map_or(0, u64::from_le_bytes);
+        voter.loaded_at = through;
+        voter.fed = old.fed;
+        voter.installing = self.t + 50 * MS;
+        let first = Harness.first_index_from(self.case.rate, now + 50 * MS);
+        let first = first - self.case.index(0);
+        (voter.next_read, voter.next_tick) = (first, first);
+        (voter.decided, voter.unit) = (first, first);
+        voter.contact.set_shadow(true);
+        self.voters[v] = voter;
+        self.seek_core(v);
+    }
+
+    /// Voter `v` starts without the signal state of the set, and looks for a
+    /// donor.
+    fn seek_core(&mut self, v: usize) {
         if let Some(c3) = self.case.class3.filter(|c| c.core) {
+            let voter = &mut self.voters[v];
             voter.contact.set_built(false, false);
             voter.join = Some(Join {
                 request: CoreRequest {
-                    horizon: self.case.start(next_tick),
+                    horizon: self.case.start(voter.next_tick),
                 },
                 at: self.t,
                 core: None,
@@ -972,7 +1090,6 @@ impl Sim<'_> {
                 attempts: Attempts::new(c3.history),
             });
         }
-        true
     }
 
     /// The class-3 join of voter `v`: asks the donor its contact core names
@@ -984,6 +1101,11 @@ impl Sim<'_> {
         };
         let tau = self.case.tau();
         let now = self.voters[v].local(self.t);
+        // A turn of the replica finds the state a reset built.
+        let voter = &mut self.voters[v];
+        if voter.join.is_none() && !voter.contact.built() && self.t.is_multiple_of(TURN) {
+            voter.contact.took_state();
+        }
         let Some(j) = self.voters[v].join.as_ref().filter(|j| self.t >= j.at) else {
             return;
         };
@@ -1005,6 +1127,7 @@ impl Sim<'_> {
             if donor.next_tick > 0 && j.request.admits(next) {
                 let core = (donor.next_tick - 1, donor.signal, self.t + c3.prepared);
                 self.voters[v].join.as_mut().unwrap().core = Some(core);
+                self.voters[v].contact.set_filling(true);
             }
             return;
         };
@@ -1053,6 +1176,7 @@ impl Sim<'_> {
     /// once, so after one the next attempt seeds now.
     fn fail(&mut self, v: usize, failed: Failed) {
         let t = self.t;
+        self.voters[v].contact.set_filling(false);
         let j = self.voters[v].join.as_mut().unwrap();
         let wait = match j.attempts.failed(&failed, j.at, t) {
             Retry::Saved => 0,
@@ -1436,22 +1560,7 @@ impl Sim<'_> {
         {
             return;
         }
-        let mut copy = commands();
-        let from = match &voter.snapshot {
-            Some((index, bytes)) => {
-                copy.decode(bytes).unwrap();
-                index + 1
-            }
-            None => 0,
-        };
-        for (_, e) in voter.log.range(from..=voter.commands.applied()) {
-            let raw = e.raw();
-            let body = match &raw.payload {
-                EntryPayload::Normal(body) => Some(&body[..]),
-                _ => None,
-            };
-            copy.apply(e.log_id, body).unwrap();
-        }
+        let copy = voter.replayed();
         if copy.diverged() {
             return;
         }
@@ -1525,7 +1634,8 @@ impl Sim<'_> {
     /// Voter `v` installs a snapshot once it has been diverged for as long
     /// as the case says.
     fn resync(&mut self, v: usize) {
-        if !self.voters[v].contact.diverged() {
+        let contact = &self.voters[v].contact;
+        if !contact.diverged() || !contact.built() {
             return;
         }
         if self.voters[v].diverged_at.is_none() {
@@ -1777,7 +1887,6 @@ impl Sim<'_> {
         if self.silent_until.is_none_or(|at| self.t < at) {
             return;
         }
-        self.silent_until = None;
         let voters = &self.voters;
         let newest = |v: usize| voters[v].log.values().next_back().map(|e| e.log_id);
         let mut to = self.config.clone();
@@ -1788,9 +1897,12 @@ impl Sim<'_> {
         };
         to.sort_by_key(|v| std::cmp::Reverse(rank(v)));
         to.extend((!voters[self.leader].gone).then_some(self.leader));
+        // With every voter stopped, nobody is elected yet.
+        let Some(&first) = to.first() else { return };
+        self.silent_until = None;
         self.out
             .steps
-            .push((self.t - ORIGIN, Rolled::Elected(to[0])));
+            .push((self.t - ORIGIN, Rolled::Elected(first)));
         self.elect = Some(Elect {
             at_ms: (self.t - ORIGIN) / MS,
             voters: to,
@@ -2130,6 +2242,11 @@ impl Sim<'_> {
                 true => 0,
                 false => state,
             };
+            // The tick thread swaps a reset's state in, built or not, and
+            // closes the hand-off.
+            if voter.reset == Some(i) && voter.join.take().is_some() {
+                voter.states.clear();
+            }
             let joining = voter.join.is_some();
             let missed = |o: &Input| o.missed.contains(&(v, i));
             let missed = case.input.as_ref().is_some_and(missed);
@@ -2156,12 +2273,13 @@ impl Sim<'_> {
             };
             let signal = mix(before, taken);
             let content = match case.input {
-                None if case.roll.is_some() => {
-                    mix(state, u64::from(computes(case.roll, voter.key)))
-                }
                 _ if case.class3.is_some() => signal,
                 Some(_) => mix(state, fed),
                 None => taken,
+            };
+            let content = match case.roll {
+                Some(_) => mix(content, u64::from(computes(case.roll, voter.key))),
+                None => content,
             };
             let digest = voter.commands.digest(start, digest);
             let absolute = case.index(i);
@@ -2186,11 +2304,12 @@ impl Sim<'_> {
                 k: 0,
                 digest,
                 read: voter.commands.read_at(start),
-                may_commit_through: !suspect,
+                may_commit_through: !suspect && voter.contact.built(),
                 rank: rank(&voter.contact, start),
                 // As the runtime's reducer: the state installed is past it.
                 halted: start < voter.loaded_at || voter.commands.halts(start),
-                diverged: voter.commands.diverged(),
+                // As the runtime's decider: without the set's state it diverges.
+                diverged: voter.commands.diverged() || !voter.contact.built(),
                 clock_verified: voter.contact.clock_verified(now),
                 unit: completed
                     .filter(|_| !joining && !case.unhashed)
@@ -2438,6 +2557,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         states: BTreeMap::new(),
         join: None,
         drain: None,
+        process: 0,
         gone: false,
         key: 1,
         leaving: false,
@@ -2456,8 +2576,8 @@ pub fn run(case: &Case) -> Outcome {
         "an outage and an input folded into the state in one case"
     );
     assert!(
-        case.roll.is_none() || case.input.is_none() && case.outage.is_none(),
-        "a roll and an input in one case"
+        case.roll.is_none() || case.outage.is_none(),
+        "a roll and an outage in one case"
     );
     let mut rng = Rng::new(case.seed);
     let count = case.voters.max(case.resize.map_or(0, |r| r.to));
@@ -2510,6 +2630,7 @@ pub fn run(case: &Case) -> Outcome {
         succession: false,
         config: members,
         replacing: vec![],
+        starting: vec![],
         to: 1,
         target: None,
         then: case.roll.and_then(|r| r.then),
@@ -2528,6 +2649,7 @@ pub fn run(case: &Case) -> Outcome {
         for &(v, at_ms) in case.input.iter().flat_map(|i| &i.crashes) {
             sim.voters[v].gone |= sim.t >= ORIGIN + at_ms * MS;
         }
+        sim.stop();
         if case.hands_over() {
             sim.succeed();
         }

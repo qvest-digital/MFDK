@@ -409,6 +409,7 @@ where
         let attempted = logged_attempt(&mut waits, log::logger(), || {
             attempt(j, requested, faulted, &kept, &mut armed, clock, stop)
         });
+        j.replica.exchange.with(|c, _| c.set_filling(false));
         if let Some(outcome) = resync(&attempted) {
             j.obs.resynced(outcome);
         }
@@ -639,6 +640,7 @@ where
     let request = core_request(&replay, j.replica.recorded.as_ref(), faulted);
     let commands = Reducing::new(replay, &mut j.reduction).map_err(Failed::Exit)?;
     let core = j.replica.core(request, j.max, stop)?;
+    j.replica.exchange.with(|c, _| c.set_filling(true));
     core.check(F::COMPUTE_VERSION)?;
     let state = install(&core.bytes, F::mfdk_signal)?;
     let started = clock.now();

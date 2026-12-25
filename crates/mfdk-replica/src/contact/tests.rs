@@ -313,10 +313,61 @@ fn an_unbuilt_or_diverged_report_clears_verified() {
     }
 }
 
+// Engine 0 has no memory. It starts from the initial one once it heard for
+// NO_DONOR of no engine that has one or fills one from a copy, directly or
+// through another voter, while it hears a majority and no `Restart` is still to
+// apply.
+#[test]
+fn an_engine_without_a_memory_starts_anew_once_no_engine_has_one() {
+    let long = NO_DONOR / MS;
+    let asks = |donor: [bool; 2], cut: &[(NodeId, NodeId)], restart: Option<u64>, ms: u64| {
+        let mut cs = mesh(3);
+        super::departures::built(&mut cs);
+        cs[0].set_built(false, false);
+        cs[1].set_built(donor[0], false);
+        cs[1].set_filling(donor[1]);
+        cs[2].set_built(false, false);
+        cs[0].restart = restart;
+        for ms in (0..=ms).step_by(2) {
+            round(&mut cs, ms * MS, cut);
+            cs[0].ask_first(ms * MS);
+        }
+        cs[0].place_reset(0)
+    };
+    let (none, built, fills) = ([false; 2], [true, false], [false, true]);
+    assert!(asks(none, &[], None, long + 20));
+    assert!(!asks(none, &[], None, long - 20), "too soon");
+    for donor in [built, fills] {
+        assert!(!asks(donor, &[], None, long + 20), "heard");
+        assert!(!asks(donor, &[(2, 1)], None, long + 20), "relayed");
+        assert!(asks(donor, &[(2, 1), (2, 3)], None, long + 50), "gone");
+    }
+    assert!(!asks(none, &[(2, 1), (3, 1)], None, long + 20), "alone");
+    assert!(!asks(none, &[], Some(u64::MAX), long + 20), "to apply");
+    assert!(asks(none, &[], Some(0), long + 20), "applied");
+}
+// The second counts anew once a donor is heard again: one silent twice for
+// less than that keeps the only memory.
+#[test]
+fn a_donor_heard_again_restarts_the_second_without_one() {
+    let mut cs = mesh(3);
+    super::departures::built(&mut cs);
+    cs[0].set_built(false, false);
+    cs[2].set_built(false, false);
+    let cut = [(2, 1), (2, 3)];
+    for ms in (0..=1_500).step_by(2) {
+        let silent = (100..600).contains(&ms) || ms >= 1_000;
+        round(&mut cs, ms * MS, if silent { &cut } else { &[] });
+        cs[0].ask_first(ms * MS);
+    }
+    assert!(!cs[0].place_reset(0));
+}
+
 // A diverged engine with no donor committing on its key rebuilds in
 // place: built, withdrawn from tick 0 and no longer diverged, so a
 // naming may pick it. Beside a donor it rebuilds nothing, an unbuilt
-// one joins as it does, and one that departs leaves.
+// one joins as it does, and one whose `Departure` is in the log leaves. One
+// that waits for it goes on, and asks no more for a resync.
 #[test]
 fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     let mut cs = mesh(3);
@@ -335,7 +386,18 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     assert!(cs[0].lost, "its own state is not shown to be the set's");
     assert!(!cs[0].rebuild(40 * MS), "once");
     cs[1].depart(Some(Class::Resync), true);
+    let granted = Departure {
+        voter: 2,
+        class: Class::Resync,
+        apply_ns: 50 * MS,
+    };
+    cs[1].departures.push((id(1, 9), granted, false)).unwrap();
     assert!(!cs[1].rebuild(40 * MS), "it leaves");
+    cs[1].departures.clear();
+    assert!(cs[1].rebuild(40 * MS) && cs[1].departing.is_none());
+    cs[1].diverge();
+    cs[1].depart(Some(Class::Roll), true);
+    assert!(cs[1].rebuild(40 * MS) && cs[1].departing.is_some());
     cs[2].set_contradicted(true);
     assert!(!cs[2].rebuild(40 * MS), "its timeline contradicts the log");
     cs[2].set_contradicted(false);
