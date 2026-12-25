@@ -440,10 +440,10 @@ held back: for a class-3 function, one of the same key that would put
            first an engine that does not commit, while a voter the
            leader hears relays that one it holds silent commits
 hangs:     what it last processed lies more than a tick and
-           2 (w + D + g) behind the newest engine heard, though its
-           reports go on; the leader counts it as silent then. A clock
-           not verified or judged out sets no newest, nor does an engine
-           that replays its log
+           2 (w + D + min(M, 2 ms) + g) behind the newest engine heard,
+           though its reports go on; the leader counts it as silent then.
+           A clock not verified or judged out sets no newest, nor does an
+           engine that replays its log
 apply at:  the floor the entry is stamped at; for each further naming in
            a row made while no engine heard commits, 1, 3, then 7 leads
            past it, so an engine slow to learn one learns the next in

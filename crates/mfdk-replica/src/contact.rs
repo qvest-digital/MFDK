@@ -4113,8 +4113,9 @@ impl Contact {
     }
 
     /// How far what the newest report of an engine not held silent shows
-    /// processed can trail the tick at `t`: it was sent within w + D of now,
-    /// on a clock within 2g, and at its send every tick past its hold end,
+    /// processed can trail the tick at `t`: it was sent within
+    /// [`Timing::silence`] of now, on a clock within 2g, and at its send
+    /// every tick past its hold end,
     /// w + D after the instant this voter decides a tick at the earliest,
     /// was processed.
     fn trail(&self, t: u64) -> u64 {
