@@ -167,7 +167,9 @@ fence finds late (`withhold::passed_over`): another can have committed one from
 its own state on this one's silence. Before it decides the next tick it
 compares them with the newest reports, and is in doubt where a peer committed
 one on another digest, or where one's time has passed and an engine did not
-tell what it did with it.
+tell what it did with it. A run of such ticks longer than about three holds,
+90 ticks of 1 ms, puts the state in doubt whatever the reports tell: they no
+longer list its oldest ticks.
 
 The comparison needs a hash. An engine of a class-3 function whose outputs
 are all L2 has none, so after a bad tick it always diverges and takes the

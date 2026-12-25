@@ -307,14 +307,17 @@ pub fn passed_over(contact: &mut Contact, c: &Computed, over: u64, from: u64, no
     }
     let (tau, timing) = (c.tick.end - c.tick.start, contact.timing(c.tick.start));
     let hold = hold_cap(&timing, 0, 0);
-    // A long stand costs no more than two holds: the reports at hand tell of
-    // one hold, so where they tell of the first tick and of the newest
-    // expired, they tell of no tick left out between, and else those two put
-    // the state in doubt.
+    // A lane within its budget can withhold any number of ticks in a row. A
+    // status is kept for those up to two holds past their time. An older one
+    // is in no new report, and an engine silent since can have committed it
+    // on other inputs, so it puts the state in doubt.
     let until = hold_cap(&timing, c.tick.due, c.k);
-    let near = ((until + 2 * hold).saturating_sub(now) / tau).max(1);
-    let first = (over > near).then_some(over);
-    for back in first.into_iter().chain((1..=over.min(near)).rev()) {
+    let near = (until + 2 * hold).saturating_sub(now) / tau;
+    if over > near {
+        contact.withdraw(from);
+        contact.missed(c.tick.end - (near + 1) * tau);
+    }
+    for back in (1..=over.min(near)).rev() {
         let ago = back * tau;
         let t = Tick {
             index: c.tick.index - back,
@@ -1588,25 +1591,25 @@ mod tests {
         }
     }
 
-    // Engine 1 stood still over 100 ticks of 1 ms and
+    // Engine 1 stood still over 90 ticks of 1 ms and
     // over a naming of engine 2 that applied as they began. It is withdrawn
     // from the first on, so it takes the next tick for one after a naming of
     // another, on whose digest it does not commit.
     #[test]
     fn a_naming_during_a_long_stand_puts_the_state_in_doubt() {
         use crate::store::Change;
-        let ticks: std::vec::Vec<_> = (200..=300).map(|i| at_ms(i).tick).collect();
-        let (c, from) = (at_ms(300), 200 * MS - 7);
+        let ticks: std::vec::Vec<_> = (200..=290).map(|i| at_ms(i).tick).collect();
+        let (c, from) = (at_ms(290), 200 * MS - 7);
         for (at, doubted) in [(from, true), (from - 1, false)] {
             let now = c.tick.due;
-            let told = |i| match i < 300 {
+            let told = |i| match i < 290 {
                 true => Some((Kind::Withheld, 0)),
                 false => Some((Kind::Committed, 0)),
             };
             let mut e = told_by_all(&ticks, told, now);
             e.follow(Change::Committed(&naming(&[2], 0, at, 7)), 0);
             // At a fractional rate the start counted back can be off.
-            passed_over(&mut e, &c, 100, from, now);
+            passed_over(&mut e, &c, 90, from, now);
             assert_eq!(e.withdrawn(), Some(from));
             assert_eq!(e.apart(), 0, "told of every tick");
             let through = matches!(step(&mut e, &c, now), Some(Decision::Through(_)));
@@ -1630,12 +1633,50 @@ mod tests {
             passed_over(&mut e, &c, 80, MS, c.tick.due);
             assert_eq!(e.apart() != 0, other.is_some(), "{other:?}");
         }
-        for last in [79, 80] {
-            let late = c.tick.due + 1_000 * MS;
+        let c = at_ms(61);
+        for last in [59, 60] {
+            let late = c.tick.due + 30 * MS;
             let told = |i| (i <= last).then_some(withheld);
-            let mut e = told_by_all(&ticks, told, late);
-            passed_over(&mut e, &c, 80, MS, late);
-            assert_eq!(e.apart() != 0, last < 80, "{last}");
+            let mut e = told_by_all(&ticks[..60], told, late);
+            passed_over(&mut e, &c, 60, MS, late);
+            assert_eq!(e.apart() != 0, last < 60, "{last}");
+        }
+    }
+
+    // Engine 2 told that it committed the first ticks alike and fell silent.
+    // It may have committed tick 20 from another read, and engine 3, which
+    // withheld that one, no longer reports it. A stand too long to keep a
+    // status of each tick puts the state in doubt for those it leaves out,
+    // also where each engine told of every tick.
+    #[test]
+    fn a_tick_a_long_stand_leaves_out_puts_the_state_in_doubt() {
+        for upto in [60, 300] {
+            let c = at_ms(upto + 1);
+            let now = c.tick.due;
+            let mut cs = in_contact();
+            cs[0].set_stateless(false);
+            cs[1].set_status(&at_ms(1).tick, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+            for i in 1..=upto + 1 {
+                let kind = match i {
+                    20 => Kind::Withheld,
+                    _ => Kind::Committed,
+                };
+                cs[2].set_status(&at_ms(i).tick, kind, 0, 0, Ids::new(), u64::MAX);
+            }
+            round(&mut cs, 32 * MS, &[]);
+            for t in (34 * MS..=now).step_by(PERIOD as usize) {
+                round(&mut cs, t, &[(2, 1), (2, 3)]);
+            }
+            passed_over(&mut cs[0], &c, upto, MS, now);
+            assert_ne!(cs[0].apart(), 0, "{upto}");
+        }
+        let ticks: std::vec::Vec<_> = (1..=91).map(|i| at_ms(i).tick).collect();
+        for (over, doubted) in [(90, false), (91, true)] {
+            let c = at_ms(over + 1);
+            let mut e = told_by_all(&ticks, |_| Some((Kind::Withheld, 0)), c.tick.due);
+            passed_over(&mut e, &c, over, MS - 7, c.tick.due);
+            assert_eq!(e.apart() != 0, doubted, "{over}");
+            assert_eq!(e.withdrawn(), Some(MS - 7), "{over}");
         }
     }
 

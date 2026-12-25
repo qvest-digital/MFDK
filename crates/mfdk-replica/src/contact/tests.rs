@@ -4164,6 +4164,14 @@ fn a_long_stand_keeps_few_statuses() {
     e.set_stateless(false);
     crate::withhold::passed_over(&mut e, &c, 10_000, MS, tick.due);
     assert_eq!(e.withdrawn(), Some(MS));
-    // Three holds of 30 ms and the first tick.
-    assert_eq!(e.ticks.len(), 91);
+    // Three holds of 30 ms; the doubt is of the newest tick left out, and
+    // tells of no bad read.
+    assert_eq!(e.ticks.len(), 90);
+    assert_eq!((e.missed_end, e.misread_end), (9_911 * MS, 0));
+    // So late that no status is kept.
+    let mut e = Contact::alone(1, T);
+    e.set_stateless(false);
+    crate::withhold::passed_over(&mut e, &c, 1, 10_000 * MS, tick.due + 1_000 * MS);
+    assert_eq!(e.ticks.len(), 0);
+    assert_eq!(e.missed_end, tick.start);
 }
