@@ -85,6 +85,8 @@ a part works; reference pages list what it holds.
   instance serves on the Node API, their ids and versions, registration
   with a registry, connections through the IS-05 Connection API, and the
   IS-12 device model.
+- [Known limits](concepts/limits.md): which updates keep the output, and
+  what can stop it, split it or lose a command.
 - [Command HTTP API](reference/http-api.md): the routes, the checks
   before the log, the problem registry, the OpenAPI document and the
   view stream.

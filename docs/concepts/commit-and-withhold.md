@@ -199,31 +199,8 @@ The comparison needs a hash. An engine of a class-3 function whose outputs
 are all L2 has none, so after a bad tick it always diverges and takes the
 state of a peer that commits.
 
-Known limits, in which a class-3 set can still commit a tick with two
-contents, until a unit is compared:
-
-- A naming resumes the engine it puts first unverified. One that does not
-  hear the engine that commits, over a link that loses reports, nor learns
-  of it from another voter, commits beside it.
-- The engine on air misses a read just as another resumes on a unit from
-  before it. The other commits beside it until a report tells it of that
-  tick, and is in doubt again then.
-- An output of L2 alone has no comparison that ends such a split.
-
-A tick the engine on air misses a read of needs the word of every other
-engine. One in contact that decides the tick too late, as it is taking a
-state, leaves that tick dark. Reads missed faster than a repair cost such
-ticks.
-
-A command that commits past its apply deadline at the only engine that
-writes, while the other engine hangs, keeps the output dark until the hang
-ends: the leader decides such a command only once every engine it hears
-processed past it.
-
-A state that holds garbage, such as a filter fed a grain that went bad
-while it was read, is carried on where an engine resets no more within the
-60 s, or where a tick from a missed read was committed: it leaves the output
-as fast as the function forgets its input.
+The cases in which a class-3 set still commits a tick with two contents, or
+stays dark, are in [Known limits](limits.md#two-contents-for-one-tick).
 
 ### A reset of the memory
 
@@ -595,14 +572,8 @@ until that naming applies.
 An update of a whole set changes the content once, at one switch point,
 and leaves no gap. A revert after that changes it a second time. If the
 replicas of the update's key commit nothing each time they are named, it
-changes at each try. The output has a gap in these cases, with switch
-points up to 320 ms apart:
-
-| case | gap |
-|---|---|
-| the leader is lost around a naming | up to 1.1 s: 600 ms to the election, 100 ms to the next naming, 80 ms until it applies, 320 ms to the switch point |
-| the only replica that commits crashes | up to 0.62 s: 300 ms until its silence shows, 320 ms to the switch point |
-| the log of a replica falls behind for 400 ms around a naming | up to 0.2 s in simulated rolls |
+changes at each try. An engine lost meanwhile costs
+[a gap](limits.md#gaps-while-a-key-changes).
 
 A replica that diverged meanwhile takes the state of the set again by a
 [resync](replication.md#restart-empty), also beside committing engines of

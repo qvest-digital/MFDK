@@ -84,6 +84,12 @@ pub fn count(ticks: u64, offset: u32) -> u64 {
     }
 ```
 
+Every engine of a set computes each tick on its own, and the results must be
+equal bit for bit. So code in `compute` reads no clock, random number, file or
+environment, starts no thread, uses ordered containers only, takes functions
+such as `sin` from the `libm` crate, and does not choose code by CPU at run
+time. The [lint](../concepts/rt-setup.md) `MFDK-LNT-001` refuses these.
+
 `cargo test --locked --workspace` passes again: the declarations did not
 change, so the descriptor holds.
 

@@ -510,7 +510,9 @@ An L3 output other than audio takes `FirstArrival`, every other output
 `Ordered` with a `skewBudget` of 40 ms. The merge waits up to half of
 it, 20 ms, for the member it prefers, then takes another one for good. A
 function reading the output counts these 20 ms in its
-[margin floor](../concepts/verification.md#margin-floor).
+[margin floor](../concepts/verification.md#margin-floor). Whether readers keep
+the merged output open as an engine is replaced depends on
+[their node](../concepts/limits.md#which-updates-keep-the-output).
 
 The output and its members carry `mxl.domainName` as their domain. Leave
 it empty for the platform's primary domain, also where that domain has a
