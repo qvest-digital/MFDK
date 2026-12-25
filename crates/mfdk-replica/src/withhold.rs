@@ -15,8 +15,9 @@
 //! arrive ([`Contact::await_unit`]): a tick in shadow is decided at once.
 //! Ticks are decided in order, and while one waits the later ones that
 //! would be held are reported held already ([`hold_ahead`]).
-//! While an engine that is not silent gives no evidence, none waits past
-//! the due time of the tick from which a naming resumes the voter.
+//! While an engine that is not silent gives no evidence, none of a
+//! withdrawn voter waits past the due time of the tick the next naming
+//! applies at.
 //!
 //! A digest covers what a tick read, not the state it ran on. A voter of a
 //! component that carries state, which withheld a tick with a digest, a
@@ -173,8 +174,8 @@ pub enum Branch {
     Through,
     /// Withheld on evidence.
     Evidence,
-    /// Withheld: no evidence by the hold end, or by the due time of the tick
-    /// a naming resumes the voter from.
+    /// Withheld: no evidence by the hold end, or, withdrawn, by the due time
+    /// of the tick the next naming applies at.
     Expired,
     /// Withheld: committed but for its key or version.
     Mismatch,
@@ -416,11 +417,11 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if unit.is_some_and(|(_, r)| r == Resume::Diverged) {
         contact.diverge();
     }
-    // Ticks shorter than the hold wait behind each other. Once the tick a
-    // naming resumes this voter from is due, the ones before it that
-    // nothing decided give way: at their own hold end that tick would be
-    // too late as well, and withdraw the voter again. Only beside an engine
-    // whose evidence cannot arrive.
+    // Ticks shorter than the hold wait behind each other. Once the tick the
+    // next naming applies at is due, the ones a withdrawn voter holds from
+    // before it give way: held to their own end, they would make that tick too
+    // late here, and leave the engine named first untold what became of them.
+    // Only beside an engine whose evidence cannot arrive.
     let gives_way = (contact.named_next(t.start))
         .is_some_and(|at| now >= at + (t.due - t.start) + c.k)
         && contact.engine_untelling(t.end - t.start, now);
@@ -642,13 +643,15 @@ mod tests {
         }
     }
 
-    // A held tick gives way once the tick a naming resumes the voter from is
-    // due, its compute allowance included, and no earlier: 10 ms before its
-    // own hold end here. It waits for that end where the naming puts another
-    // first, where it applies at this very tick, and where only a learner
-    // starts, as the evidence of the engines may still arrive.
+    // A withdrawn voter's held tick gives way once the tick the next naming
+    // applies at is due, its compute allowance included, and no earlier: 10 ms
+    // before its own hold end here, whichever engine the naming puts first. It
+    // waits for that end where the voter is not withdrawn, where the naming
+    // applies at this very tick, and where the evidence of the engines may
+    // still arrive: only a learner starts, or the third engine trails the
+    // second by no more than the tick of 1 ms and 48 ms that one at work can.
     #[test]
-    fn a_held_tick_gives_way_only_to_a_later_one_that_resumes_the_voter() {
+    fn a_held_tick_gives_way_only_to_the_naming_after_it() {
         const NAMED: u64 = 70;
         const K: u64 = 5;
         let tick = |index: u64| Computed {
@@ -663,14 +666,23 @@ mod tests {
             k: K * MS,
             ..computed(0)
         };
-        for (held, first, learner, gives_way) in [
-            (60, 1, false, true),
-            (60, 2, false, false),
-            (NAMED, 1, false, false),
-            (60, 1, true, false),
+        enum Third {
+            Starts,
+            Learns,
+            Trails(u64),
+        }
+        use Third::{Learns, Starts, Trails};
+        for (held, first, withdrawn, third, gives_way) in [
+            (60, 1, true, Starts, true),
+            (60, 2, true, Starts, true),
+            (60, 2, false, Starts, false),
+            (NAMED, 1, true, Starts, false),
+            (60, 1, true, Learns, false),
+            (60, 1, true, Trails(49), false),
+            (60, 1, true, Trails(50), true),
         ] {
             let mut cs = mesh();
-            if learner {
+            if matches!(third, Learns) {
                 let mut config = Config::default();
                 let set = Fixed::from_slice(&[1, 2]).unwrap();
                 config.sets.push(set).unwrap();
@@ -683,10 +695,15 @@ mod tests {
             for now in (0..120 * MS).step_by(MS as usize) {
                 if now.is_multiple_of(PERIOD) {
                     cs[1].set_processed(Some(now), None);
+                    if let Trails(by) = third {
+                        cs[2].set_processed(Some(now.saturating_sub(by * MS)), None);
+                    }
                     round(&mut cs, now, &[]);
                 }
                 if now == 40 * MS {
-                    cs[0].withdraw(40 * MS);
+                    if withdrawn {
+                        cs[0].withdraw(40 * MS);
+                    }
                     let order = naming(&[first], 0, NAMED * MS, 7);
                     cs[0].follow(crate::store::Change::Committed(&order), now);
                 }
@@ -701,7 +718,11 @@ mod tests {
             }
             let end = held + 11 + K + (T.d + T.w) / MS;
             let at = if gives_way { NAMED + 11 + K } else { end };
-            let what = format!("{held} {first} {learner}");
+            let trails = match third {
+                Trails(by) => by,
+                _ => 0,
+            };
+            let what = format!("{held} {first} {withdrawn} {trails}");
             assert_eq!(decided, Some((Decision::Withheld, at)), "{what}");
         }
     }

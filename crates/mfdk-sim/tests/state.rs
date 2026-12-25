@@ -294,3 +294,39 @@ fn an_engine_that_hangs_heard_directly_does_not_keep_the_other_out() {
         }
     }
 }
+
+// Of three engines one hangs, or replays its log, and the other two decide
+// one tick late each. Both withdraw, and their ticks before a naming give way
+// on both: the one named first waits for word of every tick it withheld.
+#[test]
+fn two_engines_withdrawn_beside_one_that_tells_nothing_come_back() {
+    for (part, tau, most) in [
+        (Part::Read, 1, 1_500),
+        (Part::Read, 5, 1_500),
+        (Part::Replay, 1, 3_000),
+        (Part::Replay, 5, 3_000),
+        (Part::Replay, 10, 3_000),
+    ] {
+        for seed in 0..4 {
+            let mut case = declared(stateful(seed, Some(48 * tau), &[]));
+            case.rate = Rate::new(1_000 / tau as i64, 1).unwrap();
+            case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+            case.run_ms = 6_000;
+            let stall = |voter, part, at_ms, len| Stall {
+                voter,
+                part,
+                at_ms,
+                len: len * MS,
+            };
+            case.stalls = vec![
+                stall(1, part, 1_000, 10_000),
+                stall(0, Part::Decide, 1_200, 12 + tau),
+                stall(2, Part::Decide, 1_200, 12 + tau),
+            ];
+            let o = run(&case);
+            let what = format!("{part:?}, {tau} ms, seed {seed}");
+            assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+            assert!(o.gap_ms < most, "{what}: silent for {} ms", o.gap_ms);
+        }
+    }
+}

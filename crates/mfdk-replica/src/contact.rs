@@ -4148,9 +4148,11 @@ impl Contact {
     /// Whether engine `voter` hangs at `now`: it reports on, or another voter
     /// relays that it does, and processes no more. What it last processed lies
     /// further behind the newest end an engine heard processed than that of one
-    /// at work can: a tick of `tick` ns, which it processes as one, its hold,
-    /// the age of its report and that of one that relays it, on a clock within
-    /// 2g. As for [`Contact::estimate`], an engine whose clock is unverified or
+    /// at work can: a tick of `tick` ns, which it processes as one, its hold
+    /// and the age of its report, on a clock within 2g. Heard through another
+    /// voter alone, its word can be older still. In a roll that changes the
+    /// depth, one at work whose compute allowance is a tick longer than that
+    /// engine's can trail by more, at ticks above 32 ms. As for [`Contact::estimate`], an engine whose clock is unverified or
     /// judged out sets no newest end, nor does one that replays its log, which
     /// counts as processed up to now.
     pub fn hangs(&self, voter: NodeId, tick: u64, now: u64) -> bool {
@@ -4186,11 +4188,13 @@ impl Contact {
         })
     }
 
-    /// Where the next rank order after `t` that resumes this voter applies
-    /// ([`Contact::named_from`]).
+    /// Where the next rank order after `t` applies, for a voter that is
+    /// withdrawn, whichever engine it names first: that one resumes only once
+    /// it is told what every other did with each tick it withheld
+    /// ([`Contact::withheld_untold`]).
     pub(crate) fn named_next(&self, t: u64) -> Option<u64> {
-        let mut at = self.baselines.iter().map(|o| o.at);
-        at.find(|&at| at > t && self.named_from(at))
+        self.own.withdrawn?;
+        self.baselines.iter().map(|o| o.at).find(|&at| at > t)
     }
 
     /// When the rank order in force at `t` applied, if that was since this

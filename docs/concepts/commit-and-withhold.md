@@ -487,8 +487,9 @@ ticks queue up, each to the end of its hold, beside an engine that is not
 silent and gives no evidence: one heard through another voter alone, one that
 decides no tick yet, as it starts or replays its log, or one that hangs
 (`Contact::hangs`). From the due time
-of the tick a naming resumes the replica from, it then withholds the ticks
-before that one, so that tick is decided in time.
+of the tick the next naming applies at, it then withholds the ticks before
+that one, whichever replica the naming puts first: that one decides the tick
+in time, and hears what became of every tick it withheld.
 
 The replica a naming of its key names first commits from each output's
 switch point unverified: no replica of its key commits before it. Every
