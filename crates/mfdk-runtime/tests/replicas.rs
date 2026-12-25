@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, TIMING, TOLERANCE, again,
     all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
-    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
+    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, start_set, tend,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -272,8 +272,7 @@ fn a_formed_set_holds_one_half_on_a_majority() {
 #[test]
 fn a_committing_set_logs_its_withhold_branch_once() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -349,8 +348,7 @@ fn refused(r: &Replica) -> mfdk_runtime::exit::Exit {
 /// 2 is then replaced, as a roll recreates its pod: a fresh incarnation
 /// of config hash `hash` on an emptied store, last of the replicas.
 fn replaced(set: &Set, hash: [u8; 32]) -> Vec<Replica> {
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(set);
     let fresh = replace(set, &mut replicas, hash);
     replicas.push(fresh);
     replicas
@@ -735,19 +733,6 @@ fn again_with(set: &Set, k: u32, marker: impl Marker + Clone + Send + Sync + 'st
             Err(e) => panic!("{}", e.message),
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Gives each of `replicas`, slot `k` at index `k`, what a read of its
-/// inputs gives where it asked, as the supervisor does, and starts again
-/// with `start` each the restart rules stopped, as its pod restarts.
-fn tend(set: &Set, replicas: &mut Vec<Replica>, start: impl Fn(u32) -> Replica) {
-    for k in 0..replicas.len() {
-        replicas[k].read_inputs(|| Some(set.inputs(k as u32)));
-        if replicas[k].stopped().is_some() {
-            replicas.remove(k).stop();
-            replicas.insert(k, start(k as u32));
-        }
     }
 }
 
@@ -1242,8 +1227,7 @@ fn slot_0_rejoins_when_a_call_takes_the_epoch_during_marker_creation() {
 #[test]
 fn slot_0_hearing_a_group_at_a_first_start_joins_it() {
     let mut set = Set::new(3, false);
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     let deadline = Instant::now() + STUCK;
     while replicas.iter().any(|r| r.store.group_epoch().is_none()) {
         assert!(Instant::now() < deadline, "a slot holds no group epoch");
@@ -1292,8 +1276,7 @@ fn slot_0_hearing_a_group_at_a_first_start_joins_it() {
 #[test]
 fn the_leader_ranks_a_ready_engine_before_one_that_is_not() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
     // The order of the naming in force, as engine 0 learned it.
@@ -1465,8 +1448,7 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
 #[test]
 fn the_leader_diverges_the_engine_whose_unit_differs() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let deadline = Instant::now() + STUCK;
     let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within {STUCK:?}");
@@ -1524,8 +1506,7 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
 #[test]
 fn a_diverged_leader_hands_over_and_leaves_to_join_fresh() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let deadline = Instant::now() + STUCK;
     let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within {STUCK:?}");
@@ -1666,8 +1647,7 @@ fn two_engines_and_a_witness_form_a_set() {
 #[test]
 fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
     let set = Set::new(3, false);
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     let mut fences = fences(&replicas);
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -1715,8 +1695,7 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
 #[test]
 fn a_turn_decides_every_tick_due_by_it() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     // Grain ticks resume an engine withdrawn on a withheld one.
     let mut grains = fences(&replicas);
     let withdrawn = || {
@@ -1857,8 +1836,7 @@ fn a_turn_decides_every_tick_due_by_it() {
 #[test]
 fn a_turn_straddling_the_hand_off_leaves_the_joiner_undiverged() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     replicas[2].built.store(false, Ordering::Release);
     replicas[2].exchange.with(|c, _| c.took_state());
@@ -1895,8 +1873,7 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
     set.raise = Some(50 * MS);
     // The margin it raises starts at none.
     set.starting.m = 0;
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -1987,8 +1964,7 @@ fn judged(
 fn an_engine_past_a_start_check_commits_unready_beside_the_others() {
     let mut set = Set::new(3, false);
     set.guard_ms = |k| (k == 2).then_some(2100);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     // A tick a loaded host has every engine withhold withdraws them all: only
     // a leader's baseline lets them commit again.
@@ -2075,8 +2051,7 @@ fn an_engine_that_fails_at_the_timing_in_force_is_held_and_leads_the_others() {
     set.starting.m = 0;
     set.guard_ms = |k| (k < 2).then_some(2100);
     set.tolerance = last_in_order;
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     // The new one leads no raise past its own checks.
     in_force(&replicas, |t| t.g == 2100 * MS);
     let raised = mfdk_replica::contact::Timing { m: 0, ..RAISED };
@@ -2128,8 +2103,7 @@ fn an_engine_that_fails_at_the_timing_in_force_is_held_and_leads_the_others() {
 fn a_start_check_waits_for_the_log_and_a_pass_stands() {
     let mut set = Set::new(3, false);
     set.tolerance = last_in_order;
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     judged((&replicas, &mut lanes), &set.starting, |checks| {
         checks.iter().all(|c| matches!(c, Some(None)))
@@ -2170,8 +2144,7 @@ fn a_raise_learned_late() -> Result<(), String> {
     let mut set = Set::new(3, false);
     // No merge has a tolerance that g could pass.
     set.tolerance = |_| None;
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     replicas.pop().unwrap().stop();
     enter(&replicas, RAISED);
     let raised = |replicas: &[Replica]| {
@@ -2455,8 +2428,7 @@ fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -
 #[test]
 fn a_follower_departs_through_the_gate_and_the_set_commits_on() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let mut tick = 0;
     leading(&replicas, || {
@@ -2486,8 +2458,7 @@ fn a_follower_departs_through_the_gate_and_the_set_commits_on() {
 #[test]
 fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let mut tick = 0;
     leading(&replicas, || {
@@ -2527,8 +2498,7 @@ fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
 #[test]
 fn engines_scaled_in_are_removed_from_the_voters() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let mut tick = 0;
     leading(&replicas, || {
@@ -3177,8 +3147,7 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
 #[test]
 fn a_panic_in_process_withholds_the_engines_ticks_from_its_tick_on() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splice = mfdk_replica::baseline::Splice::new(0, rate, 1, false);
     let mut catches = Vec::new();
@@ -3222,8 +3191,7 @@ fn a_panic_in_process_withholds_the_engines_ticks_from_its_tick_on() {
 #[test]
 fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splice = mfdk_replica::baseline::Splice::new(0, rate, 1, false);
     let mut catches = Vec::new();
@@ -3280,8 +3248,7 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
 #[test]
 fn a_tick_waits_while_the_core_knows_a_commit_its_timeline_lacks() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -3308,8 +3275,7 @@ fn a_tick_waits_while_the_core_knows_a_commit_its_timeline_lacks() {
 #[test]
 fn a_clock_step_fences_the_ticks_until_verified_again() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -3500,8 +3466,7 @@ fn a_fault_record_is_cleared_once_a_tick_past_its_fault_ran() {
         let mut armed = r.arm().unwrap();
         armed.enter(Stage::Process, at, last, &[]).write().unwrap();
     }
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let (feeder, _taker) = mfdk_rt::params::feed::<u64>();
     let at_rate = (
         1 << 20,
@@ -3548,8 +3513,7 @@ fn named_first(lane: &Lane, id: NodeId) -> bool {
 #[test]
 fn a_shadow_voter_resumes_on_the_units_it_computed() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     let mut tick = all_commit(&mut lanes, 0);
     let s = 2;
@@ -3588,8 +3552,7 @@ fn a_shadow_voter_resumes_on_the_units_it_computed() {
 #[test]
 fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     lanes[2].2.with(|c, _| c.set_stateless(false));
     let mut tick = all_commit(&mut lanes, 0);
@@ -3643,8 +3606,7 @@ fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
 #[test]
 fn a_shadow_voter_hashes_no_tick_it_computed_degraded() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     let mut tick = all_commit(&mut lanes, 0);
     let s = 2;
@@ -3675,8 +3637,7 @@ fn a_shadow_voter_hashes_no_tick_it_computed_degraded() {
 #[test]
 fn an_unled_sets_first_timing_entry_applies_past_the_test() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let deadline = Instant::now() + STUCK;
     let at = loop {
         let first = |r: &Replica| r.exchange.with(|c, _| Some(c.known().first()?.apply_ns));
@@ -3695,8 +3656,7 @@ fn an_unled_sets_first_timing_entry_applies_past_the_test() {
 #[test]
 fn a_tick_unanswered_at_the_lanes_last_instant_is_withheld() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     let tick = all_commit(&mut lanes, 0);
     let end = tai_now() + 40 * MS;
@@ -3718,8 +3678,7 @@ fn a_tick_unanswered_at_the_lanes_last_instant_is_withheld() {
 #[test]
 fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let tick = all_commit(&mut fences(&replicas), 0);
     let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
     let s = 2;
@@ -3745,8 +3704,7 @@ fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
 #[test]
 fn an_unverified_shadow_voter_leaves_on_no_tick_read_before_an_install() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut tick = all_commit(&mut fences(&replicas), 0);
     let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
     let s = 2;
@@ -3779,8 +3737,7 @@ fn an_unverified_shadow_voter_leaves_on_no_tick_read_before_an_install() {
 #[test]
 fn a_withdrawn_voter_with_no_output_hashed_resumes() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let tick = all_commit(&mut fences(&replicas), 0);
     let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
     let s = 1;
@@ -3810,8 +3767,7 @@ fn an_engine_late_on_the_first_timing_entry_commits_once_the_leader_decided_it()
         },
         _ => TIMING,
     };
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     // Whether engine 1 holds the entry unresolved, past its apply point.
     let late = |lane: &Lane| {
@@ -3846,8 +3802,7 @@ fn an_engine_late_on_the_first_timing_entry_commits_once_the_leader_decided_it()
 #[test]
 fn a_withdrawn_voter_with_an_output_hashed_stays_out_of_shadow() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let tick = all_commit(&mut fences(&replicas), 0);
     let mut lanes = fences(&replicas);
     let s = 1;
@@ -3862,8 +3817,7 @@ fn a_withdrawn_voter_with_an_output_hashed_stays_out_of_shadow() {
 #[test]
 fn unverified_recovery_excludes_divergence_and_a_different_key() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
     let mut tick = all_commit(&mut lanes, 0);
     let deadline = Instant::now() + STUCK;
@@ -3891,8 +3845,7 @@ fn unverified_recovery_excludes_divergence_and_a_different_key() {
 #[test]
 fn a_withdrawn_nonmember_waits_for_addition_before_unverified_recovery() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let tick = all_commit(&mut fences(&replicas), 0);
     let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
     let membership = |n| {
@@ -3939,8 +3892,7 @@ fn audio_recovery(skip: bool) {
     use mfdk_time::{Harness, IndexMath};
 
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     all_commit(&mut fences(&replicas), 0);
     let rate = common::rate();
     let mut catches = Vec::new();
@@ -4038,8 +3990,7 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
     use mfdk_replica::contact::Tick;
 
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     let first = all_commit(&mut lanes, 0);
     let (fence, decider, exchange) = &mut lanes[0];
@@ -4126,8 +4077,7 @@ fn an_is12_write_applies_on_every_engine_once_every_engine_announced_it() {
     for is12 in [true, false] {
         let mut set = Set::new(3, false);
         set.is12 = is12;
-        let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-        formed(&replicas, &set.ids());
+        let replicas = start_set(&set);
         let mut fences = fences(&replicas);
         let mut tick = 0;
         leading(&replicas, || {
@@ -4209,8 +4159,7 @@ fn settled(mut send: impl FnMut() -> (u16, Value), mut between: impl FnMut()) ->
 #[test]
 fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let mut tick = 0;
     leading(&replicas, || {
@@ -4307,8 +4256,7 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
 #[test]
 fn a_replica_answers_a_waiting_command_once_its_merged_flow_holds_it() {
     let set = Set::new(3, false);
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let mut tick = 0;
     let body = r#"{"args": {"to": 3}}"#;
@@ -4366,8 +4314,7 @@ fn a_replica_answers_a_waiting_command_once_its_merged_flow_holds_it() {
 fn a_connection_patched_on_one_replica_is_every_replicas() {
     let mut set = Set::new(3, false);
     set.is05 = vec![SENDER.into()];
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     let domain = tempfile::TempDir::new().unwrap();
     let mut fences = fences(&replicas);
     let mut tick = 0;
@@ -4504,8 +4451,7 @@ fn refuses_alone(last: Replica, domain: &std::path::Path) {
 fn a_scheduled_connection_applies_though_its_leader_is_lost() {
     let mut set = Set::new(3, false);
     set.is05 = vec![SENDER.into()];
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     let domain = tempfile::TempDir::new().unwrap();
     let mut fences = fences(&replicas);
     let mut tick = 0;
@@ -4598,8 +4544,7 @@ fn check_view_cursor(restamp: bool) {
     use mfdk_describe::vocab::from_vocabulary;
 
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let ty = from_vocabulary(&common::state_type(), &serde_json::Map::new()).unwrap();
     // UTF-16 orders the second key first, and UTF-8 the first, so the
     // canonical encoding orders them unlike serde_json's.
@@ -4943,8 +4888,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         (out, received)
     }
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let ty = from_vocabulary(&common::state_type(), &serde_json::Map::new()).unwrap();
     let states = [json!({"value": 5}), json!({"value": 5, "hidden": 1})];
     let states = states.map(|s| codec::encode(&ty, &s).unwrap());
@@ -5262,8 +5206,7 @@ fn a_restored_state_never_moves_the_cursor_back() {
     use mfdk_replica::timeline::Reduced;
 
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -5334,8 +5277,7 @@ fn an_input_observed_down_is_lost_in_every_view_from_its_apply_point() {
     use mfdk_replica::timeline::Reduced;
 
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -5460,8 +5402,7 @@ fn closed_input_digest(r: &Replica) -> u64 {
 fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
     let mut set = Set::new(3, false);
     set.is05 = vec![RECEIVER.into()];
-    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let mut replicas = start_set(&set);
     let domain = tempfile::TempDir::new().unwrap();
     let mut lanes = fences(&replicas);
     let mut tick = 0;
@@ -5600,8 +5541,7 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
 #[test]
 fn an_unknown_departure_leaves_the_gate_once_the_others_depart() {
     let set = Set::new(3, false);
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let r = &replicas[2];
     let mut drain = r.depart(|_| None, r.departure);
     assert_eq!(r.drain(&mut drain), Step::Wait { gated: true });

@@ -6,10 +6,9 @@ mod common;
 
 use std::time::Instant;
 
-use common::{DATA_BYTES, STUCK, Set, all_commit, decide, decide_computed, fences, formed};
+use common::{DATA_BYTES, STUCK, Set, all_commit, decide, decide_computed, fences, start_set};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::lane::Content;
-use mfdk_runtime::replica::Replica;
 use mfdk_runtime::verifier::{Hashed, Shadow};
 
 #[global_allocator]
@@ -18,8 +17,7 @@ static ALLOC: Counting = Counting;
 #[test]
 fn the_fence_decides_without_allocating() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let (mut allocations, mut committed) = (0, 0);
     for tick in 0..200 {
@@ -44,8 +42,7 @@ fn the_fence_decides_without_allocating() {
 #[test]
 fn the_fence_hashes_a_tick_withheld_in_shadow_without_allocating() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     let mut tick = all_commit(&mut fences, 0);
     fences[2].2.with(|c, _| c.set_shadow(true));

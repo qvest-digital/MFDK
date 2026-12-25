@@ -15,7 +15,7 @@ use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, REORDER, RETAKE, commands, commit, defaults, derives,
     enable, entry, timeline,
 };
-use common::{MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed};
+use common::{MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed, start_set};
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
 use mfdk_describe::tick::Outcome;
@@ -754,8 +754,7 @@ fn set() -> (Set, Vec<Replica>, usize, u64) {
 
 /// As [`set`], with the engines of `set`.
 fn form(set: Set) -> (Set, Vec<Replica>, usize, u64) {
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let leader = replicas
         .iter()
         .position(|r| r.raft.metrics().borrow().current_leader == Some(r.id))
