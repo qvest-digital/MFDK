@@ -150,8 +150,9 @@ held silent can trail the tick by `2 (w + D + g)`, and counts up to that.
 A commit by rank can also be under way, unheard, as the naming applies. The
 engine named first therefore resumes only once it passed the fence for the
 tick, since it hears nobody while it is cut off, and each engine it hears told
-what became of every tick it withheld (`Contact::withheld_untold`). It waits
-up to the bound of each tick. A tick it held already as the naming applied can
+what became of every tick it withheld (`Contact::withheld_untold`). One that
+replays its log decides no tick, so it is not waited for. The engine named
+first waits up to the bound of each tick. A tick it held already as the naming applied can
 still go to another, so that one resumes it only by committing through.
 
 Two engines can lose the link between them while both reach the witness.
@@ -406,8 +407,12 @@ first:     none named yet: a committing replica that reports a key,
            other candidate, on base or not
 held back: for a class-3 function, one of the same key that would put
            first an engine that does not commit, while a voter the
-           leader hears relays that one it holds silent commits and
-           processed up to w + D behind the newest engine heard
+           leader hears relays that one it holds silent commits
+hangs:     what it last processed lies more than a tick and
+           2 (w + D + g) behind the newest engine heard, though its
+           reports go on; the leader counts it as silent then. A clock
+           not verified or judged out sets no newest, nor does an engine
+           that replays its log
 apply at:  the floor the entry is stamped at; for each further naming in
            a row made while no engine heard commits, 1, 3, then 7 leads
            past it, so an engine slow to learn one learns the next in
@@ -479,8 +484,9 @@ withdrawn, and the leader renames the baseline once it stalls.
 
 Where ticks are shorter than the hold, a withdrawn replica's undecided
 ticks queue up, each to the end of its hold, beside an engine that is not
-silent and gives no evidence: one heard through another voter alone, or one
-that decides no tick yet, as it starts or replays its log. From the due time
+silent and gives no evidence: one heard through another voter alone, one that
+decides no tick yet, as it starts or replays its log, or one that hangs
+(`Contact::hangs`). From the due time
 of the tick a naming resumes the replica from, it then withholds the ticks
 before that one, so that tick is decided in time.
 

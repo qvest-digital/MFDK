@@ -423,7 +423,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // whose evidence cannot arrive.
     let gives_way = (contact.named_next(t.start))
         .is_some_and(|at| now >= at + (t.due - t.start) + c.k)
-        && contact.engine_untelling(now);
+        && contact.engine_untelling(t.end - t.start, now);
     let held = held.is_some();
     let (decision, branch) = if let Some(b) = cause(contact, c, now) {
         (Decision::Withheld, b)
@@ -590,11 +590,12 @@ mod tests {
 
     // Ticks of 1 ms wait behind each other, each up to its hold end 18 ms
     // past its due time. A naming that applies meanwhile resumes the voter
-    // at the tick it applies at. Beside an engine that starts, whose evidence
-    // cannot arrive, the ticks before it give way, so it commits in time.
+    // at the tick it applies at. Beside an engine that starts or hangs, whose
+    // evidence cannot arrive, the ticks before it give way, so it commits in
+    // time.
     // Beside one that decides its ticks each waits its hold.
     #[test]
-    fn a_naming_resumes_a_voter_beside_an_engine_that_starts() {
+    fn a_naming_resumes_a_voter_beside_an_engine_that_starts_or_hangs() {
         const BAD: u64 = 40;
         const NAMED: u64 = 70;
         let tick = |index: u64| Computed {
@@ -609,9 +610,11 @@ mod tests {
             ..computed(if index == BAD { 7 } else { 0 })
         };
         type Tells = fn(&mut Contact, u64);
-        let cases: [(Tells, bool); 3] = [
+        let cases: [(Tells, bool); 4] = [
             (|c, _| c.set_processed(None, None), true),
             (|c, now| c.replaying(now), true),
+            // It hangs.
+            (|c, _| c.set_processed(Some(0), None), true),
             (|c, now| c.set_processed(Some(now), None), false),
         ];
         for (case, (tells, resumes)) in cases.into_iter().enumerate() {
@@ -620,6 +623,7 @@ mod tests {
             let mut next = 30;
             for now in (0..120 * MS).step_by(MS as usize) {
                 if now.is_multiple_of(PERIOD) {
+                    cs[0].set_processed(Some(next * MS), None);
                     tells(&mut cs[1], now);
                     round(&mut cs, now, &[]);
                 }
@@ -635,6 +639,70 @@ mod tests {
                 }
             }
             assert_eq!(cs[0].withdrawn().is_none(), resumes, "case {case}");
+        }
+    }
+
+    // A held tick gives way once the tick a naming resumes the voter from is
+    // due, its compute allowance included, and no earlier: 10 ms before its
+    // own hold end here. It waits for that end where the naming puts another
+    // first, where it applies at this very tick, and where only a learner
+    // starts, as the evidence of the engines may still arrive.
+    #[test]
+    fn a_held_tick_gives_way_only_to_a_later_one_that_resumes_the_voter() {
+        const NAMED: u64 = 70;
+        const K: u64 = 5;
+        let tick = |index: u64| Computed {
+            tick: Tick {
+                output: 0,
+                index,
+                start: index * MS,
+                end: (index + 1) * MS,
+                due: (index + 11) * MS,
+            },
+            boundary: index * MS,
+            k: K * MS,
+            ..computed(0)
+        };
+        for (held, first, learner, gives_way) in [
+            (60, 1, false, true),
+            (60, 2, false, false),
+            (NAMED, 1, false, false),
+            (60, 1, true, false),
+        ] {
+            let mut cs = mesh();
+            if learner {
+                let mut config = Config::default();
+                let set = Fixed::from_slice(&[1, 2]).unwrap();
+                config.sets.push(set).unwrap();
+                for c in &mut cs {
+                    c.set_config(config.clone(), &[3]);
+                }
+            }
+            cs[0].set_stateless(true);
+            let mut decided = None;
+            for now in (0..120 * MS).step_by(MS as usize) {
+                if now.is_multiple_of(PERIOD) {
+                    cs[1].set_processed(Some(now), None);
+                    round(&mut cs, now, &[]);
+                }
+                if now == 40 * MS {
+                    cs[0].withdraw(40 * MS);
+                    let order = naming(&[first], 0, NAMED * MS, 7);
+                    cs[0].follow(crate::store::Change::Committed(&order), now);
+                }
+                if now == (held + 11 + K) * MS {
+                    let digest = degraded(&cs[0], &tick(held), now);
+                    let until = hold_cap(&T, tick(held).tick.due, K * MS);
+                    cs[0].set_status(&tick(held).tick, Kind::Held, digest, 1, Ids::new(), until);
+                }
+                if now >= (held + 11 + K) * MS && decided.is_none() {
+                    decided = step(&mut cs[0], &tick(held), now).map(|d| (d, now / MS));
+                }
+            }
+            let end = held + 11 + K + (T.d + T.w) / MS;
+            let at = if gives_way { NAMED + 11 + K } else { end };
+            let what = format!("{held} {first} {learner}");
+            assert_eq!(decided, Some((Decision::Withheld, at)), "{what}");
         }
     }
 

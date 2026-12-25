@@ -4145,14 +4145,43 @@ impl Contact {
             .filter(|(_, own)| own.role == Role::Engine)
     }
 
+    /// Whether engine `voter` hangs at `now`: it reports on, or another voter
+    /// relays that it does, and processes no more. What it last processed lies
+    /// further behind the newest end an engine heard processed than that of one
+    /// at work can: a tick of `tick` ns, which it processes as one, its hold,
+    /// the age of its report and that of one that relays it, on a clock within
+    /// 2g. As for [`Contact::estimate`], an engine whose clock is unverified or
+    /// judged out sets no newest end, nor does one that replays its log, which
+    /// counts as processed up to now.
+    pub fn hangs(&self, voter: NodeId, tick: u64, now: u64) -> bool {
+        let sets = |id: NodeId, o: &Own| {
+            let verified = match id == self.me {
+                true => self.clock_verified(now),
+                false => o.clock_verified,
+            };
+            verified && !o.replaying && !self.clock_out.contains(&id)
+        };
+        let newest = (self.counted_own(now))
+            .filter(|(id, o)| sets(*id, o))
+            .filter_map(|(_, o)| o.processed)
+            .max();
+        let own = match voter == self.me {
+            true => Some(self.own),
+            false => self.fresh(voter, now),
+        };
+        let processed = own.and_then(|o| o.processed);
+        processed.is_some_and(|p| newest.is_some_and(|n| p + tick + self.trail(now) < n))
+    }
+
     /// Whether an engine voter that is not silent gives no evidence: it is
-    /// heard through another voter alone, or decides no tick yet, as it
-    /// starts or replays its log.
-    pub(crate) fn engine_untelling(&self, now: u64) -> bool {
+    /// heard through another voter alone, it decides no tick yet, as it
+    /// starts or replays its log, or none any more, as it hangs. A tick
+    /// lasts `tick` ns.
+    pub(crate) fn engine_untelling(&self, tick: u64, now: u64) -> bool {
         let voters = self.peers.iter().map(|p| p.id).filter(|&v| self.member(v));
         let mut owns = voters.filter_map(|v| Some((v, self.fresh(v, now)?)));
         owns.any(|(v, o)| {
-            let undecided = o.replaying || o.processed.is_none();
+            let undecided = o.replaying || o.processed.is_none() || self.hangs(v, tick, now);
             o.role == Role::Engine && (undecided || self.silent(v, now))
         })
     }
@@ -4203,15 +4232,8 @@ impl Contact {
     /// them, this voter included, for [`crate::baseline::Naming::name`].
     /// A voter not heard yet is left out.
     pub fn candidates(&self, now: u64) -> Vec<crate::baseline::Candidate> {
-        // One that hangs reports on without processing: its word counts while
-        // it keeps up with the engines heard, but for the time of a silence.
-        let processed = |(_, o): (NodeId, Own)| o.processed;
-        let newest = self.counted_own(now).filter_map(processed).max();
-        let behind = self.timing(now).silence();
-        let keeps_up = |o: &Own| o.processed.is_some_and(|p| Some(p + behind) >= newest);
-        let on_air_unheard = |v: NodeId| {
-            (self.relayed(now)).any(|(id, o)| id == v && self.committing(&o, now) && keeps_up(&o))
-        };
+        let on_air_unheard =
+            |v: NodeId| (self.relayed(now)).any(|(id, o)| id == v && self.committing(&o, now));
         let mut seen = Ids::new();
         let mut out = Vec::new();
         for &v in self.config.sets.iter().flatten() {

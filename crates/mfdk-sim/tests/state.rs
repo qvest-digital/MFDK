@@ -243,3 +243,43 @@ fn an_engine_that_hangs_behind_a_lost_link_does_not_keep_the_other_out() {
         }
     }
 }
+
+// An engine stops processing while its reports go on, and the only one that
+// writes, or that could next, decides a tick late. The one that hangs gives
+// no evidence and commits nothing: it is not waited for, nor named, whether
+// it leads or not.
+#[test]
+fn an_engine_that_hangs_heard_directly_does_not_keep_the_other_out() {
+    for tau in [1, 5, 10, 20, 40] {
+        for (witness, state, hung) in (0..8).map(|i| (i & 1 == 0, i & 2 == 0, i >> 2)) {
+            for seed in 0..2 {
+                let block = (tau < 20).then_some(48 * tau);
+                let mut case = stateful(seed, block, &[]);
+                if state {
+                    case = declared(case);
+                }
+                case.rate = Rate::new(1_000 / tau as i64, 1).unwrap();
+                case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+                case.witness = witness;
+                if !witness {
+                    case.input.as_mut().unwrap().crashes = vec![(2, 300)];
+                }
+                case.run_ms = 5_000;
+                let stall = |voter, part, at_ms, len| Stall {
+                    voter,
+                    part,
+                    at_ms,
+                    len: len * MS,
+                };
+                case.stalls = vec![
+                    stall(hung, Part::Read, 1_000, 10_000),
+                    stall(1 - hung, Part::Decide, 1_200, 12 + tau),
+                ];
+                let o = run(&case);
+                let what = format!("{tau} ms, witness {witness}, state {state}, {hung}, {seed}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
+                assert!(o.gap_ms < 300, "{what}: silent for {} ms", o.gap_ms);
+            }
+        }
+    }
+}

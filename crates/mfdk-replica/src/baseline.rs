@@ -8,7 +8,8 @@
 //! key and versions. A replica of another key computes nothing.
 //!
 //! ```text
-//! candidate: heard, clock verified, not excluded, state built
+//! candidate: heard, not hanging ([`Contact::hangs`]), clock verified, not
+//!            excluded, state built
 //! order:     not filling, then ready, then not diverged, then by id
 //! key:       another key at the roll's target revision, of versions
 //!            equal to or above the baseline's, once enough of its
@@ -41,6 +42,8 @@
 //!            process that unit, or withheld for a cause from the apply
 //!            point
 //! ```
+//!
+//! [`Contact::hangs`]: crate::contact::Contact::hangs
 //!
 //! A sole voter commits unnamed. A replica that learned the naming only
 //! past its apply deadline ranks after every named one, since the others

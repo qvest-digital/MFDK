@@ -3858,6 +3858,73 @@ fn a_baseline_committing_nothing_past_its_start_bound_is_stalled() {
     assert!(candidates[1].committing && !candidates[2].committing);
 }
 
+// An engine hangs once what it processed lies further behind the newest end
+// processed than a whole tick, a hold and the age of two reports take, on
+// clocks 2g apart, at every tick length. It is judged alike where it is
+// heard, relayed, or this voter itself. An engine that replays its log, or
+// whose clock is unverified or judged out, sets no newest end.
+#[test]
+fn an_engine_hangs_once_it_trails_by_more_than_one_at_work_can() {
+    const NOW: u64 = 100 * MS;
+    for tick in [MS, 5 * MS, 20 * MS, 41_708_333] {
+        let most = tick + 2 * (T.w + T.d + T.g);
+        for cut in [&[][..], &[(1, 2)]] {
+            for (hung, newest) in [(1, 0), (0, 1)] {
+                for (behind, hangs) in [(0, false), (most, false), (most + 1, true)] {
+                    let mut cs = mesh(3);
+                    cs[newest].set_processed(Some(NOW), None);
+                    cs[hung].set_processed(Some(NOW - behind), None);
+                    rounds(&mut cs, 0, NOW, cut);
+                    // A peer that is silent sets no newest end either.
+                    let hangs = hangs && (cut.is_empty() || newest == 0);
+                    let voter = hung as NodeId + 1;
+                    let what = format!("{tick} {cut:?} {voter} {behind}");
+                    assert_eq!(cs[0].hangs(voter, tick, NOW), hangs, "{what}");
+                }
+            }
+        }
+    }
+    let ahead = |edit: &dyn Fn(&mut [Contact])| {
+        let mut cs = mesh(3);
+        for c in &mut cs[..2] {
+            c.set_processed(Some(NOW), None);
+        }
+        cs[2].set_processed(Some(NOW + 1_000 * MS), None);
+        rounds(&mut cs, 0, NOW, &[]);
+        edit(&mut cs);
+        cs[0].hangs(2, MS, NOW)
+    };
+    assert!(ahead(&|_| ()));
+    assert!(!ahead(&|cs| {
+        cs[2].replaying(NOW + 1_000 * MS);
+        round(cs, NOW, &[]);
+    }));
+    assert!(!ahead(&|cs| {
+        cs[2].clock_step(NOW);
+        round(cs, NOW, &[]);
+    }));
+    assert!(!ahead(&|cs| cs[0].clock_out.push(3).unwrap()));
+}
+
+// The leader heeds that another voter relays an engine on air only where the
+// function keeps state: without, two engines commit one content.
+#[test]
+fn a_relayed_commit_counts_for_a_function_with_state_alone() {
+    for stateless in [false, true] {
+        let mut cs = mesh(3);
+        for c in &mut cs {
+            c.set_stateless(stateless);
+            c.set_built(true, false);
+            c.set_processed(Some(60 * MS), None);
+        }
+        round(&mut cs, 0, &[]);
+        rounds(&mut cs, PERIOD, 60 * MS, &[(1, 2)]);
+        let all = cs[0].candidates(60 * MS);
+        let unheard = all.iter().map(|c| c.unheard).collect::<std::vec::Vec<_>>();
+        assert_eq!(unheard, [false, !stateless, false]);
+    }
+}
+
 // The start bound lapses on any counted replica's processed end,
 // whatever its clock: with every clock unverified, so that nobody
 // commits, the baseline still stalls.

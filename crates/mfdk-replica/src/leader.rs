@@ -795,14 +795,22 @@ impl Leader {
         let e = contact.estimate(now)?;
         let floor = self.floor(math, contact, e);
         let lead = self.lead.ns();
+        // One that hangs counts as silent: it commits nothing, whatever it
+        // reports.
+        let tick = |s: &Splice| math.time_of(s.rate, 1) - math.time_of(s.rate, 0);
+        let tick = splices.iter().map(tick).max();
+        let hangs = |v| tick.is_some_and(|tick| contact.hangs(v, tick, now));
         let current = contact.current(math, splices, lead, now);
         let current = current.as_ref().map(|(named, silent, stalled)| Current {
             named,
-            silent: *silent,
+            silent: *silent || named.order.first().is_some_and(|&v| hangs(v)),
             stalled: *stalled,
             engines: contact.engines(),
         });
         let mut candidates = contact.candidates(now);
+        for c in candidates.iter_mut().filter(|c| hangs(c.id)) {
+            (c.heard, c.committing, c.on_air, c.unheard) = (false, false, false, false);
+        }
         off_base(&mut candidates, self.with_base.as_deref());
         let wait = self.naming.backoff(&candidates) * lead;
         // An earlier leader's naming can apply past the floor. One logged
