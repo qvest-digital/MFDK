@@ -2767,6 +2767,32 @@ mod tests {
         }
     }
 
+    // Engine 3 withheld a tick for a command it holds unresolved, and engine 1
+    // committed it from other commands. That puts the state of engine 3 in
+    // doubt, but no reset cures it: only a read that failed counts as misread.
+    #[test]
+    fn a_tick_in_doubt_for_its_commands_alone_is_no_misread() {
+        use openraft::{CommittedLeaderId, LogId};
+        let mut bad = in_contact().remove(2);
+        bad.set_stateless(false);
+        bad.misread(1);
+        for (digest, misread) in [(0, false), (5, true)] {
+            let mut cs = in_contact();
+            cs[2].set_stateless(false);
+            let id = LogId::new(CommittedLeaderId::new(1, 1), 5);
+            cs[2].committed(id, TICK.start, None, TICK.start);
+            let late = TICK.due + cs[2].timing(TICK.start).d;
+            let decided = step(&mut cs[2], &computed(digest), late);
+            assert_eq!(decided, Some(Decision::Withheld));
+            cs[0].set_status(&TICK, Kind::Committed, 7, 0, Ids::new(), u64::MAX);
+            for k in 1..=2 {
+                round(&mut cs, late + k * PERIOD, &[]);
+            }
+            assert_ne!(cs[2].apart(), 0, "{digest}");
+            assert_eq!(cs[2].apart() == bad.apart(), misread, "{digest}");
+        }
+    }
+
     // Engine 3 is in shadow over a doubt. One that withheld a clean tick keeps
     // it there only while it can commit itself: not under another key, as in
     // a roll, nor while it departs or its clock is not verified.
