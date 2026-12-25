@@ -295,6 +295,32 @@ pub fn for_key_alone(contact: &Contact, c: &Computed, branch: Branch, now: u64) 
         }
 }
 
+/// Counts the tick `back` before that of `c`, which the runtime withheld
+/// itself and never hands over, as [`step`] counts one it looks at past its
+/// bound: a peer can have committed it from another state, on this voter's
+/// silence. Its bad reads the next tick handed over names
+/// ([`Contact::misread`]). A function without state commits on.
+pub fn passed_over(contact: &mut Contact, c: &Computed, back: u64, now: u64) {
+    if contact.stateless() {
+        return;
+    }
+    let ago = back * (c.tick.end - c.tick.start);
+    let t = Tick {
+        index: c.tick.index - back,
+        start: c.tick.start - ago,
+        end: c.tick.end - ago,
+        due: c.tick.due - ago,
+        ..c.tick
+    };
+    let until = hold_cap(&contact.timing(t.start), t.due, c.k);
+    let (digest, rank) = (contact.apart(), contact.rank(t.start));
+    contact.withdraw(t.start);
+    if contact.in_doubt(t.start, now) {
+        contact.missed(t.end);
+    }
+    contact.set_status(&t, Kind::Withheld, digest, rank, Ids::new(), until);
+}
+
 /// Decides `c` at `now`, or `None` while it waits. A decided tick's status
 /// goes to the reports, and the entries held in time up to its start,
 /// applied by then, leave the contact core.
@@ -1468,6 +1494,59 @@ mod tests {
                 round(&mut cs, now, if silent { &[(2, 1)] } else { &[] });
             }
             let case = format!("{withheld} {second}");
+            assert_eq!(step(&mut cs[0], &c, c.tick.due), decision, "{case}");
+        }
+    }
+
+    // Engine 1 read a tick its runtime withheld without a command that is
+    // unresolved: its state may lack what the others' holds.
+    #[test]
+    fn a_tick_passed_over_under_an_unresolved_command_puts_the_state_in_doubt() {
+        use openraft::{CommittedLeaderId, LogId};
+        for (at, doubted) in [(20 * MS, true), (60 * MS, false)] {
+            let mut cs = in_contact();
+            cs[0].set_stateless(false);
+            let id = LogId::new(CommittedLeaderId::new(1, 1), 5);
+            cs[0].committed(id, at, None, at);
+            passed_over(&mut cs[0], &at_tick(3), 1, 0);
+            assert_eq!(cs[0].apart() != 0, doubted, "{at}");
+        }
+    }
+
+    // Engine 1 stood still over tick 2, which its runtime withheld without a
+    // step. Engine 2 may have committed it on that silence, so engine 1 stays
+    // out of tick 3 until engine 2 tells, also where every state missed a read
+    // and a naming puts engine 1 first. Without state it commits.
+    #[test]
+    fn a_tick_passed_over_counts_as_one_withheld() {
+        use crate::store::Change;
+        let c = at_tick(3);
+        for (stateless, named, over, decision) in [
+            (false, false, true, None),
+            (false, true, true, None),
+            (false, true, false, Some(Decision::Committed)),
+            (true, false, true, Some(Decision::Committed)),
+            (false, false, false, Some(Decision::Committed)),
+        ] {
+            let mut cs = in_contact();
+            for e in &mut cs {
+                e.set_built(true, false);
+                e.set_processed(Some(60 * MS), None);
+            }
+            cs[0].set_stateless(stateless);
+            if named {
+                for e in &mut cs {
+                    e.missed(1);
+                    e.follow(Change::Committed(&naming(&[1], 0, 40 * MS, 7)), 0);
+                }
+            }
+            if over {
+                passed_over(&mut cs[0], &c, 1, 0);
+            }
+            for now in (TICK.due..=c.tick.due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            let case = format!("{stateless} {named} {over}");
             assert_eq!(step(&mut cs[0], &c, c.tick.due), decision, "{case}");
         }
     }

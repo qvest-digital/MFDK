@@ -3599,6 +3599,28 @@ fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
     assert_eq!(committed, [true; 3]);
 }
 
+// The lanes withheld a tick themselves, so no fence decided it. The engine
+// that carries state withdraws over it, as another may have committed it from
+// its own state; those that carry none commit on.
+#[test]
+fn an_engine_with_state_withdraws_over_a_tick_its_lane_withheld() {
+    let set = Set::unled();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    lanes[2].2.with(|c, _| c.set_stateless(false));
+    let tick = all_commit(&mut lanes, 0);
+    let withdrawn = |l: &Lane| l.2.with(|c, _| c.withdrawn().is_some());
+    let (set, own) = ([5; DATA_BYTES], [6; DATA_BYTES]);
+    decide_apart(&mut lanes, tick, [&set, &set, &own], [0; 3]);
+    assert_eq!([0, 1, 2].map(|i| withdrawn(&lanes[i])), [false; 3]);
+    decide_apart(&mut lanes, tick + 2, [&set, &set, &own], [0; 3]);
+    assert_eq!(
+        [0, 1, 2].map(|i| withdrawn(&lanes[i])),
+        [false, false, true]
+    );
+}
+
 // A voter in shadow hashes a tick only when shadow alone withholds it: a
 // tick it computed degraded is not hashed, so no unit of one resumes it,
 // though its grain equals the committed one. It resumes once it computes

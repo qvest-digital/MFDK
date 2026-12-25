@@ -160,7 +160,10 @@ withholds the bad tick and commits through on equal digests after it.
 A tick the runtime withholds itself, done after its bound or computed
 without its params or the denormal mode, is not handed to the fence. The
 next tick that is names the end of the newest bad tick before it, and an
-engine that never decided that one counts it as withheld.
+engine that never decided that one counts it as withheld. An engine that
+carries state withdraws over each such tick and reports it withheld, as over
+one its fence finds late (`withhold::passed_over`): another can have committed
+it from its own state on this one's silence.
 
 The comparison needs a hash. An engine of a class-3 function whose outputs
 are all L2 has none, so after a bad tick it always diverges and takes the

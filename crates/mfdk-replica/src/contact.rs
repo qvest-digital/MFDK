@@ -1288,6 +1288,10 @@ impl Contact {
         }
     }
 
+    pub(crate) fn stateless(&self) -> bool {
+        self.stateless
+    }
+
     /// Whether the component carries nothing from tick to tick, so that no
     /// tick it withheld can make a later one wrong.
     pub fn set_stateless(&mut self, stateless: bool) {
