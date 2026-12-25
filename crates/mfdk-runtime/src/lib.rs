@@ -96,13 +96,12 @@ use serde_json::{Value, json};
 
 use crate::build::{Build, BuiltLane};
 use crate::catch::Catch;
-use crate::control::{Control, Plane};
+use crate::control::{Control, Plane, Run, Work};
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::instance::Instance;
-use crate::on_air::Observer;
 use crate::reducer::Reduction;
 use crate::start::Booked;
-use crate::verifier::{Hashed, Verifier};
+use crate::verifier::Hashed;
 
 /// The argument that prints the descriptor and exits.
 pub const DESCRIBE: &str = "--mfdk-describe";
@@ -1180,7 +1179,7 @@ where
         sent,
         reported,
     } = built_lane;
-    let mut schedule = build.schedule;
+    let schedule = build.schedule;
     if let Some((r, _)) = &replica {
         r.exchange.with(|c, now| c.set_building(Vec::new(), now));
     }
@@ -1254,11 +1253,10 @@ where
         ),
         None => None,
     };
-    let replay_schedule = schedule;
     let mut joiner = match (joining, &replay_domain, &replica, replay) {
         (Some((giver, max)), Some(domain), Some((r, _)), Some(reduction)) => Some(class3::Joiner {
             replica: r,
-            schedule: &replay_schedule,
+            schedule: &schedule,
             lane: lane.replay(),
             inputs: reducer.inputs.replay(),
             domain,
@@ -1270,16 +1268,6 @@ where
         _ => None,
     };
 
-    let (inputs, watched, tau) = (&instance.inputs, &instance.inputs, instance.tau);
-    let domain_id = &instance.domain_id;
-    let read_inputs = || instance.read_inputs();
-    let definition = |r: Option<&replica::Replica>, i, now| instance.definition(r, i, now);
-    let floor_sources =
-        |r: Option<&replica::Replica>, singleton: &[String]| instance.floor_sources(r, singleton);
-    let input_floors = || instance.input_floors();
-    let seen_store = plane.seen;
-    let (mut probe, mut bound) = (build.probe, build.bound);
-    let (mut reports, mut reported) = (reports, reported);
     let stop = AtomicBool::new(false);
     let joined = AtomicBool::new(false);
     let function_thread = Thread {
@@ -1290,24 +1278,18 @@ where
             .filter(|_| hard_rt),
         priority: hard_rt.then_some(priority),
     };
-    // What the arrival observer last saw of each input: a replica's, which
-    // its leader and reducer read, or a singleton's, which its input loop
-    // reads.
+    let run = Run {
+        plane: &plane,
+        schedule,
+        verified: &verified,
+        sent: &sent,
+        nmos: nmos.as_ref(),
+        margin: &margin_in_force,
+        stop: &stop,
+    };
     let ended = thread::scope(|s| {
         // The control plane's threads, each until the stop.
         let mut control = Control::new(&stop);
-        if let Some(decider) = decider.as_mut() {
-            let (stop, math) = (&stop, &math);
-            let spawned = control.spawn(s, "fence", move || {
-                while !stop.load(Ordering::Acquire) {
-                    decider.turn(math);
-                    decider.wait();
-                }
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
         // The verifier hashes each unit the lane committed, read back
         // from the member flows, for the contact core's reports. The
         // hand-off holds the ticks of as many units as a report carries,
@@ -1316,176 +1298,21 @@ where
         let span = if continuous { PAGE.div_ceil(block) } else { 1 };
         let (committed, ticks) = std::sync::mpsc::sync_channel(UNITS * span as usize);
         let committed = replica.as_ref().map(|_| committed);
-        if let Some((r, _)) = &replica {
-            let (stop, domain, verified) = (&stop, &domain, &verified);
-            let spawned = control.spawn(s, "verifier", move || {
-                let opened = Verifier::open(domain, verified, math, (rate, block), seed);
-                let (mut verifier, absent) = opened;
-                for (flow, absent) in absent {
-                    let why = not_opened(&absent);
-                    log(
-                        events::VERIFIER_UNOPENED,
-                        &format!("member flow {flow} does not read back, not hashed: {why}"),
-                        json!({"flow": flow}),
-                    );
-                }
-                while !stop.load(Ordering::Acquire) {
-                    if let Ok(tick) = ticks.recv_timeout(POLL)
-                        && !r.commands.verify(tick, &mut verifier, |u| {
-                            r.exchange.with(|c, _| c.record_unit(u))
-                        })
-                    {
-                        obs.unhashed();
-                    }
-                }
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
-        {
-            let (stop, threads, ticks) = (&stop, &threads, schedule);
-            let alone = single.take();
-            let replica = replica.as_ref().map(|(r, _)| r);
-            let seen = seen_store;
-            let margin = &*margin_in_force;
-            let (floor, most) = (input_floors(), base.m.saturating_add(raise));
-            let spawned = control.spawn(s, "reducer", move || {
-                let t = Thread {
-                    denormal: true,
-                    cpu: None,
-                    priority: None,
-                };
-                if threads.set_up(&t).is_some() {
-                    stop.store(true, Ordering::Release);
-                    return;
-                }
-                let ran = match (replica, alone) {
-                    (Some(r), _) => reducer::run(reducer, r, &ticks, first, stop),
-                    (None, Some(log)) => {
-                        let ticks = (&ticks, first, margin);
-                        let floors = (&floor, most);
-                        reducer::run_single(reducer, log, seen, ticks, floors, || math.now(), stop)
-                    }
-                    (None, None) => Ok(()),
-                };
-                if let Err(refused) = ran {
-                    let _ = threads.refused.set(refused);
-                    stop.store(true, Ordering::Release);
-                }
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
-        if let (Some((d, calls)), Some((r, _)), Some(halted)) =
-            (donation.as_mut(), &replica, &halted)
-        {
-            let (stop, built) = (&stop, &r.built);
-            let spawned = control.spawn(s, "donor", move || {
-                class3::donate(calls, d, F::COMPUTE_VERSION, (built, halted), stop)
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
-        if let Some(j) = joiner.as_mut() {
-            let (stop, math, threads) = (&stop, &math, &threads);
-            let spawned = control.spawn(s, "replay", move || {
-                let set_up = Thread {
-                    denormal: true,
-                    cpu: None,
-                    priority: None,
-                };
-                let joined = match threads.set_up(&set_up) {
-                    Some(refused) => Err(refused),
-                    None => class3::join(j, math, stop),
-                };
-                // A join that ended holds no start series.
-                obs.replay_too_slow(false);
-                if let Err(exit) = joined {
-                    let _ = threads.refused.set(exit);
-                    stop.store(true, Ordering::Release);
-                }
-                // A control thread runs until the stop.
-                while !stop.load(Ordering::Acquire) {
-                    thread::sleep(POLL);
-                }
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
-        if let Err(e) = plane.leader(s, &mut control, &stop) {
+        let work = Work {
+            decider: decider.as_mut(),
+            ticks,
+            seed,
+            reducer,
+            single: single.take(),
+            first,
+            most: base.m.saturating_add(raise),
+            donation: donation.as_mut(),
+            halted: halted.as_deref(),
+            joiner: joiner.as_mut(),
+            secrets_dir: secrets_dir.as_deref().map(Path::new),
+        };
+        if let Err(e) = run.spawn(s, &mut control, work) {
             return e;
-        }
-        // The arrival observer measures how late each input becomes
-        // readable, for the margin a replica reports it needs, and sees
-        // the flow each input reads.
-        if let Some((r, _)) = &replica {
-            // A grain arrives each index, audio each tick.
-            r.exchange.with(|c, now| {
-                for (i, spec) in (0..).zip(watched) {
-                    let every = if spec.format.discrete() {
-                        tick_ns(rate, 1)
-                    } else {
-                        tau
-                    };
-                    c.arrival_period(i, every, now);
-                }
-            });
-        }
-        if let Err(e) = plane.arrivals(s, &mut control, &stop) {
-            return e;
-        }
-        // Reads the flows consumers read, for the requests that wait for
-        // their command to be on air.
-        if let Some((r, _)) = replica.as_ref().filter(|(r, _)| r.path.is_some()) {
-            let flows = booking.outputs.iter().zip(&sent).map(|(b, (name, def))| {
-                (
-                    b.id.clone(),
-                    routes::command("sender", name),
-                    def.essence.clone(),
-                )
-            });
-            let mut observer = Observer::new(&domain, schedule, (rate, block), flows);
-            let (stop, math) = (&stop, &math);
-            let spawned = control.spawn(s, "on-air", move || {
-                while !stop.load(Ordering::Acquire) {
-                    let now = math.now();
-                    observer.turn(r.commands.on_air(), |command| {
-                        routes::written_at(r.commands.get().observed(), command, now)
-                    });
-                    thread::sleep(POLL);
-                }
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
-        if let Some(dir) = &secrets_dir {
-            let (stop, dir) = (&stop, Path::new(dir));
-            let spawned = control.spawn(s, "secrets", move || {
-                let mut next = Instant::now() + secrets::RELOAD;
-                while !stop.load(Ordering::Acquire) {
-                    if Instant::now() >= next {
-                        obs.secrets.reload(dir);
-                        next += secrets::RELOAD;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
-        if let Some((n, served)) = &nmos {
-            let (stop, r) = (&stop, replica.as_ref().map(|(r, _)| r));
-            let margin = &*margin_in_force;
-            let spawned = control.spawn(s, "nmos", move || n.run(r, margin, served, stop));
-            if let Err(e) = spawned {
-                return e;
-            }
         }
         // The lane's threads, then the release of its writers: from a
         // signal on, all of it within T_drain.
@@ -1512,6 +1339,17 @@ where
             drop(lane);
             ended
         });
+        let instance = &instance;
+        let (inputs, tau) = (&instance.inputs, instance.tau);
+        let read_inputs = || instance.read_inputs();
+        let definition = |r: Option<&replica::Replica>, i, now| instance.definition(r, i, now);
+        let floor_sources = |r: Option<&replica::Replica>, singleton: &[String]| {
+            instance.floor_sources(r, singleton)
+        };
+        let replay_schedule = schedule;
+        let mut schedule = schedule;
+        let (mut probe, mut bound) = (build.probe, build.bound);
+        let (mut reports, mut reported) = (reports, reported);
         let mut settled = Settled::default();
         let monitors = (nmos.as_ref()).and_then(|(n, _)| n.monitors.clone());
         let mut clock_verified = replica.as_ref().map(|_| true);
@@ -1920,7 +1758,7 @@ where
                     let flow = route.map_or_else(|| Some(spec.flow.clone()), |r| r.flow);
                     let def = definition(replica.as_ref().map(|(r, _)| r), i, now);
                     let offset = content_offset(spec, def.as_deref(), (rate, block));
-                    let reads = flow.map(|flow| (flow, domain_id.clone()));
+                    let reads = flow.map(|flow| (flow, instance.domain_id.clone()));
                     obs.input_reads(usize::from(i), reads, offset);
                 }
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
