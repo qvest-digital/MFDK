@@ -267,18 +267,58 @@ fn a_voter_that_stores_what_a_peer_left_out_commits() {
     }
 }
 
+// 3 took over the log of a set that applied more entries than a report
+// lists, and its peers cannot reach it yet: it lists them the whole log.
+// They hold every entry it left out, so they commit without its word. One
+// whose log lacks the last entry withholds.
+#[test]
+fn a_full_listing_of_entries_the_log_holds_degrades_no_tick() {
+    let n = crate::report::LISTED as u64 + 6;
+    for lacks in [false, true] {
+        let at = START + n * 20 * MS + A;
+        let mut cs = mesh(3);
+        for i in 1..=n {
+            let now = START + i * 20 * MS;
+            let applies = now + 60 * MS;
+            for (v, c) in cs.iter_mut().enumerate() {
+                if !(lacks && v == 1 && i == n) {
+                    c.follow(Change::Stored(&command(i, applies)), now);
+                    c.follow(Change::Committed(&command(i, applies)), now);
+                }
+            }
+        }
+        staggered(&mut cs, [0; 3], at - 60 * MS, at - 16 * MS, &TO_3);
+        let done = decide(&mut cs, [0; 3], (at, 20 * MS), at - 16 * MS, |_| {
+            TO_3.to_vec()
+        });
+        assert_eq!(done[0], Some(Decision::Committed), "{lacks}");
+        let second = match lacks {
+            true => Decision::Withheld,
+            false => Decision::Committed,
+        };
+        assert_eq!(done[1], Some(second), "{lacks}");
+    }
+}
+
 // The mark on entry 9 of leader 1 counts until the log holds that very
 // entry: not one it lost to a truncation, nor another leader's at its index
-// or past it.
+// or past it. So does the last entry left out of a full listing.
 #[test]
 fn a_mark_counts_until_the_log_holds_its_entry() {
     let degraded = |log: &dyn Fn(&mut Contact)| {
-        let mut c = mesh(3).remove(0);
-        log(&mut c);
-        let mut r = report(2, 1, &[], None);
-        r.unlisted_through = Some(id(1, 9));
-        c.fold(&r, A, A);
-        c.in_doubt(A, A)
+        let [through, min] = [false, true].map(|full| {
+            let mut c = mesh(3).remove(0);
+            log(&mut c);
+            let mut r = report(2, 1, &[], None);
+            match full {
+                true => r.unlisted_min = Some((A, id(1, 9))),
+                false => r.unlisted_through = Some(id(1, 9)),
+            }
+            c.fold(&r, A, A);
+            c.in_doubt(A, A)
+        });
+        assert_eq!(through, min);
+        through
     };
     fn entry(term: u64, index: u64) -> openraft::Entry<crate::TypeConfig> {
         openraft::Entry {

@@ -3827,8 +3827,13 @@ fn unverified_recovery_excludes_divergence_and_a_different_key() {
             tick = all_commit(&mut lanes, tick);
         }
     });
-    lanes[1].2.with(|c, _| c.diverge());
-    lanes[2].2.with(|c, now| {
+    // A naming resumes the engine it puts first, unless that one diverged.
+    let (diverged, other) = match named_first(&lanes[2], replicas[2].id) {
+        true => (2, 1),
+        false => (1, 2),
+    };
+    lanes[diverged].2.with(|c, _| c.diverge());
+    lanes[other].2.with(|c, now| {
         c.set_identity([99; 32], Default::default(), [7; 32]);
         assert!(c.version_mismatch(now));
         c.withdraw(0);
@@ -4065,6 +4070,69 @@ fn keyed(
     let status = response[9..12].parse().unwrap();
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+// Engine 2 is replaced once the log holds more entries than a report lists.
+// Its successor reports to the others, which cannot reach it: it hears
+// neither, does not know what they hold and lists them the whole log.
+// They hold all of it: the output goes on.
+#[test]
+fn an_engine_replaced_on_a_long_log_that_hears_no_one_stops_no_output() {
+    let set = Set::new(3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let l = leader(&replicas);
+    let mut last = 0;
+    for _ in 0..=mfdk_replica::report::LISTED {
+        last = tai_now() + 1_000 * MS;
+        let entry = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::InputLiveness {
+                input: 0,
+                live: true,
+                apply_ns: last,
+            },
+        };
+        let entry = entry.encode().unwrap();
+        runtime
+            .block_on(replicas[l].raft.client_write(entry))
+            .unwrap();
+    }
+    let mut lanes = fences(&replicas);
+    let mut tick = 0;
+    leading(&replicas, || committing(&mut lanes, &mut tick));
+    // An entry that committed late degrades the ticks up to a guard later.
+    let settled = last.max(tai_now() + TIMING.guard() + 1_000 * MS);
+    drop(lanes.pop());
+    replicas.pop().unwrap().stop();
+    std::fs::remove_dir_all(set.path("2")).unwrap();
+    let elsewhere = |name: &str| (name == "MFDK_CONTACT_LISTEN").then(|| "127.0.0.1:0".to_owned());
+    let fresh = set
+        .engine_with(2, [7; 32], tai_now, set.marker.clone(), elsewhere)
+        .unwrap();
+    replicas.push(fresh);
+    let ids: BTreeSet<NodeId> = replicas.iter().map(|r| r.id).collect();
+    formed(&replicas, &ids);
+    let new = replicas[2].id;
+    let told = |r: &Replica| r.exchange.with(|c, now| !c.silent(new, now));
+    let deadline = Instant::now() + STUCK;
+    while tai_now() < settled || !replicas[..2].iter().all(told) {
+        assert!(Instant::now() < deadline, "the successor is not heard");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // No leader's turn runs, so no naming resumes an engine that withdrew.
+    let on_air = (0..5).any(|_| {
+        tick += 1;
+        !decide(&mut lanes, tick, [0; 3]).0.contains(&false)
+    });
+    let heard = replicas[2].exchange.with(|c, _| c.heard(replicas[0].id));
+    assert_eq!(heard, None, "the successor hears no one");
+    assert!(on_air, "no tick of 5 committed");
+    for r in replicas {
+        r.stop();
+    }
 }
 
 // An IS-12 write sent through a follower is unavailable until every

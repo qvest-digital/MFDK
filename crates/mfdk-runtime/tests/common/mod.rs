@@ -289,7 +289,7 @@ impl Set {
                 "MFDK_PEER_LISTEN" => {
                     more(name).unwrap_or_else(|| log.replace("127.0.0.1", "0.0.0.0"))
                 }
-                "MFDK_CONTACT_LISTEN" => contact.clone(),
+                "MFDK_CONTACT_LISTEN" => more(name).unwrap_or_else(|| contact.clone()),
                 "MFDK_PEERS" => peers.clone(),
                 "MFDK_PEER_CA" => self.path("peer-ca").display().to_string(),
                 "MFDK_PEER_HOST" => "127.0.0.1".into(),
@@ -460,10 +460,6 @@ pub fn start_set(set: &Set) -> Vec<Replica> {
     let deadline = Instant::now() + STUCK;
     while !leads(&replicas, &replicas.iter().map(|r| r.id).collect()) {
         assert!(Instant::now() < deadline, "the set never formed");
-        for e in replicas.iter().filter_map(Replica::stopped) {
-            assert_eq!(e.code, 75, "{}", e.message);
-            eprintln!("started again while its set forms: {}", e.message);
-        }
         tend(set, &mut replicas, |k| again(set, k));
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -476,7 +472,9 @@ pub fn start_set(set: &Set) -> Vec<Replica> {
 pub fn tend(set: &Set, replicas: &mut Vec<Replica>, start: impl Fn(u32) -> Replica) {
     for k in 0..replicas.len() {
         replicas[k].read_inputs(|| Some(set.inputs(k as u32)));
-        if replicas[k].stopped().is_some() {
+        if let Some(e) = replicas[k].stopped() {
+            assert_eq!(e.code, 75, "{}", e.message);
+            eprintln!("slot {k} starts again: {}", e.message);
             replicas.remove(k).stop();
             replicas.insert(k, start(k as u32));
         }

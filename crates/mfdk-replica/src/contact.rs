@@ -2536,10 +2536,12 @@ impl Contact {
         }
     }
 
-    /// Whether this voter's log holds the committed entry `id`, and so every
-    /// entry before it: its commit index reached it, or it stores an entry
-    /// the same leader wrote at or after it. A later leader's entry alone
-    /// does not show it: that leader may have lost to one that kept `id`.
+    /// Whether this voter lacks nothing of a log up to its entry `id` that
+    /// can still commit. Either its commit index reached `id`: what it does
+    /// not hold up to there lost its index to another entry. Or it stores an
+    /// entry the same leader wrote at or after it, and so all before it. A
+    /// later leader's entry alone does not show it: that leader may have
+    /// lost to one that kept `id`.
     fn holds(&self, id: LogId<NodeId>) -> bool {
         self.committed.is_some_and(|c| c.index >= id.index)
             || (self.tails.iter()).any(|t| t.leader_id == id.leader_id && t.index >= id.index)
@@ -2547,15 +2549,17 @@ impl Contact {
 
     /// The lowest apply point up to `t` a voter not held silent at `now`
     /// may have left out of its listing: 0 while this voter's log lacks the
-    /// entry the other cannot list up to. Once the log holds that one, it
-    /// stored each entry left out, and holds each by its own deadline.
+    /// entry the other cannot list up to, its `unlisted_min` while the log
+    /// lacks the last entry that did not fit. Once the log holds that one,
+    /// it stored each entry left out, and holds each by its own deadline.
     fn left_out(&self, t: u64, now: u64) -> Option<u64> {
         let heard = self.peers.iter().filter(|p| !self.silent(p.id, now));
         heard
             .filter_map(|p| p.last.as_ref())
-            .filter_map(|r| match r.unlisted_through {
-                Some(id) if !self.holds(id) => Some(0),
-                _ => r.unlisted_min,
+            .filter_map(|r| {
+                let through = r.unlisted_through.map(|id| (0, id));
+                let mut left = [through, r.unlisted_min].into_iter().flatten();
+                left.find(|&(_, id)| !self.holds(id)).map(|(a, _)| a)
             })
             .filter(|&a| a <= t)
             .min()
@@ -3163,10 +3167,10 @@ impl Contact {
     /// Whether another voter may commit the tick that starts at `t` with
     /// other content than this voter read: it holds an entry that applies
     /// by then unresolved, or awaits one past its deadline, a voter it hears
-    /// could not list one, it stores a decision that takes a command back
-    /// and does not know it committed, or it read the tick before such a
-    /// decision or a late entry committed here. What it read says whether two
-    /// voters hold the same ([`crate::timeline::Commands::read`]).
+    /// could not list one and this voter's log lacks what was left out, it
+    /// stores a decision that takes a command back and does not know it
+    /// committed, or it read the tick before such a decision or a late entry
+    /// committed here. What it read says whether two voters hold the same ([`crate::timeline::Commands::read`]).
     pub fn in_doubt(&self, t: u64, now: u64) -> bool {
         let mut before = 0;
         self.doubted.is_some_and(|(from, to)| from <= t && t <= to)
@@ -4391,8 +4395,8 @@ impl Contact {
                     retimes: k.raise.is_some(),
                 };
                 if out.listed.push(entry).is_err() {
-                    out.unlisted_min = Some(k.apply_ns);
-                    break;
+                    let (min, last) = out.unlisted_min.unwrap_or((k.apply_ns, k.log_id));
+                    out.unlisted_min = Some((min, last.max(k.log_id)));
                 }
             }
             out.unlisted_through = (self.unlisted_through.max(self.taken_back))
