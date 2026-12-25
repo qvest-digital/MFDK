@@ -165,6 +165,7 @@ fn a_sigterm_removes_the_flow_and_exits_clean() {
     });
     // SAFETY: kill reads its two integer arguments.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    wait_for(&lines, "mfdk: signal 15, draining");
     wait_for(&lines, "mfdk: not ready");
     assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
     assert!(!flow_dir(&b, FLOW).exists());
