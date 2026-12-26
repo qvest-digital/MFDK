@@ -97,6 +97,7 @@ pub mod events {
     pub const REPLICA_RESTARTED_EMPTY: Event = event("replica.restarted_empty", Error);
     pub const REPLICA_REJOIN: Event = event("replica.rejoin", Warn);
     pub const REPLICA_CHANGE_FAILED: Event = event("replica.change_failed", Warn);
+    pub const REPLICA_ENTRY_REFUSED: Event = event("replica.entry_refused", Error);
     pub const REPLICA_REBUILT: Event = event("replica.rebuilt", Warn);
     pub const REPLICA_MEMORY_RESET: Event = event("replica.memory_reset", Warn);
     pub const REPLICA_RECOMPUTED: Event = event("replica.recomputed", Warn);
@@ -184,6 +185,7 @@ pub mod events {
         REPLICA_RESTARTED_EMPTY,
         REPLICA_REJOIN,
         REPLICA_CHANGE_FAILED,
+        REPLICA_ENTRY_REFUSED,
         REPLICA_REBUILT,
         REPLICA_MEMORY_RESET,
         REPLICA_RECOMPUTED,

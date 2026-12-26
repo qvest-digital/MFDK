@@ -59,7 +59,7 @@ use mfdk_replica::baseline::{PAGE, Splice, revision_digest};
 use mfdk_replica::contact::{Contact, LEAST_WINDOW, Tick, Timing};
 use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
-use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
+use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope, TooLarge};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
 use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy, Starting};
@@ -670,7 +670,7 @@ impl Replica {
             floor_ns: now,
             body,
         };
-        let Ok(bytes) = entry.encode() else {
+        let Some(bytes) = encoded(&entry) else {
             return false;
         };
         let write = async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
@@ -1282,7 +1282,7 @@ impl Replica {
                 if stop.load(Ordering::Acquire) {
                     return false;
                 }
-                let Ok(bytes) = entry.encode() else {
+                let Some(bytes) = encoded(&entry) else {
                     return true;
                 };
                 leader.handing(&entry);
@@ -1743,6 +1743,19 @@ pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The bytes of `entry` to write to the log; `None`, with a line, for one
+/// larger than an entry may be, which is not written.
+fn encoded(entry: &Entry) -> Option<Vec<u8>> {
+    let refused = |e: &TooLarge| {
+        log::log(
+            events::REPLICA_ENTRY_REFUSED,
+            "an entry is larger than the log takes and is not written",
+            json!({"bytes": e.bytes, "max": e.max}),
+        );
+    };
+    entry.encode().inspect_err(refused).ok()
+}
+
 /// The voters and slot ordinals an API read was for, and its answer.
 type Classified = (Vec<(NodeId, u32)>, std::io::Result<depart::Api>);
 
@@ -2017,7 +2030,7 @@ impl<M: Marker + Send + Sync> Form<M> {
                     },
                 },
             };
-            if let Ok(bytes) = entry.encode() {
+            if let Some(bytes) = encoded(&entry) {
                 let raft = self.raft.clone();
                 self.writing = Some(tokio::spawn(async move {
                     let _ = raft.client_write(bytes).await;
@@ -2243,7 +2256,7 @@ impl<M: Marker + Send + Sync> Form<M> {
                 apply_ns: now + from.cap.max(to.cap),
             },
         };
-        if let Ok(bytes) = entry.encode() {
+        if let Some(bytes) = encoded(&entry) {
             let _ = within(deadline, self.raft.client_write(bytes)).await;
         }
     }
@@ -4439,6 +4452,41 @@ mod tests {
         assert_eq!(digest(&hex), Some([10; 32]));
         assert_eq!(digest("sha256:0a"), None);
         assert_eq!(digest(&"0a".repeat(32)), None);
+    }
+
+    // An entry the log does not take leaves a line. Run in a process of its
+    // own, whose standard output holds the records.
+    #[test]
+    fn an_entry_past_its_bound_leaves_a_line() {
+        const CHILD: &str = "MFDK_ENTRY_REFUSED_CHILD";
+        let max = mfdk_replica::entry::MAX_ENTRY;
+        if std::env::var_os(CHILD).is_some() {
+            let entry = |bytes| Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::Registered {
+                    registrar_at: 0,
+                    held: vec![("x".repeat(bytes), String::new(), String::new())],
+                },
+            };
+            assert!(encoded(&entry(1)).is_some());
+            assert_eq!(encoded(&entry(max)), None);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("replica::tests::an_entry_past_its_bound_leaves_a_line")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
+        let records = records.filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let refused: Vec<_> = records
+            .filter(|r| r["event"] == "replica.entry_refused")
+            .map(|r| r["max"].clone())
+            .collect();
+        assert_eq!(refused, [json!(max)], "{out}");
     }
 
     // A target of an earlier roll would hand the output back: one that is
