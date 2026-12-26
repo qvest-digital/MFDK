@@ -329,9 +329,6 @@ pub fn verify_id(
     Ok(claims)
 }
 
-/// The ranked roles, least powerful first.
-const RANKED: [&str; 3] = ["viewer", "operator", "admin"];
-
 /// The roles the role claim of `claims` maps to: the most powerful ranked
 /// one, else the default role, and every unranked one.
 pub fn roles(settings: &Settings, claims: &Value) -> Vec<String> {
@@ -348,7 +345,7 @@ pub fn roles(settings: &Settings, claims: &Value) -> Vec<String> {
         .iter()
         .filter_map(|v| settings.role_map.get(*v))
         .collect();
-    let rank = |r: &str| RANKED.iter().position(|x| *x == r);
+    let rank = |r: &str| crate::ROLES.iter().position(|x| *x == r);
     let top = mapped
         .iter()
         .filter_map(|r| rank(r).map(|n| (n, *r)))
