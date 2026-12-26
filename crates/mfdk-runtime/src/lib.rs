@@ -1791,10 +1791,10 @@ fn fixed<F: mfdk_describe::describe::Component>(
     }
 }
 
-/// The length of a tick of `block` indices at `rate`, in ns.
+/// The length of a tick of `block` indices at `rate`, in ns, as the
+/// schedule and `mfdk check` round it.
 pub(crate) fn tick_ns(rate: Rate, block: u64) -> u64 {
-    let ns = u128::from(block) * 1_000_000_000 * u128::from(rate.denominator().unsigned_abs());
-    u64::try_from(ns / u128::from(rate.numerator().unsigned_abs().max(1))).unwrap_or(u64::MAX)
+    mfdk_describe::timing::tick_ns(rate, block).unwrap_or(u64::MAX)
 }
 
 /// Refuses a redundant booking of an `unbounded` component as `mfdk check`
@@ -3789,6 +3789,7 @@ mod tests {
         let fifty = Rate::new(50, 1).unwrap();
         let audio = Rate::new(48_000, 1).unwrap();
         assert_eq!(tick_ns(fifty, 1), 20_000_000);
+        assert_eq!(tick_ns(Rate::new(60_000, 1001).unwrap(), 1), 16_683_334);
         for (class, witness, rate, block, declared, refused) in [
             ("unbounded", false, fifty, 1, (10_001, 1), true),
             ("unbounded", true, fifty, 1, (10_001, 1), true),
