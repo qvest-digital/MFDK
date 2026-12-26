@@ -48,6 +48,8 @@ groups:
       # kube-state-metrics: a container of the release last exited 73, a
       # second writer of its member flow, and restarted within 15 min. The
       # exit code stays for the pod's life, so it alone would never clear.
+      # The engine exports nothing while its container waits to restart,
+      # up to 5 min, so the alert is kept that long.
       - alert: MfdkForeignWriter
         expr: |
           max by (namespace, release) (
@@ -56,9 +58,10 @@ groups:
             (
               (kube_pod_container_status_last_terminated_exitcode == 73)
               and on (namespace, pod, container)
-              (changes(kube_pod_container_status_restarts_total[15m]) > 0)
+              (changes(kube_pod_container_status_restarts_total[9m]) > 0)
             )
           )
+        keep_firing_for: 6m
         labels: {severity: critical}
       # The gate Job is <release>-<component>-mfdk-gate, so it is the
       # release's whose engine pod <release>-<component>-<k> or witness

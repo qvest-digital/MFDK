@@ -356,24 +356,33 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: g, reason: start_bound}
       - {eval_time: 5m, alertname: MfdkStartHeld, exp_alerts: []}
-  # A second writer that stays: the container restarts every 5 min, and
-  # the alert holds throughout.
+  # A second writer that stays: the container restarts every 5 min and runs
+  # for 30 s of them, and the alert holds throughout. From 60 min on the
+  # container runs, and the alert ends some 15 min later.
   - interval: 15s
     input_series:
       - series: 'mfdk_build_info{namespace="a", release="l", pod="l-0"}'
-        values: '1x240'
+        values: '1x19 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x1 stale _x17 1x80'
       - series: 'kube_pod_container_status_last_terminated_exitcode{namespace="a", pod="l-0", container="c"}'
-        values: '_x20 73x220'
+        values: '_x20 73x300'
       - series: 'kube_pod_container_status_restarts_total{namespace="a", pod="l-0", container="c"}'
-        values: '0x19 1x19 2x19 3x19 4x19 5x19 6x19 7x19 8x19 9x19 10x19 11x19'
+        values: '0x19 1x19 2x19 3x19 4x19 5x19 6x19 7x19 8x19 9x19 10x19 11x19 12x80'
     alert_rule_test:
       - {eval_time: 4m, alertname: MfdkForeignWriter, exp_alerts: []}
       - eval_time: 6m
         alertname: MfdkForeignWriter
         exp_alerts: &loop
           - exp_labels: {severity: critical, namespace: a, release: l}
+      - {eval_time: 10m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 12m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 14m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 17m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 19m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 23m, alertname: MfdkForeignWriter, exp_alerts: *loop}
       - {eval_time: 30m, alertname: MfdkForeignWriter, exp_alerts: *loop}
       - {eval_time: 58m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 74m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 77m, alertname: MfdkForeignWriter, exp_alerts: []}
   # A designed rejoin: the pod exits 75, its container restarts within
   # seconds, and the fresh incarnation passes through restart_wait until
   # it is added. None of it alerts.
