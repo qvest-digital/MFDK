@@ -217,6 +217,46 @@ for arch in amd64 arm64; do
 done
 echo "ok: the index of both checked digests, tagged 1 only"
 
+# A version is published once: the same index passes, another one and an
+# answer that cannot tell are refused, and the tag stays.
+held=$(crane digest "$REGISTRY/ok:1")
+RUNNER_TEMP="$t" IMAGE="$REGISTRY/ok" VERSION=1 PLATFORMS="$both" GITHUB_OUTPUT="$t/out" bash -c "$merge" > "$t/log" 2>&1 \
+  || fail "the same image again: $(cat "$t/log")"
+crane copy "$REGISTRY/base:amd64" "$REGISTRY/taken:1" > /dev/null 2>&1
+taken=$(crane digest "$REGISTRY/taken:1")
+refuses "another image of a published version" "taken:1 is already published as $taken" "$merge" \
+  RUNNER_TEMP="$t" IMAGE="$REGISTRY/taken" VERSION=1 PLATFORMS="$both"
+[ "$(crane digest "$REGISTRY/taken:1")" = "$taken" ] || fail "the published image moved"
+
+chart=$(step publish chart)
+mkdir "$t/chart-fn"
+cp "$(dirname "$0")/../examples/timecode/mfdk.descriptor.json" "$t/chart-fn/"
+# publish_chart INDEX: the chart step in a runner of its own.
+publish_chart() {
+  rm -rf "$t/runner"
+  mkdir "$t/runner"
+  : > "$t/out"
+  (cd "$t/chart-fn" && RUNNER_TEMP="$t/runner" IMAGE="$REGISTRY/ok" VERSION=1.0.0 FUNCTION=tcgen \
+    INDEX="$1" BUILDER="$BUILDER" TOKEN= LOCAL=true GITHUB_ACTOR=t GITHUB_OUTPUT="$t/out" bash -c "$chart") > "$t/log" 2>&1
+}
+publish_chart "$REGISTRY/ok@$held" || fail "the first chart: $(cat "$t/log")"
+first=$(cat "$t/out")
+sleep 1
+publish_chart "$REGISTRY/ok@$held" || fail "the same chart again: $(cat "$t/log")"
+[ "$(cat "$t/out")" = "$first" ] || fail "the same chart again wrote $(cat "$t/out")"
+if publish_chart "$REGISTRY/ok@$taken"; then fail "another chart of a published version: accepted"; fi
+grep -q "the chart 1.0.0 is already published" "$t/log" || fail "another chart: $(cat "$t/log")"
+[ "digest=$(crane digest "$REGISTRY/ok/charts/tcgen:1.0.0")" = "$(head -n 1 <<< "$first")" ] || fail "the published chart moved"
+(
+  crane() { [ "$1" != digest ] || [ "$2" = --tarball ] || { echo "Error: 503 Service Unavailable" >&2; return 1; }; command crane "$@"; }
+  export -f crane
+  refuses "an image version that cannot be told" "cannot tell whether" "$merge" \
+    RUNNER_TEMP="$t" IMAGE="$REGISTRY/ok" VERSION=1 PLATFORMS="$both"
+  if publish_chart "$REGISTRY/ok@$held"; then fail "a chart version that cannot be told: accepted"; fi
+  grep -q "cannot tell whether" "$t/log" || fail "a chart version that cannot be told: $(cat "$t/log")"
+)
+echo "ok: a published version keeps its image and chart"
+
 # release DIR TAG COMMANDS: commits a descriptor declaring COMMANDS, a
 # JSON object's members, and tags it.
 release() {
