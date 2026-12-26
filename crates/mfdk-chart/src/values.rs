@@ -665,7 +665,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "scopes": {"type": "string"},
             "roleClaim": {"type": "string"},
             "roleMap": string_map,
-            "defaultRole": {"type": "string"},
+            "defaultRole": {"enum": ["none", "viewer", "operator", "admin"]},
             "allowedClients": names,
             "aggregatorAudience": {"type": "string"},
             "audience": {"type": "string"},
