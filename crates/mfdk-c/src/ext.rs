@@ -119,9 +119,9 @@ impl Hooks for CExt {
 ///
 /// # Safety
 /// `r` is that handle, while `contribute` runs.
-unsafe fn registry<'x, 'r>(r: *mut mfdk_registry) -> Option<&'x mut Registry<'r>> {
+unsafe fn registry<'x>(r: *mut mfdk_registry) -> Option<&'x mut Registry> {
     // SAFETY: as the caller's: r points to contribute's `&mut Registry`.
-    unsafe { r.cast::<&'x mut Registry<'r>>().as_mut() }.map(|r| &mut **r)
+    unsafe { r.cast::<&'x mut Registry>().as_mut() }.map(|r| &mut **r)
 }
 
 type Alloc = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;

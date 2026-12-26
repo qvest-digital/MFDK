@@ -22,7 +22,7 @@ set-up:
 each phase for every extension, in registration order:
   configure(section)    checks its configuration; no side effects
   provision()           opens devices
-  contribute(registry)  metric family names, the staging hook
+  contribute(registry)  the staging hook
   start()               ready to serve the ticks
 RT set-up, the MXL domain, the lane: ticks run
 SIGTERM:
@@ -57,15 +57,12 @@ configuration source fills it.
 
 ## Contributions
 
-`contribute` receives a `Registry` for its extension:
-
-- `metric_family(name)` names a family `mfdk_ext_<extension>_<name>`.
-  The name is snake case, once per extension. Extensions export no
-  series in this version, and C has no call for it.
-- `staging(alloc)` installs the staging-pool allocation hook. Every grain
-  writer of a domain above depth 1 takes one staging buffer from it, at
-  the length of the output's grain. A process has one hook:
-  a second, from the same extension or another, exits 78.
+`contribute` receives a `Registry` for its extension. Its
+`staging(alloc)` installs the staging-pool allocation hook. Every grain
+writer of a domain above depth 1 takes one staging buffer from it, at
+the length of the output's grain. A process has one hook:
+a second, from the same extension or another, exits 78. Extensions
+export no metric series.
 
 ## Content
 

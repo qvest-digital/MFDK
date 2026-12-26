@@ -7,7 +7,7 @@
 //! ```text
 //! configure -> provision -> contribute -> start -> ... -> drain -> stop
 //!                  |             |
-//!                  |             +- metric family names, the staging hook
+//!                  |             +- the staging hook
 //!                  +- Absent::MayAppear: exit 75, Absent::Unmet: exit 78
 //! ```
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
@@ -117,9 +117,9 @@ pub fn start(extensions: &[Extension], deadlines: &Deadlines) -> Result<Started,
     }
     let mut staging = None;
     for (name, h) in &started.running {
-        let (h, owned) = (*h, name.clone());
+        let h = *h;
         let (alloc, refused) = within(name, "contribute", deadlines.contribute, move || {
-            let mut r = Registry::new(&owned);
+            let mut r = Registry::default();
             h.contribute(&mut r);
             (r.staging_alloc(), r.refused().map(str::to_owned))
         })?;
@@ -285,7 +285,6 @@ mod tests {
         }
         fn contribute(&self, r: &mut Registry) {
             self.note("contribute");
-            r.metric_family("ticks_total");
             if self.act == Act::Stage {
                 r.staging(&Zeroed);
             }

@@ -1467,9 +1467,8 @@ mod tests {
     }
 
     // A C extension runs as the runtime runs a Rust one: its hooks in
-    // order around the ticks, its absent device as exit 75 or 78, its
-    // metric family under the extension's name and its staging hook as the
-    // buffers' source. The device and the extension reach the descriptor,
+    // order around the ticks, its absent device as exit 75 or 78 and its
+    // staging hook as the buffers' source. The device and the extension reach the descriptor,
     // and a table built against another ABI major is refused.
     #[test]
     fn a_c_extension_and_device_reach_the_runtime() {
@@ -1522,7 +1521,7 @@ mod tests {
             started.stop().unwrap();
             assert_eq!(log(), "configure;provision;contribute;start;drain;stop;");
 
-            let mut r = mfdk::ext::Registry::new("cext");
+            let mut r = mfdk::ext::Registry::default();
             extensions[0].hooks_of().unwrap().contribute(&mut r);
             let mut bufs = mfdk_mxl::write::staging_buffers(r.staging_alloc(), 2, 64).unwrap();
             bufs[0][63] = 1;

@@ -179,7 +179,7 @@ fn the_extension_hooks_run_around_the_ticks() {
         [
             "stubdev: configure",
             "stubdev: provision",
-            "stubdev: contribute mfdk_ext_stubdev_faults_total",
+            "stubdev: contribute",
             "stubdev: start",
             "stubdev: staging 4096",
             "stubdev: drain signal",

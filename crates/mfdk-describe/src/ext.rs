@@ -76,39 +76,13 @@ pub trait StagingAlloc: Sync {
 }
 
 /// What an extension contributes, collected by `contribute`.
-pub struct Registry<'a> {
-    extension: &'a str,
-    families: Vec<String>,
+#[derive(Default)]
+pub struct Registry {
     staging: Option<&'static dyn StagingAlloc>,
     refused: Option<String>,
 }
 
-impl<'a> Registry<'a> {
-    pub fn new(extension: &'a str) -> Self {
-        Registry {
-            extension,
-            families: Vec::new(),
-            staging: None,
-            refused: None,
-        }
-    }
-
-    /// Names the metric family `name` as `mfdk_ext_<extension>_<name>` and
-    /// returns that full name, refusing one that is not new snake case.
-    /// Extensions export no series in this version.
-    pub fn metric_family(&mut self, name: &str) -> String {
-        let full = format!("mfdk_ext_{}_{name}", self.extension);
-        let lower = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if name.is_empty() || !name.chars().all(lower) || self.families.contains(&full) {
-            self.refused.get_or_insert(format!(
-                "the metric family {name:?} is not a new snake_case name"
-            ));
-        } else {
-            self.families.push(full.clone());
-        }
-        full
-    }
-
+impl Registry {
     /// Installs the staging-pool allocation hook. A process has one.
     pub fn staging(&mut self, alloc: &'static dyn StagingAlloc) {
         if self.staging.replace(alloc).is_some() {
@@ -140,25 +114,13 @@ mod tests {
         }
     }
 
-    // A metric family is named under the extension's prefix; a repeated
-    // or malformed name and a second staging hook are refused.
     #[test]
-    fn a_registry_names_families_and_takes_one_staging_hook() {
-        let mut r = Registry::new("meter");
-        assert_eq!(r.metric_family("peaks_total"), "mfdk_ext_meter_peaks_total");
-        assert_eq!(r.refused(), None);
+    fn a_registry_takes_one_staging_hook() {
+        let mut r = Registry::default();
         r.staging(&Zeroed);
         assert!(r.staging_alloc().is_some());
         assert_eq!(r.refused(), None);
-
-        let mut again = Registry::new("meter");
-        again.metric_family("peaks_total");
-        again.metric_family("peaks_total");
-        assert!(again.refused().is_some());
-        let mut bad = Registry::new("meter");
-        bad.metric_family("Peaks");
-        assert!(bad.refused().is_some());
-        let mut two = Registry::new("meter");
+        let mut two = Registry::default();
         two.staging(&Zeroed);
         two.staging(&Zeroed);
         assert_eq!(two.refused(), Some("a second staging allocation hook"));
