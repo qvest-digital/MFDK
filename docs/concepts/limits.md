@@ -138,7 +138,7 @@ A set withholds a tick rather than write it differently. These cases remain.
   default, so an updated engine reads the new default where the others hold the
   old one. Keep the default, or add a new field.
 - **A small clock jump.** A jump of up to half the clock guard, 3 ms by default,
-  goes unnoticed. The rules need two verified clocks to lie within twice the
+  or of up to one tick where that is shorter, goes unnoticed. The rules need two verified clocks to lie within twice the
   guard of each other; clocks already at its edge can then be further apart.
 - **Pods deleted by force, or a lost node.** An engine that still runs where
   Kubernetes no longer sees it can write beside its replacement. Power a lost
