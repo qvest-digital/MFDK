@@ -635,7 +635,6 @@ impl<R: Route> Served<R> {
     }
     /// The backend of the replica `route` names, whose state is of the type the
     /// vocabulary form `state` names among `types`.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         route: R,
         commands: Live,

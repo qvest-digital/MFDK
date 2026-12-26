@@ -206,7 +206,6 @@ pub fn key_change(descriptor: &Value) -> Option<(String, Value)> {
 /// By output, the tick from which the engine of log `old` withheld for its
 /// key, and the first tick the engine of log `new` committed; `None` until
 /// both show one for the same outputs.
-#[allow(clippy::type_complexity)]
 fn switch(old: &str, new: &str) -> Option<(BTreeMap<u64, u64>, BTreeMap<u64, u64>)> {
     let first = |log: &str, branches: &[&str]| {
         let mut ticks = BTreeMap::new();

@@ -443,7 +443,10 @@ fn booked(
 
 /// The input and the output ports with their flow ids of an `io.json`:
 /// `[{"direction": "Input" | "Output", "port", "type": "MxlFlow", "id"}]`.
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "its one caller takes it apart at once"
+)]
 fn ports(io: &Value) -> Result<(Vec<(String, String)>, Vec<(String, String)>), Exit> {
     let Some(entries) = io.as_array() else {
         return Err(Exit::refused("io.json is not a list"));

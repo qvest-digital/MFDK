@@ -280,7 +280,10 @@ impl Leader {
     /// engine voter and learner of the configuration. Without an estimate
     /// E the queue waits, and so it does while a member or learner reports
     /// another config hash ([`Contact::config_mismatch`]).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what one turn reads, each from its own owner"
+    )]
     pub fn turn(
         &mut self,
         math: &impl IndexMath,
@@ -413,7 +416,10 @@ impl Leader {
     /// verdict. Nothing is decided before an entry of this term committed,
     /// so a decision an earlier term
     /// appended is applied to `commands` before this leader decides again.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what one turn reads, each from its own owner"
+    )]
     pub fn decide(
         &mut self,
         math: &impl IndexMath,
@@ -963,7 +969,10 @@ impl Leader {
     /// one `passes` refuses is entered without its definition. Until the
     /// recorded build applies, the estimate is the clock while no engine
     /// has processed a tick.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what one turn reads, each from its own owner"
+    )]
     pub fn inputs(
         &mut self,
         math: &impl IndexMath,

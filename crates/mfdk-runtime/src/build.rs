@@ -285,7 +285,6 @@ where
     /// Builds the lane for `built`, the record its outputs follow, or
     /// returns why it cannot run, with whether it builds again
     /// ([`crate::rebuilds`]); `Err` refuses the start.
-    #[allow(clippy::type_complexity)]
     fn build(
         &mut self,
         built: Option<&Record>,

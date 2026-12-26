@@ -72,7 +72,10 @@ impl Rejoin {
     /// The rules for the voter `id` of `slot` in `booking`, every slot,
     /// from the restart record of `store`; `marked` for slot 0 on an empty
     /// store that found the bootstrap marker.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the start reads each once and passes it here alone"
+    )]
     pub fn new(
         booking: Vec<String>,
         store: Store,
