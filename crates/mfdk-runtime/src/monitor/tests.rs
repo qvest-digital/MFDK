@@ -277,6 +277,19 @@ fn count(counters: &[(String, u64)], name: &str) -> u64 {
     counters.iter().find(|(n, _)| n == name).unwrap().1
 }
 
+// The exchange is asked for with the ports free: its holders wait for the
+// commands, whose holders wait for the ports.
+#[test]
+fn the_exchange_is_never_asked_for_while_the_ports_are_held() {
+    let monitors = Monitors::default();
+    let mut free = false;
+    monitors.share(STEP, &[], |_| {
+        free = monitors.ports.try_lock().is_ok();
+        (0, Vec::new())
+    });
+    assert!(free);
+}
+
 // Each thing a tick finds of an input, for one tick of a healthy flow,
 // gives the connection and stream status and the texts the library has for
 // it; the domain it does not concern stays healthy.
