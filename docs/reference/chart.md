@@ -450,24 +450,31 @@ gate whose image cannot be pulled ends after 300 s and has none.
 
 A refused upgrade leaves the old version on air. So does a stuck one, except
 with a witness: where the new witness does not start, the output ends after
-about [11 minutes](../concepts/departures.md#the-gate), so run `helm rollback`
+about [11 minutes](../concepts/departures.md#the-gate), so roll back
 before that.
 
+Name the revision to go back to. `helm rollback NAME` without one takes the
+revision before the last, and an upgrade the gate refused is a revision too,
+`failed` in `helm history NAME`. Take the newest one before the stuck upgrade
+that is not `failed`. If an earlier upgrade was stuck as well, its revision
+does not say so: `helm history` calls it `Upgrade complete`. Go back past it
+too.
+
 1. Where the new witness does not start, for example because its image cannot
-   be pulled, run `helm rollback` within those 11 minutes, then repair the
-   cause. Where the gate refused because the set was not healthy, a voter down
+   be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then
+   repair the cause. Where the gate refused because the set was not healthy, a voter down
    or the witness not ready, repair it and upgrade again.
 2. Where the version cannot join, the same upgrade fails each time. The gate
    names the wire version or the snapshot format, or the new engine exits 78
    for the config hash, a command or the stored state, or it finds no memory to
    copy, where the function keeps state and the compatibility key is new. If
-   pods were replaced, go back with `helm rollback`, which keeps the commands,
-   with a new witness that does not start within the 11 minutes. Install the
+   pods were replaced, go back with `helm rollback NAME REVISION`, which keeps
+   the commands, with a new witness that does not start within the 11 minutes. Install the
    version anew when the output may stop; the commands are then lost.
 3. After a rollback of N engines, delete the pod of the failed version if it
    [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
-   `kubectl delete pod`, never with `--force`: neither Kubernetes nor MFDK
-   replaces it, and the set runs one engine short. With a witness the leader
+   `kubectl delete pod`, never with `--force`. Kubernetes 1.37 replaces it by
+   itself; while it stays, the set runs one engine short. With a witness the leader
    deletes it.
 
 ### A late witness
