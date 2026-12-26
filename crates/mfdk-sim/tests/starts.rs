@@ -1,5 +1,6 @@
 //! The only engine that writes misses a tick while another one starts: that
-//! one is in contact, so it is not silent, and gives no evidence.
+//! one is in contact, so it is not silent, and gives no evidence. And how
+//! long a run was silent.
 
 use mfdk_sim::{Case, Class3, Input, MS, Part, Stall, run};
 use mfdk_time::Rate;
@@ -53,5 +54,28 @@ fn a_late_tick_beside_an_engine_that_starts_ends_in_a_naming() {
         assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
         assert!(o.withheld_late > 0, "{what}: no tick was late");
         assert!(o.gap_ms < 2_500, "{what}: silent for {} ms", o.gap_ms);
+    }
+}
+
+// No engine commits for 40 ms, and the ticks held back are then committed at
+// once. The run was silent for that long.
+#[test]
+fn ticks_held_back_and_committed_together_count_as_silence() {
+    for tau in [1, 5, 20] {
+        let mut case = Case::new(1);
+        case.rate = Rate::new(1000 / tau, 1).unwrap();
+        case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+        case.every = 1_000_000 * MS;
+        case.run_ms = 2_000;
+        let stall = |voter| Stall {
+            voter,
+            part: Part::Decide,
+            at_ms: 1_000,
+            len: 40 * MS,
+        };
+        case.stalls = (0..3).map(stall).collect();
+        let o = run(&case);
+        assert!(o.conflicts.is_empty(), "tick {tau} ms: {:?}", o.conflicts);
+        assert!((40..60).contains(&o.gap_ms), "tick {tau} ms: {}", o.gap_ms);
     }
 }
