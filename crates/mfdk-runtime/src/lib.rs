@@ -1199,7 +1199,7 @@ where
     let rings = sent.iter().map(|(_, def)| domain.flow_bytes(&def.id));
     obs.rings(rings.sum(), mfdk_obs::cgroup::ROOT);
     let engine = replica.as_ref().map(|(r, _)| r);
-    let nmos = nmos_node(
+    let nmos = serve_nmos(
         &instance,
         (engine, single.as_ref()),
         &sent,
@@ -1535,7 +1535,7 @@ fn role_name(state: openraft::ServerState) -> &'static str {
 /// member flows include the raise allowance and were built from the timing
 /// `base`, and the documents the Node API answers, which it serves from
 /// here on. With IS-12 on, `monitoring` monitors them.
-fn nmos_node<F: mfdk_describe::describe::Component>(
+fn serve_nmos<F: mfdk_describe::describe::Component>(
     process: &Instance<'_, '_, F>,
     (replica, single): (Option<&replica::Replica>, Option<&single::Single>),
     outputs: &[(String, mfdk_mxl::flow::FlowDef)],

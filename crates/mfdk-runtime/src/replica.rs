@@ -1557,7 +1557,7 @@ impl Replica {
             return Some(e);
         }
         drop(rejoined);
-        if let Err(e) = self.store.stopped() {
+        if let Err(e) = self.store.take_stopped() {
             return Some(exit(e));
         }
         let mut refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
