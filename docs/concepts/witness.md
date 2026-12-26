@@ -19,7 +19,7 @@ flowchart LR
 ## Its state and snapshot
 
 The witness applies every committed entry and keeps only the timing in
-force (M, w, g and D) and the voters judged out by
+force ([M, w, g and D](verification.md#timing)) and the voters judged out by
 [clock verdicts](verification.md#clock-verdicts), from the log's entries
 or from an engine leader's snapshot. Its snapshot holds the last applied
 log id, the membership and those two: metadata only, which lets openraft purge its

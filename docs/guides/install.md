@@ -126,8 +126,9 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mx
   cargo test --locked -p mfdk-example-gain --test run -- --include-ignored
 ```
 
-It builds inside the container, so nothing it writes stays behind, and it
-ends with `test result: ok. 6 passed; 0 failed; 0 ignored`. Without
+It builds inside the container, so nothing it writes stays behind, and
+its result line starts with `test result: ok.` and counts `0 failed` and
+`0 ignored`. Without
 libmxl at that path the tests panic with `DlOpen { desc:
 "/opt/mxl/lib/libmxl.so.1: cannot open ..." }`.
 

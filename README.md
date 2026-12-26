@@ -21,6 +21,15 @@ C ABI and file formats can change. CI tests amd64 and arm64.
 [Known limits](docs/concepts/limits.md) says which updates keep the output
 of a running set and which faults interrupt it.
 
+## What it needs
+
+Building needs Linux on amd64 or arm64, Rust and Docker:
+[Install](docs/guides/install.md) names the versions. A function reads and
+writes flows of an MXL domain on its own node, and its chart runs it on
+Kubernetes. The replicas of a set write one flow each, which
+[mxl-k8s](https://github.com/qvest-digital/mxl-k8s) merges into the output:
+a set needs its CRD to install and its controller for that output.
+
 ## Where to start
 
 1. [Install](docs/guides/install.md): get the source and create `demo`.

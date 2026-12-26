@@ -171,7 +171,7 @@ cover it, so an engine whose reducer knew the entry by its step for i
 resets at i, never in the past. One whose reducer stepped i first resets
 nothing: its params are the set's from its next step, and a class-3
 replica stays unbuilt and joins by a core from an engine that reset at
-i. A late class-1 replica runs on the instance's params, which after a
+i. A late [class-1](joins.md#join-classes) replica runs on the instance's params, which after a
 restart empty are the others' up to the first command's tick: the
 leader stamps no command before i while the entry is pending.
 

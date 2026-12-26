@@ -277,6 +277,12 @@ Check the exit status and run `kind get clusters`. If deletion failed
 and `mfdk-lockstep` is still listed, inspect the error and retry the
 same deletion. Confirm the name is gone before creating another cluster.
 
+Remove the witness image built above, or a later run stops at its tag:
+
+```sh
+docker image rm "$witness"
+```
+
 ## Extensions and devices
 
 Extensions and devices are declared in the function's code, not in the

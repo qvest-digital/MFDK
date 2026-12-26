@@ -32,24 +32,24 @@ with its own table and a type name.
 | `MFDK_T_RATIONAL` | `rational` | `mfdk_rational` |
 | `MFDK_T_STRUCT` | a named struct | a nested struct |
 
-From minor 9, `mfdk_d_nmos_worker` declares an
+`mfdk_d_nmos_worker` declares an
 [IS-12 worker](../concepts/nmos.md#is-12-device-model) by role.
 `libmfdk.so` embeds the AMWA models the IS-12 device model answers from;
 their licence and notice are installed as
 `share/doc/mfdk/nmos-models-LICENSE` and `nmos-models-NOTICE`.
 
-From minor 8, `mfdk_input_desc` and `mfdk_output_desc` accept optional
+`mfdk_input_desc` and `mfdk_output_desc` accept optional
 `group` and `role` strings for [port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities).
 For audio or video inputs, `cap_formats` with `ncap_formats` selects
 a subset of `formats`. Set both `max_width` and `max_height` for video
 or `channels` for audio. Zero leaves a limit unset.
 
-`mfdk_d_domain_ahead_ms` declares, from minor 5, how far ahead of the
+`mfdk_d_domain_ahead_ms` declares how far ahead of the
 clock a domain declared before may write at most
 ([timing keys](descriptor.md#timing-keys)).
 
 A port with `MFDK_FILL_CONSTANT` takes its fill from the `constant`
-callback of `mfdk_function`, from minor 10. It gets the port, whether it
+callback of `mfdk_function`. It gets the port, whether it
 is an output, and the configuration, and writes the content with
 `mfdk_buf_set`:
 
@@ -70,7 +70,7 @@ content, or another length for an output,
 process exits, or, where an output follows an input's geometry, holds its
 start and builds the lane again.
 
-`mfdk_d_ui` names, from minor 11, a directory of the image as the
+`mfdk_d_ui` names a directory of the image as the
 function's [own UI](http-api.md#a-functions-own-ui), and its
 Content-Security-Policy or NULL for the default.
 
@@ -167,7 +167,7 @@ be zero again while the function runs:
 
 A function whose domain is soft-rt pull runs its own loop:
 `mfdk_runtime_run_pull` calls `body` on the pull thread, and `body`
-drives each tick. From minor 6 such a function may set `process_pull`,
+drives each tick. Such a function may set `process_pull`,
 which `mfdk_pull_run`, golden mode and the offline harness then call in
 place of `process`. `MFDK_NONBLOCKING` does not mark it, so it may wait,
 such as for a device; the tick calls it makes stay nonblocking.
@@ -205,8 +205,7 @@ them too ([effect](declarations.md#attributes)).
 `mfdk_secret` copies a key of a declared secret, as the runtime last
 read it, into the caller's buffer and sets the length; a buffer too
 short for it gets `MFDK_ERR_SHORT`, the length and no bytes. It locks
-and copies, so `process` must not call it, and it logs nothing. It and
-`MFDK_ERR_SHORT` are in the ABI from minor 7.
+and copies, so `process` must not call it, and it logs nothing.
 
 ## Compatibility
 

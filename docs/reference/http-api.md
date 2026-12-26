@@ -134,7 +134,8 @@ Keep one client per function and user. For expiring credentials, supply
 a closure that reads the latest token for that user. Each HTTP read and
 stream upgrade asks again. A 401 retries the read once. A 4003 close
 reconnects. Another refusal before sync returns an error. Call `renew()`
-to reconnect after rotating the token. Use HTTPS for bearer tokens.
+to reconnect after rotating the token; [Revoke a key](chart.md#revoke-a-key)
+has the steps. Use HTTPS for bearer tokens.
 
 Keep polling. A lost connection or 750 ms without a pong after sync
 starts a reconnect with jitter. Only a snapshot or resume resets the

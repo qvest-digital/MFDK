@@ -21,6 +21,22 @@ flowchart LR
   skipped --> rt
 ```
 
+## In the builder image
+
+The builder image holds `mfdk`, libmxl and the toolchains the steps need.
+No release has published one yet, so this uses the image that step 5 of
+[Install](../guides/install.md#5-start-a-function) builds. Run it in the
+function's checkout; other `mfdk` commands take the place of
+`mfdk check --format json`.
+
+```sh
+docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" mfdk-builder:host sh -euc '
+  git config --global --add safe.directory /w
+  s=0 && "$@" || s=$?
+  chown -R "$OWNER" /w
+  exit $s' sh mfdk check --format json
+```
+
 ## Steps
 
 | step | what it runs | ids |

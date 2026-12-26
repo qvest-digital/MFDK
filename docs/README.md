@@ -67,6 +67,12 @@ a part works; reference pages list what it holds.
 
 ## Deploy and operate it
 
+- Something is wrong: an
+  [output or a command](reference/observability.md#logs), an
+  [unready or restarting pod](concepts/runtime.md#an-unready-pod), a
+  [refused or stuck upgrade](reference/chart.md#after-a-refused-or-stuck-upgrade).
+- [Revoke a key](reference/chart.md#revoke-a-key): a session key, an API
+  token or the issuer's key.
 - [Build an image](guides/build.md): a function's container image, and
   its self-check.
 - [Deploy](guides/deploy.md): a function on a local kind cluster with

@@ -68,7 +68,7 @@ so the reducer can halt on the record before deriving again.
 | reducer thread | a replica or a singleton | `reduce`, `derive` |
 | tick thread | a hard-rt domain | `process` |
 | pull thread | a soft-rt pull domain | each `PullTick::run` call, the function's work on a tick |
-| replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process`, each flagged `replay` |
+| replay thread | a [class-3 join](joins.md#a-class-3-join) | `reduce` and `derive` of its copy of the commands, `process`, each flagged `replay` |
 
 When `PullTick::run` catches a panic, it writes the record before
 [returning the error](runtime.md#exit-codes) so a restart halts there.

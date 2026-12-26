@@ -138,7 +138,8 @@ This checks the process and tick rate. To read a flow from another
 pod, [share a domain](../reference/chart.md#share-a-flow-between-two-functions).
 
 The singleton and each replica serve the command API on port 8080.
-With `auth.mode` unset as here, otherwise valid REST requests get 401.
+With `auth.mode` unset as here, otherwise valid REST requests get 401;
+[Optional authenticated jam](customize.md#optional-authenticated-jam) sends one with a token.
 See [Identity and roles](../reference/http-api.md#identity-and-roles)
 for exceptions.
 

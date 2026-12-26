@@ -52,16 +52,11 @@ In `../functions/demo`, check the test results and exit status (0):
 cargo test --locked --workspace
 ```
 
-`--workspace` takes in the `compute` crate; without it only the
-function crate's tests run. The function crate's one test,
-`mfdk_descriptor_is_current`, compares the declarations with
-`mfdk.descriptor.json`; `compute` has two:
-
-```text
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-...
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-```
+It runs the tests of the function crate and of `compute`. In the first,
+`mfdk_descriptor_is_current` compares the declarations with
+`mfdk.descriptor.json` and `process_allocates_nothing` checks the tick;
+`soak` is ignored here: [`mfdk check`](../reference/check.md) runs it.
+`compute` has two. Each result line starts with `test result: ok.`
 
 None of them needs libmxl.
 
@@ -132,7 +127,7 @@ On an arm64 machine the triple is `aarch64-unknown-linux-gnu`. Without
 `--dry-run`, bless refuses the same change with exit 3:
 
 ```text
-refused: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1): a merged row holds other hashes; fix the code or raise the compute or state version
+refused: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1): conflicting hashes, see `mfdk bless --dry-run`
 ```
 
 A row's key holds the compute version, so a result that changes on
@@ -209,3 +204,20 @@ To render and install the [demo chart](../reference/chart.md#rendering-a-chart),
 return to the MFDK checkout (`cd ../../MFDK` for the default clone name).
 
 [Deploy](deploy.md) installs the timecode example's chart on kind.
+
+## Write another function
+
+`describe` declares ports, domains and the profile, and `process` reads and
+writes the ports through the tick. The crate's documentation lists the
+methods: in the MFDK checkout run
+`cargo doc --locked --no-deps -p mfdk -p mfdk-describe` and open
+`target/doc/mfdk/index.html`. [gain](../../examples/gain/) reads audio,
+[v210](../../examples/v210/) video. When the scaffold's type, state or output
+is renamed, change `src/main.rs`, `tests/no_alloc.rs` and the scenario in
+`tests/golden/` with it.
+
+A new input is fed in both tests. In `tests/no_alloc.rs`, `NoInputs` panics
+on a read: return `Read::Ready` with a grain, or for audio with a type that
+implements `mfdk::Samples`. In the scenario, name a synth for it, as in
+`"inputs": {"src": "index-stamp@1"}`, or the function reads `Missing`
+([Scenarios](../concepts/goldens.md#scenarios-and-rows)).
