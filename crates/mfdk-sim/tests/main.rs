@@ -18,6 +18,7 @@ mod roads;
 mod rolls;
 mod starts;
 mod state;
+mod wrong;
 
 // A file without its line above would never run.
 #[test]

@@ -65,7 +65,8 @@
 //! whose content was read before the voter installed a snapshot is withheld
 //! too, and its unit compared with none ([`Contact::outdated`]). A tick
 //! halted for a fault in the function's code is withheld at once, and
-//! withdraws the replica as every other cause does. A held
+//! withdraws the replica as every other cause does. So is a tick that may
+//! not commit through, once past the fence: no evidence commits it. A held
 //! tick keeps the digest it was held with. A tick computed from a state a
 //! committed decision contradicted ([`Commands::diverged`]) diverges the
 //! voter ([`Contact::diverge`]), which from then withholds every tick it
@@ -162,8 +163,9 @@ pub enum Branch {
     Shadow,
     /// Withheld: read before the voter installed a snapshot.
     Outdated,
-    /// Withheld: the voter's clock is unverified, the tick halted, or it was
-    /// held before the voter missed an earlier one ([`Contact::missed`]).
+    /// Withheld: the voter's clock is unverified, the tick halted, it may not
+    /// commit through, or it was held before the voter missed an earlier one
+    /// ([`Contact::missed`]).
     Unproven,
     /// Withheld: first looked at past its commit bound.
     Late,
@@ -438,13 +440,12 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         return None;
     } else if !held && clean(contact, c, digest) {
         (Decision::Committed, Branch::Committed)
+    } else if !c.may_commit_through {
+        // Nothing commits it: held, it would keep a peer that ranks lower
+        // waiting until its own hold ends.
+        (Decision::Withheld, Branch::Unproven)
     } else {
-        let evidence = if c.may_commit_through {
-            contact.evidence(t, digest, rank, now)
-        } else {
-            Evidence::Wait
-        };
-        match evidence {
+        match contact.evidence(t, digest, rank, now) {
             Evidence::Through(_) if apart != 0 && contact.ask_reset(t, now) => {
                 (Decision::Withheld, Branch::Reset)
             }
@@ -1093,10 +1094,11 @@ mod tests {
             may_commit_through: false,
             ..computed(7)
         };
-        assert_eq!(step(&mut cs[0], &suspect, TICK.due), None);
-        assert_eq!(step(&mut cs[0], &suspect, HOLD_END - 1), None);
+        let equal = cs[0].evidence(&TICK, degraded(&cs[0], &computed(7), TICK.due), 1, TICK.due);
+        assert_eq!(equal, Evidence::Through(Ids::new()));
+        // At once, so no peer waits for it.
         assert_eq!(
-            step(&mut cs[0], &suspect, HOLD_END),
+            step(&mut cs[0], &suspect, TICK.due),
             Some(Decision::Withheld)
         );
     }
@@ -1257,6 +1259,89 @@ mod tests {
             ..computed(0)
         };
         assert_eq!(step(&mut cs[0], &last, 70 * MS), Some(Decision::Committed));
+    }
+
+    // 1, which keeps no state, lost a comparison without a majority, and 3 is
+    // away. Beside 2 it withholds clean ticks, also where a naming from before
+    // the verdict puts it first. Tick 3, which 2 withholds, it writes itself.
+    // From tick 4 on it computes what 2 does, and comes back once no report
+    // carries a unit that differed.
+    #[test]
+    fn the_loser_of_a_comparison_commits_nothing_beside_another() {
+        use crate::report::{UNITS, UnitRecord};
+        let tick = |index: u64| Computed {
+            tick: Tick {
+                index,
+                start: index * 20 * MS,
+                end: (index + 1) * 20 * MS,
+                due: (index + 1) * 20 * MS + 10 * MS,
+                ..TICK
+            },
+            unit: Some(Unit::at(index, index * 20 * MS)),
+            boundary: index * 20 * MS,
+            ..computed(0)
+        };
+        let away = [(3, 1), (3, 2), (1, 3), (2, 3)];
+        for named in [false, true] {
+            let mut cs = in_contact();
+            cs[0].set_stateless(true);
+            cs[1].set_stateless(true);
+            if named {
+                let order = naming(&[1, 2, 3], 0, 0, 4);
+                cs[0].follow(crate::store::Change::Committed(&order), 0);
+            }
+            crate::contact::tests::lose(&mut cs[0]);
+            let mut now = TICK.due + PERIOD;
+            let mut out = std::vec::Vec::new();
+            for index in 1..=4 + UNITS as u64 {
+                let c = tick(index);
+                while now < c.tick.due {
+                    round(&mut cs, now, &away);
+                    now += PERIOD;
+                }
+                let record = |hash| UnitRecord {
+                    output: 0,
+                    unit: index,
+                    hash,
+                    fingerprint: 1,
+                    whole: true,
+                };
+                // 2 withholds tick 3 for its clock, and commits through after.
+                let clock_verified = index != 3;
+                let own = Computed {
+                    rank: cs[0].rank(c.tick.start),
+                    ..c
+                };
+                let other = Computed {
+                    clock_verified,
+                    ..c
+                };
+                let mut decided = [None, None];
+                while decided.contains(&None) {
+                    if decided[1].is_none() {
+                        decided[1] = step(&mut cs[1], &other, now);
+                        if matches!(&decided[1], Some(d) if *d != Decision::Withheld) {
+                            cs[1].record_unit(record(5));
+                        }
+                    }
+                    if decided[0].is_none() {
+                        decided[0] = step(&mut cs[0], &own, now);
+                        let hash = if index < 4 { 6 } else { 5 };
+                        match &decided[0] {
+                            Some(Decision::Withheld) => cs[0].record_shadow_unit(record(hash)),
+                            Some(_) => cs[0].record_unit(record(hash)),
+                            None => {}
+                        }
+                    }
+                    round(&mut cs, now, &away);
+                    now += PERIOD;
+                }
+                out.push(decided.map(|d| d != Some(Decision::Withheld)));
+            }
+            let lost = [false, true];
+            assert_eq!(out[..4], [lost, lost, [true, false], lost], "{named}");
+            assert_eq!(out.last(), Some(&[true, true]), "{named}");
+        }
     }
 
     // A committed decision contradicts the state a tick was computed from:

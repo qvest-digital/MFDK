@@ -922,6 +922,17 @@ pub fn decide_apart<const N: usize>(
         bound: end + TIMING.d,
         withhold: end + TIMING.d + TIMING.w,
     };
+    decide_apart_at(lanes, tick, times, grains, digests)
+}
+
+/// As [`decide_apart`], for a tick of `times`.
+pub fn decide_apart_at<const N: usize>(
+    lanes: &mut [Lane],
+    tick: u64,
+    times: Times,
+    grains: [&[u8]; 3],
+    digests: [u64; N],
+) -> (Vec<bool>, u64) {
     let (committed, mut allocations) = decide_at(lanes, tick, times, digests);
     for (((fence, _, exchange), &c), grain) in lanes.iter_mut().zip(&committed).zip(grains) {
         if c {

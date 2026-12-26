@@ -253,6 +253,9 @@ pub struct Input {
     /// bad while the voter used it, so it computed from other bytes than
     /// any peer.
     pub suspect: Vec<(usize, u64)>,
+    /// The voters that compute other content with no sign of it, each in these
+    /// ticks: two with one number compute the same.
+    pub wrong: Vec<(usize, std::ops::Range<u64>, u64)>,
     /// The voters that stop with no departure, and are not replaced, each
     /// from this true time, ms after the start.
     pub crashes: Vec<(usize, u64)>,
@@ -2291,6 +2294,9 @@ impl Sim<'_> {
                 Some(_) => mix(content, u64::from(computes(case.roll, voter.key))),
                 None => content,
             };
+            let wrong = case.input.iter().flat_map(|o| &o.wrong);
+            let mut wrong = wrong.filter(|(w, ticks, _)| *w == v && ticks.contains(&i));
+            let content = wrong.next().map_or(content, |w| mix(content, w.2));
             let digest = voter.commands.digest(start, digest);
             let absolute = case.index(i);
             let boundary = Harness.time_of(case.rate, splice(case).switch_at(absolute));

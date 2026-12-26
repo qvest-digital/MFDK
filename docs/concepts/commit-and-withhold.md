@@ -46,7 +46,8 @@ of two keys never do, since an entry one lacks can be the naming that parts
 them. A tick first looked at past its commit bound is withheld even if it
 passed the fence: the bound is what the other replicas count on. A tick
 whose result is suspect, or whose output lacks its writer, never commits
-through.
+through: once past the fence it is withheld at once, so no replica waits
+for it.
 
 The sequence of one tick on replica R, degraded alike on R and L, with
 Q stalled:
@@ -372,7 +373,9 @@ A withheld tick withdraws the replica from that tick's start on, on
 every output. So does a commit through that counted this replica's
 silence, which it also withholds. Withdrawn, a replica commits only
 through on evidence, and after a [bad tick](#bad-ticks-and-carried-state)
-a class-3 one only by its rank. It resumes after a whole
+a class-3 one only by its rank. So does any engine that
+[lost a comparison](verification.md#verdicts), which ranks last unless it is
+of class 3. It resumes after a whole
 [unit](verification.md#unit-hashes) that started past
 its last withheld tick hashes equal to every peer that committed it
 ([verification](verification.md)), or where a committed rank order

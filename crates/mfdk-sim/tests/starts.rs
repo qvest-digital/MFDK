@@ -37,6 +37,7 @@ fn a_late_tick_beside_an_engine_that_starts_ends_in_a_naming() {
             block: (tau != 20).then_some(48 * tau),
             missed: vec![],
             suspect: vec![],
+            wrong: vec![],
             crashes: if witness { vec![] } else { vec![(2, 300)] },
         });
         let stall = |voter, part, at_ms, ms| Stall {
