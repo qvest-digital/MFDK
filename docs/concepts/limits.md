@@ -190,6 +190,16 @@ A set withholds a tick rather than write it differently. These cases remain.
   is taking a state.
 - **An engine hangs or a link breaks as the writing engine withdraws.** The next
   naming comes 1 s after the last, so the pause can last 1 to 2.5 s.
+- **The new leader is lost while the old one leaves.** In a set of three, a
+  leader that is told to stop hands the lead over and stands in no election
+  after that. If the engine that took over is lost before the third one has
+  every log entry the leaving one holds, no leader can be elected and no command
+  commits. The output goes on where the two compute alike, and is dark while one
+  of them holds an entry undecided. It ends once the lost engine is back on its
+  store. The leaving one stays up to 66 s after its stop signal, 186 s where it
+  waits at [the gate](departures.md#the-gate). After that nothing is written
+  until the lost engine is back; without its store the set
+  [restarts empty](replication.md#restart-empty), without the commands.
 - **One engine down and the clocks of the rest apart.** No majority of clocks
   agrees, and nothing is written until they do or the engine is back.
 - **A tick no engine wrote.** A reader of an output merged in order can also
