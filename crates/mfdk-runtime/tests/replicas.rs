@@ -77,25 +77,27 @@ fn three_lockstep_engines_form_a_set() {
     let first = log(&replicas[0]);
     let voters = |e: &LogEntry| matches!(&e.payload, EntryPayload::Membership(m) if m.voter_ids().count() > 1);
     assert!(first.iter().position(timing) < first.iter().position(voters));
-    // Once the set is in contact, a tick every engine computed alike
-    // commits on each. Ticks before that are withheld: a peer that held
-    // this voter silent within g voids its echoes. Under the leader's
-    // naming, an engine holding a tick gives evidence to one of a lower
-    // rank. On a tick the first engine of the highest rank alone computed
-    // another digest, that engine withholds, the engine ranked before
-    // every other commits, and an engine between them commits on the
-    // first's digest, so only while it holds the same entries unresolved
-    // at the tick. Where every engine ranks the same, as when each learned
-    // the naming late and so ranks itself last, none holds at a lower rank
-    // than another, so none has evidence before the hold end and the first
-    // to step there withholds. A withheld engine is evidence: one that has
-    // evidence from every other when it steps at the hold end commits
-    // through. Which engines have it depends on the order they step in,
-    // so an engine withholds, and each that withholds does so at the hold
-    // end, never on another's content. Ranks and holds are read at the
-    // tick's start before and after its decide; a tick across which they
-    // changed is decided again. The engines hash the tick's grain alike,
-    // so the leader diverges none of them for it.
+    // Once the set is in contact, a tick every engine computed alike commits
+    // on each. Ticks before that are withheld: a peer that held this voter
+    // silent within g voids its echoes. Under the leader's naming, an engine
+    // holding a tick gives evidence to one of a lower rank. On a tick the
+    // first engine of the highest rank alone computed another digest, that
+    // engine withholds, the engine ranked before every other commits, and an
+    // engine between them commits on the first's digest. A doubt over an entry
+    // that one of them alone has parts no digests: they name what the tick was
+    // read with, alike here. Where every engine ranks the same, as when each
+    // learned the naming late and so ranks itself last, none holds at a lower
+    // rank than another, so none has evidence before the hold end and the
+    // first to step there withholds. A withheld engine is evidence: one that
+    // has evidence from every other when it steps at the hold end commits
+    // through. Which engines have it depends on the order they step in, so an
+    // engine withholds, and each that withholds does so at the hold end, never
+    // on another's content. Ranks are read at the tick's start before and
+    // after its decide. A tick across which they changed is decided again, and
+    // so is one an engine withheld on an unverified clock, as one is with no
+    // clock exchange of the last second: neither shows what the evidence
+    // decides. No tick may have two digests committed. The engines hash the
+    // tick's grain alike, so the leader diverges none of them for it.
     let mut fences = fences(&replicas);
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -111,56 +113,41 @@ fn three_lockstep_engines_form_a_set() {
             );
             tick += 1;
         }
-        let held = |start: u64| -> Vec<(u8, bool)> {
-            let at = |r: &Replica| {
-                r.exchange
-                    .with(|c, now| (c.rank(start), c.in_doubt(start, now)))
-            };
+        let ranks = |start: u64| -> Vec<u8> {
+            let at = |r: &Replica| r.exchange.with(|c, _| c.rank(start));
             replicas.iter().map(at).collect()
         };
         loop {
-            assert!(
-                Instant::now() < deadline,
-                "ranks or holds changed across every tick"
-            );
+            assert!(Instant::now() < deadline, "no tick decided on evidence");
             tick += 1;
             let start = tai_now() + 20 * MS;
-            let before = held(start);
-            let top = before.iter().map(|h| h.0).max().unwrap();
-            let low = before.iter().map(|h| h.0).min().unwrap();
-            let odd = before.iter().position(|h| h.0 == top).unwrap();
+            let before = ranks(start);
+            let (top, low) = (before.iter().max().unwrap(), before.iter().min().unwrap());
+            let odd = before.iter().position(|r| r == top).unwrap();
             let mut digests = [5; 3];
             digests[odd] = 6;
             let (decided, _) = decide_from(&mut fences, tick, start, digests, [5; 3]);
-            if held(start) != before {
-                continue;
-            }
             // Lockstep holds only while every engine that commits a tick
             // commits the same digest.
-            let committed: BTreeSet<_> = (0..3)
-                .filter(|&k| decided[k])
-                .map(|k| (digests[k], before[k].1))
-                .collect();
+            let committed: BTreeSet<_> =
+                (0..3).filter(|&k| decided[k]).map(|k| digests[k]).collect();
             assert!(
                 committed.len() <= 1,
-                "two digests committed: {decided:?}, ranks and holds {before:?}"
+                "two digests committed: {decided:?}, ranks {before:?}"
             );
-            match before.iter().position(|h| h.0 == low) {
-                Some(first) if low < top => {
-                    let expected: Vec<bool> = (0..3)
-                        .map(|k| k == first || k != odd && before[k].1 == before[first].1)
-                        .collect();
-                    assert_eq!(decided, expected, "ranks and holds {before:?}");
-                }
-                _ => {
-                    let branches: Vec<_> = fences.iter().map(|l| l.1.branch(0)).collect();
-                    let expired =
-                        |(&d, b): (&bool, &Option<Branch>)| d || *b == Some(Branch::Expired);
-                    assert!(
-                        decided.contains(&false) && decided.iter().zip(&branches).all(expired),
-                        "ranks and holds {before:?}: {decided:?} {branches:?}"
-                    );
-                }
+            let branches: Vec<_> = fences.iter().map(|l| l.1.branch(0)).collect();
+            if ranks(start) != before || branches.contains(&Some(Branch::Unproven)) {
+                continue;
+            }
+            if low < top {
+                let expected: Vec<bool> = (0..3).map(|k| k != odd).collect();
+                assert_eq!(decided, expected, "ranks {before:?}: {branches:?}");
+            } else {
+                let expired = |(&d, b): (&bool, &Option<Branch>)| d || *b == Some(Branch::Expired);
+                assert!(
+                    decided.contains(&false) && decided.iter().zip(&branches).all(expired),
+                    "ranks {before:?}: {decided:?} {branches:?}"
+                );
             }
             break;
         }
