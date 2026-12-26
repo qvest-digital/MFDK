@@ -8,10 +8,13 @@
 #[path = "../../../../crates/mfdk-replica/tests/common/port.rs"]
 mod port;
 
-use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write as _};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -296,20 +299,98 @@ fn record(line: &str) -> serde_json::Value {
     r
 }
 
+/// The engines whose last line says they ended past their catch-up budget,
+/// by process id.
+static PAST_BUDGET: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
 /// The messages of the records `child` logs, each as `mfdk: <msg>`, read
-/// on a thread of their own.
+/// on a thread of their own, which notes `child` in [`PAST_BUDGET`] and
+/// prints that exit past the test's capture, so a passing run shows it too.
 pub fn lines(child: &mut Child) -> Receiver<String> {
-    let stdout = child.stdout.take().unwrap();
+    let (pid, stdout) = (child.id(), child.stdout.take().unwrap());
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        let (mut said, mut pod) = (String::new(), String::new());
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let msg = format!("mfdk: {}", record(&line)["msg"].as_str().unwrap());
-            if tx.send(msg).is_err() {
-                break;
-            }
+            let r = record(&line);
+            pod = r["pod"].as_str().unwrap_or_default().to_owned();
+            let msg = format!("mfdk: {}", r["msg"].as_str().unwrap());
+            said = said + &msg + "\n";
+            let _ = tx.send(msg);
+        }
+        if past_budget(Some(1), &said, false, false) {
+            PAST_BUDGET.lock().unwrap().insert(pid);
+            shown(&format!("engine {pod} ({pid}) exited past its budget"));
         }
     });
     rx
+}
+
+/// Prints `line` past the test's capture, which drops a passing test's.
+fn shown(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+thread_local! {
+    /// Whether every engine that had ended as a failed attempt dropped its
+    /// [`Engines`] ended past its catch-up budget; none where none had.
+    static STALLED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Runs `attempt`, which makes a set of its own under the number it is
+/// given. One that fails as a missing engine makes it fail ([`absence`]),
+/// while every engine that ended did so past its catch-up budget, or that
+/// returns what spoiled it, proves nothing: it runs again, three attempts at
+/// most. Any other failure stands, beside a budget exit too: no exit makes
+/// two engines write different grains.
+pub fn unstalled(attempt: impl Fn(usize) -> Result<(), String>) {
+    for k in 0..3 {
+        STALLED.set(None);
+        let why = match catch_unwind(AssertUnwindSafe(|| attempt(k))) {
+            Ok(Ok(())) => return,
+            Ok(Err(why)) => why,
+            Err(failed) => {
+                let text = failed.downcast_ref::<String>().map(String::as_str);
+                let text = text.or(failed.downcast_ref::<&str>().copied());
+                if STALLED.get() != Some(true) || !text.is_some_and(absence) {
+                    resume_unwind(failed);
+                }
+                format!("an engine exited past its budget: {}", text.unwrap())
+            }
+        };
+        shown(&format!("attempt {k} spoiled: {why}"));
+    }
+    panic!("three attempts in a row were spoiled");
+}
+
+/// Whether a test fails with the message `failed` where an engine is gone:
+/// its member flow, its listener, its answer, its next line or its process
+/// is missing, or a tick every engine wrote, or the roll gate finds that the
+/// voters left have no majority without the engine to roll.
+fn absence(failed: &str) -> bool {
+    let line = failed.lines().next().unwrap_or_default();
+    let error = line.strip_prefix("called `Result::unwrap()` on an `Err` value: ");
+    let gone = [
+        "NotFound",
+        "Os { code: 32, ",
+        "Os { code: 104, ",
+        "Os { code: 111, ",
+        r#"Custom { kind: Other, error: "invalid response: \"\"" }"#,
+    ];
+    // A connection closed before its answer is reported as that answer.
+    failed.is_empty()
+        || error.is_some_and(|e| {
+            gone.iter().any(|g| e.starts_with(g))
+                || e.ends_with("exited past its catch-up budget\"")
+                || e.starts_with("\"mfdk: exit 1: tick ")
+                    && e.contains("beyond the catch-up budget")
+        })
+        || line.starts_with("no \"mfdk: ") && line.contains("sending half is closed")
+        || line.starts_with("no common tally tick from ")
+        || line.contains(r#""event":"replica.roll_refused""#)
+            && line.contains(" leaves 1 of 3 voters up, no majority")
+        || line.starts_with("assertion failed: ")
+            && line.ends_with(".try_wait().unwrap().is_none()")
 }
 
 /// Waits up to 10 s for an engine that withdrew, by what it `said` and
@@ -610,17 +691,27 @@ impl Set {
 
     /// Starts every engine and waits until each writes its member flow,
     /// turns ready and commits ticks alike with the others; with them, the
-    /// lines each said until it turned ready.
+    /// lines each said since it last started. One that exits past its catch-up
+    /// budget meanwhile starts again ([`Restarting`]), within [`START`].
     pub fn start(&self) -> (Engines, Vec<String>) {
-        let children = self.spawn();
+        let mut run = Restarting::new(self);
         // Once the set formed, the leader names a baseline, and every
-        // engine commits ticks, each the same grains.
-        let said: Vec<String> = children
-            .0
-            .iter()
-            .map(|(_, lines)| wait_for(lines, "mfdk: ready"))
-            .collect();
-        self.commit_alike(self.engines.len());
+        // engine commits ticks, each the same grains. One started again
+        // under the last of them is not ready yet.
+        let started = Instant::now();
+        let deadline = started + START;
+        let ready = |said: &String| current(said).lines().any(|l| l == "mfdk: ready");
+        while {
+            run.commits(&[], 0, None, deadline);
+            !run.said.iter().all(ready)
+        } {}
+        shown(&format!(
+            "the set committed alike after {:?}, {} engines started again",
+            started.elapsed(),
+            run.exits.len()
+        ));
+        let said: Vec<String> = run.said.iter().map(|s| current(s).to_owned()).collect();
+        let children = run.engines;
         // Each engine's /replicas names every engine of the set, itself
         // among them once, in one committed voter set, and its /status,
         // with its replica section, follows the schema.
@@ -791,14 +882,10 @@ impl Set {
         ops.iter().map(shown).collect()
     }
 
-    /// Waits up to 10 s for ten ticks each of the first `committing`
-    /// engines committed to its member flow, and checks that a tick two
-    /// engines committed is the same grain on both. A withheld tick is an
-    /// INVALID grain, which reads as none.
-    pub fn commit_alike(&self, committing: usize) {
-        self.commit_alike_from(committing, 0);
-    }
-
+    /// Waits up to 10 s for ten ticks from `first` on each of the first
+    /// `committing` engines committed to its member flow, and checks that a
+    /// tick two engines committed is the same grain on both. A withheld tick
+    /// is an INVALID grain, which reads as none.
     pub fn commit_alike_from(&self, committing: usize, first: u64) {
         // SAFETY: the path holds the domain runtime's libmxl.
         let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
@@ -890,6 +977,89 @@ fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
     for code in [None, Some(0), Some(75)] {
         assert!(!past_budget(code, budget, true, true), "{code:?}");
     }
+}
+
+/// A stand-in for an engine: it logs `msgs`, then runs the shell's `end`.
+pub fn stand_in(msgs: &[&str], end: &str) -> (Child, Receiver<String>) {
+    let record =
+        |msg| serde_json::json!({"ts": "", "level": "", "event": "", "function": "", "msg": msg});
+    let said: String = msgs.iter().map(|m| format!("{}\n", record(m))).collect();
+    let mut sh = Command::new("sh");
+    sh.args(["-c", &format!("printf %s \"$1\"; {end}"), "sh", &said]);
+    let mut child = sh.stdout(Stdio::piped()).spawn().unwrap();
+    let lines = lines(&mut child);
+    (child, lines)
+}
+
+/// What an engine says as it exits past its catch-up budget.
+pub const BUDGET: &str = "exit 1: tick 9 is beyond the catch-up budget";
+
+// A failure is tried again only where a missing engine explains it and
+// every engine that ended did so past its catch-up budget. Different grains
+// stand at the first attempt, beside such an exit too.
+#[test]
+fn only_a_budget_exit_spoils_an_attempt() {
+    let attempts = |ends: &[(&[&str], &str)], failure: &str| {
+        let made = Cell::new(0);
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            unstalled(|k| {
+                made.set(k + 1);
+                let _engines = Engines(ends.iter().map(|(m, end)| stand_in(m, end)).collect());
+                panic!("{failure}")
+            })
+        }));
+        assert!(failed.is_err());
+        made.get()
+    };
+    let (budget, runs) = ((&[BUDGET][..], "exit 1"), (&[][..], "exec sleep 9"));
+    let gone = "called `Result::unwrap()` on an `Err` value: NotFound";
+    assert_eq!(attempts(&[budget, runs], gone), 3);
+    assert_eq!(attempts(&[runs], gone), 1);
+    assert_eq!(attempts(&[budget, (&[], "exit 78")], gone), 1);
+    assert_eq!(attempts(&[budget, (&[], "kill -9 $$")], gone), 1);
+    assert_eq!(attempts(&[budget, runs], "tick 9"), 1);
+}
+
+// What the tests fail with where an engine is gone, and what they fail with
+// where one answers or writes something wrong.
+#[test]
+fn a_missing_engine_explains_no_wrong_content() {
+    let unwrapped = |e: &str| format!("called `Result::unwrap()` on an `Err` value: {e}");
+    let refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+    let empty = std::io::Error::other("invalid response: \"\"");
+    for gone in [
+        String::new(),
+        unwrapped("NotFound"),
+        unwrapped(&format!("{refused:?}")),
+        unwrapped(&format!("{empty:?}")),
+        unwrapped("\"engine 2 exited past its catch-up budget\""),
+        unwrapped(&format!("\"mfdk: {BUDGET}, the newest due being 12\"")),
+        "no \"mfdk: ready\", channel is empty and sending half is closed, in:\nmfdk: x".into(),
+        "no common tally tick from 5, head 7".into(),
+        r#"assertion `left == right` failed: {"event":"replica.roll_refused","msg":"roll gate: taking 127.0.0.1:1 leaves 1 of 3 voters up, no majority"}"#.into(),
+        "assertion failed: child.try_wait().unwrap().is_none()".into(),
+    ] {
+        assert!(absence(&gone), "{gone}");
+    }
+    for wrong in [
+        "tick 9".to_owned(),
+        "grain 9".into(),
+        "assertion `left == right` failed\n  left: [[3, 1]]\n right: [[3, 0]]".into(),
+        "engines exited [(0, Some(1))]; the last lines each engine said:".into(),
+        "HTTP/1.1 500 no\r\n\r\nNotFound".into(),
+        r#"assertion `left == right` failed: {"event":"replica.roll_refused","msg":"roll gate: other"}"#.into(),
+        unwrapped("Error(\"expected value\", line: 1, column: 1)"),
+        format!("engine 1 exited; it said:\nmfdk: {BUDGET}"),
+    ] {
+        assert!(!absence(&wrong), "{wrong}");
+    }
+}
+
+#[test]
+fn an_engine_starts_again_so_often_in_a_test_and_no_more() {
+    assert!((0..RESTARTS).all(|_| may_restart(0)));
+    assert!(!may_restart(0));
+    assert!(may_restart(1));
 }
 
 /// Grain `k` of `r`, copied, or `None` when it does not read. A view
@@ -1084,14 +1254,39 @@ fn recovered(
     Ok(member && page("/status")?["lifecycle"] == "producing")
 }
 
-/// The most times [`Restarting`] starts an engine again, over all of them.
-const RESTARTS: usize = 20;
+/// How long [`Set::start`] waits for a set, the exits meanwhile included. A
+/// start took under 1 s without an exit, and 6.5 s with ten at a load of 41.
+const START: Duration = Duration::from_secs(10);
+
+/// How long any other wait for a set to commit alike lasts: a stuck test's
+/// deadline.
+const STUCK: Duration = Duration::from_secs(180);
+
+/// The most times [`Restarting`] starts one engine again in a test. In 178
+/// runs of the test that kills each engine in turn, at a load up to 22, no
+/// engine exited more than 6 times.
+const RESTARTS: usize = 10;
+
+thread_local! {
+    /// How often this test, which has a thread of its own, started each
+    /// engine again, by ordinal, over all its sets.
+    static RESTARTED: RefCell<BTreeMap<usize, usize>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Counts that engine `k` starts again; whether [`RESTARTS`] allows it.
+fn may_restart(k: usize) -> bool {
+    RESTARTED.with_borrow_mut(|n| {
+        let n = n.entry(k).or_default();
+        *n += 1;
+        *n <= RESTARTS
+    })
+}
 
 /// A set's engines run as a StatefulSet runs its pods: one that exits past
 /// its catch-up budget, or for the restart rules or a resync where the test
 /// lets them act ([`Restarting::rejoins`], [`Restarting::resyncs`]), is
 /// started again with its ordinal,
-/// arguments and store, up to [`RESTARTS`] times in all. A stall
+/// arguments and store, up to [`RESTARTS`] times in a test. A stall
 /// of the host can end a hard-rt engine that way; the StatefulSet answers
 /// it with a restart. Any other exit fails the test.
 pub struct Restarting<'s> {
@@ -1109,8 +1304,8 @@ pub struct Restarting<'s> {
 
 impl<'s> Restarting<'s> {
     /// Starts every engine of `set` and waits until each writes its member
-    /// flow. One that a stall of the host ends meanwhile starts again: before
-    /// the set formed, the others may not join without it.
+    /// flow. One that exits past its catch-up budget meanwhile starts again:
+    /// before the set formed, the others may not join without it.
     pub fn new(set: &'s Set) -> Restarting<'s> {
         let mut run = Self::from_engines(set, set.launch());
         set.written(|| {
@@ -1197,7 +1392,7 @@ impl<'s> Restarting<'s> {
                 lines[lines.len().saturating_sub(80)..].join("\n")
             };
             assert!(
-                self.exits.len() <= RESTARTS,
+                may_restart(k),
                 "engines exited {:?}; the last lines each engine said:\n{}",
                 self.exits,
                 (self.said.iter().enumerate())
@@ -1253,7 +1448,7 @@ impl<'s> Restarting<'s> {
     /// engines committed differently, or after 180 s, a stuck test's
     /// deadline, or on an exit [`Restarting::tend`] does not restart.
     pub fn join_and_commit_alike(&mut self, joiners: &[usize], from: u64) {
-        self.commits(joiners, from, None);
+        self.commits(joiners, from, None, Instant::now() + STUCK);
     }
 
     /// Kill one engine, optionally discard its store and require fresh
@@ -1274,6 +1469,7 @@ impl<'s> Restarting<'s> {
             },
             0,
             Some((k, empty)),
+            Instant::now() + STUCK,
         );
     }
 
@@ -1316,9 +1512,9 @@ impl<'s> Restarting<'s> {
             // A stall of the host ended it before it departed: it starts
             // again, and departs once it commits.
             self.exits.push((k, code));
-            assert!(self.exits.len() <= RESTARTS, "exits {:?}", self.exits);
+            assert!(may_restart(k), "exits {:?}", self.exits);
             self.start_slot(k);
-            self.commits(&[], 0, Some((k, false)));
+            self.commits(&[], 0, Some((k, false)), Instant::now() + STUCK);
             return self.depart_slot(k);
         }
         assert_eq!(code, Some(0), "{said:#?}");
@@ -1327,7 +1523,7 @@ impl<'s> Restarting<'s> {
         assert!(!said.iter().any(|l| l.contains("unfinished")), "{said:#?}");
         self.start_slot(k);
         let started = Instant::now();
-        self.commits(&[], 0, Some((k, false)));
+        self.commits(&[], 0, Some((k, false)), Instant::now() + STUCK);
         let took = started.elapsed();
         assert!(
             took < Duration::from_secs(20),
@@ -1337,7 +1533,13 @@ impl<'s> Restarting<'s> {
         );
     }
 
-    fn commits(&mut self, joiners: &[usize], from: u64, recovery: Option<(usize, bool)>) {
+    fn commits(
+        &mut self,
+        joiners: &[usize],
+        from: u64,
+        recovery: Option<(usize, bool)>,
+        deadline: Instant,
+    ) {
         // SAFETY: the path holds the domain runtime's libmxl.
         let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
         let domain = Domain::open(&libmxl, &self.set.dir.join("mxl")).unwrap();
@@ -1346,7 +1548,6 @@ impl<'s> Restarting<'s> {
         let mut window = Window::default();
         let mut rate = None;
         let mut probe_error = None;
-        let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if Instant::now() >= deadline {
                 // Each engine's state as the set stalled, read off its
@@ -1471,6 +1672,30 @@ pub fn depart_each(set: &Set) {
 
 impl Drop for Engines {
     fn drop(&mut self) {
+        if thread::panicking() {
+            // An engine past its budget drops its flow and its connections
+            // before it says so and exits: by about 0.1 s, and by more than
+            // 1 s on a loaded host.
+            let failed = Instant::now();
+            thread::sleep(Duration::from_secs(1));
+            while failed.elapsed() < Duration::from_secs(5)
+                && !(self.0.iter_mut()).any(|(c, _)| matches!(c.try_wait(), Ok(Some(_))))
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            for (child, said) in &mut self.0 {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // At its end the engine is noted, if it is to be.
+                    let last = said.iter().collect::<Vec<_>>().join("\n");
+                    let noted = PAST_BUDGET.lock().unwrap().contains(&child.id());
+                    let stalled = status.code() == Some(1) && noted;
+                    if !stalled {
+                        eprintln!("an engine ended, {status}; it said last:\n{last}");
+                    }
+                    STALLED.set(Some(STALLED.get().unwrap_or(true) && stalled));
+                }
+            }
+        }
         for (child, _) in &mut self.0 {
             let _ = child.kill();
             let _ = child.wait();

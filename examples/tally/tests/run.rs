@@ -11,6 +11,7 @@ use mxl_sys::{LIBMXL_PATH, Libmxl};
 use process::{Restarting, Set, copied};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -139,24 +140,26 @@ fn agree(dir: &Path, first: u64, mapped: bool) -> u64 {
     }
 }
 
+fn flow(id: &str, label: &str) -> FlowDef {
+    FlowDef {
+        id: id.into(),
+        label: label.into(),
+        group_hint: format!("{label}:tally"),
+        lateness: None,
+        its_shift: Vec::new(),
+        ordered_merge: false,
+        rate: rate(),
+        essence: Essence::Data { max_bytes: 4096 },
+    }
+}
+
 /// Writes the cue source in the domain at `path` until `stop` closes, and
 /// says when its flow exists.
 fn source(path: &Path, ready: Sender<()>, stop: Receiver<()>) {
     // SAFETY: the path holds the domain runtime's libmxl.
     let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&lib, path).unwrap();
-    let mut writer = domain
-        .grain_writer(&FlowDef {
-            id: SOURCE.into(),
-            label: "cues".into(),
-            group_hint: "source:cues".into(),
-            lateness: None,
-            its_shift: Vec::new(),
-            ordered_merge: false,
-            rate: rate(),
-            essence: Essence::Data { max_bytes: 4096 },
-        })
-        .unwrap();
+    let mut writer = domain.grain_writer(&flow(SOURCE, "cues")).unwrap();
     let math = Mxl::new(&lib);
     let mut next = math.index_at(rate(), math.now());
     ready.send(()).unwrap();
@@ -185,18 +188,7 @@ fn merge(path: &Path, stop: Receiver<()>) {
     let member = domain
         .reader(&member_flow_id(FLOW, 0), Format::Data, rate())
         .unwrap();
-    let mut writer = domain
-        .grain_writer(&FlowDef {
-            id: FLOW.into(),
-            label: "merged".into(),
-            group_hint: "merged:tally".into(),
-            lateness: None,
-            its_shift: Vec::new(),
-            ordered_merge: false,
-            rate: rate(),
-            essence: Essence::Data { max_bytes: 4096 },
-        })
-        .unwrap();
+    let mut writer = domain.grain_writer(&flow(FLOW, "merged")).unwrap();
     let mut done = member.head().unwrap();
     while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(2)) {
         for index in done + 1..=member.head().unwrap() {
@@ -261,57 +253,95 @@ fn a_singleton_serves_its_page() {
     });
 }
 
+// No budget exit makes two engines write different grains: beside one the
+// test still fails at the first attempt, with the tick.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_wrong_grain_beside_a_budget_exit_fails_at_once() {
+    let made = std::cell::Cell::new(0);
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        process::unstalled(|attempt| {
+            made.set(attempt + 1);
+            let set = Set::new(&format!("wrong-{attempt}"), 3, false);
+            let _engines = process::Engines(vec![process::stand_in(&[process::BUDGET], "exit 1")]);
+            let dir = set.dir.join("mxl");
+            // SAFETY: the path holds the domain runtime's libmxl.
+            let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+            let domain = Domain::open(&lib, &dir).unwrap();
+            let _writers = [0, 1, 2].map(|slot| {
+                let id = member_flow_id(FLOW, slot);
+                let mut writer = domain.grain_writer(&flow(&id, "member")).unwrap();
+                let mut grain = writer.open(100).unwrap();
+                let mut changes = EnvelopeWriter::start(grain.payload(), 2, 2);
+                changes.push(&[3, u8::from(slot == 1)]).unwrap();
+                grain.commit().unwrap();
+                writer
+            });
+            agree(&dir, 100, true);
+            Ok(())
+        })
+    }));
+    let failed = failed.unwrap_err();
+    assert_eq!(failed.downcast_ref::<String>().unwrap(), "tick 100");
+    assert_eq!(made.get(), 1);
+}
+
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
-    let mut set = Set::new("remap", 3, false);
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
-    for engine in &mut set.engines {
-        engine.write("io.json", &io());
-        engine.set("MFDK_AUTH_MODE", "off");
-        engine.set("MFDK_API_LISTEN", "127.0.0.1:0");
-    }
-    set.engines[0].set("MFDK_API_LISTEN", &addr);
-    let dir = set.dir.join("mxl");
-    thread::scope(|scope| {
-        let (stop, rx) = mpsc::channel::<()>();
-        let (ready, started) = mpsc::channel();
-        let path = &dir;
-        scope.spawn(move || source(path, ready, rx));
-        started.recv_timeout(LIMIT).unwrap();
-        let (engines, _) = set.start();
-        let before = agree(&dir, 0, false);
-        page(&addr);
-        // The engines read the merged flow, not their member flows, which
-        // carry the command before the merged one is there.
-        let (observed, _) = map_cue(&addr);
-        assert!(!observed, "answered from the engine's own commits");
-        let (merging, rx) = mpsc::channel();
-        scope.spawn(move || merge(path, rx));
-        let (observed, _) = map_cue(&addr);
-        assert!(observed);
-        drop(merging);
-        agree(&dir, before + 1, true);
-        // The replacement takes the map command from the log without a
-        // resync. A stall can still exhaust its catch-up budget.
-        let mut run = Restarting::from_engines(&set, engines);
-        run.restart_slot(2, true, false);
-        let survived = run.exits.iter().all(|(slot, _)| *slot == 2);
-        assert!(survived, "{:?}", run.exits);
-        // SAFETY: the path holds the domain runtime's libmxl.
-        let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
-        let domain = Domain::open(&lib, &dir).unwrap();
-        let head = domain
-            .reader(&member_flow_id(FLOW, 2), Format::Data, rate())
+    process::unstalled(|attempt| {
+        let mut set = Set::new(&format!("remap-{attempt}"), 3, false);
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
-            .head()
-            .unwrap();
-        agree(&dir, head + 1, true);
-        run.engines.end();
-        drop(stop);
+            .local_addr()
+            .unwrap()
+            .to_string();
+        for engine in &mut set.engines {
+            engine.write("io.json", &io());
+            engine.set("MFDK_AUTH_MODE", "off");
+            engine.set("MFDK_API_LISTEN", "127.0.0.1:0");
+        }
+        set.engines[0].set("MFDK_API_LISTEN", &addr);
+        let dir = set.dir.join("mxl");
+        thread::scope(|scope| {
+            let (stop, rx) = mpsc::channel::<()>();
+            let (ready, started) = mpsc::channel();
+            let path = &dir;
+            scope.spawn(move || source(path, ready, rx));
+            started.recv_timeout(LIMIT).unwrap();
+            let (engines, _) = set.start();
+            let before = agree(&dir, 0, false);
+            page(&addr);
+            // The engines read the merged flow, not their member flows, which
+            // carry the command before the merged one is there.
+            let (observed, _) = map_cue(&addr);
+            assert!(!observed, "answered from the engine's own commits");
+            let (merging, rx) = mpsc::channel();
+            scope.spawn(move || merge(path, rx));
+            let (observed, _) = map_cue(&addr);
+            assert!(observed);
+            drop(merging);
+            agree(&dir, before + 1, true);
+            // The replacement takes the map command from the log without a
+            // resync. It can still exit past its catch-up budget, and where
+            // another engine does, that one replays the map too.
+            let mut run = Restarting::from_engines(&set, engines);
+            run.restart_slot(2, true, false);
+            if run.exits.iter().any(|(slot, _)| *slot != 2) {
+                return Err(format!("engines exited {:?}", run.exits));
+            }
+            // SAFETY: the path holds the domain runtime's libmxl.
+            let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+            let domain = Domain::open(&lib, &dir).unwrap();
+            let head = domain
+                .reader(&member_flow_id(FLOW, 2), Format::Data, rate())
+                .unwrap()
+                .head()
+                .unwrap();
+            agree(&dir, head + 1, true);
+            run.engines.end();
+            drop(stop);
+            Ok(())
+        })
     });
 }

@@ -799,25 +799,28 @@ fn an_engine_outside_the_set_the_profile_allows_is_refused() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn the_roll_gate_lets_a_whole_set_roll() {
-    let set = Set::new("gate", 3, false);
-    let (_children, said) = set.start();
-    let ops: Vec<&str> = said
-        .iter()
-        .map(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
-                .unwrap()
-        })
-        .collect();
-    let out = Command::new(bin())
-        .arg("--mfdk-gate")
-        .arg("--rolling=engines")
-        .arg(format!("--engines={}", ops.join(",")))
-        .arg("--voters=3")
-        .output()
-        .unwrap();
-    let log = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{log}");
+    process::unstalled(|attempt| {
+        let set = Set::new(&format!("gate-{attempt}"), 3, false);
+        let (_children, said) = set.start();
+        let ops: Vec<&str> = said
+            .iter()
+            .map(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+                    .unwrap()
+            })
+            .collect();
+        let out = Command::new(bin())
+            .arg("--mfdk-gate")
+            .arg("--rolling=engines")
+            .arg(format!("--engines={}", ops.join(",")))
+            .arg("--voters=3")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{log}");
+        Ok(())
+    });
 }
 
 // A replica that loses its majority stays ready through T_unready, so a
