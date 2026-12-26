@@ -888,17 +888,9 @@ impl Replica {
                 .and_then(tokio::net::TcpListener::from_std)
                 .map_err(|e| Exit::refused(format!("MFDK_API_LISTEN {addr}: {e}")))?;
             api_addr = listener.local_addr().ok();
-            let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
-            let name = component["name"].as_str().unwrap_or_default();
-            let api = mfdk_api::Api::new(s.descriptor, name, &digest, s.authenticate.clone())
-                .map(|api| match crate::obs::get() {
-                    Some(obs) => api
-                        .reporting(obs.streams.clone(), obs.commands.clone())
-                        .publishing(s.replica.slot, obs.telemetry()),
-                    None => api,
-                })
-                .and_then(|api| api.with_ui(s.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
-                .map_err(Exit::refused)?;
+            let digest = var("MFDK_DESCRIPTOR_DIGEST");
+            let slot = s.replica.slot;
+            let api = api::command_api(s.descriptor, digest, slot, &s.authenticate, &s.ui)?;
             let types = s.descriptor["types"]
                 .as_object()
                 .cloned()

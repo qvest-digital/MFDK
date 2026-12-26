@@ -47,6 +47,7 @@ use tokio_rustls::rustls::crypto::ring;
 
 use super::Live;
 use super::view::{Ring, Step};
+use crate::exit::Exit;
 
 /// How long a request waits for the leader to stamp it, and then for its
 /// commit, before it is answered `not_applied`.
@@ -93,6 +94,28 @@ pub struct Path {
     pub submit: Arc<dyn Fn(Request, bool) -> Result<Record, Problem> + Send + Sync>,
     pub cancel: Arc<dyn Fn(CommandId, Principal) -> Result<Record, Problem> + Send + Sync>,
     pub commands: Live,
+}
+
+/// The command API of the component of `descriptor`, whose digest the chart
+/// gave as `digest`, publishing as the replica of `slot`.
+pub(crate) fn command_api(
+    descriptor: &Value,
+    digest: Option<String>,
+    slot: u32,
+    authenticate: &mfdk_api::Authenticate,
+    ui: &Option<(mfdk_describe::describe::Ui, Option<String>)>,
+) -> Result<mfdk_api::Api, Exit> {
+    let name = descriptor["components"][0]["name"].as_str();
+    let (name, digest) = (name.unwrap_or_default(), digest.unwrap_or_default());
+    mfdk_api::Api::new(descriptor, name, &digest, authenticate.clone())
+        .map(|api| match crate::obs::get() {
+            Some(obs) => api
+                .reporting(obs.streams.clone(), obs.commands.clone())
+                .publishing(slot, obs.telemetry()),
+            None => api,
+        })
+        .and_then(|api| api.with_ui(ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
+        .map_err(Exit::refused)
 }
 
 impl<R: Route> Served<R> {
