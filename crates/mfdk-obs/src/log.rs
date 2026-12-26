@@ -423,6 +423,17 @@ pub fn log_counted(event: Event, msg: &str, fields: Value, held: &AtomicU64) {
     logger().log_counted(event, msg, fields, held);
 }
 
+/// Leaves `message` where Kubernetes reads a container's termination
+/// message. Outside Kubernetes the file does not exist and none is made;
+/// the log has the message.
+pub fn terminated(message: &str) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open("/dev/termination-log");
+    let _ = file.and_then(|mut f| f.write_all(message.as_bytes()));
+}
+
 /// Writes an audit record through the process's logger.
 pub fn audit(msg: &str, fields: Value) {
     logger().audit(msg, fields);

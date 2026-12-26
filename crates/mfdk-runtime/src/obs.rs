@@ -1010,13 +1010,7 @@ impl Obs {
         let mut read = self.read_cgroup.lock().unwrap_or_else(|e| e.into_inner());
         if read.is_none_or(|at| at.elapsed() >= CGROUP_EVERY) {
             *read = Some(Instant::now());
-            let (throttled, pressure) = cgroup::read(&self.cgroup);
-            if let Some(t) = throttled {
-                self.throttled.fetch_max(t, Ordering::Relaxed);
-            }
-            if let Some(p) = pressure {
-                self.pressure.set(p);
-            }
+            cgroup::sample(&self.cgroup, &self.throttled, &self.pressure);
         }
         drop(read);
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());

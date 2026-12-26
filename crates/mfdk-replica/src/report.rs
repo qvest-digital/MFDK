@@ -325,6 +325,15 @@ pub enum Role {
     Witness,
 }
 
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Engine => "engine",
+            Role::Witness => "witness",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Own {
     pub role: Role,

@@ -53,13 +53,11 @@ use mfdk_replica::pki;
 use mfdk_replica::series::Peers;
 use mfdk_replica::witness::{self, LOG_CAP, Params, Peer, TURN, Witness};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MS: u64 = 1_000_000;
-/// Where Kubernetes reads a container's termination message.
-const TERMINATION_LOG: &str = "/dev/termination-log";
 
 /// The timing the contact core holds until the log gives the values in
 /// force: the longest hold D and the least lead cap, with w and g above
@@ -162,7 +160,7 @@ fn refuse(code: u8, message: &str) -> ExitCode {
     };
     let msg = format!("exit {code}: {message}");
     log(event, &msg, json!({"code": code, "reason": message}));
-    let _ = std::fs::write(TERMINATION_LOG, message);
+    mfdk_obs::log::terminated(message);
     ExitCode::from(code)
 }
 
@@ -304,28 +302,7 @@ impl Series {
                     })
                 })
                 .collect();
-            let voters: Vec<Value> = ids
-                .iter()
-                .map(|&id| {
-                    let heard = c.heard(id).map(|(sent, own)| {
-                        json!({
-                            "agoNs": now.saturating_sub(sent),
-                            "role": format!("{:?}", own.role).to_lowercase(),
-                            "ready": own.ready,
-                            "withdrawn": own.withdrawn.is_some(),
-                            "clockVerified": own.clock_verified,
-                            "diverged": own.diverged,
-                        })
-                    });
-                    json!({
-                        "id": id.to_string(),
-                        "self": id == w.id,
-                        "direct": c.in_contact(id, now),
-                        "clockOut": c.clock_out(id),
-                        "heard": heard,
-                    })
-                })
-                .collect();
+            let voters = mfdk_replica::series::voters(c, w.id, &ids, now);
             let commit = c.last_committed().map_or(0, |l| l.index);
             let verified = c.clock_verified(now);
             (
@@ -373,13 +350,7 @@ impl Series {
             }),
         );
         self.log_bytes.set(w.store.bytes() as f64);
-        let (throttled, pressure) = mfdk_obs::cgroup::read(&self.cgroup);
-        if let Some(t) = throttled {
-            self.throttled.fetch_max(t, Ordering::Relaxed);
-        }
-        if let Some(p) = pressure {
-            self.pressure.set(p);
-        }
+        mfdk_obs::cgroup::sample(&self.cgroup, &self.throttled, &self.pressure);
     }
 }
 
@@ -485,6 +456,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     // The chart renders one list of every voter at 2w, the witness's own

@@ -623,30 +623,8 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
         obs.health
             .publish("/delivering", json!({ "outputs": outputs }));
         if let Some(r) = replica {
-            let heard = r.exchange.with(|c, at| {
-                set.voters
-                    .iter()
-                    .map(|&id| {
-                        let heard = c.heard(id).map(|(sent, own)| {
-                            json!({
-                                "agoNs": at.saturating_sub(sent),
-                                "role": format!("{:?}", own.role).to_lowercase(),
-                                "ready": own.ready,
-                                "withdrawn": own.withdrawn.is_some(),
-                                "clockVerified": own.clock_verified,
-                                "diverged": own.diverged,
-                            })
-                        });
-                        json!({
-                            "id": id.to_string(),
-                            "self": id == r.id,
-                            "direct": c.in_contact(id, at),
-                            "clockOut": c.clock_out(id),
-                            "heard": heard,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let heard =
+                (r.exchange).with(|c, at| mfdk_replica::series::voters(c, r.id, &set.voters, at));
             let ready = obs.health.ready();
             obs.health.publish(
                 "/replicas",

@@ -6,12 +6,38 @@
 use std::io;
 
 use mfdk_obs::metrics::{self, Counter, Gauge, Histogram, Registry};
+use serde_json::{Value, json};
 use tokio_rustls::rustls::{self, AlertDescription};
 
 use crate::NodeId;
 use crate::contact::Contact;
 use crate::exchange::Exchange;
 use crate::stamp;
+
+/// The voters `ids` as `/replicas` lists them: what `c`, the contact core
+/// of the voter `own`, heard of each by `now`.
+pub fn voters(c: &Contact, own: NodeId, ids: &[NodeId], now: u64) -> Vec<Value> {
+    let voter = |&id: &NodeId| {
+        let heard = c.heard(id).map(|(sent, of)| {
+            json!({
+                "agoNs": now.saturating_sub(sent),
+                "role": of.role.name(),
+                "ready": of.ready,
+                "withdrawn": of.withdrawn.is_some(),
+                "clockVerified": of.clock_verified,
+                "diverged": of.diverged,
+            })
+        });
+        json!({
+            "id": id.to_string(),
+            "self": id == own,
+            "direct": c.in_contact(id, now),
+            "clockOut": c.clock_out(id),
+            "heard": heard,
+        })
+    };
+    ids.iter().map(voter).collect()
+}
 
 /// The series of a voter's contact exchange, one of each per peer slot.
 pub struct Peers {

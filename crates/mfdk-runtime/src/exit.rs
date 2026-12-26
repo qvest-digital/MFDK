@@ -15,11 +15,8 @@
 
 use std::process::ExitCode;
 
-use mfdk_obs::log::{events, log};
+use mfdk_obs::log::{events, log, terminated};
 use serde_json::json;
-
-/// Where Kubernetes reads a container's termination message.
-pub const TERMINATION_LOG: &str = "/dev/termination-log";
 
 pub const CLEAN: u8 = 0;
 pub const ERROR: u8 = 1;
@@ -69,12 +66,7 @@ impl Exit {
                 &format!("exit {}: {}", self.code, self.message),
                 json!({"code": self.code, "reason": self.message}),
             );
-            // Outside Kubernetes the file does not exist; the log has it.
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(TERMINATION_LOG)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, self.message.as_bytes()));
+            terminated(&self.message);
         }
         ExitCode::from(self.code)
     }
