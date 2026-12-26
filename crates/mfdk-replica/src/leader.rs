@@ -781,8 +781,8 @@ impl Leader {
     /// ([`Contact::unnamed`]), each unit an engine reports once every
     /// engine producing reports it too, by strict majority of the
     /// configured engines alone ([`crate::verify::majority`]): a unit
-    /// without one names nobody. The engines of the last that has one are
-    /// those the next naming takes its baseline from.
+    /// without one names nobody. It lasts while the empty naming is in
+    /// flight; the next naming is then by rank.
     pub fn verify_unnamed(&mut self, contact: &Contact, now: u64) -> Vec<Entry> {
         let mut units = BTreeSet::new();
         for v in contact.engine_voters().into_iter().chain([contact.me()]) {

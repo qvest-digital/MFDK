@@ -51,12 +51,14 @@ content during an update, and only the
 [comparison of outputs](verification.md) can find it.
 
 A new state field needs a default. A field removed, renamed or given another
-type has no class either, and no build check finds it: a stored state that
-holds the field no longer decodes, so the first new engine that reads one exits
-78 and the update stops. A field at its default is not stored, so the same
-update passes on a set without commands. Do not change the default of an
-existing field: stored states leave the old default out, and the new build reads
-its own.
+type has no class either: a stored state that holds the field no longer
+decodes, so the first new engine that reads one exits 78 and the update stops.
+`mfdk check` finds it only where a [golden row](goldens.md) holds the field
+away from its default, as MFDK-GLD-001. Raising the state version, as that
+check advises, passes it, and the update still stops. A field at its default is
+not stored, so the same update passes on a set without commands. Do not change
+the default of an existing field: stored states leave the old default out, and
+the new build reads its own.
 
 A rate or block written as a literal has no declared class either. For a
 domain with an output it is `breaking`: a release that changes it has

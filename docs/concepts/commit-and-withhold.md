@@ -256,8 +256,9 @@ engine 2    misread   withheld         withheld shadow,    first whole unit
   pictures of a delay, a held picture.
 
 The output is dark from T until R, or until the engine that commits first
-reaches its own R: 4 ticks at 50 ticks a second and 52 ms in the median, 56
-at most, at 1 ms ticks in the simulator, with M 10, w 8 and g 6 ms.
+reaches its own R: 4 ticks at 50 ticks a second and 48 ms in the median, 52
+at most, at 1 ms ticks in the simulator, with M 10 ms and the w and g of 6 ms a
+set starts with. With w raised to 8 ms it is 52 and 56 ms.
 
 An engine resets at most once in 60 s. In between it goes on air with the
 state it has, as if a peer had one without a misread. So where reads are

@@ -254,7 +254,8 @@ Each attempt that fails on a caught fault logs `replica.replay_fault` at warn,
 with the stage and the tick
 ([Observability](../reference/observability.md)). The fault is in the
 function's own code: report it to the function's authors. If every
-joiner logs it, roll the function back to a version that joins. With one joiner, move the engine
+joiner logs it, roll the function back to a version that joins. With one
+joiner, move the engine
 once to a free node that holds none of the set: a fault there too is the
 function's, else it is the first node's. At N = 3
 and 2 + W the roll gate refuses that rollback while the joiners are down,

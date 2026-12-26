@@ -445,17 +445,25 @@ tokens only, and a binary skips a name it does not know.
 ### After a refused or stuck upgrade
 
 A failed gate Job is kept, with the cause in its termination message; so is
-that of a new pod that exits. `kubectl describe` shows both. The old version
-stays on air meanwhile.
+that of a new pod that exits. `kubectl describe` of the pod shows either. A
+gate whose image cannot be pulled ends after 300 s and has none.
 
-1. Where the set was not healthy, a voter was down or the witness not ready,
-   repair it and upgrade again.
+A refused upgrade leaves the old version on air. So does a stuck one, except
+with a witness: where the new witness does not start, the output ends after
+about [11 minutes](../concepts/departures.md#the-gate), so run `helm rollback`
+before that.
+
+1. Where the new witness does not start, for example because its image cannot
+   be pulled, run `helm rollback` within those 11 minutes, then repair the
+   cause. Where the gate refused because the set was not healthy, a voter down
+   or the witness not ready, repair it and upgrade again.
 2. Where the version cannot join, the same upgrade fails each time. The gate
-   names the wire version or the snapshot format, or the new engine exits 78 for
-   the config hash, a command or the stored state, or it finds no memory to copy,
-   where the function keeps state and the compatibility key is new. If pods were replaced, go
-   back with `helm rollback`, which keeps the commands. Install the version anew
-   when the output may stop; the commands are then lost.
+   names the wire version or the snapshot format, or the new engine exits 78
+   for the config hash, a command or the stored state, or it finds no memory to
+   copy, where the function keeps state and the compatibility key is new. If
+   pods were replaced, go back with `helm rollback`, which keeps the commands,
+   with a new witness that does not start within the 11 minutes. Install the
+   version anew when the output may stop; the commands are then lost.
 3. After a rollback of N engines, delete the pod of the failed version if it
    [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
    `kubectl delete pod`, never with `--force`: neither Kubernetes nor MFDK
