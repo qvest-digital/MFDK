@@ -187,7 +187,7 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
         if wire == "timing" {
             return Err(Error::new(
                 f.ident.span(),
-                "the parameter `timing` is the MFDK's: it holds the booking's timing keys",
+                "the parameter `timing` is the MFDK's: it holds the instance's timing keys",
             ));
         }
         if wire == "metrics" {

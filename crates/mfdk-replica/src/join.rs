@@ -461,7 +461,7 @@ pub struct Replay {
 
 impl Replay {
     /// Holds the purges of `store` and seeds a replay from it into
-    /// `empty`, the empty command log of this build and booking: the
+    /// `empty`, the empty command log of this build and instance: the
     /// snapshot the store holds, received or its own, else the initial
     /// state while the log still starts at the first index. `None`, the
     /// hold released, when neither holds or the snapshot's state diverged:

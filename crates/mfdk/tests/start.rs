@@ -190,8 +190,8 @@ fn port(direction: &str, name: &str) -> Value {
 #[test]
 fn a_lock_pins_the_extension_version_the_binary_links() {
     let mut pod = Pod::of::<Pinned>();
-    let booking = pod.check::<Pinned>().unwrap();
-    assert_eq!(booking.pins["dsp"].version, "1.0.0");
+    let instance = pod.check::<Pinned>().unwrap();
+    assert_eq!(instance.pins["dsp"].version, "1.0.0");
     let (_, bytes) = descriptor_bytes::<Pinned>().unwrap();
     let at = |version: &str| {
         let pin = ExtensionPin {
@@ -275,17 +275,17 @@ fn a_descriptor_describe_refuses_is_refused_at_start() {
 // The singleton instance the chart renders passes: the mode keys left out,
 // every parameter at its value, each output at the flow id io.json gives.
 #[test]
-fn a_singleton_booking_starts() {
+fn a_singleton_instance_starts() {
     let mut pod = Pod::of::<Singleton>();
-    let booking = pod.check::<Singleton>().unwrap();
-    assert_eq!(booking.values, json!({"refuse": false}));
+    let instance = pod.check::<Singleton>().unwrap();
+    assert_eq!(instance.values, json!({"refuse": false}));
     let out = Booked {
         name: "out".into(),
         id: "out-flow".into(),
         entry: 0,
     };
-    assert_eq!(booking.outputs, [out]);
-    assert_eq!(booking.domain, Path::new(MXL_DOMAIN));
+    assert_eq!(instance.outputs, [out]);
+    assert_eq!(instance.domain, Path::new(MXL_DOMAIN));
     pod.env.insert("MFDK_MXL_DOMAIN", "/elsewhere".to_owned());
     assert_eq!(
         pod.check::<Singleton>().unwrap().domain,
@@ -356,7 +356,7 @@ fn the_timing_keys_enter_the_config_hash_and_only_offered_ones_start() {
         .replica
         .unwrap()
         .config_hash;
-    let booked = |timing: serde_json::Value| {
+    let configured = |timing: serde_json::Value| {
         let mut pod = Pod::of::<Lockstep>().engine("n", 3, "0");
         let redundancy = json!({"enabled": true, "witness": false});
         pod.write(
@@ -365,12 +365,12 @@ fn the_timing_keys_enter_the_config_hash_and_only_offered_ones_start() {
         );
         pod.check::<Lockstep>()
     };
-    let raised = booked(json!({"raiseMs": 2})).unwrap();
+    let raised = configured(json!({"raiseMs": 2})).unwrap();
     assert_eq!(raised.timing["raiseMs"], 2);
     assert_ne!(raised.replica.unwrap().config_hash, hash);
-    let default = booked(json!({"raiseMs": 1})).unwrap();
+    let default = configured(json!({"raiseMs": 1})).unwrap();
     assert_eq!(default.replica.unwrap().config_hash, hash);
-    refused(booked(json!({"aheadMs": 5})), "parameters.json: timing");
+    refused(configured(json!({"aheadMs": 5})), "parameters.json: timing");
 }
 
 // A set writes no earlier than the clock in this version: an engine
@@ -495,8 +495,8 @@ fn an_io_json_of_other_ports_is_refused() {
 // ids io.json gives them, in the descriptor's order, members byte-wise; a
 // literal input left out or configured twice is refused.
 #[test]
-fn inputs_and_family_members_are_booked_once() {
-    let booked = |name: &str, entry| Booked {
+fn inputs_and_family_members_are_configured_once() {
+    let configured = |name: &str, entry| Booked {
         name: name.into(),
         id: format!("{name}-flow"),
         entry,
@@ -511,7 +511,7 @@ fn inputs_and_family_members_are_booked_once() {
         json!([port("Output", "out"), port("Input", "in")]),
     );
     let b = pod.check::<WithInput>().unwrap();
-    assert_eq!(b.inputs, [booked("in", 0)]);
+    assert_eq!(b.inputs, [configured("in", 0)]);
     let twice = json!([
         port("Output", "out"),
         port("Input", "in"),
@@ -532,7 +532,11 @@ fn inputs_and_family_members_are_booked_once() {
     let b = pod.check::<WithFamily>().unwrap();
     assert_eq!(
         b.outputs,
-        [booked("out", 0), booked("aux-0", 1), booked("aux-1", 1)]
+        [
+            configured("out", 0),
+            configured("aux-0", 1),
+            configured("aux-1", 1)
+        ]
     );
     assert!(b.inputs.is_empty());
 }
@@ -541,7 +545,7 @@ fn inputs_and_family_members_are_booked_once() {
 // own plan that leaves an input declared caps_from_plan without caps is
 // refused, rather than reading the input uncapped.
 #[test]
-fn a_booking_plan_without_planned_caps_is_refused() {
+fn a_plan_without_planned_caps_is_refused() {
     let mut pod = Pod::of::<PlannedByMembers>();
     pod.write(
         "io.json",
@@ -555,7 +559,7 @@ fn a_booking_plan_without_planned_caps_is_refused() {
 
 // plan judges the instance's config, and its refusal names its reason.
 #[test]
-fn a_booking_plan_refuses_is_refused() {
+fn a_configuration_plan_refuses_is_refused() {
     let mut pod = Pod::of::<Singleton>();
     pod.write("parameters.json", json!({"refuse": true}));
     refused(

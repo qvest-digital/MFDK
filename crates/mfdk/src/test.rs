@@ -50,8 +50,8 @@ impl<F: Component> Harness<F> {
         Harness(Scenario::new(config))
     }
 
-    /// Books `names` as the members of `family`. Member `n` is the `n`-th
-    /// of them in byte-wise order, as the runtime orders a booking's.
+    /// Configures `names` as the members of `family`. Member `n` is the `n`-th
+    /// of them in byte-wise order, as the runtime orders an instance's.
     pub fn members<'a>(
         mut self,
         family: impl FamilyRef,
@@ -63,17 +63,17 @@ impl<F: Component> Harness<F> {
         self
     }
 
-    /// Feeds the input `port`, a literal input or a member booked by
+    /// Feeds the input `port`, a literal input or a member configured by
     /// [`Harness::members`], from `synth`. An input with no synth reads
-    /// `Missing` on every tick. Panics for a member not booked.
+    /// `Missing` on every tick. Panics for a member not configured.
     pub fn input<K>(mut self, port: impl InputRef<K>, synth: Synth) -> Self {
-        let booked = Families {
+        let members = Families {
             inputs: self.0.members.clone(),
             outputs: Members::new(),
         };
         let name = port
-            .name(&booked)
-            .expect("a member booked by Harness::members");
+            .name(&members)
+            .expect("a member configured by Harness::members");
         self.0.inputs.insert(name.to_owned(), synth);
         self
     }

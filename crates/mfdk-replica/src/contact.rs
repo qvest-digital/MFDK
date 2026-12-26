@@ -235,7 +235,7 @@ struct RestartPeer {
 
 struct Peer {
     id: NodeId,
-    /// The booked slot its `Hello` names.
+    /// The configured slot its `Hello` names.
     slot: Option<String>,
     restart: Option<RestartPeer>,
     last: Option<Report>,
@@ -444,8 +444,8 @@ pub struct Contact {
     /// How the newest configuration names each addressee's slot, by the
     /// addressee's node id.
     names: Fixed<(NodeId, Names), DEPARTURES>,
-    /// The node ids of the other slots of the booking, members or not.
-    booking: Ids,
+    /// The node ids of the other slots of the instance, members or not.
+    others: Ids,
     addressees: Ids,
     /// The number of this voter's process.
     process: u64,
@@ -463,8 +463,8 @@ pub struct Contact {
     raised: u64,
     dropped: Fixed<Dropped, { crate::report::HEARD }>,
     peers: Vec<Peer>,
-    /// How many voters the booking holds, this one included.
-    booked: usize,
+    /// How many voters the instance holds, this one included.
+    slots: usize,
     /// In (apply point, log index) order.
     known: Vec<Known>,
     /// The stored entries this voter is done with, applied or decided,
@@ -657,7 +657,7 @@ impl Contact {
             period_at: 0,
             learners: Ids::new(),
             names: Fixed::new(),
-            booking: Ids::new(),
+            others: Ids::new(),
             addressees: Ids::new(),
             process: 0,
             seq: 0,
@@ -673,7 +673,7 @@ impl Contact {
             raised: 0,
             dropped: Fixed::new(),
             peers: Vec::with_capacity(crate::report::HEARD),
-            booked: 1,
+            slots: 1,
             known: Vec::with_capacity(KNOWN),
             settled: Vec::with_capacity(SETTLED),
             unlisted_through: None,
@@ -814,15 +814,15 @@ impl Contact {
         }
     }
 
-    /// The node ids of the incarnations running the booking's other slots,
+    /// The node ids of the incarnations running the instance's other slots,
     /// as their `Hello`s name them. The voter reports to each of them as
     /// well, in a configuration or not, so a slot that restarted on an
     /// empty store hears and is heard by the others.
-    pub fn set_booking(&mut self, booking: &[NodeId]) {
-        self.booking = booking
+    pub fn set_booking(&mut self, others: &[NodeId]) {
+        self.others = others
             .iter()
             .copied()
-            .take(self.booking.capacity())
+            .take(self.others.capacity())
             .collect();
         self.address();
     }
@@ -832,7 +832,7 @@ impl Contact {
         let named = config.contains(self.me) || self.learners.contains(&self.me);
         let members = config.sets.iter().flatten().chain(&self.learners);
         let mut to = Ids::new();
-        for &id in members.filter(|_| named).chain(&self.booking) {
+        for &id in members.filter(|_| named).chain(&self.others) {
             if id != self.me && !to.contains(&id) {
                 let _ = to.push(id);
             }
@@ -1193,13 +1193,13 @@ impl Contact {
         self.own.start_check = Some(passes);
     }
 
-    /// How many voters the booking holds, this one included: engines and
+    /// How many voters the instance holds, this one included: engines and
     /// the witness.
     pub fn set_booked(&mut self, voters: usize) {
-        self.booked = voters;
+        self.slots = voters;
     }
 
-    /// Names the booked slot `slot` that peer `node`'s own `Hello` names.
+    /// Names the configured slot `slot` that peer `node`'s own `Hello` names.
     pub fn name(&mut self, node: NodeId, slot: &str) {
         if let Some(p) = self.peer_mut(node)
             && p.slot.as_deref() != Some(slot)
@@ -3272,7 +3272,7 @@ impl Contact {
                     .any(|q| heard(q) && q.slot == p.slot)
         };
         let own = usize::from(self.member(self.me));
-        2 * (own + self.peers.iter().enumerate().filter(first).count()) > self.booked
+        2 * (own + self.peers.iter().enumerate().filter(first).count()) > self.slots
     }
 
     /// Whether `voter` echoed a report sent less than w ago, or less than

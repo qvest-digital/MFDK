@@ -23,7 +23,7 @@ fn series(name: &str) -> f64 {
     static OBS: OnceLock<&Obs> = OnceLock::new();
     let o = OBS.get_or_init(|| {
         let descriptor = json!({"function": {"name": "f", "computeVersion": 1}});
-        let booking = obs::Booking {
+        let instance = obs::Booking {
             descriptor: &descriptor,
             profile: "lockstep",
             slot: 0,
@@ -35,7 +35,7 @@ fn series(name: &str) -> f64 {
             input_histogram: false,
             tick_ns: 20_000_000,
         };
-        obs::start(&booking, Some("127.0.0.1:0")).unwrap()
+        obs::start(&instance, Some("127.0.0.1:0")).unwrap()
     });
     let text = o.registry.render();
     let line = text

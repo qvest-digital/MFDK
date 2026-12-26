@@ -46,7 +46,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// 78 for a flow this booking cannot run with, 70 for a second writer
+    /// 78 for a flow this instance cannot run with, 70 for a second writer
     /// of a flow in the process, 73 `foreign_writer` for another process's
     /// commit to it, 1 for anything else.
     ///

@@ -515,18 +515,18 @@ fn run_singleton(dir: &Path) {
         .join(Platform::host().triple)
         .join("release")
         .join("demo");
-    let booking = PathBuf::from(format!("/dev/shm/mfdk-cli-new-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&booking);
-    fs::create_dir_all(booking.join("config")).unwrap();
-    fs::create_dir_all(booking.join("mxl")).unwrap();
+    let instance = PathBuf::from(format!("/dev/shm/mfdk-cli-new-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&instance);
+    fs::create_dir_all(instance.join("config")).unwrap();
+    fs::create_dir_all(instance.join("mxl")).unwrap();
     fs::write(
-        booking.join("config/parameters.json"),
+        instance.join("config/parameters.json"),
         r#"{"redundancy":{"enabled":false,"witness":false}}"#,
     )
     .unwrap();
     let flow = "5fbd0c3e-34c8-4a8b-8b1a-6f3a5a0e2c11";
     fs::write(
-        booking.join("config/io.json"),
+        instance.join("config/io.json"),
         format!(r#"[{{"direction":"Output","port":"count","type":"MxlFlow","id":"{flow}"}}]"#),
     )
     .unwrap();
@@ -540,9 +540,9 @@ fn run_singleton(dir: &Path) {
         .env("MFDK_CHART_CONTRACT", env!("CARGO_PKG_VERSION"))
         .env("MFDK_MODE", "1")
         .env("MFDK_LOCK", dir.join("mfdk.lock.json"))
-        .env("MFDK_CONFIG", booking.join("config"))
-        .env("MFDK_MXL_DOMAIN", booking.join("mxl"))
-        .env("MFDK_STORE", booking.join("store"))
+        .env("MFDK_CONFIG", instance.join("config"))
+        .env("MFDK_MXL_DOMAIN", instance.join("mxl"))
+        .env("MFDK_STORE", instance.join("store"))
         .env("MFDK_OPS_LISTEN", "127.0.0.1:0")
         .stdout(Stdio::piped())
         .spawn()
@@ -579,7 +579,7 @@ fn run_singleton(dir: &Path) {
         said.join("\n")
     );
     assert!(
-        booking
+        instance
             .join("mxl")
             .join(format!("{flow}.mxl-flow"))
             .is_dir()
@@ -596,7 +596,7 @@ fn run_singleton(dir: &Path) {
     if code.is_none() {
         let _ = child.kill();
     }
-    let _ = fs::remove_dir_all(&booking);
+    let _ = fs::remove_dir_all(&instance);
     assert_eq!(code, Some(0), "a SIGTERM ends it clean");
 }
 

@@ -131,8 +131,8 @@ pub struct Observation {
     /// The raise the requirements ask for moves the write lateness past
     /// the starting one plus the raise allowance: it enters up to there
     /// and the rest is refused (`margin_ceiling`). A floor from the
-    /// booking or the default alone enters up to there uncounted. True too
-    /// while an engine is listed in `exceeds`.
+    /// configuration or the default alone enters up to there uncounted.
+    /// True too while an engine is listed in `exceeds`.
     pub capped: bool,
 }
 
@@ -141,7 +141,7 @@ pub struct Observation {
 pub struct Floor {
     pub m: u64,
     /// Taken from the write lateness the upstream publishes in the flow's
-    /// definition, not from the booking or the default.
+    /// definition, not from the configuration or the default.
     pub tagged: bool,
 }
 
@@ -1801,7 +1801,7 @@ mod tests {
     // 32 ms, so M may rise to 14 ms. A committed flow's floor raises M at
     // once, up to there: past it the rest is refused and counted when the
     // floor is the upstream's published write lateness, uncounted when it
-    // is the booking's or the default.
+    // is the configured one or the default.
     #[test]
     fn a_committed_input_flow_raises_m_to_its_floor_up_to_the_allowance() {
         let mut t = Timings::new(FLOOR, TAU, true, 1, Y);

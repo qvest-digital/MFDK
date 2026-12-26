@@ -15,7 +15,7 @@ use crate::restart::{self, Act, Cause, Heard, Me, Named, Newest, Restart};
 use crate::store::Store;
 use crate::{Error, Member, NodeId, Raft};
 
-/// A voter's restart rules, its store and its place in the booking.
+/// A voter's restart rules, its store and its place in the instance.
 pub struct Rejoin {
     restart: Restart,
     store: Store,
@@ -34,7 +34,7 @@ pub struct Rejoin {
     formed: Option<(Cause, u64)>,
     /// What the changes of the log's configuration failed with.
     pub changes: Changes,
-    /// How many slots the booking holds.
+    /// How many slots the instance holds.
     slots: usize,
     /// Slot 0 on an empty store that found the bootstrap marker.
     marked: bool,
@@ -69,7 +69,7 @@ impl Changes {
 }
 
 impl Rejoin {
-    /// The rules for the voter `id` of `slot` in `booking`, every slot,
+    /// The rules for the voter `id` of `slot` in `configured`, every slot,
     /// from the restart record of `store`; `marked` for slot 0 on an empty
     /// store that found the bootstrap marker.
     #[expect(
@@ -77,7 +77,7 @@ impl Rejoin {
         reason = "the start reads each once and passes it here alone"
     )]
     pub fn new(
-        booking: Vec<String>,
+        configured: Vec<String>,
         store: Store,
         epochs: Epochs,
         slot: String,
@@ -87,8 +87,8 @@ impl Rejoin {
         logs: BTreeMap<String, String>,
         marked: bool,
     ) -> Rejoin {
-        let slots = booking.len();
-        let restart = Restart::new(booking, store.record().unwrap_or_default());
+        let slots = configured.len();
+        let restart = Restart::new(configured, store.record().unwrap_or_default());
         Rejoin {
             restart,
             store,
@@ -235,7 +235,7 @@ impl Rejoin {
                 self.formed = Some((formed.cause, tai_now()));
                 mfdk_obs::log::log(
                     mfdk_obs::log::events::REPLICA_RESTARTED_EMPTY,
-                    "restart empty: formed a new group from the booking",
+                    "restart empty: formed a new group from the configured slots",
                     serde_json::json!({"epoch": formed.epoch, "cause": formed.cause.as_str()}),
                 );
                 self.restart.joined(formed.epoch);
@@ -367,7 +367,7 @@ impl Rejoin {
 /// Whether a Raft leader leads its group: only within its quorum, as the
 /// quorum gate last found, since one that lost it no longer holds its
 /// group, and only while its newest configuration names a majority of
-/// the booking's `slots` as voters, which slot 0's of itself alone at a
+/// the instance's `slots` as voters, which slot 0's of itself alone at a
 /// first start does not. The gate, which runs the leader's turn that adds
 /// and promotes learners, is not changed by it.
 fn leads(leader: bool, may_lead: bool, voters: usize, slots: usize) -> bool {
@@ -448,7 +448,7 @@ mod tests {
     }
 
     // A leader leads, as its report says, only while its newest
-    // configuration names a majority of the booking as voters: slot 0
+    // configuration names a majority of the instance's slots as voters: slot 0
     // alone at a first start does not, at three slots or five.
     #[test]
     fn a_leader_short_of_a_voter_majority_leads_no_one() {
@@ -482,12 +482,12 @@ mod tests {
         };
         let heard = BTreeMap::from([("1".to_owned(), later)]);
         let logs = BTreeMap::from([("1".to_owned(), "log-1:9443".to_owned())]);
-        let booking = ["0", "1", "w"].map(str::to_owned).to_vec();
+        let configured = ["0", "1", "w"].map(str::to_owned).to_vec();
         let rejoin = |slot: &str, id, engine| {
             let epochs = Epochs::default();
             let (store, logs) = (store.clone(), logs.clone());
             Rejoin::new(
-                booking.clone(),
+                configured.clone(),
                 store,
                 epochs,
                 slot.into(),

@@ -1,5 +1,5 @@
-//! The MFDK's booking group `timing`, derived from a descriptor as the
-//! mode keys `redundancy` are from its profile: the keys a booking sets
+//! The MFDK's parameter group `timing`, derived from a descriptor as the
+//! mode keys `redundancy` are from its profile: the keys an instance sets
 //! the timing of its ports with.
 //!
 //! ```text
@@ -26,10 +26,10 @@ use crate::codec;
 use crate::declare::Rational;
 use crate::vocab::{Field, IntKind, Type};
 
-/// The group's name among a booking's parameters.
+/// The group's name among an instance's parameters.
 pub const GROUP: &str = "timing";
 
-/// The raise allowance `raiseMs` a booking leaves out, in ms.
+/// The raise allowance `raiseMs` an instance leaves out, in ms.
 pub const RAISE_MS: u32 = 1;
 
 /// The group of a descriptor's component, `None` for one without inputs,
@@ -98,7 +98,7 @@ pub fn group(descriptor: &Value) -> Option<Field> {
         ));
     }
     (!fields.is_empty())
-        .then(|| struct_field(GROUP, fields, "The MFDK's timing keys of the booking."))
+        .then(|| struct_field(GROUP, fields, "The MFDK's timing keys of the instance."))
 }
 
 /// The keys of a declared input or family: its content offset and margin
@@ -582,9 +582,9 @@ mod tests {
     }
 
     #[test]
-    fn a_booked_key_replaces_its_default_and_others_stay() {
-        let booked = json!({"raiseMs": 0, "inputs": {"mics": {"floorMs": null}}});
-        let resolved = resolve(&descriptor(true, false), &booked).unwrap();
+    fn a_configured_key_replaces_its_default_and_others_stay() {
+        let configured = json!({"raiseMs": 0, "inputs": {"mics": {"floorMs": null}}});
+        let resolved = resolve(&descriptor(true, false), &configured).unwrap();
         assert_eq!(resolved["raiseMs"], 0);
         assert_eq!(
             resolved["inputs"]["mics"],
@@ -597,7 +597,7 @@ mod tests {
     }
 
     // A key the component does not offer, a negative offset and a port that
-    // is no declared entry are refused, so a booking cannot set what nothing
+    // is no declared entry are refused, so an instance cannot set what nothing
     // reads.
     #[test]
     fn a_key_outside_the_group_or_its_types_is_refused() {

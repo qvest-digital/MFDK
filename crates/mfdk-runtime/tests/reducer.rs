@@ -673,7 +673,7 @@ impl Engine {
 // different ticks and run alike from its start tick 6. One built on a
 // state of its own knows the entry from the start, an unbuilt one knows
 // it at tick 6 itself: both withhold until 6 and run from the `Default`
-// state there, on the booking's params until the command at tick 7. One
+// state there, on the instance's params until the command at tick 7. One
 // that knows it at tick 8 resets nothing: it takes the set's params from
 // tick 8, stays unbuilt, and runs alike from the tick it takes the state
 // of an engine that reset at 6 over. Its params equal the others' before
@@ -717,7 +717,7 @@ fn engines_that_know_a_restart_apart_run_alike_from_its_start_tick() {
         params_a[..8],
         [None, None, None, None, None, None, Some(0), Some(7)]
     );
-    assert_eq!(params_late[..8], [Some(0); 8], "the booking's params");
+    assert_eq!(params_late[..8], [Some(0); 8], "the instance's params");
     assert_eq!(
         params_late[6], params_a[6],
         "alike before the command's tick"

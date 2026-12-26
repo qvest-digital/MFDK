@@ -39,7 +39,7 @@ pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
 /// The top-level parameter name the MFDK keeps for its own keys
 /// `redundancy.enabled` and `redundancy.witness`, which select the
-/// redundancy mode of a booking.
+/// redundancy mode of an instance.
 pub const RESERVED_PARAMETER: &str = "redundancy";
 
 /// The top-level parameter names the MFDK keeps for its own groups: the
@@ -162,7 +162,7 @@ pub enum Type {
 /// The definitions of the named types a rendering refers to, by name.
 pub type Refs = BTreeMap<String, Value>;
 
-/// The change class of a parameter: what a booking needs to take a new
+/// The change class of a parameter: what an instance needs to take a new
 /// value of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -170,7 +170,7 @@ pub enum Change {
     Roll,
     /// A roll to a new compatibility key.
     Key,
-    /// A fresh booking.
+    /// A fresh instance.
     Breaking,
 }
 

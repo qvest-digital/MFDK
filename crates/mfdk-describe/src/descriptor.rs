@@ -94,7 +94,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
             ..admission
         };
         // A donor's tick thread copies the signal state: only a redundant
-        // booking has a donor.
+        // instance has a donor.
         let copied = d.signal_max_bytes.filter(|_| redundant);
         let signal_at = "/components/0/state/signalMaxBytes";
         if copied.is_some_and(|bytes| bytes > CORE_MAX_BYTES) {
@@ -193,7 +193,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
 }
 
 /// A domain's rates: the default its execution class is taken at, and
-/// every rate a booking can run it at. A literal is both. A `Rational`
+/// every rate an instance can run it at. A literal is both. A `Rational`
 /// parameter gives its default and its allowed-rate set, and is refused
 /// without the set, which the admission checks and the chart's ring sizes
 /// are taken at. `domain` is the domain's entry.
@@ -239,8 +239,8 @@ pub const CONTACT_WINDOW_NS: i128 = mfdk_time::WINDOW_NS as i128;
 /// The longest hold D, in nanoseconds.
 pub const MAX_HOLD_NS: i128 = mfdk_time::MAX_HOLD_NS as i128;
 
-/// The admission checks of one clock domain. The build checks every rate a
-/// booking can choose at the smallest and the largest block; the bounds
+/// The admission checks of one clock domain. The build checks every rate an
+/// instance can choose at the smallest and the largest block; the bounds
 /// are linear in the block or the minimum of linear terms, so those two
 /// blocks hold the extremes. The donor's copy is checked at
 /// [`Admission::copy_blocks`] as well.
@@ -283,7 +283,7 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// Checks the domain at `rate` and the booked `block`; a refusal names
+    /// Checks the domain at `rate` and the configured `block`; a refusal names
     /// the domain key it is about and why. The wake jitter J is measured
     /// where the function runs, so this check takes it as zero, as it does
     /// the staging copy; [`Admission::check_jitter`] takes a measured J.
@@ -426,7 +426,7 @@ impl Admission {
 
     /// Checks that a class-3 donor's copy of `bytes` of signal state on its
     /// tick thread, at [`CORE_COPY_BYTES_PER_S`], fits the tick's slack at
-    /// `rate` and the booked `block`, so the tick after the copy keeps its
+    /// `rate` and the configured `block`, so the tick after the copy keeps its
     /// latency bound b of [`Admission::check`]. The donor runs at depth 1,
     /// which [`Admission::check`] holds it to. It copies once tick k0 has
     /// settled, committed or withheld, and before tick k0 + 1 computes,
@@ -563,7 +563,7 @@ fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
     Ok(())
 }
 
-/// Whether C(B) <= tau / 2 at `rate` n/d and the booked `block` B, for a
+/// Whether C(B) <= tau / 2 at `rate` n/d and the configured `block` B, for a
 /// domain declaring `compute_us` at its largest block `block_max`, both
 /// sides multiplied by n and `block_max` so that nothing rounds:
 /// `2 x compute_us x B x 1000 x n <= B x 10^9 x d x block_max`. `mfdk
@@ -575,7 +575,7 @@ fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
 /// use mfdk_describe::declare::Rational;
 /// use mfdk_describe::descriptor::within_half_tick;
 ///
-/// // 48 kHz in blocks of up to 48: at a booked block of 16, C(B) is
+/// // 48 kHz in blocks of up to 48: at a configured block of 16, C(B) is
 /// // 166 666.7 ns and the tick 333 333.3 ns, exactly twice it.
 /// let rate = Rational::new(48_000, 1);
 /// assert_eq!(within_half_tick(500, 48, rate, 16), Some(true));

@@ -1,4 +1,4 @@
-//! The log's events as the catalogue names them, the reference documents
+//! The log's events as `events::ALL` names them, the reference documents
 //! them and the runtime writes them.
 
 use std::path::Path;
@@ -7,8 +7,8 @@ use mfdk_obs::log::events;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-// Every event of the catalogue has a row in the reference's table, and
-// every row names an event of the catalogue.
+// Every event of the list has a row in the reference's table, and
+// every row names an event of the list.
 #[test]
 fn the_reference_documents_each_event() {
     let doc =
@@ -20,17 +20,17 @@ fn the_reference_documents_each_event() {
         .take_while(|l| l.starts_with('|'))
         .flat_map(|l| l.split('|').nth(1).unwrap().split('`').skip(1).step_by(2))
         .collect();
-    let catalogued: Vec<&str> = events::ALL.iter().map(|e| e.id).collect();
-    for id in &catalogued {
+    let listed: Vec<&str> = events::ALL.iter().map(|e| e.id).collect();
+    for id in &listed {
         assert!(documented.contains(id), "{id} is not documented");
     }
     for id in &documented {
-        assert!(catalogued.contains(id), "{id} is not in the catalogue");
+        assert!(listed.contains(id), "{id} is not in events::ALL");
     }
 }
 
 // The runtime, the replica, the witness and the C ABI write their log
-// through the catalogue only: a line on stderr would be neither JSON nor
+// through the listed events only: a line on stderr would be neither JSON nor
 // rate limited.
 #[test]
 fn the_runtime_writes_no_line_of_its_own() {
@@ -65,11 +65,11 @@ fn the_runtime_writes_no_line_of_its_own() {
     }
 }
 
-// describe refuses a function named after a subsystem of the catalogue,
+// describe refuses a function named after a subsystem of the list,
 // whose events `<function>.<name>` would share an id with the runtime's.
 // A function name is a DNS label, so a subsystem with `_` cannot be one.
 #[test]
-fn describe_reserves_every_subsystem_of_the_catalogue() {
+fn describe_reserves_every_subsystem_of_the_events() {
     use mfdk_describe::describe::RESERVED_FUNCTION_NAMES;
     for event in events::ALL {
         let subsystem = event.id.split('.').next().unwrap();

@@ -764,7 +764,7 @@ fn an_architecture_comes_from_a_parameter_in_the_key() {
 }
 
 #[test]
-fn the_descriptor_refuses_what_no_booking_can_run() {
+fn the_descriptor_refuses_what_no_instance_can_run() {
     for (e, at) in [
         (descriptor::descriptor::<NmosOff>(), "/nmos"),
         (
@@ -890,7 +890,7 @@ component!(
     |_: &Config, _: &InputFlows| Err(Refuse::new("never"))
 );
 component!(PlanWithoutCaps, St, planned);
-// The default booking gets caps, the sampled level 255 none.
+// The default configuration gets caps, the sampled level 255 none.
 component!(
     PlanDroppingCaps,
     St,
@@ -921,7 +921,8 @@ component!(PlanImpure, St, planned, |_: &Config, _: &InputFlows| caps(
     PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 ));
 static REFUSALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-// Refuses every other call, so one booking is planned once and refused once.
+// Refuses every other call, so one configuration is planned once and refused
+// once.
 component!(
     PlanRefusingAlternately,
     St,
@@ -966,7 +967,7 @@ fn plan_is_pure_and_gives_caps_to_exactly_the_planned_inputs() {
 }
 
 #[test]
-fn plan_refuses_a_booking_and_the_sweep_needs_the_default_one() {
+fn plan_refuses_a_configuration_and_the_sweep_needs_the_default_one() {
     let e = descriptor::descriptor::<PlanRefusingEveryDefault>().unwrap_err();
     assert_eq!(e.at, "/parameters");
     assert!(e.reason.contains("every default"), "{e}");
@@ -991,7 +992,7 @@ component!(
     ))
 );
 
-/// The booking of every default of `d`.
+/// The configuration of every default of `d`.
 fn defaults(d: &Value) -> Config {
     use mfdk::__private::mfdk_describe::declare::AsValue;
     let defaults = d["parameters"].as_object().unwrap().iter();
@@ -1000,7 +1001,7 @@ fn defaults(d: &Value) -> Config {
 }
 
 #[test]
-fn plan_reads_the_family_members_of_the_claim() {
+fn plan_reads_the_family_members_of_the_instance() {
     use mfdk::__private::mfdk_describe::family::resolve;
     let d = descriptor::descriptor::<PlanFromMembers>().unwrap();
     let config = defaults(&d);
@@ -1058,7 +1059,7 @@ fn accept_judges_one_committed_flow_of_one_input() {
 }
 
 #[test]
-fn a_booking_takes_only_an_allowed_rate() {
+fn an_instance_takes_only_an_allowed_rate() {
     use mfdk::__private::mfdk_describe::codec;
     let ty = <Config as mfdk::Vocabulary>::ty();
     let at = |n: i64, d: i64| format!(r#"{{"rate":{{"denominator":{d},"numerator":{n}}}}}"#);

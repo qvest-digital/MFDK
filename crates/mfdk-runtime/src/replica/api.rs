@@ -349,7 +349,7 @@ impl Tracked {
     }
 }
 
-/// What a replica's view holds beside the state, fixed for the booking:
+/// What a replica's view holds beside the state, fixed for the instance:
 /// its key- and breaking-class parameter values, and its ports in the
 /// lane's order, each input with the fill it declares or null.
 #[derive(Clone, Debug, Default)]

@@ -6,7 +6,7 @@
 //! learner is promoted only once the set's first timing entry committed,
 //! since it fences under the values in force, only once it caught up with
 //! the log, and only while it reports the leader's config hash: a replica
-//! of another booking never votes. Voters that leave are removed in
+//! of another instance never votes. Voters that leave are removed in
 //! pairs as they depart.
 //!
 //! ```text

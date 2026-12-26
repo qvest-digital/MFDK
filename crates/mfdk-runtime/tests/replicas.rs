@@ -2520,7 +2520,7 @@ fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
 // Two engines whose scale-in Departure committed leave the voter set:
 // the leader stamps both, ungated, and steps the set down by two. They
 // stay out while they still run, though the peer list names them: from
-// then on the configuration, not the engine count of the booking, sets
+// then on the configuration, not the engine count of the instance, sets
 // the voter count, and the leader adds neither back as a learner.
 #[test]
 fn engines_scaled_in_are_removed_from_the_voters() {

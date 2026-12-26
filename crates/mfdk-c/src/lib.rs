@@ -673,7 +673,8 @@ pub unsafe extern "C" fn mfdk_tick_input_state(
             InputState::Live => (MFDK_INPUT_LIVE, MFDK_FILL_DEFAULT),
             InputState::Filled(f) => (MFDK_INPUT_FILLED, decl::fill_code(f)),
             InputState::Absent => (MFDK_INPUT_ABSENT, MFDK_FILL_DEFAULT),
-            // C cannot reach a family member, the only input unbooked.
+            // C cannot reach a family member, the only input an instance
+            // can lack.
             InputState::Unbooked => (MFDK_INPUT_ABSENT, MFDK_FILL_DEFAULT),
         };
         let value = mfdk_input_state {

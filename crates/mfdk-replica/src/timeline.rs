@@ -90,7 +90,7 @@ pub struct Commands {
     known: BTreeMap<String, CommandDigest>,
     /// The declarations of this build's commands, which admission reads.
     decls: Decls,
-    /// The booking's config hash, which every snapshot carries.
+    /// The instance's config hash, which every snapshot carries.
     config_hash: [u8; 32],
     admission: Admission,
     pub(crate) pending: BTreeMap<Slot, Envelope>,
@@ -638,7 +638,7 @@ pub fn guard(store: &Store, known: BTreeMap<String, CommandDigest>) -> Result<()
 
 impl Commands {
     /// An empty command log for a build that knows the commands `known`,
-    /// of a booking whose config hash is `config_hash`, admitting them
+    /// of an instance whose config hash is `config_hash`, admitting them
     /// under `decls`, their keys and locks. Every build that enables one
     /// digest declares it alike.
     pub fn new(
@@ -4640,8 +4640,8 @@ pub(crate) mod tests {
         assert_eq!(err.exit_code(), 78);
     }
 
-    // A snapshot carries the booking's config hash and its own format: a
-    // joiner of another booking, or a build that reads another format,
+    // A snapshot carries the instance's config hash and its own format: a
+    // joiner of another instance, or a build that reads another format,
     // refuses it before writing anything.
     #[test]
     fn a_snapshot_of_another_config_hash_or_format_is_refused() {

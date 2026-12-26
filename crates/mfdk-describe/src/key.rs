@@ -8,12 +8,12 @@
 //!                |   depths, content-
 //!                |   affecting extensions, devices
 //!                |   (the lock's key components) ----------+
-//!   booking -----+-- `key` values -------------------------+--> compatibility key
+//!   instance ----+-- `key` values -------------------------+--> compatibility key
 //!   core, binary --- core versions, admission bounds,      |
 //!                    target triple, CPU baseline, version  |
 //!                    and digest of each content-affecting  |
 //!                    extension ----------------------------+
-//!   booking -------- `breaking` values, mode resolved from the
+//!   instance ------- `breaking` values, mode resolved from the
 //!                    mode keys, family member names and the
 //!                    `breaking` timing keys -----------------> config hash
 //!   descriptor ----- rate, block and depth of a domain
@@ -195,7 +195,7 @@ pub struct Core {
     pub extensions: BTreeMap<String, ExtensionPin>,
 }
 
-/// The values of the parameters of `class` in `config`, the booking's
+/// The values of the parameters of `class` in `config`, the instance's
 /// parameter object as the codec decodes it, by the change class
 /// `descriptor` declares. An omitted parameter takes its default, so an
 /// omitted and an explicit default hash alike.
@@ -215,7 +215,7 @@ fn of_class(descriptor: &Value, config: &Value, class: &str) -> Value {
 }
 
 /// The compatibility key of a replica: the descriptor's key components,
-/// the booking's `key` values from `config`, and the core's and the
+/// the instance's `key` values from `config`, and the core's and the
 /// binary's facts, among them the version and digest of each
 /// content-affecting extension. A content-affecting extension that
 /// `core` does not pin is refused, naming it: its version and digest
@@ -278,7 +278,7 @@ pub fn compatibility_key(
     })))
 }
 
-/// The mode a booking runs in: the booking's mode
+/// The mode an instance runs in: its mode
 /// keys `redundancy` resolved against the profile of `descriptor`'s
 /// component. An omitted key takes the default mode's value, and
 /// `witness` is ignored when `enabled` is false.
@@ -307,7 +307,7 @@ pub fn mode(descriptor: &Value, redundancy: &Value) -> Mode {
     }
 }
 
-/// The config hash of a booking: its `breaking` values from `config`, the
+/// The config hash of an instance: its `breaking` values from `config`, the
 /// mode its mode keys `redundancy` select, the names of the ports of
 /// `descriptor` in order, the member names of each family of either
 /// direction, in member order, and what of its resolved

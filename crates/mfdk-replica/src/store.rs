@@ -383,7 +383,7 @@ impl Store {
         })
     }
 
-    /// Binds the store to the booking's config hash `hash`. A store bound
+    /// Binds the store to the instance's config hash `hash`. A store bound
     /// to another is refused, exit 78, and left as it is; an unbound one
     /// is bound now. An in-place edit of a `breaking` value or a family
     /// member therefore stops at the first pod restarted under it, its

@@ -157,7 +157,7 @@ typedef struct mfdk_field {
     const char* doc;
 } mfdk_field;
 
-/* Modes a booking can run in. */
+/* Modes an instance can run in. */
 #define MFDK_MODE_SINGLETON 1u
 #define MFDK_MODE_LOCKSTEP 2u
 #define MFDK_MODE_TWO_PLUS_WITNESS 4u
@@ -325,7 +325,7 @@ mfdk_status mfdk_d_nmos_worker(mfdk_describer* d, const char* role);
 mfdk_status mfdk_d_profile(mfdk_describer* d, const mfdk_profile_desc* profile);
 mfdk_status mfdk_d_domain(mfdk_describer* d, const mfdk_domain_desc* domain);
 /* The domain named, declared by mfdk_d_domain first, may write ahead of
- * the clock by up to max_ms, at least 1; a booking sets how far with its
+ * the clock by up to max_ms, at least 1; an instance sets how far with its
  * timing key aheadMs. From minor 5. */
 mfdk_status mfdk_d_domain_ahead_ms(mfdk_describer* d, const char* domain, uint32_t max_ms);
 /* The function's web UI, the files of the image's directory dir, served at /

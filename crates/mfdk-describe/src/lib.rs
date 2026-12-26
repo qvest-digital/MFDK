@@ -11,7 +11,7 @@
 //! - [`descriptor`]: the descriptor and the lock, rendered from a
 //!   component, and the check of the committed files.
 //! - [`envelope`]: the events of a tick in one data grain.
-//! - [`family`]: the resolution of a claim's port names into literal
+//! - [`family`]: the resolution of an instance's port names into literal
 //!   ports and family members.
 //! - [`key`]: the command digests, the compatibility key and the config
 //!   hash.

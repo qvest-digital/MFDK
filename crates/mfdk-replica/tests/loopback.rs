@@ -2251,7 +2251,7 @@ const JOINER_TIMING: Timing = Timing {
     cap: 80 * MS,
 };
 
-/// Voters 1, 2 and 3 over the command log of a booking of config hash
+/// Voters 1, 2 and 3 over the command log of an instance of config hash
 /// `[1; 32]`, which committed a rank order: snapshotted and purged on the
 /// leader, so a joiner can only catch up from the snapshot.
 async fn snapshotted(
@@ -2303,12 +2303,12 @@ async fn snapshotted(
     v
 }
 
-// A joiner of another booking, another `breaking` value, refuses the
+// A joiner of another instance, another `breaking` value, refuses the
 // set's snapshot before writing it and exits 78; a joiner of the same
-// booking installs it, and its contact core learns the install and takes
+// instance installs it, and its contact core learns the install and takes
 // the committed rank order from the installed state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
+async fn a_joiner_takes_the_snapshot_of_its_own_instance_only() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
     let v = snapshotted(&ca, &dirs).await;
@@ -2332,7 +2332,7 @@ async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
     )
     .await;
     leader.add_learner(4, other.node(), false).await.unwrap();
-    until("the other booking's joiner refuses", || {
+    until("the other instance's joiner refuses", || {
         other.store.exit_code() == Some(78)
     })
     .await;

@@ -1,5 +1,5 @@
 //! The restart rules: how a set that loses a majority of its voters at
-//! once restarts empty from its booking, under a new group epoch.
+//! once restarts empty from its configured slots, under a new group epoch.
 //!
 //! A group is one Raft log and its voters, numbered by an epoch. A
 //! replica is in a group while it holds a group epoch, and fresh while it
@@ -18,7 +18,7 @@
 //! rule 4  an empty engine that heard every other slot proposes an epoch
 //!         above every epoch heard; an empty replica votes for the
 //!         highest proposal above every epoch heard, only upwards; a
-//!         majority of the booking voting a proposal forms the group
+//!         majority of the slots voting a proposal forms the group
 //! rule 5  a vote for another's epoch E is a floor: no group below E;
 //!         it lapses when that slot runs another incarnation or reports
 //!         neither the proposal nor E, and a fresh replica then draws a
@@ -160,7 +160,7 @@ impl Cause {
     }
 }
 
-/// The group a proposal formed: every slot of the booking, each by the
+/// The group a proposal formed: every slot of the instance, each by the
 /// incarnation the proposer heard it run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formed {
@@ -197,8 +197,8 @@ pub struct Turn {
 /// The restart rules of one replica.
 #[derive(Clone, Debug)]
 pub struct Restart {
-    /// The booking's voter slots.
-    booking: Vec<String>,
+    /// The instance's voter slots.
+    configured: Vec<String>,
     record: RestartRecord,
     /// When its own proposal is proposed again, TAI ns.
     retry: Option<u64>,
@@ -208,11 +208,11 @@ pub struct Restart {
 }
 
 impl Restart {
-    /// The rules for a replica of the booking whose voter slots are
-    /// `booking`, from the restart record its store keeps.
-    pub fn new(booking: Vec<String>, record: RestartRecord) -> Restart {
+    /// The rules for a replica of the instance whose voter slots are
+    /// `configured`, from the restart record its store keeps.
+    pub fn new(configured: Vec<String>, record: RestartRecord) -> Restart {
         Restart {
-            booking,
+            configured,
             record,
             retry: None,
             lost_at: None,
@@ -273,7 +273,7 @@ impl Restart {
         slots: &BTreeMap<String, Heard>,
         mut random: impl FnMut() -> u64,
     ) -> Turn {
-        let others = self.booking.iter().filter(|s| *s != me.slot);
+        let others = self.configured.iter().filter(|s| *s != me.slot);
         let heard: Vec<&Heard> = others.filter_map(|s| slots.get(s)).collect();
         for h in &heard {
             if let Some(g) = h.group_epoch {
@@ -396,7 +396,7 @@ impl Restart {
         };
         let best = slots
             .iter()
-            .filter(|(s, _)| *s != me.slot && self.booking.contains(s))
+            .filter(|(s, _)| *s != me.slot && self.configured.contains(s))
             .filter_map(|(s, h)| Some((s, h.vote.filter(|v| v.proposer == h.node)?)))
             .filter(|(_, b)| above(b))
             .max_by_key(|(_, b)| b.epoch);
@@ -422,7 +422,7 @@ impl Restart {
         random: &mut impl FnMut() -> u64,
     ) {
         let every = self
-            .booking
+            .configured
             .iter()
             .all(|s| s == me.slot || slots.contains_key(s));
         // One that heard no group epoch at all is at a first start, which
@@ -464,7 +464,7 @@ impl Restart {
         self.retry = Some(retry);
     }
 
-    /// Rule 4's forming: a majority of the booking's slots votes for its
+    /// Rule 4's forming: a majority of the instance's slots votes for its
     /// own proposal, and every slot is heard.
     fn form(&mut self, me: &Me<'_>, slots: &BTreeMap<String, Heard>) -> Option<Act> {
         // A proposer that joined the group its vote formed, or another at
@@ -475,7 +475,7 @@ impl Restart {
         let vote = vote.filter(|v| me.group.is_none_or(|g| g < v.epoch))?;
         let mut members = Vec::new();
         let mut votes = 0;
-        for slot in &self.booking {
+        for slot in &self.configured {
             if slot == me.slot {
                 votes += 1;
                 members.push(Named {
@@ -493,7 +493,7 @@ impl Restart {
                 incarnation_seq: h.incarnation_seq,
             });
         }
-        if 2 * votes <= self.booking.len() {
+        if 2 * votes <= self.configured.len() {
             return None;
         }
         let held = me.group.is_some()
@@ -549,9 +549,9 @@ mod tests {
         heard.map(|(s, h)| (s.to_owned(), h)).into()
     }
 
-    fn rules(booking: &[&str]) -> Restart {
-        let booking = booking.iter().map(|s| s.to_string()).collect();
-        Restart::new(booking, RestartRecord::default())
+    fn rules(configured: &[&str]) -> Restart {
+        let configured = configured.iter().map(|s| s.to_string()).collect();
+        Restart::new(configured, RestartRecord::default())
     }
 
     /// Slot `slot` at incarnation 1, in group `group` under `newest`.
@@ -590,16 +590,16 @@ mod tests {
         move || r
     }
 
-    // Rule 1: a group forms only on a majority of the booking's slots,
+    // Rule 1: a group forms only on a majority of the instance's slots,
     // so a minority never forms one: at five slots two votes form
     // nothing, three do.
     #[test]
-    fn rule_1_a_group_forms_only_on_a_majority_of_the_booking() {
-        let booking = ["0", "1", "2", "3", "4"];
-        let mut r = rules(&booking);
+    fn rule_1_a_group_forms_only_on_a_majority_of_the_slots() {
+        let configured = ["0", "1", "2", "3", "4"];
+        let mut r = rules(&configured);
         let none = Newest::default();
         let me = me("0", None, &none);
-        let mut s = slots(booking.map(|b| (b, heard(b, 1))));
+        let mut s = slots(configured.map(|b| (b, heard(b, 1))));
         s.remove("0");
         // The epoch of the group the set lost.
         assert_eq!(r.refused(&me, 30), None);
@@ -621,7 +621,7 @@ mod tests {
             panic!("three of five form a group");
         };
         assert_eq!(formed.epoch, 35);
-        assert_eq!(formed.members, booking.map(|b| named(b, 1)));
+        assert_eq!(formed.members, configured.map(|b| named(b, 1)));
     }
 
     // Rule 2: a fresh replica joins no group below the highest group
@@ -803,7 +803,7 @@ mod tests {
     }
 
     // Rule 4, every slot heard: an empty engine proposes only once it
-    // heard every other slot of the booking, and a witness never does.
+    // heard every other slot of the instance, and a witness never does.
     // A proposal made before slot 1 is heard could form an epoch below
     // the one slot 1 holds.
     #[test]
@@ -855,7 +855,7 @@ mod tests {
     }
 
     // Rule 4 at a first start: slot 0 formed its group alone, and slot 1
-    // and the witness are fresh, so empty, and a majority of the booking.
+    // and the witness are fresh, so empty, and a majority of the slots.
     // While they hear slot 0 lead, or not count itself empty as between
     // two leaders, neither proposes nor votes, so they join its group;
     // once it no longer leads and is empty, as after a majority loss,
@@ -1002,8 +1002,8 @@ mod tests {
     // and a new leader of theirs swaps it in.
     #[test]
     fn rule_4_a_joint_whose_halves_keep_their_majority_holds_a_fresh_slot() {
-        let booking = ["0", "1", "2", "3", "4"];
-        let old = booking.map(|b| named(b, 1)).to_vec();
+        let configured = ["0", "1", "2", "3", "4"];
+        let old = configured.map(|b| named(b, 1)).to_vec();
         let mut new = old.clone();
         new[1] = named("1", 2);
         let joint = Newest {
@@ -1022,7 +1022,7 @@ mod tests {
         let none = Newest::default();
         let mut fresh = me("0", None, &none);
         (fresh.node, fresh.incarnation_seq) = (node("0", 2), 2);
-        let mut zero = rules(&booking);
+        let mut zero = rules(&configured);
         let turn = zero.turn(0, &fresh, &followers, fixed(7));
         assert!(turn.empty && !turn.votes, "{turn:?}");
         assert_eq!(zero.record().vote, None, "no proposal");
@@ -1035,8 +1035,8 @@ mod tests {
     // which proposes: its vote is the only way out.
     #[test]
     fn rule_4_a_joint_whose_half_lost_its_majority_releases_a_fresh_slot() {
-        let booking = ["0", "1", "2"];
-        let old = booking.map(|b| named(b, 1)).to_vec();
+        let configured = ["0", "1", "2"];
+        let old = configured.map(|b| named(b, 1)).to_vec();
         let mut new = old.clone();
         new[2] = named("2", 2);
         let joint = Newest {
@@ -1059,7 +1059,7 @@ mod tests {
         let none = Newest::default();
         let mut fresh = me("1", None, &none);
         (fresh.node, fresh.incarnation_seq) = (node("1", 2), 2);
-        let mut one = rules(&booking);
+        let mut one = rules(&configured);
         let turn = one.turn(0, &fresh, &others, fixed(7));
         assert!(turn.empty && turn.votes, "{turn:?}");
         assert_eq!(one.record().vote, Some(ballot("1", 2, 38)));
@@ -1203,14 +1203,14 @@ mod tests {
         assert_eq!((turn.empty, r.record().vote), (false, None));
     }
 
-    // Rule 4, forming: once a majority of the booking votes for its
+    // Rule 4, forming: once a majority of the slots votes for its
     // proposal, the proposer forms a group of every slot by the
     // incarnation it heard; the cause is majority_lost when it or a slot
     // it heard held a group epoch, else all_restarted. A proposal that
     // does not form within its wait is proposed again above every epoch
     // heard.
     #[test]
-    fn rule_4_a_proposal_forms_the_booking_or_is_proposed_again() {
+    fn rule_4_a_proposal_forms_every_slot_or_is_proposed_again() {
         let none = Newest::default();
         let me0 = me("0", None, &none);
         let voting = |slot: &str, seq, vote| {

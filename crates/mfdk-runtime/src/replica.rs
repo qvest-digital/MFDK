@@ -138,7 +138,7 @@ pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing
 /// guard `g`. Tol is the tolerance of an ordered merge, [`ORDERED_NS`],
 /// and 0 only where the definition says the upstream is not merged in order. The mirror and
 /// merge publish latencies are the upstream's to cover in the raise
-/// allowance its W carries. Otherwise it is the declared or booked floor,
+/// allowance its W carries. Otherwise it is the declared or configured floor,
 /// else the default. Either is less the input's content offset. A
 /// continuous input is read at its flow's rate, so
 /// without a definition it requires none; the set's starting margin
@@ -298,7 +298,7 @@ pub struct Setup<'a> {
     /// The set's starting values, from a read of its inputs: run once,
     /// where this start initialises the set ([`Replica::start`]).
     pub first_read: Box<dyn FnOnce() -> Result<Starting, Exit> + 'a>,
-    /// The booking's write-ahead, ns: how far ahead of the clock its
+    /// The instance's write-ahead, ns: how far ahead of the clock its
     /// domains may write.
     pub ahead_ns: u64,
     /// The inputs an output takes its geometry from.
@@ -576,7 +576,7 @@ pub struct Replica {
     /// A class-3 joiner's way to its donor.
     network: Network,
     peers: Vec<Peer>,
-    /// The command digests this build knows, and the booking's config
+    /// The command digests this build knows, and the instance's config
     /// hash: a replay's empty command log.
     known: BTreeMap<String, CommandDigest>,
     config_hash: [u8; 32],
@@ -928,7 +928,7 @@ impl Replica {
             .replica
             .witness
             .then(|| mfdk_replica::witness::SLOT.to_owned());
-        let booking = engines.chain(witness).collect();
+        let configured = engines.chain(witness).collect();
         let rejoined = Arc::new(Mutex::new(None));
         let others = peers.iter().map(|p| (p.slot.clone(), p.log.clone()));
         let logs = others.chain([(slot.clone(), own_log.clone())]).collect();
@@ -951,7 +951,7 @@ impl Replica {
             unformed: String::new(),
             ahead: s.ahead_ns,
             rejoin: Rejoin::new(
-                booking,
+                configured,
                 store.clone(),
                 endpoint.epochs().clone(),
                 slot.clone(),
@@ -1564,7 +1564,7 @@ fn lead(t: &mfdk_replica::contact::Timing, restamps: u32) -> u64 {
 
 /// The apply point of the `Restart` a leader writes at `now` for a group
 /// formed at `formed`, after `restamps` restamps: once every voter's view
-/// of the old group aged out, `2g + w` past `formed`; and the booked
+/// of the old group aged out, `2g + w` past `formed`; and the configured
 /// write-ahead `ahead` plus the larger of `2g + w` and the [`lead`] past
 /// `now`. With `2g + w`, no index the old group wrote ahead lies at or
 /// past the start tick: the start bound asks for the start tick i that
@@ -1683,7 +1683,7 @@ struct Form<M> {
     exchange: Arc<Exchange>,
     commands: Live,
     peers: Vec<Peer>,
-    /// The voter count of the booking: the engines, and the witness.
+    /// The voter count of the instance: the engines, and the witness.
     target: usize,
     timing: Timing,
     /// The bootstrap marker a `Restart` that finds none creates.
@@ -1694,7 +1694,7 @@ struct Form<M> {
     asked: Asked,
     /// The last reason logged for an entry not formed.
     unformed: String,
-    /// The booking's write-ahead, ns.
+    /// The instance's write-ahead, ns.
     ahead: u64,
     rejoin: Rejoin,
     /// The exit the restart rules stopped the replica with: it starts
@@ -2287,10 +2287,10 @@ async fn follow_target(
 /// commits, and every election, commit and clock check then needs a
 /// majority of both halves: a committed joint configuration changes to
 /// its new half. One voter set changes by [`membership::next`], towards
-/// the booking's `target`. `scaled_in` are the voters whose scale-in
+/// the instance's `target`. `scaled_in` are the voters whose scale-in
 /// `Departure` committed: none of them is promoted again, and while some
 /// are still voters the target is the voters that stay, so they are
-/// removed. Once all are removed the booking's target holds again, and
+/// removed. Once all are removed the instance's target holds again, and
 /// the other learners are promoted towards it.
 fn next_voters(
     configs: &[BTreeSet<NodeId>],
@@ -3186,7 +3186,7 @@ mod tests {
     // plus an ordered merge's 20 ms at g 6 ms, 64.2 ms, less the content offset at the input's rate: one
     // grain at 5/1 is 200 ms, so nothing is left; two at 120/1 are 16.7
     // ms; 480 samples at 48 kHz are 10 ms. A negative W, an upstream
-    // written ahead, lowers it. Without the tag the booked floor holds,
+    // written ahead, lowers it. Without the tag the configured floor holds,
     // else two periods and at least 12 ms, and an audio input with no
     // definition, its rate unknown, requires none.
     #[test]
@@ -3250,8 +3250,8 @@ mod tests {
         assert_eq!(floor(&default, Some(&none120)), untagged(16_666_666));
         assert_eq!(floor(&default, None), untagged(16_666_666));
         let (r50, _, none50) = data(50);
-        let booked = spec(Format::Data, r50, 1, Some(25 * MS));
-        assert_eq!(floor(&booked, Some(&none50)), untagged(5 * MS));
+        let configured = spec(Format::Data, r50, 1, Some(25 * MS));
+        assert_eq!(floor(&configured, Some(&none50)), untagged(5 * MS));
         let ahead = def(
             r50,
             Essence::Data { max_bytes: 64 },
@@ -3500,7 +3500,7 @@ mod tests {
         }
     }
 
-    // A booking that writes further ahead than the lead cap covers moves the
+    // An instance that writes further ahead than the lead cap covers moves the
     // start tick later: past it, the tick after the start tick less the
     // write-ahead and w still lies 2g past the stamp, at every tick rate
     // and wherever the stamp falls in a tick. The start tick itself lies
@@ -3508,7 +3508,7 @@ mod tests {
     // the write-ahead moves the lead past the stamp as well, so every voter
     // knows the entry by its step for the start tick.
     #[test]
-    fn a_restart_starts_past_the_booked_write_ahead() {
+    fn a_restart_starts_past_the_configured_write_ahead() {
         let t = mfdk_replica::contact::Timing {
             w: 8 * MS,
             g: 6 * MS,
@@ -4222,7 +4222,7 @@ mod tests {
     // A set scaled from 5 to 3 grows back to 5 by two new slots. The two
     // voters scaled in are removed once both Departures committed, and
     // never promoted again, though they still run, caught up and report
-    // the config hash; once they are out, the booking's 5 holds again.
+    // the config hash; once they are out, the instance's 5 holds again.
     #[test]
     fn a_set_scaled_in_grows_again_by_new_slots_only() {
         let learner = |id| Learner {

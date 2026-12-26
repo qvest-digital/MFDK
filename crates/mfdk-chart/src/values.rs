@@ -1,8 +1,8 @@
 //! `values.yaml` and its closed schema, from the descriptor.
 //!
 //! The values under `mfdk` come from the descriptor and the schema pins
-//! each to its generated value, but for the class's replica count and the
-//! booking's io. Every other key is a booking or cluster value with its
+//! each to its generated value, but for the replica count and the
+//! instance's io. Every other key is an instance or cluster value with its
 //! default.
 
 use crate::{CONTRACT, Error};
@@ -65,7 +65,7 @@ fn mib(bytes: u64) -> u64 {
 }
 
 /// The largest value of a count of the descriptor: the literal, or the
-/// top of the integer parameter's range, which a booking may set.
+/// top of the integer parameter's range, which an instance may set.
 fn count(expr: &Value, parameters: &Value, types: &Map<String, Value>) -> Result<u64, Error> {
     let largest = match expr {
         Value::Number(n) => n.as_u64(),
@@ -90,7 +90,7 @@ fn count(expr: &Value, parameters: &Value, types: &Map<String, Value>) -> Result
     largest.ok_or_else(|| err(format!("{expr} is not a count")))
 }
 
-/// Every rate a booking can run the domain at, as (numerator,
+/// Every rate an instance can run the domain at, as (numerator,
 /// denominator): the literal, or each of the rate parameter's allowed
 /// rates. A rate parameter without them takes any rate, which no ring is
 /// large enough for.
@@ -514,7 +514,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "storeMiB": mib(mul("the store", 2, store_bound)?),
         },
     }));
-    // An engine of a redundant booking holds the live signal state, a core
+    // An engine of a redundant instance holds the live signal state, a core
     // in transfer and the replay's copy; a singleton holds the live one.
     if let Some(signal) = component["state"]["signalMaxBytes"].as_u64() {
         fixed["memory"]["signalMiB"] = mib(signal).into();
