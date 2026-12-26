@@ -258,6 +258,8 @@ button.onclick = async () => {
 - The worker detaches a silent socket after 750 ms without a pong and
   gives a new connection six seconds to sync. It checks the session on initial sync, at
   renewal, on close 4003 or after three abnormal closes without sync.
+  A second 4003 without a sync between ends the retries with an `error`
+  event of that code: the user is signed in without the `viewer` role.
   A 401 or redirect takes the page to sign-in. Call `client.close()`
   to stop the worker and settle outstanding calls as unknown.
 

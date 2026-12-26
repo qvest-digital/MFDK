@@ -105,6 +105,26 @@ test("a missing close handshake cannot stall recovery or replay a write", async 
     assert.equal(events.filter(m => m.detail?.reason === "disconnected").length, 1);
 });
 
+test("a second 4003 without a sync between ends the retries", async t => {
+    const { sockets, events, tick } = await start(t, false);
+    const settled = () => new Promise(resolve => setImmediate(resolve));
+    const errors = () => events.filter(m => m.type === "error").map(m => m.detail);
+    for (const synced of [true, true, false]) {
+        const last = sockets.length;
+        sockets[last - 1].end(4003);
+        await settled();
+        tick(5000);
+        assert.equal(sockets.length, last + 1);
+        if (synced) sockets[last].sync("1");
+    }
+    assert.deepEqual(errors(), []);
+    sockets.at(-1).end(4003);
+    await settled();
+    tick(60000);
+    assert.equal(sockets.length, 4);
+    assert.deepEqual(errors(), [4003]);
+});
+
 test("handshake timeout does not wait for close", async t => {
     const { sockets, tick } = await start(t, false);
     sockets[0].end();

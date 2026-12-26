@@ -29,6 +29,7 @@ export class Stream {
     attempts = 0;
     misses = 0;
     drops = 0;
+    refused = false;
     pending = new Map();
     ready = false;
     deadlines = [];
@@ -66,6 +67,7 @@ export class Stream {
             this.commands = new Map(Object.entries(m.commands));
             this.ready = true;
             this.attempts = this.drops = 0;
+            this.refused = false;
             break;
         case "commands":
             this.commands.set(m.name, { enabled: m.enabled });
