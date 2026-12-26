@@ -63,17 +63,6 @@ pub struct Times {
     pub withhold: u64,
 }
 
-/// What became of a tick computed at a given instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fate {
-    OnTime,
-    /// A singleton past its bound but within one tick of it: committed,
-    /// and counted as a deadline miss.
-    Late,
-    /// Past its last instant: computed and withheld, `withheld(late)`.
-    Overrun,
-}
-
 /// The next tick to compute at a wake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
@@ -350,17 +339,6 @@ impl<M: IndexMath> Schedule<M> {
         } else {
             Next::Run { tick, behind }
         })
-    }
-
-    /// The fate of a tick whose instants are `times`, done at `done`.
-    pub fn fate(&self, times: &Times, done: u64) -> Fate {
-        if done <= times.bound {
-            Fate::OnTime
-        } else if self.profile == Profile::Singleton && done <= times.withhold {
-            Fate::Late
-        } else {
-            Fate::Overrun
-        }
     }
 
     /// The write lateness each output of the domain publishes, built from
@@ -673,21 +651,6 @@ mod tests {
             newest: k + 11,
         };
         assert_eq!(s.next(k, due + 11 * MS), Some(beyond));
-    }
-
-    #[test]
-    fn a_tick_past_its_bound_is_late_for_a_singleton_and_withheld_for_a_replica() {
-        let r = rate(50, 1);
-        for (profile, late) in [
-            (Profile::Singleton, Fate::Late),
-            (Profile::Replicated, Fate::Overrun),
-        ] {
-            let s = schedule(r, 1, 1, profile);
-            let t = s.times(s.first_tick(NOW, 0).unwrap()).unwrap();
-            assert_eq!(s.fate(&t, t.bound), Fate::OnTime);
-            assert_eq!(s.fate(&t, t.bound + 1), late);
-            assert_eq!(s.fate(&t, t.withhold + 1), Fate::Overrun);
-        }
     }
 
     // A schedule takes depth 1 or 2 only, on either profile.

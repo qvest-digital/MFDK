@@ -183,7 +183,7 @@ The core is the signal state's raw bytes as `Snapshot` copies them
 tick thread takes the copy once tick k0 has settled, committed or
 withheld, and before tick k0 + 1 computes, so the copy delays no commit
 of k0 and counts in no tick's compute; k0 + 1 computes from its end
-(`hard::Step::settled`, `host::Class3Step`). A video or data lane
+(`hard::Step::settled`, `host::Class3`). A video or data lane
 computes the next tick only once this one settled; an audio lane
 computes it at its due, so the copy waits for a tick that settled by
 then. The donor runs at depth 1, where a tick can settle before the

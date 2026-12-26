@@ -62,8 +62,8 @@ impl<F> Signal<F> {
 }
 
 impl<F: Default> Signal<F> {
-    /// A class-3 replica's state, which runs each tick as
-    /// [`Class3Step`] does.
+    /// A class-3 replica's state, which runs each tick
+    /// through [`Class3::step`] and [`Class3::copy`] after it.
     pub fn class3(class3: Class3<F>) -> Self {
         Signal {
             class3: Some(class3),
@@ -159,30 +159,6 @@ impl<S> Class3<S> {
         {
             self.copier.copy(k0, next, s);
         }
-    }
-}
-
-/// A class-3 replica's ticks on its signal state for
-/// [`crate::hard::run_step`]: [`Class3::step`] runs each tick through
-/// `process`, and [`Class3::copy`] runs after it.
-pub struct Class3Step<S, F> {
-    pub class3: Class3<S>,
-    pub state: Box<S>,
-    pub process: F,
-}
-
-impl<S, P, F> Step<P> for Class3Step<S, F>
-where
-    F: FnMut(&mut S, &mut Tick<'_>, &P) -> Outcome,
-{
-    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
-        let process = &mut self.process;
-        self.class3
-            .step(&mut self.state, tick, |s| process(s, t, p))
-    }
-
-    fn settled(&mut self, tick: u64, next: u64) {
-        self.class3.copy(&mut self.state, tick, next);
     }
 }
 
