@@ -1607,7 +1607,7 @@ impl Replica {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mfdk_describe::telemetry::Telemetry;
 
@@ -1648,7 +1648,7 @@ mod tests {
         assert_eq!(held(&o), "0");
     }
 
-    fn obs(profile: &str) -> Obs {
+    pub(crate) fn obs(profile: &str) -> Obs {
         let d = descriptor();
         let b = Booking {
             descriptor: &d,
@@ -1666,7 +1666,7 @@ mod tests {
     }
 
     /// The value of the series line starting `series` in `text`.
-    fn value(text: &str, series: &str) -> f64 {
+    pub(crate) fn value(text: &str, series: &str) -> f64 {
         text.lines()
             .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
             .unwrap_or_else(|| panic!("no {series} in:\n{text}"))

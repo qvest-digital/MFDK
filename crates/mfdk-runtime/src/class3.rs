@@ -24,10 +24,11 @@ use mfdk_replica::join::{
 use mfdk_replica::net::CoreCall;
 use mfdk_replica::store::Store;
 use mfdk_rt::clock::Clock;
-use mfdk_rt::donor::Donor;
+use mfdk_rt::donor::{self, Donor};
 use mfdk_rt::fault::{self, Armed, Id, Recorded};
 use mfdk_rt::halt::Halts;
-use mfdk_rt::handoff::{Giver, Offer};
+use mfdk_rt::handoff::{self, Giver, Offer};
+use mfdk_rt::host::{Class3, Signal};
 use mfdk_rt::lane::ReplayLane;
 use mfdk_rt::params::Change;
 use mfdk_rt::replay::{self, Attempt, End, Log};
@@ -44,6 +45,40 @@ use crate::replica::Replica;
 /// How often the donor looks for a request, and for the tick thread's
 /// copy while one is out.
 const POLL: Duration = Duration::from_millis(1);
+
+/// A donor with the calls it answers, a joiner's way to the tick thread
+/// with the largest state it takes, and a reset plan's.
+type HandOver<F> = (
+    Option<(Donor, Receiver<CoreCall>)>,
+    Option<(Giver<F>, usize)>,
+    Option<Giver<F>>,
+);
+
+/// Makes `signal` the class-3 one of `replica`, which copies its state for
+/// a peer's core request, takes the set's state over where it joins, and
+/// swaps the reducer's `Default` state in on a reset plan, all on the tick
+/// thread.
+pub(crate) fn hand_over<F: Entry + Default>(
+    r: &Replica,
+    component: &Value,
+    signal: &mut Signal<F>,
+) -> HandOver<F> {
+    let max = component["state"]["signalMaxBytes"].as_u64().unwrap_or(0) as usize;
+    let (d, copier) = donor::donor(max);
+    let (giver, taker) = handoff::slot();
+    let joining = (!r.built.load(Ordering::Acquire)).then_some((giver, max));
+    let (plans, reset) = handoff::slot();
+    *signal = Signal::class3(Class3 {
+        copier,
+        taker,
+        reset,
+        snapshot: F::mfdk_signal,
+        built: r.built.clone(),
+    });
+    let (cores, calls) = tokio::sync::mpsc::channel(1);
+    r.donate(cores, max);
+    (Some((d, calls)), joining, Some(plans))
+}
 
 /// Answers the core requests `calls` brings, one at a time, until `stop`:
 /// refused as not built while `built` is false or the tick thread's last
