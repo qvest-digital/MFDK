@@ -215,7 +215,8 @@ the trust bundle or signing certificate changes or the leaf reaches
 8 h. A failed read keeps the last CA and logs `replica.peer_ca_unread`.
 A failed issue keeps the current leaf, increments
 `mfdk_peer_leaf_reissue_failures_total` and logs `replica.peer_leaf_unissued`.
-Each logs once as it starts failing.
+The voter tries again at its next read of the CA. Each logs once as it
+starts failing.
 
 Rotate the CA without a restart in three writes to the Secret.
 After each write, confirm every voter has loaded the update before
