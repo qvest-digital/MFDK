@@ -162,6 +162,24 @@ async fn a_session_signed_in_on_one_replica_serves_on_another() {
     assert!(current["renewBy"].as_u64() < current["ends"].as_u64());
 }
 
+// A key added beside the old one ends no session. A new value under the
+// old name, with every other key gone, ends each session and sign-in
+// sealed before.
+#[tokio::test]
+async fn a_replaced_session_key_ends_every_session() {
+    let ti = TestIssuer::start().await;
+    let a = replica(&ti);
+    let session = sign_in(&ti, &a).await;
+    let (login, callback) = start(&ti, &a, "/ui").await;
+    let signed_in = || who(&a, Method::GET, headers(&[&session], &[]));
+    let key = |kid: &str, byte| (kid.to_owned(), vec![byte; 32]);
+    a.set_keys(Keyring::new([key("k1", 7), key("k2", 8)]).unwrap());
+    assert!(signed_in().await.is_some());
+    a.set_keys(Keyring::new([key("k1", 9)]).unwrap());
+    assert!(signed_in().await.is_none());
+    assert_ne!(get(&a, &callback, &[&login]).await.status(), 302);
+}
+
 // A callback without its login cookie, with another state, or with a
 // login cookie sealed for another function signs nobody in.
 #[tokio::test]
