@@ -14,7 +14,6 @@ use mfdk_mxl::flow::{Essence, FlowDef, media};
 use mfdk_obs::health::Beat;
 use mfdk_obs::log::{events, log};
 use mfdk_replica::observe::Observed;
-use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::lane::{Fence, OutputSpec};
@@ -45,7 +44,6 @@ pub(crate) struct BuiltLane<'i, 'l, F: Entry + EntryPoints> {
     pub verified: Vec<verifier::Output>,
     pub decider: Option<replica::Decider>,
     pub catch: Option<Catch>,
-    pub halted: Option<Arc<AtomicBool>>,
     pub steps: Arc<ClockSteps>,
     /// Each output's name and flow definition.
     pub sent: Vec<(String, FlowDef)>,
@@ -112,7 +110,7 @@ where
             if let Some((defs, mut lane)) = self.kept.take()
                 && let Some(i) = built
                     .as_ref()
-                    .and_then(|record| kept_start(&defs, record, |at| self.start(at)))
+                    .and_then(|record| kept_start(&defs, record, |at| instance.start_tick(at)))
             {
                 let now = instance.math.now();
                 let first = select_first(self.plane.replica(), &mut self.schedule, now, i)?;
@@ -155,17 +153,6 @@ where
                 (Err((_, e)), _) => return Err(e),
             }
         }
-    }
-
-    /// The start tick of apply point `at`.
-    fn start(&self, at: u64) -> u64 {
-        let instance = self.plane.instance;
-        start_tick(
-            &instance.math,
-            instance.clock.rate,
-            instance.clock.block,
-            at,
-        )
     }
 
     /// Waits for the record the lane builds on, holding the start, and
@@ -315,7 +302,7 @@ where
         let constant = |port: Port<'_>| F::constant(port, &booking.config);
         // A followed output's geometry is that of its input's flow where the
         // lane builds, from the definition's media alone, as every replica
-        // judges a flow ([`judge`]).
+        // judges a flow ([`Instance::refusal`]).
         let defs: Option<Vec<String>> =
             built.map(|(_, defs)| defs.iter().map(|d| media(d)).collect());
         let committed = |input: &str| {
@@ -386,7 +373,7 @@ where
             reducer
         };
         let now = instance.math.now();
-        let minimum = built.map(|(at, _)| self.start(*at));
+        let minimum = built.map(|(at, _)| instance.start_tick(*at));
         let first = select_first(replica, &mut self.schedule, now, minimum.unwrap_or(0))?;
         reducer.outputs(outputs.iter().map(|o| o.name.as_str()));
         let routed = {
@@ -431,7 +418,6 @@ where
                 (None, None, Some(catch))
             }
         };
-        let halted = catch.as_ref().map(Catch::halted_flag);
         // A replica's fence counts the steps its scheduler detects; a
         // singleton's lane counts them here.
         let steps = fence
@@ -459,7 +445,6 @@ where
             verified,
             decider,
             catch,
-            halted,
             steps,
             sent,
             reported,

@@ -12,7 +12,6 @@ use mfdk_describe::describe::Component;
 use mfdk_obs::log::{events, log};
 use mfdk_replica::contact;
 use mfdk_replica::depart::{Class, Drain, Step, Unfinished};
-use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::{self, Readiness};
 use mfdk_replica::{Member, NodeId};
 use mfdk_rt::clock::ClockSteps;
@@ -169,7 +168,7 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
                 &self.start,
                 |i| r.first_tick(&mut candidate, math.now(), i),
                 self.past,
-                |at| start_tick(math, instance.clock.rate, instance.clock.block, at),
+                |at| instance.start_tick(at),
             );
             if let Some(i) = to {
                 log(
@@ -289,7 +288,6 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
         }
     }
 
-    /// A turn while the lane runs.
     fn turn(&mut self) {
         let instance = self.run.plane.instance;
         let (obs, math) = (instance.obs, &instance.math);

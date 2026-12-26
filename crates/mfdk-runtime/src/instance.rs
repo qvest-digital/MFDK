@@ -16,6 +16,7 @@ use mfdk_obs::health::Beat;
 use mfdk_obs::log::{events, log};
 use mfdk_replica::contact;
 use mfdk_replica::kube::Starting;
+use mfdk_replica::stamp::start_tick;
 use mfdk_rt::accept::judge;
 use mfdk_rt::lane::{InputSpec, continuous_rate};
 use mfdk_rt::schedule::catch_up_budget;
@@ -67,16 +68,22 @@ pub(crate) fn follows(out: &Value, spec: &InputSpec) -> bool {
 }
 
 impl<F: Component> Instance<'_, '_, F> {
-    /// The first read of every input, held `inputs_pending` while it waits
-    /// for a flow: a set's first start, or a singleton's start.
-    fn first_read(&self) -> Result<(u64, Vec<String>), Exit> {
+    /// The start tick of the apply point `at`.
+    pub(crate) fn start_tick(&self, at: u64) -> u64 {
+        start_tick(&self.math, self.clock.rate, self.clock.block, at)
+    }
+
+    /// The starting values the first read of every input gives, which the
+    /// bootstrap marker carries: a set's first start, or a singleton's,
+    /// held `inputs_pending` while it waits for a flow.
+    pub(crate) fn starting_values(&self) -> Result<Starting, Exit> {
         let (obs, domain, math) = (self.obs, self.domain, self.math);
         let (threads, signals) = (self.threads, self.signals);
         let ClockDomain { rate, block, .. } = *self.clock;
         let deadline = Instant::now() + INPUTS_WAIT;
         let mut signalled = None;
         obs.health.start(0);
-        let read = starting_margin(
+        let (m, default_floor) = starting_margin(
             &self.inputs,
             &self.followed,
             (rate, block, self.guard),
@@ -93,20 +100,11 @@ impl<F: Component> Instance<'_, '_, F> {
             },
         );
         obs.hold_start(None);
-        match signalled {
-            Some(signal) => {
-                let line = format!("signal {signal} in the first read of the inputs");
-                log(events::SIGNAL, &line, json!({"signal": signal}));
-                Err(Exit::clean())
-            }
-            None => Ok(read),
+        if let Some(signal) = signalled {
+            let line = format!("signal {signal} in the first read of the inputs");
+            log(events::SIGNAL, &line, json!({"signal": signal}));
+            return Err(Exit::clean());
         }
-    }
-
-    /// The starting values a first read gives, which the bootstrap marker
-    /// carries.
-    pub(crate) fn starting_values(&self) -> Result<Starting, Exit> {
-        let (m, default_floor) = self.first_read()?;
         let timing = self.floor(m)?;
         Ok(Starting {
             timing,
@@ -230,8 +228,7 @@ impl<F: Component> Instance<'_, '_, F> {
             floor: self.input_floors(),
             checks: bounds::Checks::of(&self.declared),
         };
-        let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
-        obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
+        self.tell_auth_mode();
         let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
         obs.rejoins(&r.store.record().unwrap_or_default().rejoins);
         r.remedy(|n| env::var(n).ok(), replica::REMEDY);
@@ -303,9 +300,14 @@ impl<F: Component> Instance<'_, '_, F> {
             ui,
             fixed: fixed(booking),
         };
-        let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
-        obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
+        self.tell_auth_mode();
         single::Single::start(start, |n| env::var(n).ok())
+    }
+
+    fn tell_auth_mode(&self) {
+        let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
+        self.obs
+            .set_auth_mode(if mode.is_empty() { "none" } else { &mode });
     }
 
     /// Holds the start on output `name`, whose ring bound `bound` is below the

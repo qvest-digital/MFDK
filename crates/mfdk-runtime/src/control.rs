@@ -135,7 +135,6 @@ impl<F: Component> Plane<'_, '_, '_, F>
 where
     F::Config: Sync,
 {
-    /// Runs the arrival observer.
     pub(crate) fn arrivals<'s>(
         &'s self,
         s: &'s thread::Scope<'s, '_>,
@@ -147,7 +146,6 @@ where
         })
     }
 
-    /// Runs a replica's leader.
     pub(crate) fn leader<'s>(
         &'s self,
         s: &'s thread::Scope<'s, '_>,
@@ -164,6 +162,13 @@ where
         })
     }
 }
+
+/// The threads that run the function's code beside the lane.
+const CONTROL: Thread = Thread {
+    denormal: true,
+    cpu: None,
+    priority: None,
+};
 
 /// The lane's run: what its control threads and the supervisor read.
 pub(crate) struct Run<'a, 'i, 'l, F: Component> {
@@ -219,20 +224,13 @@ where
                 }
             })?;
         }
-        let Work {
-            ticks,
-            seed,
-            reducer,
-            single,
-            first,
-            most,
-            ..
-        } = work;
         if let Some(r) = replica {
-            control.spawn(s, "verifier", move || self.verify(r, &ticks, seed))?;
+            control.spawn(s, "verifier", move || {
+                self.verify(r, &work.ticks, work.seed)
+            })?;
         }
         control.spawn(s, "reducer", move || {
-            self.reduce(reducer, single, first, most)
+            self.reduce(work.reducer, work.single, work.first, work.most)
         })?;
         if let (Some((d, calls)), Some(r), Some(halted)) = (work.donation, replica, work.halted) {
             control.spawn(s, "donor", move || {
@@ -307,12 +305,7 @@ where
         let (stop, instance) = (self.stop, self.plane.instance);
         let (threads, math) = (instance.threads, &instance.math);
         let (ticks, floor) = (self.schedule, instance.input_floors());
-        let t = Thread {
-            denormal: true,
-            cpu: None,
-            priority: None,
-        };
-        if threads.set_up(&t).is_some() {
+        if threads.set_up(&CONTROL).is_some() {
             stop.store(true, Ordering::Release);
             return;
         }
@@ -343,12 +336,7 @@ where
     fn replay(&self, j: &mut class3::Joiner<'_, '_, 'l, F>) {
         let (stop, instance) = (self.stop, self.plane.instance);
         let (math, threads) = (&instance.math, instance.threads);
-        let set_up = Thread {
-            denormal: true,
-            cpu: None,
-            priority: None,
-        };
-        let joined = match threads.set_up(&set_up) {
+        let joined = match threads.set_up(&CONTROL) {
             Some(refused) => Err(refused),
             None => class3::join(j, math, stop),
         };

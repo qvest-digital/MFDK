@@ -1175,11 +1175,11 @@ where
         verified,
         mut decider,
         catch,
-        halted,
         steps,
         sent,
         reported,
     } = built_lane;
+    let halted = catch.as_ref().map(Catch::halted_flag);
     let schedule = build.schedule;
     if let Some((r, _)) = &replica {
         r.exchange.with(|c, now| c.set_building(Vec::new(), now));
@@ -1518,7 +1518,7 @@ fn with_extensions(ended: Exit, extensions: Result<(), Exit>) -> Exit {
     }
 }
 
-/// A departure's class as its line on stderr names it.
+/// A log role as `/status` and the metrics name it.
 fn role_name(state: openraft::ServerState) -> &'static str {
     use openraft::ServerState;
     match state {
@@ -1730,6 +1730,7 @@ fn connection_ports<F: mfdk_describe::describe::Component>(
     (senders.chain(receivers).collect(), caps.collect())
 }
 
+/// A departure's class as its line on stderr names it.
 fn class_name(class: Class) -> &'static str {
     match class {
         Class::Roll => "roll",
