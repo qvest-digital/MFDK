@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+use mfdk_api::digest;
 use mfdk_describe::timing::{ORDERED_NS, SKEW_NS};
 use mfdk_mxl::flow::{lateness, ordered_merge};
 use mfdk_obs::log::{self, events};
@@ -80,7 +81,7 @@ use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::verify;
 use mfdk_replica::wire::{Hello, Seat, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
-use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
+use mfdk_replica::{Error, Member, NodeId, Peer, Raft, node_id, peers};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
@@ -285,40 +286,6 @@ impl State for Live {
     fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
         self.get().install(bytes, last)
     }
-}
-
-/// Another voter of the set, as `MFDK_PEERS` lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Peer {
-    /// Its slot; the node id of the incarnation running it is the one its
-    /// `Hello` names.
-    pub slot: String,
-    /// Its log listener's address.
-    pub log: String,
-    /// Its contact listener's address.
-    pub contact: String,
-}
-
-/// The voters of `list` other than slot `own`: `list` names every voter,
-/// `<slot>=<log address>/<contact address>`, comma separated.
-pub fn peers(list: &str, own: &str) -> Result<Vec<Peer>, Exit> {
-    list.split(',')
-        .filter(|p| !p.is_empty() && p.split_once('=').is_none_or(|(s, _)| s != own))
-        .map(|p| {
-            let refused =
-                || Exit::refused(format!("MFDK_PEERS: {p:?} is not <slot>=<log>/<contact>"));
-            let (slot, addrs) = p.split_once('=').ok_or_else(refused)?;
-            let (log, contact) = addrs.split_once('/').ok_or_else(refused)?;
-            if slot.is_empty() {
-                return Err(refused());
-            }
-            Ok(Peer {
-                slot: slot.to_owned(),
-                log: log.to_owned(),
-                contact: contact.to_owned(),
-            })
-        })
-        .collect()
 }
 
 /// What a replica's log, contact and reducer start from.
@@ -733,7 +700,7 @@ impl Replica {
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
         let (seat, id, incarnation_seq, fresh) = store_identity(&store, cluster, &slot)?;
-        let peers = peers(&need("MFDK_PEERS")?, &slot)?;
+        let peers = peers(&need("MFDK_PEERS")?, &slot).map_err(Exit::refused)?;
         #[expect(
             deprecated,
             reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
@@ -1731,16 +1698,6 @@ pub(crate) fn fault_record(
     let record: &'static Record = Box::leak(Box::new(record));
     fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
     Ok((record, recorded))
-}
-
-/// The 32 bytes of a `sha256:<hex>` digest.
-pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
-    let hex = s.strip_prefix("sha256:")?;
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// The bytes of `entry` to write to the log; `None`, with a line, for one
@@ -3756,11 +3713,7 @@ mod tests {
         );
         assert_eq!(peers("", "0").unwrap(), []);
         for bad in ["7=h:1", "=h:1/h:2", "h:1/h:2"] {
-            assert_eq!(
-                peers(bad, "0").unwrap_err().code,
-                crate::exit::REFUSED,
-                "{bad}"
-            );
+            assert!(peers(bad, "0").is_err(), "{bad}");
         }
     }
 
@@ -4452,6 +4405,8 @@ mod tests {
         assert_eq!(digest(&hex), Some([10; 32]));
         assert_eq!(digest("sha256:0a"), None);
         assert_eq!(digest(&"0a".repeat(32)), None);
+        assert_eq!(digest(&format!("{hex}0a")), None);
+        assert_eq!(digest(&format!("sha256:{}", "+a".repeat(32))), None);
     }
 
     // An entry the log does not take leaves a line. Run in a process of its

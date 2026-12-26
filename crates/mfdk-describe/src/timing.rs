@@ -433,6 +433,23 @@ pub fn tick_ns(rate: Rate, block: u64) -> Option<u64> {
     u64::try_from(ns.div_ceil(n)).ok()
 }
 
+/// `<seconds>:<nanoseconds>` since the TAI epoch, or a duration, as ns, if
+/// it is one and fits.
+pub fn parse_time(s: &str) -> Option<u64> {
+    let (secs, nanos) = s.split_once(':')?;
+    let digits =
+        |p: &str, most| (1..=most).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    // The log and the state keep the text: no more digits than a value has.
+    if !digits(secs, 20) || !digits(nanos, 9) {
+        return None;
+    }
+    let nanos: u64 = nanos.parse().ok().filter(|n| *n < 1_000_000_000)?;
+    secs.parse::<u64>()
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(nanos)
+}
+
 /// The history the flows of a domain need at one rate and block.
 ///
 /// ```

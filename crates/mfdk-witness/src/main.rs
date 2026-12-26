@@ -81,21 +81,14 @@ fn var(name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{name} is not set"))
 }
 
-/// The engines of `list`, which names every voter, the witness included,
-/// as `<slot>=<log address>/<contact address>`: the witness reads the
-/// contact address.
+/// The engines of `list`, which names every voter, the witness included.
 fn peers(list: &str) -> Result<Vec<Peer>, String> {
-    list.split(',')
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let refused = || format!("peer {p:?} is not <slot>=<log>/<contact>");
-            let (slot, addrs) = p.split_once('=').ok_or_else(refused)?;
-            let (_, contact) = addrs.split_once('/').ok_or_else(refused)?;
-            let (slot, contact) = (slot.to_string(), contact.to_string());
-            Ok(Peer { slot, contact })
-        })
-        .filter(|p| !matches!(p, Ok(p) if p.slot == mfdk_replica::witness::SLOT))
-        .collect()
+    let engines = mfdk_replica::peers(list, witness::SLOT)?.into_iter();
+    let engine = |p: mfdk_replica::Peer| Peer {
+        slot: p.slot,
+        contact: p.contact,
+    };
+    Ok(engines.map(engine).collect())
 }
 
 /// TLS that presents a leaf this voter issues from the instance CA and
@@ -505,7 +498,7 @@ mod tests {
             .collect();
         let engine = |s: &str| (s.to_string(), format!("p-{s}.svc:9444"));
         assert_eq!(read, [engine("0"), engine("1")]);
-        for bad in ["0p-0.svc:9444", "0=p-0.svc:9444"] {
+        for bad in ["0p-0.svc:9444", "0=p-0.svc:9444", "=p-0:1/p-0:2"] {
             assert!(peers(bad).is_err(), "{bad}");
         }
     }

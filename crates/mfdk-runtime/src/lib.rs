@@ -1408,7 +1408,8 @@ fn start_obs<F: mfdk_describe::describe::Component>(
             peers: match &booking.replica {
                 Some(r) => {
                     let list = env::var("MFDK_PEERS").unwrap_or_default();
-                    let peers = replica::peers(&list, &r.slot.to_string())?;
+                    let peers =
+                        mfdk_replica::peers(&list, &r.slot.to_string()).map_err(Exit::refused)?;
                     peers.into_iter().map(|p| p.slot).collect()
                 }
                 None => Vec::new(),

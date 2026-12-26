@@ -10,6 +10,7 @@
 //! | `activate_scheduled_absolute` | an instant | that instant |
 //! | `activate_scheduled_relative` | a duration | that long after receipt |
 
+pub use mfdk_describe::timing::parse_time;
 use mfdk_replica::entry::Requested;
 use serde_json::{Value, json};
 
@@ -28,20 +29,6 @@ pub fn schema(modes: &[&str]) -> Value {
         "required": ["mode"],
         "additionalProperties": false,
     })
-}
-
-/// `<seconds>:<nanoseconds>` as ns, if it is one and fits.
-pub fn parse_time(s: &str) -> Option<u64> {
-    let (secs, nanos) = s.split_once(':')?;
-    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    if !digits(secs) || !digits(nanos) {
-        return None;
-    }
-    let nanos: u64 = nanos.parse().ok().filter(|n| *n < 1_000_000_000)?;
-    secs.parse::<u64>()
-        .ok()?
-        .checked_mul(1_000_000_000)?
-        .checked_add(nanos)
 }
 
 /// `ns` as `<seconds>:<nanoseconds>`.
@@ -100,6 +87,7 @@ mod tests {
             "-1:0",
             "5:+7",
             "99999999999:0",
+            "5:0000000007",
         ] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }

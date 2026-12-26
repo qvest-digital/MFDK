@@ -253,7 +253,7 @@ pub fn check<F: Component>(
         plan,
         domain: path("MFDK_MXL_DOMAIN", MXL_DOMAIN),
         replica,
-        config_hash: crate::replica::digest(&hash).expect("config_hash renders a sha256 digest"),
+        config_hash: mfdk_api::digest(&hash).expect("config_hash renders a sha256 digest"),
         pins,
     })
 }
@@ -351,7 +351,7 @@ fn replica(
         witness,
         engines,
         slot,
-        config_hash: crate::replica::digest(hash).expect("config_hash renders a sha256 digest"),
+        config_hash: mfdk_api::digest(hash).expect("config_hash renders a sha256 digest"),
         key,
         versions,
     })
@@ -392,7 +392,7 @@ pub fn identity(
         compute: version(&descriptor["function"]["computeVersion"]),
         derivation: version(&descriptor["components"][0]["state"]["version"]),
     };
-    let key = crate::replica::digest(&key).expect("compatibility_key renders a sha256 digest");
+    let key = mfdk_api::digest(&key).expect("compatibility_key renders a sha256 digest");
     Ok((key, versions))
 }
 
@@ -487,7 +487,7 @@ mod tests {
             let (none, no) = (Families::default(), json!({}));
             let booked = booked("input", &ports.to_vec().into(), &ids, &none.inputs).unwrap();
             let hash = config_hash(&descriptor, &no, &no, &Value::Null, &none);
-            let hash = crate::replica::digest(&hash).unwrap();
+            let hash = mfdk_api::digest(&hash).unwrap();
             (hash, port_names(&booked, &[]))
         };
         let dir = tempfile::tempdir().unwrap();

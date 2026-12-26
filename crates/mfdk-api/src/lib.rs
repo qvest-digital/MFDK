@@ -371,7 +371,8 @@ pub struct Api {
     audit: fn(Value),
 }
 
-fn digest(s: &str) -> Option<CommandDigest> {
+/// The 32 bytes of a `sha256:` digest of 64 lowercase hex digits.
+pub fn digest(s: &str) -> Option<CommandDigest> {
     let hex = s.strip_prefix("sha256:")?;
     let id = parse_id(hex.get(..32)?)?;
     let rest = parse_id(hex.get(32..)?)?;
