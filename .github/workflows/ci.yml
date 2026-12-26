@@ -12,6 +12,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The helm of every job that installs it.
+env:
+  HELM_VERSION: v4.2.2
+  HELM_SHA256_AMD64: 9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6
+  HELM_SHA256_ARM64: 78803142087a0069fa4b50d3f32a84d3ef25c14d1ee8a40fbccf86a6216d2f36
+
 jobs:
   rust:
     strategy:
@@ -365,7 +371,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     env:
-      HELM_VERSION: v4.2.2
       HELM_UNITTEST_VERSION: 1.1.0
       KUBECONFORM_VERSION: v0.7.0
       KUBERNETES_VERSION: 1.33.0
@@ -391,13 +396,13 @@ jobs:
           case "$RUNNER_ARCH" in
             X64)
               arch=amd64
-              helm_sha=9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6
+              helm_sha=$HELM_SHA256_AMD64
               unittest_sha=3a8adc16a6d56cb2176b3668b4c4a3ec55130a8a8a52ae78804fd9b12ddf3418
               kubeconform_sha=c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
               ;;
             ARM64)
               arch=arm64
-              helm_sha=78803142087a0069fa4b50d3f32a84d3ef25c14d1ee8a40fbccf86a6216d2f36
+              helm_sha=$HELM_SHA256_ARM64
               unittest_sha=f75a6e428e24cdd2809d9a5cc8e484e6cfb0dfc145369731279dcb81c311d43c
               kubeconform_sha=cc907ccf9e3c34523f0f32b69745265e0a6908ca85b92f41931d4537860eb83c
               ;;
@@ -714,7 +719,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
-      HELM_VERSION: v4.2.2
       KIND_VERSION: v0.33.0
       NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
       # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
@@ -736,8 +740,8 @@ jobs:
         run: |
           set -eu
           case "$RUNNER_ARCH" in
-            X64) arch=amd64 sha=9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6 ;;
-            ARM64) arch=arm64 sha=78803142087a0069fa4b50d3f32a84d3ef25c14d1ee8a40fbccf86a6216d2f36 ;;
+            X64) arch=amd64 sha=$HELM_SHA256_AMD64 ;;
+            ARM64) arch=arm64 sha=$HELM_SHA256_ARM64 ;;
           esac
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-$arch.tar.gz"
@@ -1138,7 +1142,6 @@ jobs:
       contents: read
       attestations: read
     env:
-      HELM_VERSION: v4.2.2
       KIND_VERSION: v0.33.0
       NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
       MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
@@ -1153,7 +1156,7 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
-          echo "9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          echo "$HELM_SHA256_AMD64  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP/bin" --strip-components 1 linux-amd64/helm
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
@@ -1277,9 +1280,6 @@ jobs:
     with:
       push: false
 
-  # The main ruleset requires this check rather than the jobs it needs, so
-  # the required set stays the same when jobs are added here: each new job
-  # goes into `needs`.
   # The alert rules load, and each fires on the fault it names.
   alerts:
     strategy:
@@ -1431,6 +1431,9 @@ jobs:
           cargo test --locked -p mfdk-example-timecode --test nmos --
           --include-ignored --test-threads 1
 
+  # The main ruleset requires this check rather than the jobs it needs, so
+  # the required set stays the same when jobs are added here: each new job
+  # goes into `needs`.
   ci-summary:
     needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-input, release-test, release-kind, release-refusals, nmos]
     if: ${{ always() }}
