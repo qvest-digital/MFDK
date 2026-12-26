@@ -141,13 +141,8 @@ the path. Hard-RT functions run with `rt.mode=none` and no derived RT
 CPU request. The result reports the downgrade to soft RT. Strict
 requirements can still prevent readiness and fail the case.
 
-The runner evaluates the [readiness expression](chart.md#readiness)
-on each StatefulSet in the release, binding the object as a dynamic
-value. The evaluator takes
-integer and string literals without escapes, field selection, map and
-list indexing, `has()`, `int()`, `string()`, `!`, `&&`, `||`,
-comparisons and `?:`. Any other construct is an error, which reads as
-not ready.
+The release is ready once each of its StatefulSets has the
+[`ready-min`](chart.md#readiness) ready pods its annotation names.
 
 With `--function`, the runner always checks nodes, cold installs and a
 descriptor mismatch. It tests engine replacement for replicated modes,
@@ -212,8 +207,8 @@ witness image of the same run. The job loads both, tags the witness
 image with the chart contract version the chart names, and runs every
 case on `examples/timecode`'s descriptor. Before that, `cargo test -p
 mfdk-kind --test readiness -- --ignored`, which needs helm, renders the
-timecode chart in each mode and checks that the readiness expression holds over each
-rendered StatefulSet exactly when it has its `ready-min` ready pods.
+timecode chart in each mode and checks each rendered StatefulSet's engine count and that its
+`ready-min` is at most that.
 When the builder succeeds, the job also runs the generated counter
 with `--function` and checks the cases, domain path and RT setting.
 

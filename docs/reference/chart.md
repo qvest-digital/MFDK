@@ -563,8 +563,7 @@ replaces the ones the running engines use.
 `chart/mfdk-chart/Chart.yaml` carries version 0.0.0. The fixture charts in
 `chart/fixtures` are generated against that version from the declarations
 in `crates/mfdk-chart/tests/fixtures.rs` and from the timecode example;
-`MFDK_BLESS=1 cargo test -p mfdk-chart` rewrites them and
-`chart/readiness.json`.
+`MFDK_BLESS=1 cargo test -p mfdk-chart` rewrites them.
 
 `chart/tests/check.sh` packages the library beside each fixture, runs its
 helm-unittest suites from `chart/tests/unit`, renders it in each mode in

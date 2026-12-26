@@ -1,6 +1,6 @@
 [package]
 name = "mfdk-kind"
-description = "The kind runner: a cluster per checkout, the function's chart installed with Helm, the handle read by its readiness expression"
+description = "The kind runner: a cluster per checkout, the function's chart installed with Helm, its cases run on it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
