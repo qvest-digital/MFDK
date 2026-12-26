@@ -153,12 +153,14 @@ impl Client {
                 if response.status() == 401 && attempt == 0 {
                     continue;
                 }
-                if !response.status().is_success() {
-                    return Err(response.status().to_string().into());
+                let status = response.status();
+                let body = response.into_body().collect().await?.to_bytes();
+                if !status.is_success() {
+                    // The body is a problem, whose code and detail say why.
+                    let body = String::from_utf8_lossy(&body);
+                    return Err(format!("{status}: {body}").into());
                 }
-                return Ok(serde_json::from_slice(
-                    &response.into_body().collect().await?.to_bytes(),
-                )?);
+                return Ok(serde_json::from_slice(&body)?);
             }
             unreachable!()
         })

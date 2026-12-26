@@ -233,6 +233,8 @@ async fn lost_reply_resumes_on_another_engine_under_one_identity() {
     })
     .unwrap();
     assert_eq!(reader.get("state").await.unwrap()["cursor"], FROM);
+    let refused = reader.get("commands?status=x").await.unwrap_err();
+    assert!(refused.to_string().contains("\"code\""), "{refused}");
     let stale = token("other");
     let upgrades = std::sync::atomic::AtomicUsize::new(0);
     let mut c = Client::new(&base, move || {
