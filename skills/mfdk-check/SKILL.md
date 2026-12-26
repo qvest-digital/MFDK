@@ -6,7 +6,8 @@ description: Run an MFDK function's checks with `mfdk check`, read the report an
 # mfdk-check
 
 Run at the repository root, in the builder image the CI names
-(`.github/workflows/ci.yml`):
+(`.github/workflows/ci.yml`) or, while none is published, in a local one
+by [this `docker run`](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#in-the-builder-image):
 
 ```
 mfdk check --format json

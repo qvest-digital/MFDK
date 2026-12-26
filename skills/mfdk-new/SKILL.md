@@ -6,9 +6,12 @@ description: Create a media function repository with the MFDK's `mfdk new` and l
 # mfdk-new
 
 `mfdk` runs in the MFDK builder image, `ghcr.io/qvest-digital/mfdk-builder`:
-it holds the CLI, both Rust targets and the domain runtime that golden
-mode loads. `mfdk new` blesses golden rows for both arches, the other one
-under emulation, so it runs there.
+it holds the CLI and the domain runtime that golden mode loads. No image
+is published yet: build it by step 5 of the
+[install guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/install.md#5-start-a-function),
+and use the `docker run` there. That builder holds this machine's arch
+alone, so it needs `--arch host`. A builder with both arches takes
+`mfdk new <name>`, which blesses the other arch's rows under emulation.
 
 ## Before
 
@@ -21,7 +24,7 @@ under emulation, so it runs there.
 ## Create
 
 ```
-mfdk new <name>
+mfdk new <name> --arch host
 ```
 
 | exit | meaning |
@@ -37,7 +40,8 @@ CI and its `Dockerfile` take the builder image of that MFDK's version,
 
 ## The open decisions
 
-In `./<name>`:
+In `./<name>`, by the `docker run` of
+[`mfdk check`](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#in-the-builder-image):
 
 ```
 mfdk check --format json
