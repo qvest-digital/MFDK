@@ -32,6 +32,7 @@ pub fn voters(c: &Contact, own: NodeId, ids: &[NodeId], now: u64) -> Vec<Value> 
             "id": id.to_string(),
             "self": id == own,
             "direct": c.in_contact(id, now),
+            "clockWithin": id == own || c.clock_within(id, now) == Some(true),
             "clockOut": c.clock_out(id),
             "heard": heard,
         })

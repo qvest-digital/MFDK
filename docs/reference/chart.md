@@ -417,7 +417,8 @@ until the next attempt. It reads `/replicas` on each voter's ops port
 through the peer Service and refuses while
 
 - two answering voters other than a rolling one do not hear each other
-  directly;
+  directly, or do not [verify each other's
+  clocks](../concepts/verification.md#two-voters-apart);
 - an engine is up, and the new version has no
   [wire version](../concepts/replication.md#hello) in common with the running
   one, so its pods could not join, or reads another

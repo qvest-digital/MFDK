@@ -70,9 +70,10 @@ When the alert fires:
 3. Mend the clock of the node that is off. Where every clock is right, the
    network delays one direction more than the other: compare
    `mfdk_peer_rtt_seconds`.
-4. Until the alert clears, do not upgrade and do not stop a voter that
-   both of a pair verify. In a set of three, a voter of the pair itself
-   can go: the other two verify each other.
+4. Until the alert clears, do not stop a voter that both of a pair verify.
+   The [roll gate](../reference/chart.md#roll-gate) refuses an upgrade that
+   takes one, in a set of any size. In a set of three, a voter of the pair
+   itself can go: the other two verify each other.
 
 ### Steps
 
