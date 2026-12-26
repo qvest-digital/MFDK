@@ -498,6 +498,24 @@ const mfdk_function fx_commands = {
     .process = dv_process,
 };
 
+/* fx_output: declares the output its user pointer names. */
+static mfdk_status op_describe(void* user, mfdk_describer* d) {
+    mfdk_port port;
+    mfdk_d_function(d, "fx_output", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .compute_us = 1000});
+    mfdk_d_output(d, user, &port);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+const mfdk_function fx_output = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = op_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = dv_process,
+};
+
 /* fx_constant: an input and an output that fill with content of the
  * function's own; the output's is a grain of the configured level. process
  * writes 0x55 into its output, which it leaves alone on the tick *user. */

@@ -958,10 +958,7 @@ pub unsafe extern "C" fn mfdk_d_output(
             let follow = opt_text(x.follow, "follow")?;
             let w = expr(x.width, x.width_param, "width_param")?;
             let h = expr(x.height, x.height_param, "height_param")?;
-            let channels = match x.kind {
-                MFDK_KIND_AUDIO => expr(x.channels, x.channels_param, "channels_param")?,
-                _ => None,
-            };
+            let channels = expr(x.channels, x.channels_param, "channels_param")?;
             let geometry = match (follow, w, h, channels) {
                 (Some(src), None, None, None) => Some(Geometry::follow(In::new(src))),
                 (None, Some(w), Some(h), None) => Some(Geometry::video(w, h)),
@@ -979,7 +976,13 @@ pub unsafe extern "C" fn mfdk_d_output(
                 MFDK_BFF => Some(Interlace::Bff),
                 other => return Err(format!("output {name}: no interlace {other}")),
             };
-            let geometry = geometry.map(|g| interlace.map_or(g.clone(), |i| g.interlace(i)));
+            let geometry = match (geometry, interlace) {
+                (g, None) => g,
+                (Some(g), Some(i)) => Some(g.interlace(i)),
+                (None, Some(_)) => {
+                    return Err(format!("output {name}: interlace without a geometry"));
+                }
+            };
             (
                 x,
                 name,
@@ -1027,7 +1030,7 @@ pub unsafe extern "C" fn mfdk_d_output(
         if let Some(g) = geometry {
             decl.geometry(g);
         }
-        if x.kind == MFDK_KIND_EVENT && (x.capacity != 0 || x.max_event_bytes != 0) {
+        if x.capacity != 0 || x.max_event_bytes != 0 {
             decl.capacity(x.capacity, x.max_event_bytes);
         }
         // SAFETY: the caller supplies nullable strings for the declaration.

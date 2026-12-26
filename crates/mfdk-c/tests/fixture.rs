@@ -7,7 +7,10 @@ use std::sync::{Mutex, MutexGuard};
 
 use mfdk::test::{Harness, Synth};
 use mfdk::{AsValue, Component, Data, Envelope, Event, In, Out, Outcome, Port};
-use mfdk_c::bindings::{MFDK_APPLY_RELATIVE, MFDK_ERR_DESCRIBE, mfdk_command_desc, mfdk_function};
+use mfdk_c::bindings::{
+    MFDK_APPLY_RELATIVE, MFDK_ERR_DESCRIBE, MFDK_KIND_AUDIO, MFDK_KIND_DATA, MFDK_KIND_VIDEO,
+    MFDK_TFF, mfdk_command_desc, mfdk_function, mfdk_output_desc,
+};
 use mfdk_c::function::{CConfig, CFn};
 
 #[link(name = "mfdk_c_fixture", kind = "static")]
@@ -20,6 +23,7 @@ unsafe extern "C" {
     static fx_wait_hard: mfdk_function;
     static fx_wait_old: mfdk_function;
     static fx_commands: mfdk_function;
+    static fx_output: mfdk_function;
     static fx_constant: mfdk_function;
 }
 
@@ -304,6 +308,84 @@ fn a_c_command_keeps_the_rules_of_a_rust_one() {
     ] {
         let why = refusal(&[command]).unwrap_or_else(|| panic!("accepted: {at}"));
         assert!(why.contains(at), "{at}: {why}");
+    }
+}
+
+// A setting of another kind of output is refused, never dropped.
+#[test]
+fn an_output_refuses_the_settings_of_another_kind() {
+    let _one = one();
+    // SAFETY: zero is a valid value of every member, NULL for a pointer.
+    let zero: mfdk_output_desc = unsafe { std::mem::zeroed() };
+    let data = mfdk_output_desc {
+        struct_size: size_of::<mfdk_output_desc>() as u32,
+        kind: MFDK_KIND_DATA,
+        name: c"out".as_ptr(),
+        domain: c"d".as_ptr(),
+        format: c"video/smpte291".as_ptr(),
+        ..zero
+    };
+    let video = mfdk_output_desc {
+        kind: MFDK_KIND_VIDEO,
+        format: c"video/v210".as_ptr(),
+        width: 1920,
+        height: 1080,
+        ..data
+    };
+    let audio = mfdk_output_desc {
+        kind: MFDK_KIND_AUDIO,
+        format: c"audio/float32".as_ptr(),
+        channels: 2,
+        ..data
+    };
+    // SAFETY: the fixture's table is a static the C code initialises.
+    let refusal = |o: mfdk_output_desc| refused(unsafe { fx_output }, &raw const o);
+    for output in [data, video, audio] {
+        assert_eq!(refusal(output), None);
+    }
+    for output in [
+        mfdk_output_desc {
+            channels: 2,
+            ..data
+        },
+        mfdk_output_desc {
+            width: 2,
+            height: 2,
+            ..data
+        },
+        mfdk_output_desc {
+            interlace: MFDK_TFF,
+            ..data
+        },
+        mfdk_output_desc {
+            capacity: 1,
+            max_event_bytes: 8,
+            ..data
+        },
+        mfdk_output_desc {
+            channels: 2,
+            ..video
+        },
+        mfdk_output_desc {
+            capacity: 1,
+            max_event_bytes: 8,
+            ..video
+        },
+        mfdk_output_desc {
+            max_bytes: 8,
+            ..video
+        },
+        mfdk_output_desc {
+            interlace: MFDK_TFF,
+            ..audio
+        },
+        mfdk_output_desc {
+            capacity: 1,
+            max_event_bytes: 8,
+            ..audio
+        },
+    ] {
+        assert!(refusal(output).is_some(), "accepted: {output:?}");
     }
 }
 
