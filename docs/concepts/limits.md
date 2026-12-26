@@ -53,6 +53,12 @@ update only while every engine is ready.
 - **A state field removed, renamed or retyped.** The update stops with exit 78 at
   the first new engine that reads a stored state with the field, and passes
   where none [holds it](change-classes.md#rules). It takes a new installation.
+- **An engine that missed a read, of a function that keeps state.** The last
+  engine with a good state waits for another only while the others have
+  diverged. One that missed a read and was not compared since counts as good,
+  so the last good state can leave and the content jumps once. Start an update
+  only while every engine is in the
+  [state](../reference/observability.md) `producing`, not `fence_held`.
 - **A late witness.** While one engine is away the other needs the witness for
   every tick, so the output can miss single ticks, and seconds of them on a
   badly loaded node. Look at `MfdkWitnessLate`

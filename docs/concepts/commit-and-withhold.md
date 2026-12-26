@@ -399,9 +399,9 @@ first:     none named yet: a committing replica that reports a key,
            equalled its own on the last unit the leader judged,
            unless it diverged, and none for a leader that judged no
            unit yet; with none such, no baseline: the leader judges
-           by strict majority alone, and the engines of the first
-           unit one agrees on are those the next baseline is named
-           from
+           by strict majority alone until that naming has been in
+           force for 1 s, or a new leader takes over, then names
+           one as if none was named yet, so that a difference ends
            once it stalled: the same; it stalled when it withheld for
            a cause from the apply point, or when a counted replica
            processed past the start bound while it committed nothing
