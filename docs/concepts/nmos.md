@@ -89,7 +89,7 @@ receiver, with the MXL transport parameters `mxl_flow_id` and
 outputs off and route inputs elsewhere, a page of any web origin included,
 also where the command API asks for a sign-in. Declare `nmos.is05`
 false, or limit who reaches the port with the chart's
-`networkPolicy.nmosFrom`.
+`networkPolicy.enabled` and `networkPolicy.nmosFrom`.
 
 Every PATCH that changed something, or still can, leaves one
 [audit record](../reference/http-api.md#audit) per port. A refused one

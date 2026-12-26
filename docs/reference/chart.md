@@ -540,6 +540,8 @@ A render fails, naming the cause, when
   `networkPolicy.opsFrom` while the ServiceMonitor is on. The chart
   does not see other NetworkPolicies, so the namespaces of peers that
   one of the user's own admits are listed here too;
+- without `networkPolicy.enabled`, `networkPolicy.apiFrom`, `opsFrom` or
+  `nmosFrom` names a namespace: no policy would close a port;
 - `auth.mode` is `oidc` without `oidc.issuer` or `oidc.clientId`, or
   with the route and without `oidc.clientSecret`;
 - `auth.mode` is `off` with the route.

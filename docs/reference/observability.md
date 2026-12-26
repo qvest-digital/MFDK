@@ -30,7 +30,8 @@ address it cannot bind refuses the start, exit 78. The bound address is
 logged as `ops.listening`. A failed accept, such as one out of file
 descriptors, is logged as `ops.accept_failed` and retried after 100 ms.
 The probes share the 16 connections with every other client, so the
-chart's `networkPolicy.opsFrom` names who else may reach the port.
+chart's `networkPolicy.opsFrom`, with `networkPolicy.enabled`, names who
+else may reach the port.
 
 | path | answer |
 |---|---|
