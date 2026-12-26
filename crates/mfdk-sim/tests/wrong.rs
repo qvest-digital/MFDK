@@ -2,7 +2,7 @@
 //! of it, beside too few others for a majority: once a comparison found it,
 //! no tick has two contents.
 
-use mfdk_sim::{Back, Case, Elect, Input, MS, Outcome, Part, Rng, Stall, Stop, run};
+use mfdk_sim::{Back, Case, Class3, Elect, Input, MS, Outcome, Part, Rng, Stall, Stop, run};
 use mfdk_time::Rate;
 
 /// The outputs of the cases: their block, and the tick of a time in ms.
@@ -164,6 +164,43 @@ fn a_loser_writes_what_the_winner_does_not() {
                 split_until(&o, tau, COMPARED, &what);
                 let dark = (back / tau..END / tau).find(|t| !o.committers.contains_key(t));
                 assert_eq!(dark, None, "{what}");
+            }
+        }
+    }
+}
+
+// Every tick of the engine on air is suspect from 3 s on, or every fifth, and
+// its clock is behind or ahead. Without signal state the loser writes them. With
+// it the loser waits in shadow while the other is sound: it takes over where
+// every tick is suspect, and a single one stays dark.
+#[test]
+fn a_loser_writes_the_suspect_ticks_of_the_winner() {
+    for (block, tau) in OUTPUTS {
+        for (state, every) in [(false, 1), (false, 5), (true, 1), (true, 5)] {
+            for behind in [2, -2] {
+                let mut case = case(1, block, 3, &[2], &[1]);
+                case.offsets = vec![-behind * MS as i64, 0, 0];
+                let suspect = (3_000 / tau..2 * END / tau).step_by(every);
+                case.input.as_mut().unwrap().suspect = suspect.map(|t| (0, t)).collect();
+                if state {
+                    case.resync_ms = Some(300);
+                    case.class3 = Some(Class3 {
+                        core: true,
+                        prepared: 30 * MS,
+                        speed: (3, 1),
+                        history: 1_000 * MS,
+                        snapshots: None,
+                    });
+                }
+                let o = run(&case);
+                let what = format!("{block:?}, state {state}, every {every}, behind {behind} ms");
+                split_until(&o, tau, COMPARED, &what);
+                let dark = (3_000 / tau..END / tau).filter(|t| !o.committers.contains_key(t));
+                // Every fifth of 2900 ms, and what a naming or a hand-over takes.
+                let single = if state && every == 5 { 580 } else { 0 };
+                let most = single + if state { 50 } else { 0 };
+                let dark = dark.count() as u64 * tau;
+                assert!(dark <= most, "{what}: dark for {dark} ms");
             }
         }
     }

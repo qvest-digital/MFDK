@@ -146,6 +146,10 @@ A set withholds a tick rather than write it differently. These cases remain.
   engine that lost returns once its units are equal again, also on black or
   silence, and writes other content again for about 0.1 s each time the fault
   is back. Restart it.
+- **Suspect audio ticks that recur beside an engine that lost.** Where less than
+  a majority agrees and no state is kept, a naming can put the engine that lost
+  first again. Both then write until the suspect ticks stop, as no whole audio
+  page of the other is left to compare.
 - **A function that breaks its promise.** One that keeps something from tick to
   tick and is declared `stateless`, or that uses a clock or random numbers,
   gives different content on each engine. See

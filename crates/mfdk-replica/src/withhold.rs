@@ -65,7 +65,8 @@
 //! whose content was read before the voter installed a snapshot is withheld
 //! too, and its unit compared with none ([`Contact::outdated`]). A tick
 //! halted for a fault in the function's code is withheld at once, and
-//! withdraws the replica as every other cause does. A held
+//! withdraws the replica as every other cause does. So is a tick that may
+//! not commit through, once past the fence: no evidence commits it. A held
 //! tick keeps the digest it was held with. A tick computed from a state a
 //! committed decision contradicted ([`Commands::diverged`]) diverges the
 //! voter ([`Contact::diverge`]), which from then withholds every tick it
@@ -162,8 +163,9 @@ pub enum Branch {
     Shadow,
     /// Withheld: read before the voter installed a snapshot.
     Outdated,
-    /// Withheld: the voter's clock is unverified, the tick halted, or it was
-    /// held before the voter missed an earlier one ([`Contact::missed`]).
+    /// Withheld: the voter's clock is unverified, the tick halted, it may not
+    /// commit through, or it was held before the voter missed an earlier one
+    /// ([`Contact::missed`]).
     Unproven,
     /// Withheld: first looked at past its commit bound.
     Late,
@@ -438,13 +440,12 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         return None;
     } else if !held && clean(contact, c, digest) {
         (Decision::Committed, Branch::Committed)
+    } else if !c.may_commit_through {
+        // Nothing commits it: held, it would keep a peer that ranks lower
+        // waiting until its own hold ends.
+        (Decision::Withheld, Branch::Unproven)
     } else {
-        let evidence = if c.may_commit_through {
-            contact.evidence(t, digest, rank, now)
-        } else {
-            Evidence::Wait
-        };
-        match evidence {
+        match contact.evidence(t, digest, rank, now) {
             Evidence::Through(_) if apart != 0 && contact.ask_reset(t, now) => {
                 (Decision::Withheld, Branch::Reset)
             }
@@ -1093,10 +1094,11 @@ mod tests {
             may_commit_through: false,
             ..computed(7)
         };
-        assert_eq!(step(&mut cs[0], &suspect, TICK.due), None);
-        assert_eq!(step(&mut cs[0], &suspect, HOLD_END - 1), None);
+        let equal = cs[0].evidence(&TICK, degraded(&cs[0], &computed(7), TICK.due), 1, TICK.due);
+        assert_eq!(equal, Evidence::Through(Ids::new()));
+        // At once, so no peer waits for it.
         assert_eq!(
-            step(&mut cs[0], &suspect, HOLD_END),
+            step(&mut cs[0], &suspect, TICK.due),
             Some(Decision::Withheld)
         );
     }

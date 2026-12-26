@@ -46,7 +46,8 @@ of two keys never do, since an entry one lacks can be the naming that parts
 them. A tick first looked at past its commit bound is withheld even if it
 passed the fence: the bound is what the other replicas count on. A tick
 whose result is suspect, or whose output lacks its writer, never commits
-through.
+through: once past the fence it is withheld at once, so no replica waits
+for it.
 
 The sequence of one tick on replica R, degraded alike on R and L, with
 Q stalled:
