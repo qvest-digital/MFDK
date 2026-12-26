@@ -44,13 +44,15 @@ tests:
       - series: 'kube_statefulset_status_current_revision{namespace="a", statefulset="q", revision="q-2"}'
         values: '_x12 1x107'
       # r-0 is not Ready until 6m45s, and its container's last exit
-      # reads 73 from 1m to 2m45s; q-0 stays Ready and last exited 0.
+      # reads 73 from its restart at 1m on; q-0 stays Ready, last exited 0.
       - series: 'kube_pod_status_ready{namespace="a", pod="r-0", condition="true"}'
         values: '0x28 1x40'
       - series: 'kube_pod_status_ready{namespace="a", pod="q-0", condition="true"}'
         values: '1x68'
       - series: 'kube_pod_container_status_last_terminated_exitcode{namespace="a", pod="r-0", container="c"}'
-        values: '_x4 73x8 0x40'
+        values: '_x4 73x120'
+      - series: 'kube_pod_container_status_restarts_total{namespace="a", pod="r-0", container="c"}'
+        values: '0x3 1x120'
       - series: 'kube_pod_container_status_last_terminated_exitcode{namespace="a", pod="q-0", container="c"}'
         values: '0x52'
       - series: 'mfdk_replica_process_fault_unattributed{namespace="a", release="r", pod="r-0"}'
@@ -132,12 +134,12 @@ tests:
         alertname: MfdkForeignWriter
         exp_alerts:
           - exp_labels: {severity: critical, namespace: a, release: r}
-      # Exit 73 last read at 2m45s, and kept firing for 15 min after.
+      # For 15 min after the restart, the exit code reading 73 on.
       - eval_time: 15m
         alertname: MfdkForeignWriter
         exp_alerts:
           - exp_labels: {severity: critical, namespace: a, release: r}
-      - {eval_time: 20m, alertname: MfdkForeignWriter, exp_alerts: []}
+      - {eval_time: 17m, alertname: MfdkForeignWriter, exp_alerts: []}
       - {eval_time: 30s, alertname: MfdkRollRefused, exp_alerts: []}
       - eval_time: 2m
         alertname: MfdkRollRefused
@@ -354,6 +356,24 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: g, reason: start_bound}
       - {eval_time: 5m, alertname: MfdkStartHeld, exp_alerts: []}
+  # A second writer that stays: the container restarts every 5 min, and
+  # the alert holds throughout.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_build_info{namespace="a", release="l", pod="l-0"}'
+        values: '1x240'
+      - series: 'kube_pod_container_status_last_terminated_exitcode{namespace="a", pod="l-0", container="c"}'
+        values: '_x20 73x220'
+      - series: 'kube_pod_container_status_restarts_total{namespace="a", pod="l-0", container="c"}'
+        values: '0x19 1x19 2x19 3x19 4x19 5x19 6x19 7x19 8x19 9x19 10x19 11x19'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: MfdkForeignWriter, exp_alerts: []}
+      - eval_time: 6m
+        alertname: MfdkForeignWriter
+        exp_alerts: &loop
+          - exp_labels: {severity: critical, namespace: a, release: l}
+      - {eval_time: 30m, alertname: MfdkForeignWriter, exp_alerts: *loop}
+      - {eval_time: 58m, alertname: MfdkForeignWriter, exp_alerts: *loop}
   # A designed rejoin: the pod exits 75, its container restarts within
   # seconds, and the fresh incarnation passes through restart_wait until
   # it is added. None of it alerts.
