@@ -1,7 +1,7 @@
 //! The process a function runs in: [`run`] for a hard-rt domain, whose
 //! tick thread the runtime owns, and [`run_pull`] for a soft-rt pull
-//! domain, whose loop the function writes. This version runs the
-//! singleton profile of a component, its inputs, outputs and families.
+//! domain, whose loop the function writes. Either runs as a single
+//! instance or as one replica of a set, which [`replica`] adds.
 //!
 //! ```text
 //! main thread                       other threads
@@ -1199,7 +1199,7 @@ where
     let rings = sent.iter().map(|(_, def)| domain.flow_bytes(&def.id));
     obs.rings(rings.sum(), mfdk_obs::cgroup::ROOT);
     let engine = replica.as_ref().map(|(r, _)| r);
-    let nmos = nmos_node(
+    let nmos = serve_nmos(
         &instance,
         (engine, single.as_ref()),
         &sent,
@@ -1408,7 +1408,8 @@ fn start_obs<F: mfdk_describe::describe::Component>(
             peers: match &booking.replica {
                 Some(r) => {
                     let list = env::var("MFDK_PEERS").unwrap_or_default();
-                    let peers = replica::peers(&list, &r.slot.to_string())?;
+                    let peers =
+                        mfdk_replica::peers(&list, &r.slot.to_string()).map_err(Exit::refused)?;
                     peers.into_iter().map(|p| p.slot).collect()
                 }
                 None => Vec::new(),
@@ -1534,7 +1535,7 @@ fn role_name(state: openraft::ServerState) -> &'static str {
 /// member flows include the raise allowance and were built from the timing
 /// `base`, and the documents the Node API answers, which it serves from
 /// here on. With IS-12 on, `monitoring` monitors them.
-fn nmos_node<F: mfdk_describe::describe::Component>(
+fn serve_nmos<F: mfdk_describe::describe::Component>(
     process: &Instance<'_, '_, F>,
     (replica, single): (Option<&replica::Replica>, Option<&single::Single>),
     outputs: &[(String, mfdk_mxl::flow::FlowDef)],
@@ -1698,9 +1699,10 @@ fn is05_commands<F: mfdk_describe::describe::Component>(
     Vec::new()
 }
 
-/// The IS-05 ports of `n`, each with the flow configured for it, and
-/// each receiver's caps, by its IS-05 command.
+/// Each receiver's caps, by its IS-05 command.
 type Caps = std::collections::BTreeMap<String, mfdk_nmos::caps::Constraints>;
+/// The IS-05 ports of `n`, each with the flow configured for it, and
+/// their [`Caps`].
 fn connection_ports<F: mfdk_describe::describe::Component>(
     n: &nmos::Nmos,
     instance: &start::Booking<F>,
@@ -1789,10 +1791,10 @@ fn fixed<F: mfdk_describe::describe::Component>(
     }
 }
 
-/// The length of a tick of `block` indices at `rate`, in ns.
+/// The length of a tick of `block` indices at `rate`, in ns, as the
+/// schedule and `mfdk check` round it.
 pub(crate) fn tick_ns(rate: Rate, block: u64) -> u64 {
-    let ns = u128::from(block) * 1_000_000_000 * u128::from(rate.denominator().unsigned_abs());
-    u64::try_from(ns / u128::from(rate.numerator().unsigned_abs().max(1))).unwrap_or(u64::MAX)
+    mfdk_describe::timing::tick_ns(rate, block).unwrap_or(u64::MAX)
 }
 
 /// Refuses a redundant booking of an `unbounded` component as `mfdk check`
@@ -3787,6 +3789,7 @@ mod tests {
         let fifty = Rate::new(50, 1).unwrap();
         let audio = Rate::new(48_000, 1).unwrap();
         assert_eq!(tick_ns(fifty, 1), 20_000_000);
+        assert_eq!(tick_ns(Rate::new(60_000, 1001).unwrap(), 1), 16_683_334);
         for (class, witness, rate, block, declared, refused) in [
             ("unbounded", false, fifty, 1, (10_001, 1), true),
             ("unbounded", true, fifty, 1, (10_001, 1), true),

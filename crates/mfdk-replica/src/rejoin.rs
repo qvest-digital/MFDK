@@ -10,7 +10,7 @@ use openraft::ServerState;
 
 use crate::exchange::{Exchange, tai_now};
 use crate::net::Epochs;
-use crate::report::{Ballot, Standing};
+use crate::report::Standing;
 use crate::restart::{self, Act, Cause, Heard, Me, Named, Newest, Restart};
 use crate::store::Store;
 use crate::{Error, Member, NodeId, Raft};
@@ -32,8 +32,6 @@ pub struct Rejoin {
     swapping: Arc<AtomicBool>,
     /// Why and when, in TAI ns, this voter formed its group in place.
     formed: Option<(Cause, u64)>,
-    /// The last turn logged: what the rules read and decided.
-    told: String,
     /// What the changes of the log's configuration failed with.
     pub changes: Changes,
     /// How many slots the booking holds.
@@ -74,7 +72,10 @@ impl Rejoin {
     /// The rules for the voter `id` of `slot` in `booking`, every slot,
     /// from the restart record of `store`; `marked` for slot 0 on an empty
     /// store that found the bootstrap marker.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the start reads each once and passes it here alone"
+    )]
     pub fn new(
         booking: Vec<String>,
         store: Store,
@@ -100,7 +101,6 @@ impl Rejoin {
             joined: None,
             swapping: Arc::default(),
             formed: None,
-            told: String::new(),
             changes: Changes::default(),
             slots,
             marked,
@@ -190,47 +190,6 @@ impl Rejoin {
         let refused = exchange.take_refused().into_values();
         let refused = refused.filter_map(|e| self.restart.refused(&me, e)).last();
         let turn = self.restart.turn(tai_now(), &me, &heard, crate::draw);
-        // What the rules read and decided, each time it changes, for a
-        // set that does not re-form. A ballot names its proposer's slot.
-        let by = |b: Option<Ballot>| {
-            b.map(|b| {
-                let slot = match b.proposer == me.node {
-                    true => me.slot,
-                    false => (heard.iter().find(|(_, h)| h.node == b.proposer))
-                        .map_or("?", |(k, _)| k.as_str()),
-                };
-                format!("{} by {slot}", b.epoch)
-            })
-        };
-        let read: Vec<String> = (heard.iter())
-            .map(|(k, h)| {
-                let (g, l, held, n) = (h.group_epoch, h.leads, h.held, h.names);
-                let (inc, vote) = (h.incarnation_seq, by(h.vote));
-                format!(
-                    "{k}: group {g:?} leads {l} held {held} names {n:?} inc {inc} vote {vote:?}"
-                )
-            })
-            .collect();
-        let (g, l, e, v) = (me.group, me.leads, turn.empty, turn.votes);
-        let act = match &turn.act {
-            None => "none",
-            Some(Act::Leave) => "leave",
-            Some(Act::Fresh) => "fresh",
-            Some(Act::Form(_)) => "form",
-        };
-        let told = format!(
-            "group {g:?} leads {l} empty {e} votes {v} vote {:?} act {act}; {}",
-            by(self.restart.vote(turn.votes)),
-            read.join("; ")
-        );
-        if told != self.told {
-            mfdk_obs::log::log(
-                mfdk_obs::log::events::REPLICA_RESTART_TURN,
-                &format!("restart turn: {told}"),
-                serde_json::json!({}),
-            );
-            self.told = told;
-        }
         exchange.set_standing(Standing {
             incarnation_seq: self.incarnation_seq,
             group_epoch: me.group,

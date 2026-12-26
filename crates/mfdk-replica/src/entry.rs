@@ -11,7 +11,9 @@
 //! arguments are bytes, so a replica reads which command an envelope holds
 //! without decoding the arguments.
 
+use mfdk_obs::log::{events, log};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{Error, NodeId};
@@ -552,6 +554,19 @@ impl Entry {
             });
         }
         Ok(bytes)
+    }
+
+    /// [`Entry::encode`], with a line for one it refuses, which is then not
+    /// written to the log.
+    pub fn encoded(&self) -> Option<Vec<u8>> {
+        let refused = |e: &TooLarge| {
+            log(
+                events::REPLICA_ENTRY_REFUSED,
+                "an entry is larger than the log takes and is not written",
+                json!({"bytes": e.bytes, "max": e.max}),
+            );
+        };
+        self.encode().inspect_err(refused).ok()
     }
 
     /// The entry an openraft entry's body holds.

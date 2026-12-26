@@ -201,8 +201,12 @@ workflow's own `setup` and `publish` scripts against a registry on
 `localhost:5000`: a platform without a runner, an image outside
 ghcr.io, a missing or replaced archive and an image of another platform, none of
 which tags anything, and the index of both platforms, tagged with the
-version only. The builder's `mfdk-compare` skips comparison on a first
-release and refuses a dropped command without a major version.
+version only. A version is published once: a second run passes where the image
+index is the same and the chart holds the same files, and is refused otherwise,
+or where the registry does not say whether the version exists. Two runs of one
+version publish one after the other. The builder's `mfdk-compare` skips
+comparison on a first release and refuses a dropped command without a major
+version.
 
 These jobs run where the `builder` job runs, and on every release-please
 PR.

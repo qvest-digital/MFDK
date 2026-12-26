@@ -19,7 +19,7 @@
 //! [`Latency`] derives a domain's command latency from its declaration,
 //! which the descriptor test prints.
 
-use mfdk_time::{Rate, hold, starting_window};
+use mfdk_time::{COMMIT_NS, Rate, hold, starting_window};
 use serde_json::{Map, Value, json};
 
 use crate::codec;
@@ -199,8 +199,6 @@ pub fn hashed(timing: &Value) -> Option<Value> {
     (!hashed.is_empty()).then_some(Value::Object(hashed))
 }
 
-/// The leader's commit time c in the lead, in ns.
-const COMMIT_NS: u64 = 4_000_000;
 /// What a margin floor keeps past an arrival, in ns.
 const ARRIVAL_NS: u64 = 2_000_000;
 /// The skew budget of every output merged in order, in ns: the chart gives
@@ -431,6 +429,23 @@ pub fn tick_ns(rate: Rate, block: u64) -> Option<u64> {
         .checked_mul(1_000_000_000)?
         .checked_mul(u128::from(rate.denominator().unsigned_abs()))?;
     u64::try_from(ns.div_ceil(n)).ok()
+}
+
+/// `<seconds>:<nanoseconds>` since the TAI epoch, or a duration, as ns, if
+/// it is one and fits.
+pub fn parse_time(s: &str) -> Option<u64> {
+    let (secs, nanos) = s.split_once(':')?;
+    let digits =
+        |p: &str, most| (1..=most).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    // The log and the state keep the text: no more digits than a value has.
+    if !digits(secs, 20) || !digits(nanos, 9) {
+        return None;
+    }
+    let nanos: u64 = nanos.parse().ok().filter(|n| *n < 1_000_000_000)?;
+    secs.parse::<u64>()
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(nanos)
 }
 
 /// The history the flows of a domain need at one rate and block.

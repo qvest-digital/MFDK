@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+use mfdk_api::digest;
 use mfdk_describe::timing::{ORDERED_NS, SKEW_NS};
 use mfdk_mxl::flow::{lateness, ordered_merge};
 use mfdk_obs::log::{self, events};
@@ -80,7 +81,7 @@ use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::verify;
 use mfdk_replica::wire::{Hello, Seat, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
-use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
+use mfdk_replica::{Error, Member, NodeId, Peer, Raft, node_id, peers, tls_provider};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
@@ -92,7 +93,6 @@ use openraft::{EntryPayload, LogId, RaftLogReader, RaftMetrics, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
-use tokio_rustls::rustls::crypto::ring;
 
 pub mod api;
 mod view;
@@ -220,9 +220,13 @@ impl Live {
         )
     }
 
+    fn kept(&self) -> MutexGuard<'_, Fingerprints> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn remember(&self, tick: u64, digest: u64) {
         if digest != 0 {
-            self.1.lock().unwrap().remember(tick, digest);
+            self.kept().remember(tick, digest);
         }
     }
 
@@ -250,7 +254,7 @@ impl Live {
     }
 
     fn fingerprint(&self, tick: u64) -> Option<u64> {
-        self.1.lock().unwrap().at(tick)
+        self.kept().at(tick)
     }
 
     pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {
@@ -285,40 +289,6 @@ impl State for Live {
     fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
         self.get().install(bytes, last)
     }
-}
-
-/// Another voter of the set, as `MFDK_PEERS` lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Peer {
-    /// Its slot; the node id of the incarnation running it is the one its
-    /// `Hello` names.
-    pub slot: String,
-    /// Its log listener's address.
-    pub log: String,
-    /// Its contact listener's address.
-    pub contact: String,
-}
-
-/// The voters of `list` other than slot `own`: `list` names every voter,
-/// `<slot>=<log address>/<contact address>`, comma separated.
-pub fn peers(list: &str, own: &str) -> Result<Vec<Peer>, Exit> {
-    list.split(',')
-        .filter(|p| !p.is_empty() && p.split_once('=').is_none_or(|(s, _)| s != own))
-        .map(|p| {
-            let refused =
-                || Exit::refused(format!("MFDK_PEERS: {p:?} is not <slot>=<log>/<contact>"));
-            let (slot, addrs) = p.split_once('=').ok_or_else(refused)?;
-            let (log, contact) = addrs.split_once('/').ok_or_else(refused)?;
-            if slot.is_empty() {
-                return Err(refused());
-            }
-            Ok(Peer {
-                slot: slot.to_owned(),
-                log: log.to_owned(),
-                contact: contact.to_owned(),
-            })
-        })
-        .collect()
 }
 
 /// What a replica's log, contact and reducer start from.
@@ -480,11 +450,7 @@ async fn read_again(marker: Arc<impl Marker>, marked: Marked) {
 }
 
 fn marker_from_env(var: impl Fn(&str) -> Option<String>) -> Result<Option<Kube>, Exit> {
-    #[expect(
-        deprecated,
-        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-    )]
-    let provider = Arc::new(ring::default_provider());
+    let provider = tls_provider();
     Kube::from_env(var, provider).map_err(Exit::refused)
 }
 
@@ -632,6 +598,15 @@ pub struct Replica {
 }
 
 impl Replica {
+    /// The slots of the voters it hears, its own included, and how many a
+    /// majority of the set needs.
+    pub(crate) fn voters_heard(&self) -> (Vec<String>, usize) {
+        let mut heard: Vec<String> = self.exchange.latest().into_keys().collect();
+        heard.push(self.slot.to_string());
+        heard.sort();
+        (heard, self.peers.len().div_ceil(2) + 1)
+    }
+
     /// Its current Raft term.
     pub fn term(&self) -> u64 {
         self.raft.metrics().borrow().current_term
@@ -661,7 +636,7 @@ impl Replica {
             floor_ns: now,
             body,
         };
-        let Ok(bytes) = entry.encode() else {
+        let Some(bytes) = entry.encoded() else {
             return false;
         };
         let write = async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
@@ -724,12 +699,8 @@ impl Replica {
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
         let (seat, id, incarnation_seq, fresh) = store_identity(&store, cluster, &slot)?;
-        let peers = peers(&need("MFDK_PEERS")?, &slot)?;
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let peers = peers(&need("MFDK_PEERS")?, &slot).map_err(Exit::refused)?;
+        let provider = mfdk_replica::tls_provider();
         let ca = need("MFDK_PEER_CA")?;
         let watch = crate::obs::get()
             .and_then(|o| o.peer_tls())
@@ -878,10 +849,8 @@ impl Replica {
         if let Some(revision) = var("MFDK_REVISION") {
             contact.set_revision(revision_digest(&revision));
         }
-        // Interim, until state is handed over to a joiner: no command
-        // enters the log yet, so every state but an unbounded set's is the
-        // Default and every engine reports itself built from its start,
-        // but for one that misses the set's state.
+        // Only the state of an `unbounded` component has to come from the
+        // set; any other is built from the log.
         contact.set_built(built.load(Ordering::Acquire), false);
         contact.set_stateless(!unbounded);
         contact.restore(commands.get().observed());
@@ -910,17 +879,9 @@ impl Replica {
                 .and_then(tokio::net::TcpListener::from_std)
                 .map_err(|e| Exit::refused(format!("MFDK_API_LISTEN {addr}: {e}")))?;
             api_addr = listener.local_addr().ok();
-            let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
-            let name = component["name"].as_str().unwrap_or_default();
-            let api = mfdk_api::Api::new(s.descriptor, name, &digest, s.authenticate.clone())
-                .map(|api| match crate::obs::get() {
-                    Some(obs) => api
-                        .reporting(obs.streams.clone(), obs.commands.clone())
-                        .publishing(s.replica.slot, obs.telemetry()),
-                    None => api,
-                })
-                .and_then(|api| api.with_ui(s.ui.as_ref().map(|(ui, csp)| (ui, csp.as_deref()))))
-                .map_err(Exit::refused)?;
+            let digest = var("MFDK_DESCRIPTOR_DIGEST");
+            let slot = s.replica.slot;
+            let api = api::command_api(s.descriptor, digest, slot, &s.authenticate, &s.ui)?;
             let types = s.descriptor["types"]
                 .as_object()
                 .cloned()
@@ -977,8 +938,7 @@ impl Replica {
         let (raise_refused, raise_capped) =
             (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
         let kube = {
-            #[allow(deprecated)]
-            let provider = Arc::new(ring::default_provider());
+            let provider = tls_provider();
             Kube::from_env(&var, provider).ok().flatten().map(Arc::new)
         };
         let mut lead = Form {
@@ -1273,7 +1233,7 @@ impl Replica {
                 if stop.load(Ordering::Acquire) {
                     return false;
                 }
-                let Ok(bytes) = entry.encode() else {
+                let Some(bytes) = entry.encoded() else {
                     return true;
                 };
                 leader.handing(&entry);
@@ -1295,11 +1255,7 @@ impl Replica {
     /// budget. Outside a cluster, or on an API error, which goes to
     /// log, the departure classifies from contact.
     pub fn depart(&self, var: impl Fn(&str) -> Option<String>, set: Set) -> Drain {
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let provider = tls_provider();
         let kube = Kube::from_env(var, provider)
             .inspect_err(|e| {
                 log::log(
@@ -1342,11 +1298,7 @@ impl Replica {
         ) else {
             return;
         };
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let provider = tls_provider();
         let kube = match Kube::from_env(var, provider) {
             Ok(Some(kube)) => kube,
             Ok(None) => return,
@@ -1579,7 +1531,7 @@ impl Replica {
             return Some(e);
         }
         drop(rejoined);
-        if let Err(e) = self.store.stopped() {
+        if let Err(e) = self.store.take_stopped() {
             return Some(exit(e));
         }
         let mut refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
@@ -1693,7 +1645,6 @@ fn command_keys(component: &Value) -> BTreeMap<String, Vec<String>> {
     commands.map(|(name, c)| (name.clone(), keys(c))).collect()
 }
 
-/// The 32 bytes of a `sha256:<hex>` digest.
 /// Opens the fault record at `fault` in the store directory `dir`, logs a
 /// fault an earlier run recorded there, which the reducer halts the
 /// restarted state on, and installs the handler.
@@ -1723,15 +1674,6 @@ pub(crate) fn fault_record(
     let record: &'static Record = Box::leak(Box::new(record));
     fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
     Ok((record, recorded))
-}
-
-pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
-    let hex = s.strip_prefix("sha256:")?;
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// The voters and slot ordinals an API read was for, and its answer.
@@ -2008,7 +1950,7 @@ impl<M: Marker + Send + Sync> Form<M> {
                     },
                 },
             };
-            if let Ok(bytes) = entry.encode() {
+            if let Some(bytes) = entry.encoded() {
                 let raft = self.raft.clone();
                 self.writing = Some(tokio::spawn(async move {
                     let _ = raft.client_write(bytes).await;
@@ -2234,7 +2176,7 @@ impl<M: Marker + Send + Sync> Form<M> {
                 apply_ns: now + from.cap.max(to.cap),
             },
         };
-        if let Ok(bytes) = entry.encode() {
+        if let Some(bytes) = entry.encoded() {
             let _ = within(deadline, self.raft.client_write(bytes)).await;
         }
     }
@@ -3734,11 +3676,7 @@ mod tests {
         );
         assert_eq!(peers("", "0").unwrap(), []);
         for bad in ["7=h:1", "=h:1/h:2", "h:1/h:2"] {
-            assert_eq!(
-                peers(bad, "0").unwrap_err().code,
-                crate::exit::REFUSED,
-                "{bad}"
-            );
+            assert!(peers(bad, "0").is_err(), "{bad}");
         }
     }
 
@@ -4430,6 +4368,43 @@ mod tests {
         assert_eq!(digest(&hex), Some([10; 32]));
         assert_eq!(digest("sha256:0a"), None);
         assert_eq!(digest(&"0a".repeat(32)), None);
+        assert_eq!(digest(&format!("{hex}0a")), None);
+        assert_eq!(digest(&format!("sha256:{}", "+a".repeat(32))), None);
+    }
+
+    // An entry the log does not take leaves a line. Run in a process of its
+    // own, whose standard output holds the records.
+    #[test]
+    fn an_entry_past_its_bound_leaves_a_line() {
+        const CHILD: &str = "MFDK_ENTRY_REFUSED_CHILD";
+        let max = mfdk_replica::entry::MAX_ENTRY;
+        if std::env::var_os(CHILD).is_some() {
+            let entry = |bytes| Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::Registered {
+                    registrar_at: 0,
+                    held: vec![("x".repeat(bytes), String::new(), String::new())],
+                },
+            };
+            assert!(entry(1).encoded().is_some());
+            assert_eq!(entry(max).encoded(), None);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("replica::tests::an_entry_past_its_bound_leaves_a_line")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
+        let records = records.filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let refused: Vec<_> = records
+            .filter(|r| r["event"] == "replica.entry_refused")
+            .map(|r| r["max"].clone())
+            .collect();
+        assert_eq!(refused, [json!(max)], "{out}");
     }
 
     // A target of an earlier roll would hand the output back: one that is

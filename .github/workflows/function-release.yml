@@ -311,6 +311,11 @@ jobs:
   # without one image per declared platform.
   publish:
     needs: [setup, build]
+    # Two runs of one version publish one after the other: the second finds
+    # what the first pushed. A run with a registry of its own waits for none.
+    concurrency:
+      group: function-release-${{ inputs.local-registry && github.run_id || 'ghcr' }}-${{ needs.setup.outputs.image }}-${{ needs.setup.outputs.version }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -444,6 +449,17 @@ jobs:
           digest=sha256:${hash%% *}
           docker buildx imagetools create -t "$IMAGE@$digest" "${refs[@]}"
           crane manifest "$IMAGE@$digest" | check_index
+          # A version is published once: a run again may go on where the
+          # tag names this very index, and never moves the tag.
+          if held=$(crane digest "$IMAGE:$VERSION" 2> "$RUNNER_TEMP/held.log"); then
+            if [ "$held" != "$digest" ]; then
+              echo "::error::$IMAGE:$VERSION is already published as $held, not $digest"
+              exit 1
+            fi
+          elif ! grep -qE "(MANIFEST|NAME)_UNKNOWN" "$RUNNER_TEMP/held.log"; then
+            echo "::error::cannot tell whether $IMAGE:$VERSION is published: $(tail -n 1 "$RUNNER_TEMP/held.log")"
+            exit 1
+          fi
           crane tag "$IMAGE@$digest" "$VERSION"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "index=$IMAGE@$digest" | tee -a "$GITHUB_OUTPUT"
@@ -469,13 +485,34 @@ jobs:
           set -euo pipefail
           out=$RUNNER_TEMP/chart
           mkdir -p "$out"
+          # As with the image, a version is published once. A package's
+          # digest differs in each run by its files' times, so a run again
+          # keeps the published chart where the files are the same.
+          ref=$IMAGE/charts/$FUNCTION
+          if HELD=$(crane digest "$ref:$VERSION" 2> "$RUNNER_TEMP/held.log"); then
+            layer=$(crane manifest "$ref@$HELD" | jq -er '.layers[0].digest')
+            crane blob "$ref@$layer" > "$out/held.tgz"
+          elif ! grep -qE "(MANIFEST|NAME)_UNKNOWN" "$RUNNER_TEMP/held.log"; then
+            echo "::error::cannot tell whether $ref:$VERSION is published: $(tail -n 1 "$RUNNER_TEMP/held.log")"
+            exit 1
+          fi
+          export HELD
           docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -e INDEX -e VERSION -e FUNCTION -e IMAGE -e TOKEN -e LOCAL -e GITHUB_ACTOR \
+            -e INDEX -e VERSION -e FUNCTION -e IMAGE -e TOKEN -e LOCAL -e GITHUB_ACTOR -e HELD \
             -v "$PWD:/function:ro" -v "$out:/out" "$BUILDER" sh -euc '
               mfdk-render --descriptor /function/mfdk.descriptor.json --image "$INDEX" \
                 --version "$VERSION" --library /opt/mfdk/share/mfdk-chart --out /out/chart
               helm package /out/chart -d /out
-              if [ "$LOCAL" = true ]; then
+              if [ -n "$HELD" ]; then
+                mkdir /out/held /out/new
+                tar -xzf /out/held.tgz -C /out/held
+                tar -xzf "/out/$FUNCTION-$VERSION.tgz" -C /out/new
+                if ! diff -r /out/held /out/new; then
+                  echo "::error::the chart $VERSION is already published as $HELD with other files"
+                  exit 1
+                fi
+                echo "Digest: $HELD"
+              elif [ "$LOCAL" = true ]; then
                 helm push "/out/$FUNCTION-$VERSION.tgz" "oci://$IMAGE/charts" --plain-http
               else
                 echo "$TOKEN" | helm registry login "${IMAGE%%/*}" -u "$GITHUB_ACTOR" --password-stdin

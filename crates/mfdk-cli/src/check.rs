@@ -3,6 +3,7 @@
 //! all.
 //!
 //! ```text
+//! skills       the project skills against the ones this mfdk ships
 //! environment  the lock against the BOM's content pins and this mfdk's  MFDK-PIN-001
 //!              commit; host findings that fail nothing
 //! build        each declared triple's release build; clippy, with the   MFDK-LNT-001,

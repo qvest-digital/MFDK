@@ -1474,6 +1474,60 @@ async fn a_stream_checks_its_sender_for_each_command_and_while_open() {
     assert_eq!(next(&mut idle).await, json!({"close": 4003}));
 }
 
+// A command or cancel refused for its role leaves the `auth.refused` line
+// on the stream that it leaves over REST. Run in a process of its own,
+// whose standard output holds the records.
+#[tokio::test]
+async fn a_refused_command_leaves_a_line_on_either_route() {
+    const CHILD: &str = "MFDK_AUTH_REFUSED_CHILD";
+    let target = "01".repeat(16);
+    if std::env::var_os(CHILD).is_some() {
+        let viewer = |_: &hyper::HeaderMap| {
+            Some(Principal {
+                sub: "u2".into(),
+                roles: vec!["viewer".into()],
+                ..Principal::default()
+            })
+        };
+        let (addr, _) = start_as(Fake::default(), Arc::new(viewer)).await;
+        let body = "{\"args\": {\"tc_frames\": 1}}";
+        call(&addr, "POST", "/api/v1/commands/jam", &[], body).await;
+        let path = format!("/api/v1/commands/{target}:cancel");
+        call(&addr, "POST", &path, &[], "").await;
+        let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+        assert_eq!(next(&mut ws).await["type"], "welcome");
+        let args = json!({"tc_frames": 1});
+        for m in [
+            json!({"type": "command", "id": "k1", "name": "jam", "args": args}),
+            json!({"type": "cancel", "id": "k2", "target": target}),
+        ] {
+            ws.send(Message::text(m.to_string())).await.unwrap();
+            assert_eq!(next(&mut ws).await["type"], "problem");
+        }
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_refused_command_leaves_a_line_on_either_route"])
+        .arg("--nocapture")
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
+    let records = records.filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let lines: Vec<_> = records
+        .filter(|r| r["event"] == "auth.refused")
+        .map(|r| json!([r["method"], r["target"], r["status"], r["subject"]]))
+        .collect();
+    let command = json!(["POST", "jam", 403, "u2"]);
+    let cancel = json!(["POST", format!("{target}:cancel"), 403, "u2"]);
+    assert_eq!(
+        lines,
+        [command.clone(), cancel.clone(), command, cancel],
+        "{out}"
+    );
+}
+
 // A stream opened by session cookie serves only the function's own
 // origin: another site's page, which the browser sends the cookie from
 // too, is closed 4003 before it reads or sends anything, as is an

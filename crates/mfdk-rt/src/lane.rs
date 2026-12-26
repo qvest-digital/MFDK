@@ -1360,7 +1360,10 @@ impl<'d, 'l> Output<'d, 'l> {
     ///
     /// The caller is the one thread using the output: the hard-rt host, or
     /// in the pull host the holder of `token`.
-    #[allow(clippy::mut_from_ref)]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "the caller is the one user, as Safety says"
+    )]
     pub(crate) unsafe fn writing(&self) -> &mut Writing<'d, 'l> {
         // SAFETY: the caller's contract.
         unsafe { &mut *self.cell.get() }
@@ -1376,7 +1379,10 @@ impl<'d, 'l> Output<'d, 'l> {
     /// that commits it, holding the token. The pull host's step takes a
     /// block for tick k only once every output's token passed tick k - len,
     /// so the clock thread no longer reads it.
-    #[allow(clippy::mut_from_ref)]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "the caller is the one user, as Safety says"
+    )]
     pub(crate) unsafe fn block(&self, k: u64) -> Option<&mut Block> {
         let n = self.blocks.len() as u64;
         // SAFETY: the caller's contract.
@@ -2184,7 +2190,10 @@ pub struct OpenerEnd<'d, 'l> {
 
 impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// [`Lane::build`], then [`Lane::open_inputs`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a lane is built of, each from its own owner"
+    )]
     pub fn new(
         domain: &'d Domain<'l>,
         schedule: Schedule<M>,
@@ -2207,7 +2216,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// A lane on `domain` from tick `first`, with the member flows of its
     /// outputs created and none of its inputs opened yet. A replicated
     /// profile needs a `fence`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a lane is built of, each from its own owner"
+    )]
     pub fn build(
         domain: &'d Domain<'l>,
         schedule: Schedule<M>,
@@ -2883,7 +2895,6 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         (digest, outcome)
     }
 
-    /// What to do with pending tick `p` at `now`, or `None` to wait.
     /// Whether a clock step fences a tick whose earliest commit is
     /// `earliest` ([`Fence::clock_fenced`]).
     pub(crate) fn clock_fenced(&self, earliest: u64) -> bool {
@@ -2892,6 +2903,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             .is_some_and(|f| f.clock_fenced(earliest))
     }
 
+    /// What to do with pending tick `p` at `now`, or `None` to wait.
     pub(crate) fn verdict(&mut self, p: &Pending, now: u64) -> Option<Verdict> {
         let profile = self.schedule.profile();
         let allowance = self.schedule.allowance();

@@ -67,6 +67,48 @@ pub fn node_id(cluster: &str, slot: &str, incarnation: u64) -> NodeId {
     NodeId::from_le_bytes(digest[..8].try_into().expect("8 bytes"))
 }
 
+/// Another voter of the set, as `MFDK_PEERS` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    /// Its slot; the node id of the incarnation running it is the one its
+    /// `Hello` names.
+    pub slot: String,
+    /// Its log listener's address.
+    pub log: String,
+    /// Its contact listener's address.
+    pub contact: String,
+}
+
+/// The voters of `list` other than slot `own`: `list` names every voter,
+/// `<slot>=<log address>/<contact address>`, comma separated.
+pub fn peers(list: &str, own: &str) -> Result<Vec<Peer>, String> {
+    list.split(',')
+        .filter(|p| !p.is_empty() && p.split_once('=').is_none_or(|(s, _)| s != own))
+        .map(|p| {
+            let refused = || format!("MFDK_PEERS: {p:?} is not <slot>=<log>/<contact>");
+            let (slot, addrs) = p.split_once('=').ok_or_else(refused)?;
+            let (log, contact) = addrs.split_once('/').ok_or_else(refused)?;
+            if slot.is_empty() {
+                return Err(refused());
+            }
+            Ok(Peer {
+                slot: slot.to_owned(),
+                log: log.to_owned(),
+                contact: contact.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The cryptography every TLS connection of an engine and a witness uses.
+pub fn tls_provider() -> std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
+    std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+}
+
 /// A random incarnation from the kernel, for a store that records none.
 /// Before the kernel's pool is initialised, getrandom blocks and a signal
 /// can interrupt it.

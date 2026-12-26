@@ -1055,8 +1055,11 @@ impl Monitors {
         if self.singleton || last == step {
             return;
         }
+        // The ports are let go: a thread holding the exchange waits for the
+        // commands, and an IS-12 session holding those for the ports.
+        let own = self.ports().iter().map(|p| p.record(now)).collect();
+        let (me, heard) = exchange(own);
         let mut ports = self.ports();
-        let (me, heard) = exchange(ports.iter().map(|p| p.record(now)).collect());
         let second = |step: u64| (step * STEP + SECOND / 2) / SECOND;
         for p in ports.iter_mut() {
             let key = p.key;

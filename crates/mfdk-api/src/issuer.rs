@@ -38,7 +38,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::oidc::{self, Invalid, Keys, Settings};
 use crate::series::Auth;
-use crate::{Answer, Authenticator, HeaderMap};
+use crate::{Answer, Authenticator, HeaderMap, lock};
 
 /// The least time between two fetches of the keys.
 pub const REFETCH: Duration = Duration::from_secs(10);
@@ -136,9 +136,7 @@ impl Issuer {
         for c in CertificateDer::pem_slice_iter(trust) {
             roots.add(c.map_err(err)?).map_err(err)?;
         }
-        // As the replica's peers: ring builds with a C compiler alone.
-        #[allow(deprecated)]
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = mfdk_replica::tls_provider();
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(err)?
@@ -167,7 +165,7 @@ impl Issuer {
     /// The issuer's discovery document held; without one, it is fetched
     /// with the keys, so no request has it fetched more often than them.
     pub async fn metadata(&self) -> Result<Value, String> {
-        let held = || self.metadata.lock().unwrap().clone();
+        let held = || lock(&self.metadata).clone();
         if held().is_none() {
             self.refresh().await;
         }
@@ -182,7 +180,7 @@ impl Issuer {
         if !status.is_success() || m["issuer"] != self.settings.issuer.as_str() {
             return Err(format!("{url}: {status}, issuer {}", m["issuer"]));
         }
-        *self.metadata.lock().unwrap() = Some(m.clone());
+        *lock(&self.metadata) = Some(m.clone());
         Ok(m)
     }
 
@@ -215,7 +213,7 @@ impl Issuer {
             Ok(_) => self.series.refreshed.inc(),
             Err(_) => self.series.refresh_failed.inc(),
         }
-        let change = self.held.lock().unwrap().take(read);
+        let change = lock(&self.held).take(read);
         if let Some((event, msg, fields)) = change {
             log::log(event, msg, fields);
         }
@@ -223,8 +221,8 @@ impl Issuer {
 
     async fn fetch_keys(&self) -> Result<Keys, String> {
         // After a failed fetch it is read again: the keys may have moved.
-        let failed = self.held.lock().unwrap().logged.is_some();
-        let held = self.metadata.lock().unwrap().clone().filter(|_| !failed);
+        let failed = lock(&self.held).logged.is_some();
+        let held = lock(&self.metadata).clone().filter(|_| !failed);
         let m = match held {
             Some(m) => m,
             None => self.discover().await?,
@@ -267,7 +265,7 @@ impl Issuer {
         check: impl Fn(&Keys, u64) -> Result<T, Invalid>,
     ) -> Result<T, Invalid> {
         let check = || {
-            let held = self.held.lock().unwrap();
+            let held = lock(&self.held);
             if held.good() {
                 return check(&held.keys, now());
             }
@@ -279,7 +277,7 @@ impl Issuer {
         let r = check();
         let since = |t: Option<Instant>| t.map(|t| t.elapsed());
         let (answered, ended) = {
-            let held = self.held.lock().unwrap();
+            let held = lock(&self.held);
             (since(held.answered), since(held.ended))
         };
         // A key replaced under its id fails the signature.

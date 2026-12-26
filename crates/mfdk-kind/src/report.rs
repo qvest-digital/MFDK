@@ -54,6 +54,18 @@ impl Outcome {
         }
     }
 
+    /// A case the function declares nothing for.
+    pub fn skip(id: &'static str, expected: impl Into<String>) -> Outcome {
+        Outcome {
+            id,
+            status: Status::Skip,
+            reason: "the function declares nothing this case checks".into(),
+            expected: expected.into(),
+            observed: String::new(),
+            evidence: Vec::new(),
+        }
+    }
+
     pub fn fail(
         id: &'static str,
         expected: impl Into<String>,
@@ -190,11 +202,13 @@ mod tests {
         let outcomes = [
             Outcome::pass("MFDK-KND-001", "up"),
             Outcome::error("MFDK-RED-009", &Infra("helm: exit 1".into())),
+            Outcome::skip("MFDK-CFG-005", "ready"),
         ];
         let file = write(&outcomes, &dir).unwrap();
         let report: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(report["results"][0]["status"], "pass");
         assert_eq!(report["results"][1]["status"], "error");
+        assert_eq!(report["results"][2]["status"], "skip");
         assert_eq!(report["results"][1]["reason"], "helm: exit 1");
         std::fs::remove_dir_all(dir).unwrap();
     }

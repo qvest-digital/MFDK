@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 
 use mfdk_describe::codec;
 use mfdk_describe::declare::{AsValue, Vocabulary};
-use mfdk_describe::describe::{Component, Describe, Extension, InputFlows, Plan, Ui, check_plan};
+use mfdk_describe::describe::{
+    Component, Describe, Extension, InputFlows, Mode, Plan, Ui, check_plan,
+};
 use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
 use mfdk_describe::family::{Families, Members, resolve};
 use mfdk_describe::jcs;
@@ -199,13 +201,14 @@ pub fn check<F: Component>(
         == true;
     let selected = mode(&descriptor, &redundancy);
     let named = match selected {
-        "singleton" => "1",
-        "lockstep" => "n",
-        _ => "2w",
+        Mode::Singleton => "1",
+        Mode::Lockstep => "n",
+        Mode::TwoPlusWitness => "2w",
     };
     if mode_var != named {
         return Err(Exit::refused(format!(
-            "MFDK_MODE {mode_var}: parameters.json selects {selected}, MFDK_MODE {named}"
+            "MFDK_MODE {mode_var}: parameters.json selects {}, MFDK_MODE {named}",
+            selected.name()
         )));
     }
     let config = codec::encode(&F::Config::ty(), &values)
@@ -223,7 +226,7 @@ pub fn check<F: Component>(
     let outputs = booked("output", &component["outputs"], &outs, &families.outputs)?;
     let hash = config_hash(&descriptor, &values, &redundancy, &timing, &families);
     let replica = match selected {
-        "singleton" => None,
+        Mode::Singleton => None,
         _ if timing["aheadMs"].as_u64().is_some_and(|ms| ms > 0) => {
             return Err(Exit::refused(
                 "timing.aheadMs: a replicated set writes no earlier than the clock in this version",
@@ -232,7 +235,7 @@ pub fn check<F: Component>(
         _ => Some(replica(
             &var,
             &descriptor,
-            selected == "2w",
+            selected == Mode::TwoPlusWitness,
             &hash,
             identity(&descriptor, &values, &pins)?,
         )?),
@@ -253,7 +256,7 @@ pub fn check<F: Component>(
         plan,
         domain: path("MFDK_MXL_DOMAIN", MXL_DOMAIN),
         replica,
-        config_hash: crate::replica::digest(&hash).expect("config_hash renders a sha256 digest"),
+        config_hash: mfdk_api::digest(&hash).expect("config_hash renders a sha256 digest"),
         pins,
     })
 }
@@ -351,7 +354,7 @@ fn replica(
         witness,
         engines,
         slot,
-        config_hash: crate::replica::digest(hash).expect("config_hash renders a sha256 digest"),
+        config_hash: mfdk_api::digest(hash).expect("config_hash renders a sha256 digest"),
         key,
         versions,
     })
@@ -392,7 +395,7 @@ pub fn identity(
         compute: version(&descriptor["function"]["computeVersion"]),
         derivation: version(&descriptor["components"][0]["state"]["version"]),
     };
-    let key = crate::replica::digest(&key).expect("compatibility_key renders a sha256 digest");
+    let key = mfdk_api::digest(&key).expect("compatibility_key renders a sha256 digest");
     Ok((key, versions))
 }
 
@@ -440,7 +443,10 @@ fn booked(
 
 /// The input and the output ports with their flow ids of an `io.json`:
 /// `[{"direction": "Input" | "Output", "port", "type": "MxlFlow", "id"}]`.
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "its one caller takes it apart at once"
+)]
 fn ports(io: &Value) -> Result<(Vec<(String, String)>, Vec<(String, String)>), Exit> {
     let Some(entries) = io.as_array() else {
         return Err(Exit::refused("io.json is not a list"));
@@ -487,7 +493,7 @@ mod tests {
             let (none, no) = (Families::default(), json!({}));
             let booked = booked("input", &ports.to_vec().into(), &ids, &none.inputs).unwrap();
             let hash = config_hash(&descriptor, &no, &no, &Value::Null, &none);
-            let hash = crate::replica::digest(&hash).unwrap();
+            let hash = mfdk_api::digest(&hash).unwrap();
             (hash, port_names(&booked, &[]))
         };
         let dir = tempfile::tempdir().unwrap();

@@ -276,16 +276,19 @@ impl Halt {
 
 /// A change of the view's inputs a record passed: of the state, at the
 /// apply point of the last command that changed it or of a fault Void,
-/// or of an input's liveness.
+/// of an input's liveness, or of a sender by its activation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// The boundary: the apply point of a command that changed the state,
-    /// of a fault Void, or of a change of an input's liveness.
+    /// of a fault Void, of a change of an input's liveness, or of a
+    /// sender's activation.
     pub at: u64,
     /// The state there.
     pub state: Vec<u8>,
     /// Each input's liveness there, of those observed by then.
     pub live: BTreeMap<u16, bool>,
+    /// What [`Observed::ports_at`] gives there.
+    pub ports: BTreeMap<String, String>,
     /// The commands that applied there, in order.
     pub applied: Vec<CommandId>,
 }
@@ -293,19 +296,19 @@ pub struct Change {
 /// The changes of a record from the boundary `from`, exclusive, through
 /// `through`: one at the apply point `moved` names, with the commands it
 /// applied, one at each change of an input's liveness and one at the
-/// apply point of each Void in `voided`, each with the state then,
-/// `prior` before that apply point and `after` from it.
+/// apply point of each Void or sender's activation in `others`, each with
+/// the state then, `prior` before that apply point and `after` from it.
 fn changes_of(
     observed: &Observed,
     (from, through): (u64, u64),
     prior: &[u8],
     after: &[u8],
-    voided: &[u64],
+    others: &[u64],
     moved: Option<(u64, Vec<CommandId>)>,
 ) -> Vec<Change> {
     let mut at: Vec<u64> = observed.live.values().flatten().map(|(t, _)| *t).collect();
     at.retain(|t| from < *t && *t <= through);
-    at.extend(voided);
+    at.extend(others);
     at.extend(moved.as_ref().map(|(a, _)| *a));
     at.sort_unstable();
     at.dedup();
@@ -324,6 +327,7 @@ fn changes_of(
                 at: x,
                 state: state.to_vec(),
                 live: live.collect(),
+                ports: observed.ports_at(x),
                 applied,
             }
         })
@@ -880,11 +884,12 @@ impl Commands {
             voids,
             cancels,
         } = self.flight.take()?;
-        let mut voided = Vec::new();
+        // The apply points of the Voids and of the senders' activations.
+        let mut others = Vec::new();
         for index in voids {
             if let Some((a_v, _)) = self.voids.remove(&index) {
                 self.took(index);
-                voided.push(a_v);
+                others.push(a_v);
             }
         }
         for (slot, envelope) in expired {
@@ -917,6 +922,10 @@ impl Commands {
             if envelope.name.starts_with(IS05) {
                 let input = (self.observed).activate(&envelope.name, &envelope.args, slot.0);
                 raised.extend(input.map(|i| (i, slot.0)));
+                let sender = envelope.name[IS05.len()..].starts_with("sender.");
+                if sender && crate::observe::activates(&envelope.args) {
+                    others.push(slot.0);
+                }
             }
             let settled = match unchanged.contains(&i) {
                 true => Settled::Unchanged,
@@ -942,13 +951,14 @@ impl Commands {
             None => self.product.clone(),
         };
         // A Void changes the view at its apply point on every replica,
-        // whether it restored a state there or refused a pending command.
-        let points = voided.iter().chain(moved.as_ref().map(|(at, _)| at));
+        // whether it restored a state there or refused a pending command, and
+        // so does an activation of a sender.
+        let points = others.iter().chain(moved.as_ref().map(|(at, _)| at));
         self.changed = points.copied().fold(self.changed, u64::max);
         if self.keeping {
             let prior = if replaced { &before } else { &self.product };
             let span = (self.through, through);
-            let changes = changes_of(&self.observed, span, prior, &self.product, &voided, moved);
+            let changes = changes_of(&self.observed, span, prior, &self.product, &others, moved);
             // Of the changes a retake passes again, the last holds the state.
             if through <= self.retaken && !changes.is_empty() {
                 self.changes.clear();
@@ -2909,6 +2919,7 @@ pub(crate) mod tests {
             at,
             state: state.to_vec(),
             live: BTreeMap::new(),
+            ports: BTreeMap::new(),
             applied: vec![CommandId([n; 16])],
         };
         assert_eq!(

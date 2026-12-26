@@ -677,14 +677,22 @@ fn an_engine_waiting_for_its_lane_takes_its_replicas_exit() {
         ..source(id)
     });
     let mut engines = Engines(set.engines.iter().map(spawn).collect());
-    for (_, lines) in &engines.0 {
-        page(&listening(lines), "/status", |s| {
+    let addrs: Vec<_> = (engines.0.iter())
+        .map(|(_, lines)| listening(lines))
+        .collect();
+    for addr in &addrs {
+        page(addr, "/status", |s| {
             s["startHold"]["inputs"][0]["cause"] == "refused"
         });
     }
-    // Its group names both others: they are the majority it loses.
-    let named = |line: String| line.matches(" names This ").count() == 2;
-    while !named(engines.0[0].1.recv_timeout(STUCK).unwrap()) {}
+    // A voter count is odd, so a ready engine, which hears a majority of
+    // the set as voters, is in a group of all three: engine 0 has a majority
+    // to lose. An engine started again turns ready without the first start's
+    // wait for its inputs.
+    engines.0[1].0.kill().unwrap();
+    engines.0[1].0.wait().unwrap();
+    engines.0[1] = spawn(&set.engines[1]);
+    page_code(&listening(&engines.0[1].1), "/readyz", 200);
     for k in [1, 2] {
         let child = &mut engines.0[k].0;
         child.kill().unwrap();

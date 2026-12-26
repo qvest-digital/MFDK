@@ -200,7 +200,8 @@ function open(s) {
             outbox.lost();
             emit("status", { commands: "unavailable", reason: "disconnected" });
         }
-        if ([4004, 1008, 1009].includes(code)) return emit("error", code);
+        if ([4004, 1008, 1009].includes(code) || (code === 4003 && s.refused)) return emit("error", code);
+        s.refused ||= code === 4003;
         if ((code === 4003 || s.drops >= 3) && !await session()) return;
         if (s.retired) return;
         if (s === primary && healthy(spare) && spare.replica !== s.replica) return promote();

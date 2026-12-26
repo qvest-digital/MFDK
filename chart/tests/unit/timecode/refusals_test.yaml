@@ -19,6 +19,10 @@ tests:
     set: {replicaCount: 3}
     asserts:
       - failedTemplate: {errorPattern: "replicaCount"}
+  - it: refuses a default role that is none of the roles
+    set: {oidc: {defaultRole: vewer}}
+    asserts:
+      - failedTemplate: {errorPattern: "at '/oidc/defaultRole': value must be one of"}
   - it: refuses a StatefulSet name past 52 characters
     release: {name: a-release-name-long-enough-to-overflow-the-limit}
     asserts:

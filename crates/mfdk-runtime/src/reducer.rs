@@ -25,7 +25,9 @@
 //! until the leader decides it. The timeline is locked only to take the
 //! commands out and to record the state they lead to; `reduce` and
 //! `derive` run with it unlocked, so the log's apply, snapshots and the
-//! fence's decider never wait on the function's code. The control runtime
+//! fence's decider never wait on those. `accept`, the function's check of
+//! a flow's format, is the one call of its code with the timeline locked,
+//! once per new flow. The control runtime
 //! never runs `reduce`, `derive` or `process`.
 //!
 //! The live state starts from the state the store's newest snapshot

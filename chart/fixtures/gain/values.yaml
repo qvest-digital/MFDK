@@ -151,8 +151,8 @@ oidc:
   scopes: "openid"
   # PEM CA certificates trusted beside the public roots.
   trustBundle: ""
-# 0 parks the instance, mfdk.component.replicas (3, 5) runs that many
-# engines, and 1 runs one engine of them.
+# 0 parks the instance; 1, or the count mfdk.component.replicas (3, 5)
+# holds, runs that many engines.
 replicaCount: 1
 # The engine's resources.
 resources:

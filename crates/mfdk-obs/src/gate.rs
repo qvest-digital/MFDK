@@ -29,7 +29,6 @@ pub const GATE: &str = "--mfdk-gate";
 pub const T_HOOK: Duration = Duration::from_secs(120);
 /// How often it polls.
 pub const POLL: Duration = Duration::from_secs(2);
-const TERMINATION_LOG: &str = "/dev/termination-log";
 
 /// The gate's arguments.
 #[derive(Debug, Default, PartialEq)]
@@ -360,7 +359,7 @@ pub fn main<S: AsRef<str>>(tokens: &[S]) -> u8 {
     };
     let msg = format!("roll gate: {why}");
     log::log(events::GATE_REFUSED, &msg, json!({"code": code}));
-    let _ = std::fs::write(TERMINATION_LOG, &msg);
+    log::terminated(&msg);
     code
 }
 

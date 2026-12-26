@@ -22,6 +22,7 @@ use mfdk_mxl::flow::{Essence, FlowDef, Format};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Reader;
 use mfdk_replica::contact::Timing;
+use mfdk_replica::depart::{DRAIN, MARGIN};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::wire::Seat;
 use mfdk_replica::witness::{self, Params, Witness};
@@ -1430,7 +1431,8 @@ pub fn kill_each(set: &Set, empty: bool, replay: bool) {
     for k in 0..set.engines.len() {
         run.restart_slot(k, empty, replay);
     }
-    run.end();
+    // One whose peers left first can take the stop for an eviction, and drain.
+    run.end_within(Duration::from_nanos(DRAIN + MARGIN));
 }
 
 /// Has each slot in turn depart and start again on its store. The engines

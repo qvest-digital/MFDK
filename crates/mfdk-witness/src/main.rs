@@ -53,13 +53,10 @@ use mfdk_replica::pki;
 use mfdk_replica::series::Peers;
 use mfdk_replica::witness::{self, LOG_CAP, Params, Peer, TURN, Witness};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio_rustls::rustls::crypto::ring;
+use std::sync::atomic::AtomicU64;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MS: u64 = 1_000_000;
-/// Where Kubernetes reads a container's termination message.
-const TERMINATION_LOG: &str = "/dev/termination-log";
 
 /// The timing the contact core holds until the log gives the values in
 /// force: the longest hold D and the least lead cap, with w and g above
@@ -81,34 +78,21 @@ fn var(name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{name} is not set"))
 }
 
-/// The engines of `list`, which names every voter, the witness included,
-/// as `<slot>=<log address>/<contact address>`: the witness reads the
-/// contact address.
+/// The engines of `list`, which names every voter, the witness included.
 fn peers(list: &str) -> Result<Vec<Peer>, String> {
-    list.split(',')
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let refused = || format!("peer {p:?} is not <slot>=<log>/<contact>");
-            let (slot, addrs) = p.split_once('=').ok_or_else(refused)?;
-            let (_, contact) = addrs.split_once('/').ok_or_else(refused)?;
-            let (slot, contact) = (slot.to_string(), contact.to_string());
-            Ok(Peer { slot, contact })
-        })
-        .filter(|p| !matches!(p, Ok(p) if p.slot == mfdk_replica::witness::SLOT))
-        .collect()
+    let engines = mfdk_replica::peers(list, witness::SLOT)?.into_iter();
+    let engine = |p: mfdk_replica::Peer| Peer {
+        slot: p.slot,
+        contact: p.contact,
+    };
+    Ok(engines.map(engine).collect())
 }
 
 /// TLS that presents a leaf this voter issues from the instance CA and
 /// accepts only peers holding one; the expiries and failed reissues go
 /// to `s`.
 fn tls(cluster: &str, s: &Series) -> Result<(TlsAcceptor, TlsConnector), String> {
-    // ring builds with a C compiler alone, musl's included; its provider
-    // has no post-quantum key exchange.
-    #[expect(
-        deprecated,
-        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-    )]
-    let provider = Arc::new(ring::default_provider());
+    let provider = mfdk_replica::tls_provider();
     let ca = var("MFDK_PEER_CA")?;
     let host = var("MFDK_PEER_HOST")?;
     let at = (cluster, witness::SLOT);
@@ -169,7 +153,7 @@ fn refuse(code: u8, message: &str) -> ExitCode {
     };
     let msg = format!("exit {code}: {message}");
     log(event, &msg, json!({"code": code, "reason": message}));
-    let _ = std::fs::write(TERMINATION_LOG, message);
+    mfdk_obs::log::terminated(message);
     ExitCode::from(code)
 }
 
@@ -311,28 +295,7 @@ impl Series {
                     })
                 })
                 .collect();
-            let voters: Vec<Value> = ids
-                .iter()
-                .map(|&id| {
-                    let heard = c.heard(id).map(|(sent, own)| {
-                        json!({
-                            "agoNs": now.saturating_sub(sent),
-                            "role": format!("{:?}", own.role).to_lowercase(),
-                            "ready": own.ready,
-                            "withdrawn": own.withdrawn.is_some(),
-                            "clockVerified": own.clock_verified,
-                            "diverged": own.diverged,
-                        })
-                    });
-                    json!({
-                        "id": id.to_string(),
-                        "self": id == w.id,
-                        "direct": c.in_contact(id, now),
-                        "clockOut": c.clock_out(id),
-                        "heard": heard,
-                    })
-                })
-                .collect();
+            let voters = mfdk_replica::series::voters(c, w.id, &ids, now);
             let commit = c.last_committed().map_or(0, |l| l.index);
             let verified = c.clock_verified(now);
             (
@@ -380,13 +343,7 @@ impl Series {
             }),
         );
         self.log_bytes.set(w.store.bytes() as f64);
-        let (throttled, pressure) = mfdk_obs::cgroup::read(&self.cgroup);
-        if let Some(t) = throttled {
-            self.throttled.fetch_max(t, Ordering::Relaxed);
-        }
-        if let Some(p) = pressure {
-            self.pressure.set(p);
-        }
+        mfdk_obs::cgroup::sample(&self.cgroup, &self.throttled, &self.pressure);
     }
 }
 
@@ -456,11 +413,7 @@ fn main() -> ExitCode {
     health.drain();
     series.sample(&w, &health, "draining");
     log(events::SIGNAL, "signal, departing", Value::Null);
-    #[expect(
-        deprecated,
-        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-    )]
-    let provider = Arc::new(ring::default_provider());
+    let provider = mfdk_replica::tls_provider();
     let api = |e: &dyn std::fmt::Display| {
         let msg = format!("departure: the API: {e}");
         log(events::DEPARTURE_API, &msg, Value::Null);
@@ -492,6 +445,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     // The chart renders one list of every voter at 2w, the witness's own
@@ -505,7 +460,7 @@ mod tests {
             .collect();
         let engine = |s: &str| (s.to_string(), format!("p-{s}.svc:9444"));
         assert_eq!(read, [engine("0"), engine("1")]);
-        for bad in ["0p-0.svc:9444", "0=p-0.svc:9444"] {
+        for bad in ["0p-0.svc:9444", "0=p-0.svc:9444", "=p-0:1/p-0:2"] {
             assert!(peers(bad).is_err(), "{bad}");
         }
     }
@@ -540,11 +495,7 @@ mod tests {
         let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
         std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
         std::fs::write(dir.join("ca.key"), ca.key().serialize_pem()).unwrap();
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let provider = mfdk_replica::tls_provider();
         let at = ("w", witness::SLOT);
         let (every, watch) = (pki::Renew::default(), series.peer_tls.clone());
         let (acceptor, connector) = pki::tls(provider, dir, at, "127.0.0.1", every, watch).unwrap();

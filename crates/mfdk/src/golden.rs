@@ -15,7 +15,8 @@
 //! ```
 //!
 //! `range` is the indices of the function's clock domain, `config` the
-//! parameters over their defaults, `inputs` a synth per input and
+//! parameters over their defaults, `members` the port names of each
+//! family, `inputs` a synth per input and
 //! `commands` each command at an index within the range, its arguments in
 //! the codec's encoding. Every key but `range` may be left out.
 //!

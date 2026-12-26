@@ -27,7 +27,6 @@ pub const RT_FIELDS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    Debug,
     Info,
     Warn,
     Error,
@@ -36,7 +35,6 @@ pub enum Level {
 impl Level {
     pub fn name(self) -> &'static str {
         match self {
-            Level::Debug => "debug",
             Level::Info => "info",
             Level::Warn => "warn",
             Level::Error => "error",
@@ -99,13 +97,13 @@ pub mod events {
     pub const REPLICA_RESTARTED_EMPTY: Event = event("replica.restarted_empty", Error);
     pub const REPLICA_REJOIN: Event = event("replica.rejoin", Warn);
     pub const REPLICA_CHANGE_FAILED: Event = event("replica.change_failed", Warn);
+    pub const REPLICA_ENTRY_REFUSED: Event = event("replica.entry_refused", Error);
     pub const REPLICA_REBUILT: Event = event("replica.rebuilt", Warn);
     pub const REPLICA_MEMORY_RESET: Event = event("replica.memory_reset", Warn);
     pub const REPLICA_RECOMPUTED: Event = event("replica.recomputed", Warn);
     pub const REPLICA_DIVERGED: Event = event("replica.diverged", Warn);
     pub const JOURNAL_REPLAYED: Event = event("replica.journal_replayed", Info);
     pub const REPLICA_RESTAMPED: Event = event("replica.restamped", Warn);
-    pub const REPLICA_RESTART_TURN: Event = event("replica.restart_turn", Debug);
     pub const REPLICA_NOT_LEADING: Event = event("replica.not_leading", Info);
     pub const REPLICA_BUILD_RESTAMPED: Event = event("replica.build_restamped", Warn);
     pub const REPLICA_START_MOVED: Event = event("replica.start_moved", Warn);
@@ -187,13 +185,13 @@ pub mod events {
         REPLICA_RESTARTED_EMPTY,
         REPLICA_REJOIN,
         REPLICA_CHANGE_FAILED,
+        REPLICA_ENTRY_REFUSED,
         REPLICA_REBUILT,
         REPLICA_MEMORY_RESET,
         REPLICA_RECOMPUTED,
         REPLICA_DIVERGED,
         JOURNAL_REPLAYED,
         REPLICA_RESTAMPED,
-        REPLICA_RESTART_TURN,
         REPLICA_NOT_LEADING,
         REPLICA_BUILD_RESTAMPED,
         REPLICA_START_MOVED,
@@ -248,7 +246,7 @@ pub struct Record {
 
 /// Writes records as JSON lines.
 pub struct Logger {
-    context: Map<String, Value>,
+    context: OnceLock<Map<String, Value>>,
     out: Mutex<Box<dyn Write + Send>>,
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
     suppressed: Arc<AtomicU64>,
@@ -259,7 +257,7 @@ pub struct Logger {
 impl Logger {
     pub fn new(out: Box<dyn Write + Send>) -> Logger {
         Logger {
-            context: Map::new(),
+            context: OnceLock::new(),
             out: Mutex::new(out),
             buckets: Mutex::new(HashMap::new()),
             suppressed: Arc::default(),
@@ -386,7 +384,7 @@ impl Logger {
         r.insert("event".into(), id.into());
         r.insert("msg".into(), msg.into());
         r.insert("kind".into(), kind.into());
-        r.extend(self.context.clone());
+        r.extend(self.context.get().cloned().unwrap_or_default());
         if let Value::Object(fields) = fields {
             for (k, v) in fields {
                 r.entry(k).or_insert(v);
@@ -406,16 +404,11 @@ pub fn logger() -> &'static Logger {
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 /// Sets the fields every later record carries, such as the function and
-/// the replica slot. Returns false if the logger is already initialized,
-/// even when no record has been written.
+/// the replica slot. Returns false, changing nothing, once they are set.
 pub fn context(fields: &[(&str, &str)]) -> bool {
-    let mut l = Logger::new(Box::new(std::io::stdout()));
-    l.context = fields
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
-        .collect();
-    LOGGER.set(l).is_ok()
+    let set = fields.iter().filter(|(_, v)| !v.is_empty());
+    let set = set.map(|(k, v)| ((*k).to_owned(), Value::from(*v)));
+    logger().context.set(set.collect()).is_ok()
 }
 
 /// Writes `event` with `msg` and `fields`, a JSON object or null, through
@@ -428,6 +421,17 @@ pub fn log(event: Event, msg: &str, fields: Value) {
 /// record, which `held` keeps.
 pub fn log_counted(event: Event, msg: &str, fields: Value, held: &AtomicU64) {
     logger().log_counted(event, msg, fields, held);
+}
+
+/// Leaves `message` where Kubernetes reads a container's termination
+/// message. Outside Kubernetes the file does not exist and none is made;
+/// the log has the message.
+pub fn terminated(message: &str) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open("/dev/termination-log");
+    let _ = file.and_then(|mut f| f.write_all(message.as_bytes()));
 }
 
 /// Writes an audit record through the process's logger.
@@ -491,8 +495,9 @@ mod tests {
     #[test]
     fn a_record_is_one_json_line_with_its_event_and_context() {
         let lines = Lines::default();
-        let mut l = Logger::new(Box::new(lines.clone()));
-        l.context.insert("replica".into(), "1".into());
+        let l = Logger::new(Box::new(lines.clone()));
+        let context = Map::from_iter([("replica".to_owned(), "1".into())]);
+        l.context.set(context).unwrap();
         l.log(
             events::INPUT_MARGIN,
             "input a: margin 12000 us",
@@ -506,6 +511,16 @@ mod tests {
         assert_eq!(r["replica"], "1");
         assert_eq!(r["margin_ns"], 12_000_000);
         assert!(r["ts"].as_str().unwrap().ends_with('Z'));
+    }
+
+    // A record written before the context is set does not lose it.
+    #[test]
+    fn a_context_set_after_a_record_is_kept() {
+        log(events::EXIT, "", Value::Null);
+        assert!(context(&[("pod", "p-0"), ("slot", "")]));
+        let held = Map::from_iter([("pod".to_owned(), "p-0".into())]);
+        assert_eq!(logger().context.get(), Some(&held));
+        assert!(!context(&[("pod", "p-1")]));
     }
 
     #[test]

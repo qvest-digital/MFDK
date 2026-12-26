@@ -145,6 +145,10 @@ runs golden mode. `mfdk_runtime_create` refuses a control domain, one
 declared `MFDK_EXEC_CONTROL`, which no runtime call runs. Each reason is
 logged as `c_abi.refused`.
 
+The codes `reduce` rejects a command with are a fixed set: the library
+keeps each distinct one for the life of the process, so a code never
+carries a value of the command.
+
 `process` reaches each port by the call for its kind; a port of another
 kind is `MFDK_ERR_PORT`.
 

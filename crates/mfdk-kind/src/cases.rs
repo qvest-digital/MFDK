@@ -489,12 +489,11 @@ fn installed_with(
 /// MFDK-CFG-005: a singleton configured to write 20 ms ahead of the
 /// clock, `timing.aheadMs` in the chart's values, turns ready and exports
 /// the write-ahead in force, 0.02 s. A function that offers no singleton,
-/// or whose domain declares no write-ahead of 20 ms, passes without an
-/// install.
+/// or whose domain declares no write-ahead of 20 ms, is skipped.
 pub fn cfg_005(run: &Run) -> Outcome {
     let expected = "a singleton with timing.aheadMs 20: the release ready, mfdk_output_write_ahead_seconds 0.02";
     if !writes_ahead(run.descriptor) {
-        return Outcome::pass(CFG_005, expected);
+        return Outcome::skip(CFG_005, expected);
     }
     let ahead = |v: &mut Value| v["timing"] = json!({"aheadMs": 20});
     let chart = (Mode::Singleton, run.chart);
@@ -620,7 +619,7 @@ const REGISTRY: &str = include_str!("../nmos-registry").trim_ascii();
 /// registry never having answered that it lacks the Node, the Node names
 /// the address of another engine pod that ran before the deletion and
 /// still runs, and the Node API answers there. A function with IS-04 off
-/// or no replicated mode passes without an install.
+/// or no replicated mode is skipped.
 pub fn nms_001(run: &Run) -> Outcome {
     const POLL: Duration = Duration::from_secs(2);
     let expected = "one Node at a registry in the cluster naming an engine pod whose Node API answers, kept through that pod's deletion and moved to a surviving engine";
@@ -628,7 +627,7 @@ pub fn nms_001(run: &Run) -> Outcome {
         .into_iter()
         .find(|m| *m != Mode::Singleton);
     let Some(mode) = replicated.filter(|_| run.descriptor["nmos"]["is04"] == true) else {
-        return Outcome::pass(NMS_001, expected);
+        return Outcome::skip(NMS_001, expected);
     };
     let at = format!(
         "http://nmos-registry.{}-{}:8010",
@@ -780,7 +779,7 @@ pub fn nms_001(run: &Run) -> Outcome {
 /// instant and withholds its writes, each with the same sender and flow
 /// ids. The pod is deleted again and its replacement turns Ready with the
 /// sender off. Switched on again, the release is ready. A function without an
-/// IS-05 sender or a replicated mode passes without an install.
+/// IS-05 sender or a replicated mode is skipped.
 pub fn nms_002(run: &Run) -> Outcome {
     // Past the replacement of a pod: its start, join and readiness.
     const AHEAD: Duration = Duration::from_secs(180);
@@ -789,7 +788,7 @@ pub fn nms_002(run: &Run) -> Outcome {
         .into_iter()
         .find(|m| *m != Mode::Singleton);
     let Some(mode) = mode.filter(|_| connects(run.descriptor)) else {
-        return Outcome::pass(NMS_002, expected);
+        return Outcome::skip(NMS_002, expected);
     };
     installed(run, NMS_002, expected, mode, run.chart, |rel| {
         let ns = &rel.namespace;

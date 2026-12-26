@@ -21,6 +21,7 @@
 //! ```
 
 use crate::declare::Command;
+use crate::describe::Mode;
 use crate::descriptor::sha256;
 use crate::family::Families;
 use crate::jcs;
@@ -279,11 +280,11 @@ pub fn compatibility_key(
     })))
 }
 
-/// The mode a booking runs in, by its descriptor name: the booking's mode
+/// The mode a booking runs in: the booking's mode
 /// keys `redundancy` resolved against the profile of `descriptor`'s
 /// component. An omitted key takes the default mode's value, and
 /// `witness` is ignored when `enabled` is false.
-pub fn mode(descriptor: &Value, redundancy: &Value) -> &'static str {
+pub fn mode(descriptor: &Value, redundancy: &Value) -> Mode {
     let profile = &descriptor["components"][0]["profile"];
     let offers = |m: &str| {
         profile["values"]
@@ -300,11 +301,11 @@ pub fn mode(descriptor: &Value, redundancy: &Value) -> &'static str {
     let witness = profile["witness"] == true;
     let enabled = !offers("singleton") || key("enabled", default != "singleton");
     match (enabled, offers("lockstep"), witness) {
-        (false, _, _) | (true, false, false) => "singleton",
-        (true, true, false) => "lockstep",
-        (true, false, true) => "2w",
-        (true, true, true) if key("witness", default == "2w") => "2w",
-        (true, true, true) => "lockstep",
+        (false, _, _) | (true, false, false) => Mode::Singleton,
+        (true, true, false) => Mode::Lockstep,
+        (true, false, true) => Mode::TwoPlusWitness,
+        (true, true, true) if key("witness", default == "2w") => Mode::TwoPlusWitness,
+        (true, true, true) => Mode::Lockstep,
     }
 }
 
@@ -352,7 +353,7 @@ pub fn config_hash(
     };
     let mut hashed = json!({
         "breaking": of_class(descriptor, config, "breaking"),
-        "mode": mode(descriptor, redundancy),
+        "mode": mode(descriptor, redundancy).name(),
         "inputs": families.inputs,
         "outputs": families.outputs,
         "ports": {"inputs": names("inputs"), "outputs": names("outputs")},
@@ -824,23 +825,24 @@ mod tests {
             (json!({"enabled": false, "witness": true}), "singleton"),
             (json!({"witness": true}), "2w"),
         ] {
-            assert_eq!(mode(&all, &keys), expected, "{keys}");
+            assert_eq!(mode(&all, &keys).name(), expected, "{keys}");
         }
         let pair = profile(&["lockstep"], true, "2w");
-        assert_eq!(mode(&pair, &json!({})), "2w");
-        assert_eq!(mode(&pair, &json!({"enabled": false})), "2w");
-        assert_eq!(mode(&pair, &json!({"witness": false})), "lockstep");
+        assert_eq!(mode(&pair, &json!({})).name(), "2w");
+        assert_eq!(mode(&pair, &json!({"enabled": false})).name(), "2w");
+        assert_eq!(mode(&pair, &json!({"witness": false})).name(), "lockstep");
         let witnessed = profile(&["singleton"], true, "singleton");
-        assert_eq!(mode(&witnessed, &json!({"enabled": true})), "2w");
+        assert_eq!(mode(&witnessed, &json!({"enabled": true})).name(), "2w");
         assert_eq!(
-            mode(&profile(&["lockstep"], false, "lockstep"), &json!({})),
+            mode(&profile(&["lockstep"], false, "lockstep"), &json!({})).name(),
             "lockstep"
         );
         assert_eq!(
             mode(
                 &profile(&["singleton"], false, "singleton"),
                 &json!({"enabled": true})
-            ),
+            )
+            .name(),
             "singleton"
         );
     }

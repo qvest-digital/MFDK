@@ -78,16 +78,17 @@ was recorded at, an instant as a command's activation time is written:
 | `state` | the component's state with every field, defaulted ones too, but those declared `view = skip`; null before the first tick |
 | `config` | the instance's values of its key- and breaking-class parameters |
 | `io.inputs` | per input port, `live` or `lost` by the set's liveness observations, and the fill it declares or null |
-| `io.outputs` | per output port, `enabled`; no control disables an output |
+| `io.outputs` | per output port, `enabled`: false while an [IS-05 activation](../concepts/nmos.md#connection-api) has the sender disabled or without a flow |
 
 Every replica that reduced the same ticks holds the same view. The view
 at a tick boundary holds what applies from the tick that starts there:
 each command whose apply point is that boundary or earlier, and each
-input's liveness from its change at or before it.
+input's liveness and each sender's activation from its change at or
+before it.
 
 The cursor moves when a command changes the state, a fault Void
-applies or an input's liveness changes, to that apply point or that
-change, on every replica alike; a later boundary with none of them
+applies, an input's liveness changes or a sender is activated, to that
+apply point or that change, on every replica alike; a later boundary with none of them
 keeps it, and a snapshot of the log carries it, so a replica that
 joins names the view as the others do.
 A command that changes only fields declared `view = skip` moves it too,
@@ -258,6 +259,8 @@ button.onclick = async () => {
 - The worker detaches a silent socket after 750 ms without a pong and
   gives a new connection six seconds to sync. It checks the session on initial sync, at
   renewal, on close 4003 or after three abnormal closes without sync.
+  A second 4003 without a sync between ends the retries with an `error`
+  event of that code: the user is signed in without the `viewer` role.
   A 401 or redirect takes the page to sign-in. Call `client.close()`
   to stop the worker and settle outstanding calls as unknown.
 
@@ -711,7 +714,8 @@ request refused 401 or 403 is an `auth.refused` record instead, under
 the event rate limit: its `method`, `target` and `status`, and the
 principal's `issuer`, `subject` and `roles` when it has one. A `POST`
 refused for its body, its schema or the in-flight limit leaves
-neither.
+neither. A `command` or `cancel` on the view stream leaves the records
+its `POST` would.
 
 A connection PATCH through the
 [Connection API](../concepts/nmos.md#connection-api) leaves an `audit`

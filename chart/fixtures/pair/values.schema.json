@@ -488,7 +488,12 @@
         },
         "defaultRole": {
           "description": "The role of a token without one.",
-          "type": "string"
+          "enum": [
+            "none",
+            "viewer",
+            "operator",
+            "admin"
+          ]
         },
         "issuer": {
           "description": "The issuer.",

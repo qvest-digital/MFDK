@@ -1,5 +1,9 @@
 //! The container's CPU throttling and pressure, and its memory limit, from its cgroup v2 files.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::metrics::Gauge;
+
 /// Where the container's cgroup is mounted.
 pub const ROOT: &str = "/sys/fs/cgroup";
 
@@ -24,8 +28,19 @@ pub fn memory_max(root: &str) -> Option<u64> {
     max.trim().parse().ok()
 }
 
-/// Reads both from the cgroup at `root`.
-pub fn read(root: &str) -> (Option<u64>, Option<f64>) {
+/// Raises `throttled` to the time throttled, in us, and sets `pressure`,
+/// each as far as the cgroup at `root` says it.
+pub fn sample(root: &str, throttled: &AtomicU64, pressure: &Gauge) {
+    let (time, some) = read(root);
+    if let Some(t) = time {
+        throttled.fetch_max(t, Ordering::Relaxed);
+    }
+    if let Some(p) = some {
+        pressure.set(p);
+    }
+}
+
+fn read(root: &str) -> (Option<u64>, Option<f64>) {
     let file = |name: &str| std::fs::read_to_string(format!("{root}/{name}")).ok();
     (
         file("cpu.stat").as_deref().and_then(throttled_usec),

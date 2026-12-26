@@ -506,7 +506,7 @@ impl Store {
     /// stranded one is: started again on it, the replica would have its
     /// first append refused before any purge could run, so it comes back
     /// as a fresh incarnation with room to append.
-    pub fn stopped(&self) -> Result<(), Error> {
+    pub fn take_stopped(&self) -> Result<(), Error> {
         let Some(code) = self.exit_code() else {
             return Ok(());
         };

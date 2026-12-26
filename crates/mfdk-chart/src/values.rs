@@ -665,7 +665,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "scopes": {"type": "string"},
             "roleClaim": {"type": "string"},
             "roleMap": string_map,
-            "defaultRole": {"type": "string"},
+            "defaultRole": {"enum": ["none", "viewer", "operator", "admin"]},
             "allowedClients": names,
             "aggregatorAudience": {"type": "string"},
             "audience": {"type": "string"},
@@ -799,7 +799,7 @@ fn describe_properties(
     let parked = "0 parks the instance, 1 runs it";
     let text = if modes == [Mode::Lockstep] {
         format!(
-            "0 parks the instance, mfdk.component.replicas ({}) runs that many\nengines, and 1 runs one engine of them.",
+            "0 parks the instance; 1, or the count mfdk.component.replicas ({})\nholds, runs that many engines.",
             counted(counts)
         )
     } else {

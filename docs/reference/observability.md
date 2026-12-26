@@ -49,10 +49,11 @@ field it does not know. An engine's page carries its build, in a set
 with the config hash it joins under, `build.configHash`, its RT set-up,
 clock, outputs, inputs and, in a set, its replica state, with its newest
 configuration as `/replicas` carries it, `membership`, and while the
-first read waits for an input's flow, a followed input holds its lane
-unbuilt or the lane builds the start hold, `startHold`, its reason
-`inputs_pending`, `lane_building` or, for an engine whose build failed
-after the lane started on the others,
+first read waits for an input's flow, the log gives no timing 10 s into
+the start, a followed input holds its lane unbuilt or the lane builds the
+start hold, `startHold`, its reason `inputs_pending`, `voters_pending`
+with the voters `heard` and the number `needed`, `lane_building` or, for
+an engine whose build failed after the lane started on the others,
 `opening`. For an engine that only the [guard
 check](../concepts/runtime.md#compute-and-guard-checks) keeps from
 ready it adds `readyHold` with the `check`, `requiredNs` and `limitNs`. Each entry in `inputs` gives `name`, `floorSource` and `state`
@@ -250,7 +251,7 @@ Each record is one JSON object on a line of stdout:
 | field | value |
 |---|---|
 | `ts` | RFC 3339 in UTC with nanoseconds |
-| `level` | `debug`, `info`, `warn` or `error` |
+| `level` | `info`, `warn` or `error` |
 | `event` | the event's id |
 | `msg` | one line for a reader |
 | `kind` | `event` |
@@ -305,18 +306,18 @@ runtime leaves it as the environment gives it.
 | `replica.marker_unread` | warn | an engine other than an initialising slot 0 could not read the bootstrap marker at its start, or a `Restart` it leads, or slot 0's first timing entry, did not form because the marker gives no starting timing or its create failed, with the reason; the marker is read again 2 s after each read, which ends at the 10 s request timeout where the API does not answer, so up to 12 s apart |
 | `replica.rejoin` | warn | the replica exits 75 to rejoin. The restart record counts `cause` under `fresh` (rule 5), `leave` (rule 6), `form` (rule 4) or `diverged` (a resync). Slot 0 at first start keeps its store and counts `group` (group epoch), `vote` (ballot) or `marker` (another start created the marker). The next start exports the counts as `mfdk_replica_rejoins_total{cause}` |
 | `replica.change_failed` | warn | a change of the log's configuration failed: `step` is `add_learner`, `change_membership` or `initialize`, with the reason in the message. A leader asks again every 100 ms, so the same reason of a step is logged once until the step succeeds |
+| `replica.entry_refused` | error | an entry larger than the log takes was not written; `bytes` and `max` |
 | `replica.rebuilt` | warn | a diverged replica with no engine committing beside it took its own state as the set's: withdrawn from tick 0 and a naming candidate again. A replica whose command timeline a decision contradicted is not rebuilt before it recomputed it (`replica.recomputed`) |
 | `replica.memory_reset` | warn | every engine this class-3 replica hears missed an input read or returned `Suspect`, or [none had a state for 1 s](../concepts/commit-and-withhold.md#no-engine-with-a-memory), so it runs from the initial signal state from `tick` on and withholds until then. The output pauses for about the margin M, the compute time and `w + 2g`: 60 ms at 50 ticks a second and about 45 ms at 1 ms ticks in the simulator. Where no engine had a state the output was silent for that second before it too: 1.1 to 1.6 s in the median there. Limiters, delays and held pictures start empty; commands keep their effect. At most once in 60 s per replica: with reads still missed in between, it goes on with the state it has, which holds what those reads gave ([a reset of the memory](../concepts/commit-and-withhold.md#a-reset-of-the-memory)) |
 | `replica.recomputed` | warn | a decision contradicted what the replica had applied while no donor commits, and it computed its commands again from the snapshot, up to log index `snapshot`, and the log its store holds. `recomputed` false: that snapshot was taken past the apply point of a command decided after it, so the replica stays diverged until it takes a peer's state ([replication](../concepts/replication.md#restart-empty)) |
 | `replica.diverged` | warn | a replica diverged and withholds every tick from `tick` on until a resync or a rebuild in place, logged at that first tick; `unit` and `log_index` name the committed verdict that diverged it, null for another cause |
 | `replica.journal_replayed` | info | a singleton started on its journal; `entries` replayed above the snapshot, `snapshot` the index the snapshot covers or null |
 | `replica.restamped` | warn | a leader stamps a `Restart` no voter held by its start tick again; `restamps` counts them, `lead_ns` is the lead it stamps with |
-| `replica.restart_turn` | debug | a turn of the restart rules whose reading or decision differs from the last one logged: the replica's group, leading, emptiness, vote and act, and each slot's report as read, each ballot with its proposer's slot |
 | `replica.not_leading` | info | a replica answered the `commands` commands handed to it as leader `not_applied`; `cause` is the first that holds: `not_leader`, `no_quorum` (no quorum acknowledges it, or it hands over its lead), `no_timing` (its log holds no timing entry) or `no_entry_of_term` (no entry of its own term committed) |
 | `replica.build_restamped` | warn | the leader restamped the building flow, learned late by every engine; `input`, `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.start_moved` | warn | the replica diverges if the record is voided, changes definitions, moves after the lane starts or leaves too little build lead. A tick below the takeover limit also causes divergence even with enough lead. `at` is the original apply point and `moved_to` the revised one, absent on void. |
 | `replica.restarted_empty` | error | this replica formed a group in place by restart empty; `epoch` and `cause` |
-| `replica.start_held` | warn | the start or the readiness is held, by `reason`: `ring_short`, an output's ring bound is below the write-ahead, so nothing is written; `start_bound`, the engine fails the [guard check](../concepts/runtime.md#compute-and-guard-checks) and commits on unready, `check`, `required_ns` and `limit_ns` |
+| `replica.start_held` | warn | the start or the readiness is held, by `reason`: `ring_short`, an output's ring bound is below the write-ahead, so nothing is written; `voters_pending`, the set's log gave no timing 10 s into the start, `heard` the slots of the voters it hears, itself included, and `needed` a majority, again each minute; `start_bound`, the engine fails the [guard check](../concepts/runtime.md#compute-and-guard-checks) and commits on unready, `check`, `required_ns` and `limit_ns` |
 | `replica.no_majority_hash` | error | a unit without a strict majority hash |
 | `replica.shadow_unrecorded` | warn | units withheld in shadow not recorded, the ring to the decider full; `units` |
 | `fault.record`, `fault.record_not_cleared` | warn | the fault record at start; a record not cleared |
@@ -341,7 +342,7 @@ runtime leaves it as the environment gives it.
 | `auth.issuer_recovered` | info | the issuer's keys are fetched again after either |
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
 | `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
-| `auth.refused` | info | a command request without a valid identity; `method` and `target` |
+| `auth.refused` | info | a command request refused for its identity or role; `method`, `target` and `status` |
 | `nmos.domain_unread` | warn | the MXL domain's `domain_def.json` gives no id, which the Connection API names: the process is not ready until it does |
 | `nmos.unregistered` | warn | Discovery found no compatible registry and retries while the Node API runs, or `MFDK_NMOS_INSTANCE` is missing and the Node API is off |
 | `nmos.registered` | info | the registrar registered resources anew; `registry` |
@@ -397,7 +398,7 @@ namespace has no recorded offset.
 |---|---|---|
 | `MfdkDown` | critical | a scrape target of the release is down for 2 min |
 | `MfdkNotReady` | warning | a pod of the release is not Ready for 5 min; reads kube-state-metrics |
-| `MfdkForeignWriter` | critical | a container of the release last exited 73, a second writer of its member flow, kept for 15 min; reads kube-state-metrics |
+| `MfdkForeignWriter` | critical | a container of the release last exited 73, a second writer of its member flow, and restarted in the last 15 min; reads kube-state-metrics |
 | `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
 | `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
 | `MfdkReplicaWithholdsAlone` | warning | a replica withheld or fenced an output for 1 min, its clock verified, while a producing replica of the release commits it; names the pod. Silent while a StatefulSet of the release rolls, since a roll to another compatibility key makes the old key's replicas withhold; the roll is read from kube-state-metrics |

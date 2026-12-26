@@ -87,7 +87,7 @@ descriptor's parameters.
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
 | `config` | the parameters' defaults | the function's parameters |
-| `replicaCount` | `1` | 0 parks the instance, 1 runs it; a lockstep-only profile also takes N |
+| `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; a lockstep-only profile also takes N, which runs the same |
 | `image` | `options.image` | the engine image |
 | `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity` | empty | engine placement |
 | `runtimeClassName` | `""` | the engines' RuntimeClass; never the witness's |
@@ -101,6 +101,7 @@ descriptor's parameters.
 | `startup.maxSeconds` | `60` | how long the startup probe waits |
 | `identity.uid`, `identity.gid` | `65532` | the pods' user and group |
 | `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source; with NMOS an `emptyDir` gets a `domain_def.json` with an id from the release's name and namespace, and any other source holds its own |
+| `mxl.memoryFsTypes` | `[]` | further file system types, as decimal `statfs` numbers, taken as memory for the MXL domain ([runtime](../concepts/runtime.md)) |
 | `ingress.httproute.enabled`, `ingress.httproute.parentRefs` | `false`, `[]` | an HTTPRoute to the api port |
 | `ingress.hostname`, `ingress.hostnameSuffix`, `ingress.clusterDomain` | `""` | the route host |
 | `networkPolicy.enabled`, `apiFrom`, `opsFrom`, `nmosFrom` | `false`, `[]` | a NetworkPolicy and the namespaces each port admits; `nmosFrom` only with NMOS, whose Connection API takes no credentials: without it whoever reaches the port can switch outputs and inputs |
@@ -176,7 +177,7 @@ flowchart TB
 
 | | 1 | n | 2w |
 |---|---|---|---|
-| engine `spec.replicas` | 1 | `mfdk.component.replicas`, or `replicaCount` for a lockstep-only profile | 2 |
+| engine `spec.replicas` | 1 | `mfdk.component.replicas` | 2 |
 | `podManagementPolicy` | OrderedReady | Parallel | Parallel |
 | `maxUnavailable`, `minReadySeconds` | -, 0 | 1, 10 | 1, 10 |
 | engine `ready-min` | 1 | floor(N/2) + 1 | 1 |
@@ -302,6 +303,7 @@ The engine's environment:
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL`, `MFDK_NMOS_INSTANCE`, `MFDK_NMOS_CONTROL` | with IS-04 on; the label is `<release> <namespace>`, the instance `<release>`, the control `http://<release>.<namespace>:8080/api/v1` ([NMOS IS-04](../concepts/nmos.md#configuration)) |
+| `MFDK_MEMORY_FS` | `mxl.memoryFsTypes`, comma separated, where it is set |
 | `MFDK_STORE` | `/var/lib/mfdk/store` at 1, the singleton's journal directory |
 | `MFDK_SECRETS` | `/etc/mfdk/secrets`, with a declared secret; each secret's Secret is mounted at `/etc/mfdk/secrets/<secret>` |
 
@@ -533,8 +535,13 @@ beside it is read by every engine within 10 s, and the greatest name
 seals, its digit runs compared as numbers so `k10` follows `k9`. With
 `token`, or `oidc` and `auth.token`, it keeps `<set>-api`,
 whose `token` it generates once and whose optional `previous` is taken
-beside it. Neither is removed
-on uninstall.
+beside it; the engines read both only when they start, so a changed
+token needs a restart of the pods. Neither is removed on uninstall.
+
+Install with Helm against the cluster. A render without one, as
+`helm template` makes, cannot read back the Secrets the chart generated:
+each has a new peer CA, API token and session key, and applying it
+replaces the ones the running engines use.
 
 ## Versions and tests
 

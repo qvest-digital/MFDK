@@ -6,7 +6,7 @@
 //! | 1 | unexpected |
 //! | 70 | an invariant broken, such as a second writer of a flow in the process |
 //! | 73 | `foreign_writer`: another process writes the replica's own member flow |
-//! | 75 | a dependency unreachable at start: the MXL domain |
+//! | 75 | to start again: the MXL domain or an extension's dependency was unreachable at start, or the replica rejoins its set |
 //! | 78 | configuration refused: the restart loop is the intended signal |
 //!
 //! The message goes out as the `exit` log event and to the container's
@@ -15,11 +15,8 @@
 
 use std::process::ExitCode;
 
-use mfdk_obs::log::{events, log};
+use mfdk_obs::log::{events, log, terminated};
 use serde_json::json;
-
-/// Where Kubernetes reads a container's termination message.
-pub const TERMINATION_LOG: &str = "/dev/termination-log";
 
 pub const CLEAN: u8 = 0;
 pub const ERROR: u8 = 1;
@@ -69,12 +66,7 @@ impl Exit {
                 &format!("exit {}: {}", self.code, self.message),
                 json!({"code": self.code, "reason": self.message}),
             );
-            // Outside Kubernetes the file does not exist; the log has it.
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(TERMINATION_LOG)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, self.message.as_bytes()));
+            terminated(&self.message);
         }
         ExitCode::from(self.code)
     }

@@ -254,7 +254,6 @@ pub struct Run {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode<'a> {
     /// Keep each tick's outcome and output bytes.
-    #[cfg_attr(not(feature = "harness"), allow(dead_code))]
     Keep,
     /// Digests, hashes and outcomes only.
     Hash,
@@ -494,7 +493,10 @@ where
 {
     /// One tick: the commands `due`, `derive` when one applied or
     /// `rederive` asks for it, and `process`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one tick's inputs, each from its own owner"
+    )]
     fn tick(
         &mut self,
         scenario: &Scenario<F>,
@@ -526,7 +528,7 @@ where
         }
         if changed || rederive {
             // A new allocation, so a perturbed tick's parameters lie elsewhere.
-            #[allow(clippy::replace_box)]
+            #[expect(clippy::replace_box, reason = "the parameters are to lie elsewhere")]
             {
                 self.params = Box::new(F::run_derive(&self.state, &scenario.config));
             }

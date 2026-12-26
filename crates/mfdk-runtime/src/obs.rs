@@ -257,6 +257,9 @@ pub enum Hold {
     /// Followed inputs hold the lane unbuilt: each one's name and why it
     /// is pending.
     InputsPending(Vec<Value>),
+    /// The log gives no timing yet: the slots of the voters heard, its own
+    /// included, and how many a majority needs.
+    VotersPending { heard: Vec<String>, needed: usize },
     /// The building entry committed and the lane has not started, with
     /// the error of a build the MXL domain refused, if one was.
     LaneBuilding(Option<String>),
@@ -270,6 +273,7 @@ impl Hold {
     fn reason(&self) -> &'static str {
         match self {
             Hold::InputsPending(_) => "inputs_pending",
+            Hold::VotersPending { .. } => "voters_pending",
             Hold::LaneBuilding(_) => "lane_building",
             Hold::Opening(_) => "opening",
         }
@@ -753,6 +757,9 @@ impl Obs {
             Some(Hold::InputsPending(inputs)) => {
                 json!({"reason": "inputs_pending", "inputs": inputs})
             }
+            Some(Hold::VotersPending { heard, needed }) => {
+                json!({"reason": "voters_pending", "heard": heard, "needed": needed})
+            }
             Some(Hold::LaneBuilding(None)) => json!({"reason": "lane_building"}),
             Some(Hold::LaneBuilding(Some(error))) => {
                 json!({"reason": "lane_building", "error": error})
@@ -1003,13 +1010,7 @@ impl Obs {
         let mut read = self.read_cgroup.lock().unwrap_or_else(|e| e.into_inner());
         if read.is_none_or(|at| at.elapsed() >= CGROUP_EVERY) {
             *read = Some(Instant::now());
-            let (throttled, pressure) = cgroup::read(&self.cgroup);
-            if let Some(t) = throttled {
-                self.throttled.fetch_max(t, Ordering::Relaxed);
-            }
-            if let Some(p) = pressure {
-                self.pressure.set(p);
-            }
+            cgroup::sample(&self.cgroup, &self.throttled, &self.pressure);
         }
         drop(read);
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
@@ -2742,6 +2743,14 @@ pub(crate) mod tests {
                 metrics.contains("mfdk_replica_start_held{reason=\"lane_building\"} 0"),
                 "{metrics}"
             );
+            o.hold_start(Some(Hold::VotersPending {
+                heard: vec!["0".into()],
+                needed: 2,
+            }));
+            o.publish_status(false, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            assert!(schema.is_valid(&status), "{profile}: {status:#}");
             o.hold_start(None);
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();

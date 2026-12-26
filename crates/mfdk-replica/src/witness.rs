@@ -408,7 +408,7 @@ impl Witness {
     /// stranded log, for which it empties its store first. Once joined, it
     /// is no longer refused as a joiner.
     pub async fn turn(&mut self, now: u64) -> Result<bool, Error> {
-        self.store.stopped()?;
+        self.store.take_stopped()?;
         self.rejoin.period(&self.raft, &self.exchange).await?;
         while let Ok(refusal) = self.refusals.try_recv() {
             if let Some(e) = refusal.exit() {
@@ -453,7 +453,7 @@ impl Witness {
                 own.then(|| clocks.turn(c, &out, now))
             });
             for entry in verdicts.into_iter().flatten() {
-                if let Ok(bytes) = entry.encode() {
+                if let Some(bytes) = entry.encoded() {
                     let write = self.raft.client_write(bytes);
                     let _ = tokio::time::timeout(TURN, write).await;
                 }
@@ -619,7 +619,7 @@ mod tests {
             i += 1;
         }
         assert!(store.is_full());
-        let err = store.stopped().unwrap_err();
+        let err = store.take_stopped().unwrap_err();
         assert_eq!(err.exit_code(), 70);
         assert!(store.is_empty() && store.group_epoch().is_none());
         let record = store.record().unwrap();
@@ -634,7 +634,7 @@ mod tests {
         store.identity(|| id(7)).unwrap();
         store.keep(vec![entry(1)]).unwrap();
         store.refuse();
-        assert_eq!(store.stopped().unwrap_err().exit_code(), 78);
+        assert_eq!(store.take_stopped().unwrap_err().exit_code(), 78);
         assert!(!store.is_empty());
         assert_eq!(store.identity(|| id(8)).unwrap(), id(7));
     }
