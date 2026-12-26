@@ -353,6 +353,7 @@ lookup the live sets ----> no running set, values that park it,
 Job --mfdk-gate --rolling=<sets> --engines=<ops addresses>
     [--witness=<ops address>] --voters=<live voter count>
     --min-ready=<engines' minReadySeconds>
+    --wire=<min>-<max> --snapshot=<format>, those of the new version
       |
       +-- exit 0: Helm applies the upgrade
       +-- exit 1 after 120 s, or 78: the upgrade fails, the Job stays
@@ -369,6 +370,12 @@ through the peer Service and refuses while
 
 - two answering voters other than a rolling one do not hear each other
   directly;
+- an engine is up, and the new version has no
+  [wire version](../concepts/replication.md#hello) in common with the running
+  one, so its pods could not join, or reads another
+  [snapshot format](../concepts/joins.md#what-a-snapshot-carries), so they can
+  no longer read the set's state once it wrote a snapshot. Such a version takes
+  a new installation;
 - a voter's configuration names fewer voters than the live count;
 - taking a rolling voter that is up leaves no majority of the voters up;
 - the rolling engines that are up but not yet available leave no
@@ -376,6 +383,12 @@ through the peer Service and refuses while
   when it rolls too;
 - the engines roll, none of them is up, and one has given no answer for
   less than 60 s.
+
+No gate runs with `mfdk.rollGate.skipOnce`, on `helm rollback`, or where the
+chart is rendered without access to the cluster. A version the gate refuses for
+its wire version or snapshot format then replaces pods, and with a witness the
+output can end
+[after 11 minutes](../concepts/departures.md#the-gate).
 
 The voters are as many as their addresses, or as an answering voter's
 configuration names where that is more. An engine is up when it answers

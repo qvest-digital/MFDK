@@ -13,6 +13,8 @@
 //! --witness=<host:port>      the witness's ops address, at 2 + W
 //! --voters=<n>               the live voter count, empty without a live set
 //! --min-ready=<s>            the engines' minReadySeconds, 0 without it
+//! --wire=<min>-<max>         the wire versions the new pods speak
+//! --snapshot=<n>             the snapshot format the new pods read
 //! ```
 
 use std::io::{Read, Write};
@@ -30,8 +32,16 @@ pub const T_HOOK: Duration = Duration::from_secs(120);
 /// How often it polls.
 pub const POLL: Duration = Duration::from_secs(2);
 
+/// What a build shares with its peers: the wire versions it speaks, from the
+/// first to the second, and the snapshot format it reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Formats {
+    pub wire: (u16, u16),
+    pub snapshot: u16,
+}
+
 /// The gate's arguments.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Args {
     pub engines_roll: bool,
     pub witness_roll: bool,
@@ -39,6 +49,8 @@ pub struct Args {
     pub witness: Option<String>,
     pub voters: Option<usize>,
     pub min_ready: Duration,
+    pub wire: Option<(u16, u16)>,
+    pub snapshot: Option<u16>,
 }
 
 impl Args {
@@ -71,6 +83,14 @@ impl Args {
                 "min-ready" => {
                     let s = value.parse().map_err(|_| format!("--min-ready={value}"))?;
                     a.min_ready = Duration::from_secs(s);
+                }
+                "wire" => {
+                    let range = value.split_once('-');
+                    let range = range.and_then(|(l, h)| Some((l.parse().ok()?, h.parse().ok()?)));
+                    a.wire = Some(range.ok_or_else(|| format!("--wire={value}"))?);
+                }
+                "snapshot" => {
+                    a.snapshot = Some(value.parse().map_err(|_| format!("--snapshot={value}"))?);
                 }
                 _ => {}
             }
@@ -237,6 +257,35 @@ pub fn settled(
     Ok(())
 }
 
+/// Whether the new pods can join the set whose image runs the gate, a build
+/// of `own`, and read its state: without a common wire version they exit 78,
+/// with another snapshot format once they are sent a snapshot. At 2 + W the
+/// new witness does too: an engine told to stop waits for it only so long, and
+/// the last engine alone writes nothing. With no engine up there is no set to
+/// join.
+pub fn joinable(a: &Args, engines: &[Option<Page>], own: Formats) -> Result<(), String> {
+    if engines.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    if let Some((min, max)) = a.wire
+        && (max < own.wire.0 || own.wire.1 < min)
+    {
+        return Err(format!(
+            "the new version speaks wire versions {min} to {max}, the running set {} to {}: \
+             it needs a new installation",
+            own.wire.0, own.wire.1
+        ));
+    }
+    match a.snapshot {
+        Some(new) if new != own.snapshot => Err(format!(
+            "the new version reads snapshot format {new}, the running set writes {}: \
+             it needs a new installation",
+            own.snapshot
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the engines may roll while none of them is up. One that gives
 /// no answer may be starting again in its pod, on a store that holds the
 /// state, which the roll would delete: it counts as down for good only
@@ -293,7 +342,13 @@ struct Since {
 
 /// One poll of every voter, `every` after the last; an engine silent for
 /// `gone` is down for good.
-fn poll(a: &Args, every: Duration, gone: Duration, since: &mut [Since]) -> Result<(), String> {
+fn poll(
+    a: &Args,
+    own: Formats,
+    every: Duration,
+    gone: Duration,
+    since: &mut [Since],
+) -> Result<(), String> {
     let answers = a
         .engines
         .iter()
@@ -319,6 +374,7 @@ fn poll(a: &Args, every: Duration, gone: Duration, since: &mut [Since]) -> Resul
             s.ready.is_some_and(|s| now - s >= a.min_ready + every)
         })
         .collect();
+    joinable(a, &engines, own)?;
     decide(a, &engines, witness.as_ref())?;
     stateless(a, &engines, &silent, &gone)?;
     settled(a, &engines, &available, witness.as_ref())
@@ -326,11 +382,11 @@ fn poll(a: &Args, every: Duration, gone: Duration, since: &mut [Since]) -> Resul
 
 /// Polls every `every` until the upgrade may roll or `limit` passed:
 /// `Ok` to roll, else the last reason it may not.
-pub fn wait(a: &Args, every: Duration, limit: Duration) -> Result<(), String> {
+pub fn wait(a: &Args, own: Formats, every: Duration, limit: Duration) -> Result<(), String> {
     let end = Instant::now() + limit;
     let mut since = vec![Since::default(); a.engines.len()];
     loop {
-        let why = match poll(a, every, limit / 2, &mut since) {
+        let why = match poll(a, own, every, limit / 2, &mut since) {
             Ok(()) => return Ok(()),
             Err(why) => why,
         };
@@ -341,11 +397,12 @@ pub fn wait(a: &Args, every: Duration, limit: Duration) -> Result<(), String> {
     }
 }
 
-/// Runs the gate on the tokens after [`GATE`] and returns its exit code.
-pub fn main<S: AsRef<str>>(tokens: &[S]) -> u8 {
+/// Runs the gate of a build of `own` on the tokens after [`GATE`] and
+/// returns its exit code.
+pub fn main<S: AsRef<str>>(tokens: &[S], own: Formats) -> u8 {
     let (code, why) = match Args::parse(tokens) {
         Err(e) => (78, e),
-        Ok(a) => match wait(&a, POLL, T_HOOK) {
+        Ok(a) => match wait(&a, own, POLL, T_HOOK) {
             Ok(()) => {
                 log::log(
                     events::GATE_PASSED,
@@ -366,6 +423,11 @@ pub fn main<S: AsRef<str>>(tokens: &[S]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OWN: Formats = Formats {
+        wire: (3, 4),
+        snapshot: 14,
+    };
 
     /// The page of voter `id` whose configuration is the voters `config`,
     /// hearing `hears` directly.
@@ -674,11 +736,37 @@ mod tests {
         .unwrap();
         assert_eq!(a.min_ready, Duration::from_secs(1));
         let ms = Duration::from_millis;
-        let err = wait(&a, ms(20), ms(500)).unwrap_err();
+        let err = wait(&a, OWN, ms(20), ms(500)).unwrap_err();
         assert!(err.contains("not yet ready for 1 s"), "{err}");
         let started = Instant::now();
-        assert_eq!(wait(&a, ms(20), ms(3000)), Ok(()));
+        assert_eq!(wait(&a, OWN, ms(20), ms(3000)), Ok(()));
         assert!(started.elapsed() >= ms(1020), "{:?}", started.elapsed());
+    }
+
+    // Pods that cannot join are refused while an engine is up, at N as at
+    // 2 + W, and a gate asked nothing refuses nothing. With no engine up the
+    // new pods form a set of their own.
+    #[test]
+    fn pods_that_could_not_join_the_set_replace_none_of_it() {
+        let up = [page('A', "AB", "B"), None];
+        let new = |tokens: &[&str]| Args::parse(tokens).unwrap();
+        for (tokens, passes) in [
+            (&["--wire=3-4", "--snapshot=14"][..], true),
+            (&["--wire=4-5", "--snapshot=14"], true),
+            (&["--wire=1-3"], true),
+            (&[], true),
+            (&["--wire=5-6", "--snapshot=14"], false),
+            (&["--wire=1-2", "--snapshot=14"], false),
+            (&["--wire=3-4", "--snapshot=15"], false),
+            (&["--wire=3-4", "--snapshot=13"], false),
+        ] {
+            let a = new(tokens);
+            assert_eq!(joinable(&a, &up, OWN).is_ok(), passes, "{tokens:?}");
+            assert_eq!(joinable(&a, &[None, None], OWN), Ok(()), "{tokens:?}");
+        }
+        for bad in ["--wire=3", "--wire=a-b", "--snapshot=x"] {
+            assert!(Args::parse(&[bad]).is_err(), "{bad}");
+        }
     }
 
     // Engines that all give no answer may be starting again in their pods,
@@ -709,12 +797,12 @@ mod tests {
             silent: Some(Instant::now()),
             ..Since::default()
         }];
-        assert_eq!(poll(&back, POLL, T_HOOK, &mut since), Ok(()));
+        assert_eq!(poll(&back, OWN, POLL, T_HOOK, &mut since), Ok(()));
         assert!(since[0].silent.is_none());
         let ms = Duration::from_millis;
         let down = Args::parse(&["--rolling=engines", "--engines=127.0.0.1:1,127.0.0.1:1"]);
         let started = Instant::now();
-        assert_eq!(wait(&down.unwrap(), ms(20), ms(1000)), Ok(()));
+        assert_eq!(wait(&down.unwrap(), OWN, ms(20), ms(1000)), Ok(()));
         assert!(started.elapsed() >= ms(500), "{:?}", started.elapsed());
     }
 
@@ -753,15 +841,21 @@ mod tests {
         let ms = Duration::from_millis;
         let all = args([&a, &b, &c]);
         assert!(
-            wait(&all, ms(20), ms(100))
+            wait(&all, OWN, ms(20), ms(100))
                 .unwrap_err()
                 .contains("do not hear")
         );
         healed.store(true, Ordering::Relaxed);
-        assert_eq!(wait(&all, ms(20), ms(100)), Ok(()));
+        assert_eq!(wait(&all, OWN, ms(20), ms(100)), Ok(()));
+        let foreign = Args {
+            snapshot: Some(15),
+            ..all.clone()
+        };
+        let err = wait(&foreign, OWN, ms(20), ms(100)).unwrap_err();
+        assert!(err.contains("needs a new installation"), "{err}");
         // C's slot answers as a learner, or not at all.
         for third in [l.as_str(), "127.0.0.1:1"] {
-            let err = wait(&args([&a, &b, third]), ms(20), ms(100)).unwrap_err();
+            let err = wait(&args([&a, &b, third]), OWN, ms(20), ms(100)).unwrap_err();
             assert!(err.contains("no majority"), "{third}: {err}");
         }
     }

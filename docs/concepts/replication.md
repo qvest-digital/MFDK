@@ -183,6 +183,9 @@ either store over it. What follows depends on the side:
 | a replica joining the set | exits with code 78 before writing anything |
 | a voter running in the set | keeps running; the roll stops at the joiner |
 
+The [roll gate](../reference/chart.md#roll-gate) refuses such an upgrade
+before it replaces a pod.
+
 The owner says whether its replica is joining when it creates the
 endpoint, and marks it joined later.
 

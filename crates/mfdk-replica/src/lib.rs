@@ -42,6 +42,12 @@ pub mod witness;
 
 pub use error::Error;
 
+/// What this build's voters share with their peers, for the roll gate.
+pub const FORMATS: mfdk_obs::gate::Formats = mfdk_obs::gate::Formats {
+    wire: (wire::WIRE.min, wire::WIRE.max),
+    snapshot: timeline::SNAPSHOT_FORMAT,
+};
+
 /// A voter's id in the log.
 pub type NodeId = u64;
 

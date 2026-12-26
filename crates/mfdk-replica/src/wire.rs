@@ -296,6 +296,20 @@ mod tests {
 
     use super::*;
 
+    // The library chart hands the running set's gate what this build speaks
+    // and reads, so a change of either changes the chart too.
+    #[test]
+    fn the_charts_gate_names_this_builds_formats() {
+        let own = crate::FORMATS;
+        let gate = include_str!("../../../chart/mfdk-chart/templates/_gate.tpl");
+        for arg in [
+            format!("            - --wire={}-{}\n", own.wire.0, own.wire.1),
+            format!("            - --snapshot={}\n", own.snapshot),
+        ] {
+            assert!(gate.contains(&arg), "_gate.tpl lacks {arg}");
+        }
+    }
+
     const fn wire(min: u16, max: u16) -> Wire {
         Wire { min, max }
     }

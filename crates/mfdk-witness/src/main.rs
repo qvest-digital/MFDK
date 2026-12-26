@@ -350,7 +350,7 @@ impl Series {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(mfdk_obs::gate::GATE) {
-        return mfdk_obs::gate::main(&args[2..]).into();
+        return mfdk_obs::gate::main(&args[2..], mfdk_replica::FORMATS).into();
     }
     if args.get(1).map(String::as_str) == Some(selfcheck::FLAG) {
         let routes = Arc::new(Health::default()).routes(Arc::new(Registry::new()));
