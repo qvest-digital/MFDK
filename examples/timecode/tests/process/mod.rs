@@ -924,14 +924,15 @@ pub struct Engines(pub Vec<(Child, Receiver<String>)>);
 
 impl Engines {
     /// Ends each engine with a SIGTERM: each exits 0, or past its catch-up
-    /// budget where a stall of the host ended it first.
+    /// budget where a stall of the host ended it first. One whose peers left
+    /// first can take the stop for an eviction, which drains for 66 s.
     pub fn end(&mut self) {
         for (child, _) in &mut self.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         }
         for (child, said) in &mut self.0 {
-            let code = wait(child, Duration::from_secs(25));
+            let code = wait(child, Duration::from_nanos(DRAIN + MARGIN));
             // The engine exited, so its stdout is at its end.
             let said = said.iter().collect::<Vec<_>>().join("\n");
             assert!(
@@ -1411,9 +1412,10 @@ impl<'s> Restarting<'s> {
     }
 
     /// Ends each engine with a SIGTERM: each exits 0, or exited past its
-    /// catch-up budget before the SIGTERM reached it.
+    /// catch-up budget before the SIGTERM reached it. One whose peers left
+    /// first can take the stop for an eviction, which drains for 66 s.
     pub fn end(self) {
-        self.end_within(Duration::from_secs(25));
+        self.end_within(Duration::from_nanos(DRAIN + MARGIN));
     }
 
     /// [`Restarting::end`], waiting up to `within` for each exit.
@@ -1655,8 +1657,7 @@ pub fn kill_each(set: &Set, empty: bool, replay: bool) {
     for k in 0..set.engines.len() {
         run.restart_slot(k, empty, replay);
     }
-    // One whose peers left first can take the stop for an eviction, and drain.
-    run.end_within(Duration::from_nanos(DRAIN + MARGIN));
+    run.end();
 }
 
 /// Has each slot in turn depart and start again on its store. The engines
