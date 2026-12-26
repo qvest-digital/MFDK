@@ -4299,6 +4299,23 @@ pub(crate) mod tests {
         assert!(c.diverged());
     }
 
+    // A snapshot holds the state after command 1, and its donor did not know
+    // that the leader voided it. The replica that installed it learns the
+    // Void after: its state is not the set's, so it diverges.
+    #[test]
+    fn a_void_of_a_command_an_installed_snapshot_applied_diverges_it() {
+        let mut donor = enabled();
+        let one = body(Body::Commands(vec![command(1, None, S)]));
+        donor.apply(at(2), Some(&one)).unwrap();
+        reduce_to(&mut donor, S);
+        donor.processed(S);
+        let mut c = enabled();
+        c.install(&donor.encode(), Some(at(2))).unwrap();
+        assert_eq!((c.product().1, c.diverged()), (&[1][..], false));
+        fault_verdict(&mut c, 3, (S, 2, 0), Some((Stage::Process, 3 * S)));
+        assert!(c.diverged());
+    }
+
     // A fault at 2 S falls on commands 2 and 4, voided in two calls, at
     // 4 S and at 6 S. The hold their Voids start ends at the later one:
     // the take reaches command 3 in it at 6 S, and not at 5 S, past the

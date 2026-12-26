@@ -235,3 +235,53 @@ fn an_observation_one_engine_learns_late() {
         }
     }
 }
+
+// 0 leads, and both others applied the command in time and stall as it
+// decides: it takes the command back from two engines it does not hear. 2
+// learns the decision with 1, before it or after it.
+#[test]
+fn a_command_taken_back_from_two_unheard_engines() {
+    for (rate, lag) in RATES
+        .into_iter()
+        .flat_map(|r| [(r, 60), (r, 175), (r, 300)])
+    {
+        for refuse_late in [true, false] {
+            for o in safe(320, |seed| {
+                let mut case = unheard(seed, rate, false);
+                case.refuse_late = refuse_late;
+                case.stalls.pop();
+                case.stalls.push(stall(2, Part::Process, 1_095, 21));
+                case.stalls.push(stall(2, Part::Control, 1_095, lag));
+                case
+            }) {
+                assert!(o.decisions > 0, "{o:?}");
+            }
+        }
+    }
+}
+
+// 2 learns a new flow past its apply point and has read ticks without it.
+// Before it decides them it installs the snapshot of 1, which knows the
+// flow: they are ticks of the old flow under a log that names the new one.
+#[test]
+fn a_flow_an_engine_learns_late_and_then_from_a_snapshot() {
+    for behind in [None, Some(95)] {
+        for o in safe(140, |seed| {
+            let mut case = quiet(seed, 50, false);
+            case.flows = [(500, 600), (1_000, 1_100)]
+                .map(|(at_ms, apply_ms)| Flow { at_ms, apply_ms })
+                .to_vec();
+            case.stalls = vec![stall(2, Part::Commit, 990, 110)];
+            (case.stalls).extend(behind.map(|ms| stall(1, Part::Commit, 990, ms)));
+            case.install = Some(Install {
+                voter: 2,
+                at_ms: 1_100,
+                len: 5 * MS,
+                donor: Some(1),
+            });
+            case
+        }) {
+            assert!(o.after_install > 0, "{o:?}");
+        }
+    }
+}
