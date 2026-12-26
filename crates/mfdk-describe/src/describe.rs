@@ -17,7 +17,7 @@
 //! ```
 
 use crate::codec::escape_pointer;
-use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, State};
+use crate::declare::{Commands, Function, Param, Parameters, Rational, State};
 use crate::ext::Hooks;
 use crate::family::Families;
 use crate::telemetry::{Telemetry, TelemetryType, Topic};
@@ -1053,18 +1053,6 @@ impl<K> OutFamily<K> {
     }
 }
 
-impl<K> OutputName for Out<K> {
-    fn output_name(&self) -> &str {
-        self.name
-    }
-}
-
-impl<K> OutputName for OutFamily<K> {
-    fn output_name(&self) -> &str {
-        self.name
-    }
-}
-
 /// A count or a dimension: a literal, or a top-level parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -1202,27 +1190,11 @@ impl Fill {
             Fill::None => "none",
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Fills {
-    options: Vec<Fill>,
-    default: Fill,
-}
-
-impl Fills {
     /// The entry of the fill at `at` of a port of `kind`, `port` an input
     /// or an output. It takes the fills the lane has content for: see
     /// `Input` and `Writing::withhold` in `mfdk_rt::lane`.
-    fn render(&self, port: &str, kind: &str, at: &str) -> Result<Value, DescribeError> {
-        let options: Vec<_> = self.options.iter().map(|f| f.name()).collect();
-        once(&format!("{at}/options"), options.iter().copied())?;
-        if !self.options.contains(&self.default) {
-            return Err(DescribeError::new(
-                format!("{at}/default"),
-                "the fill default is not an option",
-            ));
-        }
+    fn render(self, port: &str, kind: &str, at: &str) -> Result<Value, DescribeError> {
         let (video, audio) = (kind == Video::NAME, kind == Audio::NAME);
         let taken = |fill: &Fill| match fill {
             Fill::None => true,
@@ -1233,20 +1205,20 @@ impl Fills {
             Fill::Empty => !audio && !(video && port == "output"),
             Fill::Constant => video || kind == Data::NAME,
         };
-        if let Some(i) = self.options.iter().position(|fill| !taken(fill)) {
+        if !taken(&self) {
             let mut allowed = Fill::ALL.to_vec();
             allowed.retain(taken);
             let allowed: Vec<_> = allowed.iter().map(|f| f.name()).collect();
             return Err(DescribeError::new(
-                format!("{at}/options/{i}"),
+                at,
                 format!(
                     "`{}` is no fill of {kind} {port}s, which take {}",
-                    options[i],
+                    self.name(),
                     allowed.join(", ")
                 ),
             ));
         }
-        Ok(json!({"options": options, "default": self.default.name()}))
+        Ok(self.name().into())
     }
 }
 
@@ -1357,7 +1329,7 @@ pub struct InputDecl {
     card: Option<Card>,
     offset: u64,
     margin: Margin,
-    fill: Option<Fills>,
+    fill: Option<Fill>,
     group: Option<&'static str>,
     role: Option<&'static str>,
     pub(crate) nmos: bool,
@@ -1456,16 +1428,8 @@ impl InputDecl {
         self
     }
 
-    /// `fill` as the one option and the default.
     pub fn fill(&mut self, fill: Fill) -> &mut Self {
-        self.fill_options(&[fill], fill)
-    }
-
-    pub fn fill_options(&mut self, options: &[Fill], default: Fill) -> &mut Self {
-        self.fill = Some(Fills {
-            options: options.to_vec(),
-            default,
-        });
+        self.fill = Some(fill);
         self
     }
 
@@ -1725,7 +1689,7 @@ pub struct OutputDecl {
     max_bytes: Option<u32>,
     anc: Vec<(u8, u8)>,
     capacity: Option<(u32, u32)>,
-    fill: Option<Fills>,
+    fill: Option<Fill>,
     group: Option<&'static str>,
     role: Option<&'static str>,
     pub(crate) nmos: bool,
@@ -1792,14 +1756,7 @@ impl OutputDecl {
     }
 
     pub fn fill(&mut self, fill: Fill) -> &mut Self {
-        self.fill_options(&[fill], fill)
-    }
-
-    pub fn fill_options(&mut self, options: &[Fill], default: Fill) -> &mut Self {
-        self.fill = Some(Fills {
-            options: options.to_vec(),
-            default,
-        });
+        self.fill = Some(fill);
         self
     }
 
@@ -2331,8 +2288,6 @@ pub struct Describe {
     clock_guard_ms: Option<u32>,
     pub(crate) rt_require_fifo: bool,
     pub(crate) rt_strict: bool,
-    reference: Option<&'static str>,
-    image_flavour: Option<String>,
 }
 
 impl Describe {
@@ -2544,18 +2499,6 @@ impl Describe {
     /// `rt.strict`: a degraded RT set-up step refuses the start.
     pub fn rt_strict(&mut self) -> &mut Self {
         self.rt_strict = true;
-        self
-    }
-
-    /// The output whose tick the function's timing refers to.
-    pub fn reference(&mut self, output: Out<impl Kind>) -> &mut Self {
-        self.reference = Some(output.name);
-        self
-    }
-
-    /// The image flavour; `base` unless given.
-    pub fn image_flavour(&mut self, flavour: &str) -> &mut Self {
-        self.image_flavour = Some(flavour.to_owned());
         self
     }
 
@@ -2771,15 +2714,9 @@ impl Describe {
         if let Some(ms) = self.clock_guard_ms {
             put("clock", json!({"guardMs": ms}));
         }
-        if let Some(output) = self.reference {
-            put("referenceEssence", output.into());
-        }
         Ok(keys)
     }
     fn image_keys(&self, put: &mut impl FnMut(&str, Value)) -> Result<(), DescribeError> {
-        let flavour = self.image_flavour.as_deref().unwrap_or("base");
-        name("/image/flavour", flavour)?;
-        put("image", json!({"flavour": flavour}));
         let platforms = match &self.platforms {
             None => json!({"values": ["linux/amd64", "linux/arm64"]}),
             Some((values, reason)) => {
@@ -2917,7 +2854,7 @@ mod tests {
         let refused = |rendered: Result<Value, DescribeError>| match rendered {
             Ok(_) => false,
             Err(e) => {
-                assert_eq!(e.at, "/p/fill/options/1", "{e}");
+                assert_eq!(e.at, "/p/fill", "{e}");
                 assert!(e.reason.ends_with("none"), "{e}");
                 true
             }
@@ -2944,13 +2881,8 @@ mod tests {
             ),
         ] {
             let mut d = Describe::default();
-            let options = &[None, fill];
             let input = |i: &mut InputDecl, format| {
-                !refused(
-                    i.formats([format])
-                        .fill_options(options, None)
-                        .render("/p", &p),
-                )
+                !refused(i.formats([format]).fill(fill).render("/p", &p))
             };
             let taken = [
                 input(d.input(In::<Video>::new("p")), video),
@@ -2961,7 +2893,7 @@ mod tests {
             assert_eq!(taken, inputs, "{fill:?} on an input");
             let output = |o: &mut OutputDecl, format| {
                 let o = o.domain(Domain::new("d")).format(format);
-                !refused(o.fill_options(options, None).render("/p", &p, &[]))
+                !refused(o.fill(fill).render("/p", &p, &[]))
             };
             let frame = Geometry::video(Expr::lit(1920), Expr::lit(1080));
             let taken = [
@@ -3228,7 +3160,7 @@ mod tests {
             .caps(Caps::video(["video/v210"]).frame(1920, 1080))
             .margin(Margin::FloorMs(5))
             .offset(2)
-            .fill_options(&[Fill::Black, Fill::None], Fill::Black)
+            .fill(Fill::Black)
             .nmos_receiver();
         let entry = input.render("/i", &p).unwrap();
         assert_eq!(
@@ -3236,14 +3168,8 @@ mod tests {
             json!({"width": 1920, "height": 1080})
         );
         assert_eq!(entry["margin"], json!({"floorMs": 5}));
-        assert_eq!(
-            entry["fill"],
-            json!({"options": ["black", "none"], "default": "black"})
-        );
+        assert_eq!(entry["fill"], "black");
         assert_eq!(entry["nmos"], "receiver");
-        input.fill_options(&[Fill::Black, Fill::Black], Fill::Black);
-        assert_eq!(input.render("/i", &p).unwrap_err().at, "/i/fill/options/1");
-        input.fill(Fill::Black);
         for (caps, at) in [
             (Caps::audio(["video/v210"]), "/i/caps"),
             (Caps::video([]), "/i/caps/formats"),
@@ -3277,10 +3203,6 @@ mod tests {
             family.card(card);
             assert_eq!(family.render("/i", &p).unwrap_err().at, at);
         }
-        family
-            .card(Card::range(2, 8))
-            .fill_options(&[Fill::Silence], Fill::Repeat);
-        assert_eq!(family.render("/i", &p).unwrap_err().at, "/i/fill/default");
         assert!(d.input(SRC).render("/i", &p).is_err(), "no formats");
         assert_eq!(
             d.input(In::<Video>::new(""))
@@ -3526,7 +3448,6 @@ mod tests {
             Value::Object(d.function_keys().unwrap()),
             json!({
                 "nmos": {"is04": false, "is05": false, "is12": false},
-                "image": {"flavour": "base"},
                 "platforms": {"values": ["linux/amd64", "linux/arm64"]},
                 "secrets": [], "metrics": [], "logEvents": [], "telemetry": {}, "extensions": [],
             })
@@ -3561,8 +3482,6 @@ mod tests {
             .extension(Extension::new("ext"))
             .extension(Extension::new("meter").not_content_affecting())
             .clock_guard_ms(2)
-            .reference(PGM)
-            .image_flavour("accelerator")
             .device(
                 Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
                     kind: "gpu".into(),
@@ -3618,10 +3537,6 @@ mod tests {
         );
         assert_eq!(keys["clock"], json!({"guardMs": 2}));
         assert_eq!(
-            (keys["referenceEssence"].clone(), keys["image"].clone()),
-            (json!("pgm"), json!({"flavour": "accelerator"}))
-        );
-        assert_eq!(
             d.devices(&no_params()).unwrap(),
             json!([
                 {"resource": "example.com/accelerator", "count": 1,
@@ -3637,13 +3552,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 33] = [
-            (
-                |d| {
-                    d.image_flavour("");
-                },
-                "/image/flavour",
-            ),
+        let cases: [(Declare, &str); 32] = [
             (
                 |d| {
                     d.platforms(&[], "none");

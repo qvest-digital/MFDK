@@ -1544,13 +1544,18 @@ fn an_engine_a_command_faulted_on_alone_does_not_recompute() {
 }
 
 // The leader is lost right after its decision hit every engine: the two
-// that stay elect one and come back.
+// that stay elect one and come back. An entry one of them learned late keeps
+// both off air until a leader decides it.
 #[test]
 fn a_contradicted_set_that_loses_its_leader_comes_back() {
-    let (_set, mut replicas, leader, _) = set();
+    let (set, mut replicas, leader, _) = set();
     void(&replicas, applied(&replicas));
     replicas.remove(leader).stop();
+    for r in &replicas {
+        r.raft.runtime_config().elect(true);
+    }
     back_on_air(&replicas, None, 5);
+    formed(&replicas, &set.ids());
     stop_all(replicas);
 }
 

@@ -10,7 +10,7 @@ use mfdk::{
     Arch, Audio, Backend, Caps, Component, Data, Describe, Device, Domain, Exec, Expr, Geometry,
     Identity, In, Mode, Nmos, Out, OutFamily, Platform, Profile, Rate, StateClass, Video,
 };
-use mfdk_chart::{CONTRACT, Options, readiness, render};
+use mfdk_chart::{CONTRACT, Options, render};
 use mfdk_describe::declare::Rational;
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::jcs;
@@ -263,10 +263,7 @@ fn options(name: &str) -> Options {
 fn fixture_charts_are_current() {
     let bless = std::env::var_os("MFDK_BLESS").is_some_and(|v| v == "1");
     let mut stale = Vec::new();
-    let mut files = vec![(
-        root().join("chart/readiness.json"),
-        serde_json::to_string_pretty(&readiness()).unwrap() + "\n",
-    )];
+    let mut files = Vec::new();
     for (name, d) in descriptors() {
         let dir = root().join("chart/fixtures").join(name);
         for (path, text) in render(&d, &options(name)).unwrap().files {

@@ -49,7 +49,7 @@ pub struct Config {
 
 #[derive(mfdk::Commands, Clone)]
 pub enum Cmd {
-    #[mfdk(name = "nudge", keys = ["/at"], affects = [OUT])]
+    #[mfdk(name = "nudge", keys = ["/at"])]
     Nudge { by: u8 },
 }
 
@@ -552,10 +552,6 @@ component!(Undeclared, St, |d: &mut Describe| {
         .domain(Domain::new("x"))
         .format("video/smpte291");
 });
-component!(BadReference, St, |d: &mut Describe| {
-    base(d);
-    d.reference(Out::<Data>::new("missing"));
-});
 component!(HardRt, St, |d: &mut Describe| {
     base(d);
     d.domain(TICK).execution(Exec::HardRt);
@@ -778,10 +774,6 @@ fn the_descriptor_refuses_what_no_booking_can_run() {
         (
             descriptor::descriptor::<Undeclared>(),
             "/components/0/outputs/1",
-        ),
-        (
-            descriptor::descriptor::<BadReference>(),
-            "/referenceEssence",
         ),
         (
             descriptor::descriptor::<NoDomain>(),
@@ -1118,7 +1110,6 @@ pub enum Explicit {
     #[mfdk(
         name = "nudge",
         keys = ["/at"],
-        affects = [OUT],
         role = operator,
         lock = none,
         timing(modes = [immediate, absolute, relative], max_ahead_ms = 300_000, late = earliest)
@@ -1226,7 +1217,7 @@ component!(
             .format("audio/float32")
             .identity(Identity::L3)
             .geometry(Geometry::audio(Expr::param(Config::CHANNELS)))
-            .fill_options(&[Fill::Silence, Fill::None], Fill::Silence);
+            .fill(Fill::Silence);
         d.output(Out::<Event>::new("tally"))
             .domain(TICK)
             .format("video/smpte291")
@@ -1263,8 +1254,7 @@ component!(
             .extension(Extension::new("ext"))
             .clock_guard_ms(2)
             .rt_require_fifo()
-            .rt_strict()
-            .reference(Out::<Video>::new("pgm"));
+            .rt_strict();
     },
     |c: &Config, _: &InputFlows| Ok(Plan::default().caps(
         InFamily::<Audio>::new("mics", "^mic-[0-9]+$"),
@@ -1546,6 +1536,9 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
         ("/logEvents/0/fields", json!(["index"])),
         ("/seriesBudget", json!(-1)),
         ("/unknown", json!(true)),
+        ("/components/0/commands/nudge/affects", json!(["video"])),
+        ("/components/0/commands/nudge/lock", json!("nonsense")),
+        ("/components/0/commands/nudge/timing", json!(7)),
     ] {
         let mut d = full.clone();
         let (parent, name) = pointer.rsplit_once('/').unwrap();

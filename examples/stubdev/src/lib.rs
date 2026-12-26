@@ -1,7 +1,6 @@
 //! A function on a device behind the extension and device seams. The
-//! extension `stubdev` provisions a stub device, names a metric family,
-//! contributes the staging allocation hook, and says on stderr when each
-//! of its hooks runs. A second extension, `link`, provisions after it. `process` hands each tick to the device, which
+//! extension `stubdev` provisions a stub device, contributes the staging
+//! allocation hook, and says on stderr when each of its hooks runs. A second extension, `link`, provisions after it. `process` hands each tick to the device, which
 //! faults on every `every`-th once `fault_every` sets it, and reports that
 //! tick `Suspect`.
 //!
@@ -65,7 +64,7 @@ impl Hooks for StubDevice {
     }
 
     fn contribute(&self, r: &mut Registry) {
-        eprintln!("stubdev: contribute {}", r.metric_family("faults_total"));
+        eprintln!("stubdev: contribute");
         r.staging(&HOST);
     }
 
@@ -109,7 +108,7 @@ pub struct Config {}
 #[derive(mfdk::Commands, Clone, PartialEq, Debug)]
 pub enum Cmd {
     /// Make the device fault on every `every`-th tick; 0 for none.
-    #[mfdk(name = "fault_every", keys = ["/every"], affects = [OUT])]
+    #[mfdk(name = "fault_every", keys = ["/every"])]
     FaultEvery { every: u32 },
 }
 

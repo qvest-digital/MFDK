@@ -48,17 +48,6 @@ const RULES: &str = include_str!("../../../alerts/mfdk.rules.yaml");
 /// The dashboard the ConfigMap of `monitoring.dashboard` carries, the
 /// chart's `files/mfdk-function.json`.
 const DASHBOARD: &str = include_str!("../../../dashboards/mfdk-function.json");
-/// The class readiness expression, true for a StatefulSet with at least
-/// its `ready-min` ready pods. The annotation is read through `string()`:
-/// an evaluator that binds the object as a dynamic value refuses `int()`
-/// on it.
-pub const READY: &str = "(has(status.readyReplicas) ? status.readyReplicas : 0) >= int(string(metadata.annotations['mfdk.qvest-digital.com/ready-min']))";
-
-/// The readiness entry of a class document: the expression and the kind it
-/// is evaluated on, every StatefulSet of the release.
-pub fn readiness() -> Value {
-    json!({"apiVersion": "apps/v1", "kind": "StatefulSet", "ready": READY})
-}
 
 /// What the descriptor does not hold.
 #[derive(Debug, Clone)]

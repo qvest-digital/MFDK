@@ -47,10 +47,12 @@
 extern "C" {
 #endif
 
-/* The ABI this header declares. mfdk_runtime_create refuses another major
- * and a newer minor than the library's. */
+/* The ABI this header declares. mfdk_runtime_create refuses another major,
+ * a newer minor than the library's and one older than MFDK_ABI_MINOR_MIN,
+ * the last minor that changed a struct in place. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 11
+#define MFDK_ABI_MINOR 12
+#define MFDK_ABI_MINOR_MIN 12
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -72,7 +74,7 @@ typedef int32_t mfdk_status;
 #define MFDK_ABSENT_LATER 4 /* provision: the device may appear later; exit 75 */
 #define MFDK_ABSENT_UNMET 5 /* provision: the node cannot meet the declaration; exit 78 */
 #define MFDK_ERR_ARG (-1) /* a NULL pointer, a short struct_size, a bad value */
-#define MFDK_ERR_ABI (-2) /* another ABI major or a newer minor */
+#define MFDK_ERR_ABI (-2) /* another ABI major, or a minor the library does not take */
 #define MFDK_ERR_PANIC (-3) /* the library failed internally; the handle is dead */
 #define MFDK_ERR_DESCRIBE (-4) /* the declaration is refused; see the buffer or the log */
 #define MFDK_ERR_STATE (-5) /* not in this state, such as a second runtime */
@@ -273,7 +275,9 @@ typedef struct mfdk_output_desc {
     const char* role;
 } mfdk_output_desc;
 
-/* Apply modes, roles, locks and late handling of a command. */
+/* Effects, apply modes, roles, locks and late handling of a command. */
+#define MFDK_EFFECT_SET 0
+#define MFDK_EFFECT_STEP 1
 #define MFDK_APPLY_IMMEDIATE 1u
 #define MFDK_APPLY_ABSOLUTE 2u
 #define MFDK_APPLY_RELATIVE 4u
@@ -294,8 +298,11 @@ typedef struct mfdk_command_desc {
     size_t args_size; /* sizeof the arguments struct */
     const char* const* keys; /* JSON Pointers into the state it writes */
     uint32_t nkeys;
-    const char* const* affects; /* outputs it affects; NULL: every one */
-    uint32_t naffects;
+    /* MFDK_EFFECT_SET sets what its keys name: a late one is dropped where
+     * a later set overlaps it. MFDK_EFFECT_STEP changes it by a step, such
+     * as "+1": late steps do not drop each other, a later overlapping set
+     * drops them. */
+    uint32_t effect;
     uint32_t modes; /* MFDK_APPLY_* bits; 0: every mode */
     uint64_t max_ahead_ms; /* at most 86400000; 0: 300000 */
     uint32_t late;

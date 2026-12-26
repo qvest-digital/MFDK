@@ -230,11 +230,6 @@ impl<T> fmt::Debug for Param<T> {
     }
 }
 
-/// A handle a command's `affects` names an output by.
-pub trait OutputName {
-    fn output_name(&self) -> &str;
-}
-
 /// A command's declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Command {
@@ -242,10 +237,7 @@ pub struct Command {
     pub args: Vec<Field>,
     /// JSON Pointers into the state naming every path the command writes.
     pub keys: Vec<String>,
-    /// The outputs the command affects; `None` for every output.
-    pub affects: Option<Vec<String>>,
     pub effect: Effect,
-    pub quantise: Quantise,
     pub timing: Timing,
     pub lock: Lock,
     pub role: Role,
@@ -324,15 +316,6 @@ pub enum Late {
     Reject,
 }
 
-/// The grid a command's apply point is quantised to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Quantise {
-    /// The start of a tick of the reference essence, the first at or
-    /// after the instant asked for.
-    #[default]
-    Tick,
-}
-
 /// What a command does to the values under its keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Effect {
@@ -343,7 +326,8 @@ pub enum Effect {
     #[default]
     Set,
     /// It changes them by a step, so the order and the count of the
-    /// commands applied matter. It voids no late command.
+    /// commands applied matter. It voids no late command; a later `set` on
+    /// an overlapping key voids it too.
     Step,
 }
 
@@ -398,10 +382,10 @@ impl Command {
     }
 
     /// The command's entry in the vocabulary form: `args`, `keys`,
-    /// `effect`, `quantise`, `timing`, `lock` and `role` with their defaults written, `affects`
-    /// when declared, and with [`Docs::Include`] `ui` and `description`.
-    /// Keys, outputs and modes are written in order, each once, so an
-    /// entry does not depend on the order they were declared in.
+    /// `effect`, `timing`, `lock` and `role` with their defaults written,
+    /// and with [`Docs::Include`] `ui` and `description`. Keys and modes
+    /// are written in order, each once, so an entry does not depend on the
+    /// order they were declared in.
     pub fn entry(&self, docs: Docs) -> Result<Value, VocabError> {
         let Value::Object(mut args) = self.args_type().vocabulary(docs)? else {
             unreachable!("a struct renders as an object")
@@ -409,16 +393,11 @@ impl Command {
         let mut entry = Map::new();
         entry.insert("args".to_owned(), args.remove("struct").expect("a struct"));
         entry.insert("keys".to_owned(), json!(ordered(&self.keys)));
-        if let Some(affects) = &self.affects {
-            entry.insert("affects".to_owned(), json!(ordered(affects)));
-        }
         let effect = match self.effect {
             Effect::Set => "set",
             Effect::Step => "step",
         };
         entry.insert("effect".to_owned(), effect.into());
-        let Quantise::Tick = self.quantise;
-        entry.insert("quantise".to_owned(), json!({"mode": "tick"}));
         let mut modes = self.timing.modes.clone();
         modes.sort();
         modes.dedup();
@@ -900,11 +879,6 @@ impl<T: Default> FieldDefault for T {
 }
 
 #[doc(hidden)]
-pub fn output_name(output: &impl OutputName) -> String {
-    output.output_name().to_owned()
-}
-
-#[doc(hidden)]
 pub fn object(value: &Value) -> Result<&Map<String, Value>, Error> {
     value
         .as_object()
@@ -1034,9 +1008,7 @@ mod tests {
             name: "cut".into(),
             args: vec![],
             keys: vec!["/program".into(), "/preview".into(), "/program".into()],
-            affects: Some(vec!["pgm".into(), "aux".into()]),
             effect: Effect::default(),
-            quantise: Quantise::default(),
             timing: Timing {
                 modes: vec![ApplyMode::Relative, ApplyMode::Immediate],
                 ..Timing::default()
@@ -1054,9 +1026,7 @@ mod tests {
             json!({
                 "args": {},
                 "keys": ["/preview", "/program"],
-                "affects": ["aux", "pgm"],
                 "effect": "set",
-                "quantise": {"mode": "tick"},
                 "timing": {"modes": ["immediate", "relative"], "maxAheadMs": 300000, "late": "earliest"},
                 "lock": "none",
                 "role": "operator",

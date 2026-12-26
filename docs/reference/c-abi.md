@@ -193,8 +193,13 @@ sequenceDiagram
 
 `mfdk_pull_withhold` leaves the tick to the clock thread, which
 withholds it; a tick that ran is committed. The ABI has no calls for
-command UI hints in a declaration. A command it
-declares has the effect `set` and the grid `tick`.
+command UI hints in a declaration.
+
+The `effect` of an `mfdk_command_desc` is `MFDK_EFFECT_SET` or, for a
+command that changes a value by a step, `MFDK_EFFECT_STEP`. Of two late
+`set` commands on one key the first is dropped; late steps
+do not drop each other, but a later `set` on an overlapping key drops
+them too ([effect](declarations.md#attributes)).
 
 `mfdk_secret` copies a key of a declared secret, as the runtime last
 read it, into the caller's buffer and sets the length; a buffer too
@@ -205,16 +210,21 @@ and copies, so `process` must not call it, and it logs nothing. It and
 ## Compatibility
 
 - `MFDK_ABI_MAJOR` is the library's SONAME suffix. `mfdk_runtime_create`
-  refuses another major, or a minor newer than the library's.
-- Every struct starts with `struct_size`. The header grows only by
-  adding members at the end of a struct and by adding functions; the
+  refuses another major, a minor newer than the library's, and one
+  older than `MFDK_ABI_MINOR_MIN`, the last minor that changed a struct
+  in place: such a function is rebuilt against this `mfdk.h`.
+  `mfdk_harness_new` does the same; `mfdk_describe_json` is given no
+  version and checks none.
+- Every struct starts with `struct_size`. From
+  `MFDK_ABI_MINOR_MIN` on the header grows only by adding members at the end of a struct and by adding functions; the
   library reads the members `struct_size` covers and takes the rest as
   zero. A member added later starts at or after the struct's size in
   the release before it, so it never lies in an older caller's tail
   padding.
 - CI checks the bindings of the header against those of the main a
   change is built on, until a release exists: constants, types and
-  functions keep their definitions, and members their types and offsets.
+  functions keep their definitions, and members their types and offsets,
+  except a struct the check names with the minor that changes it.
   It also checks that the SONAME is `libmfdk.so.<MFDK_ABI_MAJOR>` and
   that every function of the header is defined with the header's type.
 - `MFDK_NONBLOCKING` marks `process` and the tick calls, not

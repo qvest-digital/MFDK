@@ -46,7 +46,7 @@ mfdk:
     name: "choice"
     # The engine count of lockstep: 3, 5, 7.
     replicas: 3
-  descriptorDigest: "sha256:79f9c9eb36fc5f1de5ef3867af80f0a17ac48b4ccfcee8af8e2824618249fb9e"
+  descriptorDigest: "sha256:558abb62e8e6331fe11eace41606e5b75fb4c2d975a40d500ade25312d38a6c3"
   devices: []
   function: "choice"
   hardRtDomains: 1

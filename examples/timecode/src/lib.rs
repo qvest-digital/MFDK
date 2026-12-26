@@ -68,13 +68,13 @@ pub struct Config {
 pub enum Cmd {
     /// Free-run from `tc_frames`, frames since midnight, at the apply
     /// point.
-    #[mfdk(name = "jam", keys = ["/mode", "/at", "/tc_frames"], affects = [TC])]
+    #[mfdk(name = "jam", keys = ["/mode", "/at", "/tc_frames"])]
     Jam { tc_frames: u32 },
     /// Follow the time of day.
-    #[mfdk(name = "time_of_day", keys = ["/mode"], affects = [TC])]
+    #[mfdk(name = "time_of_day", keys = ["/mode"])]
     TimeOfDay {},
     /// Set the user bits of every label.
-    #[mfdk(name = "set_user_bits", keys = ["/user_bits"], affects = [TC])]
+    #[mfdk(name = "set_user_bits", keys = ["/user_bits"])]
     SetUserBits { bits: u32 },
 }
 

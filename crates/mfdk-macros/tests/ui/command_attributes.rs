@@ -1,13 +1,3 @@
-pub struct Out;
-
-impl mfdk::OutputName for Out {
-    fn output_name(&self) -> &str {
-        "out"
-    }
-}
-
-pub const VIDEO: Out = Out;
-
 #[derive(mfdk::Commands)]
 pub enum NoModes {
     #[mfdk(timing(modes = []))]
@@ -28,7 +18,7 @@ pub enum UnknownMode {
 
 #[derive(mfdk::Commands)]
 pub enum UnknownTimingKey {
-    #[mfdk(timing(quantise = 1))]
+    #[mfdk(timing(grid = 1))]
     Go {},
 }
 
@@ -41,12 +31,6 @@ pub enum UnknownUiKey {
 #[derive(mfdk::Commands)]
 pub enum ZeroRate {
     #[mfdk(ui(continuous, max_rate_hz = 0))]
-    Go {},
-}
-
-#[derive(mfdk::Commands)]
-pub enum OutputTwice {
-    #[mfdk(affects = [VIDEO, VIDEO])]
     Go {},
 }
 

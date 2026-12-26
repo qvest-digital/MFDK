@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process, ptr, thread};
 
 use common::{Leave, Lockstep};
+use func::{Func, Process};
 
 use mfdk_describe::describe::{Audio, Event, In, Out, Video};
 use mfdk_describe::describe::{Fill, Refuse};
@@ -30,7 +31,7 @@ use mfdk_mxl::write::GrainWriter;
 use mfdk_rt::accept::{Refusal, judge};
 use mfdk_rt::clock::{Clock, ClockSteps};
 use mfdk_rt::fault::{self, Armed, Cause, Id, InCall, Record, Stage};
-use mfdk_rt::host::{Class3, Class3Step};
+use mfdk_rt::host::{Class3, Signal};
 use mfdk_rt::lane::{
     Content, Error, Fate, Fence, Found, Held, InputSpec, Lane, OutputSpec, POLL_NS, REPORTS,
     Reason, Reopened, Report, Reports, Stop,
@@ -47,6 +48,8 @@ use mxl_sys::{
 };
 
 mod common;
+#[path = "common/func.rs"]
+mod func;
 
 const MS: u64 = 1_000_000;
 const OUTPUT: &str = "6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b";
@@ -869,7 +872,7 @@ fn goes_bad_in_use(rate: Rate) {
         };
         let source = Holder::new(&libmxl, &dir.0, &flow(video(INPUT.into(), 64, 4)));
         let reader = domain.reader(INPUT, Format::Video, rate).unwrap();
-        let ring = reader.depth().unwrap() + 1;
+        let ring = reader.depth() + 1;
         drop(reader);
         let offset = behind(ring);
         source.commit(first - offset);
@@ -1035,7 +1038,7 @@ fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Besid
     let bad = schedule.times(first + 1).unwrap();
     let source = Holder::new(&libmxl, &dir.0, &video(INPUT.into(), 64, 4));
     let reader = domain.reader(INPUT, Format::Video, rate()).unwrap();
-    let ring = reader.depth().unwrap() + 1;
+    let ring = reader.depth() + 1;
     drop(reader);
     for i in (0..5).filter(|i| (*i, wrong) != (1, Wrong::Failed)) {
         source.commit(first + i);
@@ -2503,7 +2506,7 @@ fn a_replay_reaches_back_as_far_as_its_shortest_input_ring() {
     .unwrap();
     let depth = |id: &str, format, rate| {
         let reader = probe.reader(id, format, rate).unwrap();
-        reader.depth().unwrap()
+        reader.depth()
     };
     let grains = depth(INPUT, Format::Video, rate()) * 20 * MS;
     let samples = (depth(MIC, Format::Audio, hz) * 1_000_000_000).div_ceil(48000);
@@ -5387,7 +5390,7 @@ fn the_grains_a_takeover_skips_read_as_invalid() {
     let (mut lane, _reports, _opener) =
         Lane::new(&domain, video, 1, first, taker, vec![], vec![spec], None).unwrap();
     let reader = domain.reader(&id, Format::Video, rate()).unwrap();
-    let grains = reader.depth().unwrap() + 1;
+    let grains = reader.depth() + 1;
     for index in first - SKIPPED - grains..first - SKIPPED {
         holder.commit(index);
     }
@@ -5430,7 +5433,7 @@ fn the_samples_a_takeover_skips_read_as_zeros() {
         let reader = domain
             .reader(&audio_output().def.id, Format::Audio, rate)
             .unwrap();
-        let half = reader.depth().unwrap();
+        let half = reader.depth();
         let left = (first - SKIPPED) * 480;
         holder.commit_samples(left - half, half as usize);
         holder.commit_samples(left, half as usize);
@@ -5942,6 +5945,17 @@ fn a_donor_copies_its_state_once_the_tick_settled() {
     donor_copy(ADMITTED_COPY + 1, silent, [fenced, late]);
 }
 
+/// The index of each tick it ran, in a [`copy`].
+#[derive(Default)]
+struct Indices(Vec<u8>);
+
+impl Process for Indices {
+    fn process(&mut self, t: &mut Tick<'_>, p: &u8) -> Outcome {
+        self.0.push(t.index() as u8);
+        copy(t, p)
+    }
+}
+
 /// Runs a donor that copies after tick k0 for `copy_ns` under the fence
 /// `fence(k0)` gives, and checks that k0 and k0 + 1 become `fates`, and
 /// every other tick is committed.
@@ -5974,21 +5988,14 @@ fn donor_copy(copy_ns: u64, fence: impl Fn(u64) -> Box<dyn Fence + Send>, fates_
         copier,
         taker: handoff,
         reset: handoff::slot().1,
-        snapshot: |s| Some(s),
+        snapshot: |s: &mut Func<Indices>| Some(&mut s.0.0),
         built: Arc::new(AtomicBool::new(true)),
     };
     let end = schedule.times(first + 12).unwrap().due;
     let stop = AtomicBool::new(false);
     let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
     let mut step = Copying {
-        step: Class3Step {
-            class3,
-            state: Box::new(Vec::<u8>::new()),
-            process: |s: &mut Vec<u8>, t: &mut Tick<'_>, p: &u8| {
-                s.push(t.index() as u8);
-                copy(t, p)
-            },
-        },
+        step: Signal::class3(class3),
         clock: &clock,
         compute: 2 * MS,
         copying: k0,
@@ -6172,7 +6179,7 @@ fn an_output_ring_depth_is_known_once_its_lane_is_built() {
         let (mut lane, _reports, _end) =
             Lane::new(&domain, schedule, 1, first, taker, vec![], vec![out], None).unwrap();
         let reader = probe.reader(&id, format, rate).unwrap();
-        assert_eq!(lane.depths(), vec![reader.depth().unwrap()], "{name}");
+        assert_eq!(lane.depths(), vec![reader.depth()], "{name}");
         assert!(lane.depths()[0] > 0, "{name}");
     }
 }

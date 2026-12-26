@@ -46,20 +46,7 @@ pub fn group(descriptor: &Value) -> Option<Field> {
 /// a component that takes none. A key the group does not offer is
 /// refused.
 pub fn resolve(descriptor: &Value, configured: &Value) -> Result<Value, codec::Error> {
-    let Some(group) = group(descriptor) else {
-        return match configured {
-            Value::Null => Ok(Value::Null),
-            _ => {
-                codec::encode(&Type::Struct { fields: Vec::new() }, configured).map(|_| Value::Null)
-            }
-        };
-    };
-    let configured = match configured {
-        Value::Null => json!({}),
-        v => v.clone(),
-    };
-    let bytes = codec::encode(&group.ty, &configured)?;
-    codec::decode(&group.ty, &bytes)
+    codec::resolve(group(descriptor).map(|g| g.ty), configured)
 }
 
 #[cfg(test)]

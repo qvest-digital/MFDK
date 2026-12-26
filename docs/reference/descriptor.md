@@ -166,10 +166,9 @@ impl Component for TcGen {
 The top level holds `format` (`mfdk-descriptor/v1`), `function` (name and
 compute version), `parameters` (the author's fields), `types` (the named
 struct types the state and parameters use), `components` (one), and the
-function-level keys: `nmos`, `image`, `platforms`, `secrets`,
+function-level keys: `nmos`, `platforms`, `secrets`,
 `metrics`, `logEvents`, `telemetry` and `extensions`, and when declared
-`cpuBaseline`, `ui`, `clock`, `referenceEssence` and
-`seriesBudget`. A struct
+`cpuBaseline`, `ui`, `clock` and `seriesBudget`. A struct
 type that derives `State` is written once in `types` and referenced as
 `{"ref": "<name>"}`; one name for two different types is refused.
 Command arguments are written inline.
@@ -198,7 +197,6 @@ two files.
 | nmos | IS-04, IS-05 and IS-12 off; no `workers`, see [IS-12](../concepts/nmos.md#is-12-device-model) |
 | platforms | linux/amd64, linux/arm64 |
 | telemetry maxHz | 25 |
-| image flavour | `base` |
 
 A rate given as a parameter is taken at its default for the execution
 default. A block given as a parameter is taken at its default for the
@@ -243,8 +241,7 @@ section first.
 
 - an input without formats, caps of another kind or without formats, a
   frame on caps not a video input's or channels on caps not an audio
-  input's, a cardinality on a single port, a repeated fill option, a
-  fill default outside its options, or a fill the
+  input's, a cardinality on a single port, or a fill the
   [port's kind](../concepts/mxl-io.md#input-state-and-source) does not
   take, on an input or an output;
 - an output without a domain or format, naming an undeclared domain, an
@@ -278,8 +275,8 @@ section first.
   `msg`, `kind`, `function`, `namespace`, `pod` or `index`, the keys
   every record carries;
 - an NMOS sender or receiver while IS-04 is off, a log event of more
-  than five fields, a telemetry array of no items or rate outside 1 to
-  60, or a reference essence that names no output;
+  than five fields, or a telemetry array of no items or rate outside 1
+  to 60;
 
 #### Cross-field checks on `/components/0/state`, outputs and platforms
 

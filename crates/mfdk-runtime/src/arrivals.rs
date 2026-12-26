@@ -256,7 +256,7 @@ impl Arrivals<'_, '_> {
                     let window = LIVENESS_HOLD_NS.max(2 * every);
                     Seen {
                         def: Some(o.def.clone()),
-                        history_ns: o.reader.depth().map_or(0, |d| span_ns(d, o.rate)),
+                        history_ns: span_ns(o.reader.depth(), o.rate),
                         // Routed there within the window, it had no time to
                         // show an arrival.
                         readable: now.saturating_sub(o.last.unwrap_or(w.since)) < window,
@@ -693,7 +693,7 @@ mod tests {
         }
         let open = arrivals.inputs[0].open.as_ref().unwrap();
         let last = open.last.unwrap();
-        let depth = open.reader.depth().unwrap();
+        let depth = open.reader.depth();
         assert!(depth > 0);
         let seen = Seen {
             def: Some(domain.flow_def(&flow.id).unwrap()),

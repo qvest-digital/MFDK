@@ -50,7 +50,7 @@ mfdk:
     name: "gain"
     # The engine count of lockstep: 3, 5.
     replicas: 3
-  descriptorDigest: "sha256:227ddd98aa9aa1786133cca648e6df63d79d9bf79c6d58f5bede223ca499f87d"
+  descriptorDigest: "sha256:823dff846e5d0cbe84b6d8c1398ebd229f12d3f8d164140c124b2dc64c556be2"
   devices: []
   function: "gain"
   hardRtDomains: 1

@@ -19,7 +19,7 @@ use mfdk::{
     Profile, Rate, Rational, Role, StateClass,
 };
 use mfdk_describe::codec::Error;
-use mfdk_describe::declare::{self, ApplyMode, Command, Effect, Late, Lock, Quantise, Timing};
+use mfdk_describe::declare::{self, ApplyMode, Command, Effect, Late, Lock, Timing};
 use mfdk_describe::describe::Ui;
 use mfdk_describe::vocab::{Change, Field, IntKind, Type};
 use serde_json::{Map, Value, json};
@@ -958,10 +958,7 @@ pub unsafe extern "C" fn mfdk_d_output(
             let follow = opt_text(x.follow, "follow")?;
             let w = expr(x.width, x.width_param, "width_param")?;
             let h = expr(x.height, x.height_param, "height_param")?;
-            let channels = match x.kind {
-                MFDK_KIND_AUDIO => expr(x.channels, x.channels_param, "channels_param")?,
-                _ => None,
-            };
+            let channels = expr(x.channels, x.channels_param, "channels_param")?;
             let geometry = match (follow, w, h, channels) {
                 (Some(src), None, None, None) => Some(Geometry::follow(In::new(src))),
                 (None, Some(w), Some(h), None) => Some(Geometry::video(w, h)),
@@ -979,7 +976,13 @@ pub unsafe extern "C" fn mfdk_d_output(
                 MFDK_BFF => Some(Interlace::Bff),
                 other => return Err(format!("output {name}: no interlace {other}")),
             };
-            let geometry = geometry.map(|g| interlace.map_or(g.clone(), |i| g.interlace(i)));
+            let geometry = match (geometry, interlace) {
+                (g, None) => g,
+                (Some(g), Some(i)) => Some(g.interlace(i)),
+                (None, Some(_)) => {
+                    return Err(format!("output {name}: interlace without a geometry"));
+                }
+            };
             (
                 x,
                 name,
@@ -1027,7 +1030,7 @@ pub unsafe extern "C" fn mfdk_d_output(
         if let Some(g) = geometry {
             decl.geometry(g);
         }
-        if x.kind == MFDK_KIND_EVENT && (x.capacity != 0 || x.max_event_bytes != 0) {
+        if x.capacity != 0 || x.max_event_bytes != 0 {
             decl.capacity(x.capacity, x.max_event_bytes);
         }
         // SAFETY: the caller supplies nullable strings for the declaration.
@@ -1135,24 +1138,16 @@ pub unsafe extern "C" fn mfdk_d_command(
 ) -> mfdk_status {
     describe_call!(d, |b| {
         // SAFETY: NULL or the caller's struct, with its strings and lists.
-        let (x, name, args, keys, affects, doc) = unsafe {
+        let (x, name, args, keys, doc) = unsafe {
             let x = read(command).ok_or("the command is NULL")?;
             let name = text(x.name, "the command name")?;
             let at = format!("/commands/{name}/args");
             let args = fields(x.args, x.nargs, x.args_size, Of::Args, &at)?;
-            let strings = |p: *const *const c_char, n, what: &str| -> Result<Vec<String>, String> {
-                items(p, n, what)?
-                    .iter()
-                    .map(|s| text(*s, what).map(str::to_owned))
-                    .collect()
-            };
-            let keys = strings(x.keys, x.nkeys, "keys")?;
-            let affects = if x.affects.is_null() {
-                None
-            } else {
-                Some(strings(x.affects, x.naffects, "affects")?)
-            };
-            (x, name, args, keys, affects, opt_text(x.doc, "doc")?)
+            let keys = items(x.keys, x.nkeys, "keys")?
+                .iter()
+                .map(|s| text(*s, "keys").map(str::to_owned))
+                .collect::<Result<Vec<_>, _>>()?;
+            (x, name, args, keys, opt_text(x.doc, "doc")?)
         };
         if b.commands.iter().any(|c| c.type_id == x.type_id) {
             return Err(format!("command {name}: type_id {} is taken", x.type_id));
@@ -1179,6 +1174,11 @@ pub unsafe extern "C" fn mfdk_d_command(
         if x.max_ahead_ms != 0 {
             timing.max_ahead_ms = x.max_ahead_ms;
         }
+        let effect = match x.effect {
+            MFDK_EFFECT_SET => Effect::Set,
+            MFDK_EFFECT_STEP => Effect::Step,
+            other => return Err(format!("command {name}: no effect {other}")),
+        };
         timing.late = match x.late {
             MFDK_LATE_EARLIEST => Late::Earliest,
             MFDK_LATE_REJECT => Late::Reject,
@@ -1201,9 +1201,7 @@ pub unsafe extern "C" fn mfdk_d_command(
                 name: name.to_owned(),
                 args: args.fields.iter().map(|f| f.field.clone()).collect(),
                 keys,
-                affects,
-                effect: Effect::Set,
-                quantise: Quantise::Tick,
+                effect,
                 timing,
                 lock,
                 role,

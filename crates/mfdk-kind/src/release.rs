@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::cluster::{Cluster, Infra};
-use crate::handle;
 
 pub use crate::selection::Mode;
 
@@ -216,25 +215,31 @@ impl Release {
         Ok(list["items"].as_array().cloned().unwrap_or_default())
     }
 
-    /// The handle: the class readiness expression over every StatefulSet
-    /// of the release. `Err` names the first set it does not hold for, or
-    /// why it has no value there.
+    /// The handle: every StatefulSet of the release has its ready minimum.
+    /// `Err` names the first set that has not.
     pub fn handle(&self, cluster: &Cluster) -> Result<Result<(), String>, Infra> {
         let sets = self.sets(cluster)?;
         if sets.is_empty() {
             return Ok(Err("the release has no StatefulSet".into()));
         }
-        let expr = mfdk_chart::READY;
-        for set in &sets {
-            let name = set["metadata"]["name"].as_str().unwrap_or("?");
-            match handle::ready(expr, set) {
-                Ok(true) => {}
-                Ok(false) => return Ok(Err(format!("{name} is not ready"))),
-                Err(e) => return Ok(Err(format!("{name}: {e}"))),
-            }
-        }
-        Ok(Ok(()))
+        Ok(sets.iter().try_for_each(ready))
     }
+}
+
+/// Whether the StatefulSet `set` has the ready pods its annotation asks
+/// for, as the expression of `chart/readiness.json` does; else why not.
+fn ready(set: &Value) -> Result<(), String> {
+    let name = set["metadata"]["name"].as_str().unwrap_or("?");
+    let min = &set["metadata"]["annotations"]["mfdk.qvest-digital.com/ready-min"];
+    let min: u64 = min
+        .as_str()
+        .and_then(|m| m.parse().ok())
+        .ok_or_else(|| format!("{name}: ready-min is {min}"))?;
+    let n = set["status"]["readyReplicas"].as_u64().unwrap_or(0);
+    if n < min {
+        return Err(format!("{name}: {n} of {min} pods are ready"));
+    }
+    Ok(())
 }
 
 /// Whether a helm error is the API server refusing an object: a
@@ -279,6 +284,19 @@ mod tests {
         assert_eq!(seeded(&on), "kind");
         on["nmos"]["is04"] = json!(false);
         assert_eq!(seeded(&on), Value::Null);
+    }
+
+    #[test]
+    fn a_set_is_ready_with_its_minimum_of_ready_pods() {
+        let set = |status: Value, min: Value| {
+            let annotations = json!({"mfdk.qvest-digital.com/ready-min": min});
+            ready(&json!({"metadata": {"annotations": annotations}, "status": status})).is_ok()
+        };
+        assert!(set(json!({"readyReplicas": 2}), json!("2")));
+        assert!(!set(json!({"readyReplicas": 1}), json!("2")));
+        assert!(!set(json!({}), json!("1")), "no pod was ready yet");
+        assert!(set(json!({}), json!("0")));
+        assert!(!set(json!({"readyReplicas": 2}), Value::Null));
     }
 
     #[test]

@@ -23,7 +23,6 @@ static const mfdk_field copy_fields[] = {
     {FIELD(MFDK_T_U64, copy_state, samples)},
 };
 static const char* const copy_formats[] = {"video/smpte291"};
-static const char* const copy_affects[] = {"out"};
 static const char* const copy_keys[] = {"/index", "/samples"};
 static mfdk_port CP_IN, CP_OUT;
 
@@ -47,7 +46,6 @@ static mfdk_status cp_describe(void* user, mfdk_describer* d) {
     return mfdk_d_command(d, &(mfdk_command_desc){
                                  .struct_size = sizeof(mfdk_command_desc), .type_id = 0,
                                  .name = "mark", .keys = copy_keys, .nkeys = 2,
-                                 .affects = copy_affects, .naffects = 1,
                                  .doc = "Record the apply point."});
 }
 
@@ -495,6 +493,24 @@ static mfdk_status cm_describe(void* user, mfdk_describer* d) {
 const mfdk_function fx_commands = {
     .struct_size = sizeof(mfdk_function),
     .describe = cm_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = dv_process,
+};
+
+/* fx_output: declares the output its user pointer names. */
+static mfdk_status op_describe(void* user, mfdk_describer* d) {
+    mfdk_port port;
+    mfdk_d_function(d, "fx_output", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .compute_us = 1000});
+    mfdk_d_output(d, user, &port);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+const mfdk_function fx_output = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = op_describe,
     .reduce = reduce,
     .derive = derive,
     .process = dv_process,

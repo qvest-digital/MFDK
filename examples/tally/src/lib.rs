@@ -28,7 +28,7 @@ pub struct Config {
 #[derive(mfdk::Commands, Clone, PartialEq, Debug)]
 pub enum Cmd {
     /// Set or replace the tally ID for one cue ID.
-    #[mfdk(name = "map_cue", keys = ["/map"], affects = [TALLY])]
+    #[mfdk(name = "map_cue", keys = ["/map"])]
     MapCue { cue: u8, tally: u8 },
 }
 

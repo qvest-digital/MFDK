@@ -211,7 +211,6 @@ fn command(name: &str, entry: &Value, schema: Value) -> Value {
         "x-mfdk-effect": entry["effect"],
         "x-mfdk-timing": entry["timing"],
         "x-mfdk-lock": entry["lock"],
-        "x-mfdk-quantise": entry["quantise"],
         "x-mfdk-role": entry["role"],
     });
     if let Some(description) = entry["description"].as_str() {

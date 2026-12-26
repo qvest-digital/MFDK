@@ -113,7 +113,7 @@ pub fn torn_down(o: &mut Outcome, name: &str) {
 }
 
 /// MFDK-RED-009: a cold install in each mode the profile offers. The
-/// handle turns ready by the class readiness expression. In a set, one
+/// handle turns ready. In a set, one
 /// engine StatefulSet runs the mode's N engines, and each output has one
 /// MxlFlowRedundancySet naming, slot by slot, the N member flow ids the
 /// runtime derives. At 2 + W the witness holds a committed timing.

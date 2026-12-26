@@ -25,7 +25,7 @@ use mfdk_rt::donor::{Copier, donor};
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
-use mfdk_rt::host::{Class3, Class3Step};
+use mfdk_rt::host::{Class3, Signal};
 use mfdk_rt::params::{Change, Flow, Route, Slot, Take, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
@@ -43,8 +43,11 @@ use mfdk_time::{Mxl, Rate};
 use mxl_sys::Libmxl;
 
 use common::{Leave, Lockstep};
+use func::{Func, Process};
 
 mod common;
+#[path = "common/func.rs"]
+mod func;
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -444,53 +447,61 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     }
     const FRAMES: Metric<Counter> = Metric::new("frames_total");
     const SEEN: LogEvent = LogEvent::new("seen");
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    static LIVE_READS: AtomicU64 = AtomicU64::new(0);
+    /// The ticks run on the state, in its first byte.
+    #[derive(Default)]
+    struct Counts([u8; 8]);
+    impl Process for Counts {
+        fn process(&mut self, t: &mut Tick<'_>, _: &u8) -> Outcome {
+            self.0[0] += 1;
+            t.metric(FRAMES).inc();
+            t.log(SEEN, &[2]);
+            let (ins, mut outs) = t.split();
+            let live = matches!(ins.get(LIVE), Read::Ready(g) if g[0] == 0x3f);
+            LIVE_READS.fetch_add(live.into(), Ordering::Relaxed);
+            let filled = matches!(ins.get(IN), Read::Filled(_));
+            outs.get_mut(OUT).fill(u8::from(filled));
+            let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+            STOP.store(ticks == 10, Ordering::Release);
+            Outcome::Write
+        }
+    }
     let counted = Arc::new(Counted::default());
     lane.records(Box::new(Shared(counted.clone())));
     lane.prefault();
-    let stop = AtomicBool::new(false);
     let clock = Lockstep::new(now, 1);
     // A class-3 joiner: its state is handed over for the second tick, a
     // donor's request takes a copy of the state after the fourth, and a
     // reset plan swaps in its state at the seventh.
     let (mut giver, handoff) = mfdk_rt::handoff::slot();
-    giver.offer(first + 1, Box::new([7u8; 8]));
+    giver.offer(first + 1, Box::new(Func(Counts([7; 8]))));
     let (mut plans, reset) = mfdk_rt::handoff::slot();
-    plans.offer(first + 6, Box::new([0u8; 8]));
+    plans.offer(first + 6, Box::default());
     let (mut donor, copier) = donor(64);
     assert!(donor.request(schedule.times(first + 4).unwrap().start));
-    let (mut ticks, mut live) = (0u64, 0);
-    let mut step = Class3Step {
-        class3: Class3 {
-            copier,
-            taker: handoff,
-            reset,
-            snapshot: |s| Some(s),
-            built: Arc::new(AtomicBool::new(false)),
-        },
-        state: Box::new([0u8; 8]),
-        process: |s: &mut [u8; 8], t: &mut Tick<'_>, _: &u8| {
-            s[0] += 1;
-            t.metric(FRAMES).inc();
-            t.log(SEEN, &[2]);
-            let (ins, mut outs) = t.split();
-            live += usize::from(matches!(ins.get(LIVE), Read::Ready(g) if g[0] == 0x3f));
-            let filled = matches!(ins.get(IN), Read::Filled(_));
-            outs.get_mut(OUT).fill(u8::from(filled));
-            ticks += 1;
-            stop.store(ticks == 10, Ordering::Release);
-            Outcome::Write
-        },
-    };
+    let mut step = Signal::class3(Class3 {
+        copier,
+        taker: handoff,
+        reset,
+        snapshot: |s: &mut Func<Counts>| Some(&mut s.0.0),
+        built: Arc::new(AtomicBool::new(false)),
+    });
     let (stopped, n) = std::thread::scope(|s| {
-        s.spawn(|| mfdk_rt::opener::run(opener, &stop));
+        s.spawn(|| mfdk_rt::opener::run(opener, &STOP));
         // The clock is virtual: the opener opens the next flow meanwhile.
         std::thread::sleep(std::time::Duration::from_millis(500));
-        rt(|| hard::run_step(&mut lane, &mut step, &clock, &stop))
+        rt(|| hard::run_step(&mut lane, &mut step, &clock, &STOP))
     });
-    drop(step);
     assert_eq!(n, 0);
     assert_eq!(stopped, Stop::Stopped);
-    assert_eq!(live, 8, "the first tick ran no process");
+    assert_eq!(
+        LIVE_READS.load(Ordering::Relaxed),
+        8,
+        "the first tick ran no process"
+    );
+    let ticks = TICKS.load(Ordering::Relaxed);
     assert_eq!(
         counted.0.load(Ordering::Relaxed),
         ticks,
@@ -498,8 +509,8 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     );
     assert_eq!(counted.1.load(Ordering::Relaxed), 2 * ticks);
     assert!(committed(&mut reports) >= 8);
-    assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if *old == [0; 8]));
-    assert!(matches!(plans.answer(), Some(Answer::Taken(old)) if old[0] == 12));
+    assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if old.0.0 == [0; 8]));
+    assert!(matches!(plans.answer(), Some(Answer::Taken(old)) if old.0.0[0] == 12));
     let copied = donor.copied().unwrap().unwrap();
     let mut held = [0u8; 8];
     restore(&mut held, copied.bytes).unwrap();

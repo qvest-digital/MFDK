@@ -57,7 +57,7 @@ tests:
     asserts:
       - equal: &witnessTemplate
           path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
-          value: 2ae76049f8b2d127eb8c32135c9c1c40e5550fa8bc86d5b7aa79bac976a7dc4f
+          value: 3b5571c86be5cc8132d67761bf440eef3780fccba9e2dbcc6c545aecca8b6aa4
   - it: keeps the witness pod template across an image and a config change
     set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
     documentSelector: *witness

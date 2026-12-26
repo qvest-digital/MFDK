@@ -1,12 +1,9 @@
 //! What `apply` records for a reducer's result.
 
 use mfdk::{
-    ApplyCtx, Component, Data, Describe, Effect, EntryPoints, Fault, Function, Out, Reject, apply,
-    derive,
+    ApplyCtx, Component, Describe, Effect, EntryPoints, Fault, Function, Reject, apply, derive,
 };
 use mfdk_time::Harness;
-
-const OUT: Out<Data> = Out::new("out");
 
 #[derive(mfdk::Parameters, Clone)]
 pub struct Config {
@@ -16,16 +13,16 @@ pub struct Config {
 
 #[derive(mfdk::Commands, Clone)]
 pub enum Cmd {
-    #[mfdk(name = "label", keys = ["/label"], affects = [OUT])]
+    #[mfdk(name = "label", keys = ["/label"])]
     Label {
         #[mfdk(max_len = 64)]
         text: String,
     },
-    #[mfdk(name = "add", keys = ["/count"], affects = [OUT])]
+    #[mfdk(name = "add", keys = ["/count"])]
     Add { by: u32 },
-    #[mfdk(name = "late", keys = ["/late_ns"], affects = [OUT])]
+    #[mfdk(name = "late", keys = ["/late_ns"])]
     Late {},
-    #[mfdk(name = "boom", keys = ["/count"], affects = [OUT])]
+    #[mfdk(name = "boom", keys = ["/count"])]
     Boom {},
 }
 

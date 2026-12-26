@@ -5,7 +5,7 @@
   "type": "object",
   "required": [
     "format", "function", "parameters", "types", "components", "nmos",
-    "image", "platforms", "secrets", "metrics", "logEvents", "telemetry", "extensions"
+    "platforms", "secrets", "metrics", "logEvents", "telemetry", "extensions"
   ],
   "additionalProperties": false,
   "properties": {
@@ -50,12 +50,6 @@
           "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}
         }
       }
-    },
-    "image": {
-      "type": "object",
-      "required": ["flavour"],
-      "additionalProperties": false,
-      "properties": {"flavour": {"$ref": "#/$defs/name"}}
     },
     "platforms": {
       "type": "object",
@@ -174,8 +168,7 @@
       "required": ["guardMs"],
       "additionalProperties": false,
       "properties": {"guardMs": {"$ref": "#/$defs/count"}}
-    },
-    "referenceEssence": {"$ref": "#/$defs/name"}
+    }
   },
   "$defs": {
     "telemetryType": {
@@ -423,21 +416,7 @@
       }
     },
     "kind": {"enum": ["audio", "video", "data", "event"]},
-    "fill": {
-      "type": "object",
-      "required": ["options", "default"],
-      "additionalProperties": false,
-      "properties": {
-        "options": {
-          "type": "array",
-          "minItems": 1,
-          "uniqueItems": true,
-          "items": {"$ref": "#/$defs/fillName"}
-        },
-        "default": {"$ref": "#/$defs/fillName"}
-      }
-    },
-    "fillName": {"enum": ["repeat", "black", "silence", "empty", "constant", "none"]},
+    "fill": {"enum": ["repeat", "black", "silence", "empty", "constant", "none"]},
     "input": {
       "type": "object",
       "required": ["name", "kind", "formats", "caps", "offset", "margin"],
@@ -583,18 +562,30 @@
     },
     "command": {
       "type": "object",
-      "required": ["args", "keys", "effect", "quantise", "lock", "role", "timing", "digest"],
+      "required": ["args", "keys", "effect", "lock", "role", "timing", "digest"],
+      "additionalProperties": false,
       "properties": {
         "args": {"$ref": "#/$defs/fields"},
         "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         "keys": {"type": "array", "minItems": 1, "items": {"type": "string"}},
         "effect": {"enum": ["set", "step"]},
-        "quantise": {
+        "lock": {"enum": ["none", "scheduled"]},
+        "timing": {
           "type": "object",
-          "required": ["mode"],
+          "required": ["modes", "maxAheadMs", "late"],
           "additionalProperties": false,
-          "properties": {"mode": {"const": "tick"}}
+          "properties": {
+            "modes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"enum": ["immediate", "absolute", "relative"]}
+            },
+            "maxAheadMs": {"type": "integer", "minimum": 0},
+            "late": {"enum": ["earliest", "reject"]}
+          }
         },
+        "ui": {"type": "object"},
         "role": {"enum": ["viewer", "operator", "admin"]},
         "description": {"$ref": "#/$defs/text"}
       }

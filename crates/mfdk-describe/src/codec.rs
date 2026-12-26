@@ -101,6 +101,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The configured group of type `ty` with every key present: a missing key
+/// at its default, `null` for a function that offers no group. A key the
+/// group does not offer is refused.
+pub(crate) fn resolve(ty: Option<Type>, configured: &Value) -> Result<Value, Error> {
+    let none = Value::Object(Map::new());
+    match (ty, configured) {
+        (None, Value::Null) => Ok(Value::Null),
+        (None, v) => encode(&Type::Struct { fields: Vec::new() }, v).map(|_| Value::Null),
+        (Some(ty), v) => {
+            let v = if v.is_null() { &none } else { v };
+            decode(&ty, &encode(&ty, v)?)
+        }
+    }
+}
+
 /// The canonical encoding of `value` as a value of `ty`.
 pub fn encode(ty: &Type, value: &Value) -> Result<Vec<u8>, Error> {
     valid(ty)?;

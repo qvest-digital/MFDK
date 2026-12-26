@@ -712,15 +712,12 @@
             "description": "`not_applied`"
           }
         },
-        "x-mfdk-digest": "sha256:32b97e812a375a5312e4119f968124496187621742a9d9e71b2babefb0c3fe73",
+        "x-mfdk-digest": "sha256:bb886bc7f6e54700b7d0a903699971e5e34a6b1164a1bec3d83f5cda3f2adbb3",
         "x-mfdk-effect": "set",
         "x-mfdk-keys": [
           "/every"
         ],
         "x-mfdk-lock": "none",
-        "x-mfdk-quantise": {
-          "mode": "tick"
-        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",

@@ -550,7 +550,6 @@ for the others.
 | `idempotency_mismatch` | 422 | no | |
 | `idempotency_expired` | 422 | no | |
 | `refused_at_apply` | 422 | no | `record` |
-| `check` | 422 | no | |
 | `locked` | 423 | no | `pending`, `activation_time` |
 | `schedule_full` | 429 | yes | |
 | `too_many_in_flight` | 429 | yes | |
@@ -574,7 +573,6 @@ extensions carry the declaration from the descriptor:
 | `x-mfdk-effect` | `set` or `step` |
 | `x-mfdk-timing` | its apply modes, late policy and `maxAheadMs` |
 | `x-mfdk-lock` | `none` or `scheduled` |
-| `x-mfdk-quantise` | how its apply point is quantised |
 | `x-mfdk-role` | the role it needs |
 
 Its `State` schema is the answer of `GET /api/v1/state` for this

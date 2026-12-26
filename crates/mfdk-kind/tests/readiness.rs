@@ -1,13 +1,9 @@
-//! The handle over the StatefulSets the chart renders in each mode: the
-//! readiness expression, as the library states it and as the chart ships
-//! it in `chart/readiness.json`, holds exactly when a set has its
-//! `ready-min` ready pods; and the upgrades of the roll case roll both
-//! sets. Needs helm; the kind job runs it.
+//! The StatefulSets the chart renders in each mode: their engine count
+//! and `ready-min`; and the upgrades of the roll case roll both sets. Needs helm; the kind job runs it.
 
 use std::path::Path;
 
 use mfdk_kind::cases;
-use mfdk_kind::handle::ready;
 use mfdk_kind::release::{self, Mode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -55,13 +51,7 @@ fn sets_with(descriptor: &[u8], mode: Mode, function: bool, configured: Value) -
 
 #[test]
 #[ignore = "runs helm"]
-fn the_handle_holds_when_each_rendered_set_has_its_ready_minimum() {
-    let shipped: Value = serde_json::from_str(
-        &std::fs::read_to_string(repo().join("chart/readiness.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(shipped, mfdk_chart::readiness());
-    let expressions = [mfdk_chart::READY, shipped["ready"].as_str().unwrap()];
+fn each_rendered_set_has_its_engines_and_a_ready_minimum_within_them() {
     let descriptor = std::fs::read(repo().join("examples/timecode/mfdk.descriptor.json")).unwrap();
     let d: Value = serde_json::from_slice(&descriptor).unwrap();
     for mode in Mode::offered(&d) {
@@ -81,7 +71,7 @@ fn the_handle_holds_when_each_rendered_set_has_its_ready_minimum() {
             "mode {}",
             mode.name()
         );
-        for mut set in sets {
+        for set in sets {
             let replicas = set["spec"]["replicas"].as_i64().unwrap();
             let min: i64 = set["metadata"]["annotations"][MIN]
                 .as_str()
@@ -93,24 +83,6 @@ fn the_handle_holds_when_each_rendered_set_has_its_ready_minimum() {
                 "mode {}: {min} of {replicas}",
                 mode.name()
             );
-            for expr in expressions {
-                set["status"] = json!({"replicas": replicas});
-                assert_eq!(
-                    ready(expr, &set),
-                    Ok(min == 0),
-                    "mode {}, no ready count",
-                    mode.name()
-                );
-                for n in 0..=replicas {
-                    set["status"]["readyReplicas"] = json!(n);
-                    assert_eq!(
-                        ready(expr, &set),
-                        Ok(n >= min),
-                        "mode {}, {n} of {min}",
-                        mode.name()
-                    );
-                }
-            }
         }
     }
 }

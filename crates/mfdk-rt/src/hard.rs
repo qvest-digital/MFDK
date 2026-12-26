@@ -35,7 +35,7 @@ pub trait Step<P> {
     /// that settled by then; above depth 1 a tick settles at the earliest
     /// at the next one's due. A tick the reducer halted is not computed,
     /// and this does not run for it. A class-3 donor copies its state here
-    /// ([`crate::host::Class3Step`]), at depth 1.
+    /// ([`crate::host::Class3`]), at depth 1.
     fn settled(&mut self, tick: u64, next: u64) {
         let _ = (tick, next);
     }

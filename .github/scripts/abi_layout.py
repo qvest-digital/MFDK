@@ -6,7 +6,8 @@ constant, type alias and function keeps its definition, every struct
 member its type and offset, and a member added later starts at or after
 the struct's base size, so it never lies in an older caller's tail
 padding. MFDK_ABI_MINOR never falls, and rises whenever the layout
-grows: a struct, member, constant, type alias or function is added.
+grows: a struct, member, constant, type alias or function is added. A
+struct of REDEFINED may take another layout once, at the minor named.
 
 Usage: abi_layout.py BASE NEW
 """
@@ -55,6 +56,8 @@ def layout(text: str) -> dict:
 
 
 MINOR = "MFDK_ABI_MINOR"
+# The minor that gives a struct a new layout, held to from then on.
+REDEFINED = {"mfdk_command_desc": 12}
 
 
 def minor(constants: dict) -> int:
@@ -80,6 +83,8 @@ def breaks(base: str, new: str) -> list[str]:
     elif grew and now == was:
         out.append(f"the layout grew, so {MINOR} rises above {was}")
     for name, s in b["structs"].items():
+        if was < REDEFINED.get(name, 0) <= now:
+            continue
         t = n["structs"].get(name)
         if t is None:
             out.append(f"struct {name} is gone")

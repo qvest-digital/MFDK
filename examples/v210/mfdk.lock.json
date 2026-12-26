@@ -1,1 +1,1 @@
-{"commands":{},"descriptor":"sha256:d24f0ade845c6c3bcef99f9dbb8fff64ce5dc52e31603db5ccef3c1b4b3ca3d6","format":"mfdk-lock/v1","key":{"backends":[],"computeVersion":1,"depths":{"video":1},"derivationVersion":1,"extensions":[],"stateMaxBytes":1048576}}
+{"commands":{},"descriptor":"sha256:2f5a547e14640f417174c0706fda33637f3c116b5ba743075b4761d52305fb87","format":"mfdk-lock/v1","key":{"backends":[],"computeVersion":1,"depths":{"video":1},"derivationVersion":1,"extensions":[],"stateMaxBytes":1048576}}

@@ -18,7 +18,7 @@ pub struct Config {}
 
 #[derive(mfdk::Commands, Clone)]
 pub enum Cmd {
-    #[mfdk(name = "set", keys = ["/on"], affects = [FIRST])]
+    #[mfdk(name = "set", keys = ["/on"])]
     Set { on: bool },
 }
 

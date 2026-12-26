@@ -324,6 +324,19 @@ fn refused(call: &str, reason: &str) {
     );
 }
 
+/// Refuses a function whose structs are laid out as this library does not
+/// read them.
+pub fn check_abi(major: u32, minor: u32) -> Result<(), String> {
+    if major == MFDK_ABI_MAJOR && (MFDK_ABI_MINOR_MIN..=MFDK_ABI_MINOR).contains(&minor) {
+        return Ok(());
+    }
+    Err(format!(
+        "the function is built at ABI {major}.{minor}, and the library takes \
+         {MFDK_ABI_MAJOR}.{MFDK_ABI_MINOR_MIN} to {MFDK_ABI_MAJOR}.{MFDK_ABI_MINOR}: \
+         rebuild against this mfdk.h"
+    ))
+}
+
 /// Refuses a domain whose execution class is not `class`, which the entry
 /// point `call` runs.
 fn hosts(rt: &Runtime, class: &str, call: &str) -> Result<(), mfdk_status> {
@@ -377,7 +390,8 @@ pub unsafe extern "C" fn mfdk_runtime_create(
     if out.is_null() {
         return MFDK_ERR_ARG;
     }
-    if c.abi_major != MFDK_ABI_MAJOR || c.abi_minor > MFDK_ABI_MINOR {
+    if let Err(why) = check_abi(c.abi_major, c.abi_minor) {
+        refused("mfdk_runtime_create", &why);
         return MFDK_ERR_ABI;
     }
     // SAFETY: NULL or the caller's function table, which outlives the
@@ -1467,9 +1481,8 @@ mod tests {
     }
 
     // A C extension runs as the runtime runs a Rust one: its hooks in
-    // order around the ticks, its absent device as exit 75 or 78, its
-    // metric family under the extension's name and its staging hook as the
-    // buffers' source. The device and the extension reach the descriptor,
+    // order around the ticks, its absent device as exit 75 or 78 and its
+    // staging hook as the buffers' source. The device and the extension reach the descriptor,
     // and a table built against another ABI major is refused.
     #[test]
     fn a_c_extension_and_device_reach_the_runtime() {
@@ -1522,7 +1535,7 @@ mod tests {
             started.stop().unwrap();
             assert_eq!(log(), "configure;provision;contribute;start;drain;stop;");
 
-            let mut r = mfdk::ext::Registry::new("cext");
+            let mut r = mfdk::ext::Registry::default();
             extensions[0].hooks_of().unwrap().contribute(&mut r);
             let mut bufs = mfdk_mxl::write::staging_buffers(r.staging_alloc(), 2, 64).unwrap();
             bufs[0][63] = 1;

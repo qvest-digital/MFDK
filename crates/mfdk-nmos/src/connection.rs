@@ -369,15 +369,13 @@ pub fn patch(
     }
     let (status, at, requested) = match mode {
         // A null mode cancels what is pending, and stages the rest.
-        Some(None) => {
-            if state.pending.is_some() {
+        None | Some(None) => {
+            if mode.is_some() && state.pending.is_some() {
                 noted(wrote, backend.cancel(port))?;
             }
             let args = json!({"params": params, "activation": null});
-            {
-                let sent = noted(wrote, backend.submit(port, args, received))?;
-                (sent.0, None, None)
-            }
+            let (status, _) = noted(wrote, backend.submit(port, args, received))?;
+            (status, None, None)
         }
         Some(Some(_)) => {
             let resolved = port.resolve(params.clone(), domain)?;
@@ -385,13 +383,6 @@ pub fn patch(
             let args = json!({"params": resolved, "activation": requested});
             let (status, at) = noted(wrote, backend.submit(port, args, received))?;
             (status, at, requested)
-        }
-        None => {
-            let args = json!({"params": params, "activation": null});
-            {
-                let sent = noted(wrote, backend.submit(port, args, received))?;
-                (sent.0, None, None)
-            }
         }
     };
     params["activation"] = activation(requested.as_ref(), at);

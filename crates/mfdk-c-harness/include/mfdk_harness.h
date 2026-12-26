@@ -21,7 +21,7 @@ typedef struct mfdk_harness_result mfdk_harness_result;
 /* A harness over fn, with the parameters config_json gives and the
  * defaults for the rest; NULL for all defaults. abi_major and abi_minor
  * are MFDK_ABI_MAJOR and MFDK_ABI_MINOR: MFDK_ERR_ABI for another major
- * or a newer minor, as mfdk_runtime_create. On an error, the reason is
+ * or a minor mfdk_runtime_create refuses. On an error, the reason is
  * in error unless it is NULL. */
 mfdk_status mfdk_harness_new(uint32_t abi_major, uint32_t abi_minor, const mfdk_function* fn,
                              const char* config_json, mfdk_buf* error, mfdk_harness** out);

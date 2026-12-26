@@ -27,6 +27,12 @@ int main(void) {
     if (mfdk_harness_new(MFDK_ABI_MAJOR + 1, 0, &tcgen, NULL, error, &h) != MFDK_ERR_ABI ||
         mfdk_harness_new(MFDK_ABI_MAJOR, MFDK_ABI_MINOR + 1, &tcgen, NULL, error, &h) != MFDK_ERR_ABI)
         return fail("abi", error);
+    if (mfdk_harness_new(MFDK_ABI_MAJOR, 11, &tcgen, NULL, error, &h) != MFDK_ERR_ABI)
+        return fail("minor 11", error);
+    size_t len = 0;
+    const char* why = (const char*)mfdk_buf_data(error, &len);
+    if (len < 27 || memcmp(why + len - 27, "rebuild against this mfdk.h", 27) != 0)
+        return fail("minor 11's reason", error);
     if (mfdk_harness_new(MFDK_ABI_MAJOR, MFDK_ABI_MINOR, &tcgen,
                          "{\"grain_rate\":{\"numerator\":25,\"denominator\":1}}", error, &h) != MFDK_OK)
         return fail("new", error);
@@ -35,7 +41,7 @@ int main(void) {
     if (mfdk_harness_command_at(h, 100, "jam", "{\"tc_frames\":180000}", error) != MFDK_OK)
         return fail("jam", error);
     if (mfdk_harness_command_at(h, 1, "nope", NULL, error) != MFDK_ERR_ARG) return fail("nope", error);
-    size_t len = 0;
+    len = 0;
     const uint8_t* reason = mfdk_buf_data(error, &len);
     if (len != 15 || memcmp(reason, "no command nope", 15) != 0) return fail("nope's reason", error);
 

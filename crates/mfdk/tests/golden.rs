@@ -32,7 +32,7 @@ pub struct Config {
 
 #[derive(mfdk::Commands, Clone)]
 pub enum Cmd {
-    #[mfdk(name = "set", keys = ["/add"], affects = [DST])]
+    #[mfdk(name = "set", keys = ["/add"])]
     Set { add: u8 },
 }
 

@@ -33,7 +33,7 @@ a part works; reference pages list what it holds.
   needs its [Reading by index](concepts/mxl-io.md#reading-by-index) and
   [Input state and source](concepts/mxl-io.md#input-state-and-source).
 - [Extensions and devices](concepts/extensions.md): hooks around the
-  function's start and stop, metric families, and devices.
+  function's start and stop, and devices.
 - [Telemetry topics](concepts/telemetry.md): values `process` publishes
   each tick, such as meters, and how the view stream sends them.
 - [Change classes](concepts/change-classes.md): what a change of each
