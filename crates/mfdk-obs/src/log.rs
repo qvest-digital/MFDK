@@ -246,7 +246,7 @@ pub struct Record {
 
 /// Writes records as JSON lines.
 pub struct Logger {
-    context: Map<String, Value>,
+    context: OnceLock<Map<String, Value>>,
     out: Mutex<Box<dyn Write + Send>>,
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
     suppressed: Arc<AtomicU64>,
@@ -257,7 +257,7 @@ pub struct Logger {
 impl Logger {
     pub fn new(out: Box<dyn Write + Send>) -> Logger {
         Logger {
-            context: Map::new(),
+            context: OnceLock::new(),
             out: Mutex::new(out),
             buckets: Mutex::new(HashMap::new()),
             suppressed: Arc::default(),
@@ -384,7 +384,7 @@ impl Logger {
         r.insert("event".into(), id.into());
         r.insert("msg".into(), msg.into());
         r.insert("kind".into(), kind.into());
-        r.extend(self.context.clone());
+        r.extend(self.context.get().cloned().unwrap_or_default());
         if let Value::Object(fields) = fields {
             for (k, v) in fields {
                 r.entry(k).or_insert(v);
@@ -404,16 +404,11 @@ pub fn logger() -> &'static Logger {
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 /// Sets the fields every later record carries, such as the function and
-/// the replica slot. Returns false if the logger is already initialized,
-/// even when no record has been written.
+/// the replica slot. Returns false, changing nothing, once they are set.
 pub fn context(fields: &[(&str, &str)]) -> bool {
-    let mut l = Logger::new(Box::new(std::io::stdout()));
-    l.context = fields
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
-        .collect();
-    LOGGER.set(l).is_ok()
+    let set = fields.iter().filter(|(_, v)| !v.is_empty());
+    let set = set.map(|(k, v)| ((*k).to_owned(), Value::from(*v)));
+    logger().context.set(set.collect()).is_ok()
 }
 
 /// Writes `event` with `msg` and `fields`, a JSON object or null, through
@@ -489,8 +484,9 @@ mod tests {
     #[test]
     fn a_record_is_one_json_line_with_its_event_and_context() {
         let lines = Lines::default();
-        let mut l = Logger::new(Box::new(lines.clone()));
-        l.context.insert("replica".into(), "1".into());
+        let l = Logger::new(Box::new(lines.clone()));
+        let context = Map::from_iter([("replica".to_owned(), "1".into())]);
+        l.context.set(context).unwrap();
         l.log(
             events::INPUT_MARGIN,
             "input a: margin 12000 us",
@@ -504,6 +500,16 @@ mod tests {
         assert_eq!(r["replica"], "1");
         assert_eq!(r["margin_ns"], 12_000_000);
         assert!(r["ts"].as_str().unwrap().ends_with('Z'));
+    }
+
+    // A record written before the context is set does not lose it.
+    #[test]
+    fn a_context_set_after_a_record_is_kept() {
+        log(events::EXIT, "", Value::Null);
+        assert!(context(&[("pod", "p-0"), ("slot", "")]));
+        let held = Map::from_iter([("pod".to_owned(), "p-0".into())]);
+        assert_eq!(logger().context.get(), Some(&held));
+        assert!(!context(&[("pod", "p-1")]));
     }
 
     #[test]
