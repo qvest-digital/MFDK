@@ -248,6 +248,12 @@ A set withholds a tick rather than write it differently. These cases remain.
   a cause to refuse its start while it looks up a peer's name exits only once
   the lookup ends, 10 s where the name server does not answer. Until then it
   logs no cause.
+- **State kept, and short ticks.** A function that keeps state and offers a set
+  runs no video, data or event tick below 12 ms, so none at 100 frames a second.
+  Depth 1 is refused for the tick, depth 2 for the state
+  ([admission](../reference/descriptor.md#admission)), also where it is installed as a
+  singleton. Audio is not affected. Offer only the singleton, or keep no state,
+  and declare depth 2.
 - **NMOS takes no credentials.** Whoever reaches the port
   [can switch ports](nmos.md#connection-api).
 - **Crashes outside MFDK's threads.** A crash on a thread the function or a
