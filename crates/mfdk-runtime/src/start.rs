@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 
 use mfdk_describe::codec;
 use mfdk_describe::declare::{AsValue, Vocabulary};
-use mfdk_describe::describe::{Component, Describe, Extension, InputFlows, Plan, Ui, check_plan};
+use mfdk_describe::describe::{
+    Component, Describe, Extension, InputFlows, Mode, Plan, Ui, check_plan,
+};
 use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
 use mfdk_describe::family::{Families, Members, resolve};
 use mfdk_describe::jcs;
@@ -199,13 +201,14 @@ pub fn check<F: Component>(
         == true;
     let selected = mode(&descriptor, &redundancy);
     let named = match selected {
-        "singleton" => "1",
-        "lockstep" => "n",
-        _ => "2w",
+        Mode::Singleton => "1",
+        Mode::Lockstep => "n",
+        Mode::TwoPlusWitness => "2w",
     };
     if mode_var != named {
         return Err(Exit::refused(format!(
-            "MFDK_MODE {mode_var}: parameters.json selects {selected}, MFDK_MODE {named}"
+            "MFDK_MODE {mode_var}: parameters.json selects {}, MFDK_MODE {named}",
+            selected.name()
         )));
     }
     let config = codec::encode(&F::Config::ty(), &values)
@@ -223,7 +226,7 @@ pub fn check<F: Component>(
     let outputs = booked("output", &component["outputs"], &outs, &families.outputs)?;
     let hash = config_hash(&descriptor, &values, &redundancy, &timing, &families);
     let replica = match selected {
-        "singleton" => None,
+        Mode::Singleton => None,
         _ if timing["aheadMs"].as_u64().is_some_and(|ms| ms > 0) => {
             return Err(Exit::refused(
                 "timing.aheadMs: a replicated set writes no earlier than the clock in this version",
@@ -232,7 +235,7 @@ pub fn check<F: Component>(
         _ => Some(replica(
             &var,
             &descriptor,
-            selected == "2w",
+            selected == Mode::TwoPlusWitness,
             &hash,
             identity(&descriptor, &values, &pins)?,
         )?),
