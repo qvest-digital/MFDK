@@ -442,6 +442,26 @@ set included; one begun right after an install or a whole-set restart
 waits until the engines are available. Its arguments are `--name=value`
 tokens only, and a binary skips a name it does not know.
 
+### After a refused or stuck upgrade
+
+A failed gate Job is kept, with the cause in its termination message; so is
+that of a new pod that exits. `kubectl describe` shows both. The old version
+stays on air meanwhile.
+
+1. Where the set was not healthy, a voter was down or the witness not ready,
+   repair it and upgrade again.
+2. Where the version cannot join, the same upgrade fails each time. The gate
+   names the wire version or the snapshot format, or the new engine exits 78 for
+   the config hash, a command or the stored state, or it finds no memory to copy,
+   where the function keeps state and the compatibility key is new. If pods were replaced, go
+   back with `helm rollback`, which keeps the commands. Install the version anew
+   when the output may stop; the commands are then lost.
+3. After a rollback of N engines, delete the pod of the failed version if it
+   [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
+   `kubectl delete pod`, never with `--force`: neither Kubernetes nor MFDK
+   replaces it, and the set runs one engine short. With a witness the leader
+   deletes it.
+
 ### A late witness
 
 The gate lets an upgrade roll while the witness is
@@ -585,7 +605,9 @@ token needs a restart of the pods. Neither is removed on uninstall.
 Install with Helm against the cluster. A render without one, as
 `helm template` makes, cannot read back the Secrets the chart generated:
 each has a new peer CA, API token and session key, and applying it
-replaces the ones the running engines use.
+replaces the ones the running engines use. So a tool that renders the chart by
+itself and applies the result must not run on a live instance. Such a render also
+has no [roll gate](#roll-gate) and does not refuse a changed mode.
 
 ## Versions and tests
 

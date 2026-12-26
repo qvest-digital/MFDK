@@ -84,7 +84,13 @@ update only while every engine is ready.
   upgrade to the old version instead can be refused by the
   [roll gate](../reference/chart.md#roll-gate), which counts the failed engine
   as down. Without a witness, delete a pod of the failed version that
-  [stays](departures.md#the-pod-a-revert-left-behind).
+  [stays](departures.md#the-pod-a-revert-left-behind). The
+  [steps](../reference/chart.md#after-a-refused-or-stuck-upgrade) are in the
+  chart's reference.
+- **A chart rendered without the cluster.** Applied to a running instance it
+  [replaces](../reference/chart.md#refusals) the certificate authority, the API
+  token and the session key its engines use. Install and update with Helm against
+  the cluster.
 - **A new witness that does not start.** Its image cannot be pulled, for example,
   or its version is incompatible and
   [no gate ran](../reference/chart.md#roll-gate). The engine to be replaced next
