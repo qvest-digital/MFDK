@@ -24,8 +24,10 @@ impl LibmxlMonitoring {
     /// `path` names a libmxl-monitoring. Its initialisers, and those of the
     /// libmxl it loads, run here.
     pub unsafe fn open(path: impl AsRef<OsStr>) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        // SAFETY: the caller's contract.
         let lib = unsafe { Self::new(path) }?;
         let mut context = ptr::null_mut();
+        // SAFETY: null options are the defaults, and `context` outlives the call.
         let status = unsafe { lib.mxlMonitoringCreate(ptr::null(), &mut context) };
         if status != super::MXL_STATUS_OK {
             return Err(format!("mxlMonitoringCreate: status {status}").into());
@@ -35,6 +37,8 @@ impl LibmxlMonitoring {
         // so a larger one needs room.
         let mut room = [(); 8].map(|()| mxlMonitoringFlowSnapshot::default());
         let mut count = 1;
+        // SAFETY: the context was created above, the name is a C string, and
+        // `room` holds more than the one snapshot `count` asks for.
         let status = unsafe {
             let role = MXL_MONITORING_ROLE_READER;
             match lib.mxlMonitoringAddFlow(context, c"open".as_ptr(), role, &mut flow) {
@@ -44,6 +48,7 @@ impl LibmxlMonitoring {
                 failed => failed,
             }
         };
+        // SAFETY: the context was created above and is not used again.
         unsafe { lib.mxlMonitoringDestroy(context) };
         if status != super::MXL_STATUS_OK {
             return Err(format!("no snapshot of a new flow: status {status}").into());
