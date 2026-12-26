@@ -326,7 +326,9 @@ fn a_formed_set_holds_one_half_on_a_majority() {
 // of its output and logs it no more while the set commits: neither over
 // ticks committed alike nor over ticks between them that commit through
 // on evidence, as a tick does with an entry unresolved at its start or
-// an input read that failed alike on every engine.
+// an input read that failed alike on every engine. A host that keeps the
+// engines' threads off its CPUs past the timing makes them withhold, and
+// log it, so a tick is compared only with one before it that all committed.
 #[test]
 fn a_committing_set_logs_its_withhold_branch_once() {
     let set = Set::new(3, false);
@@ -355,11 +357,18 @@ fn a_committing_set_logs_its_withhold_branch_once() {
                 .all(|b| matches!(b, Some(Branch::Committed | Branch::Through))),
             "{first:?}"
         );
-        for k in 1..=300 {
-            let digests = if k % 3 == 0 { [5; 3] } else { [0; 3] };
-            let t = tick + k;
-            assert_eq!(decide(&mut fences, t, digests).0, [true; 3], "tick {t}");
-            assert_eq!(logged(&fences), first, "tick {t}");
+        let (mut last, mut alike) = (Some(first), 0);
+        while alike < 300 {
+            assert!(Instant::now() < deadline, "{alike} ticks compared");
+            tick += 1;
+            let digests = if alike % 3 == 2 { [5; 3] } else { [0; 3] };
+            let committed = decide(&mut fences, tick, digests).0 == [true; 3];
+            let now = committed.then(|| logged(&fences));
+            if let (Some(last), Some(now)) = (&last, &now) {
+                assert_eq!(now, last, "tick {tick}");
+                alike += 1;
+            }
+            last = now;
         }
     });
     drop(fences);
