@@ -53,7 +53,7 @@ fn rate() -> Rate {
 
 /// io.json configuring the members and the output, and parameters.json with
 /// three channels, a block of 960 samples and `redundancy`.
-fn book(b: &mut Booking, redundancy: &str) {
+fn configure(b: &mut Booking, redundancy: &str) {
     let inputs = MEMBERS.map(|(port, id, _)| {
         format!(r#"{{"direction":"Input","port":"{port}","type":"MxlFlow","id":"{id}"}}"#)
     });
@@ -192,7 +192,7 @@ fn members_on_their_channels(dir: &Path, flows: &[String], tend: &mut dyn FnMut(
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
     let mut b = Booking::new("members");
-    book(&mut b, r#"{"enabled":false,"witness":false}"#);
+    configure(&mut b, r#"{"enabled":false,"witness":false}"#);
     let nmos = process::free();
     b.set("MFDK_NMOS_LISTEN", &nmos);
     b.set("MFDK_API_LISTEN", "127.0.0.1:0");
@@ -285,7 +285,7 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
 fn set_puts_each_member_on_the_channel_of_its_place(mut set: Set, witness: bool) {
     let redundancy = format!(r#"{{"enabled":true,"witness":{witness}}}"#);
     for b in &mut set.engines {
-        book(b, &redundancy);
+        configure(b, &redundancy);
     }
     let _sources = Sources::start(&set.dir.join("mxl"));
     let flows: Vec<String> = (0..set.engines.len() as u32)
@@ -371,7 +371,7 @@ fn listening() {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_silence_is_as_long_as_the_block() {
     let mut b = Booking::new("silence");
-    book(&mut b, r#"{"enabled":false,"witness":false}"#);
+    configure(&mut b, r#"{"enabled":false,"witness":false}"#);
     let ops = process::free();
     b.set("MFDK_OPS_LISTEN", &ops);
     let sources = Sources::start(&b.dir.join("mxl"));

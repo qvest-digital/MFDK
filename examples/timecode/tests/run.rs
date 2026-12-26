@@ -98,7 +98,7 @@ fn another_lock_is_refused() {
 // io.json that configures an output twice or a port the function does not
 // declare are refused before anything is opened.
 #[test]
-fn a_booking_it_cannot_run_is_refused() {
+fn an_instance_it_cannot_run_is_refused() {
     let mut b = Booking::new("mode");
     b.set("MFDK_MODE", "n");
     refused(&b.run(), "MFDK_MODE n: parameters.json selects singleton");

@@ -68,7 +68,7 @@ impl Booking {
         fs::create_dir_all(dir.join("config")).unwrap();
         domain(&dir.join("mxl"));
         let descriptor = fs::read(Path::new(DIR).join("mfdk.descriptor.json")).unwrap();
-        let mut booking = Booking {
+        let mut instance = Booking {
             env: vec![
                 (
                     "MFDK_DESCRIPTOR_DIGEST",
@@ -93,14 +93,14 @@ impl Booking {
             dir,
             bin: bin().to_string(),
         };
-        booking.write(
+        instance.write(
             "parameters.json",
             r#"{"redundancy":{"enabled":false,"witness":false}}"#,
         );
         let io =
             format!(r#"[{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{FLOW}"}}]"#);
-        booking.write("io.json", &io);
-        booking
+        instance.write("io.json", &io);
+        instance
     }
 
     pub fn write(&mut self, name: &str, text: &str) {
