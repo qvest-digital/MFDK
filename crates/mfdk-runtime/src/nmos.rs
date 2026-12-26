@@ -507,7 +507,7 @@ impl Nmos {
     /// Removes the Node, and with it every resource of the instance, from
     /// every registry, as any of them may hold it. The caller is the
     /// supervisor, whose beat the liveness probe reads: it waits
-    /// [`DELETE`] at most, over a registry's step under way, a name's
+    /// `DELETE` at most, over a registry's step under way, a name's
     /// lookup and every registry, each asked by a thread of its own.
     pub fn delete(&self) {
         let (discovery, node) = (self.discovery.clone(), self.ids.id(&["node"]));
