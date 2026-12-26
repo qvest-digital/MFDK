@@ -130,7 +130,9 @@ conditions, which every one of those exchanges has to meet:
 Past either, an engine left alone would withhold ticks until the
 replacement commits, so no engine is let go. Out of contact for 5 s, the
 witness turns unready, and the roll gate refuses an upgrade that rolls an
-engine. `MfdkClockUnverified` fires after 1 min past the first condition.
+engine. Past the first condition `MfdkClockUnverified` fires after 1 min,
+and [`MfdkClockSpareLost`](verification.md#two-voters-apart) too, that one
+also where a single engine is past it.
 For the second only `MfdkNotReady` does, after 5 min and where
 kube-state-metrics is scraped. A witness in contact now and then stays
 ready, and neither may fire; an engine told to stop then goes on writing

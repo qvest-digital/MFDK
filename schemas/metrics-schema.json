@@ -708,6 +708,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_clock_peer_verified",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the peer's clock lies within the guard of this voter's, 0 while not, NaN while the peer is out of contact",
+      "labels": {"peer": "slot"},
+      "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_clock_guard_seconds",
       "type": "gauge",
       "unit": "seconds",

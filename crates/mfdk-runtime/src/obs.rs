@@ -2001,7 +2001,7 @@ pub(crate) mod tests {
             let count_of = |ports, more| series(profile, ports, more, false);
             let base = count_of((0, 0), (2, 1));
             let per_peer = count_of((0, 0), (3, 1)) - base;
-            assert_eq!(per_peer, if profile == "singleton" { 0 } else { 10 });
+            assert_eq!(per_peer, if profile == "singleton" { 0 } else { 11 });
             assert_eq!(count_of((0, 0), (2, 2)) - base, 9, "per command");
             for (histogram, most) in [(false, 32), (true, 51)] {
                 let count = |i, o| series(profile, (i, o), (2, 1), histogram);

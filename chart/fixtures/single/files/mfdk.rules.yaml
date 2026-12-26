@@ -227,6 +227,23 @@ groups:
           ) > 0
         for: 2m
         labels: {severity: warning}
+      # A voter keeps its clock verified as long as those within the guard,
+      # itself included, are a majority. Without one of them more it does so
+      # only while fewer than half of its peers are outside. Of n voters,
+      # the witness included, at least n - 1, as many as each has peers,
+      # are past that: at three as soon as two do not verify each other. A
+      # peer out of contact, NaN, counts as none outside.
+      - alert: MfdkClockSpareLost
+        expr: |
+          count by (namespace, release) (
+            2 * count by (namespace, release, pod) (mfdk_clock_peer_verified == 0)
+            >= count by (namespace, release, pod) (mfdk_clock_peer_verified)
+          )
+          >= max by (namespace, release) (
+            count by (namespace, release, pod) (mfdk_clock_peer_verified)
+          )
+        for: 1m
+        labels: {severity: warning}
       # The echoes of a majority reach the replica far too late, or not at
       # all: it withholds what ends past them.
       - alert: MfdkFenceHeld

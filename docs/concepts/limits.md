@@ -220,6 +220,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   replace its pod to end this.
 - **One engine down and the clocks of the rest apart.** No majority of clocks
   agrees, and nothing is written until they do or the engine is back.
+  `MfdkClockSpareLost` fires [before that](verification.md#two-voters-apart),
+  while every engine still runs.
 - **A tick no engine wrote.** A reader of an output merged in order can also
   miss the next grain.
 

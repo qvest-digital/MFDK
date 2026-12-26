@@ -1,7 +1,7 @@
 //! What a voter measures of its peers, as series of its registry: its own
 //! send jitter, and per peer slot the age of the last report heard
 //! directly, the round trip of its own reports, the offset of the peer's
-//! clock, the reports sent to it and the handshakes that failed.
+//! clock and whether it lies within the guard, the reports sent to it and the handshakes that failed.
 
 use std::io;
 
@@ -53,6 +53,7 @@ struct Peer {
     age: Gauge,
     rtt: Gauge,
     offset: Gauge,
+    within: Gauge,
 }
 
 impl Peers {
@@ -71,6 +72,7 @@ impl Peers {
                     age: unmeasured("mfdk_peer_contact_age_seconds", &[("peer", &slot)]),
                     rtt: unmeasured("mfdk_peer_rtt_seconds", &[("peer", &slot)]),
                     offset: unmeasured("mfdk_clock_offset_seconds", &[("peer", &slot)]),
+                    within: unmeasured("mfdk_clock_peer_verified", &[("peer", &slot)]),
                     heard: None,
                     slot,
                 })
@@ -88,6 +90,8 @@ impl Peers {
                 let offset = l.and_then(|l| c.clock_offset(l.node)).map(|(o, _)| o);
                 p.rtt.set(seconds(l.and_then(|l| c.round_trip(l.node))));
                 p.take(l.map(|l| l.at), offset, now);
+                let within = l.and_then(|l| c.clock_within(l.node, now));
+                p.within.set(within.map_or(f64::NAN, f64::from));
             }
         });
     }
