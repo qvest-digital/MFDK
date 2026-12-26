@@ -860,7 +860,9 @@ impl Engines {
 /// (`rejoins`) or a diverged engine resync (`resyncs`), for them, to
 /// start again and join: the exits [`Restarting`] starts again.
 pub fn past_budget(code: Option<i32>, said: &str, rejoins: bool, resyncs: bool) -> bool {
-    let last = said.lines().last().unwrap_or_default();
+    // The API's thread can log the command it answers after the exit.
+    let last = said.lines().rfind(|l| *l != "mfdk: command");
+    let last = last.unwrap_or_default();
     let budget =
         last.starts_with("mfdk: exit 1: tick ") && last.contains("beyond the catch-up budget");
     let rejoin = |cause: &str| {
@@ -881,6 +883,9 @@ fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
     assert!(past_budget(Some(75), resync, false, true));
     let budget = "mfdk: exit 1: tick 9 beyond the catch-up budget\n";
     assert!(past_budget(Some(1), budget, false, false));
+    let answered = |then: &str| past_budget(Some(1), &format!("{budget}{then}\n"), false, false);
+    assert!(answered("mfdk: command"));
+    assert!(!answered("mfdk: ready"));
     // The line alone excuses no other end, a signal's included.
     for code in [None, Some(0), Some(75)] {
         assert!(!past_budget(code, budget, true, true), "{code:?}");
