@@ -12,6 +12,7 @@ use mfdk_c::function::{CConfig, CFn};
 
 #[link(name = "mfdk_c_fixture", kind = "static")]
 unsafe extern "C" {
+    static fx_copy: mfdk_function;
     static fx_events: mfdk_function;
     static fx_wrong_media: mfdk_function;
     static fx_audio: mfdk_function;
@@ -330,4 +331,13 @@ fn a_constant_fill_without_a_callback_for_its_content_is_refused() {
         why.contains("input in fills with MFDK_FILL_CONSTANT"),
         "{why}"
     );
+}
+
+#[test]
+fn a_declared_state_bound_is_the_descriptors() {
+    let _one = one();
+    // SAFETY: the fixture's table is a static the C code initialises.
+    mfdk_c::hold(unsafe { fx_copy }).expect("fx_copy declares");
+    let c = mfdk_describe::descriptor::descriptor::<CFn>().unwrap();
+    assert_eq!(c["components"][0]["state"]["maxBytes"], 4096);
 }

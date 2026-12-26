@@ -43,6 +43,7 @@ static mfdk_status cp_describe(void* user, mfdk_describer* d) {
                                       .format = "video/smpte291"},
                   &CP_OUT);
     mfdk_d_state(d, 1, copy_fields, 2, sizeof(copy_state));
+    mfdk_d_state_max_bytes(d, 4096);
     return mfdk_d_command(d, &(mfdk_command_desc){
                                  .struct_size = sizeof(mfdk_command_desc), .type_id = 0,
                                  .name = "mark", .keys = copy_keys, .nkeys = 2,
