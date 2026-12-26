@@ -713,7 +713,8 @@ request refused 401 or 403 is an `auth.refused` record instead, under
 the event rate limit: its `method`, `target` and `status`, and the
 principal's `issuer`, `subject` and `roles` when it has one. A `POST`
 refused for its body, its schema or the in-flight limit leaves
-neither.
+neither. A `command` or `cancel` on the view stream leaves the records
+its `POST` would.
 
 A connection PATCH through the
 [Connection API](../concepts/nmos.md#connection-api) leaves an `audit`

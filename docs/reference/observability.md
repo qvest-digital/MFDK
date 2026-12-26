@@ -341,7 +341,7 @@ runtime leaves it as the environment gives it.
 | `auth.issuer_recovered` | info | the issuer's keys are fetched again after either |
 | `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
 | `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
-| `auth.refused` | info | a command request without a valid identity; `method` and `target` |
+| `auth.refused` | info | a command request refused for its identity or role; `method`, `target` and `status` |
 | `nmos.domain_unread` | warn | the MXL domain's `domain_def.json` gives no id, which the Connection API names: the process is not ready until it does |
 | `nmos.unregistered` | warn | Discovery found no compatible registry and retries while the Node API runs, or `MFDK_NMOS_INSTANCE` is missing and the Node API is off |
 | `nmos.registered` | info | the registrar registered resources anew; `registry` |

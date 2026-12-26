@@ -53,7 +53,7 @@ use crate::activation::format_time;
 use crate::telemetry::{self, Feed};
 use crate::{
     Admission, Api, Audit, Backend, Cursor, IN_FLIGHT, Limit, MAX_KEY, Pending, Problem, Record,
-    Status, VIEWER_ROLE, authorised, id_string, parse_id, problem,
+    Status, VIEWER_ROLE, authorised, id_string, parse_id, problem, refused,
 };
 use mfdk_describe::codec;
 use std::future::Future;
@@ -489,7 +489,8 @@ fn call<'a, B: Backend>(
         let target = message["target"].as_str().and_then(parse_id);
         let target = target.ok_or_else(|| malformed("target"))?;
         let name = format!("{}:cancel", id_string(target));
-        let (mut by, audit) = api.cancelling(&name, Some(principal.clone()))?;
+        let (mut by, audit) = (api.cancelling(&name, Some(principal.clone())))
+            .inspect_err(|p| refused(&Method::POST, &name, Some(principal), p.status()))?;
         by.via = Via::Ws;
         let answer = backend.cancel(target, by, Some(key.clone()));
         return Ok(Box::pin(async move { (json!(key), answer.await, audit) }));
@@ -501,8 +502,12 @@ fn call<'a, B: Backend>(
     }
     let body = serde_json::to_vec(&body).map_err(|e| malformed(&e.to_string()))?;
     let (mut request, audit) =
-        (api.submission(name, &body, Some(key.clone()), Some(principal.clone())))
-            .inspect_err(|p| api.counted.refused(name, p))?;
+        (api.submission(name, &body, Some(key.clone()), Some(principal.clone()))).inspect_err(
+            |p| {
+                api.counted.refused(name, p);
+                refused(&Method::POST, name, Some(principal), p.status());
+            },
+        )?;
     request.principal.via = Via::Ws;
     let (name, counted) = (name.to_owned(), api.counted.clone());
     let answer = backend.submit(request, false);

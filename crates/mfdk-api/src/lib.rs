@@ -669,12 +669,8 @@ impl Api {
             let body = body.map(|b| b.to_bytes()).unwrap_or_default();
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
             audit.answered(status, &body);
-        } else if let Some(line) = refusal(&method, target, who.as_ref(), status) {
-            mfdk_obs::log::log(
-                mfdk_obs::log::events::AUTH_REFUSED,
-                "a command request refused for its identity or role",
-                line,
-            );
+        } else {
+            refused(&method, target, who.as_ref(), status);
         }
         response
     }
@@ -842,6 +838,18 @@ const VIEWER_ROLE: &str = "viewer";
 
 /// The role a request that preempts a lock needs beside the command's.
 const PREEMPT_ROLE: &str = "preempt";
+
+/// Writes the [`refusal`] of a command request answered `status`, if it
+/// is one.
+fn refused(method: &Method, target: &str, principal: Option<&Principal>, status: u16) {
+    if let Some(line) = refusal(method, target, principal, status) {
+        mfdk_obs::log::log(
+            mfdk_obs::log::events::AUTH_REFUSED,
+            "a command request refused for its identity or role",
+            line,
+        );
+    }
+}
 
 /// The `auth.refused` line of a command request answered `status`: a
 /// request refused 401 or 403 for its identity or role leaves one, under
