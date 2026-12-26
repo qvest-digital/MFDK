@@ -19,7 +19,7 @@
 //! [`Latency`] derives a domain's command latency from its declaration,
 //! which the descriptor test prints.
 
-use mfdk_time::{Rate, hold, starting_window};
+use mfdk_time::{COMMIT_NS, Rate, hold, starting_window};
 use serde_json::{Map, Value, json};
 
 use crate::codec;
@@ -199,8 +199,6 @@ pub fn hashed(timing: &Value) -> Option<Value> {
     (!hashed.is_empty()).then_some(Value::Object(hashed))
 }
 
-/// The leader's commit time c in the lead, in ns.
-const COMMIT_NS: u64 = 4_000_000;
 /// What a margin floor keeps past an arrival, in ns.
 const ARRIVAL_NS: u64 = 2_000_000;
 /// The skew budget of every output merged in order, in ns: the chart gives

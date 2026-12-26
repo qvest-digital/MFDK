@@ -33,8 +33,7 @@ pub const STABLE_NS: u64 = 300_000 * MS;
 /// The least time a liveness vote holds before the input changes state.
 pub const LIVENESS_HOLD_NS: u64 = 50 * MS;
 
-/// The leader's commit time c in the lead.
-pub const COMMIT_NS: u64 = 4 * MS;
+pub use mfdk_time::COMMIT_NS;
 
 /// The resync budget R a joining voter's input history must cover on top
 /// of its read window.

@@ -211,6 +211,9 @@ pub const MAX_HOLD_NS: u64 = 10_000_000;
 /// lane later than that. Half of 1.5 ms on top is the margin.
 pub const MIN_HOLD_NS: u64 = 2_250_000;
 
+/// The leader's commit time c in the lead, in ns.
+pub const COMMIT_NS: u64 = 4_000_000;
+
 /// The contact window w a set starts with, in ns, where the tick is long
 /// enough for it.
 pub const WINDOW_NS: u64 = 6_000_000;
