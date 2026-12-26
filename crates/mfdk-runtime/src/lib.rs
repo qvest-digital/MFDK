@@ -1,7 +1,7 @@
 //! The process a function runs in: [`run`] for a hard-rt domain, whose
 //! tick thread the runtime owns, and [`run_pull`] for a soft-rt pull
-//! domain, whose loop the function writes. This version runs the
-//! singleton profile of a component, its inputs, outputs and families.
+//! domain, whose loop the function writes. Either runs as a single
+//! instance or as one replica of a set, which [`replica`] adds.
 //!
 //! ```text
 //! main thread                       other threads

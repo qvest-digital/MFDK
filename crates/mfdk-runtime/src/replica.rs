@@ -858,10 +858,8 @@ impl Replica {
         if let Some(revision) = var("MFDK_REVISION") {
             contact.set_revision(revision_digest(&revision));
         }
-        // Interim, until state is handed over to a joiner: no command
-        // enters the log yet, so every state but an unbounded set's is the
-        // Default and every engine reports itself built from its start,
-        // but for one that misses the set's state.
+        // Only the state of an `unbounded` component has to come from the
+        // set; any other is built from the log.
         contact.set_built(built.load(Ordering::Acquire), false);
         contact.set_stateless(!unbounded);
         contact.restore(commands.get().observed());

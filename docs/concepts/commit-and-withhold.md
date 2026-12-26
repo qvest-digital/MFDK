@@ -4,8 +4,8 @@ Every engine replica computes every tick of every output and decides on
 its own whether to commit it or withhold it. The replicas must never
 commit one tick with different content. The code is in `mfdk-replica`:
 `withhold` (the decision per tick), `contact` (statuses and evidence),
-`baseline` (the rank order), `leader` and `decide` (the leader's turn
-and its decisions), and `answer` (the client's answer).
+`baseline` (the rank order), and `leader` and `decide` (the leader's
+turn and its decisions).
 
 ## One tick
 

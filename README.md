@@ -138,6 +138,7 @@ flowchart TB
   rt["mfdk-rt: tick scheduler"]
   replica["mfdk-replica: log, contact, commit"]
   api["mfdk-api: command HTTP API"]
+  nmos["mfdk-nmos: NMOS node and connection APIs"]
   obs["mfdk-obs: metrics, logs, probes"]
   io["mfdk-mxl, mfdk-time: flows and time by index"]
   libmxl["libmxl, loaded through mxl-sys"]
@@ -145,7 +146,7 @@ flowchart TB
   fn -. "or in C" .-> c --> sdk
   sdk --> describe
   sdk --> runtime
-  runtime --> rt & replica & api & obs
+  runtime --> rt & replica & api & nmos & obs
   rt --> io --> libmxl
 ```
 
