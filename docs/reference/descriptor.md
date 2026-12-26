@@ -274,8 +274,8 @@ section first.
   `series_budget` declares it: a counter or gauge exports one, a
   histogram 19;
 - a function name the runtime's own series or log events take: `mfdk`,
-  `mxl` or `otlp`, alone or before a hyphen, or a subsystem of the event
-  catalogue such as `replica` or `exit`;
+  `mxl` or `otlp`, alone or before a hyphen, or a subsystem of the
+  runtime's events such as `replica` or `exit`;
 - a log event field named twice, or named `ts`, `level`, `event`,
   `msg`, `kind`, `function`, `namespace`, `pod` or `index`, the keys
   every record carries;
