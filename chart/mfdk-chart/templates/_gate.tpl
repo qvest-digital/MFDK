@@ -50,6 +50,13 @@ metadata:
   annotations:
     helm.sh/hook: pre-upgrade
     helm.sh/hook-delete-policy: before-hook-creation
+  {{- /* Helm does not uninstall a hook's Job; the live set takes it along. */}}
+  {{- $owner := coalesce $engines $witness }}
+  ownerReferences:
+    - apiVersion: apps/v1
+      kind: StatefulSet
+      name: {{ $owner.metadata.name }}
+      uid: {{ $owner.metadata.uid }}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 300
