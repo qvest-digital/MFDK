@@ -100,6 +100,15 @@ pub fn peers(list: &str, own: &str) -> Result<Vec<Peer>, String> {
         .collect()
 }
 
+/// The cryptography every TLS connection of an engine and a witness uses.
+pub fn tls_provider() -> std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
+    std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+}
+
 /// A random incarnation from the kernel, for a store that records none.
 /// Before the kernel's pool is initialised, getrandom blocks and a signal
 /// can interrupt it.

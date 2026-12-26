@@ -136,9 +136,7 @@ impl Issuer {
         for c in CertificateDer::pem_slice_iter(trust) {
             roots.add(c.map_err(err)?).map_err(err)?;
         }
-        // As the replica's peers: ring builds with a C compiler alone.
-        #[allow(deprecated)]
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = mfdk_replica::tls_provider();
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(err)?

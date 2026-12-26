@@ -81,7 +81,7 @@ use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::verify;
 use mfdk_replica::wire::{Hello, Seat, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
-use mfdk_replica::{Error, Member, NodeId, Peer, Raft, node_id, peers};
+use mfdk_replica::{Error, Member, NodeId, Peer, Raft, node_id, peers, tls_provider};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
@@ -93,7 +93,6 @@ use openraft::{EntryPayload, LogId, RaftLogReader, RaftMetrics, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
-use tokio_rustls::rustls::crypto::ring;
 
 pub mod api;
 mod view;
@@ -451,11 +450,7 @@ async fn read_again(marker: Arc<impl Marker>, marked: Marked) {
 }
 
 fn marker_from_env(var: impl Fn(&str) -> Option<String>) -> Result<Option<Kube>, Exit> {
-    #[expect(
-        deprecated,
-        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-    )]
-    let provider = Arc::new(ring::default_provider());
+    let provider = tls_provider();
     Kube::from_env(var, provider).map_err(Exit::refused)
 }
 
@@ -705,11 +700,7 @@ impl Replica {
         let cluster = need("MFDK_CLUSTER_ID")?;
         let (seat, id, incarnation_seq, fresh) = store_identity(&store, cluster, &slot)?;
         let peers = peers(&need("MFDK_PEERS")?, &slot).map_err(Exit::refused)?;
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let provider = mfdk_replica::tls_provider();
         let ca = need("MFDK_PEER_CA")?;
         let watch = crate::obs::get()
             .and_then(|o| o.peer_tls())
@@ -947,8 +938,7 @@ impl Replica {
         let (raise_refused, raise_capped) =
             (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
         let kube = {
-            #[allow(deprecated)]
-            let provider = Arc::new(ring::default_provider());
+            let provider = tls_provider();
             Kube::from_env(&var, provider).ok().flatten().map(Arc::new)
         };
         let mut lead = Form {
@@ -1265,11 +1255,7 @@ impl Replica {
     /// budget. Outside a cluster, or on an API error, which goes to
     /// log, the departure classifies from contact.
     pub fn depart(&self, var: impl Fn(&str) -> Option<String>, set: Set) -> Drain {
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let provider = tls_provider();
         let kube = Kube::from_env(var, provider)
             .inspect_err(|e| {
                 log::log(
@@ -1312,11 +1298,7 @@ impl Replica {
         ) else {
             return;
         };
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let provider = tls_provider();
         let kube = match Kube::from_env(var, provider) {
             Ok(Some(kube)) => kube,
             Ok(None) => return,

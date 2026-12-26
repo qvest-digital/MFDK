@@ -43,7 +43,6 @@ use mfdk_replica::timeline::{CommandRecord, Commands, Fate, Settled};
 use mfdk_replica::{NodeId, Raft};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_rustls::rustls::crypto::ring;
 
 use super::Live;
 use super::view::{Ring, Step};
@@ -1004,11 +1003,7 @@ impl<R: Route> Served<R> {
     async fn admit(&self, request: Request, gate: bool) -> Result<CommandId, Problem> {
         let deadline = tokio::time::Instant::now() + WAIT;
         let mut id = [0; 16];
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = ring::default_provider();
+        let provider = mfdk_replica::tls_provider();
         provider
             .secure_random
             .fill(&mut id)

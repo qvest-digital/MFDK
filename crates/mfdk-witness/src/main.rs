@@ -54,7 +54,6 @@ use mfdk_replica::series::Peers;
 use mfdk_replica::witness::{self, LOG_CAP, Params, Peer, TURN, Witness};
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicU64;
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MS: u64 = 1_000_000;
@@ -93,13 +92,7 @@ fn peers(list: &str) -> Result<Vec<Peer>, String> {
 /// accepts only peers holding one; the expiries and failed reissues go
 /// to `s`.
 fn tls(cluster: &str, s: &Series) -> Result<(TlsAcceptor, TlsConnector), String> {
-    // ring builds with a C compiler alone, musl's included; its provider
-    // has no post-quantum key exchange.
-    #[expect(
-        deprecated,
-        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-    )]
-    let provider = Arc::new(ring::default_provider());
+    let provider = mfdk_replica::tls_provider();
     let ca = var("MFDK_PEER_CA")?;
     let host = var("MFDK_PEER_HOST")?;
     let at = (cluster, witness::SLOT);
@@ -420,11 +413,7 @@ fn main() -> ExitCode {
     health.drain();
     series.sample(&w, &health, "draining");
     log(events::SIGNAL, "signal, departing", Value::Null);
-    #[expect(
-        deprecated,
-        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-    )]
-    let provider = Arc::new(ring::default_provider());
+    let provider = mfdk_replica::tls_provider();
     let api = |e: &dyn std::fmt::Display| {
         let msg = format!("departure: the API: {e}");
         log(events::DEPARTURE_API, &msg, Value::Null);
@@ -506,11 +495,7 @@ mod tests {
         let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
         std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
         std::fs::write(dir.join("ca.key"), ca.key().serialize_pem()).unwrap();
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        let provider = Arc::new(ring::default_provider());
+        let provider = mfdk_replica::tls_provider();
         let at = ("w", witness::SLOT);
         let (every, watch) = (pki::Renew::default(), series.peer_tls.clone());
         let (acceptor, connector) = pki::tls(provider, dir, at, "127.0.0.1", every, watch).unwrap();

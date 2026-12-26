@@ -710,6 +710,7 @@ mod tests {
 
     use super::*;
     use crate::depart::{Class, classify};
+    use crate::tls_provider;
 
     // The API answers with chunks, or with a length; either body is read
     // whole, with its status.
@@ -758,7 +759,7 @@ mod tests {
             .unwrap();
         std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
         std::fs::write(dir.join("token"), "secret\n").unwrap();
-        let server = ServerConfig::builder_with_provider(provider())
+        let server = ServerConfig::builder_with_provider(tls_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -828,14 +829,6 @@ mod tests {
         (var, requests)
     }
 
-    fn provider() -> Arc<CryptoProvider> {
-        #[expect(
-            deprecated,
-            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-        )]
-        Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
-    }
-
     // The read sends the service account's token to the API server the
     // CA vouches for, and takes the StatefulSet's replicas, its update
     // revision against the pod's own and whether it is being deleted. The
@@ -850,7 +843,7 @@ mod tests {
         ]);
         let answer = move |_: &str| (200, answers.lock().unwrap().pop().unwrap().to_owned());
         let (var, requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         let roll = Api {
             current: false,
             replicas: 3,
@@ -898,7 +891,7 @@ mod tests {
         ]);
         let answer = move |_: &str| (200, answers.lock().unwrap().pop().unwrap().to_owned());
         let (var, _requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         for class in [Class::Roll, Class::ScaleIn, Class::Stop] {
             let read = kube.statefulset().await.unwrap();
             assert_eq!(classify(Some(&read), false), class);
@@ -913,7 +906,7 @@ mod tests {
         let late = r#"{"metadata":{"generation":2},"spec":{"replicas":3},
             "status":{"observedGeneration":1,"updateRevision":"tc-1"}}"#;
         let (var, _requests) = api(dir.path(), move |_| (200, late.to_owned())).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         let budget = Duration::from_nanos(crate::depart::CLASSIFY_BUDGET);
         let read = tokio::time::timeout(budget, kube.statefulset()).await;
         let class = classify(read.ok().map(Result::unwrap).as_ref(), false);
@@ -930,7 +923,7 @@ mod tests {
         let answers = Mutex::new(vec![403, 404]);
         let answer = move |_: &str| (answers.lock().unwrap().pop().unwrap(), "{}".to_owned());
         let (var, _requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         let gone = kube.statefulset().await.unwrap();
         assert_eq!(classify(Some(&gone), false), Class::Stop);
         assert!(kube.statefulset().await.is_err());
@@ -953,7 +946,7 @@ mod tests {
             _ => (200, format!(r#"{{"data":{{"uid":"{IDENTITY}"}}}}"#)),
         };
         let (var, requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         let starting = starting();
         assert!(kube.claim(&starting).await.unwrap(), "created");
         assert!(!kube.claim(&starting).await.unwrap(), "present");
@@ -1040,7 +1033,7 @@ mod tests {
         ]);
         let answer = move |_: &str| answers.lock().unwrap().pop().unwrap();
         let (var, requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         assert_eq!(kube.read().await.unwrap(), Found::Absent);
         assert_eq!(
             kube.read().await.unwrap(),
@@ -1090,7 +1083,7 @@ mod tests {
             _ => (200, earlier.clone()),
         };
         let (var, requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         assert_eq!(kube.read().await.unwrap(), Found::Absent);
         assert!(kube.claim(&starting()).await.unwrap(), "created");
         let requests = requests.lock().unwrap();
@@ -1135,7 +1128,7 @@ mod tests {
             _ => (404, "{}".to_owned()),
         };
         let (var, requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         assert!(kube.claim(&starting()).await.unwrap(), "created");
         let requests = requests.lock().unwrap();
         let lines: Vec<_> = requests
@@ -1165,7 +1158,7 @@ mod tests {
             "KUBERNETES_SERVICE_PORT" => Some(port.clone()),
             _ => var(n),
         };
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         let read = tokio::time::timeout(2 * REQUEST_TIMEOUT, kube.statefulset());
         let e = read.await.expect("bounded").unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
@@ -1213,7 +1206,7 @@ mod tests {
         answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
     ) -> (Remedy, Kube, Requests) {
         let (var, requests) = api(dir, answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         let sets = ["tc", "tc-w"].map(str::to_owned).to_vec();
         (Remedy::new(sets, T_DEL), kube, requests)
     }
@@ -1242,7 +1235,7 @@ mod tests {
             _ => (404, String::new()),
         };
         let (var, requests) = api(dir.path(), answer).await;
-        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let kube = Kube::from_env(var, tls_provider()).unwrap().unwrap();
         let sets = ["tc", "roll", "gone", "tc-w"].map(str::to_owned).to_vec();
         let mut remedy = Remedy::new(sets, T_DEL);
         let t0 = 7;
@@ -1386,9 +1379,9 @@ mod tests {
     // variable the read needs is required.
     #[test]
     fn the_api_is_read_only_inside_a_cluster() {
-        assert!(matches!(Kube::from_env(|_| None, provider()), Ok(None)));
+        assert!(matches!(Kube::from_env(|_| None, tls_provider()), Ok(None)));
         let some = |n: &str| (n == "KUBERNETES_SERVICE_HOST").then(|| "10.0.0.1".to_owned());
-        let e = Kube::from_env(some, provider()).err().unwrap();
+        let e = Kube::from_env(some, tls_provider()).err().unwrap();
         assert_eq!(e, "KUBERNETES_SERVICE_PORT is not set");
     }
 }

@@ -52,7 +52,10 @@ impl Endpoint {
             return Ok(Box::new(tcp));
         }
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[allow(deprecated)] // Same TLS provider as the API.
+        #[expect(
+            deprecated,
+            reason = "ring builds with a C compiler alone, as for the API"
+        )]
         let config = ClientConfig::builder_with_provider(Arc::new(
             tokio_rustls::rustls::crypto::ring::default_provider(),
         ))
