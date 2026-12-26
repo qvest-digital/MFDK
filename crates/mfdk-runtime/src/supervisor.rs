@@ -127,7 +127,6 @@ struct Turn {
     applying: bool,
     voters: Vec<NodeId>,
     engines: Vec<(NodeId, String)>,
-    configuration: Value,
 }
 
 impl<F: Component> Supervisor<'_, '_, '_, F> {
@@ -481,7 +480,6 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
                 applying: false,
                 voters: Vec::new(),
                 engines: Vec::new(),
-                configuration: Value::Null,
             };
         };
         r.read_inputs(|| instance.read_inputs());
@@ -502,16 +500,6 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
             .filter(|(id, n)| n.slot != witness::SLOT && voters.contains(id))
             .map(|(id, n)| (*id, n.slot.clone()))
             .collect();
-        let halves = config
-            .get_joint_config()
-            .iter()
-            .map(|half| half.iter().map(|id| id.to_string()).collect::<Vec<_>>());
-        let learners = config.learner_ids().map(|id| id.to_string());
-        let configuration = json!({
-            "halves": halves.collect::<Vec<_>>(),
-            "learners": learners.collect::<Vec<_>>(),
-            "committed": m.last_applied >= *m.membership_config.log_id(),
-        });
         let sample = replica_sample(r, &m, || {
             ClockStatus::read(&instance.math).map_or(0, |c| c.kernel_tai_offset_s)
         });
@@ -522,13 +510,11 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
         let seat = nodes.find(|(_, n)| n.slot == witness::SLOT);
         obs.contact(&r.exchange, seat.map(|(id, _)| *id));
         obs.store(&r.store);
-        obs.membership(configuration.clone());
         Turn {
             verified,
             applying,
             voters,
             engines,
-            configuration,
         }
     }
 
@@ -619,6 +605,10 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
             let reads = flow.map(|flow| (flow, instance.domain_id.clone()));
             obs.input_reads(usize::from(i), reads, offset);
         }
+        let configuration = replica.map(configuration);
+        if let Some(c) = &configuration {
+            obs.membership(c.clone());
+        }
         obs.publish_status(obs.health.ready(), clock, stepped, rt);
         let outputs: Vec<Value> = (0..)
             .zip(&booking.outputs)
@@ -663,7 +653,7 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
                 json!({
                     "ready": ready,
                     "voters": heard,
-                    "configuration": set.configuration,
+                    "configuration": configuration,
                     "unheard": r.exchange.unheard(),
                 }),
             );
@@ -673,6 +663,21 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
 
 fn monitors(nmos: Option<&(nmos::Nmos, Arc<nmos::Served>)>) -> Option<&monitor::Monitors> {
     nmos.and_then(|(n, _)| n.monitors.as_deref())
+}
+
+/// The newest configuration of `r`'s set, as `/replicas` and `/status`
+/// carry it.
+fn configuration(r: &replica::Replica) -> Value {
+    let m = r.raft.metrics().borrow().clone();
+    let config = m.membership_config.membership();
+    let halves = (config.get_joint_config().iter())
+        .map(|half| half.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+    let learners = config.learner_ids().map(|id| id.to_string());
+    json!({
+        "halves": halves.collect::<Vec<_>>(),
+        "learners": learners.collect::<Vec<_>>(),
+        "committed": m.last_applied >= *m.membership_config.log_id(),
+    })
 }
 
 /// Logs the departure's class and gate, and takes the Node off the registry
