@@ -228,7 +228,7 @@ fn a_joiner_on_a_command_digest_it_lacks_is_refused() {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_running_joiner_sent_a_snapshot_of_another_config_exits_78() {
     let other = Commands::new(BTreeMap::new(), [9; 32], Default::default());
-    refused_on_receipt("sent-snapshot", other, None);
+    refused_on_receipt("sent-snapshot", other, None, "another config hash");
 }
 
 // The same peer, its state one that takes any bytes, hands the running
@@ -237,16 +237,18 @@ fn a_running_joiner_sent_a_snapshot_of_another_config_exits_78() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_running_joiner_sent_an_entry_it_cannot_read_exits_78() {
-    refused_on_receipt("sent-entry", Raw::default(), Some(b"short".to_vec()));
+    let entry = Some(b"short".to_vec());
+    refused_on_receipt("sent-entry", Raw::default(), entry, "entry does not decode");
 }
 
 /// Starts slot 1 of a set named `name` and leads it as slot 0 on `state`:
 /// with its log purged through a snapshot, or else writing `entry`. Slot 1
-/// exits 78 through its stopped log.
+/// exits 78 through its stopped log, naming `cause`.
 fn refused_on_receipt<S: State + Send + Sync + 'static>(
     name: &str,
     state: S,
     entry: Option<Vec<u8>>,
+    cause: &str,
 ) {
     let set = Set::new(name, 3, false);
     let mut joiner = set.engines[1]
@@ -267,8 +269,9 @@ fn refused_on_receipt<S: State + Send + Sync + 'static>(
     assert_eq!(wait(&mut joiner, Duration::from_secs(60)), Some(78));
     // The joiner exited, so its stdout is at its end.
     let said: Vec<String> = said.iter().collect();
-    let line = "mfdk: exit 78: the log stopped on a refused write, exit 78";
-    assert!(said.iter().any(|l| l == line), "{said:#?}");
+    let line = "mfdk: exit 78: the log stopped on a refused write: ";
+    let named = |l: &String| l.starts_with(line) && l.contains(cause);
+    assert!(said.iter().any(named), "{said:#?}");
     runtime.block_on(leader.shutdown()).unwrap();
 }
 

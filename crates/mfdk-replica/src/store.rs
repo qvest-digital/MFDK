@@ -214,9 +214,9 @@ struct Inner {
     entries: BTreeMap<u64, (Entry<TypeConfig>, u64)>,
     snapshot: Option<Snapshot>,
     full: bool,
-    refused: bool,
-    /// The exit code of an error that stopped the log at apply.
-    stopped: Option<u8>,
+    /// The exit code and the cause of what this store or its state machine
+    /// refused, at which openraft stops.
+    stopped: Option<(u8, String)>,
     guard: Option<Guard>,
     observer: Option<Observer>,
     /// The last entry the state machine applied, and that of the last
@@ -319,7 +319,6 @@ impl Store {
             entries: BTreeMap::new(),
             snapshot: None,
             full: false,
-            refused: false,
             stopped: None,
             guard: None,
             observer: None,
@@ -479,33 +478,17 @@ impl Store {
         self.lock().full
     }
 
-    /// Whether a snapshot was refused because its state does not decode.
-    /// openraft stops at the refused install; the replica then exits 78.
-    #[cfg(test)]
-    pub(crate) fn is_refused(&self) -> bool {
-        self.lock().refused
-    }
-
-    pub(crate) fn refuse(&self) {
-        self.lock().refused = true;
-    }
-
-    pub(crate) fn stop(&self, e: &Error) {
-        self.lock().stopped.get_or_insert(e.exit_code());
+    /// Records that the state machine refused an entry or a snapshot for
+    /// `why`, and the code the replica exits with.
+    pub(crate) fn stop(&self, code: u8, why: &Error) {
+        self.lock().stop(code, why);
     }
 
     /// The code the replica exits with once openraft stopped: 70 for a
     /// full store, 78 for a refused snapshot or entry, or the code of the
     /// error that stopped the log at apply.
     pub fn exit_code(&self) -> Option<u8> {
-        let g = self.lock();
-        if g.full {
-            Some(70)
-        } else if g.refused {
-            Some(78)
-        } else {
-            g.stopped
-        }
+        self.lock().stopped.as_ref().map(|(code, _)| *code)
     }
 
     /// The error the replica exits with once openraft stopped on a write or
@@ -514,13 +497,13 @@ impl Store {
     /// first append refused before any purge could run, so it comes back
     /// as a fresh incarnation with room to append.
     pub fn take_stopped(&self) -> Result<(), Error> {
-        let Some(code) = self.exit_code() else {
+        let Some((code, why)) = self.lock().stopped.clone() else {
             return Ok(());
         };
         if self.is_full() {
             self.empty()?;
         }
-        Err(Error::Stopped(code))
+        Err(Error::Stopped { code, why })
     }
 
     /// The bytes the store's files hold.
@@ -795,7 +778,7 @@ impl Store {
                 _ => None,
             });
             if let Some(e) = refused {
-                g.refused = true;
+                g.stop(78, &e);
                 return Err(e);
             }
         }
@@ -920,13 +903,21 @@ impl Inner {
         bytes >= self.every || entries >= SNAPSHOT_ENTRIES
     }
 
+    /// Keeps the first refusal, which stops openraft; a full store
+    /// replaces it, as its exit is the one that empties the store.
+    fn stop(&mut self, code: u8, why: &Error) {
+        self.stopped.get_or_insert_with(|| (code, why.to_string()));
+    }
+
     fn check(&mut self, needed: u64) -> Result<(), Error> {
         if needed > self.bound {
             self.full = true;
-            return Err(Error::StoreFull {
+            let e = Error::StoreFull {
                 bound: self.bound,
                 needed,
-            });
+            };
+            self.stopped = Some((e.exit_code(), e.to_string()));
+            return Err(e);
         }
         Ok(())
     }
@@ -1554,7 +1545,13 @@ mod tests {
         crate::timeline::guard(&store, known.clone()).unwrap();
         store.keep(vec![enable(1)]).unwrap();
         assert!(store.keep(vec![enable(2)]).is_err());
-        assert_eq!(store.exit_code(), Some(78));
+        let err = store.take_stopped().unwrap_err();
+        assert_eq!(err.exit_code(), 78);
+        assert_eq!(
+            err.to_string(),
+            "the log stopped on a refused write: \
+             the log enables or uses cut under a digest this build lacks"
+        );
         // At start, over what the store holds.
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 1 << 20).unwrap();
