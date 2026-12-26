@@ -736,6 +736,9 @@ struct Voter {
     commands: Commands,
     /// Its newest snapshot, by its last entry.
     snapshot: Option<(u64, Vec<u8>)>,
+    /// The last entry applied when a replay of its log came out diverged as
+    /// well: the next one is worth a try once it applied another.
+    replayed: Option<u64>,
     /// The next tick it reads, and its state after the ticks read so far:
     /// the commands taken, hashed in order.
     next_read: u64,
@@ -992,6 +995,7 @@ impl Sim<'_> {
         voter.commits.retain(|e| e.log_id.index > last.index);
         voter.commands.install(&snapshot, Some(last)).unwrap();
         voter.snapshot = Some((last.index, snapshot));
+        voter.replayed = None;
         for (i, read) in reads {
             voter.reads.entry(i).or_insert(read);
         }
@@ -1564,12 +1568,14 @@ impl Sim<'_> {
         if self.case.no_recompute
             || !voter.commands.diverged()
             || voter.commands.fault().is_some()
+            || voter.replayed == Some(voter.commands.applied())
             || voter.contact.committing_donor(now)
         {
             return;
         }
         let copy = voter.replayed();
         if copy.diverged() {
+            voter.replayed = Some(voter.commands.applied());
             return;
         }
         voter.contact.outdate(now);
@@ -2546,6 +2552,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         decided: 0,
         commands: commands(),
         snapshot: None,
+        replayed: None,
         next_read: 0,
         state: 0,
         reads: BTreeMap::new(),
