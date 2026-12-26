@@ -838,6 +838,41 @@ mod tests {
         }
     }
 
+    // Every replica missed the same input, and the first alone holds an entry
+    // unresolved. Read alike, the ticks have one content and commit on each.
+    // Where the others applied the entry they have another, and only the
+    // first in rank commits.
+    #[test]
+    fn a_tick_degraded_alike_is_parted_by_what_it_read_not_by_a_doubt() {
+        use openraft::{CommittedLeaderId, LogId};
+
+        for (others, commit) in [(0, [true; 3]), (9, [true, false, false])] {
+            let mut cs = in_contact();
+            let entry = LogId::new(CommittedLeaderId::new(1, 1), 5);
+            cs[0].committed(entry, TICK.start, None, TICK.start);
+            let doubts: std::vec::Vec<_> = (cs.iter())
+                .map(|c| c.in_doubt(TICK.start, TICK.due))
+                .collect();
+            assert_eq!(doubts, [true, false, false]);
+            let mut decided = [const { None }; 3];
+            for now in (TICK.due..=HOLD_END).step_by(PERIOD as usize) {
+                for (k, c) in cs.iter_mut().enumerate() {
+                    let tick = Computed {
+                        read: if k == 0 { 0 } else { others },
+                        rank: k as u8,
+                        ..computed(7)
+                    };
+                    if decided[k].is_none() {
+                        decided[k] = step(c, &tick, now);
+                    }
+                }
+                round(&mut cs, now, &[]);
+            }
+            let committed = decided.map(|d| d.expect("decided") != Decision::Withheld);
+            assert_eq!(committed, commit, "the others read {others}");
+        }
+    }
+
     // One replica degraded alone withholds while the others commit, so
     // the tick has one content.
     #[test]

@@ -704,7 +704,7 @@ mod tests {
         }
     }
 
-    // A snapshot of another booking's config hash, one whose state does
+    // A snapshot of another instance's config hash, one whose state does
     // not decode, and one enabling a command digest the build lacks are
     // each refused on install before anything is written, and the store
     // is marked refused, which stops the replica with exit 78. The error

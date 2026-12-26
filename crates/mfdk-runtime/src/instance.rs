@@ -43,7 +43,7 @@ pub(crate) struct Instance<'a, 'l, F: Component> {
     pub math: Mxl<'l>,
     /// The lane's order.
     pub inputs: Vec<InputSpec>,
-    /// The booked outputs as declared, the lane's order.
+    /// The configured outputs as declared, the lane's order.
     pub declared: Vec<&'a Value>,
     /// The inputs an output takes its geometry from, the lane's order.
     pub followed: Vec<u16>,

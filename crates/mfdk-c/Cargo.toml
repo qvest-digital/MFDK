@@ -27,5 +27,6 @@ mfdk = { path = "../mfdk", features = ["harness"] }
 mfdk-example-timecode = { path = "../../examples/timecode" }
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }
 mfdk-mxl = { path = "../mfdk-mxl" }
+mfdk-replica = { path = "../mfdk-replica" }
 mfdk-runtime = { path = "../mfdk-runtime" }
 mxl-sys = { path = "../mxl-sys" }

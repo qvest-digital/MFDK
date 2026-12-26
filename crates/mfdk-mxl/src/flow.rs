@@ -524,7 +524,7 @@ pub fn sample_rate(def: &str) -> Option<Rate> {
 /// Why an output's geometry does not resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unresolved {
-    /// The geometry entry, or the booking's `config` for a parameter,
+    /// The geometry entry, or the instance's `config` for a parameter,
     /// gives no valid value for `field`: a configuration error no flow
     /// fixes.
     Config { field: &'static str },
@@ -534,7 +534,7 @@ pub enum Unresolved {
 }
 
 /// An output's flow essence from the `geometry` entry of its descriptor:
-/// each dimension a literal or a `{"param": name}` the booking's `config`
+/// each dimension a literal or a `{"param": name}` the instance's `config`
 /// object gives, or `{"follow": input}`, the geometry of `followed`, the
 /// committed flow definition of that input with the input's static frame
 /// cap. `media_type` is the output's declared format. The rate is never

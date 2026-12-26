@@ -134,7 +134,7 @@ pub trait History {
     /// The tick's inputs as `process` reads them, a failed read with the
     /// input's fill as on the tick thread, and outputs written nowhere.
     fn views(&mut self) -> (&dyn Inputs, &mut dyn Outputs);
-    /// The booking's family members, which the replayed ticks' member
+    /// The instance's family members, which the replayed ticks' member
     /// handles name as the tick thread's do.
     fn members(&self) -> Arc<Families>;
     /// Takes an input's committed state and flow from the next tick on, as
@@ -773,10 +773,10 @@ mod tests {
         assert_eq!(ran, [(11, Some(8)), (12, Some(9))]);
     }
 
-    // A replayed tick names the booking's members as the tick thread's
+    // A replayed tick names the instance's members as the tick thread's
     // does: without them, the member that names input 0 reads nothing.
     #[test]
-    fn a_replayed_tick_reaches_the_bookings_members() {
+    fn a_replayed_tick_reaches_the_instances_members() {
         let inputs = [input(0)];
         let clock = clocked(due(100), true);
         let (_, ran, ..) = replay(&inputs, fails(13), ring(0, 100), 11, &clock);

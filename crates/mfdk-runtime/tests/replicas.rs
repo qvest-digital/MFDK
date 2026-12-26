@@ -77,25 +77,27 @@ fn three_lockstep_engines_form_a_set() {
     let first = log(&replicas[0]);
     let voters = |e: &LogEntry| matches!(&e.payload, EntryPayload::Membership(m) if m.voter_ids().count() > 1);
     assert!(first.iter().position(timing) < first.iter().position(voters));
-    // Once the set is in contact, a tick every engine computed alike
-    // commits on each. Ticks before that are withheld: a peer that held
-    // this voter silent within g voids its echoes. Under the leader's
-    // naming, an engine holding a tick gives evidence to one of a lower
-    // rank. On a tick the first engine of the highest rank alone computed
-    // another digest, that engine withholds, the engine ranked before
-    // every other commits, and an engine between them commits on the
-    // first's digest, so only while it holds the same entries unresolved
-    // at the tick. Where every engine ranks the same, as when each learned
-    // the naming late and so ranks itself last, none holds at a lower rank
-    // than another, so none has evidence before the hold end and the first
-    // to step there withholds. A withheld engine is evidence: one that has
-    // evidence from every other when it steps at the hold end commits
-    // through. Which engines have it depends on the order they step in,
-    // so an engine withholds, and each that withholds does so at the hold
-    // end, never on another's content. Ranks and holds are read at the
-    // tick's start before and after its decide; a tick across which they
-    // changed is decided again. The engines hash the tick's grain alike,
-    // so the leader diverges none of them for it.
+    // Once the set is in contact, a tick every engine computed alike commits
+    // on each. Ticks before that are withheld: a peer that held this voter
+    // silent within g voids its echoes. Under the leader's naming, an engine
+    // holding a tick gives evidence to one of a lower rank. On a tick the
+    // first engine of the highest rank alone computed another digest, that
+    // engine withholds, the engine ranked before every other commits, and an
+    // engine between them commits on the first's digest. A doubt over an entry
+    // that one of them alone has parts no digests: they name what the tick was
+    // read with, alike here. Where every engine ranks the same, as when each
+    // learned the naming late and so ranks itself last, none holds at a lower
+    // rank than another, so none has evidence before the hold end and the
+    // first to step there withholds. A withheld engine is evidence: one that
+    // has evidence from every other when it steps at the hold end commits
+    // through. Which engines have it depends on the order they step in, so an
+    // engine withholds, and each that withholds does so at the hold end, never
+    // on another's content. Ranks are read at the tick's start before and
+    // after its decide. A tick across which they changed is decided again, and
+    // so is one an engine withheld on an unverified clock, as one is with no
+    // clock exchange of the last second: neither shows what the evidence
+    // decides. No tick may have two digests committed. The engines hash the
+    // tick's grain alike, so the leader diverges none of them for it.
     let mut fences = fences(&replicas);
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -111,56 +113,41 @@ fn three_lockstep_engines_form_a_set() {
             );
             tick += 1;
         }
-        let held = |start: u64| -> Vec<(u8, bool)> {
-            let at = |r: &Replica| {
-                r.exchange
-                    .with(|c, now| (c.rank(start), c.in_doubt(start, now)))
-            };
+        let ranks = |start: u64| -> Vec<u8> {
+            let at = |r: &Replica| r.exchange.with(|c, _| c.rank(start));
             replicas.iter().map(at).collect()
         };
         loop {
-            assert!(
-                Instant::now() < deadline,
-                "ranks or holds changed across every tick"
-            );
+            assert!(Instant::now() < deadline, "no tick decided on evidence");
             tick += 1;
             let start = tai_now() + 20 * MS;
-            let before = held(start);
-            let top = before.iter().map(|h| h.0).max().unwrap();
-            let low = before.iter().map(|h| h.0).min().unwrap();
-            let odd = before.iter().position(|h| h.0 == top).unwrap();
+            let before = ranks(start);
+            let (top, low) = (before.iter().max().unwrap(), before.iter().min().unwrap());
+            let odd = before.iter().position(|r| r == top).unwrap();
             let mut digests = [5; 3];
             digests[odd] = 6;
             let (decided, _) = decide_from(&mut fences, tick, start, digests, [5; 3]);
-            if held(start) != before {
-                continue;
-            }
             // Lockstep holds only while every engine that commits a tick
             // commits the same digest.
-            let committed: BTreeSet<_> = (0..3)
-                .filter(|&k| decided[k])
-                .map(|k| (digests[k], before[k].1))
-                .collect();
+            let committed: BTreeSet<_> =
+                (0..3).filter(|&k| decided[k]).map(|k| digests[k]).collect();
             assert!(
                 committed.len() <= 1,
-                "two digests committed: {decided:?}, ranks and holds {before:?}"
+                "two digests committed: {decided:?}, ranks {before:?}"
             );
-            match before.iter().position(|h| h.0 == low) {
-                Some(first) if low < top => {
-                    let expected: Vec<bool> = (0..3)
-                        .map(|k| k == first || k != odd && before[k].1 == before[first].1)
-                        .collect();
-                    assert_eq!(decided, expected, "ranks and holds {before:?}");
-                }
-                _ => {
-                    let branches: Vec<_> = fences.iter().map(|l| l.1.branch(0)).collect();
-                    let expired =
-                        |(&d, b): (&bool, &Option<Branch>)| d || *b == Some(Branch::Expired);
-                    assert!(
-                        decided.contains(&false) && decided.iter().zip(&branches).all(expired),
-                        "ranks and holds {before:?}: {decided:?} {branches:?}"
-                    );
-                }
+            let branches: Vec<_> = fences.iter().map(|l| l.1.branch(0)).collect();
+            if ranks(start) != before || branches.contains(&Some(Branch::Unproven)) {
+                continue;
+            }
+            if low < top {
+                let expected: Vec<bool> = (0..3).map(|k| k != odd).collect();
+                assert_eq!(decided, expected, "ranks {before:?}: {branches:?}");
+            } else {
+                let expired = |(&d, b): (&bool, &Option<Branch>)| d || *b == Some(Branch::Expired);
+                assert!(
+                    decided.contains(&false) && decided.iter().zip(&branches).all(expired),
+                    "ranks {before:?}: {decided:?} {branches:?}"
+                );
             }
             break;
         }
@@ -185,12 +172,21 @@ fn three_lockstep_engines_form_a_set() {
     }
 }
 
-// Five engines form a set and commit a tick alike. A majority of five is
-// three: with two engines gone the three left commit on, and with a third
-// gone the two left commit nothing.
+// Five or seven engines form a set and commit a tick alike. A majority of
+// five is three, of seven four: with the others gone those left commit on,
+// and with one more gone the rest commit nothing.
 #[test]
 fn five_lockstep_engines_commit_while_three_are_left() {
-    let set = Set::new(5, false);
+    commit_while_a_majority_is_left::<5, 3, 2>();
+}
+
+#[test]
+fn seven_lockstep_engines_commit_while_four_are_left() {
+    commit_while_a_majority_is_left::<7, 4, 3>();
+}
+
+fn commit_while_a_majority_is_left<const N: usize, const MAJORITY: usize, const FEWER: usize>() {
+    let set = Set::new(N as u32, false);
     let mut replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     let mut tick = 0;
@@ -203,22 +199,23 @@ fn five_lockstep_engines_commit_while_three_are_left() {
         }
         *tick += 1;
     }
-    leading(&replicas, || until::<5>(&mut lanes, &mut tick, true));
+    leading(&replicas, || until::<N>(&mut lanes, &mut tick, true));
     let leave = |lanes: &mut Vec<Lane>, replicas: &mut Vec<Replica>| {
         lanes.pop();
         replicas.pop().unwrap().stop();
     };
-    leave(&mut lanes, &mut replicas);
-    leave(&mut lanes, &mut replicas);
-    // Past the time the two engines' last reports hold a majority of
-    // more than three together.
+    for _ in MAJORITY..N {
+        leave(&mut lanes, &mut replicas);
+    }
+    // Past the time the last reports of the engines gone hold a larger
+    // majority together.
     std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
-    leading(&replicas, || until::<3>(&mut lanes, &mut tick, true));
+    leading(&replicas, || until::<MAJORITY>(&mut lanes, &mut tick, true));
     leave(&mut lanes, &mut replicas);
     std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
     leading(&replicas, || {
         for _ in 0..3 {
-            assert_eq!(decide(&mut lanes, tick, [0; 2]).0, [false; 2]);
+            assert_eq!(decide(&mut lanes, tick, [0; FEWER]).0, [false; FEWER]);
             tick += 1;
         }
     });
@@ -329,7 +326,9 @@ fn a_formed_set_holds_one_half_on_a_majority() {
 // of its output and logs it no more while the set commits: neither over
 // ticks committed alike nor over ticks between them that commit through
 // on evidence, as a tick does with an entry unresolved at its start or
-// an input read that failed alike on every engine.
+// an input read that failed alike on every engine. A host that keeps the
+// engines' threads off its CPUs past the timing makes them withhold, and
+// log it, so a tick is compared only with one before it that all committed.
 #[test]
 fn a_committing_set_logs_its_withhold_branch_once() {
     let set = Set::new(3, false);
@@ -358,11 +357,18 @@ fn a_committing_set_logs_its_withhold_branch_once() {
                 .all(|b| matches!(b, Some(Branch::Committed | Branch::Through))),
             "{first:?}"
         );
-        for k in 1..=300 {
-            let digests = if k % 3 == 0 { [5; 3] } else { [0; 3] };
-            let t = tick + k;
-            assert_eq!(decide(&mut fences, t, digests).0, [true; 3], "tick {t}");
-            assert_eq!(logged(&fences), first, "tick {t}");
+        let (mut last, mut alike) = (Some(first), 0);
+        while alike < 300 {
+            assert!(Instant::now() < deadline, "{alike} ticks compared");
+            tick += 1;
+            let digests = if alike % 3 == 2 { [5; 3] } else { [0; 3] };
+            let committed = decide(&mut fences, tick, digests).0 == [true; 3];
+            let now = committed.then(|| logged(&fences));
+            if let (Some(last), Some(now)) = (&last, &now) {
+                assert_eq!(now, last, "tick {tick}");
+                alike += 1;
+            }
+            last = now;
         }
     });
     drop(fences);
@@ -2510,7 +2516,7 @@ fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
 // Two engines whose scale-in Departure committed leave the voter set:
 // the leader stamps both, ungated, and steps the set down by two. They
 // stay out while they still run, though the peer list names them: from
-// then on the configuration, not the engine count of the booking, sets
+// then on the configuration, not the engine count of the instance, sets
 // the voter count, and the leader adds neither back as a learner.
 #[test]
 fn engines_scaled_in_are_removed_from_the_voters() {

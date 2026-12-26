@@ -65,6 +65,10 @@ spec:
         - namespaceSelector:
             matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: {{ toJson $np.nmosFrom }}}]
     {{- end }}
+{{- else }}
+{{- range list "apiFrom" "nmosFrom" "opsFrom" }}
+{{- if index $.Values.networkPolicy . }}{{ fail (printf "mfdk: networkPolicy.%s is set while networkPolicy.enabled is false, which leaves every port open; set networkPolicy.enabled, or empty networkPolicy.%s" . .) }}{{ end }}
+{{- end }}
 {{- end }}
 {{- if .Values.monitoring.serviceMonitor.enabled }}
 {{- range $role := ternary (list "client" "witness") (list "client") (eq $mode "2w") }}

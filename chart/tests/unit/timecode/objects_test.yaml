@@ -137,7 +137,7 @@ tests:
   - it: renders no route, NetworkPolicy or monitoring object unless asked
     set:
       ingress: {httproute: {enabled: false}}
-      networkPolicy: {enabled: false}
+      networkPolicy: {enabled: false, apiFrom: [], opsFrom: [], nmosFrom: []}
       monitoring: {serviceMonitor: {enabled: false}, prometheusRule: {enabled: false}, dashboard: {enabled: false}}
     asserts:
       - hasDocuments: {count: 10}

@@ -79,6 +79,18 @@ tests:
     set: {networkPolicy: {opsFrom: []}}
     asserts:
       - failedTemplate: {errorMessage: "mfdk: networkPolicy.opsFrom is empty while the ServiceMonitor is on; list the namespaces that may reach the port, also those a NetworkPolicy of your own admits"}
+  - it: refuses apiFrom without the NetworkPolicy
+    set: {networkPolicy: {enabled: false, nmosFrom: [], opsFrom: []}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: networkPolicy.apiFrom is set while networkPolicy.enabled is false, which leaves every port open; set networkPolicy.enabled, or empty networkPolicy.apiFrom"}
+  - it: refuses nmosFrom without the NetworkPolicy
+    set: {networkPolicy: {enabled: false, apiFrom: [], opsFrom: []}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: networkPolicy.nmosFrom is set while networkPolicy.enabled is false, which leaves every port open; set networkPolicy.enabled, or empty networkPolicy.nmosFrom"}
+  - it: refuses opsFrom without the NetworkPolicy
+    set: {networkPolicy: {enabled: false, apiFrom: [], nmosFrom: []}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: networkPolicy.opsFrom is set while networkPolicy.enabled is false, which leaves every port open; set networkPolicy.enabled, or empty networkPolicy.opsFrom"}
   - it: renders a NetworkPolicy that admits nobody to what is off
     set:
       ingress: {httproute: {enabled: false}}

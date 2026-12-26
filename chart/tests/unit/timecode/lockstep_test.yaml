@@ -37,6 +37,14 @@ tests:
         documentSelector: *engine
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "4"}
         documentSelector: *engine
+      - equal: {path: spec.updateStrategy.rollingUpdate.maxUnavailable, value: 1}
+        documentSelector: *engine
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MFDK_PEERS
+            value: "0=r-tcgen-0.r-tcgen-peers.ns1.svc:9443/r-tcgen-0.r-tcgen-peers.ns1.svc:9444,1=r-tcgen-1.r-tcgen-peers.ns1.svc:9443/r-tcgen-1.r-tcgen-peers.ns1.svc:9444,2=r-tcgen-2.r-tcgen-peers.ns1.svc:9443/r-tcgen-2.r-tcgen-peers.ns1.svc:9444,3=r-tcgen-3.r-tcgen-peers.ns1.svc:9443/r-tcgen-3.r-tcgen-peers.ns1.svc:9444,4=r-tcgen-4.r-tcgen-peers.ns1.svc:9443/r-tcgen-4.r-tcgen-peers.ns1.svc:9444,5=r-tcgen-5.r-tcgen-peers.ns1.svc:9443/r-tcgen-5.r-tcgen-peers.ns1.svc:9444,6=r-tcgen-6.r-tcgen-peers.ns1.svc:9443/r-tcgen-6.r-tcgen-peers.ns1.svc:9444"
+        documentSelector: *engine
       - equal: {path: spec.minAvailable, value: 4}
         documentSelector: {path: kind, value: PodDisruptionBudget}
       - lengthEqual: {path: spec.members, count: 7}

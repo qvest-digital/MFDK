@@ -94,7 +94,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
             ..admission
         };
         // A donor's tick thread copies the signal state: only a redundant
-        // booking has a donor.
+        // instance has a donor.
         let copied = d.signal_max_bytes.filter(|_| redundant);
         let signal_at = "/components/0/state/signalMaxBytes";
         if copied.is_some_and(|bytes| bytes > CORE_MAX_BYTES) {
@@ -193,7 +193,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
 }
 
 /// A domain's rates: the default its execution class is taken at, and
-/// every rate a booking can run it at. A literal is both. A `Rational`
+/// every rate an instance can run it at. A literal is both. A `Rational`
 /// parameter gives its default and its allowed-rate set, and is refused
 /// without the set, which the admission checks and the chart's ring sizes
 /// are taken at. `domain` is the domain's entry.
@@ -239,8 +239,8 @@ pub const CONTACT_WINDOW_NS: i128 = mfdk_time::WINDOW_NS as i128;
 /// The longest hold D, in nanoseconds.
 pub const MAX_HOLD_NS: i128 = mfdk_time::MAX_HOLD_NS as i128;
 
-/// The admission checks of one clock domain. The build checks every rate a
-/// booking can choose at the smallest and the largest block; the bounds
+/// The admission checks of one clock domain. The build checks every rate an
+/// instance can choose at the smallest and the largest block; the bounds
 /// are linear in the block or the minimum of linear terms, so those two
 /// blocks hold the extremes. The donor's copy is checked at
 /// [`Admission::copy_blocks`] as well.
@@ -283,7 +283,7 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// Checks the domain at `rate` and the booked `block`; a refusal names
+    /// Checks the domain at `rate` and the configured `block`; a refusal names
     /// the domain key it is about and why. The wake jitter J is measured
     /// where the function runs, so this check takes it as zero, as it does
     /// the staging copy; [`Admission::check_jitter`] takes a measured J.
@@ -336,6 +336,21 @@ impl Admission {
         if num <= 0 || den <= 0 {
             return Err(("rate", format!("a rate above zero, at {at}")));
         }
+        let tau_ns = product(&[b, 1_000_000_000, den])? / num;
+        let w = CONTACT_WINDOW_NS;
+        let short = self.discrete && tau_ns < 2 * w;
+        // Depth 1 refuses the tick and the donor refuses depth 2, so neither
+        // reason alone names a way out.
+        if self.half_tick && short {
+            return Err((
+                "depth",
+                format!(
+                    "lockstep and 2 + W with signal state need a tick of {} ms or more, at {at}: \
+                     offer the singleton alone or declare no signal state, at depth 2",
+                    2 * w / 1_000_000
+                ),
+            ));
+        }
         if self.half_tick && self.depth > 1 {
             return Err((
                 "depth",
@@ -345,9 +360,7 @@ impl Admission {
                     .to_owned(),
             ));
         }
-        let tau_ns = product(&[b, 1_000_000_000, den])? / num;
-        let w = CONTACT_WINDOW_NS;
-        if self.depth == 1 && self.discrete && tau_ns < 2 * w {
+        if self.depth == 1 && short {
             return Err((
                 "depth",
                 format!(
@@ -413,7 +426,7 @@ impl Admission {
 
     /// Checks that a class-3 donor's copy of `bytes` of signal state on its
     /// tick thread, at [`CORE_COPY_BYTES_PER_S`], fits the tick's slack at
-    /// `rate` and the booked `block`, so the tick after the copy keeps its
+    /// `rate` and the configured `block`, so the tick after the copy keeps its
     /// latency bound b of [`Admission::check`]. The donor runs at depth 1,
     /// which [`Admission::check`] holds it to. It copies once tick k0 has
     /// settled, committed or withheld, and before tick k0 + 1 computes,
@@ -550,7 +563,7 @@ fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
     Ok(())
 }
 
-/// Whether C(B) <= tau / 2 at `rate` n/d and the booked `block` B, for a
+/// Whether C(B) <= tau / 2 at `rate` n/d and the configured `block` B, for a
 /// domain declaring `compute_us` at its largest block `block_max`, both
 /// sides multiplied by n and `block_max` so that nothing rounds:
 /// `2 x compute_us x B x 1000 x n <= B x 10^9 x d x block_max`. `mfdk
@@ -562,7 +575,7 @@ fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
 /// use mfdk_describe::declare::Rational;
 /// use mfdk_describe::descriptor::within_half_tick;
 ///
-/// // 48 kHz in blocks of up to 48: at a booked block of 16, C(B) is
+/// // 48 kHz in blocks of up to 48: at a configured block of 16, C(B) is
 /// // 166 666.7 ns and the tick 333 333.3 ns, exactly twice it.
 /// let rate = Rational::new(48_000, 1);
 /// assert_eq!(within_half_tick(500, 48, rate, 16), Some(true));
@@ -1288,13 +1301,14 @@ mod tests {
         // component offering lockstep or 2 + W runs at depth 1 only.
         // Audio at depth 2 and block 256 allows 5.33 ms + 10 ms of
         // latency, but its tick bounds the compute at 5.33 ms.
-        let (latency, blocked, throughput, half, held, deep) = (
+        let (latency, blocked, throughput, half, held, deep, short) = (
             Err(("computeUs", "latency bound C + J <= K + D")),
             Err(("computeUs", "latency bound C + J <= tau - w")),
             Err(("computeUs", "throughput")),
             Err(("computeUs", "half a tick")),
             Err(("depth", "holds a grain")),
             Err(("depth", "runs at depth 1")),
+            Err(("depth", "or declare no signal state, at depth 2")),
         );
         for (admission, rate, expected) in [
             (a(34_000, 2, true, false), r(25, 1), Ok(())),
@@ -1312,6 +1326,10 @@ mod tests {
             (a(5_000, 1, false, true), r(100, 1), Ok(())),
             (a(5_001, 1, false, true), r(100, 1), half),
             (a(1, 2, false, true), r(50, 1), deep),
+            (a(1, 2, true, true), r(50, 1), deep),
+            (a(1, 1, true, true), r(250, 3), Ok(())),
+            (a(1, 1, true, true), r(84, 1), short),
+            (a(1, 2, true, true), r(84, 1), short),
             (a(20_000, 2, false, false), r(50, 1), Ok(())),
             (a(20_001, 2, false, false), r(50, 1), throughput),
             (block_48(1_000), r(48_000, 1), Ok(())),

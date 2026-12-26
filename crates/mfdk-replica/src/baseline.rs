@@ -475,8 +475,9 @@ impl Naming {
             }
             // A baseline that left while every other engine of its key is
             // off base, none having agreed with it: the
-            // set has none, and judges by strict majority alone until a
-            // unit one agrees on names the next from that majority.
+            // set has none, and judges by strict majority alone while this
+            // naming is in flight. The next is then by rank, as if none
+            // had been named.
             (None, Some(cur))
                 if target == Some((cur.named.key, cur.named.versions))
                     && (pool.iter()).any(|c| cur.named.order.first() != Some(&c.id)) =>
@@ -836,9 +837,8 @@ mod tests {
     }
 
     // The baseline 1 falls silent while 2 and 3 are both off base: the set
-    // keeps no silent baseline in force but names none. Once a unit a
-    // strict majority agreed on clears 2 and 3, the next naming takes its
-    // baseline from them.
+    // keeps no silent baseline in force but names none. The next naming
+    // takes its baseline from the engines there are.
     #[test]
     fn a_lost_baseline_none_agreed_with_leaves_the_set_without_one() {
         let off = |id| Candidate {

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 #[test]
 fn an_input_switched_off_is_disabled_and_not_filled() {
     let descriptor = json!({"function": {"name": "f", "computeVersion": 1}});
-    let booking = obs::Booking {
+    let instance = obs::Booking {
         descriptor: &descriptor,
         profile: "singleton",
         slot: 0,
@@ -28,7 +28,7 @@ fn an_input_switched_off_is_disabled_and_not_filled() {
         input_histogram: false,
         tick_ns: 20_000_000,
     };
-    let o = obs::start(&booking, Some("127.0.0.1:0")).unwrap();
+    let o = obs::start(&instance, Some("127.0.0.1:0")).unwrap();
     let rate = Rate::new(50, 1).unwrap();
     let spec = InputSpec {
         name: "in".into(),

@@ -33,8 +33,8 @@ impl Mode {
     }
 }
 
-/// The id a booking gives the output `port` in `namespace`: a version 4
-/// shaped UUID from a hash of both, so a rerun books the same ids.
+/// The id an instance gives the output `port` in `namespace`: a version 4
+/// shaped UUID from a hash of both, so a rerun configures the same ids.
 pub fn flow_id(namespace: &str, port: &str) -> String {
     let mut h = Sha256::digest(format!("{namespace}/{port}"));
     h[6] = (h[6] & 0x0f) | 0x40;
@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_booking_writes_its_modes_keys_and_an_id_per_output() {
+    fn an_instance_writes_its_modes_keys_and_an_id_per_output() {
         let d = descriptor();
         let modes = Mode::offered(&d);
         assert_eq!(

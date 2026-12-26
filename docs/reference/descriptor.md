@@ -163,6 +163,11 @@ impl Component for TcGen {
 }
 ```
 
+`anc` only announces the packet types: the author writes the packets into
+the grain, and MFDK neither frames nor checks them. The timecode example
+does not frame them yet: its grain holds the label and the user bits, two
+little-endian `u32`, not `video/smpte291` packets.
+
 The top level holds `format` (`mfdk-descriptor/v1`), `function` (name and
 compute version), `parameters` (the author's fields), `types` (the named
 struct types the state and parameters use), `components` (one), and the
@@ -269,8 +274,8 @@ section first.
   `series_budget` declares it: a counter or gauge exports one, a
   histogram 19;
 - a function name the runtime's own series or log events take: `mfdk`,
-  `mxl` or `otlp`, alone or before a hyphen, or a subsystem of the event
-  catalogue such as `replica` or `exit`;
+  `mxl` or `otlp`, alone or before a hyphen, or a subsystem of the
+  runtime's events such as `replica` or `exit`;
 - a log event field named twice, or named `ts`, `level`, `event`,
   `msg`, `kind`, `function`, `namespace`, `pod` or `index`, the keys
   every record carries;
@@ -349,7 +354,7 @@ it scaled linearly. The checks use these durations:
 | latency | C + J <= the latency bound below, J taken as 0 | `computeUs` |
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
-| donor at depth 1 | an `unbounded` component offering lockstep or 2 + W is at depth 1 | `depth` |
+| donor at depth 1 | an `unbounded` component offering lockstep or 2 + W is at depth 1; with a video, data or event output its tick is then at least 2w, and a shorter one takes a singleton or no signal state, either at depth 2 | `depth` |
 | donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack s below | `state/signalMaxBytes` |
 
 These checks hold for a singleton too, which decides no tick with

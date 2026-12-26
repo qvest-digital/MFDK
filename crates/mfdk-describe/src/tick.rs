@@ -103,7 +103,7 @@ pub enum InputState {
     /// The set refused the input's flow: the input reads as under
     /// [`InputState::Filled`].
     Absent,
-    /// The booking has no such member: every read is [`Read::Missing`]
+    /// The instance has no such member: every read is [`Read::Missing`]
     /// and the tick is not degraded.
     Unbooked,
 }
@@ -337,8 +337,8 @@ impl<T: Telemetry> Publish<'_, T> {
 
 /// An input a tick reads: a literal port, or a family member.
 pub trait InputRef<K> {
-    /// The port's name in the booking whose families are `members`;
-    /// `None` for a member the booking does not have.
+    /// The port's name in the instance whose families are `members`;
+    /// `None` for a member the instance does not have.
     fn name<'t>(&self, members: &'t Families) -> Option<&'t str>;
 }
 
@@ -356,8 +356,8 @@ impl<K: PortKind> InputRef<K> for Member<InFamily<K>> {
 
 /// An output a tick writes: a literal port, or a family member.
 pub trait OutputRef<K> {
-    /// The port's name in the booking whose families are `members`;
-    /// `None` for a member the booking does not have.
+    /// The port's name in the instance whose families are `members`;
+    /// `None` for a member the instance does not have.
     fn name<'t>(&self, members: &'t Families) -> Option<&'t str>;
 }
 
@@ -373,7 +373,7 @@ impl<K: PortKind> OutputRef<K> for Member<OutFamily<K>> {
     }
 }
 
-/// A booking without families.
+/// An instance without families.
 static NO_MEMBERS: Families = Families {
     inputs: std::collections::BTreeMap::new(),
     outputs: std::collections::BTreeMap::new(),
@@ -408,7 +408,7 @@ impl<'a> Tick<'a> {
         }
     }
 
-    /// The tick with the booking's family members, each family's in the
+    /// The tick with the instance's family members, each family's in the
     /// byte-wise order of their names, which [`Member`] handles count.
     pub fn with_members(mut self, members: &'a Families) -> Self {
         self.members = members;
@@ -517,7 +517,7 @@ impl<'t> Ins<'t> {
         self.0.source(port.name(self.1)?)
     }
 
-    /// The members the booking gives `family`.
+    /// The members the instance gives `family`.
     pub fn len<K: PortKind>(&self, family: InFamily<K>) -> usize {
         family.members(self.1).map_or(0, Vec::len)
     }
@@ -528,7 +528,7 @@ pub struct Outs<'t>(&'t mut dyn Outputs, &'t Families);
 
 impl Outs<'_> {
     /// The grain of a video or data output; empty for a member the
-    /// booking does not have, as [`Member`] lists.
+    /// instance does not have, as [`Member`] lists.
     /// A data grain is zeroed. A video grain holds what an earlier tick
     /// left there, which differs between replicas: write every byte of it.
     pub fn get_mut<K: Grains>(&mut self, port: impl OutputRef<K>) -> &mut [u8] {
@@ -567,7 +567,7 @@ impl Outs<'_> {
     }
 
     /// The block of an audio output; one without channels for a member
-    /// the booking does not have, as [`Member`] lists.
+    /// the instance does not have, as [`Member`] lists.
     pub fn samples(&mut self, port: impl OutputRef<Audio>) -> &mut dyn SamplesMut {
         match port.name(self.1) {
             Some(name) => self.0.samples(name),
@@ -577,7 +577,7 @@ impl Outs<'_> {
     }
 
     /// The envelope of an event output; one that refuses every event as
-    /// full for a member the booking does not have, as [`Member`] lists.
+    /// full for a member the instance does not have, as [`Member`] lists.
     pub fn events(&mut self, port: impl OutputRef<Event>) -> EnvelopeWriter<'_> {
         match port.name(self.1) {
             Some(name) => self.0.events(name),
@@ -585,13 +585,13 @@ impl Outs<'_> {
         }
     }
 
-    /// The members the booking gives `family`.
+    /// The members the instance gives `family`.
     pub fn len<K: PortKind>(&self, family: OutFamily<K>) -> usize {
         family.members(self.1).map_or(0, Vec::len)
     }
 }
 
-/// The block of an audio output the booking does not have.
+/// The block of an audio output the instance does not have.
 struct NoSamples;
 
 impl SamplesMut for NoSamples {
@@ -744,11 +744,11 @@ mod tests {
         assert_eq!((outs.0, outs.1), (vec!["x".to_string()], [1, 0, 0, 0]));
     }
 
-    // Member n of a family is the port of the n-th name the booking gives
+    // Member n of a family is the port of the n-th name the instance gives
     // it; a member past the last reads `Missing` in state `Unbooked` and
     // writes nowhere, and the host is never asked for it.
     #[test]
-    fn a_family_member_routes_to_the_host_by_its_booked_name() {
+    fn a_family_member_routes_to_the_host_by_its_configured_name() {
         const INS: InFamily<Video> = InFamily::new("ins", "^[a-z]$");
         const OUTS: OutFamily<Data> = OutFamily::new("outs", "^[a-z]$");
         const NONE: InFamily<Video> = InFamily::new("none", "^n$");

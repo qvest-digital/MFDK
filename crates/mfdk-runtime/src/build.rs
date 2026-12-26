@@ -250,7 +250,7 @@ where
                 }));
                 obs.health
                     .publish("/delivering", instance.undelivered.clone());
-                let (majority, booked) = r.map_or((true, true), |(r, _)| {
+                let (majority, configured) = r.map_or((true, true), |(r, _)| {
                     r.exchange
                         .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
                 });
@@ -258,7 +258,7 @@ where
                 let bound = start_bound(r, &mut self.bound, held, obs);
                 let ready = self
                     .probe
-                    .observe(held && booked && !bound, held, math.now());
+                    .observe(held && configured && !bound, held, math.now());
                 obs.set_lifecycle("held");
                 if ready != obs.health.ready() {
                     obs.health.set_ready(ready);

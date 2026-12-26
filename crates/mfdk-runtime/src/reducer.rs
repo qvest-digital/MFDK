@@ -198,7 +198,7 @@ where
     F: EntryPoints,
     F::State: Clone + PartialEq,
 {
-    /// The `Default` state of a function booked with `config`.
+    /// The `Default` state of a function configured with `config`.
     pub fn new(
         config: &'a F::Config,
         (max_bytes, domain, rate, block): (usize, Domain, Rate, u64),

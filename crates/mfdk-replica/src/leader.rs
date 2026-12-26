@@ -781,8 +781,8 @@ impl Leader {
     /// ([`Contact::unnamed`]), each unit an engine reports once every
     /// engine producing reports it too, by strict majority of the
     /// configured engines alone ([`crate::verify::majority`]): a unit
-    /// without one names nobody. The engines of the last that has one are
-    /// those the next naming takes its baseline from.
+    /// without one names nobody. It lasts while the empty naming is in
+    /// flight; the next naming is then by rank.
     pub fn verify_unnamed(&mut self, contact: &Contact, now: u64) -> Vec<Entry> {
         let mut units = BTreeSet::new();
         for v in contact.engine_voters().into_iter().chain([contact.me()]) {
@@ -1764,9 +1764,9 @@ mod tests {
 
     // Engine 1 is the baseline and the leader, and falls silent. Engine
     // 2's fresh leader has judged no unit, so it knows no engine that
-    // agreed with the baseline: it names none, and the set judges by
-    // majority, rather than by rank, which would name engine 2 whatever
-    // its input.
+    // agreed with the baseline: it names none first, and the set judges by
+    // majority. Only once that naming is out of flight does the leader name
+    // a committing engine by rank, so that a difference ends.
     #[test]
     fn a_fresh_leader_names_no_baseline_for_a_lost_one() {
         use crate::store::Change;

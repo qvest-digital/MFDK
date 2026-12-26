@@ -542,7 +542,8 @@ the Node API runs, even without a registry. See [Deploy](deploy.md).
 IS-05 is on by default wherever NMOS and the command API are, and its
 Connection API takes no credentials: whoever reaches the NMOS port can
 switch outputs off and route inputs elsewhere. Limit that with
-`networkPolicy.nmosFrom` before the upgrade, or declare IS-05 off. See
+`networkPolicy.enabled` and `networkPolicy.nmosFrom` before the upgrade,
+or declare IS-05 off. See
 [NMOS](../concepts/nmos.md#connection-api).
 
 With NMOS on, an engine is not ready until the MXL domain's

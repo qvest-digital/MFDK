@@ -11,11 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::ops::RangeInclusive;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -226,57 +225,17 @@ fn set(name: &str, inputs: [&str; 3]) -> Set {
     set
 }
 
-/// The engines whose last line says they ended past their catch-up budget,
-/// by process id.
-static PAST_BUDGET: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
-
-/// [`process::lines`], with `child` noted in [`PAST_BUDGET`] as it ends.
-fn lines(child: &mut Child) -> mpsc::Receiver<String> {
-    let (pid, said) = (child.id(), process::lines(child));
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut last = String::new();
-        for line in said {
-            last.clone_from(&line);
-            let _ = tx.send(line);
-        }
-        if process::past_budget(Some(1), &last, false, false) {
-            PAST_BUDGET.lock().unwrap().insert(pid);
-        }
-    });
-    rx
-}
-
 /// Runs `attempt` on a set reading [`SOURCE`] and the engines it spawns,
-/// and ends them. An attempt that fails after a stall of the host ended an
-/// engine past its catch-up budget proves nothing: it runs again on a new
-/// set, three attempts at most. Beside any other exit a failure stands.
+/// and ends them, again where a budget exit spoiled it
+/// ([`process::unstalled`]).
 fn unstalled(name: &str, attempt: fn(&Set, &mut Engines)) {
-    for k in 0..3 {
+    process::unstalled(|k| {
         let set = set(&format!("{name}-{k}"), [SOURCE; 3]);
         let mut engines = Engines(Vec::new());
-        let Err(failed) = catch_unwind(AssertUnwindSafe(|| {
-            attempt(&set, &mut engines);
-            engines.end();
-        })) else {
-            return;
-        };
-        // A connection the engine dropped fails before the exit is seen.
-        thread::sleep(Duration::from_secs(1));
-        let stalled = |(child, lines): &mut (Child, mpsc::Receiver<String>)| {
-            let status = child.try_wait().unwrap()?;
-            // At its end the engine is noted, if it is to be.
-            lines.iter().for_each(drop);
-            let noted = PAST_BUDGET.lock().unwrap().contains(&child.id());
-            Some(status.code() == Some(1) && noted)
-        };
-        let exits: Vec<bool> = engines.0.iter_mut().filter_map(stalled).collect();
-        if exits.is_empty() || exits.contains(&false) {
-            resume_unwind(failed);
-        }
-        eprintln!("attempt {k} spoiled by a stall: an engine ended past its catch-up budget");
-    }
-    panic!("three attempts in a row saw a stall");
+        attempt(&set, &mut engines);
+        engines.end();
+        Ok(())
+    });
 }
 
 /// Reads into `grains` whether engine `k`'s member flow holds a valid
@@ -847,7 +806,7 @@ fn spawn(b: &process::Booking) -> (std::process::Child, mpsc::Receiver<String>) 
     let mut command = b.command();
     command.env("MXL_LOG_LEVEL", "off");
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
-    let lines = lines(&mut child);
+    let lines = process::lines(&mut child);
     (child, lines)
 }
 
@@ -885,7 +844,7 @@ fn spawn_fixture(
     command.env(var, value.to_string());
     command.env("MXL_LOG_LEVEL", "off");
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
-    let lines = lines(&mut child);
+    let lines = process::lines(&mut child);
     (child, lines)
 }
 
@@ -930,6 +889,9 @@ fn starts_from(lines: &mpsc::Receiver<String>) -> Result<(u64, usize, String), S
 /// The line an engine logs as each build of its lane starts.
 const BUILDS: &str = "mfdk: the lane builds on its followed inputs at tick ";
 
+/// How the line starts that the leader logs as it restamps a building flow.
+const RESTAMPED: &str = "mfdk: restamped the building flow of input 0: ";
+
 /// The start tick `line` gives the lane, if it names one: a build, a
 /// lane kept, or a lane handed over that a decision moved.
 fn start_line(line: &str) -> Option<u64> {
@@ -943,13 +905,13 @@ fn start_line(line: &str) -> Option<u64> {
 }
 
 /// Each engine's start tick and build count, read up to its refusal of
-/// the flow entered while the lanes built, or the stall of the host that
-/// spoiled the attempt before: an engine withdrew, or exited past its
-/// catch-up budget. Any other exit fails.
-fn refused_after_start(
-    engines: &mut Engines,
-    deadline: Instant,
-) -> Result<Vec<(u64, usize)>, String> {
+/// the flow entered while the lanes built, or what spoiled the attempt
+/// before: an engine withdrew, exited past its catch-up budget, or built its
+/// lane on another record than the engines before it, the restamped one.
+/// Any other exit fails, and so does a build on any other record.
+fn refused_after_start(engines: &mut Engines) -> Result<Vec<(u64, usize)>, String> {
+    let deadline = Instant::now() + STUCK;
+    let (mut record, mut all) = (None, String::new());
     let refused = "mfdk: input 0 does not take its committed flow: shape_change_breaking";
     let mut starts = Vec::new();
     for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
@@ -968,18 +930,80 @@ fn refused_after_start(
             };
             said.push_str(&line);
             said.push('\n');
+            all += &format!("{line}\n");
             if line == "mfdk: withdrawn" {
                 return Err(format!("engine {k} withdrew"));
             }
             if line == refused {
                 break;
             }
-            builds += usize::from(line.starts_with(BUILDS));
+            if line.starts_with(BUILDS) {
+                builds += 1;
+                let at = record_of(&line).unwrap();
+                let other = *record.get_or_insert(at);
+                if builds == 1 && other != at {
+                    let restamp = other.max(at);
+                    assert!(
+                        moved_to(engines, all, restamp),
+                        "engine {k} built on the record of tick {at}, another on that of tick \
+                         {other}, and no lane moved to {restamp} by a restamp; it said:\n{said}"
+                    );
+                    return Err(format!(
+                        "an engine built on the restamped record, {restamp}"
+                    ));
+                }
+            }
             first = start_line(&line).or(first);
         }
         starts.push((first.expect("no lane built"), builds));
     }
     Ok(starts)
+}
+
+/// Whether the leader logged a restamp and an engine then kept the lane it
+/// had built for the record of tick `at`, by what the engines said, `all`,
+/// and say within 2 s: the leader may be one not read yet.
+fn moved_to(engines: &Engines, mut all: String, at: u64) -> bool {
+    let kept = format!("mfdk: the lane built is kept for tick {at}, ");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        for line in engines.0.iter().flat_map(|(_, lines)| lines.try_iter()) {
+            all += &format!("{line}\n");
+        }
+        if all.contains(RESTAMPED) && all.contains(&kept) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Two build records spoil an attempt only where the later one is the
+// restamped record, to which another engine's lane moved.
+#[test]
+fn two_build_records_need_a_restamp() {
+    let builds = format!("{}5, from tick 7", &BUILDS["mfdk: ".len()..]);
+    let late = format!("{}9, from tick 12", &BUILDS["mfdk: ".len()..]);
+    let refused = "input 0 does not take its committed flow: shape_change_breaking";
+    let restamp = format!("{}restamp 1, lead 2000 ms", &RESTAMPED["mfdk: ".len()..]);
+    let kept = |at: u64| format!("the lane built is kept for tick {at}, from tick {at}");
+    let read = |leader: &[&str]| {
+        let mut engines = Engines(vec![
+            process::stand_in(&[&builds, refused], "exec sleep 9"),
+            process::stand_in(&[&late, refused], "exec sleep 9"),
+            process::stand_in(leader, "exec sleep 9"),
+        ]);
+        refused_after_start(&mut engines)
+    };
+    assert!(read(&[&builds, &restamp, &kept(9)]).is_err());
+    for wrong in [
+        vec![builds.as_str(), &kept(9)],
+        vec![&builds, &restamp, &kept(8)],
+    ] {
+        assert!(std::panic::catch_unwind(|| read(&wrong)).is_err());
+    }
 }
 
 /// Asserts that every engine's member flow holds the same grain at each of
@@ -1498,15 +1522,15 @@ const SLOW_TICKS: u64 = SECOND;
 // `shape_change_breaking`"), and an output that follows the input keeps
 // the geometry of the flow it was created from (docs/concepts/mxl-io.md).
 // Every engine takes that path from the same committed entry and stays
-// running, ready and undiverged. An attempt that a stall of the host
-// spoiled before the flow was entered, an engine withdrawn or ended past
-// its catch-up budget, proves nothing: the test logs it and tries again
-// on a new set, three attempts at most.
+// running, ready and undiverged. An attempt spoiled before the flow was
+// entered, by an engine withdrawn, one ended past its catch-up budget, or
+// one that built on the restamped record and so starts at its next tick,
+// proves nothing: the test logs it and tries again on a new set, three
+// attempts at most.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_flow_entered_while_lanes_build_meets_the_started_lanes() {
-    let deadline = Instant::now() + STUCK;
-    for attempt in 0..3 {
+    process::unstalled(|attempt| {
         let set = set(&format!("slow-entered-{attempt}"), [SOURCE; 3]);
         let mxl = set.dir.join("mxl");
         let engines = set.engines.iter().map(|b| spawn_slow(b, 5000));
@@ -1522,13 +1546,7 @@ fn a_flow_entered_while_lanes_build_meets_the_started_lanes() {
         });
         drop(sources);
         let _sources = Sources::tall(&mxl, HEIGHT / 2);
-        let starts = match refused_after_start(&mut engines, deadline) {
-            Ok(starts) => starts,
-            Err(stall) => {
-                eprintln!("attempt {attempt} spoiled by a stall: {stall}");
-                continue;
-            }
-        };
+        let starts = refused_after_start(&mut engines)?;
         assert!(starts.iter().all(|&s| s == (starts[0].0, 1)), "{starts:?}");
         let entered: Vec<_> = (0..3).map(|k| entered(&set, k)).collect();
         assert!(entered.iter().all(|e| *e == entered[0]), "{entered:?}");
@@ -1552,9 +1570,8 @@ fn a_flow_entered_while_lanes_build_meets_the_started_lanes() {
             );
         }
         engines.end();
-        return;
-    }
-    panic!("three attempts in a row saw a stall");
+        Ok(())
+    });
 }
 
 /// The apply points of the last restamp and of the second input flow in

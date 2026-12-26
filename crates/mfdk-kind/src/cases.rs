@@ -1201,7 +1201,7 @@ pub fn other_build(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Whether a set's StatefulSets and MxlFlowRedundancySets are the ones
-/// `mode` books: one engine StatefulSet of the mode's N replicas, one
+/// `mode` calls for: one engine StatefulSet of the mode's N replicas, one
 /// MxlFlowRedundancySet per output naming the N member flow ids the
 /// runtime derives in slot order, and at 2 + W one witness StatefulSet
 /// with a pod. Every count is required, so an install that renders no
@@ -1508,11 +1508,11 @@ mod tests {
         vec![("timecode".into(), flows)]
     }
 
-    // A release that renders the sets the mode books holds; one missing
+    // A release that renders the sets the mode calls for holds; one missing
     // a set, an engine, a member or the witness does not, so the case
     // cannot pass on an empty install.
     #[test]
-    fn a_set_holds_only_with_every_count_the_mode_books() {
+    fn a_set_holds_only_with_every_count_of_the_mode() {
         let d = descriptor();
         let (lockstep, witness) = (Mode::Lockstep, Mode::TwoPlusWitness);
         assert_eq!(

@@ -34,6 +34,7 @@ for release in ephemeral persistent; do
     fi
     helm install "$release" "$work/chart" -f chart/tests/modes/timecode/1.yaml \
         --set image="$1",auth.mode=off \
+        --set-json 'networkPolicy.nmosFrom=[]' \
         --set-json 'mxl.volume={"emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}}' --wait
     pod=$release-tcgen-0
     api=/api/v1/namespaces/default/pods/$pod:8080/proxy/api/v1

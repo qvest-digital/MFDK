@@ -516,6 +516,60 @@ const mfdk_function fx_output = {
     .process = dv_process,
 };
 
+/* fx_count: add, of the effect its user pointer names, adds 1 to a count
+ * each output grain starts with. */
+static const mfdk_field cn_fields[] = {
+    {.struct_size = sizeof(mfdk_field), .type = MFDK_T_U64, .name = "count"},
+};
+static const char* const cn_keys[] = {"/count"};
+static mfdk_port CN_OUT;
+
+static mfdk_status cn_describe(void* user, mfdk_describer* d) {
+    mfdk_d_function(d, "fx_count", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .compute_us = 1000});
+    mfdk_d_output(d,
+                  &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                      .kind = MFDK_KIND_DATA, .name = "out", .domain = "d",
+                                      .format = "video/smpte291"},
+                  &CN_OUT);
+    mfdk_d_state(d, 1, cn_fields, 1, sizeof(uint64_t));
+    return mfdk_d_command(d, &(mfdk_command_desc){
+                                 .struct_size = sizeof(mfdk_command_desc), .name = "add",
+                                 .keys = cn_keys, .nkeys = 1,
+                                 .effect = *(const uint32_t*)user});
+}
+
+static mfdk_fn_result cn_reduce(void* user, void* state, const mfdk_apply_ctx* ctx, uint32_t type,
+                                const void* cmd, mfdk_buf* reason) {
+    (void)user, (void)ctx, (void)type, (void)cmd, (void)reason;
+    *(uint64_t*)state += 1;
+    return MFDK_FN_OK;
+}
+
+static mfdk_status cn_derive(void* user, const void* state, const void* config, void* params) {
+    (void)user, (void)config;
+    memcpy(params, state, sizeof(uint64_t));
+    return MFDK_OK;
+}
+
+static mfdk_outcome cn_process(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING {
+    (void)user;
+    mfdk_slot out = {.struct_size = sizeof out};
+    if (mfdk_tick_output(t, CN_OUT, &out) != MFDK_OK) return MFDK_INVALID;
+    memcpy(out.data, params, sizeof(uint64_t));
+    return MFDK_WRITE;
+}
+
+const mfdk_function fx_count = {
+    .struct_size = sizeof(mfdk_function),
+    .params_size = sizeof(uint64_t),
+    .describe = cn_describe,
+    .reduce = cn_reduce,
+    .derive = cn_derive,
+    .process = cn_process,
+};
+
 /* fx_constant: an input and an output that fill with content of the
  * function's own; the output's is a grain of the configured level. process
  * writes 0x55 into its output, which it leaves alone on the tick *user. */

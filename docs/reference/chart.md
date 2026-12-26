@@ -253,6 +253,20 @@ holds storeMiB: its `sizeLimit` is storeMiB, and the engine requests
 that much `ephemeral-storage`, so the scheduler counts the store against
 the node's disk.
 
+The formula counts 200 ms of history. In an MXL domain with more, raise
+`resources.memoryBaseMiB`, or the engine is killed for memory as the rings
+fill:
+
+```
+extra MiB = 1.1 x the sum over the outputs of
+            (history - 0.2 s) x rate x grain bytes / 1048576
+```
+
+One 1080p50 v210 output at 2 s: 1.8 x 50 x 5529600 bytes are 475 MiB, 523
+with the 1.1. For audio, count 8 bytes per sample and channel, as libmxl
+holds twice the history. Neither the chart nor `mfdk check` warns;
+`mfdk_process_ring_shortfall_bytes` above 0 shows rings larger than the limit.
+
 An output ring holds 200 ms of history plus one grain at the fastest
 rate an instance can run the domain at: its literal rate, or the fastest
 of the rate parameter's allowed rates. A rate parameter without allowed
@@ -335,6 +349,19 @@ between them has to stay within
 [its limits](../concepts/witness.md#how-far-away-it-may-be). A function
 built for one platform pins `kubernetes.io/arch` on the engines.
 
+### Kubernetes versions
+
+The chart sets no lowest version. CI runs it on Kubernetes 1.37, the
+[deployment guide](../guides/deploy.md) on 1.36.
+
+- A set does not depend on the feature gate `MaxUnavailableStatefulSet`, off by
+  default before 1.35 and from 1.35.4 to 1.36. With it off the API server drops
+  `maxUnavailable: 1`, and the controller still replaces one pod at a time and
+  waits until each is available.
+- `supplementalGroupsPolicy: Strict` takes a container runtime that supports it,
+  such as containerd 2.0 or CRI-O 1.31. From 1.33 the kubelet rejects the pod on
+  a node without one.
+
 ## Roll gate
 
 At n and 2w an upgrade runs the Job `<release>-<component>-mfdk-gate` as
@@ -414,6 +441,41 @@ engines waits at least `minReadySeconds` and one poll, 12 s, a settled
 set included; one begun right after an install or a whole-set restart
 waits until the engines are available. Its arguments are `--name=value`
 tokens only, and a binary skips a name it does not know.
+
+### After a refused or stuck upgrade
+
+A failed gate Job is kept, with the cause in its termination message; so is
+that of a new pod that exits. `kubectl describe` of the pod shows either. A
+gate whose image cannot be pulled ends after 300 s and has none.
+
+A refused upgrade leaves the old version on air. So does a stuck one, except
+with a witness: where the new witness does not start, the output ends after
+about [11 minutes](../concepts/departures.md#the-gate), so roll back
+before that.
+
+Name the revision to go back to. `helm rollback NAME` without one takes the
+revision before the last, and an upgrade the gate refused is a revision too,
+`failed` in `helm history NAME`. Take the newest one before the stuck upgrade
+that is not `failed`. If an earlier upgrade was stuck as well, its revision
+does not say so: `helm history` calls it `Upgrade complete`. Go back past it
+too.
+
+1. Where the new witness does not start, for example because its image cannot
+   be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then
+   repair the cause. Where the gate refused because the set was not healthy, a voter down
+   or the witness not ready, repair it and upgrade again.
+2. Where the version cannot join, the same upgrade fails each time. The gate
+   names the wire version or the snapshot format, or the new engine exits 78
+   for the config hash, a command or the stored state, or it finds no memory to
+   copy, where the function keeps state and the compatibility key is new. If
+   pods were replaced, go back with `helm rollback NAME REVISION`, which keeps
+   the commands, with a new witness that does not start within the 11 minutes. Install the
+   version anew when the output may stop; the commands are then lost.
+3. After a rollback of N engines, delete the pod of the failed version if it
+   [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
+   `kubectl delete pod`, never with `--force`. Kubernetes 1.37 replaces it by
+   itself; while it stays, the set runs one engine short. With a witness the leader
+   deletes it.
 
 ### A late witness
 
@@ -540,6 +602,8 @@ A render fails, naming the cause, when
   `networkPolicy.opsFrom` while the ServiceMonitor is on. The chart
   does not see other NetworkPolicies, so the namespaces of peers that
   one of the user's own admits are listed here too;
+- without `networkPolicy.enabled`, `networkPolicy.apiFrom`, `opsFrom` or
+  `nmosFrom` names a namespace: no policy would close a port;
 - `auth.mode` is `oidc` without `oidc.issuer` or `oidc.clientId`, or
   with the route and without `oidc.clientSecret`;
 - `auth.mode` is `off` with the route.
@@ -556,7 +620,9 @@ token needs a restart of the pods. Neither is removed on uninstall.
 Install with Helm against the cluster. A render without one, as
 `helm template` makes, cannot read back the Secrets the chart generated:
 each has a new peer CA, API token and session key, and applying it
-replaces the ones the running engines use.
+replaces the ones the running engines use. So a tool that renders the chart by
+itself and applies the result must not run on a live instance. Such a render also
+has no [roll gate](#roll-gate) and does not refuse a changed mode.
 
 ## Versions and tests
 

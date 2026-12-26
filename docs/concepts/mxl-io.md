@@ -351,6 +351,13 @@ cannot prove is written at its index, never left absent:
 - a video or data grain flagged INVALID with no valid slice;
 - an audio block of zeros, the bytes libmxl's own gap fill writes.
 
+The flow does not mark such a block. The merge of an audio output finds it
+by its content: where a member holds zeros on every channel and another
+member that has written the same samples does not, it takes the other. A
+run of zeros of 1 ms or more also waits, for a bounded time, for a member
+that has yet to write those samples; a shorter one does not. Where every
+member holds zeros, they are served.
+
 libmxl treats an INVALID commit with no valid slice as partial and does
 not move its own guard, so the writer's last index is the guard against
 rewriting it.

@@ -140,7 +140,7 @@ pub struct Standing {
     /// While it is empty: the sender's pod held a group epoch.
     pub held: bool,
     /// The sender leads its group, within its quorum and over a voter
-    /// majority of the booking.
+    /// majority of the instance.
     pub leads: bool,
     /// The sender is its group's Raft leader, quorum or not.
     pub leader: bool,

@@ -8,10 +8,13 @@ use std::sync::{Mutex, MutexGuard};
 use mfdk::test::{Harness, Synth};
 use mfdk::{AsValue, Component, Data, Envelope, Event, In, Out, Outcome, Port};
 use mfdk_c::bindings::{
-    MFDK_APPLY_RELATIVE, MFDK_ERR_DESCRIBE, MFDK_KIND_AUDIO, MFDK_KIND_DATA, MFDK_KIND_VIDEO,
-    MFDK_TFF, mfdk_command_desc, mfdk_function, mfdk_output_desc,
+    MFDK_APPLY_RELATIVE, MFDK_EFFECT_SET, MFDK_EFFECT_STEP, MFDK_ERR_DESCRIBE, MFDK_KIND_AUDIO,
+    MFDK_KIND_DATA, MFDK_KIND_VIDEO, MFDK_TFF, mfdk_command_desc, mfdk_function, mfdk_output_desc,
 };
-use mfdk_c::function::{CConfig, CFn};
+use mfdk_c::function::{CCommand, CConfig, CFn};
+use mfdk_describe::declare::Commands;
+use mfdk_replica::decide::{self, Unresolved};
+use mfdk_replica::entry::{Late, Verdict};
 
 #[link(name = "mfdk_c_fixture", kind = "static")]
 unsafe extern "C" {
@@ -24,6 +27,7 @@ unsafe extern "C" {
     static fx_wait_old: mfdk_function;
     static fx_commands: mfdk_function;
     static fx_output: mfdk_function;
+    static fx_count: mfdk_function;
     static fx_constant: mfdk_function;
 }
 
@@ -309,6 +313,44 @@ fn a_c_command_keeps_the_rules_of_a_rust_one() {
         let why = refusal(&[command]).unwrap_or_else(|| panic!("accepted: {at}"));
         assert!(why.contains(at), "{at}: {why}");
     }
+}
+
+/// The count after two `add` commands of `effect` that an engine held
+/// unresolved past their apply points, each decided by the declaration.
+fn count_of_two_late(effect: u32) -> u64 {
+    // SAFETY: the fixture's table is a static the C code initialises.
+    let mut table = unsafe { fx_count };
+    table.user = (&raw const effect).cast_mut().cast();
+    let descriptor = mfdk_c::hold(table).expect("fx_count declares");
+    let descriptor: serde_json::Value = serde_json::from_slice(&descriptor).unwrap();
+    let add = &mfdk_runtime::replica::api::decls(&descriptor["components"][0])["add"];
+    let late = Unresolved {
+        late: Late::Earliest,
+        restamps: 0,
+        released: false,
+        keys: &add.keys,
+    };
+    let mut h = Harness::<CFn>::new();
+    for others in [1, 0] {
+        let later = (0..others).filter(|_| add.set).map(|_| &add.keys[..]);
+        if let Verdict::Restamp { apply_ns, .. } = decide::verdict(&late, later, 5) {
+            let command = CCommand::from_args("add", &serde_json::json!({}));
+            h.command_at(apply_ns, command.unwrap().unwrap());
+        }
+    }
+    let run = h.run(0..8);
+    let grain = run.data(Out::<Data>::new("out"), 7);
+    u64::from_le_bytes(grain[..8].try_into().unwrap())
+}
+
+// Of two late commands on one key the second replaces a `set`; a `step`
+// such as "+1" stays, so both count.
+#[test]
+fn two_late_steps_of_a_c_function_both_count() {
+    let _one = one();
+    assert_eq!(count_of_two_late(MFDK_EFFECT_STEP), 2);
+    mfdk_c::release();
+    assert_eq!(count_of_two_late(MFDK_EFFECT_SET), 1);
 }
 
 // A setting of another kind of output is refused, never dropped.

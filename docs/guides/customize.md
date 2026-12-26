@@ -93,7 +93,9 @@ helm template timecode chart/fixtures/timecode -f target/timecode-values.yaml \
   --set redundancy.enabled=true --set mfdk.component.replicas=5 | grep '^  replicas:'
 ```
 
-It prints `  replicas: 5`; with `4` Helm refuses the values.
+It prints `  replicas: 5`; with `4` Helm refuses the values. Do not apply what
+`helm template` prints to a running instance: it has
+[new secrets](../reference/chart.md#refusals).
 
 ## Run lockstep and send a command
 

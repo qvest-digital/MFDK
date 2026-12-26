@@ -1,4 +1,4 @@
-//! Family members in the harness: booked by name, counted in byte-wise
+//! Family members in the harness: configured by name, counted in byte-wise
 //! order, and read and written through their family's handle.
 use mfdk::golden::{self, Error};
 use mfdk::test::{Harness, Synth};
@@ -105,7 +105,7 @@ impl Component for Picker {
 // Member 1 of `in-10`, `in-2` and `in-1` is `in-10`: byte-wise, not
 // numeric and not as given.
 #[test]
-fn a_member_is_counted_in_the_byte_wise_order_of_the_booked_names() {
+fn a_member_is_counted_in_the_byte_wise_order_of_the_configured_names() {
     let run = Harness::<Picker>::new()
         .members(INS, ["in-10", "in-2", "in-1"])
         .members(OUTS, ["out-b", "out-a"])
@@ -120,10 +120,10 @@ const SCENARIO: &[u8] = br#"{"range": [0, 3],
     "members": {"ins": ["in-10", "in-2", "in-1"], "outs": ["out-b", "out-a"]},
     "inputs": {"in-10": "index-stamp@1"}}"#;
 
-// A scenario books members as the harness does, and its row holds each
+// A scenario configures members as the harness does, and its row holds each
 // output member.
 #[test]
-fn a_scenario_books_its_members_by_family_name() {
+fn a_scenario_configures_its_members_by_family_name() {
     let row = golden::row::<Picker>("members", SCENARIO, &mfdk_time::Harness).unwrap();
     let run = Harness::<Picker>::new()
         .members(INS, ["in-10", "in-2", "in-1"])

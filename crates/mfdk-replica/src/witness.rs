@@ -223,7 +223,7 @@ pub fn stranded(
 
 /// The witness's readiness. It is ready once joined, its log holding the
 /// known commit, the timing in force known and its clock verified, and in
-/// contact with a majority of the booked voters. From then on it turns
+/// contact with a majority of the configured voters. From then on it turns
 /// unready only after [`T_UNREADY_NS`] without being healthy: in majority
 /// contact, its clock verified. One that needs a longer contact window than
 /// the one in force stays ready and is alarmed, as an engine is.
@@ -347,10 +347,10 @@ impl Witness {
         contact.set_booked(p.peers.len() + 1);
         contact.restore(&timings.observed());
         let engines = p.peers.iter().map(|x| x.slot.clone());
-        let booking = engines.chain([SLOT.to_owned()]).collect();
+        let configured = engines.chain([SLOT.to_owned()]).collect();
         let epochs = endpoint.epochs().clone();
         let rejoin = Rejoin::new(
-            booking,
+            configured,
             store.clone(),
             epochs,
             SLOT.into(),
@@ -425,7 +425,7 @@ impl Witness {
         let own = self.store.snapshot_index();
         let at_cap = self.store.bytes() >= LOG_CAP;
         let timing_known = !self.timings.observed().timing.is_empty();
-        let (engines, joined, healthy, booked) = self.exchange.with(|c, now| {
+        let (engines, joined, healthy, majority) = self.exchange.with(|c, now| {
             let engines = engines(c, now);
             let caught_up = c.known_commit().is_some_and(|k| applied >= Some(k));
             let verified = c.clock_verified(now);
@@ -461,7 +461,7 @@ impl Witness {
         } else {
             self.clocks = ClockJudge::default();
         }
-        let ready = self.readiness.observe(joined && booked, healthy, now);
+        let ready = self.readiness.observe(joined && majority, healthy, now);
         self.exchange.with(|c, _| c.set_ready(ready));
         Ok(ready)
     }

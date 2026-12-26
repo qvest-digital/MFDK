@@ -509,6 +509,21 @@ mod tests {
         assert_eq!(decide(&n5, &one_down, None), Ok(()), "N = 5, one down");
         let two_down = [wide('A'), wide('B'), wide('C'), None, None];
         assert!(decide(&n5, &two_down, None).is_err(), "N = 5, two down");
+        // N = 7: with two down, taking another leaves four; with three
+        // down, it leaves three.
+        let n7 = Args::parse(&[
+            "--rolling=engines",
+            "--engines=a:1,b:1,c:1,d:1,e:1,f:1,g:1",
+            "--voters=7",
+        ])
+        .unwrap();
+        let up = |n: usize| -> Vec<_> {
+            let ids = "ABCDEFG".chars().enumerate();
+            ids.map(|(k, id)| page(id, "ABCDEFG", "ABCDEFG").filter(|_| k < n))
+                .collect()
+        };
+        assert_eq!(decide(&n7, &up(5), None), Ok(()), "N = 7, two down");
+        assert!(decide(&n7, &up(4), None).is_err(), "N = 7, three down");
         // 2 + W.
         let abw = |id, hears| page(id, "ABW", hears);
         let engines = [abw('A', "BW"), abw('B', "AW")];

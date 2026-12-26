@@ -657,7 +657,7 @@ fn exit(
     }
 }
 
-/// Refuses a booking whose block of `block` samples is longer than the
+/// Refuses an instance whose block of `block` samples is longer than the
 /// longest write libmxl takes on an audio output, `found` by the lane:
 /// half the output's ring. Every write of it would fail.
 fn overlong(outputs: &[Booked], block: u64, found: Option<(usize, u64)>) -> Result<(), Exit> {
@@ -680,7 +680,7 @@ type TimingRecord = ((i64, i64), Vec<(String, u64)>);
 /// The timing record each output's member flow is created with. The
 /// definition is written once, so it carries the write lateness at the
 /// starting values plus the raise allowance `raise`, which stays true for
-/// the booking's life, the starting E, and each input's content offset.
+/// the instance's life, the starting E, and each input's content offset.
 /// `None` past the timeline.
 fn record(
     lateness: mfdk_rt::schedule::Lateness,
@@ -735,8 +735,8 @@ fn commit_edge<M: IndexMath>(schedule: &Schedule<M>, m: u64, now: u64) -> i64 {
     m as i64 + k as i64 - schedule.ahead() as i64 - schedule.tick_ns() as i64
 }
 
-/// The lane of a booking from tick `first`, at `depth`, of `block`
-/// indices a tick, or the refusal of the booking where it cannot run:
+/// The lane of an instance from tick `first`, at `depth`, of `block`
+/// indices a tick, or the refusal of the instance where it cannot run:
 /// one [`lane_refused`] maps, or an audio output whose block is longer
 /// than libmxl writes at once. The refusal comes with whether it
 /// [`rebuilds`].
@@ -746,14 +746,14 @@ fn lane<'d, 'l, P, M: IndexMath>(
     (depth, first, block): (u8, u64, u64),
     params: Taker<P>,
     inputs: Vec<InputSpec>,
-    (outputs, booked): (Vec<OutputSpec>, &[Booked]),
+    (outputs, configured): (Vec<OutputSpec>, &[Booked]),
     fence: Option<Box<dyn Fence + Send>>,
 ) -> Result<Built<'d, 'l, P, M>, (bool, Exit)> {
     let built = Lane::build(
         domain, schedule, depth, first, params, inputs, outputs, fence,
     );
     let built = built.map_err(|e| (rebuilds(&e), lane_refused(e)))?;
-    overlong(booked, block, built.0.overlong()).map_err(|e| (false, e))?;
+    overlong(configured, block, built.0.overlong()).map_err(|e| (false, e))?;
     Ok(built)
 }
 
@@ -785,7 +785,7 @@ fn lane_refused(e: LaneError) -> Exit {
     }
 }
 
-/// The one clock domain of a booking, at the booking's values.
+/// The one clock domain of an instance, at its values.
 #[derive(Debug)]
 struct ClockDomain {
     name: String,
@@ -793,7 +793,7 @@ struct ClockDomain {
     block: u64,
     depth: u8,
     /// C(B): the declared `computeUs`, which is at the largest block,
-    /// scaled to the booked block.
+    /// scaled to the configured block.
     compute: u64,
     compute_us: u32,
     block_max: u64,
@@ -882,7 +882,7 @@ fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<C
         rate,
         block,
         depth,
-        // At most computeUs in ns, the booked block being at most the
+        // At most computeUs in ns, the configured block being at most the
         // largest.
         compute: u64::try_from(compute_at(compute_us, block, block_max)).unwrap_or(u64::MAX),
         compute_us,
@@ -954,12 +954,12 @@ where
     let started = Instant::now();
     let booking = start::check::<F>(|n| env::var(n).ok(), |p| fs::read(p))?;
     let ports = start::port_names(&booking.inputs, &booking.outputs);
-    supervise_booked(execution, host, signals, started, booking)
+    supervise_instance(execution, host, signals, started, booking)
         .map(|e| start::name_ports(e, &ports))
         .map_err(|e| start::name_ports(e, &ports))
 }
 
-fn supervise_booked<F>(
+fn supervise_instance<F>(
     execution: &str,
     host: Box<Host<'_, F>>,
     signals: &libc::sigset_t,
@@ -1439,7 +1439,7 @@ fn read_secrets(obs: &obs::Obs) -> Result<Option<String>, Exit> {
     })
 }
 
-/// Describes the booked ports: the inputs the lane reads, the outputs as
+/// Describes the configured ports: the inputs the lane reads, the outputs as
 /// declared, and which inputs those follow.
 fn describe_ports<'a, 'l, F: Entry>(
     booking: &'a start::Booking<F>,
@@ -1797,11 +1797,11 @@ pub(crate) fn tick_ns(rate: Rate, block: u64) -> u64 {
     mfdk_describe::timing::tick_ns(rate, block).unwrap_or(u64::MAX)
 }
 
-/// Refuses a redundant booking of an `unbounded` component as `mfdk check`
+/// Refuses a redundant instance of an `unbounded` component as `mfdk check`
 /// does: one whose domain is above depth 1, where a donor's copy would
 /// wait for a tick to settle before the next one computes, which comes
 /// at the earliest at the next one's due; and one whose compute at the
-/// booked block exceeds half its tick ([`within_half_tick`]), `declared`
+/// configured block exceeds half its tick ([`within_half_tick`]), `declared`
 /// being `computeUs` and the largest block: a joiner replays the log at
 /// twice real time or more on a thread that is not RT. A singleton is
 /// never refused for either.
@@ -1889,16 +1889,16 @@ fn port_hint(
     Ok(hint)
 }
 
-/// The output specs of a booking: each booked output's flow, a family
+/// The output specs of an instance: each configured output's flow, a family
 /// member's from its family's entry, the member of engine slot `slot` or
 /// that of a singleton, which no merge reads, its geometry resolved from
-/// the booking's config, or for a geometry that follows an input from the
+/// the instance's config, or for a geometry that follows an input from the
 /// definition and frame cap `committed` gives for it; `constant` gives a
 /// constant fill's content.
 fn outputs<'c>(
     descriptor: &Value,
     values: &Value,
-    booked: &[Booked],
+    configured: &[Booked],
     slot: Option<u32>,
     rate: Rate,
     constant: impl Fn(Port<'_>) -> Vec<u8>,
@@ -1908,7 +1908,7 @@ fn outputs<'c>(
     let declared = &descriptor["components"][0]["outputs"];
     let mut hints = std::collections::BTreeSet::new();
     let mut specs = Vec::new();
-    for Booked { name, id, entry } in booked {
+    for Booked { name, id, entry } in configured {
         let out = &declared[entry];
         let refused = |why: String| Exit::refused(format!("output {name}: {why}"));
         let bytes = |k: &str| out[k].as_u64().and_then(|n| u16::try_from(n).ok());
@@ -1973,25 +1973,25 @@ fn not_opened(absent: &Absent) -> String {
     }
 }
 
-/// The input specs of a booking: each booked input's flow, a family
+/// The input specs of an instance: each configured input's flow, a family
 /// member's from its family's entry, read at the domain's `rate`; the lane
 /// reads a continuous input at its flow's sample rate, taken each time it
 /// opens the flow. Its caps are the entry's, or `planned` for one declared
-/// `caps_from_plan`, and its content offset and margin floor the booked
+/// `caps_from_plan`, and its content offset and margin floor the configured
 /// `timing.inputs.<entry>` keys, defaulting to the declared ones;
 /// `constant` gives a constant fill's content. A silence fill needs the
 /// caps' channel count, the channels it hands `process`.
 fn inputs(
     descriptor: &Value,
     timing: &Value,
-    booked: &[Booked],
+    configured: &[Booked],
     rate: Rate,
     planned: impl Fn(&str) -> Option<Value>,
     constant: impl Fn(Port<'_>) -> Vec<u8>,
 ) -> Result<Vec<InputSpec>, Exit> {
     let declared = &descriptor["components"][0]["inputs"];
     let mut hints = std::collections::BTreeSet::new();
-    booked
+    configured
         .iter()
         .map(|Booked { name, id, entry }| {
             let input = &declared[entry];
@@ -2125,11 +2125,11 @@ fn margin(inputs: &[InputSpec], flow_rate: impl Fn(&str) -> Option<Rate>) -> u64
 }
 
 /// A process's `/readyz`: ready once it was ready and, a replica, in
-/// contact with a majority of the booked voters, and from then on until it
+/// contact with a majority of the configured voters, and from then on until it
 /// was unhealthy, not ready or, a replica, out of majority contact, for
 /// T_unready.
-fn probed(probe: &mut Readiness, ready: bool, majority: bool, booked: bool, now: u64) -> bool {
-    probe.observe(ready && booked, ready && majority, now)
+fn probed(probe: &mut Readiness, ready: bool, majority: bool, configured: bool, now: u64) -> bool {
+    probe.observe(ready && configured, ready && majority, now)
 }
 
 fn lane_lifecycle(
@@ -2324,11 +2324,11 @@ mod tests {
         }
     }
 
-    // A Restart's start lies past the booking's write-ahead, which the
+    // A Restart's start lies past the instance's write-ahead, which the
     // resolved timing gives in ms: 5 s of it is past what a u32 of ns
     // holds, and the largest a u32 of ms allows still converts.
     #[test]
-    fn the_booked_write_ahead_reaches_the_replica_in_ns() {
+    fn the_configured_write_ahead_reaches_the_replica_in_ns() {
         assert_eq!(ahead_ns(&json!({"raiseMs": 1})), 0);
         assert_eq!(ahead_ns(&json!({"aheadMs": 0})), 0);
         assert_eq!(ahead_ns(&json!({"aheadMs": 40})), 40_000_000);
@@ -2406,7 +2406,7 @@ mod tests {
     }
 
     // A replica's /readyz turns ready only in contact with a majority of
-    // the booked voters, and is held through T_unready once established: a
+    // the configured voters, and is held through T_unready once established: a
     // lost majority or a not ready turn shorter than that keeps it in the
     // Service, a longer one takes it out, and one healthy turn restarts
     // the count. A singleton's is its readiness as it stands.
@@ -2421,7 +2421,7 @@ mod tests {
         assert!(!probed(&mut p, false, false, true, 1));
         assert!(
             !probed(&mut p, true, true, false, 2),
-            "a group of one, short of a majority of the booked voters"
+            "a group of one, short of a majority of the configured voters"
         );
         assert!(probed(&mut p, true, true, true, 2));
         assert!(probed(&mut p, true, true, false, 3), "established");
@@ -2524,7 +2524,7 @@ mod tests {
     #[test]
     fn a_tick_the_verifier_has_no_room_for_is_counted_and_told_once_a_second() {
         let descriptor = json!({"function": {"name": "f", "computeVersion": 1}});
-        let booking = obs::Booking {
+        let instance = obs::Booking {
             descriptor: &descriptor,
             profile: "lockstep",
             slot: 0,
@@ -2536,7 +2536,7 @@ mod tests {
             input_histogram: false,
             tick_ns: 20_000_000,
         };
-        let obs = obs::start(&booking, Some("127.0.0.1:0")).unwrap();
+        let obs = obs::start(&instance, Some("127.0.0.1:0")).unwrap();
         let (committed, ticks) = std::sync::mpsc::sync_channel(2);
         let mut unhashed = Unhashed::default();
         for tick in 0..5 {
@@ -2724,7 +2724,7 @@ mod tests {
         });
     }
 
-    // The lane a booking runs on refuses an audio block longer than half
+    // The lane an instance runs on refuses an audio block longer than half
     // its flow's ring, which libmxl refuses every write of, and takes one
     // that fits.
     #[test]
@@ -2770,7 +2770,7 @@ mod tests {
             let schedule = Schedule::new(math, rate, block, 1, true, profile, timing).unwrap();
             let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
             let (_feeder, taker) = feed::<u8>();
-            let outputs = (vec![output()], &[booked("out", 0)][..]);
+            let outputs = (vec![output()], &[configured("out", 0)][..]);
             let lane = lane(
                 &domain,
                 schedule,
@@ -2797,10 +2797,10 @@ mod tests {
     }
 
     // An audio block longer than half its flow's ring fails every write
-    // libmxl is asked for, so the booking is refused.
+    // libmxl is asked for, so the instance is refused.
     #[test]
     fn an_audio_block_over_half_its_ring_is_refused() {
-        let outputs = [booked("out", 0)];
+        let outputs = [configured("out", 0)];
         assert!(overlong(&outputs, 9600, None).is_ok());
         let e = overlong(&outputs, 9601, Some((0, 9600))).unwrap_err();
         assert_eq!(e.code, crate::exit::REFUSED);
@@ -2848,11 +2848,11 @@ mod tests {
         })
     }
 
-    // computeUs is the compute at the largest block. A function booked at
+    // computeUs is the compute at the largest block. A function configured at
     // a smaller one takes it scaled, rounded up: its bound and withhold,
-    // and the W its flows publish, are those of the booked block.
+    // and the W its flows publish, are those of the configured block.
     #[test]
-    fn compute_scales_to_the_booked_block() {
+    fn compute_scales_to_the_configured_block() {
         let d = audio();
         let at = |block: u64| {
             clock_domain(&d, &json!({"block": block}), "hard-rt")
@@ -3227,7 +3227,7 @@ mod tests {
         })
     }
 
-    fn booked(name: &str, entry: usize) -> Booked {
+    fn configured(name: &str, entry: usize) -> Booked {
         Booked {
             name: name.into(),
             id: format!("{name}-flow"),
@@ -3242,7 +3242,7 @@ mod tests {
         }
     }
 
-    /// The timing keys of a booking of `d` that sets none.
+    /// The timing keys of an instance of `d` that sets none.
     fn resolved(d: &Value) -> Value {
         mfdk_describe::timing::resolve(d, &Value::Null).unwrap()
     }
@@ -3257,18 +3257,22 @@ mod tests {
         Rate::new(48_000, 1)
     }
 
-    // Each booked input takes its entry's kind, offset, margin floor,
+    // Each configured input takes its entry's kind, offset, margin floor,
     // default fill and caps, a family member its family's, planned caps
     // from plan; a constant fill takes the function's content for that
     // port.
     #[test]
     fn inputs_take_their_entry_and_their_plan() {
         let rate = Rate::new(50, 1).unwrap();
-        let booked = [booked("src", 0), booked("cues", 1), booked("mic-1", 2)];
+        let configured = [
+            configured("src", 0),
+            configured("cues", 1),
+            configured("mic-1", 2),
+        ];
         let specs = inputs(
             &ported(),
             &resolved(&ported()),
-            &booked,
+            &configured,
             rate,
             planned,
             content,
@@ -3284,13 +3288,16 @@ mod tests {
         assert_eq!((src.frame, src.rate), (Some((1920, 1080)), rate));
         assert_eq!(src.formats, ["video/v210"]);
         assert_eq!(src.floor, Some(50_000_000));
-        // The booked keys replace the declared offset and floor.
+        // The configured keys replace the declared offset and floor.
         let mut keys = resolved(&ported());
         keys["inputs"]["src"] = json!({"offset": 1, "floorMs": 30});
         keys["inputs"]["mics"]["floorMs"] = json!(9);
-        let booked = inputs(&ported(), &keys, &booked, rate, planned, content).unwrap();
-        assert_eq!((booked[0].offset, booked[0].floor), (1, Some(30_000_000)));
-        assert_eq!(booked[2].floor, Some(9_000_000));
+        let configured = inputs(&ported(), &keys, &configured, rate, planned, content).unwrap();
+        assert_eq!(
+            (configured[0].offset, configured[0].floor),
+            (1, Some(30_000_000))
+        );
+        assert_eq!(configured[2].floor, Some(9_000_000));
         let cues = &specs[1];
         assert_eq!(
             (cues.format, cues.events, cues.fill),
@@ -3316,7 +3323,7 @@ mod tests {
         let refused = inputs(
             &ported(),
             &resolved(&ported()),
-            &[booked("mic-0", 2)],
+            &[configured("mic-0", 2)],
             rate,
             no_channels,
             content,
@@ -3350,10 +3357,20 @@ mod tests {
     #[test]
     fn output_members_take_their_family_entry() {
         let rate = Rate::new(50, 1).unwrap();
-        let booked = [booked("out", 0), booked("aux-0", 1), booked("aux-1", 1)];
-        let specs = outputs(&ported(), &json!({}), &booked, None, rate, content, |_| {
-            None
-        })
+        let configured = [
+            configured("out", 0),
+            configured("aux-0", 1),
+            configured("aux-1", 1),
+        ];
+        let specs = outputs(
+            &ported(),
+            &json!({}),
+            &configured,
+            None,
+            rate,
+            content,
+            |_| None,
+        )
         .unwrap();
         let names: Vec<_> = specs
             .iter()
@@ -3399,7 +3416,7 @@ mod tests {
             outputs(
                 &d,
                 &json!({}),
-                &[booked("out", 0)],
+                &[configured("out", 0)],
                 None,
                 rate,
                 content,
@@ -3424,8 +3441,9 @@ mod tests {
         let ordered = |identity: &str, slot| {
             let mut d = ported();
             d["components"][0]["outputs"][0]["identity"] = identity.into();
-            let booked = [booked("out", 0)];
-            let specs = outputs(&d, &json!({}), &booked, slot, rate, content, |_| None).unwrap();
+            let configured = [configured("out", 0)];
+            let specs =
+                outputs(&d, &json!({}), &configured, slot, rate, content, |_| None).unwrap();
             mfdk_mxl::flow::ordered_merge(&specs[0].def.to_json())
         };
         assert!(!ordered("L3", Some(1)));
@@ -3441,8 +3459,8 @@ mod tests {
         let rate = Rate::new(50, 1).unwrap();
         let mut keys = resolved(&ported());
         keys["inputs"]["src"]["offset"] = json!(3);
-        let booked = [booked("src", 0), booked("mic-1", 2)];
-        let specs = inputs(&ported(), &keys, &booked, rate, planned, content).unwrap();
+        let configured = [configured("src", 0), configured("mic-1", 2)];
+        let specs = inputs(&ported(), &keys, &configured, rate, planned, content).unwrap();
         let lateness = mfdk_rt::schedule::Lateness {
             write: 30_000_000,
             earliest: 10_000_000,
@@ -3659,27 +3677,27 @@ mod tests {
     #[test]
     fn the_margin_is_the_largest_input_floor_past_its_offset() {
         let mut d = ported();
-        let at = |d: &Value, rate: Rate, booked: &[Booked]| {
-            let specs = inputs(d, &resolved(d), booked, rate, planned, content).unwrap();
+        let at = |d: &Value, rate: Rate, configured: &[Booked]| {
+            let specs = inputs(d, &resolved(d), configured, rate, planned, content).unwrap();
             margin(&specs, khz48)
         };
         let fifty = Rate::new(50, 1).unwrap();
         // 50 ms less 2 grains of 20 ms.
-        assert_eq!(at(&d, fifty, &[booked("src", 0)]), 10_000_000);
-        assert_eq!(at(&d, fifty, &[booked("cues", 1)]), 40_000_000);
+        assert_eq!(at(&d, fifty, &[configured("src", 0)]), 10_000_000);
+        assert_eq!(at(&d, fifty, &[configured("cues", 1)]), 40_000_000);
         assert_eq!(
-            at(&d, fifty, &[booked("src", 0), booked("cues", 1)]),
+            at(&d, fifty, &[configured("src", 0), configured("cues", 1)]),
             40_000_000
         );
-        assert_eq!(at(&d, fifty, &[booked("mic-0", 2)]), 12_000_000);
+        assert_eq!(at(&d, fifty, &[configured("mic-0", 2)]), 12_000_000);
         // 12 ms less 480 samples of the 48 kHz flow, on a 50/1 domain.
         d["components"][0]["inputs"][2]["offset"]["initial"] = json!(480);
-        assert_eq!(at(&d, fifty, &[booked("mic-0", 2)]), 2_000_000);
+        assert_eq!(at(&d, fifty, &[configured("mic-0", 2)]), 2_000_000);
         assert_eq!(at(&d, fifty, &[]), 0);
         let mic = inputs(
             &ported(),
             &resolved(&ported()),
-            &[booked("mic-0", 2)],
+            &[configured("mic-0", 2)],
             fifty,
             planned,
             content,
@@ -3692,7 +3710,7 @@ mod tests {
     // written: readiness stays with the newest committed tick.
     #[test]
     fn a_withheld_tick_is_not_written() {
-        let outputs = [booked("out", 0)];
+        let outputs = [configured("out", 0)];
         let mut settled = Settled::default();
         let tick = |tick, fate| Report::Tick {
             tick,
@@ -3785,7 +3803,7 @@ mod tests {
     // block 48 is exactly half the tick at block 16, though C(B) and the
     // tick do not divide in ns: admitted, as `mfdk check` admits it.
     #[test]
-    fn a_redundant_unbounded_booking_computes_within_half_a_tick() {
+    fn a_redundant_unbounded_instance_computes_within_half_a_tick() {
         let fifty = Rate::new(50, 1).unwrap();
         let audio = Rate::new(48_000, 1).unwrap();
         assert_eq!(tick_ns(fifty, 1), 20_000_000);
@@ -3807,8 +3825,8 @@ mod tests {
                 versions: Default::default(),
             };
             let d = json!({"components": [{"state": {"class": class}}]});
-            let booked = (rate, block, 1);
-            let e = redundant_unbounded(&d, Some(&replica), booked, declared).err();
+            let configured = (rate, block, 1);
+            let e = redundant_unbounded(&d, Some(&replica), configured, declared).err();
             assert_eq!(e.is_some(), refused, "{class} {witness} {declared:?}");
             if let Some(e) = e {
                 assert_eq!(e.code, exit::REFUSED);
@@ -3818,7 +3836,7 @@ mod tests {
                     e.message
                 );
             }
-            assert!(redundant_unbounded(&d, None, booked, declared).is_ok());
+            assert!(redundant_unbounded(&d, None, configured, declared).is_ok());
         }
     }
 
@@ -3873,7 +3891,7 @@ mod tests {
     // due: an unbounded component is refused there in lockstep and 2 + W
     // alike, never as a singleton, and a bounded one never.
     #[test]
-    fn a_redundant_unbounded_booking_runs_at_depth_1() {
+    fn a_redundant_unbounded_instance_runs_at_depth_1() {
         let fifty = Rate::new(50, 1).unwrap();
         for (class, witness, depth, refused) in [
             ("unbounded", false, 2, true),
@@ -3890,14 +3908,14 @@ mod tests {
                 versions: Default::default(),
             };
             let d = json!({"components": [{"state": {"class": class}}]});
-            let booked = (fifty, 1, depth);
-            let e = redundant_unbounded(&d, Some(&replica), booked, (1_000, 1)).err();
+            let configured = (fifty, 1, depth);
+            let e = redundant_unbounded(&d, Some(&replica), configured, (1_000, 1)).err();
             assert_eq!(e.is_some(), refused, "{class} {witness} {depth}");
             if let Some(e) = e {
                 assert_eq!(e.code, exit::REFUSED);
                 assert!(e.message.starts_with("depth_exceeds_one"), "{}", e.message);
             }
-            assert!(redundant_unbounded(&d, None, booked, (1_000, 1)).is_ok());
+            assert!(redundant_unbounded(&d, None, configured, (1_000, 1)).is_ok());
         }
     }
 

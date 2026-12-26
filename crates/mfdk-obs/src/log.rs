@@ -6,7 +6,7 @@
 //!  "pod":"tc-0",...fields}
 //! ```
 //!
-//! Every record names an event of the catalogue, [`events`], or a
+//! Every record names an event of the list [`events`], or a
 //! function's own `<function>.<name>`. Each event is limited to a burst of
 //! [`BURST`] records refilled at one a second; a record over it is counted
 //! and not written. The tick thread logs nothing itself: it puts
@@ -42,7 +42,7 @@ impl Level {
     }
 }
 
-/// An event of the catalogue: a stable id and its level.
+/// An event of the MFDK: a stable id and its level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
     pub id: &'static str,
@@ -53,7 +53,7 @@ const fn event(id: &'static str, level: Level) -> Event {
     Event { id, level }
 }
 
-/// The MFDK log event catalogue. `docs/reference/observability.md`
+/// The MFDK's log events. `docs/reference/observability.md`
 /// describes each.
 pub mod events {
     use super::{Event, Level::*, event};
@@ -647,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn the_catalogue_names_each_event_once() {
+    fn the_list_names_each_event_once() {
         let mut ids: Vec<&str> = events::ALL.iter().map(|e| e.id).collect();
         ids.sort_unstable();
         let n = ids.len();

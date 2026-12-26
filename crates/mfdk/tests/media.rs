@@ -313,7 +313,7 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
 
 // An audio input reads `index-stamp@1` on the channels its caps hold, and
 // an audio output takes the channel count its geometry gives at the
-// booking's parameters.
+// instance's parameters.
 #[test]
 fn an_audio_output_holds_a_tick_of_samples_on_each_channel_of_its_geometry() {
     let run = Harness::<Halver>::new()

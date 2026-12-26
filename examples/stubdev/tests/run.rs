@@ -12,10 +12,10 @@ const DIR: &str = env!("CARGO_MANIFEST_DIR");
 const FLOW: &str = "5b0f9a52-7c1e-4f0a-9d3b-2e6c8a4d1f70";
 
 /// An instance as the chart hands it over, in a directory of its own.
-struct Booking(PathBuf);
+struct Instance(PathBuf);
 
-impl Booking {
-    fn new(name: &str) -> Booking {
+impl Instance {
+    fn new(name: &str) -> Instance {
         let dir = PathBuf::from(format!(
             "/dev/shm/mfdk-stubdev-{}-{name}",
             std::process::id()
@@ -32,7 +32,7 @@ impl Booking {
         let io =
             format!(r#"[{{"direction":"Output","port":"out","type":"MxlFlow","id":"{FLOW}"}}]"#);
         fs::write(config.join("io.json"), io).unwrap();
-        Booking(dir)
+        Instance(dir)
     }
 
     fn command(&self, stubdev: &str) -> Command {
@@ -58,7 +58,7 @@ impl Booking {
     }
 }
 
-impl Drop for Booking {
+impl Drop for Instance {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -68,7 +68,7 @@ impl Drop for Booking {
 // exits 78, each after configure and provision and before any tick.
 #[test]
 fn an_absent_device_exits_75_or_78() {
-    let b = Booking::new("absent");
+    let b = Instance::new("absent");
     for (stubdev, code, why) in [
         (
             "later",
@@ -104,7 +104,7 @@ fn an_absent_device_exits_75_or_78() {
 // ends with exit 78 and stops the device, so a restart finds it free.
 #[test]
 fn a_missing_link_stops_the_provisioned_device() {
-    let b = Booking::new("link");
+    let b = Instance::new("link");
     let out = b
         .command("present")
         .env("STUBDEV_LINK", "never")
@@ -137,7 +137,7 @@ fn a_missing_link_stops_the_provisioned_device() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn the_extension_hooks_run_around_the_ticks() {
-    let b = Booking::new("present");
+    let b = Instance::new("present");
     let mut child = b
         .command("present")
         .stdout(Stdio::piped())

@@ -64,7 +64,7 @@ pub struct Judged {
 /// of the input has the definition `own`. `tick` is the domain's rate and
 /// the indices a tick holds, which size a silence. `followed` are the flows' video
 /// essences of the outputs created following the input, and `accept` the
-/// function's `accept` for the input and the booking's configuration. A
+/// function's `accept` for the input and the instance's configuration. A
 /// definition of another digest is not judged, and every check, `accept`
 /// included, sees the definition's [`media`] alone: copies of one flow may
 /// differ in their other fields.

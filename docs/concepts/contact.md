@@ -418,3 +418,10 @@ to 1.1 s in these cases. If the only replica that commits stops without a
 departure, no voter commits for up to 0.62 s. A debug build, as for every
 change, makes a few of these runs; a release build, as in `sim-nightly`,
 makes them all.
+
+Sets of five and seven engines run the same few cases at 50 fps and at 1 ms
+ticks, without and with state kept. No tick is missing while the engines
+restart one by one on the same version, during an update, and while one
+engine is cut off and another restarts. An update to a new compatibility key
+with state kept stops at the first new engine. After a majority stopped at
+once, the output returns within 100 ms of the last engine needed.

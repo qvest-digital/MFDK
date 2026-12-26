@@ -58,6 +58,8 @@ The main checkout is for reading only.
   `uvx desloppify@1.0 scan --path . --no-badge` after
   `uvx desloppify@1.0 exclude .claude/worktrees/`; `.desloppify/` holds
   its state and stays untracked.
+- CI uses hosted runners only. Never register a self-hosted one here: a
+  fork's pull request could run its own code on it.
 
 ## Tests
 

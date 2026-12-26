@@ -162,7 +162,7 @@ fn each_parameter_has_a_const_naming_it() {
 }
 
 #[test]
-fn parameters_read_booking_values_with_their_defaults() {
+fn parameters_read_configured_values_with_their_defaults() {
     let bytes = codec::encode(&TcConfig::ty(), &json!({"tai_utc_s": 38})).unwrap();
     let config = TcConfig::decode(&bytes).unwrap();
     assert_eq!(config.grain_rate, Rational::new(50, 1));

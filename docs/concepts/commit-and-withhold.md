@@ -256,8 +256,9 @@ engine 2    misread   withheld         withheld shadow,    first whole unit
   pictures of a delay, a held picture.
 
 The output is dark from T until R, or until the engine that commits first
-reaches its own R: 3 ticks at 50 ticks a second and about 45 ms at 1 ms
-ticks in the simulator, with M 10, w 8 and g 6 ms.
+reaches its own R: 4 ticks at 50 ticks a second and 48 ms in the median, 52
+at most, at 1 ms ticks in the simulator, with M 10 ms and the w and g of 6 ms a
+set starts with. With w raised to 8 ms it is 52 and 56 ms.
 
 An engine resets at most once in 60 s. In between it goes on air with the
 state it has, as if a peer had one without a misread. So where reads are
@@ -399,9 +400,9 @@ first:     none named yet: a committing replica that reports a key,
            equalled its own on the last unit the leader judged,
            unless it diverged, and none for a leader that judged no
            unit yet; with none such, no baseline: the leader judges
-           by strict majority alone, and the engines of the first
-           unit one agrees on are those the next baseline is named
-           from
+           by strict majority alone until that naming has been in
+           force for 1 s, or a new leader takes over, then names
+           one as if none was named yet, so that a difference ends
            once it stalled: the same; it stalled when it withheld for
            a cause from the apply point, or when a counted replica
            processed past the start bound while it committed nothing

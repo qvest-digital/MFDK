@@ -37,15 +37,15 @@ pub trait Component: Function {
     type Params;
 
     /// Declares the profile, the domain, the ports and the function-level
-    /// keys. It reads no booking value and no environment, so two calls
+    /// keys. It reads no configured value and no environment, so two calls
     /// declare the same.
     fn describe(d: &mut Describe);
 
-    /// The capabilities a booking gives each input declared
-    /// `caps_from_plan`, or the refusal of a booking whose parameter
+    /// The capabilities a configuration gives each input declared
+    /// `caps_from_plan`, or the refusal of a configuration whose parameter
     /// values and family members, each within its declared bounds, cannot
     /// run together. A pure function of `config` and `flows`: the build
-    /// calls it twice per sampled booking and refuses two different
+    /// calls it twice per sampled configuration and refuses two different
     /// answers.
     fn plan(config: &Self::Config, flows: &InputFlows) -> Result<Plan, Refuse> {
         let _ = (config, flows);
@@ -105,7 +105,7 @@ pub enum Port<'a> {
     Output(&'a str),
 }
 
-/// A booking [`Component::plan`] refuses, or a flow [`Component::accept`]
+/// A configuration [`Component::plan`] refuses, or a flow [`Component::accept`]
 /// refuses, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refuse {
@@ -127,8 +127,8 @@ impl Refuse {
     }
 }
 
-/// What [`Component::plan`] reads of a booking's claim: the member names
-/// of each family, both directions. The build's sweep has no claim, so it
+/// What [`Component::plan`] reads of an instance's ports: the member names
+/// of each family, both directions. The build's sweep has no ports, so it
 /// plans with none.
 ///
 /// ```
@@ -151,12 +151,12 @@ pub struct InputFlows {
 }
 
 impl InputFlows {
-    /// The flows of a claim whose ports resolve into `families`.
+    /// The flows of an instance whose ports resolve into `families`.
     pub fn new(families: Families) -> Self {
         InputFlows { families }
     }
 
-    /// The members of `family`, ordered byte-wise; none where the claim
+    /// The members of `family`, ordered byte-wise; none where the instance
     /// has no port of it.
     pub fn members(&self, family: impl FamilyRef) -> &[String] {
         family.members(&self.families).map_or(&[], Vec::as_slice)
@@ -170,7 +170,7 @@ impl InputFlows {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlowDef(pub Value);
 
-/// What [`Component::plan`] computes from a booking: the capabilities of
+/// What [`Component::plan`] computes from a configuration: the capabilities of
 /// each input declared `caps_from_plan`, by input name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
@@ -229,13 +229,13 @@ fn samples(field: &Field) -> Vec<Value> {
     }
 }
 
-/// The change-class sweep: plans the default booking and, for each
-/// parameter, the bookings that differ from it in that parameter alone.
-/// A booking `plan` refuses is passed over. `plan` must answer the same
-/// twice and give every booking the capabilities of exactly the inputs
+/// The change-class sweep: plans the default configuration and, for each
+/// parameter, the configurations that differ from it in that parameter alone.
+/// A configuration `plan` refuses is passed over. `plan` must answer the same
+/// twice and give every configuration the capabilities of exactly the inputs
 /// declared `caps_from_plan`; a `roll` parameter must leave the plan
 /// unchanged, since a roll reaches running replicas without a new
-/// negotiation. The sweep has no claim, so a family has no members in it.
+/// negotiation. The sweep has no ports, so a family has no members in it.
 pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), DescribeError> {
     use crate::declare::AsValue;
     let Type::Struct { fields } = params else {
@@ -252,14 +252,14 @@ pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), Des
         .collect();
     let plan = |values: &Map<String, Value>, at: &str| -> Result<Option<Plan>, DescribeError> {
         let config = F::Config::from_value(&Value::Object(values.clone())).map_err(|e| {
-            DescribeError::new(at, format!("a sampled booking does not decode: {e}"))
+            DescribeError::new(at, format!("a sampled configuration does not decode: {e}"))
         })?;
         let flows = InputFlows::default();
         let planned = F::plan(&config, &flows);
         if F::plan(&config, &flows) != planned {
             return Err(DescribeError::new(
                 at,
-                "plan answered one booking twice differently; it reads nothing but the booking",
+                "plan answered one configuration twice differently; it reads nothing but the configuration",
             ));
         }
         let Ok(planned) = planned else {
@@ -269,7 +269,10 @@ pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), Des
         Ok(Some(planned))
     };
     let base = plan(&defaults, "/parameters")?.ok_or_else(|| {
-        DescribeError::new("/parameters", "plan refuses the booking of every default")
+        DescribeError::new(
+            "/parameters",
+            "plan refuses the configuration of every default",
+        )
     })?;
     for field in fields {
         let at = format!("/parameters/{}", escape_pointer(&field.name));
@@ -290,10 +293,10 @@ pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), Des
     Ok(())
 }
 
-/// Refuses the plan of a booking of `F` unless it gives valid
+/// Refuses the plan of an instance of `F` unless it gives valid
 /// capabilities, of each input's kind, to exactly the inputs declared
 /// `caps_from_plan`: the check the sweep runs on the plans of its sampled
-/// bookings, which have no family members.
+/// configurations, which have no family members.
 pub fn check_plan<F: Component>(plan: &Plan) -> Result<(), DescribeError> {
     let mut d = Describe::default();
     F::describe(&mut d);
@@ -492,7 +495,7 @@ fn once<'a>(at: &str, names: impl IntoIterator<Item = &'a str>) -> Result<(), De
     }
 }
 
-/// A redundancy mode a booking runs in.
+/// A redundancy mode an instance runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// One pod.
@@ -551,7 +554,7 @@ impl Profile {
         Profile::of(false, true)
     }
 
-    /// The singleton and the redundant mode `mode`, chosen per booking:
+    /// The singleton and the redundant mode `mode`, chosen per instance:
     /// [`Mode::Lockstep`] or [`Mode::TwoPlusWitness`].
     /// [`Profile::witness`] adds 2 + W to the first.
     pub const fn per_booking(mode: Mode) -> Self {
@@ -572,7 +575,7 @@ impl Profile {
         self
     }
 
-    /// The mode a booking that sets no mode key runs in.
+    /// The mode an instance that sets no mode key runs in.
     pub const fn default(mut self, mode: Mode) -> Self {
         self.default = Some(mode);
         self
@@ -610,13 +613,13 @@ impl Profile {
         })
     }
 
-    /// Whether a booking can run replicated: lockstep or 2 + W offered.
+    /// Whether an instance can run replicated: lockstep or 2 + W offered.
     pub fn redundant(&self) -> bool {
         self.lockstep || self.offers_witness()
     }
 
-    /// The MFDK's parameter group `redundancy` that selects the mode of a
-    /// booking, with a key only for the modes offered: none for one mode,
+    /// The MFDK's parameter group `redundancy` that selects the mode of an
+    /// instance, with a key only for the modes offered: none for one mode,
     /// `enabled` for the singleton and one redundant mode, `witness` for
     /// lockstep and 2 + W, both for all three. Each key defaults from the
     /// default mode, and `enabled: false` runs a singleton whatever
@@ -657,7 +660,7 @@ impl Profile {
             Field::new(RESERVED_PARAMETER, Type::Struct { fields })
                 .with_default(Value::Object(defaults))
                 .with_change(Change::Breaking)
-                .with_doc("The redundancy mode of the booking."),
+                .with_doc("The redundancy mode of the instance."),
         )
     }
 
@@ -802,7 +805,7 @@ impl DomainDecl {
         self
     }
 
-    /// The domain may write ahead of the clock by up to `max_ms`; a booking
+    /// The domain may write ahead of the clock by up to `max_ms`; an instance
     /// sets how far with `timing.aheadMs` ([`crate::timing`]). None of its
     /// inputs may read in Follow mode, which this version has none of.
     pub fn ahead_ms(&mut self, max_ms: u32) -> &mut Self {
@@ -927,13 +930,13 @@ macro_rules! ports {
 }
 
 ports!(
-    /// An input port, by the name a claim's port carries.
+    /// An input port, by the name an instance's port carries.
     In,
-    /// An output port, by the name a claim's port carries.
+    /// An output port, by the name an instance's port carries.
     Out,
-    /// The claim's input ports whose names match a pattern.
+    /// The instance's input ports whose names match a pattern.
     InFamily,
-    /// The claim's output ports whose names match a pattern.
+    /// The instance's output ports whose names match a pattern.
     OutFamily
 );
 
@@ -992,7 +995,7 @@ impl<K> Out<K> {
 /// Member `n` of a family, `n` counted in the byte-wise order of its
 /// members' names: [`InFamily::at`] and [`OutFamily::at`].
 ///
-/// A member at or past the family's length is one the booking does not
+/// A member at or past the family's length is one the instance does not
 /// have. A tick never asks the host for it and never panics on it:
 ///
 /// | accessor | what the member gives |
@@ -1020,7 +1023,7 @@ impl<F: FamilyRef> Member<F> {
 }
 
 impl<K> InFamily<K> {
-    /// A family named `name` whose members are the claim's input ports
+    /// A family named `name` whose members are the instance's input ports
     /// matching the anchored RE2 `pattern`.
     pub const fn new(name: &'static str, pattern: &'static str) -> Self {
         InFamily {
@@ -1037,7 +1040,7 @@ impl<K> InFamily<K> {
 }
 
 impl<K> OutFamily<K> {
-    /// A family named `name` whose members are the claim's output ports
+    /// A family named `name` whose members are the instance's output ports
     /// matching the anchored RE2 `pattern`.
     pub const fn new(name: &'static str, pattern: &'static str) -> Self {
         OutFamily {
@@ -1405,7 +1408,7 @@ impl InputDecl {
         self
     }
 
-    /// Capabilities `plan` computes from the booking.
+    /// Capabilities `plan` computes from the configuration.
     pub fn caps_from_plan(&mut self) -> &mut Self {
         self.caps = Some(None);
         self
@@ -1931,7 +1934,7 @@ pub enum Backend {
 
 /// An accelerator's architecture: a literal, or a top-level `key`
 /// parameter, since the architecture enters the compatibility key and a
-/// `key` value is the one a booking adds to it.
+/// `key` value is the one an instance adds to it.
 ///
 /// ```
 /// use mfdk_describe::declare::Param;
@@ -2164,7 +2167,7 @@ pub const HISTOGRAM_SERIES: u32 = 19;
 /// Function names the runtime's own series and log events take: a
 /// function's series are `<function>_<name>` and its events
 /// `<function>.<name>`. The metric namespaces, also with a hyphen after
-/// them, and every subsystem of the runtime's event catalogue a function
+/// them, and every subsystem of the runtime's log events a function
 /// name can spell. `schemas/mfdk-descriptor-v1.schema.json` refuses the
 /// same names.
 pub const RESERVED_FUNCTION_NAMES: [&str; 23] = [
@@ -2302,7 +2305,7 @@ impl Describe {
         self.profile.clone().unwrap_or(Profile::singleton())
     }
 
-    /// N for a lockstep booking, its default and range, each 3, 5 or 7;
+    /// N for a lockstep instance, its default and range, each 3, 5 or 7;
     /// 3 within 3 to 7 unless given.
     pub fn replicas(&mut self, default: u32, range: RangeInclusive<u32>) -> &mut Self {
         self.replicas = Some((default, range));
@@ -2765,7 +2768,7 @@ impl Describe {
         Ok(())
     }
 
-    /// Refuses a port name declared twice in one direction: a claim's
+    /// Refuses a port name declared twice in one direction: an instance's
     /// port resolves by its name within its direction.
     pub(crate) fn ports_once(&self) -> Result<(), DescribeError> {
         for (at, names) in [
@@ -2806,7 +2809,7 @@ mod tests {
     use super::*;
 
     // A function named after a metric namespace or a subsystem of the
-    // event catalogue would export into the runtime's series or share an
+    // runtime's log events would export into its series or share an
     // event id with it.
     #[test]
     fn a_function_name_the_runtime_takes_is_refused() {

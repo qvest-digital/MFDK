@@ -37,7 +37,7 @@ pub struct Timing {
     pub hold: u64,
     /// w: the contact window, the commit-through hold after D.
     pub window: u64,
-    /// C: the declared p99.99 compute per tick, at the booked block.
+    /// C: the declared p99.99 compute per tick, at the configured block.
     pub compute: u64,
     /// J: the p99.99 wake jitter.
     pub jitter: u64,
@@ -188,7 +188,7 @@ impl<M: IndexMath> Schedule<M> {
     }
 
     /// Lets the margin rise by at most `raise` ns past its floor, the
-    /// booking's raise allowance.
+    /// instance's raise allowance.
     pub fn allow_raise(&mut self, raise: u64) {
         self.ceiling = self.floor.margin.saturating_add(raise);
     }

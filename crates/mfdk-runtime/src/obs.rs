@@ -51,7 +51,7 @@ pub fn get() -> Option<&'static Obs> {
 
 static OBS: OnceLock<Obs> = OnceLock::new();
 
-/// What [`Obs::new`] needs of the booking.
+/// What [`Obs::new`] needs of the instance.
 pub struct Booking<'a> {
     pub descriptor: &'a Value,
     /// `singleton`, `lockstep` or `2w`.
@@ -315,7 +315,7 @@ pub struct Obs {
     replay_too_slow: Gauge,
     /// Each set-up step's worst outcome and its detail then.
     setup: Mutex<BTreeMap<String, (&'static str, String)>>,
-    /// The build and the booking, as `/status` names them.
+    /// The build and the instance, as `/status` names them.
     build: Value,
     /// The replica's state at the last turn, as `/status` names it.
     replica_status: Mutex<Value>,
@@ -353,7 +353,7 @@ pub struct Obs {
 }
 
 impl Obs {
-    /// Registers every series the booking's process exports, and the
+    /// Registers every series the instance's process exports, and the
     /// function's, with `libmxl`'s sha256 and domain runtime key.
     pub fn new(b: &Booking<'_>, libmxl: (String, String)) -> Obs {
         let r = Arc::new(Registry::new());

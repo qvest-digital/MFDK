@@ -2,7 +2,9 @@
 //! time: the output goes on, and changes from the old key's content to the
 //! new key's once, at a unit boundary.
 
-use mfdk_sim::{Case, MS, Outcome, Part, Rng, Roll, Rolled, Stall, Then, run};
+use mfdk_sim::{
+    Back, Case, Class3, Input, MS, Outcome, Part, Rng, Roll, Rolled, Stall, Stop, Then, run,
+};
 use mfdk_time::Rate;
 
 /// The ticks a page boundary falls on with 960 samples per tick: 16 ticks
@@ -117,7 +119,8 @@ fn assert_rolled(case: &Case, o: &Outcome) {
     let tau_ms = case.tau() / MS;
     for v in case.voters..case.voters + engines {
         let last = o.last_ms[v].unwrap_or(0);
-        assert!(last + 10 * tau_ms >= case.run_ms, "voter {v}: {o:?}");
+        // A tick of 1 ms is committed M, 10 ms, after its end.
+        assert!(last + 10 * tau_ms.max(2) >= case.run_ms, "voter {v}: {o:?}");
     }
     assert_eq!(o.gone_at_once, 1, "{o:?}");
 }
@@ -673,4 +676,134 @@ fn a_roll_at_short_ticks_does_not_start_beside_a_witness_past_the_bound() {
             assert_eq!(missing(&case, &o), 0, "seed {seed}: {o:?}");
         }
     }
+}
+
+/// Runs `change` on sets of five and seven engines at 50 fps and at 1 ms
+/// audio, without and with state kept, and has `check` look at each run and
+/// whether it keeps state. The output starts within 100 ms, no tick has two
+/// contents and `out` engines, with state kept and without, are off the air
+/// at the end.
+fn five_and_seven(
+    out: [usize; 2],
+    change: impl Fn(&mut Case),
+    check: impl Fn(&Case, &Outcome, bool, &str),
+) {
+    let all = [5, 7].into_iter().flat_map(|n| {
+        let of = move |tau| [(n, tau, false), (n, tau, true)];
+        [1, 20].into_iter().flat_map(of)
+    });
+    for (n, tau, state) in runs(all, &[(5, 1, false), (7, 1, true), (7, 20, false)]) {
+        for seed in runs(0..3, &[0]) {
+            let block = (tau == 1).then_some(48);
+            let mut case = rolling(seed, (n, false), tau * MS, block);
+            case.run_ms = 1_500 + 1_200 * n as u64;
+            if state {
+                // A late command diverges its voter, by another rule.
+                case.every = 1_000_000 * MS;
+                case.class3 = Some(Class3 {
+                    core: true,
+                    prepared: 30 * MS,
+                    speed: (3, 1),
+                    history: 1_000 * MS,
+                    snapshots: None,
+                });
+                case.input = Some(Input {
+                    block,
+                    ..Input::default()
+                });
+            }
+            change(&mut case);
+            let o = run(&case);
+            let what = format!("{n} engines, {tau} ms, state {state}, seed {seed}");
+            assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts.first());
+            let first = *o.committers.keys().next().unwrap();
+            assert!(first * tau <= 100, "{what}: first tick {first}");
+            let last = o.committers[&((case.run_ms - 200) / tau)].len();
+            assert_eq!(last, n - out[usize::from(state)], "{what}: at the end");
+            check(&case, &o, state, &what);
+        }
+    }
+}
+
+/// No roll; from 1000 ms on the last `count` engines stop, and start again
+/// on their stores 300 ms later.
+fn stop_last(case: &mut Case, count: usize) {
+    // Never reached: with a roll the real leader names and judges.
+    case.roll.as_mut().unwrap().at_ms = 1_000_000;
+    case.run_ms = 5_000;
+    let stop = |voter| Stop {
+        voter,
+        at_ms: 1_000,
+        back: Some(Back::Store(300)),
+    };
+    case.stops = (case.voters - count..case.voters).map(stop).collect();
+}
+
+// The same version again: the replacements take the state of the others.
+#[test]
+fn five_and_seven_engines_restart_one_by_one_without_a_gap() {
+    five_and_seven(
+        [0, 0],
+        |case| case.roll.as_mut().unwrap().keeps = true,
+        |case, o, _, what| {
+            assert_whole(case, o, 1, what);
+            assert_rolled(case, o);
+        },
+    );
+}
+
+// With state kept, the first engine of the new key finds no state to take.
+// The update stops at it, and the others stay on air under the old key.
+#[test]
+fn five_and_seven_engines_update_without_a_gap() {
+    five_and_seven(
+        [0, 1],
+        |_| {},
+        |case, o, state, what| {
+            assert_whole(case, o, if state { 1 } else { 2 }, what);
+            if state {
+                assert_eq!(o.joined_ms.iter().flatten().count(), 1, "{what}");
+            } else {
+                assert_eq!(passed(o), [2], "{what}");
+                assert_rolled(case, o);
+            }
+        },
+    );
+}
+
+// One engine more than the set can lose stops. Nothing is written until they
+// are back, 350 ms later: 300 stopped and 50 to load what their stores hold.
+// The output returns within 100 ms of that.
+#[test]
+fn five_and_seven_engines_come_back_after_a_lost_majority() {
+    five_and_seven(
+        [0, 0],
+        |case| stop_last(case, case.voters / 2 + 1),
+        |case, o, _, what| {
+            let dark = missing(case, o) * case.tau() / MS;
+            assert!((300..=450).contains(&dark), "{what}: dark for {dark} ms");
+            assert_eq!(gaps(case, o).len(), 1, "{what}: {:?}", gaps(case, o));
+            assert!(o.resets.is_empty(), "{what}: {:?}", o.resets);
+        },
+    );
+}
+
+// One engine neither sends nor hears anything, log included, for 1 s, in
+// which another stops and starts again. A majority is left all the time.
+#[test]
+fn five_and_seven_engines_write_on_with_one_cut_off_and_one_restarting() {
+    five_and_seven(
+        [0, 0],
+        |case| {
+            stop_last(case, 1);
+            let cut = |part| Stall {
+                voter: 1,
+                part,
+                at_ms: 900,
+                len: 1_000 * MS,
+            };
+            case.stalls = [Part::Contact, Part::Control].map(cut).to_vec();
+        },
+        |case, o, _, what| assert_eq!(missing(case, o), 0, "{what}: {:?}", gaps(case, o)),
+    );
 }

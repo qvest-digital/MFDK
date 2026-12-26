@@ -31,7 +31,7 @@ pub enum Error {
     Admission(String),
     /// The build lacks a command digest the log enables or uses.
     UnknownDigest { command: String },
-    /// The store or a snapshot belongs to a booking of another config
+    /// The store or a snapshot belongs to an instance of another config
     /// hash: another `breaking` value or family member. Nothing is
     /// written, and the store is left as it is.
     ConfigHash { of: &'static str },
@@ -108,7 +108,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::ConfigHash { of } => {
-                write!(f, "the {of} belongs to a booking of another config hash")
+                write!(f, "the {of} belongs to an instance of another config hash")
             }
             Error::Io(e) => write!(f, "{e}"),
         }

@@ -222,8 +222,8 @@ pub fn check<F: Component>(
     let out_ports: Vec<&str> = outs.iter().map(|(p, _)| p.as_str()).collect();
     let families = resolve(&descriptor, &values, &in_ports, &out_ports)
         .map_err(|e| Exit::refused(format!("io.json: {e}")))?;
-    let inputs = booked("input", &component["inputs"], &ins, &families.inputs)?;
-    let outputs = booked("output", &component["outputs"], &outs, &families.outputs)?;
+    let inputs = configured_ports("input", &component["inputs"], &ins, &families.inputs)?;
+    let outputs = configured_ports("output", &component["outputs"], &outs, &families.outputs)?;
     let hash = config_hash(&descriptor, &values, &redundancy, &timing, &families);
     let replica = match selected {
         Mode::Singleton => None,
@@ -403,14 +403,14 @@ pub fn identity(
 /// ports of it, and the port names and flow ids of io.json, which
 /// `members` resolved into families: each literal port configured once, each
 /// member once.
-fn booked(
+fn configured_ports(
     direction: &str,
     declared: &Value,
-    booked: &[(String, String)],
+    configured: &[(String, String)],
     members: &Members,
 ) -> Result<Vec<Booked>, Exit> {
     let once = |name: &str| {
-        let ids: Vec<&String> = booked
+        let ids: Vec<&String> = configured
             .iter()
             .filter(|(p, _)| p == name)
             .map(|(_, id)| id)
@@ -491,10 +491,11 @@ mod tests {
             let descriptor = json!({"components": [{"inputs": ports}]});
             let ids = ["main", "aux"].map(|p| (p.to_owned(), format!("id-{p}")));
             let (none, no) = (Families::default(), json!({}));
-            let booked = booked("input", &ports.to_vec().into(), &ids, &none.inputs).unwrap();
+            let configured =
+                configured_ports("input", &ports.to_vec().into(), &ids, &none.inputs).unwrap();
             let hash = config_hash(&descriptor, &no, &no, &Value::Null, &none);
             let hash = mfdk_api::digest(&hash).unwrap();
-            (hash, port_names(&booked, &[]))
+            (hash, port_names(&configured, &[]))
         };
         let dir = tempfile::tempdir().unwrap();
         let bind = |(hash, ports): (_, String)| {

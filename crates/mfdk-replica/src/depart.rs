@@ -110,8 +110,7 @@ pub enum Class {
     Eviction,
     /// Its StatefulSet shrinks below its slot.
     ScaleIn,
-    /// Its StatefulSet is at zero replicas, or it or the booking is being
-    /// deleted.
+    /// Its StatefulSet is at zero replicas or being deleted.
     Stop,
     /// Every other engine voter reports departing, none for a roll or a
     /// resync.
@@ -147,7 +146,7 @@ impl Class {
     }
 }
 
-/// What the API says of the voter's StatefulSet and booking.
+/// What the API says of the voter's StatefulSet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Api {
     /// The pod's revision is its StatefulSet's `status.updateRevision`.
@@ -156,7 +155,7 @@ pub struct Api {
     pub replicas: u32,
     /// The pod's ordinal.
     pub ordinal: u32,
-    /// The StatefulSet or the booking is being deleted.
+    /// The StatefulSet is being deleted.
     pub deleting: bool,
 }
 
@@ -168,7 +167,7 @@ pub struct Api {
 ///
 /// | class | API, or contact |
 /// |---|---|
-/// | stop | `spec.replicas` 0, StatefulSet or booking deleting |
+/// | stop | `spec.replicas` 0, or StatefulSet deleting |
 /// | roll | revision not the update revision |
 /// | all departing | every other engine voter reports departing, none for a roll or a resync |
 /// | scale-in | ordinal at or above `spec.replicas` |

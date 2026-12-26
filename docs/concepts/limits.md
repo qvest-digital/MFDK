@@ -50,6 +50,15 @@ update only while every engine is ready.
 - **A completed update that added a command.** Once the last old engine is
   gone it cannot be reverted: the old version lacks the command and exits 78.
   Going back then takes a new installation.
+- **A state field removed, renamed or retyped.** The update stops with exit 78 at
+  the first new engine that reads a stored state with the field, and passes
+  where none [holds it](change-classes.md#rules). It takes a new installation.
+- **An engine that missed a read, of a function that keeps state.** The last
+  engine with a good state waits for another only while the others have
+  diverged. One that missed a read and was not compared since counts as good,
+  so the last good state can leave and the content jumps once. Start an update
+  only while every engine is in the
+  [state](../reference/observability.md) `producing`, not `fence_held`.
 - **A late witness.** While one engine is away the other needs the witness for
   every tick, so the output can miss single ticks, and seconds of them on a
   badly loaded node. Look at `MfdkWitnessLate`
@@ -81,7 +90,13 @@ update only while every engine is ready.
   upgrade to the old version instead can be refused by the
   [roll gate](../reference/chart.md#roll-gate), which counts the failed engine
   as down. Without a witness, delete a pod of the failed version that
-  [stays](departures.md#the-pod-a-revert-left-behind).
+  [stays](departures.md#the-pod-a-revert-left-behind). The
+  [steps](../reference/chart.md#after-a-refused-or-stuck-upgrade) are in the
+  chart's reference.
+- **A chart rendered without the cluster.** Applied to a running instance it
+  [replaces](../reference/chart.md#refusals) the certificate authority, the API
+  token and the session key its engines use. Install and update with Helm against
+  the cluster.
 - **A new witness that does not start.** Its image cannot be pulled, for example,
   or its version is incompatible and
   [no gate ran](../reference/chart.md#roll-gate). The engine to be replaced next
@@ -128,6 +143,16 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **Most clocks wrong alike.** Engines trust the time most voters agree on.
   If most are wrong, engines can write different content. Monitor time
   synchronization on every node.
+- **A parameter wrongly declared `roll`.** If its value reaches the content, old
+  and new engines write different content during an update. The build does not
+  [check it](change-classes.md#rules). Declare it `key`.
+- **A changed default of a state field.** Stored states leave out fields at their
+  default, so an updated engine reads the new default where the others hold the
+  old one. Keep the default, or add a new field.
+- **A small clock jump.** A jump of up to half the clock guard, 3 ms by default,
+  or of up to one tick where that is shorter, goes unnoticed. The rules need two
+  verified clocks to lie within twice the guard of each other; clocks already at
+  its edge can then be further apart.
 - **Pods deleted by force, or a lost node.** An engine that still runs where
   Kubernetes no longer sees it can write beside its replacement. Power a lost
   node off before removing it, and replace one pod at a time.
@@ -165,6 +190,16 @@ A set withholds a tick rather than write it differently. These cases remain.
   is taking a state.
 - **An engine hangs or a link breaks as the writing engine withdraws.** The next
   naming comes 1 s after the last, so the pause can last 1 to 2.5 s.
+- **The new leader is lost while the old one leaves.** In a set of three, a
+  leader that is told to stop hands the lead over and stands in no election
+  after that. If the engine that took over is lost before the third one has
+  every log entry the leaving one holds, no leader can be elected and no command
+  commits. The output goes on where the two compute alike, and is dark while one
+  of them holds an entry undecided. It ends once the lost engine is back on its
+  store. The leaving one stays up to 66 s after its stop signal, 186 s where it
+  waits at [the gate](departures.md#the-gate). After that nothing is written
+  until the lost engine is back; without its store the set
+  [restarts empty](replication.md#restart-empty), without the commands.
 - **One engine down and the clocks of the rest apart.** No majority of clocks
   agrees, and nothing is written until they do or the engine is back.
 - **A tick no engine wrote.** A reader of an output merged in order can also
@@ -193,6 +228,10 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **An NMOS cancel sent to an engine that lags.** An engine whose log does not
   hold the activation yet answers 200 and cancels nothing. Send it to the
   address the Device [lists](nmos.md#connection-api), and read `/staged` there.
+- **Two clients change one NMOS port at once.** Each PATCH takes the port's
+  staged state as a whole, so the later one can undo a field, or the
+  activation, of the [other](nmos.md#connection-api), which was answered 200.
+  Read `/staged` and `/active` afterwards.
 - **During an update.** A command only the new version knows answers 409 until
   the last old engine is gone.
 
@@ -207,6 +246,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   or overloaded node.
 - **A cut link between two engines with a witness.** Where state is kept, one of
   them writes and the other waits until the link is back.
+- **A voter stopped again right after its container restarted.** If it restarted
+  in place after it had left, and the leader has not heard from it since, its
+  second departure is [not granted](departures.md#a-start-on-the-store-it-departed-with).
+  It ends without one, at most 66 s after its
+  [wait at the gate](departures.md#the-gate) has run out.
 - **A lost node.** Its engine is replaced only once the node is removed from the
   cluster.
 - **Pods deleted directly, node shutdown, eviction by the kubelet.** The
@@ -227,6 +271,12 @@ A set withholds a tick rather than write it differently. These cases remain.
   a cause to refuse its start while it looks up a peer's name exits only once
   the lookup ends, 10 s where the name server does not answer. Until then it
   logs no cause.
+- **State kept, and short ticks.** A function that keeps state and offers a set
+  runs no video, data or event tick below 12 ms, so none at 100 frames a second.
+  Depth 1 is refused for the tick, depth 2 for the state
+  ([admission](../reference/descriptor.md#admission)), also where it is installed as a
+  singleton. Audio is not affected. Offer only the singleton, or keep no state,
+  and declare depth 2.
 - **NMOS takes no credentials.** Whoever reaches the port
   [can switch ports](nmos.md#connection-api).
 - **Crashes outside MFDK's threads.** A crash on a thread the function or a

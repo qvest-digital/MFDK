@@ -1,7 +1,7 @@
-//! The resolution of a claim's port names against a descriptor's ports.
+//! The resolution of an instance's port names against a descriptor's ports.
 //!
 //! ```text
-//!   claim port name
+//!   port name
 //!     |
 //!     +-- equals a literal port name of its direction? --> that port
 //!     |
@@ -26,14 +26,14 @@ use std::fmt;
 /// The member names of each family, by family name, ordered byte-wise.
 pub type Members = BTreeMap<String, Vec<String>>;
 
-/// The families of a claim's ports.
+/// The families of an instance's ports.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Families {
     pub inputs: Members,
     pub outputs: Members,
 }
 
-/// Why a claim's ports do not resolve.
+/// Why an instance's ports do not resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unresolved {
     /// A port no literal name and no family pattern of its direction takes.
@@ -69,10 +69,10 @@ impl fmt::Display for Unresolved {
 
 impl std::error::Error for Unresolved {}
 
-/// Resolves the claim's input and output port names against the ports of
-/// `descriptor`'s component; `config` is the booking's parameter object,
+/// Resolves the instance's input and output port names against the ports of
+/// `descriptor`'s component; `config` is the instance's parameter object,
 /// which gives a cardinality bounded by a parameter its value, or the
-/// parameter's default where the booking omits it.
+/// parameter's default where the instance omits it.
 ///
 /// ```
 /// use mfdk_describe::family::{Unresolved, resolve};
@@ -132,7 +132,7 @@ pub fn resolve(
 }
 
 /// The families of one direction: `ports` are the descriptor's entries,
-/// `names` the claim's port names.
+/// `names` the instance's port names.
 fn direction(ports: &Value, names: &[&str]) -> Result<Members, Unresolved> {
     let ports = ports.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut literal = Vec::new();

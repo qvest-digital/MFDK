@@ -2047,7 +2047,7 @@ pub struct Lane<'d, 'l, P, M> {
     pub(crate) params: Taker<P>,
     pub(crate) inputs: Vec<Input<'d, 'l>>,
     pub(crate) outputs: Arc<[Output<'d, 'l>]>,
-    /// The booking's family members, which a tick's member handles name.
+    /// The instance's family members, which a tick's member handles name.
     pub(crate) members: Arc<Families>,
     /// Per output, the slots of the ticks the runtime already withholds.
     pub(crate) scratch: Vec<Scratch>,
@@ -2418,7 +2418,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
-    /// The lane with the booking's family members, each family's in the
+    /// The lane with the instance's family members, each family's in the
     /// byte-wise order of their names; a lane built without has none.
     pub fn with_members(mut self, members: Families) -> Self {
         self.members = Arc::new(members);

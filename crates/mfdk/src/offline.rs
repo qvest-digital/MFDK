@@ -269,7 +269,7 @@ pub(crate) struct Scenario<F: Component> {
     pub(crate) config: F::Config,
     pub(crate) commands: Vec<(u64, F::Command)>,
     pub(crate) inputs: BTreeMap<String, Synth>,
-    /// The member names booked for each family, by family name.
+    /// The member names configured for each family, by family name.
     pub(crate) members: BTreeMap<String, Vec<String>>,
 }
 
@@ -619,7 +619,7 @@ pub(crate) struct Setup {
     pub(crate) stateless: bool,
     outputs: Vec<OutPort>,
     inputs: Vec<InPort>,
-    /// The booked family members, which a tick's member handles name.
+    /// The configured family members, which a tick's member handles name.
     members: Families,
 }
 

@@ -1,4 +1,4 @@
-//! Restart empty over loopback: voters of a booking run the restart
+//! Restart empty over loopback: voters of an instance run the restart
 //! rules each period over mutual TLS, and a voter the rules stop starts
 //! again on its store, as its pod does.
 
@@ -78,7 +78,7 @@ async fn complete(raft: &Raft) {
     }
 }
 
-/// A slot of the booking: its store and its addresses, which a restart
+/// A slot of the instance: its store and its addresses, which a restart
 /// of its pod keeps and a lost store does not.
 struct Slot {
     name: &'static str,
@@ -129,7 +129,7 @@ struct Set {
 }
 
 impl Set {
-    /// A booking of `slots`, engines but `w`, each started fresh.
+    /// An instance of `slots`, engines but `w`, each started fresh.
     async fn new(slots: &[&'static str]) -> Set {
         let slots = slots.iter().map(|&name| Slot {
             name,
@@ -262,13 +262,13 @@ impl Set {
         .unwrap();
         exchange.follow(&store);
         let exchange = Arc::new(exchange);
-        let booking = self.slots.iter().map(|s| s.name.to_owned()).collect();
+        let configured = self.slots.iter().map(|s| s.name.to_owned()).collect();
         let logs = self
             .slots
             .iter()
             .map(|s| (s.name.to_owned(), s.log.clone()));
         let mut rejoin = Rejoin::new(
-            booking,
+            configured,
             store.clone(),
             endpoint.epochs().clone(),
             slot.name.into(),
@@ -390,20 +390,20 @@ impl Set {
     }
 }
 
-// A booking whose voters all start on empty stores forms one group of
+// An instance whose voters all start on empty stores forms one group of
 // every slot under the rules: an engine proposes once it heard every
 // slot, the others vote, and the majority forms it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_booking_of_empty_stores_forms_one_group_of_every_slot() {
+async fn an_instance_of_empty_stores_forms_one_group_of_every_slot() {
     let mut set = Set::new(&["0", "1", "w"]).await;
     set.until("every slot is in one group", |s| s.formed().is_some())
         .await;
     set.stop_all().await;
 }
 
-// Two of three voters lose their stores at once: the voter left holds
-// a group whose configuration lost its majority, so the set restarts
-// empty under a newer epoch, the voter left leaving its group to join
+// A majority of the voters lose their stores at once: each voter left
+// holds a group whose configuration lost its majority, so the set restarts
+// empty under a newer epoch, the voters left leaving their group to join
 // fresh.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_majority_lost_at_once_restarts_empty_at_2_plus_w() {
@@ -415,13 +415,23 @@ async fn a_majority_lost_at_once_restarts_empty_at_n3() {
     majority_lost(&["0", "1", "2"], &[0, 2]).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_majority_lost_at_once_restarts_empty_at_n5() {
+    majority_lost(&["0", "1", "2", "3", "4"], &[0, 2, 4]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_majority_lost_at_once_restarts_empty_at_n7() {
+    majority_lost(&["0", "1", "2", "3", "4", "5", "6"], &[0, 2, 4, 6]).await;
+}
+
 async fn majority_lost(slots: &[&'static str], lost: &[usize]) {
     let mut set = Set::new(slots).await;
     set.until("every slot is in one group", |s| s.formed().is_some())
         .await;
     let first = set.formed().unwrap();
-    let left = (0..slots.len()).find(|k| !lost.contains(k)).unwrap();
-    let before = set.stopped[left];
+    let left: Vec<_> = (0..slots.len()).filter(|k| !lost.contains(k)).collect();
+    let before = set.stopped.clone();
     for &k in lost {
         set.stop(k, true).await;
     }
@@ -433,7 +443,9 @@ async fn majority_lost(slots: &[&'static str], lost: &[usize]) {
         s.formed().is_some_and(|e| e > first)
     })
     .await;
-    assert!(set.stopped[left] > before, "the voter left joined fresh");
+    for k in left {
+        assert!(set.stopped[k] > before[k], "slot {k} joined fresh");
+    }
     late_append(&set, first).await;
     set.stop_all().await;
 }

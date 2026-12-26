@@ -192,8 +192,9 @@ sequenceDiagram
 ```
 
 `mfdk_pull_withhold` leaves the tick to the clock thread, which
-withholds it; a tick that ran is committed. The ABI has no calls for
-command UI hints in a declaration.
+withholds it; a tick that ran is committed. Leave a tick unrun only if
+`process` carries nothing from tick to tick; otherwise run it
+late. The ABI has no calls for command UI hints in a declaration.
 
 The `effect` of an `mfdk_command_desc` is `MFDK_EFFECT_SET` or, for a
 command that changes a value by a step, `MFDK_EFFECT_STEP`. Of two late

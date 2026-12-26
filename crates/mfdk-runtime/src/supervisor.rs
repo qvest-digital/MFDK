@@ -539,14 +539,14 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
             obs.hold_start(None);
         }
         let is_ready = standing.ready;
-        let (majority, booked) = replica.map_or((true, true), |(r, _)| {
+        let (majority, configured) = replica.map_or((true, true), |(r, _)| {
             r.exchange
                 .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
         });
         // The start check holds the readiness the probe and the peers
         // see, not the lane: it commits on.
         let free = is_ready && !start_bound(replica, &mut self.bound, is_ready, obs);
-        let probed = probed(&mut self.probe, free, majority, booked, now);
+        let probed = probed(&mut self.probe, free, majority, configured, now);
         // Published before a change is logged: /readyz, unready while
         // draining, answers as the last readiness line says.
         obs.health.set_ready(probed);

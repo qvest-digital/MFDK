@@ -1,5 +1,5 @@
 //! Member flow ids: the flow each engine slot of a replicated output
-//! writes, merged by the cluster into the output flow the booking names.
+//! writes, merged by the cluster into the output flow the instance names.
 
 use std::fmt;
 
@@ -12,7 +12,7 @@ pub const MEMBER_NAMESPACE: [u8; 16] = [
 
 /// The member flow id slot `slot` writes for the output flow `output`: the
 /// version 5 UUID (RFC 9562) over `output NUL "replica-" slot` in
-/// [`MEMBER_NAMESPACE`]. `output` is hashed as the booking spells it, as
+/// [`MEMBER_NAMESPACE`]. `output` is hashed as the instance spells it, as
 /// the library chart hashes it for the redundancy set.
 ///
 /// ```
@@ -60,7 +60,7 @@ pub fn uuid_v5(namespace: [u8; 16], name: &[u8]) -> String {
     )
 }
 
-/// A booking's list of member flow ids for an output that the runtime
+/// An instance's list of member flow ids for an output that the runtime
 /// refuses at start. The process exits 78.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberError {
@@ -111,7 +111,7 @@ impl fmt::Display for MemberError {
 
 impl std::error::Error for MemberError {}
 
-/// Checks the member flow ids a booking lists for `output`, in slot order,
+/// Checks the member flow ids an instance lists for `output`, in slot order,
 /// against the ids the runtime computes. An empty list passes: the runtime
 /// computes its own. Otherwise the list holds at least `engines` ids, and
 /// each id, extras included, is the one of its slot. Extras are unused.

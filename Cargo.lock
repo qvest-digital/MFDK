@@ -1395,6 +1395,7 @@ dependencies = [
  "mfdk-example-timecode",
  "mfdk-mxl",
  "mfdk-obs",
+ "mfdk-replica",
  "mfdk-rt",
  "mfdk-runtime",
  "mfdk-time",

@@ -496,16 +496,16 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let witness = lock(&shared.contact).role() == Role::Witness;
     let mut silence = Silence::new(witness);
     let hand_over = crate::depart::hand_over(raft.config().election_timeout_max);
-    let mut booking = Ids::new();
+    let mut last = Ids::new();
     let started = std::time::Instant::now();
     let mut next = (shared.tai)().next_multiple_of(PERIOD);
     while !shared.stop.load(Ordering::Relaxed) {
         sleep_until(shared.tai, next);
         let mut contact = lock(&shared.contact);
         let heard = peer_ids(inboxes, outboxes);
-        if heard != booking {
+        if heard != last {
             contact.set_booking(&heard);
-            booking = heard;
+            last = heard;
         }
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
