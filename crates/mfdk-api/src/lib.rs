@@ -89,6 +89,12 @@ const CLOSE: Duration = Duration::from_secs(5);
 /// The longest `Idempotency-Key`.
 pub const MAX_KEY: usize = 256;
 
+/// Locks `m`, also after a holder panicked: each write under these locks
+/// leaves what they hold whole.
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `id` as 32 lowercase hex digits.
 pub fn id_string(id: CommandId) -> String {
     id.0.iter().map(|b| format!("{b:02x}")).collect()

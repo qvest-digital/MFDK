@@ -221,9 +221,13 @@ impl Live {
         )
     }
 
+    fn kept(&self) -> MutexGuard<'_, Fingerprints> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn remember(&self, tick: u64, digest: u64) {
         if digest != 0 {
-            self.1.lock().unwrap().remember(tick, digest);
+            self.kept().remember(tick, digest);
         }
     }
 
@@ -251,7 +255,7 @@ impl Live {
     }
 
     fn fingerprint(&self, tick: u64) -> Option<u64> {
-        self.1.lock().unwrap().at(tick)
+        self.kept().at(tick)
     }
 
     pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {

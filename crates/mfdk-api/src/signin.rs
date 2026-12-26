@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 use crate::issuer::{Issuer, bearer, now};
 use crate::oidc::Invalid;
-use crate::{Answer, Authenticator, HeaderMap, Problem, not_allowed, problem};
+use crate::{Answer, Authenticator, HeaderMap, Problem, lock, not_allowed, problem};
 
 pub const LOGIN_COOKIE: &str = "__Host-mfdk_login";
 pub const SESSION_COOKIE: &str = "__Host-mfdk_session";
@@ -305,7 +305,7 @@ impl SignIn {
 
     /// Replaces the keys cookies are sealed with.
     pub fn set_keys(&self, keys: Keyring) {
-        *self.keys.lock().unwrap() = keys;
+        *lock(&self.keys) = keys;
     }
 
     fn aad(&self, what: &str) -> String {
@@ -356,7 +356,7 @@ impl SignIn {
     /// drops the refresh token and lasts [`SESSION_TTL`] from now, within
     /// [`MAX_SESSION`] of sign-in, and in its grace no longer than that.
     fn seal_session(&self, s: &mut Value) -> Option<String> {
-        let keys = self.keys.lock().unwrap();
+        let keys = lock(&self.keys);
         let aad = self.aad("session");
         let mut sealed = keys.seal(&aad, s)?;
         if sealed.len() > MAX_COOKIE {
@@ -429,7 +429,7 @@ impl SignIn {
             "state": state, "nonce": nonce, "verifier": verifier,
             "return": back, "exp": now() + LOGIN_TTL,
         });
-        let Some(sealed) = self.keys.lock().unwrap().seal(&self.aad("login"), &login) else {
+        let Some(sealed) = lock(&self.keys).seal(&self.aad("login"), &login) else {
             return problem(&Problem::new("internal").detail("no session key"));
         };
         let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()));
@@ -448,7 +448,7 @@ impl SignIn {
         let clear = [Self::clear(LOGIN_COOKIE)];
         let q = query(uri);
         let login = cookie(headers, LOGIN_COOKIE)
-            .and_then(|c| self.keys.lock().unwrap().open(&self.aad("login"), c))
+            .and_then(|c| lock(&self.keys).open(&self.aad("login"), c))
             .filter(|l| l["exp"].as_u64().is_some_and(|exp| now() <= exp));
         let Some(login) = login else {
             return refused("no sign-in in progress", &clear);
@@ -592,7 +592,7 @@ impl SignIn {
             return problem(&Problem::new("forbidden").detail("not from this origin"));
         }
         if let Some(s) = self.session_of(headers) {
-            let mut revoked = self.revoked.lock().unwrap();
+            let mut revoked = lock(&self.revoked);
             let sid = s["sid"].as_str().unwrap_or_default().to_owned();
             revoked.insert(sid, s["ends"].as_u64().unwrap_or_default());
             if revoked.len() > MAX_REVOKED
@@ -735,6 +735,22 @@ mod tests {
         };
         let issuer = Issuer::new(settings, b"").unwrap();
         SignIn::new(issuer, Session::default(), keyring(&["k"]))
+    }
+
+    // A request that panics under a lock does not end sign-in for every
+    // later one.
+    #[test]
+    fn a_panic_under_a_lock_leaves_sign_in_running() {
+        let a = std::sync::Arc::new(cut_off());
+        let held = a.clone();
+        let panicked = std::thread::spawn(move || {
+            let _keys = held.keys.lock().unwrap();
+            panic!("under the lock");
+        });
+        assert!(panicked.join().is_err());
+        a.set_keys(keyring(&["n"]));
+        let sealed = lock(&a.keys).seal("ctx", &json!(1)).unwrap();
+        assert!(sealed.starts_with("n."));
     }
 
     // The grace ends RENEW_GRACE after the ID token's expiry, or with the
