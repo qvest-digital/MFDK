@@ -231,14 +231,6 @@ fn tuple_unit_and_all_skipped_structs_derive() {
     assert!(restore(&mut Unit, &[0]).is_err(), "a byte too many");
 }
 
-// `#[mfdk::function]` reaches a function's state as a `Snapshot` only when
-// its type derives one, and reports which: run as a program, since the
-// attribute adds a test of committed descriptor files to a test crate.
-#[test]
-fn the_function_attribute_finds_the_snapshot_a_type_derives() {
-    trybuild::TestCases::new().pass("tests/pass/function_snapshot.rs");
-}
-
 /// A field that records whether its prefault ran.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Touched(bool);

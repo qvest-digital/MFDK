@@ -9,6 +9,12 @@ publish = false
 [lib]
 proc-macro = true
 
+# A program: in a test harness the function attribute adds a test of
+# committed descriptor files.
+[[test]]
+name = "function_snapshot"
+harness = false
+
 [dependencies]
 mfdk-describe = { path = "../mfdk-describe" }
 proc-macro2 = "1"
