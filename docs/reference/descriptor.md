@@ -349,7 +349,7 @@ it scaled linearly. The checks use these durations:
 | latency | C + J <= the latency bound below, J taken as 0 | `computeUs` |
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
-| donor at depth 1 | an `unbounded` component offering lockstep or 2 + W is at depth 1 | `depth` |
+| donor at depth 1 | an `unbounded` component offering lockstep or 2 + W is at depth 1; with a video, data or event output its tick is then at least 2w, and a shorter one takes a singleton or no signal state, either at depth 2 | `depth` |
 | donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack s below | `state/signalMaxBytes` |
 
 These checks hold for a singleton too, which decides no tick with

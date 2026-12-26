@@ -336,6 +336,21 @@ impl Admission {
         if num <= 0 || den <= 0 {
             return Err(("rate", format!("a rate above zero, at {at}")));
         }
+        let tau_ns = product(&[b, 1_000_000_000, den])? / num;
+        let w = CONTACT_WINDOW_NS;
+        let short = self.discrete && tau_ns < 2 * w;
+        // Depth 1 refuses the tick and the donor refuses depth 2, so neither
+        // reason alone names a way out.
+        if self.half_tick && short {
+            return Err((
+                "depth",
+                format!(
+                    "lockstep and 2 + W with signal state need a tick of {} ms or more, at {at}: \
+                     offer the singleton alone or declare no signal state, at depth 2",
+                    2 * w / 1_000_000
+                ),
+            ));
+        }
         if self.half_tick && self.depth > 1 {
             return Err((
                 "depth",
@@ -345,9 +360,7 @@ impl Admission {
                     .to_owned(),
             ));
         }
-        let tau_ns = product(&[b, 1_000_000_000, den])? / num;
-        let w = CONTACT_WINDOW_NS;
-        if self.depth == 1 && self.discrete && tau_ns < 2 * w {
+        if self.depth == 1 && short {
             return Err((
                 "depth",
                 format!(
@@ -1288,13 +1301,14 @@ mod tests {
         // component offering lockstep or 2 + W runs at depth 1 only.
         // Audio at depth 2 and block 256 allows 5.33 ms + 10 ms of
         // latency, but its tick bounds the compute at 5.33 ms.
-        let (latency, blocked, throughput, half, held, deep) = (
+        let (latency, blocked, throughput, half, held, deep, short) = (
             Err(("computeUs", "latency bound C + J <= K + D")),
             Err(("computeUs", "latency bound C + J <= tau - w")),
             Err(("computeUs", "throughput")),
             Err(("computeUs", "half a tick")),
             Err(("depth", "holds a grain")),
             Err(("depth", "runs at depth 1")),
+            Err(("depth", "or declare no signal state, at depth 2")),
         );
         for (admission, rate, expected) in [
             (a(34_000, 2, true, false), r(25, 1), Ok(())),
@@ -1312,6 +1326,10 @@ mod tests {
             (a(5_000, 1, false, true), r(100, 1), Ok(())),
             (a(5_001, 1, false, true), r(100, 1), half),
             (a(1, 2, false, true), r(50, 1), deep),
+            (a(1, 2, true, true), r(50, 1), deep),
+            (a(1, 1, true, true), r(250, 3), Ok(())),
+            (a(1, 1, true, true), r(84, 1), short),
+            (a(1, 2, true, true), r(84, 1), short),
             (a(20_000, 2, false, false), r(50, 1), Ok(())),
             (a(20_001, 2, false, false), r(50, 1), throughput),
             (block_48(1_000), r(48_000, 1), Ok(())),
