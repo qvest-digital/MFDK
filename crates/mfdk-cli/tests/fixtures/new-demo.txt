@@ -613,23 +613,25 @@ use demo_fn::{Counter, State};
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// The counter has no input. A function that gets one is fed content here:
+/// with `Read::Missing` the gates would pass without running its reads.
 struct NoInputs;
 
 impl Inputs for NoInputs {
     fn grain(&self, _: &str) -> Read<&[u8]> {
-        Read::Missing
+        unreachable!("no input")
     }
     fn samples(&self, _: &str) -> Read<&dyn Samples> {
-        Read::Missing
+        unreachable!("no input")
     }
     fn events(&self, _: &str) -> Read<Envelope<'_>> {
-        Read::Missing
+        unreachable!("no input")
     }
     fn state(&self, _: &str) -> InputState {
-        InputState::Live
+        unreachable!("no input")
     }
     fn source(&self, _: &str) -> Option<Source<'_>> {
-        None
+        unreachable!("no input")
     }
 }
 
