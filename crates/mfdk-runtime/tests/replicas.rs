@@ -185,12 +185,21 @@ fn three_lockstep_engines_form_a_set() {
     }
 }
 
-// Five engines form a set and commit a tick alike. A majority of five is
-// three: with two engines gone the three left commit on, and with a third
-// gone the two left commit nothing.
+// Five or seven engines form a set and commit a tick alike. A majority of
+// five is three, of seven four: with the others gone those left commit on,
+// and with one more gone the rest commit nothing.
 #[test]
 fn five_lockstep_engines_commit_while_three_are_left() {
-    let set = Set::new(5, false);
+    commit_while_a_majority_is_left::<5, 3, 2>();
+}
+
+#[test]
+fn seven_lockstep_engines_commit_while_four_are_left() {
+    commit_while_a_majority_is_left::<7, 4, 3>();
+}
+
+fn commit_while_a_majority_is_left<const N: usize, const MAJORITY: usize, const FEWER: usize>() {
+    let set = Set::new(N as u32, false);
     let mut replicas = start_set(&set);
     let mut lanes = fences(&replicas);
     let mut tick = 0;
@@ -203,22 +212,23 @@ fn five_lockstep_engines_commit_while_three_are_left() {
         }
         *tick += 1;
     }
-    leading(&replicas, || until::<5>(&mut lanes, &mut tick, true));
+    leading(&replicas, || until::<N>(&mut lanes, &mut tick, true));
     let leave = |lanes: &mut Vec<Lane>, replicas: &mut Vec<Replica>| {
         lanes.pop();
         replicas.pop().unwrap().stop();
     };
-    leave(&mut lanes, &mut replicas);
-    leave(&mut lanes, &mut replicas);
-    // Past the time the two engines' last reports hold a majority of
-    // more than three together.
+    for _ in MAJORITY..N {
+        leave(&mut lanes, &mut replicas);
+    }
+    // Past the time the last reports of the engines gone hold a larger
+    // majority together.
     std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
-    leading(&replicas, || until::<3>(&mut lanes, &mut tick, true));
+    leading(&replicas, || until::<MAJORITY>(&mut lanes, &mut tick, true));
     leave(&mut lanes, &mut replicas);
     std::thread::sleep(Duration::from_nanos(TIMING.w + 2 * TIMING.g));
     leading(&replicas, || {
         for _ in 0..3 {
-            assert_eq!(decide(&mut lanes, tick, [0; 2]).0, [false; 2]);
+            assert_eq!(decide(&mut lanes, tick, [0; FEWER]).0, [false; FEWER]);
             tick += 1;
         }
     });

@@ -441,10 +441,10 @@ fn an_engine_that_diverged_before_an_entry_applied_does_not_count() {
 }
 
 // A lone voter can have a majority in its current group. Readiness
-// requires contact with two of three or three of five configured voters.
+// requires contact with a majority of the configured voters.
 #[test]
 fn a_lone_first_voter_is_short_of_a_configured_majority() {
-    for configured in [3, 5] {
+    for configured in [3, 5, 7] {
         for heard in 1..=configured {
             let mut cs = mesh(configured);
             cs.iter_mut()
