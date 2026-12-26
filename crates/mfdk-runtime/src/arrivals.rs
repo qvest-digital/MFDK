@@ -29,12 +29,17 @@
 //! opener does, the observer opens a flow only once a directory listing
 //! names it, and lists it again while the input's head stays still, at
 //! most every 100 ms: a flow whose data file changed is opened again.
+//! While the listing names no flow of an input, the observer has it looked
+//! up by name ([`Asker`]) every 5 s on a thread of its own, since a mount
+//! may bring a flow to this node only then. The lane's opener lists too, so
+//! the flow brought here reaches both.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use mfdk_mxl::ask::Asker;
 use mfdk_mxl::domain::{Absent, Domain, Error};
 use mfdk_mxl::flow::digest;
 use mfdk_mxl::read::{Failure, Reader};
@@ -154,6 +159,7 @@ struct Arrivals<'d, 'l> {
     rate: Rate,
     block: u64,
     inputs: Vec<Watched<'d, 'l>>,
+    asker: Asker,
 }
 
 impl<'d, 'l> Arrivals<'d, 'l> {
@@ -182,6 +188,7 @@ impl<'d, 'l> Arrivals<'d, 'l> {
             rate,
             block,
             inputs,
+            asker: Asker::default(),
         }
     }
 
@@ -213,7 +220,7 @@ impl<'d, 'l> Arrivals<'d, 'l> {
             if clock() >= w.list_at {
                 let head = w.open.as_ref().and_then(|o| o.head);
                 if w.open.is_none() || head == w.listed {
-                    w.list(self.domain, rate, block);
+                    w.list((self.domain, &mut self.asker), rate, block);
                 }
                 w.listed = w.open.as_ref().and_then(|o| o.head);
                 w.list_at = clock().saturating_add(LIST_NS);
@@ -305,11 +312,17 @@ pub(crate) fn span_ns(indices: u64, rate: Rate) -> u64 {
 
 impl<'d, 'l> Watched<'d, 'l> {
     /// Opens the flow a listing names, and opens it again once its data
-    /// file changed.
-    fn list(&mut self, domain: &'d Domain<'l>, rate: Rate, block: u64) {
+    /// file changed. One no listing names is asked for by name.
+    fn list(&mut self, (domain, asker): (&'d Domain<'l>, &mut Asker), rate: Rate, block: u64) {
         let inode = match self.spec.flow.as_str() {
             "" => 0,
-            flow => data_inode(domain, flow),
+            flow => {
+                let inode = data_inode(domain, flow);
+                if inode == 0 {
+                    asker.ask(domain.flow_path(flow));
+                }
+                inode
+            }
         };
         if self.open.as_ref().is_some_and(|o| o.inode == inode) {
             return;
@@ -1073,5 +1086,51 @@ mod tests {
             stop.store(true, Ordering::Release);
             observer.join().unwrap().unwrap();
         });
+    }
+
+    // A mount that brings a flow only once it is looked up by name, stood
+    // in for by a lookup that moves the flow into the domain: the observer
+    // opens a flow that was never there, and one that went while it read
+    // it. An input switched off asks for none. The deadline only ends a
+    // stuck test.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_flow_a_mount_brings_only_by_name_is_opened() {
+        let libmxl = libmxl();
+        let dir = Dir::new("arrivals", "by-name");
+        let away = Dir::new("arrivals", "by-name-away");
+        let rate = Rate::new(50, 1).unwrap();
+        let flow = def(0, rate, Essence::Data { max_bytes: 16 });
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let _w = Upstream::new(&libmxl, &dir.0, &flow);
+        let (here, aside) = (domain.flow_path(&flow.id), away.0.join("flow"));
+        fs::rename(&here, &aside).unwrap();
+        let off = InputSpec {
+            flow: String::new(),
+            ..spec(&flow, Format::Data)
+        };
+        let inputs = [spec(&flow, Format::Data), off];
+        let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+        let from = aside.clone();
+        let (tx, asked) = mpsc::channel();
+        arrivals.asker = Asker::new(move |file| {
+            tx.send(file.to_owned()).unwrap();
+            fs::rename(&from, file.parent().unwrap()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let opened = |arrivals: &mut Arrivals<'_, '_>, open: bool| {
+            while arrivals.inputs[0].open.is_some() != open {
+                assert!(Instant::now() < deadline, "open is not {open}");
+                poll(arrivals, math);
+                thread::sleep(POLL);
+            }
+        };
+        opened(&mut arrivals, true);
+        fs::rename(&here, &aside).unwrap();
+        opened(&mut arrivals, false);
+        opened(&mut arrivals, true);
+        let file = here.join("flow_def.json");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [file.clone(), file]);
     }
 }

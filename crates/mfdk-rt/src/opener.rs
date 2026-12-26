@@ -31,7 +31,9 @@
 //! announces ahead ([`Feeder::announce`](crate::params::Feeder::announce)).
 //! The opener opens that flow beside the one the input still reads and
 //! hands it over ahead of the tick; a flow not there yet is looked for
-//! again every 100 ms, and so is one opened, until the tick: created again
+//! again every 100 ms, and looked up by name every 5 s on a thread of its
+//! own ([`Asker`](mfdk_mxl::ask::Asker)), since a mount may bring it only then. One opened is
+//! looked for every 100 ms too, until the tick: created again
 //! meanwhile, it is taken back and opened anew once its old reader is
 //! released. Requests and answers name their route by its apply
 //! point, so an answer for a route the input left is not taken.
@@ -247,6 +249,9 @@ fn open_ahead(end: &mut OpenerEnd<'_, '_>, routes: &mut [Routes]) {
                 let mut spec = end.inputs[input].clone();
                 spec.flow.clone_from(flow);
                 let inode = data_inode(end.domain, flow);
+                if inode == 0 {
+                    end.asker.ask(end.domain.flow_path(flow));
+                }
                 let opened = (inode != 0).then(|| {
                     open(end.domain, &spec, end.rate, end.block, inode, &end.unlocked).ok()
                 });
@@ -295,6 +300,12 @@ fn release(spent: Spent<'_, '_>) {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use mfdk_describe::describe::Fill;
+    use mfdk_mxl::ask::Asker;
+    use mfdk_mxl::domain::Domain;
+    use mfdk_mxl::flow::{Essence, FlowDef, Format};
+    use mfdk_time::Rate;
+
     use super::*;
     use crate::ring::ring;
 
@@ -347,5 +358,83 @@ mod tests {
         );
         assert_eq!(request, Some(0));
         assert!(released, "old reader registered");
+    }
+
+    // The flow of a route announced ahead, on a mount that brings it only
+    // once it is looked up by name, stood in for by a lookup that moves it
+    // into the domain: the opener hands it to the tick thread. The deadline
+    // only ends a stuck test.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_routed_flow_a_mount_brings_only_by_name_is_opened_ahead() {
+        const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b11";
+        let runtime = std::env::var("MFDK_DOMAIN_RUNTIME").unwrap();
+        let lib = std::path::Path::new(&runtime).join("lib/libmxl.so.1");
+        // SAFETY: the path names libmxl, whose initialisers need nothing
+        // from the caller.
+        let libmxl = unsafe { mxl_sys::Libmxl::new(lib) }.unwrap();
+        let root = tempfile::tempdir_in("/dev/shm").unwrap();
+        let (dir, aside) = (root.path().join("domain"), root.path().join("flow"));
+        std::fs::create_dir(&dir).unwrap();
+        let domain = Domain::open(&libmxl, &dir).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
+        let next = FlowDef {
+            id: NEXT.into(),
+            label: "next".into(),
+            group_hint: "test:next".into(),
+            lateness: None,
+            its_shift: Vec::new(),
+            ordered_merge: false,
+            rate,
+            essence: Essence::Data { max_bytes: 16 },
+        };
+        let writer = domain.grain_writer(&next).unwrap();
+        std::fs::rename(domain.flow_path(NEXT), &aside).unwrap();
+        let spec = InputSpec {
+            name: "in".into(),
+            flow: String::new(),
+            format: Format::Data,
+            events: false,
+            rate,
+            offset: 0,
+            floor: None,
+            fill: Fill::None,
+            constant: vec![],
+            channels: 0,
+            formats: vec![],
+            frame: None,
+        };
+        let mut routes = [Routes::new(&spec)];
+        routes[0].announced(Route {
+            at: 100,
+            flow: Some(NEXT.into()),
+        });
+        let (aheads, mut handed) = ring(2);
+        let mut end = OpenerEnd {
+            domain: &domain,
+            inputs: vec![spec],
+            rate,
+            block: 1,
+            requests: ring(1).1,
+            answers: ring(1).0,
+            aheads,
+            routes: ring(1).1,
+            spent: ring(1).1,
+            refused: ring(1).0,
+            unlocked: Default::default(),
+            asker: Asker::new(move |file| {
+                std::fs::rename(&aside, file.parent().unwrap()).unwrap();
+            }),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while routes[0].handed.is_none() {
+            assert!(Instant::now() < deadline, "the flow was not opened");
+            open_ahead(&mut end, &mut routes);
+            std::thread::sleep(IDLE);
+        }
+        // What was held for an earlier route goes back first.
+        assert!(matches!(handed.pop(), Some((0, 100, None))));
+        assert!(matches!(handed.pop(), Some((0, 100, Some(_)))));
+        drop((end, handed, writer));
     }
 }

@@ -286,6 +286,16 @@ opener takes that request before it releases what was handed back.
 The tick thread releases nothing: a reader or slot it replaces goes
 back to the opener.
 
+A mount can bring a flow to the node only once a process there looks it
+up by name, and can hold that lookup for seconds. The opener and the
+arrival observer find flows in a directory listing, which never waits and
+asks for nothing. While the listing lacks an input's flow, the observer
+has it looked up by name on a `flow-lookup` thread, one per flow at a
+time and one every 5 s, also after a flow the input read is gone. The
+opener does the same for a flow an input is to switch to. No other thread
+waits for a lookup, except at the start, where the main thread opens each
+input by name before the lane runs.
+
 The pull host's step claims every output's token for a tick before it
 runs it and releases them at its commit. The clock thread claims the
 tick of any output whose last instant passed unclaimed and withholds
