@@ -87,6 +87,39 @@ pub(crate) struct State {
     published: Option<Instant>,
 }
 
+impl State {
+    /// The step of the departure of `r` now, counted and logged, and when
+    /// its signal came; `None` while none is under way.
+    fn step(
+        &mut self,
+        r: &replica::Replica,
+        nmos: Option<&(nmos::Nmos, Arc<nmos::Served>)>,
+        obs: &obs::Obs,
+    ) -> Option<(Step, Instant)> {
+        let (d, signalled) = self.draining.as_mut()?;
+        let (class, waited_out) = (d.class(), d.timed_out());
+        let step = r.drain(d);
+        // Counted as the wait ends: the process has T_drain left,
+        // in which a scrape reads it.
+        if d.timed_out() && !waited_out {
+            obs.gate_timed_out();
+        }
+        if d.class() != class {
+            departs(d, nmos);
+        }
+        let line = departure(&step, d.timed_out());
+        if line != self.told {
+            log(
+                events::DEPARTURE_STEP,
+                &format!("departure: {line}"),
+                Value::Null,
+            );
+            self.told = line;
+        }
+        Some((step, *signalled))
+    }
+}
+
 /// What a replica's log and contact say at a turn; a singleton's clock is
 /// verified and it applies no log.
 struct Turn {
@@ -194,25 +227,12 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
     /// asked to stop.
     fn depart(&mut self) -> bool {
         let obs = self.run.plane.instance.obs;
-        let (Some((d, signalled)), Some(r)) =
-            (self.state.draining.as_mut(), self.run.plane.replica())
-        else {
+        let Some(r) = self.run.plane.replica() else {
             return false;
         };
-        let class = d.class();
-        let step = drain_step(r, d, obs);
-        if d.class() != class {
-            departs(d, self.run.nmos);
-        }
-        let line = departure(&step, d.timed_out());
-        if line != self.state.told {
-            log(
-                events::DEPARTURE_STEP,
-                &format!("departure: {line}"),
-                Value::Null,
-            );
-            self.state.told = line;
-        }
+        let Some((step, signalled)) = self.state.step(r, self.run.nmos, obs) else {
+            return false;
+        };
         match step {
             Step::HandOver => {}
             Step::Wait { .. } | Step::Write { .. } => {
@@ -220,7 +240,6 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
                 obs.health.drain();
             }
             Step::Leave(left) => {
-                let signalled = *signalled;
                 obs.health.drain();
                 self.report_ready(false, false);
                 self.state.unfinished = left;
@@ -656,7 +675,8 @@ fn monitors(nmos: Option<&(nmos::Nmos, Arc<nmos::Served>)>) -> Option<&monitor::
     nmos.and_then(|(n, _)| n.monitors.as_deref())
 }
 
-/// Logs the departure's class and gate.
+/// Logs the departure's class and gate, and takes the Node off the registry
+/// where the whole set stops.
 fn departs(d: &Drain, nmos: Option<&(nmos::Nmos, Arc<nmos::Served>)>) {
     // Only a stop of the whole set takes the Node off the registry;
     // a roll keeps it.
@@ -670,18 +690,6 @@ fn departs(d: &Drain, nmos: Option<&(nmos::Nmos, Arc<nmos::Served>)>) {
         &format!("departing: {class}{gate}"),
         json!({"class": class, "gated": d.gated()}),
     );
-}
-
-/// The step of the departure `d` of `r` now.
-fn drain_step(r: &replica::Replica, d: &mut Drain, obs: &obs::Obs) -> Step {
-    let waited_out = d.timed_out();
-    let step = r.drain(d);
-    // Counted as the wait ends: the process has T_drain left,
-    // in which a scrape reads it.
-    if d.timed_out() && !waited_out {
-        obs.gate_timed_out();
-    }
-    step
 }
 
 /// What the control plane of `r` says, `m` being its log's metrics.
@@ -749,8 +757,16 @@ mod tests {
         assert_eq!(export(), [0.0, 6.0, 2.0, 0.0]);
         r.raise_capped.store(true, Ordering::Relaxed);
         assert_eq!(export(), [0.0, 6.0, 2.0, 1.0]);
-        r.exchange.with(|c, _| c.diverge());
+        // Built, it would rebuild in place within a report period.
+        r.exchange.with(|c, _| {
+            c.set_built(false, false);
+            c.diverge();
+        });
         assert_eq!(export(), [1.0, 6.0, 2.0, 1.0]);
+        // Reading a count leaves it to count on.
+        r.committed_late.fetch_add(1, Ordering::Relaxed);
+        r.raise_refused.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(export(), [1.0, 7.0, 3.0, 1.0]);
         r.stop();
     }
 
@@ -763,14 +779,18 @@ mod tests {
             let text = o.registry.render();
             value(&text, "mfdk_replica_departure_gate_timeouts_total")
         };
-        let gated = Step::Wait { gated: true };
-        let mut waiting = Drain::new(Class::Roll, false, r.departure, tai_now());
-        assert_eq!(drain_step(&r, &mut waiting, &o), gated);
+        let signalled = Instant::now();
+        let since = |at| State {
+            draining: Some((Drain::new(Class::Roll, false, r.departure, at), signalled)),
+            ..State::default()
+        };
+        let step = since(tai_now()).step(&r, None, &o);
+        assert_eq!(step, Some((Step::Wait { gated: true }, signalled)));
         assert_eq!(timeouts(), 0.0);
-        let mut late = Drain::new(Class::Roll, false, r.departure, tai_now() - T_GATE);
+        let mut late = since(tai_now() - T_GATE);
         for _ in 0..2 {
-            let step = drain_step(&r, &mut late, &o);
-            assert_eq!(step, Step::Wait { gated: false });
+            let step = late.step(&r, None, &o);
+            assert_eq!(step, Some((Step::Wait { gated: false }, signalled)));
             assert_eq!(timeouts(), 1.0);
         }
         r.stop();
