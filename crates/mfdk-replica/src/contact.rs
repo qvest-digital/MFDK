@@ -1687,11 +1687,7 @@ impl Contact {
         }
         // What is on air is the set's content. A state in shadow is one no
         // unit showed equal to it, so one engine on air outvotes it.
-        let on_air = |id: NodeId| {
-            let last = self.peer(id).and_then(|p| p.last.as_ref());
-            last.is_some_and(|r| r.own.withdrawn.is_none())
-        };
-        if self.shadow && !self.stateless && peers.iter().any(|&(id, _)| on_air(id)) {
+        if self.shadow && !self.stateless && peers.iter().any(|&(id, _)| self.unwithdrawn(id)) {
             return true;
         }
         match self.engines() {
@@ -1701,6 +1697,12 @@ impl Contact {
             }
             e => 2 * peers.len() > e,
         }
+    }
+
+    /// Whether peer `id` is not withdrawn, by its newest report.
+    fn unwithdrawn(&self, id: NodeId) -> bool {
+        let last = self.peer(id).and_then(|p| p.last.as_ref());
+        last.is_some_and(|r| r.own.withdrawn.is_none())
     }
 
     /// This voter, withdrawn or in shadow, decided `tick`, which completes
@@ -1764,8 +1766,10 @@ impl Contact {
         };
         self.awaited.retain(|a| !sampled(a) && !passed(a));
         // A unit that differs short of a majority neither diverges the
-        // voter nor lets an equal one resume it.
+        // voter nor lets an equal one resume it. Beside an engine that is not
+        // withdrawn, a stateless one loses: no verdict names a withdrawn one.
         let (mut resume, mut diverged, mut held) = (None, false, false);
+        let mut loses = false;
         for i in 0..self.awaited.len() {
             let (output, tick, unit) = (self.awaited[i].0, self.awaited[i].1, self.awaited[i].2);
             for id in self.committers(output, tick) {
@@ -1783,12 +1787,19 @@ impl Contact {
                     resume = resume.max(Some(end));
                 }
                 Resume::Diverged if self.outvoted(output, unit, seen) => diverged = true,
-                Resume::Diverged => held = true,
+                Resume::Diverged => {
+                    held = true;
+                    let differs = |p| self.compare_on(output, unit, &[p]) == Resume::Diverged;
+                    loses |=
+                        self.stateless && seen.iter().any(|&p| self.unwithdrawn(p) && differs(p));
+                }
                 Resume::Wait => {}
             }
         }
         if diverged {
             self.diverge();
+        } else if loses {
+            self.loses();
         } else if let Some(end) = resume.filter(|_| !held) {
             self.resume_through(end);
         }
@@ -2473,10 +2484,15 @@ impl Contact {
                                     self.diverged_by = Some((*unit, entry.log_id.index));
                                 }
                                 true => {}
-                                // Its state is not the baseline's.
+                                // Its content is not the set's, and no naming
+                                // from before the verdict says otherwise.
                                 false => {
-                                    self.missed(1);
                                     self.withdraw(0);
+                                    self.loses();
+                                    let me = Some(&self.me);
+                                    let first = self.baselines.iter_mut();
+                                    let first = first.filter(|o| o.ids.first() == me);
+                                    first.for_each(|o| o.late = true);
                                 }
                             }
                         }
@@ -3372,6 +3388,14 @@ impl Contact {
         }
     }
 
+    /// A comparison showed the content of this withdrawn voter to differ from
+    /// the set's: until it resumes no digest of its ticks equals a peer's
+    /// ([`Contact::apart`]), with a state or without.
+    fn loses(&mut self) {
+        self.missed_end = self.missed_end.max(1);
+        self.lost = true;
+    }
+
     /// Counts a tick that ended at `end`, computed from a read that failed
     /// or bytes that went bad and not on air, as missed
     /// ([`Contact::missed`]): this voter's memory holds what the read gave.
@@ -3657,7 +3681,8 @@ impl Contact {
     /// to a peer it hears that committed a tick, or whose state does not:
     /// one that reports a tick under digest 0, or none yet. With none left
     /// it commits through by its rank alone, so the output is not dark until
-    /// a naming.
+    /// a naming. A stateless one that lost a comparison always does: it writes
+    /// a tick nobody else does.
     pub fn shadowed(&self, now: u64) -> bool {
         let better = |r: &Report| {
             let of = |s: &Run| s.kind == Kind::Committed || s.digest == 0;
@@ -3671,10 +3696,11 @@ impl Contact {
         };
         self.shadow
             && (self.apart() == 0
-                || (self.peers.iter())
-                    .filter(|p| !self.silent(p.id, now))
-                    .filter_map(|p| p.last.as_ref())
-                    .any(better))
+                || !self.stateless
+                    && (self.peers.iter())
+                        .filter(|p| !self.silent(p.id, now))
+                        .filter_map(|p| p.last.as_ref())
+                        .any(better))
     }
 
     /// The join of this voter is done at `now`: its log applied through
@@ -4050,9 +4076,11 @@ impl Contact {
     }
 
     /// This voter's rank for a tick starting at `t`, under the order
-    /// committed last that applies by then; 0 before any.
+    /// committed last that applies by then; 0 before any. A stateless voter
+    /// that lost a comparison ranks after every one that did not.
     pub fn rank(&self, t: u64) -> u8 {
         match self.baseline_at(t) {
+            _ if self.stateless && self.apart() != 0 => u8::MAX,
             Some(o) => crate::baseline::rank(&o.ids, self.me, o.late),
             None => 0,
         }

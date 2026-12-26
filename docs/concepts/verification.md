@@ -220,7 +220,10 @@ The `UnitVerdict` lists the engines that agree and names those that
 disagree. A separate flag says whether the winners form a strict
 majority of all configured engines. On commit, a named replica
 diverges and withholds until resync if the flag is set. Otherwise it
-withdraws and can [resume](#resume). A verdict that first verifies
+withdraws and can [resume](#resume), but not on a naming from before the
+verdict. Until then its ticks count as other content than any peer's, with a
+state or without: it commits one only where every other engine withheld it,
+holds it at a later rank or is silent. A verdict that first verifies
 an engine is committed even if it names nobody.
 
 **Two engines with a baseline.** The flag is always set. If both report the same
@@ -245,15 +248,18 @@ In shadow, an engine of a function that carries state diverges from one
 peer alone too, if that one is not withdrawn: what is on air is the set's.
 Short of that it stays withdrawn, and no equal unit resumes it in the
 same comparison: a single peer that is itself wrong, while the others
-are withdrawn, diverges nobody. A sampled video hash never
-decides. The verifier hashes a unit only after its tick is committed,
-so the replica keeps the unit with the peers it saw committing the
-tick, and compares it each time it records a hash or folds a report,
-against the records of those peers and of any seen committing it
-since, until it decides. A peer's status of the tick may have left its
-reports by then. A unit the replica recorded sampled is dropped. A
-withdrawn replica commits a tick only through on evidence, which is
-what it then hashes.
+are withdrawn, diverges nobody. An engine without a state that differs
+from one not withdrawn then counts as if a verdict had [named
+it](#verdicts), since no verdict names a withdrawn engine. One such
+engine is enough, also where several withdrawn ones agree against it.
+A sampled video hash never decides. The verifier hashes a unit only
+after its tick is committed, so the replica keeps the unit with the
+peers it saw committing the tick, and compares it each time it records
+a hash or folds a report, against the records of those peers and of
+any seen committing it since, until it decides. A peer's status of the
+tick may have left its reports by then. A unit the replica recorded
+sampled is dropped. A withdrawn replica commits a tick only through on
+evidence, which is what it then hashes.
 
 A replica in shadow withholds every tick, and a withheld tick is
 written INVALID or as zeros, so its bytes never reach the member flows
@@ -264,7 +270,8 @@ with the verifier's sampling and units (`verifier::Shadow`), so a
 shadow unit's hash equals the one the verifier records for the same
 bytes committed. It does so only for a tick shadow alone withholds:
 not halted, departed, named at, diverged, degraded, suspect, held with
-a digest, mismatched, late or fenced by a clock step. The decider
+a digest other than that of a lost comparison, mismatched, late or fenced
+by a clock step. The decider
 records each hash as the replica's own unit, which resumes it as above.
 
 ```text

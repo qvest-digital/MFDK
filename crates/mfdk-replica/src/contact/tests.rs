@@ -1973,6 +1973,20 @@ fn the_oldest_unit_record_leaves_first() {
 // it agreed with are verified, the one it named is not.
 #[test]
 fn a_verdict_without_a_majority_withdraws_the_engine_it_names() {
+    for stateless in [false, true] {
+        let mut cs = mesh(3);
+        cs[0].set_stateless(stateless);
+        let _ = cs[0].verified.push(1);
+        lose(&mut cs[0]);
+        assert!(!cs[0].diverged());
+        assert_eq!(cs[0].withdrawn(), Some(0));
+        assert_ne!(cs[0].apart(), 0, "its content is in doubt: {stateless}");
+        assert!(cs[0].verified(2) && !cs[0].verified(1));
+    }
+}
+
+/// Commits a verdict that names voter 1 against 2 and has no majority.
+pub(crate) fn lose(c: &mut Contact) {
     let entry = crate::entry::Entry {
         e_ns: 0,
         floor_ns: 0,
@@ -1988,13 +2002,7 @@ fn a_verdict_without_a_majority_withdraws_the_engine_it_names() {
         log_id: id(1, 5),
         payload: EntryPayload::Normal(entry.encode().unwrap()),
     };
-    let mut cs = mesh(3);
-    let _ = cs[0].verified.push(1);
-    cs[0].follow(Change::Committed(&entry), MS);
-    assert!(!cs[0].diverged());
-    assert_eq!(cs[0].withdrawn(), Some(0));
-    assert_ne!(cs[0].apart(), 0, "its state is in doubt");
-    assert!(cs[0].verified(2) && !cs[0].verified(1));
+    c.follow(Change::Committed(&entry), MS);
 }
 
 #[test]

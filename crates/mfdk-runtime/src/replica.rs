@@ -2871,8 +2871,11 @@ impl Decider {
             }
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
                 let computed = computed(contact, &held, (halted, read), output);
+                // A tick held for nothing but a lost comparison is as computed.
                 alone &= !contact.named_at(&computed.tick)
-                    && contact.held(&computed.tick).is_none_or(|d| d == 0);
+                    && contact
+                        .held(&computed.tick)
+                        .is_none_or(|d| d == 0 || d == contact.apart());
                 let decision = withhold::step(contact, &computed, now);
                 let withholds = decision == Some(Decision::Withheld);
                 withheld |= withholds;

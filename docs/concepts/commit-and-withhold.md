@@ -372,7 +372,9 @@ A withheld tick withdraws the replica from that tick's start on, on
 every output. So does a commit through that counted this replica's
 silence, which it also withholds. Withdrawn, a replica commits only
 through on evidence, and after a [bad tick](#bad-ticks-and-carried-state)
-a class-3 one only by its rank. It resumes after a whole
+a class-3 one only by its rank. So does any engine that
+[lost a comparison](verification.md#verdicts), which ranks last unless it is
+of class 3. It resumes after a whole
 [unit](verification.md#unit-hashes) that started past
 its last withheld tick hashes equal to every peer that committed it
 ([verification](verification.md)), or where a committed rank order

@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 
 use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, Stop, TIMING, TOLERANCE,
-    again, all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_at,
-    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, leading,
-    start_set, tend, with_witness, with_witness_of,
+    again, all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_apart_at,
+    decide_at, decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
+    leading, start_set, tend, with_witness, with_witness_of,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
 use mfdk_replica::NodeId;
-use mfdk_replica::contact::PERIOD;
+use mfdk_replica::contact::{PERIOD, Tick};
 use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry, Envelope};
 use mfdk_replica::exchange::tai_now;
@@ -34,6 +34,7 @@ use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{INVARIANT, REFUSED, UNREACHABLE};
 use mfdk_runtime::replica::Replica;
 use mfdk_runtime::verifier::{Hashed, Shadow};
+use mfdk_time::Harness;
 use openraft::{EntryPayload, RaftLogReader};
 use serde_json::{Value, json};
 
@@ -3562,6 +3563,85 @@ fn a_shadow_voter_resumes_on_the_units_it_computed() {
         // Its hashes of the ticks it withheld are in no report.
         let reported = c.units_by(replicas[s].id, now);
         assert!(reported.iter().all(|u| !(first..tick).contains(&u.unit)));
+    });
+}
+
+// A committed verdict without a majority names engine 0, which decides each
+// tick before its peers, as with a clock ahead of theirs. In shadow it holds
+// the tick under a digest of its own until a peer reports it committed, and
+// withholds it then. Only the units of such ticks can bring it back.
+#[test]
+fn the_loser_of_a_comparison_resumes_on_the_units_it_computed() {
+    let set = Set::unled();
+    let replicas = start_set(&set);
+    let mut lanes = fences(&replicas);
+    let mut tick = all_commit(&mut lanes, 0);
+    let verdict = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::UnitVerdict {
+            output: 0,
+            unit: 0,
+            majority: false,
+            diverged: vec![replicas[0].id],
+            agreed: vec![replicas[1].id],
+        },
+    };
+    lanes[0].2.with(|c, now| {
+        let entry = openraft::Entry {
+            log_id: c.last_committed().unwrap(),
+            payload: EntryPayload::Normal(verdict.encode().unwrap()),
+        };
+        c.follow(mfdk_replica::store::Change::Committed(&entry), now);
+        assert_ne!(c.apart(), 0);
+    });
+    let mut withheld = 0;
+    loop {
+        assert!(withheld < 50, "the loser never resumed");
+        tick += 1;
+        let end = tai_now() + 20 * MS;
+        let times = Times {
+            start: end - 20 * MS,
+            end,
+            due: end,
+            earliest: end,
+            bound: end + TIMING.d,
+            withhold: end + TIMING.d + TIMING.w,
+        };
+        let held = Held {
+            tick,
+            times,
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+            suspect: 0,
+        };
+        let of = Tick {
+            output: 0,
+            index: tick,
+            start: times.start,
+            end,
+            due: end,
+        };
+        let (fence, decider, exchange) = &mut lanes[0];
+        while tai_now() < times.bound
+            && exchange.with(|c, _| c.apart() != 0 && c.held(&of).is_none())
+        {
+            assert_eq!(fence.decide(&held, tai_now()), None, "tick {tick}");
+            decider.turn(&Harness);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let grain = [tick as u8; DATA_BYTES];
+        let committed = decide_apart_at(&mut lanes, tick, times, [&grain; 3], [0; 3]).0;
+        assert_eq!(committed[1..], [true; 2], "tick {tick}");
+        if committed[0] {
+            break;
+        }
+        withheld += 1;
+    }
+    assert!(withheld > 0, "the loser withheld no tick");
+    lanes[0].2.with(|c, _| {
+        assert_eq!((c.withdrawn(), c.apart(), c.diverged()), (None, 0, false));
     });
 }
 

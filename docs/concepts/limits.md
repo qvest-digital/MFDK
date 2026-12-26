@@ -134,8 +134,18 @@ A set withholds a tick rather than write it differently. These cases remain.
   [sampled](verification.md#unit-hashes), and engines that are all silent or
   black look equal whatever state they hold. If one engine is wrong, restart it
   while another writes.
-- **Two engines.** There is no third opinion: where they differ, the engine
-  named first stays on air, also if it is the wrong one.
+- **Two engines, or less than a majority that agrees.** There is no third
+  opinion: where two differ, the engine named first stays on air, also if it is
+  the wrong one. Both write until the first unit that differs is compared,
+  about 0.1 s where every unit is hashed whole. In the simulation it takes up
+  to 2.4 s where the engine named first is lost or itself withdrawn, until the
+  naming that follows, or where a third engine hangs, whose unit the comparison
+  waits for. An engine that returns with other content writes it until its
+  first whole unit is compared.
+- **A fault that comes and goes.** With less than a majority that agrees, an
+  engine that lost returns once its units are equal again, also on black or
+  silence, and writes other content again for about 0.1 s each time the fault
+  is back. Restart it.
 - **A function that breaks its promise.** One that keeps something from tick to
   tick and is declared `stateless`, or that uses a clock or random numbers,
   gives different content on each engine. See
