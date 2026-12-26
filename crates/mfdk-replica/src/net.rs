@@ -274,7 +274,6 @@ pub struct Endpoint {
     commands: Arc<Mutex<Option<mpsc::Sender<CommandCall>>>>,
     joining: Arc<AtomicBool>,
     peers: Arc<Mutex<BTreeMap<NodeId, Hello>>>,
-    refused: Arc<Mutex<BTreeSet<NodeId>>>,
     /// Per refusing peer: dial it again from this instant, and the wait
     /// after its next refusal.
     backoff: Arc<Mutex<BTreeMap<NodeId, (Instant, Duration)>>>,
@@ -306,7 +305,6 @@ impl Endpoint {
             commands: Default::default(),
             joining: Arc::new(AtomicBool::new(joining)),
             peers: Default::default(),
-            refused: Default::default(),
             backoff: Default::default(),
             refusals,
             epochs: Epochs::default(),
@@ -392,7 +390,6 @@ impl Endpoint {
     fn meet(&self, theirs: Hello) -> io::Result<()> {
         match negotiate(self.hello.wire, theirs.wire) {
             Ok(_) => {
-                lock(&self.refused).remove(&theirs.node);
                 lock(&self.backoff).remove(&theirs.node);
                 lock(&self.peers).insert(theirs.node, theirs);
                 Ok(())
@@ -400,12 +397,10 @@ impl Endpoint {
             Err(e) => {
                 let mut backoff = lock(&self.backoff);
                 let wait = backoff.get(&theirs.node).map_or(REFUSED_FIRST, |b| b.1);
-                backoff.insert(
-                    theirs.node,
-                    (Instant::now() + wait, (2 * wait).min(REFUSED_MAX)),
-                );
+                let until = (Instant::now() + wait, (2 * wait).min(REFUSED_MAX));
+                let known = backoff.insert(theirs.node, until);
                 drop(backoff);
-                if lock(&self.refused).insert(theirs.node) {
+                if known.is_none() {
                     let _ = self.refusals.send(Refusal {
                         peer: theirs.node,
                         ours: self.hello.wire,

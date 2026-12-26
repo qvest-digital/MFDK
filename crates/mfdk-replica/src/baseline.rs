@@ -182,13 +182,6 @@ fn dark(candidates: &[Candidate]) -> bool {
     !candidates.iter().any(|c| c.heard && c.committing)
 }
 
-/// The order to name: the candidates that may be named, best first.
-pub fn order(candidates: &[Candidate]) -> Vec<NodeId> {
-    let mut named: Vec<_> = candidates.iter().filter(|c| c.eligible()).collect();
-    named.sort_by_key(|c| c.rank());
-    named.into_iter().map(|c| c.id).collect()
-}
-
 /// How many ready replicas a key needs to take the output over from one
 /// that others still carry, in a set of `engines`: two from three on, so
 /// that no single one carries it, else one.
@@ -714,7 +707,8 @@ mod tests {
             excluded,
             unbuilt,
         ];
-        assert_eq!(order(&all), [8, 9, 7, 6, 5]);
+        let named = Naming::default().name(&all, None, None, 0, 0);
+        assert_eq!(named.unwrap().order, [8, 9, 7, 6, 5]);
     }
 
     #[test]

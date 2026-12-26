@@ -18,7 +18,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::contact::{Contact, PERIOD, Stats};
+use crate::contact::{Contact, PERIOD};
 use crate::depart::Silence;
 use crate::net::{Endpoint, Kind, Target, accept, connect};
 use crate::quorum::{CheckQuorum, check};
@@ -191,18 +191,10 @@ impl Slot {
     }
 }
 
-/// What the contact thread measured: the core's [`Stats`], the periods it
-/// ran and the CPU time it took.
-#[derive(Clone, Debug, Default)]
-pub struct Load {
-    pub stats: Stats,
-    pub periods: u64,
-    pub cpu_ns: u64,
-}
-
 struct Shared {
     contact: Mutex<Contact>,
-    load: Mutex<Load>,
+    /// How many periods the contact thread ran.
+    periods: AtomicU64,
     may_lead: AtomicBool,
     /// This voter departs and hands leadership over whenever it leads.
     departing: AtomicBool,
@@ -302,7 +294,7 @@ impl Exchange {
         let boxes = inboxes.iter().chain(&outboxes).cloned().collect();
         let shared = Arc::new(Shared {
             contact: Mutex::new(contact),
-            load: Mutex::default(),
+            periods: AtomicU64::new(0),
             may_lead: AtomicBool::new(false),
             departing: AtomicBool::new(false),
             w: AtomicU64::new(w),
@@ -445,8 +437,10 @@ impl Exchange {
         std::mem::take(&mut *lock(&self.shared.refused))
     }
 
-    pub fn load(&self) -> Load {
-        lock(&self.shared.load).clone()
+    /// How many periods the contact thread ran, for the tests.
+    #[doc(hidden)]
+    pub fn periods(&self) -> u64 {
+        self.shared.periods.load(Ordering::Relaxed)
     }
 
     /// Whether this voter leads within its quorum, as the quorum gate last
@@ -504,7 +498,6 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let hand_over = crate::depart::hand_over(raft.config().election_timeout_max);
     let mut booking = Ids::new();
     let started = std::time::Instant::now();
-    let mut periods = 0;
     let mut next = (shared.tai)().next_multiple_of(PERIOD);
     while !shared.stop.load(Ordering::Relaxed) {
         sleep_until(shared.tai, next);
@@ -552,13 +545,8 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         contact.ask_resync(now);
         let (leads, successor, caught_up) = led(raft, &contact, now);
         let diverged = contact.diverged() && contact.committing_donor(now);
-        periods += 1;
-        if let Ok(mut load) = shared.load.try_lock() {
-            contact.stats(&mut load.stats);
-            load.periods = periods;
-            load.cpu_ns = clock(libc::CLOCK_THREAD_CPUTIME_ID);
-        }
         drop(contact);
+        shared.periods.fetch_add(1, Ordering::Relaxed);
 
         if shared.departing.load(Ordering::Relaxed) {
             silence.depart();

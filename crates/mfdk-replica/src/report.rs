@@ -36,7 +36,7 @@ pub const INPUTS: usize = 16;
 /// The most bytes of one cause in a port record.
 pub const CAUSE: usize = 96;
 /// The largest frame of a report, length included. A report with every
-/// field at capacity takes about 12.5 KiB.
+/// field at capacity takes about 12 KiB.
 pub const MAX_REPORT: usize = 13 << 10;
 
 /// Voter ids, as many as a joint configuration holds.
@@ -315,7 +315,6 @@ pub struct Listed {
 pub struct Slack {
     pub log_index: u64,
     pub slack_ns: i64,
-    pub stamp_ns: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -516,7 +515,6 @@ pub(crate) fn full() -> Report {
             .push(Slack {
                 log_index: u64::MAX - i,
                 slack_ns: i64::MIN,
-                stamp_ns: u64::MAX,
             })
             .unwrap();
     }
@@ -611,7 +609,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_810, 502));
+        assert_eq!((len, MAX_REPORT - len), (12_170, 1_142));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

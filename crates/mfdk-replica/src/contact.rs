@@ -196,23 +196,6 @@ pub struct Known {
     pub restored: bool,
 }
 
-/// The contact measurements over their window: the send jitter J_c, and
-/// the round trip to each peer by its role.
-#[derive(Clone, Debug)]
-pub struct Stats {
-    pub jitter: Histogram,
-    pub rtt: Fixed<(NodeId, Role, Histogram), { crate::report::HEARD }>,
-}
-
-impl Default for Stats {
-    fn default() -> Self {
-        Stats {
-            jitter: Histogram::new(BUCKET),
-            rtt: Fixed::new(),
-        }
-    }
-}
-
 /// One four-timestamp exchange with a peer: the peer's clock less this
 /// voter's, and the round trip less the time the peer held the report,
 /// in ns.
@@ -631,6 +614,15 @@ pub struct Contact {
     out: Box<Report>,
 }
 
+/// As [`Contact::applied_here`] of the voter that sent `r`. A full
+/// unresolved list may leave the entry out, so it counts for nothing.
+fn applied_there(r: &Report, index: u64, apply_ns: u64) -> bool {
+    r.committed.is_some_and(|c| c.index >= index)
+        && r.own.processed.is_some_and(|p| p >= apply_ns)
+        && r.unresolved.len() < crate::report::UNRESOLVED
+        && !r.unresolved.contains(&index)
+}
+
 impl Contact {
     /// A voter `me` of `role`, under `timing` from the start of the log.
     ///
@@ -642,18 +634,6 @@ impl Contact {
     /// // With no configuration, no tick passes the fence.
     /// assert!(!contact.passed(0, 20_000_000, 30_000_000, 40_000_000));
     /// ```
-    /// The contact core of a singleton: a configuration of one engine,
-    /// itself, with no peer.
-    pub fn alone(me: NodeId, timing: Timing) -> Contact {
-        let mut contact = Contact::new(me, Role::Engine, timing);
-        let mut voters = Fixed::new();
-        let _ = voters.push(me);
-        let mut config = Config::default();
-        let _ = config.sets.push(voters);
-        contact.set_config(config, &[]);
-        contact
-    }
-
     pub fn new(me: NodeId, role: Role, timing: Timing) -> Contact {
         let mut timings = Vec::with_capacity(TIMINGS + 1);
         timings.push(((0, 0), timing));
@@ -749,6 +729,18 @@ impl Contact {
             branch: None,
             out: Box::default(),
         }
+    }
+
+    /// The contact core of a singleton: a configuration of one engine,
+    /// itself, with no peer.
+    pub fn alone(me: NodeId, timing: Timing) -> Contact {
+        let mut contact = Contact::new(me, Role::Engine, timing);
+        let mut voters = Fixed::new();
+        let _ = voters.push(me);
+        let mut config = Config::default();
+        let _ = config.sets.push(voters);
+        contact.set_config(config, &[]);
+        contact
     }
 
     /// The configuration this voter starts from or a snapshot brings, and
@@ -1905,8 +1897,8 @@ impl Contact {
     /// exchange's offset plus its one-way delay. `None` without an
     /// exchange.
     fn clock_bound(&self, peer: &Peer) -> Option<u64> {
-        let best = peer.exchanges.iter().min_by_key(|x| x.rtt)?;
-        Some(best.offset.unsigned_abs().saturating_add(best.rtt / 2))
+        let (offset, delay) = self.clock_offset(peer.id)?;
+        Some(offset.unsigned_abs().saturating_add(delay))
     }
 
     /// The clock guard this engine's descriptor declares, in ns: the g it
@@ -2231,7 +2223,6 @@ impl Contact {
         self.slack(Slack {
             log_index: k.log_id.index,
             slack_ns: slack.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
-            stamp_ns: k.apply_ns,
         });
         self.settle(k.log_id);
         self.take_raise(k.log_id, now);
@@ -2391,6 +2382,7 @@ impl Contact {
     /// installed snapshot settles every entry at or below its last one
     /// ([`Contact::installed`]).
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
+        let restored = matches!(change, Change::Restored(_));
         match change {
             Change::Truncated(from) => self.truncated(from),
             Change::Installed(last) => self.installed(last, now),
@@ -2418,7 +2410,7 @@ impl Contact {
             Change::Held(entry) => {
                 self.decode(entry);
             }
-            Change::Stored(entry) => {
+            Change::Stored(entry) | Change::Restored(entry) => {
                 self.extend(entry.log_id);
                 if let EntryPayload::Membership(m) = &entry.payload {
                     self.configured(entry.log_id, m);
@@ -2431,24 +2423,8 @@ impl Contact {
                 }
                 if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
-                    self.learn(entry.log_id, a, now);
-                }
-            }
-            Change::Restored(entry) => {
-                self.extend(entry.log_id);
-                if let EntryPayload::Membership(m) = &entry.payload {
-                    self.configured(entry.log_id, m);
-                }
-                let decoded = self.decode(entry);
-                self.naming_in(entry.log_id, decoded.as_ref());
-                self.departure_in(entry.log_id, decoded.as_ref(), false);
-                if decoded.as_ref().is_some_and(|e| e.body.takes_back()) {
-                    self.taken_back = Some(entry.log_id);
-                }
-                if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
-                    self.stored(entry.log_id, a, raise, now);
-                    let i = self.learn(entry.log_id, a, now);
-                    if a <= now {
+                    if restored && a <= now {
+                        let i = self.learn(entry.log_id, a, now);
                         self.known[i].held = Held::Awaited;
                         self.known[i].restored = true;
                     }
@@ -3948,12 +3924,11 @@ impl Contact {
     /// The log indices this voter or an engine voter in contact holds
     /// unresolved, as far as the reports list them.
     pub fn unresolved_anywhere(&self, now: u64) -> std::collections::BTreeSet<u64> {
-        let own = self.known.iter().filter(|k| k.held == Held::Unresolved);
         let peers = self.peers.iter().filter(|p| !self.silent(p.id, now));
         let peers = peers
             .filter_map(|p| p.last.as_ref())
             .flat_map(|r| r.unresolved.iter());
-        own.map(|k| k.log_id.index).chain(peers.copied()).collect()
+        self.unresolved_here().chain(peers.copied()).collect()
     }
 
     /// Whether this voter or an engine voter in contact committed the
@@ -3966,25 +3941,22 @@ impl Contact {
     /// unresolved, the last one too.
     pub fn applied_by_some(&self, index: u64, apply_ns: u64, now: u64) -> bool {
         let lost = |diverged_from: Option<u64>| diverged_from.is_some_and(|p| p < apply_ns);
-        let own = !lost(self.diverged_from)
-            && self.committed.is_some_and(|c| c.index >= index)
-            && self.own.processed.is_some_and(|p| p >= apply_ns)
-            && !self
-                .known
-                .iter()
-                .any(|k| k.log_id.index == index && k.held != Held::InTime);
+        let own = !lost(self.diverged_from) && self.applied_here(index, apply_ns);
         own || self
             .peers
             .iter()
             .filter(|p| !self.silent(p.id, now) && !lost(p.diverged_from))
             .filter_map(|p| p.last.as_ref())
-            .any(|r| {
-                r.own.role == Role::Engine
-                    && r.committed.is_some_and(|c| c.index >= index)
-                    && r.own.processed.is_some_and(|p| p >= apply_ns)
-                    && r.unresolved.len() < crate::report::UNRESOLVED
-                    && !r.unresolved.contains(&index)
-            })
+            .any(|r| r.own.role == Role::Engine && applied_there(r, index, apply_ns))
+    }
+
+    /// Whether this voter committed the entry at `index` in time and
+    /// processed past `apply_ns`.
+    fn applied_here(&self, index: u64, apply_ns: u64) -> bool {
+        let mut known = self.known.iter();
+        self.committed.is_some_and(|c| c.index >= index)
+            && self.own.processed.is_some_and(|p| p >= apply_ns)
+            && !known.any(|k| k.log_id.index == index && k.held != Held::InTime)
     }
 
     /// The fault this voter halted on, as
@@ -4051,13 +4023,7 @@ impl Contact {
     pub fn seen(&self, slot: &crate::timeline::Slot, now: u64) -> std::vec::Vec<(NodeId, Seen)> {
         let (a, index) = (slot.0, slot.1);
         let own = (self.own.role == Role::Engine).then(|| {
-            let applied = !self.own.replaying
-                && self.committed.is_some_and(|c| c.index >= index)
-                && self.own.processed.is_some_and(|p| p >= a)
-                && !self
-                    .known
-                    .iter()
-                    .any(|k| k.log_id.index == index && k.held != Held::InTime);
+            let applied = !self.own.replaying && self.applied_here(index, a);
             (self.me, self.fault, applied)
         });
         let peers = self
@@ -4067,11 +4033,7 @@ impl Contact {
             .filter_map(|p| Some((p.id, p.last.as_ref()?)))
             .filter(|(_, r)| r.own.role == Role::Engine)
             .map(|(id, r)| {
-                let applied = !r.own.replaying
-                    && r.committed.is_some_and(|c| c.index >= index)
-                    && r.own.processed.is_some_and(|p| p >= a)
-                    && r.unresolved.len() < crate::report::UNRESOLVED
-                    && !r.unresolved.contains(&index);
+                let applied = !r.own.replaying && applied_there(r, index, a);
                 (id, r.fault, applied)
             });
         own.into_iter()
@@ -4840,17 +4802,6 @@ impl Contact {
         Some(LEAST_WINDOW.saturating_add(rtt).saturating_add(jitter))
     }
 
-    pub fn stats(&self, into: &mut Stats) {
-        into.jitter.clone_from(self.jitter.total());
-        into.rtt.clear();
-        for p in &self.peers {
-            let role = p.last.as_ref().map_or(Role::Engine, |r| r.own.role);
-            if into.rtt.push((p.id, role, Histogram::new(BUCKET))).is_ok() {
-                into.rtt.last_mut().unwrap().2.clone_from(p.rtt.total());
-            }
-        }
-    }
-
     /// Builds this period's report for every addressee and hands each to
     /// `send`, then drops the slack records they carried. For a caller that
     /// takes no clock reading ([`Contact::wake`]): this voter ages by the
@@ -4904,9 +4855,9 @@ impl Contact {
             .max()
             .map(required_margin);
         self.own.required_w = self.required_w(now);
-        let silence = self.timing(now).silence();
-        let cap = self.timing(now);
-        let window = now.saturating_add(cap.cap + cap.w);
+        let timing = self.timing(now);
+        let silence = timing.silence();
+        let window = now.saturating_add(timing.cap + timing.w);
 
         for p in self.peers.iter_mut().filter(|p| p.silent(now, silence)) {
             p.silent_at = p.silent_at.max(now);

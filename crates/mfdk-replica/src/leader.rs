@@ -187,6 +187,30 @@ fn off_base(candidates: &mut [crate::baseline::Candidate], with_base: Option<&[c
     }
 }
 
+/// The entry for the verdict `v` on a unit, or none where it diverges
+/// nobody. One that agrees with an engine no committed verdict agreed with
+/// yet is committed too: it ranks that engine.
+fn unit_verdict(
+    contact: &Contact,
+    (output, unit): (u16, u64),
+    v: crate::verify::Verdict,
+    now: u64,
+) -> Option<Entry> {
+    let verifies = v.agreed.iter().any(|&a| !contact.verified(a));
+    let engines = contact.engines();
+    (!v.diverged.is_empty() || verifies).then(|| Entry {
+        e_ns: contact.estimate(now).unwrap_or(0),
+        floor_ns: contact.floor().unwrap_or(0),
+        body: Body::UnitVerdict {
+            output,
+            unit,
+            majority: engines <= 2 || 2 * v.agreed.len() > engines,
+            diverged: v.diverged,
+            agreed: v.agreed,
+        },
+    })
+}
+
 impl Leader {
     /// The write path of a leader stamping with `lead`, and stamping and
     /// deciding commands under `decls`: how far ahead each may lie,
@@ -577,7 +601,6 @@ impl Leader {
                 let c = Unresolved {
                     late: envelope.late,
                     restamps: commands.restamps(slot),
-                    applied: false,
                     released: self.decl(&envelope.name).lock && scheduled && slot.0 < floor,
                     keys: &own,
                 };
@@ -738,23 +761,7 @@ impl Leader {
             if v.disagreement {
                 alarms.push((output, unit));
             }
-            // A verdict that agrees with an engine no committed verdict
-            // agreed with yet is committed too: it ranks that engine.
-            let verifies = v.agreed.iter().any(|&a| !contact.verified(a));
-            if !v.diverged.is_empty() || verifies {
-                let engines = contact.engines();
-                entries.push(Entry {
-                    e_ns: contact.estimate(now).unwrap_or(0),
-                    floor_ns: contact.floor().unwrap_or(0),
-                    body: Body::UnitVerdict {
-                        output,
-                        unit,
-                        majority: engines <= 2 || 2 * v.agreed.len() > engines,
-                        diverged: v.diverged,
-                        agreed: v.agreed,
-                    },
-                });
-            }
+            entries.extend(unit_verdict(contact, (output, unit), v, now));
         }
         (entries, alarms)
     }
@@ -797,20 +804,7 @@ impl Leader {
                 self.with_base = Some(v.agreed.clone());
                 self.majority_base = true;
             }
-            let verifies = v.agreed.iter().any(|&a| !contact.verified(a));
-            if !v.diverged.is_empty() || verifies {
-                entries.push(Entry {
-                    e_ns: contact.estimate(now).unwrap_or(0),
-                    floor_ns: contact.floor().unwrap_or(0),
-                    body: Body::UnitVerdict {
-                        output,
-                        unit,
-                        diverged: v.diverged,
-                        agreed: v.agreed,
-                        majority: true,
-                    },
-                });
-            }
+            entries.extend(unit_verdict(contact, (output, unit), v, now));
         }
         entries
     }
@@ -2381,11 +2375,12 @@ mod tests {
         use openraft::{CommittedLeaderId, EntryPayload, LogId};
 
         use crate::entry::Void;
+        use crate::report::Report;
         use crate::state::State;
         use crate::store::Change;
 
         let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
-        let verdicts = |later_sets: bool| {
+        let verdicts = |later_sets: bool, applied: bool| {
             let keyed = |key: &str, lock, set| Decl {
                 keys: vec![key.into()],
                 set,
@@ -2456,6 +2451,16 @@ mod tests {
                 CANCEL => vec![],
                 _ => vec!["/k".to_string()],
             };
+            if applied {
+                let mut r = Report {
+                    from: 2,
+                    seq: 1,
+                    committed: Some(id(3)),
+                    ..Report::default()
+                };
+                r.own.processed = Some(at);
+                c.fold(&r, NOW, NOW);
+            }
             let decided = l.decide(&Harness, &mut c, &commands, &log, keys, 1, NOW);
             let [decision] = &decided[..] else {
                 panic!("{decided:?}");
@@ -2474,10 +2479,14 @@ mod tests {
         let void = |why| Some(Verdict::Void(why));
         let stands = Some(Verdict::Stands);
         assert_eq!(
-            verdicts(true),
+            verdicts(true, false),
             [void(Void::ActivationLate), void(Void::Superseded), stands]
         );
-        assert_eq!(verdicts(false), [void(Void::ActivationLate), None, stands]);
+        assert_eq!(
+            verdicts(false, false),
+            [void(Void::ActivationLate), None, stands]
+        );
+        assert_eq!(verdicts(true, true), [stands; 3], "2 applied them");
     }
 
     // A late cancel stands at once while its target is pending here,

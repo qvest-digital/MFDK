@@ -2,10 +2,11 @@
 //! unresolved, and one engine voters faulted on.
 //!
 //! An entry some voter holds unresolved applies nowhere until the leader
-//! decides each of its commands, in this order:
+//! decides each of its commands. One that some voter applied, holding it in
+//! time, stands: the leader checks that itself. [`verdict`] decides any
+//! other, in this order:
 //!
 //! ```text
-//! applied by a voter that held it in time  -> Stands
 //! its lock released before it applied      -> Void(ActivationLate)
 //! asked to be refused when late            -> Void(Late)
 //! a later `set` sets an overlapping key    -> Void(Superseded)
@@ -13,8 +14,7 @@
 //! otherwise                                -> Restamp at the earliest point
 //! ```
 //!
-//! A command that already shaped some voter's state stands. A later
-//! command counts when it is later in the log and applies after the late
+//! A later command counts when it is later in the log and applies after the late
 //! one's apply point, at or before the point a restamp would give it: a
 //! restamp would revert it. Two keys overlap when one is the other or a
 //! prefix of it by whole JSON Pointer segments, so a coarse key voids more
@@ -53,8 +53,6 @@ pub struct Unresolved<'a> {
     pub late: Late,
     /// Restamps for lateness so far.
     pub restamps: u8,
-    /// Some voter that held it in time processed past its apply point.
-    pub applied: bool,
     /// It was scheduled under `lock: scheduled`, and holds no lock now.
     pub released: bool,
     /// The JSON Pointers it sets.
@@ -68,9 +66,6 @@ pub fn verdict<'a>(
     later: impl Iterator<Item = &'a [String]>,
     restamp_at: u64,
 ) -> Verdict {
-    if c.applied {
-        return Verdict::Stands;
-    }
     if c.released {
         return Verdict::Void(Void::ActivationLate);
     }
@@ -192,11 +187,10 @@ mod tests {
         k.iter().map(|k| k.to_string()).collect()
     }
 
-    fn c(late: Late, restamps: u8, applied: bool, k: &[String]) -> Unresolved<'_> {
+    fn c(late: Late, restamps: u8, k: &[String]) -> Unresolved<'_> {
         Unresolved {
             late,
             restamps,
-            applied,
             released: false,
             keys: k,
         }
@@ -205,56 +199,43 @@ mod tests {
     const AT: u64 = 9;
 
     #[test]
-    fn a_command_some_voter_applied_stands_whatever_else_holds() {
-        let k = keys(&["/gain"]);
-        let later = [keys(&["/gain"])];
-        let v = verdict(
-            &c(Late::Reject, 3, true, &k),
-            later.iter().map(|k| &k[..]),
-            AT,
-        );
-        assert_eq!(v, Verdict::Stands);
-    }
-
-    #[test]
     fn the_verdicts_follow_their_order() {
         let k = keys(&["/gain"]);
         let none: [Vec<String>; 0] = [];
         let later = [keys(&["/mute"]), keys(&["/gain"])];
         let of = |c: &Unresolved<'_>, l: &[Vec<String>]| verdict(c, l.iter().map(|k| &k[..]), AT);
         assert_eq!(
-            of(&c(Late::Reject, 0, false, &k), &later),
+            of(&c(Late::Reject, 0, &k), &later),
             Verdict::Void(Void::Late)
         );
         let superseded = Verdict::Void(Void::Superseded);
-        assert_eq!(of(&c(Late::Earliest, 3, false, &k), &later), superseded);
+        assert_eq!(of(&c(Late::Earliest, 3, &k), &later), superseded);
         assert_eq!(
-            of(&c(Late::Earliest, 3, false, &k), &none),
+            of(&c(Late::Earliest, 3, &k), &none),
             Verdict::Void(Void::Late)
         );
         let restamp = Verdict::Restamp {
             apply_ns: AT,
             count: 3,
         };
-        assert_eq!(of(&c(Late::Earliest, 2, false, &k), &none), restamp);
+        assert_eq!(of(&c(Late::Earliest, 2, &k), &none), restamp);
     }
 
     // A late command whose lock was released is voided rather than
-    // restamped, refused or superseded; one some voter applied stands.
+    // restamped, refused or superseded.
     #[test]
     fn a_late_command_whose_lock_was_released_is_voided_activation_late() {
         let k = keys(&["/route"]);
         let later = [keys(&["/route"])];
         let of = |c: &Unresolved<'_>| verdict(c, later.iter().map(|k| &k[..]), AT);
-        let released = |late, applied| Unresolved {
+        let released = |late| Unresolved {
             released: true,
-            ..c(late, 0, applied, &k)
+            ..c(late, 0, &k)
         };
         let void = Verdict::Void(Void::ActivationLate);
-        assert_eq!(of(&released(Late::Earliest, false)), void);
-        assert_eq!(of(&released(Late::Reject, false)), void);
+        assert_eq!(of(&released(Late::Earliest)), void);
+        assert_eq!(of(&released(Late::Reject)), void);
         assert_eq!(Void::ActivationLate.reason(), "activation_late");
-        assert_eq!(of(&released(Late::Earliest, true)), Verdict::Stands);
     }
 
     // A restamp past a later command setting any overlapping key would
@@ -266,7 +247,7 @@ mod tests {
         let of = |own: &[&str], later: &[&str]| {
             let (own, later) = (keys(own), [keys(later)]);
             verdict(
-                &c(Late::Earliest, 0, false, &own),
+                &c(Late::Earliest, 0, &own),
                 later.iter().map(|k| &k[..]),
                 AT,
             )

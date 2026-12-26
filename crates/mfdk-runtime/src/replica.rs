@@ -67,9 +67,7 @@ use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy, Starting};
 use mfdk_replica::leader::{Forward, Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
-use mfdk_replica::observe::{
-    Floor, Requirement, Timings, Upstream, derive as timing_for, margin_floor,
-};
+use mfdk_replica::observe::{Floor, Requirement, Timings, derive as timing_for, margin_floor};
 use mfdk_replica::pki;
 use mfdk_replica::rejoin::Rejoin;
 use mfdk_replica::report::{Role, UnitRecord};
@@ -160,12 +158,11 @@ pub fn input_floor(
     };
     match def.and_then(lateness) {
         Some((w, _)) => {
-            let upstream = Upstream {
-                w,
-                ordered_tolerance: def.is_some_and(ordered_merge).then_some(ORDERED_NS),
-                ..Upstream::default()
+            let tolerance = match def.is_some_and(ordered_merge) {
+                true => ORDERED_NS,
+                false => 0,
             };
-            let m = margin_floor(&upstream, g, J_W).unwrap_or(u64::MAX);
+            let m = margin_floor(w, tolerance, g, J_W).unwrap_or(u64::MAX);
             Floor {
                 m: m.saturating_sub(crate::arrivals::span_ns(spec.offset, at)),
                 tagged: true,

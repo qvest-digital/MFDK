@@ -275,7 +275,7 @@ impl Restart {
     ) -> Turn {
         let others = self.booking.iter().filter(|s| *s != me.slot);
         let heard: Vec<&Heard> = others.filter_map(|s| slots.get(s)).collect();
-        for h in heard {
+        for h in &heard {
             if let Some(g) = h.group_epoch {
                 self.hear_group(g);
             }
@@ -307,15 +307,10 @@ impl Restart {
         // vote may be the only way out of a joint configuration whose
         // leader never steps down.
         let led = me.group.is_none()
-            && self
-                .booking
-                .iter()
-                .filter(|s| *s != me.slot)
-                .filter_map(|s| slots.get(s))
-                .any(|h| {
-                    let live = h.leads || (!h.held && h.names != Names::Another);
-                    h.group_epoch >= Some(self.record.heard_group) && live
-                });
+            && heard.iter().any(|h| {
+                let live = h.leads || (!h.held && h.names != Names::Another);
+                h.group_epoch >= Some(self.record.heard_group) && live
+            });
         let votes = empty && !led;
         // A proposal proposed again is one that did not form: its votes
         // are counted first.

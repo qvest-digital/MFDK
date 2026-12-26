@@ -1691,10 +1691,10 @@ async fn contact_holds_while_the_logs_connections_are_stalled() {
         .await
         .unwrap();
     let since = mfdk_replica::exchange::tai_now();
-    let periods: Vec<_> = (1..=3).map(|i| contacts.of(i).load().periods).collect();
+    let periods: Vec<_> = (1..=3).map(|i| contacts.of(i).periods()).collect();
     until("every voter runs, hears newer reports and passes", || {
         (1..=3).all(|i| {
-            let ran = contacts.of(i).load().periods - periods[i as usize - 1];
+            let ran = contacts.of(i).periods() - periods[i as usize - 1];
             let newer = |p| {
                 contacts
                     .of(i)

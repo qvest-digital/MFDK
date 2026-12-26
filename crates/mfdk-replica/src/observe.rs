@@ -369,39 +369,14 @@ impl Timings {
 }
 
 /// The margin floor of an input read from an upstream output, under
-/// `margin: auto`, in ns: `W_U + m + q + x + 2 ms`, with `x = 2g + J_w`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Upstream {
-    /// The upstream output's published write lateness W_U, negative for
-    /// an output written ahead of the clock.
-    pub w: i64,
-    /// The mirror latency m of a cross-node hop; 0 on the writer's node.
-    pub mirror: u64,
-    /// The merge publish latency q; 0 for an unmerged output.
-    pub publish: u64,
-    /// The upstream merge's tolerance, when its merge is ordered.
-    pub ordered_tolerance: Option<u64>,
-    /// `(Skew_U, tau_U)` for an input that must not degrade.
-    pub skew: Option<(u64, u64)>,
-}
-
-/// The margin floor of an input read from `u`, for the clock guard `g`
-/// and the write jitter `write_jitter`, at least 0. `None` on overflow.
-pub fn margin_floor(u: &Upstream, g: u64, write_jitter: u64) -> Option<u64> {
+/// `margin: auto`, in ns: `W_U + 2g + J_w + 2 ms + Tol`, at least 0. `w` is
+/// the output's published write lateness W_U, negative for one written ahead
+/// of the clock, and `tolerance` that of its merge, 0 unless it is ordered.
+/// `None` on overflow.
+pub fn margin_floor(w: i64, tolerance: u64, g: u64, write_jitter: u64) -> Option<u64> {
     let x = g.checked_mul(2)?.checked_add(write_jitter)?;
-    let mut m = u
-        .mirror
-        .checked_add(u.publish)?
-        .checked_add(x)?
-        .checked_add(2 * MS)?;
-    if let Some(tol) = u.ordered_tolerance {
-        m = m.checked_add(tol)?;
-    }
-    if let Some((skew, tau)) = u.skew {
-        m = m.checked_add(skew.saturating_sub(1).checked_mul(tau)?)?;
-    }
-    let m = i128::from(m) + i128::from(u.w);
-    u64::try_from(m.max(0)).ok()
+    let m = x.checked_add(2 * MS)?.checked_add(tolerance)?;
+    u64::try_from((i128::from(m) + i128::from(w)).max(0)).ok()
 }
 
 /// The margin one engine requires from the largest p99.99 of
@@ -1965,25 +1940,18 @@ mod tests {
         assert_eq!(lowered, Some(20 * MS));
     }
 
-    // W_U 50 + m 1 + q 2 + 2g 4 + J_w 0.2 + 2 = 59.2 ms; an ordered merge
-    // adds its tolerance, an input that must not degrade (Skew - 1) tau.
+    // W_U 50 + 2g 4 + J_w 0.2 + 2 = 56.2 ms; an ordered merge adds its
+    // tolerance.
     #[test]
     fn the_margin_floor_sums_its_terms() {
-        let mut u = Upstream {
-            w: 50_000_000,
-            mirror: MS,
-            publish: 2 * MS,
-            ..Upstream::default()
-        };
-        assert_eq!(margin_floor(&u, 2 * MS, MS / 5), Some(59 * MS + MS / 5));
+        let floor = |w, tolerance| margin_floor(w, tolerance, 2 * MS, MS / 5);
+        assert_eq!(floor(50_000_000, 0), Some(56 * MS + MS / 5));
+        assert_eq!(floor(50_000_000, 20 * MS), Some(76 * MS + MS / 5));
         // An upstream written ahead publishes a negative W, which lowers
         // the floor, never below 0.
-        let ahead = |w| margin_floor(&Upstream { w, ..u }, 2 * MS, MS / 5);
-        assert_eq!(ahead(-5_000_000), Some(4 * MS + MS / 5));
-        assert_eq!(ahead(-20_000_000), Some(0));
-        u.ordered_tolerance = Some(20 * MS);
-        u.skew = Some((3, TAU));
-        assert_eq!(margin_floor(&u, 2 * MS, MS / 5), Some(119 * MS + MS / 5));
+        assert_eq!(floor(-5_000_000, 0), Some(MS + MS / 5));
+        assert_eq!(floor(-20_000_000, 0), Some(0));
+        assert_eq!(margin_floor(0, 0, u64::MAX, 0), None);
         assert_eq!(required_margin(30 * MS), 32 * MS);
     }
 
