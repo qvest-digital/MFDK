@@ -10,7 +10,7 @@ use mfdk::test::{Harness, Run, Synth};
 use mfdk::{Commands, Data, In, Out, Outcome, Vocabulary};
 use mfdk_c::bindings::*;
 use mfdk_c::function::{CCommand, CConfig, CFn};
-use mfdk_c::{Buf, decl, guard, hold, release};
+use mfdk_c::{Buf, check_abi, decl, guard, hold, release};
 use mfdk_describe::jcs;
 // The archive defines the pinned libm's functions.
 use mfdk_libm as _;
@@ -61,8 +61,9 @@ pub unsafe extern "C" fn mfdk_harness_new(
     error: *mut mfdk_buf,
     out: *mut *mut CHarness,
 ) -> mfdk_status {
-    if abi_major != MFDK_ABI_MAJOR || abi_minor > MFDK_ABI_MINOR {
-        return MFDK_ERR_ABI;
+    if let Err(why) = check_abi(abi_major, abi_minor) {
+        // SAFETY: NULL or a buffer, as the caller promises.
+        return unsafe { fail(error, MFDK_ERR_ABI, why) };
     }
     // SAFETY: NULL or the caller's function table.
     let Some(table) = (unsafe { decl::read(func) }) else {

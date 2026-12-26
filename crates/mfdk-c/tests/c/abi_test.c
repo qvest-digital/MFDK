@@ -199,7 +199,7 @@ int main(void) {
     mfdk_function filled = fn;
     filled.constant = constant;
     CHECK(describe_json(&filled, buf) == MFDK_OK);
-    CHECK(strstr(text(buf), "\"options\":[\"constant\"]") != NULL);
+    CHECK(strstr(text(buf), "\"fill\":\"constant\"") != NULL);
     filled.struct_size = offsetof(mfdk_function, constant);
     CHECK(describe_json(&filled, buf) == MFDK_ERR_DESCRIBE);
     CHECK(strstr(text(buf), "output out fills with MFDK_FILL_CONSTANT") != NULL);
@@ -257,6 +257,8 @@ int main(void) {
     CHECK(mfdk_runtime_create(&config, &rt) == MFDK_ERR_ABI);
     config.abi_major = MFDK_ABI_MAJOR;
     config.abi_minor = MFDK_ABI_MINOR + 1;
+    CHECK(mfdk_runtime_create(&config, &rt) == MFDK_ERR_ABI);
+    config.abi_minor = 11; /* mfdk_command_desc had another layout */
     CHECK(mfdk_runtime_create(&config, &rt) == MFDK_ERR_ABI);
     CHECK(mfdk_runtime_create(NULL, &rt) == MFDK_ERR_ARG);
 

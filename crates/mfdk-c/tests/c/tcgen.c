@@ -57,7 +57,6 @@ static const mfdk_field state_fields[] = {
 
 static const mfdk_field jam_args[] = {{FIELD(MFDK_T_U32, cmd_jam, tc_frames)}};
 static const mfdk_field bits_args[] = {{FIELD(MFDK_T_U32, cmd_bits, bits)}};
-static const char* const tc_affects[] = {"timecode"};
 static const char* const jam_keys[] = {"/mode", "/at", "/tc_frames"};
 static const char* const tod_keys[] = {"/mode"};
 static const char* const bits_keys[] = {"/user_bits"};
@@ -93,17 +92,15 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
     mfdk_d_command(d, &(mfdk_command_desc){
                           .struct_size = sizeof(mfdk_command_desc), .type_id = JAM, .name = "jam",
                           .args = jam_args, .nargs = 1, .args_size = sizeof(cmd_jam),
-                          .keys = jam_keys, .nkeys = 3, .affects = tc_affects, .naffects = 1,
+                          .keys = jam_keys, .nkeys = 3,
                           .doc = "Free-run from `tc_frames`, frames since midnight, at the apply\npoint."});
     mfdk_d_command(d, &(mfdk_command_desc){
                           .struct_size = sizeof(mfdk_command_desc), .type_id = TIME_OF_DAY,
-                          .name = "time_of_day", .keys = tod_keys, .nkeys = 1,
-                          .affects = tc_affects, .naffects = 1, .doc = "Follow the time of day."});
+                          .name = "time_of_day", .keys = tod_keys, .nkeys = 1, .doc = "Follow the time of day."});
     return mfdk_d_command(d, &(mfdk_command_desc){
                                  .struct_size = sizeof(mfdk_command_desc), .type_id = SET_USER_BITS,
                                  .name = "set_user_bits", .args = bits_args, .nargs = 1,
                                  .args_size = sizeof(cmd_bits), .keys = bits_keys, .nkeys = 1,
-                                 .affects = tc_affects, .naffects = 1,
                                  .doc = "Set the user bits of every label."});
 }
 

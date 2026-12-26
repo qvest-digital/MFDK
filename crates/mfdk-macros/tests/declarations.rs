@@ -3,20 +3,9 @@
 
 use mfdk::{Commands, Idx, Param, Rational, State};
 use mfdk_describe::codec::{self, ErrorKind};
-use mfdk_describe::declare::{AsValue, OutputName, Vocabulary};
+use mfdk_describe::declare::{AsValue, Vocabulary};
 use mfdk_describe::vocab::Docs;
 use serde_json::json;
-
-struct Out(&'static str);
-
-impl OutputName for Out {
-    fn output_name(&self) -> &str {
-        self.0
-    }
-}
-
-const TC: Out = Out("timecode");
-const AUDIO_OUT: Out = Out("audio-out");
 
 #[derive(mfdk::Parameters, Clone, PartialEq, Debug)]
 pub struct TcConfig {
@@ -35,11 +24,11 @@ pub struct TcConfig {
 
 #[derive(mfdk::Commands, Clone, PartialEq, Debug)]
 pub enum TcCmd {
-    #[mfdk(name = "jam", keys = ["/mode", "/at", "/tc_frames"], affects = [TC])]
+    #[mfdk(name = "jam", keys = ["/mode", "/at", "/tc_frames"])]
     Jam { tc_frames: u32 },
-    #[mfdk(name = "time_of_day", keys = ["/mode"], affects = [TC])]
+    #[mfdk(name = "time_of_day", keys = ["/mode"])]
     TimeOfDay {},
-    #[mfdk(name = "set_user_bits", keys = ["/user_bits"], affects = [TC])]
+    #[mfdk(name = "set_user_bits", keys = ["/user_bits"])]
     SetUserBits { bits: u32 },
 }
 
@@ -65,7 +54,7 @@ pub struct GainConfig {
 #[derive(mfdk::Commands, Clone, PartialEq, Debug)]
 pub enum GainCmd {
     /// Ramp one channel to a gain.
-    #[mfdk(name = "set_gain", keys = ["/gain"], affects = [AUDIO_OUT])]
+    #[mfdk(name = "set_gain", keys = ["/gain"])]
     SetGain {
         ch: u16,
         db_q8: i32,
@@ -73,7 +62,7 @@ pub enum GainCmd {
         ramp_ms: u32,
     },
     /// Mute or unmute one channel.
-    #[mfdk(name = "set_mute", keys = ["/mute"], affects = [AUDIO_OUT], role = operator)]
+    #[mfdk(name = "set_mute", keys = ["/mute"], role = operator)]
     SetMute { ch: u16, mute: bool },
 }
 
@@ -133,7 +122,7 @@ pub enum SwitcherCmd {
         #[mfdk(max_len = 32)]
         name: Option<String>,
     },
-    #[mfdk(effect = step, quantise = tick, keys = ["/program", "/preview"])]
+    #[mfdk(effect = step, keys = ["/program", "/preview"])]
     Next,
 }
 
@@ -193,9 +182,7 @@ fn commands_render_their_entries() {
         json!({
             "args": {"ch": {"u16": {}}, "db_q8": {"i32": {}}, "ramp_ms": {"u32": {}, "default": 0}},
             "keys": ["/gain"],
-            "affects": ["audio-out"],
             "effect": "set",
-            "quantise": {"mode": "tick"},
             "timing": {"modes": ["immediate", "absolute", "relative"], "maxAheadMs": 300000, "late": "earliest"},
             "lock": "none",
             "role": "operator",
@@ -219,7 +206,6 @@ fn command_attributes_reach_the_entry() {
         cut["ui"],
         json!({"label": "Cut", "group": "transition", "continuous": false})
     );
-    assert!(cut.get("affects").is_none());
     let tbar = commands[1].entry(Docs::Include).unwrap();
     assert_eq!(
         tbar["ui"],
@@ -248,7 +234,6 @@ fn command_attributes_reach_the_entry() {
     assert_eq!(load["effect"], json!("set"));
     let next = commands[3].entry(Docs::Omit).unwrap();
     assert_eq!(next["effect"], json!("step"));
-    assert_eq!(next["quantise"], json!({"mode": "tick"}));
 }
 
 #[test]

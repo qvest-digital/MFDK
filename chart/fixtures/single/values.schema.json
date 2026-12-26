@@ -162,7 +162,7 @@
           "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:9358444fca69bc0cfa850440a41c47d744ae4d0a27c46da8eb00a959cda16276"
+          "const": "sha256:a16f577d9bbb4929d3bc33235cafb301c1febb5d9b3ae4e676bf51581af4f96e"
         },
         "devices": {
           "const": []

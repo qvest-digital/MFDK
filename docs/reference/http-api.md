@@ -573,7 +573,6 @@ extensions carry the declaration from the descriptor:
 | `x-mfdk-effect` | `set` or `step` |
 | `x-mfdk-timing` | its apply modes, late policy and `maxAheadMs` |
 | `x-mfdk-lock` | `none` or `scheduled` |
-| `x-mfdk-quantise` | how its apply point is quantised |
 | `x-mfdk-role` | the role it needs |
 
 Its `State` schema is the answer of `GET /api/v1/state` for this

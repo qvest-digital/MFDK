@@ -52,7 +52,7 @@ mfdk:
     name: "tcgen"
     # The engine count of lockstep: 3, 5, 7.
     replicas: 3
-  descriptorDigest: "sha256:6f1f1af57941e311d3270676c03a659e8d22f468b6afc9a3c0d385dc4187cb9b"
+  descriptorDigest: "sha256:dd83a17c812d48d9f37d3db7cc294070a97c064ebce6a2758c2eeb67b4363377"
   devices: []
   function: "tcgen"
   hardRtDomains: 0

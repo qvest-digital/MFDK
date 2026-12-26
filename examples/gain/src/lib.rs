@@ -37,7 +37,7 @@ pub struct Config {
 pub enum Cmd {
     /// Ramp channel `ch` to `db_q8` 1/256 dB over `ramp_ms`, from its gain
     /// at the apply point.
-    #[mfdk(name = "set_gain", keys = ["/gain"], affects = [AUDIO_OUT])]
+    #[mfdk(name = "set_gain", keys = ["/gain"])]
     SetGain {
         ch: u16,
         /// -144 dB to +24 dB, as `reduce` holds it.

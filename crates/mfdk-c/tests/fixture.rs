@@ -199,8 +199,12 @@ fn refusal(commands: &[mfdk_command_desc]) -> Option<String> {
         n: commands.len() as u32,
     };
     // SAFETY: the fixture's table is a static the C code initialises.
-    let mut table = unsafe { fx_commands };
-    table.user = (&raw const list).cast_mut().cast();
+    refused(unsafe { fx_commands }, &raw const list)
+}
+
+/// The reason `table` is refused for with `user` as its user pointer.
+fn refused<T>(mut table: mfdk_function, user: *const T) -> Option<String> {
+    table.user = user.cast_mut().cast();
     let held = mfdk_c::hold(table);
     mfdk_c::release();
     held.err().map(|(status, why)| {
@@ -225,8 +229,7 @@ fn a_c_command_keeps_the_rules_of_a_rust_one() {
         args_size: 0,
         keys: level.as_ptr(),
         nkeys: 1,
-        affects: std::ptr::null(),
-        naffects: 0,
+        effect: 0,
         modes: 0,
         max_ahead_ms: 0,
         late: 0,
@@ -282,6 +285,10 @@ fn a_c_command_keeps_the_rules_of_a_rust_one() {
                 ..set
             },
             "/commands/set_level/timing/maxAheadMs",
+        ),
+        (
+            mfdk_command_desc { effect: 2, ..set },
+            "command set_level: no effect 2",
         ),
         (
             mfdk_command_desc { modes: 8, ..set },

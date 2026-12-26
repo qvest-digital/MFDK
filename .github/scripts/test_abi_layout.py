@@ -80,6 +80,17 @@ class AbiLayoutTest(unittest.TestCase):
             self.assertEqual(breaks(BASE, new), grew)
             self.assertEqual(breaks(BASE, bumped(new)), [])
 
+    # A struct of REDEFINED changes once, at its minor; every other struct,
+    # and itself after that, only grows.
+    def test_a_redefined_struct_changes_at_its_minor_alone(self):
+        def at(minor, text, name="mfdk_command_desc"):
+            return text.replace("mfdk_x", name).replace("MINOR: u32 = 1;", f"MINOR: u32 = {minor};")
+
+        moved = BASE.replace("flag) - 4usize", "flag) - 5usize")
+        self.assertEqual(breaks(at(11, BASE), at(12, moved)), [])
+        self.assertTrue(breaks(at(12, BASE), at(13, moved)))
+        self.assertTrue(breaks(at(11, BASE, "mfdk_x"), at(12, moved, "mfdk_x")))
+
     def test_the_minor_never_falls(self):
         fell = BASE.replace("MFDK_ABI_MINOR: u32 = 1", "MFDK_ABI_MINOR: u32 = 0")
         self.assertEqual(breaks(BASE, fell), ["MFDK_ABI_MINOR fell from 1 to 0"])

@@ -23,7 +23,6 @@ static const mfdk_field copy_fields[] = {
     {FIELD(MFDK_T_U64, copy_state, samples)},
 };
 static const char* const copy_formats[] = {"video/smpte291"};
-static const char* const copy_affects[] = {"out"};
 static const char* const copy_keys[] = {"/index", "/samples"};
 static mfdk_port CP_IN, CP_OUT;
 
@@ -47,7 +46,6 @@ static mfdk_status cp_describe(void* user, mfdk_describer* d) {
     return mfdk_d_command(d, &(mfdk_command_desc){
                                  .struct_size = sizeof(mfdk_command_desc), .type_id = 0,
                                  .name = "mark", .keys = copy_keys, .nkeys = 2,
-                                 .affects = copy_affects, .naffects = 1,
                                  .doc = "Record the apply point."});
 }
 

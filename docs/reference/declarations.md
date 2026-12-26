@@ -87,7 +87,7 @@ gain: f32   line: Vec<f32>                                   taps: Box<[f32]>
 | Derive | On | Keys |
 |---|---|---|
 | `Parameters` | field | `default` and `change = roll \| key \| breaking` (both required), `range`, `max_len`, `rates`, `provisional` |
-| `Commands` | variant | `name`, `keys`, `affects`, `effect = set \| step`, `quantise = tick`, `timing(modes, max_ahead_ms, late)`, `lock = none \| scheduled`, `role = viewer \| operator \| admin`, `ui(label, unit, group, order, continuous, max_rate_hz)` |
+| `Commands` | variant | `name`, `keys`, `effect = set \| step`, `timing(modes, max_ahead_ms, late)`, `lock = none \| scheduled`, `role = viewer \| operator \| admin`, `ui(label, unit, group, order, continuous, max_rate_hz)` |
 | `Commands` | argument | `default`, `range`, `max_len` |
 | `State` | type | `version` |
 | `State` | field | `default`, `range`, `max_len`, `view = skip` |
@@ -149,9 +149,7 @@ unique within the enum.
 | Key | Default | Declares |
 |---|---|---|
 | `keys` | `["/<name>"]` | JSON Pointers into the state the command writes, without placeholders |
-| `affects` | left out, meaning every output | the outputs the command changes, as values implementing `OutputName` |
-| `quantise` | `tick` | `tick`: the apply point is the start of the first tick of the reference essence (the output named by `referenceEssence`) at or after the instant asked for |
-| `effect` | `set` | `set`: the command sets the values under its keys, and a later `set` on an overlapping key voids a late command instead of a restamp reverting it; `step`: it changes them by a step and voids nothing |
+| `effect` | `set` | `set`: the command sets the values under its keys, and a later `set` on an overlapping key voids a late command instead of a restamp reverting it; `step`: it changes them by a step and voids nothing, but a later overlapping `set` voids it too |
 | `timing.modes` | `immediate`, `absolute`, `relative` | the apply modes the command takes |
 | `timing.max_ahead_ms` | 300000 | how far ahead of now an apply point may lie, 1 to 86400000 (24 h) |
 | `timing.late` | `earliest` | what a request for an instant already past gets: the earliest safe instant, or with `reject` a refusal |

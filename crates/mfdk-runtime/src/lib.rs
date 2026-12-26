@@ -1779,7 +1779,7 @@ fn fixed<F: mfdk_describe::describe::Component>(
             .collect::<serde_json::Map<_, _>>()
     });
     let component = &d["components"][0];
-    let fill = |b: &Booked| component["inputs"][b.entry]["fill"]["default"].clone();
+    let fill = |b: &Booked| component["inputs"][b.entry]["fill"].clone();
     replica::api::Fixed {
         config: config.map_or(Value::Null, Value::Object),
         inputs: booking
@@ -1859,10 +1859,10 @@ fn redundant_hold(
         .map_or(Ok(()), |why| Err(Exit::refused(why)))
 }
 
-/// The fill a port's descriptor entry declares as its default; a
+/// The fill a port's descriptor entry declares; a
 /// constant fill takes its content from `constant`.
 fn fill(entry: &Value, constant: impl FnOnce() -> Vec<u8>) -> (Fill, Vec<u8>) {
-    match entry["fill"]["default"].as_str() {
+    match entry["fill"].as_str() {
         Some("black") => (Fill::Black, Vec::new()),
         Some("silence") => (Fill::Silence, Vec::new()),
         Some("empty") => (Fill::Empty, Vec::new()),
@@ -3210,18 +3210,18 @@ mod tests {
                     {"name": "src", "kind": "video", "caps": {"formats": ["video/v210"],
                         "frame": {"width": 1920, "height": 1080}},
                      "offset": {"initial": 2}, "margin": {"floorMs": 50},
-                     "fill": {"options": ["black", "constant"], "default": "constant"}},
+                     "fill": "constant"},
                     {"name": "cues", "kind": "event", "caps": {"formats": ["application/x"]},
                      "offset": {"initial": 0}, "margin": "auto"},
                     {"name": "mics", "kind": "audio", "caps": "plan", "namePattern": "^mic-[0-9]$",
                      "offset": {"initial": 0}, "margin": "auto",
-                     "fill": {"options": ["silence"], "default": "silence"}},
+                     "fill": "silence"},
                 ],
                 "outputs": [
                     {"name": "out", "kind": "data", "maxBytes": 64,
-                     "fill": {"options": ["repeat"], "default": "repeat"}},
+                     "fill": "repeat"},
                     {"name": "aux", "kind": "data", "maxBytes": 32, "namePattern": "^aux-[0-9]$",
-                     "fill": {"options": ["constant"], "default": "constant"}},
+                     "fill": "constant"},
                 ],
             }],
         })

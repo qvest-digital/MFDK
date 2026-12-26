@@ -764,15 +764,12 @@
             "description": "`not_applied`"
           }
         },
-        "x-mfdk-digest": "sha256:2acc9df447ad33dd12f47bb1bad6c3f4ce06eb568ba6b2d975137befb1724403",
+        "x-mfdk-digest": "sha256:2b86645cb9c9ace39e302bd7fceb40e566da2458e1b9f3b09dd96d96f9b3f0c8",
         "x-mfdk-effect": "set",
         "x-mfdk-keys": [
           "/map"
         ],
         "x-mfdk-lock": "none",
-        "x-mfdk-quantise": {
-          "mode": "tick"
-        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",

@@ -178,18 +178,6 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     describe::sweep::<F>(&d, &params)?;
     describe::function_name(F::mfdk_name())?;
     let mut descriptor = d.function_keys()?;
-    if let Some(reference) = descriptor.get("referenceEssence")
-        && !component["outputs"]
-            .as_array()
-            .expect("a list")
-            .iter()
-            .any(|o| o["name"] == *reference)
-    {
-        return Err(DescribeError::new(
-            "/referenceEssence",
-            "the reference names no output",
-        ));
-    }
     descriptor.insert("format".to_owned(), FORMAT.into());
     descriptor.insert(
         "function".to_owned(),

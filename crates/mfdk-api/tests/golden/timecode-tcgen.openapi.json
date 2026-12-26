@@ -800,7 +800,7 @@
             "description": "`not_applied`"
           }
         },
-        "x-mfdk-digest": "sha256:9ac4bab84abbf3437bae3a8b891815abe420c39b67fb161208d368d30355df43",
+        "x-mfdk-digest": "sha256:53313dc180e4e9af3781807d82d816618520f8a521ae6161bc7c4936fd086d2e",
         "x-mfdk-effect": "set",
         "x-mfdk-keys": [
           "/at",
@@ -808,9 +808,6 @@
           "/tc_frames"
         ],
         "x-mfdk-lock": "none",
-        "x-mfdk-quantise": {
-          "mode": "tick"
-        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",
@@ -1156,15 +1153,12 @@
             "description": "`not_applied`"
           }
         },
-        "x-mfdk-digest": "sha256:123104b160200a4b4518f61cec675dfa9d79c04d43916d4692db2baa437ff633",
+        "x-mfdk-digest": "sha256:98f11858ae7c4a39962e4422098f96c735af62828ec921b112d3e055c986f3b2",
         "x-mfdk-effect": "set",
         "x-mfdk-keys": [
           "/user_bits"
         ],
         "x-mfdk-lock": "none",
-        "x-mfdk-quantise": {
-          "mode": "tick"
-        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",
@@ -1501,15 +1495,12 @@
             "description": "`not_applied`"
           }
         },
-        "x-mfdk-digest": "sha256:9a461e9d732fb77ac824abbf23167ad1903ef3eef6771889956a1ca6330aec20",
+        "x-mfdk-digest": "sha256:1948281495b94e5735bc6308c0beee1fa4e13e039f4c8f07de26e60162be3cd9",
         "x-mfdk-effect": "set",
         "x-mfdk-keys": [
           "/mode"
         ],
         "x-mfdk-lock": "none",
-        "x-mfdk-quantise": {
-          "mode": "tick"
-        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",

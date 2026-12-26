@@ -34,15 +34,15 @@ pub struct Config {
 
 #[derive(mfdk::Commands, Clone)]
 pub enum Cmd {
-    #[mfdk(name = "set", keys = ["/value"], affects = [OUT])]
+    #[mfdk(name = "set", keys = ["/value"])]
     Set { to: u32 },
-    #[mfdk(name = "add", keys = ["/value"], affects = [OUT])]
+    #[mfdk(name = "add", keys = ["/value"])]
     Add { by: u32 },
     /// Waits in `reduce` at [`REDUCE`] for `at` 0, at [`RETAKE`] for 2 and
     /// at [`REORDER`] for 7, panics in `reduce` for 3, aborts the process
     /// in `reduce` for 5, leaves a state whose `derive` aborts it for 6,
     /// and for any other one whose `derive` waits at [`DERIVE`].
-    #[mfdk(name = "park", keys = ["/value"], affects = [OUT])]
+    #[mfdk(name = "park", keys = ["/value"])]
     Park { at: u32 },
 }
 

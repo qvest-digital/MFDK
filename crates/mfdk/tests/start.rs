@@ -27,7 +27,7 @@ pub struct Config {
 
 #[derive(mfdk::Commands, Clone)]
 pub enum Cmd {
-    #[mfdk(name = "nudge", keys = ["/at"], affects = [OUT])]
+    #[mfdk(name = "nudge", keys = ["/at"])]
     Nudge { by: u8 },
 }
 

@@ -445,9 +445,7 @@ fn state_enum(name: &Ident, data: &syn::DataEnum) -> Result<TokenStream> {
 struct CommandAttrs {
     name: Option<LitStr>,
     keys: Option<Vec<LitStr>>,
-    affects: Option<Vec<Expr>>,
     effect: Option<Ident>,
-    quantise: Option<Ident>,
     modes: Option<Vec<Ident>>,
     max_ahead_ms: Option<u64>,
     late: Option<Ident>,
@@ -468,9 +466,7 @@ struct Ui {
 
 fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
     let mut out = CommandAttrs::default();
-    let keys = [
-        "name", "keys", "affects", "effect", "quantise", "timing", "lock", "role", "ui",
-    ];
+    let keys = ["name", "keys", "effect", "timing", "lock", "role", "ui"];
     attrs::each(&variant.attrs, &keys, |key, meta| {
         match key {
             "name" => {
@@ -497,16 +493,6 @@ fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
                     }
                 }
                 out.keys = Some(keys);
-            }
-            "affects" => {
-                let outputs = attrs::array(meta)?;
-                for (i, output) in outputs.iter().enumerate() {
-                    let text = quote!(#output).to_string();
-                    if outputs[..i].iter().any(|o| quote!(#o).to_string() == text) {
-                        return Err(Error::new(output.span(), "output given twice"));
-                    }
-                }
-                out.affects = Some(outputs);
             }
             "timing" => meta.parse_nested_meta(|inner| {
                 let key = inner
@@ -566,7 +552,6 @@ fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
                 Ok(())
             })?,
             "effect" => out.effect = Some(attrs::one_of(meta, &["set", "step"])?),
-            "quantise" => out.quantise = Some(attrs::one_of(meta, &["tick"])?),
             "lock" => out.lock = Some(attrs::one_of(meta, &["none", "scheduled"])?),
             "role" => out.role = Some(attrs::one_of(meta, &["viewer", "operator", "admin"])?),
             "ui" => {
@@ -639,12 +624,6 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
             Some(keys) => keys.iter().map(LitStr::value).collect(),
             None => vec![format!("/{wire}")],
         };
-        let affects = match &a.affects {
-            Some(outputs) => quote!(::core::option::Option::Some(::std::vec![
-                #(#k::declare::output_name(&#outputs)),*
-            ])),
-            None => quote!(::core::option::Option::None),
-        };
         let timing = {
             let modes = a.modes.as_ref().map(|modes| {
                 let modes = modes.iter().map(|m| {
@@ -670,7 +649,6 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
             None => quote!(::core::default::Default::default()),
         };
         let effect = word(&a.effect, quote!(#k::declare::Effect));
-        let quantise = word(&a.quantise, quote!(#k::declare::Quantise));
         let lock = word(&a.lock, quote!(#k::declare::Lock));
         let role = word(&a.role, quote!(#k::declare::Role));
         let ui = match &a.ui {
@@ -704,9 +682,7 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
                 name: ::std::string::String::from(#wire),
                 args: ::std::vec![#(#args),*],
                 keys: ::std::vec![#(::std::string::String::from(#keys)),*],
-                affects: #affects,
                 effect: #effect,
-                quantise: #quantise,
                 timing: #timing,
                 lock: #lock,
                 role: #role,

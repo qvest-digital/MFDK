@@ -526,7 +526,7 @@ pub struct Config {}
 #[derive(mfdk::Commands, Clone, PartialEq, Debug)]
 pub enum Cmd {
     /// Add `offset` to every count written from the apply point on.
-    #[mfdk(name = "set_offset", keys = ["/offset"], affects = [COUNT])]
+    #[mfdk(name = "set_offset", keys = ["/offset"])]
     SetOffset { offset: u32 },
 }
 

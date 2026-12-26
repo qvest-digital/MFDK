@@ -138,7 +138,7 @@ pub fn derive_parameters(input: TokenStream) -> TokenStream {
 
 /// Declares a component's commands on an enum, one variant per command,
 /// its named fields the arguments. A variant carries `name`, `keys`,
-/// `affects`, `effect`, `timing(modes, max_ahead_ms, late)`, `lock`, `role` and
+/// `effect`, `timing(modes, max_ahead_ms, late)`, `lock`, `role` and
 /// `ui(label, unit, group, order, continuous, max_rate_hz)`; an argument
 /// `default`, `range` and `max_len`.
 #[proc_macro_derive(Commands, attributes(mfdk))]
