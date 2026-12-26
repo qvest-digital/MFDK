@@ -20,7 +20,7 @@
 //! which the descriptor test prints.
 
 use mfdk_time::{COMMIT_NS, Rate, hold, starting_window};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::codec;
 use crate::declare::Rational;
@@ -149,22 +149,11 @@ pub fn ahead_max_ms(descriptor: &Value) -> Option<u64> {
     domain["ahead"]["maxMs"].as_u64()
 }
 
-/// The booking's group `booked`, `null` where it sets none, checked
+/// The configured group, `null` where none is set, checked
 /// against the group of `descriptor` and with every key present. A
 /// descriptor without a group takes none: `null`.
-pub fn resolve(descriptor: &Value, booked: &Value) -> Result<Value, codec::Error> {
-    let Some(group) = group(descriptor) else {
-        return match booked {
-            Value::Null => Ok(Value::Null),
-            _ => codec::encode(&Type::Struct { fields: Vec::new() }, booked).map(|_| Value::Null),
-        };
-    };
-    let booked = match booked {
-        Value::Null => json!({}),
-        v => v.clone(),
-    };
-    let bytes = codec::encode(&group.ty, &booked)?;
-    codec::decode(&group.ty, &bytes)
+pub fn resolve(descriptor: &Value, configured: &Value) -> Result<Value, codec::Error> {
+    codec::resolve(group(descriptor).map(|g| g.ty), configured)
 }
 
 /// What the config hash takes of the resolved `timing`: each breaking key,
@@ -525,6 +514,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn descriptor(outputs: bool, ahead: bool) -> Value {
         let mut d = json!({"components": [{

@@ -550,7 +550,6 @@ for the others.
 | `idempotency_mismatch` | 422 | no | |
 | `idempotency_expired` | 422 | no | |
 | `refused_at_apply` | 422 | no | `record` |
-| `check` | 422 | no | |
 | `locked` | 423 | no | `pending`, `activation_time` |
 | `schedule_full` | 429 | yes | |
 | `too_many_in_flight` | 429 | yes | |

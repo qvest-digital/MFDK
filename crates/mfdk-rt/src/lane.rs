@@ -888,7 +888,7 @@ impl<'d, 'l> Input<'d, 'l> {
         let (Some(used), Some(reader)) = (self.used.get(), &self.reader) else {
             return false;
         };
-        let grains = reader.depth().map_or(0, |depth| depth + 1);
+        let grains = reader.depth() + 1;
         let failure = if now >= good_until(math, self.spec.rate, used, grains, self.earliest) {
             Failure::TooLate
         } else {
@@ -1956,8 +1956,7 @@ impl Replayed<'_, '_, '_, '_> {
             let ns = i
                 .reader
                 .as_ref()
-                .and_then(Reader::depth)
-                .and_then(|depth| mfdk_describe::timing::tick_ns(i.spec.rate, depth));
+                .and_then(|r| mfdk_describe::timing::tick_ns(i.spec.rate, r.depth()));
             reach = reach.min(usable(input, &i.spec, ns));
         }
         reach

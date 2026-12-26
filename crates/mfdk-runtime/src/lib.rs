@@ -1110,7 +1110,7 @@ where
         let m = replica.as_ref().map_or(m, |(_, t)| t.m);
         inputs::history_short(&instance.inputs, inputs::Fit::new(&schedule, m), |spec| {
             let (reader, at, def) = mfdk_rt::lane::reader(&domain, spec, rate, block).ok()?;
-            Some((arrivals::span_ns(reader.depth()?, at), def))
+            Some((arrivals::span_ns(reader.depth(), at), def))
         })?;
     }
     let seed = booking.replica.as_ref().map_or(0, |r| {

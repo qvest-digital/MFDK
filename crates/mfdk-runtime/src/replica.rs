@@ -446,9 +446,9 @@ async fn read_again(marker: Arc<impl Marker>, marked: Marked) {
     }
 }
 
-fn marker_from_env(var: impl Fn(&str) -> Option<String>) -> Result<Option<Kube>, Exit> {
-    let provider = tls_provider();
-    Kube::from_env(var, provider).map_err(Exit::refused)
+/// The API of the pod `var` describes, `None` outside a cluster.
+fn kube_from_env(var: impl Fn(&str) -> Option<String>) -> Result<Option<Kube>, String> {
+    Kube::from_env(var, tls_provider())
 }
 
 /// A singleton's starting values, and whether this is its first start,
@@ -463,7 +463,7 @@ pub fn singleton_starting(
     first_read: impl FnOnce() -> Result<Starting, Exit>,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<(Starting, bool), Exit> {
-    match marker_from_env(var)? {
+    match kube_from_env(var).map_err(Exit::refused)? {
         Some(kube) => singleton_starting_on(kube, first_read),
         None => Ok((first_read()?, true)),
     }
@@ -657,7 +657,7 @@ impl Replica {
     /// heard every other slot.
     /// A restart without a marker reads the inputs again.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
-        match marker_from_env(&var)? {
+        match kube_from_env(&var).map_err(Exit::refused)? {
             Some(kube) => Replica::start_on(tai_now, s, var, kube),
             None => Replica::start_on(tai_now, s, var, Memory::default()),
         }
@@ -934,10 +934,7 @@ impl Replica {
         let logs = others.chain([(slot.clone(), own_log.clone())]).collect();
         let (raise_refused, raise_capped) =
             (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
-        let kube = {
-            let provider = tls_provider();
-            Kube::from_env(&var, provider).ok().flatten().map(Arc::new)
-        };
+        let kube = kube_from_env(&var).ok().flatten().map(Arc::new);
         let mut lead = Form {
             raft: raft.clone(),
             store: store.clone(),
@@ -1252,8 +1249,7 @@ impl Replica {
     /// budget. Outside a cluster, or on an API error, which goes to
     /// log, the departure classifies from contact.
     pub fn depart(&self, var: impl Fn(&str) -> Option<String>, set: Set) -> Drain {
-        let provider = tls_provider();
-        let kube = Kube::from_env(var, provider)
+        let kube = kube_from_env(var)
             .inspect_err(|e| {
                 log::log(
                     events::DEPARTURE_API,
@@ -1295,8 +1291,7 @@ impl Replica {
         ) else {
             return;
         };
-        let provider = tls_provider();
-        let kube = match Kube::from_env(var, provider) {
+        let kube = match kube_from_env(var) {
             Ok(Some(kube)) => kube,
             Ok(None) => return,
             Err(e) => {

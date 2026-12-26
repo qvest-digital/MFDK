@@ -251,13 +251,13 @@ impl<'d, 'l> Reader<'d, 'l> {
 
     /// The indices of the flow's readable history up to its head: a
     /// discrete flow's `grainCount - 1` grains, a continuous flow's
-    /// `bufferLength / 2` samples. Always `Some`.
-    pub fn depth(&self) -> Option<u64> {
-        Some(if self.format.discrete() {
+    /// `bufferLength / 2` samples.
+    pub fn depth(&self) -> u64 {
+        if self.format.discrete() {
             self.ring.saturating_sub(1)
         } else {
             self.ring / 2
-        })
+        }
     }
 
     /// Hands `each` the bytes of the flow's readable history
@@ -270,9 +270,7 @@ impl<'d, 'l> Reader<'d, 'l> {
             Ok(head) if head != u64::MAX => head,
             _ => return,
         };
-        let Some(depth) = self.depth() else {
-            return;
-        };
+        let depth = self.depth();
         if self.format.discrete() {
             for index in head.saturating_sub(depth.saturating_sub(1))..=head {
                 if let Ok(view) = self.grain(index) {

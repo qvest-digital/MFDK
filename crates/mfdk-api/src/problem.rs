@@ -93,7 +93,6 @@ pub const REGISTRY: &[(&str, u16, bool, &str)] = &[
         false,
         "The reducer refused the command",
     ),
-    ("check", 422, false, "The command's check refused it"),
     (
         "locked",
         423,

@@ -872,7 +872,7 @@ fn goes_bad_in_use(rate: Rate) {
         };
         let source = Holder::new(&libmxl, &dir.0, &flow(video(INPUT.into(), 64, 4)));
         let reader = domain.reader(INPUT, Format::Video, rate).unwrap();
-        let ring = reader.depth().unwrap() + 1;
+        let ring = reader.depth() + 1;
         drop(reader);
         let offset = behind(ring);
         source.commit(first - offset);
@@ -1038,7 +1038,7 @@ fn learns_of_a_suspect_tick(host: &str, pulled: bool, audio: bool, beside: Besid
     let bad = schedule.times(first + 1).unwrap();
     let source = Holder::new(&libmxl, &dir.0, &video(INPUT.into(), 64, 4));
     let reader = domain.reader(INPUT, Format::Video, rate()).unwrap();
-    let ring = reader.depth().unwrap() + 1;
+    let ring = reader.depth() + 1;
     drop(reader);
     for i in (0..5).filter(|i| (*i, wrong) != (1, Wrong::Failed)) {
         source.commit(first + i);
@@ -2506,7 +2506,7 @@ fn a_replay_reaches_back_as_far_as_its_shortest_input_ring() {
     .unwrap();
     let depth = |id: &str, format, rate| {
         let reader = probe.reader(id, format, rate).unwrap();
-        reader.depth().unwrap()
+        reader.depth()
     };
     let grains = depth(INPUT, Format::Video, rate()) * 20 * MS;
     let samples = (depth(MIC, Format::Audio, hz) * 1_000_000_000).div_ceil(48000);
@@ -5390,7 +5390,7 @@ fn the_grains_a_takeover_skips_read_as_invalid() {
     let (mut lane, _reports, _opener) =
         Lane::new(&domain, video, 1, first, taker, vec![], vec![spec], None).unwrap();
     let reader = domain.reader(&id, Format::Video, rate()).unwrap();
-    let grains = reader.depth().unwrap() + 1;
+    let grains = reader.depth() + 1;
     for index in first - SKIPPED - grains..first - SKIPPED {
         holder.commit(index);
     }
@@ -5433,7 +5433,7 @@ fn the_samples_a_takeover_skips_read_as_zeros() {
         let reader = domain
             .reader(&audio_output().def.id, Format::Audio, rate)
             .unwrap();
-        let half = reader.depth().unwrap();
+        let half = reader.depth();
         let left = (first - SKIPPED) * 480;
         holder.commit_samples(left - half, half as usize);
         holder.commit_samples(left, half as usize);
@@ -6179,7 +6179,7 @@ fn an_output_ring_depth_is_known_once_its_lane_is_built() {
         let (mut lane, _reports, _end) =
             Lane::new(&domain, schedule, 1, first, taker, vec![], vec![out], None).unwrap();
         let reader = probe.reader(&id, format, rate).unwrap();
-        assert_eq!(lane.depths(), vec![reader.depth().unwrap()], "{name}");
+        assert_eq!(lane.depths(), vec![reader.depth()], "{name}");
         assert!(lane.depths()[0] > 0, "{name}");
     }
 }
