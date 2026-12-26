@@ -3,7 +3,7 @@
 //! lease. The witness has no NMOS role.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ use crate::replica::api::NO_LEADER;
 const HEARTBEAT: Duration = Duration::from_secs(5);
 /// How often it looks at its role and the resources.
 const TURN: Duration = Duration::from_secs(1);
+/// How long a stop waits for the Node to leave every registry.
+const DELETE: Duration = Duration::from_secs(2);
 /// The backoff after a failed request, doubling up to [`MAX_BACKOFF`].
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -174,7 +176,7 @@ pub struct Nmos {
     pub series: Series,
     /// Held across each step. A stop takes the last endpoints and
     /// prevents a later step from registering the Node again.
-    discovery: Mutex<Option<Discovery>>,
+    discovery: Arc<Mutex<Option<Discovery>>>,
 }
 
 impl Nmos {
@@ -231,7 +233,7 @@ impl Nmos {
             ids,
             pod_ip,
             port,
-            discovery: Mutex::new(Some(Discovery::new(registries.clone(), !local))),
+            discovery: Arc::new(Mutex::new(Some(Discovery::new(registries.clone(), !local)))),
             registries,
             series: Series::default(),
             senders: Vec::new(),
@@ -503,21 +505,26 @@ impl Nmos {
     }
 
     /// Removes the Node, and with it every resource of the instance, from
-    /// every registry, as any of them may hold it.
+    /// every registry, as any of them may hold it. The caller is the
+    /// supervisor, whose beat the liveness probe reads: it waits
+    /// [`DELETE`] at most, over a registry's step under way, a name's
+    /// lookup and every registry, each asked by a thread of its own.
     pub fn delete(&self) {
-        let Some(discovery) = self
-            .discovery
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        else {
-            return;
-        };
+        let (discovery, node) = (self.discovery.clone(), self.ids.id(&["node"]));
+        let (done, all) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let taken = (discovery.lock().unwrap_or_else(PoisonError::into_inner)).take();
+            for mut registry in taken.iter().flat_map(|d| d.current().to_vec()) {
+                let (done, node) = (done.clone(), node.clone());
+                thread::spawn(move || {
+                    let _ = register::delete(&mut registry, Kind::Node, &node);
+                    drop(done);
+                });
+            }
+        });
+        // Nothing is sent: it ends with the last thread or the time.
+        let _ = all.recv_timeout(DELETE);
         self.series.registered.set(0.0);
-        let node = self.ids.id(&["node"]);
-        for registry in discovery.current() {
-            let _ = register::delete(&mut registry.clone(), Kind::Node, &node);
-        }
     }
 }
 
@@ -1585,6 +1592,25 @@ mod tests {
         }
     }
 
+    // A step at a registry that does not answer holds the discovery, and
+    // the supervisor that takes the Node off beats for the liveness probe.
+    #[test]
+    fn a_stop_waits_a_bounded_time_for_a_step_under_way() {
+        let on = json!({"nmos": {"is04": true}});
+        let n = Nmos::from_env(&on, env(""), 7).unwrap().unwrap();
+        let step = n.discovery.lock().unwrap();
+        let (ended, end) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(|| {
+                n.delete();
+                ended.send(()).unwrap();
+            });
+            let within = end.recv_timeout(DELETE + Duration::from_secs(1));
+            drop(step);
+            assert!(within.is_ok());
+        });
+    }
+
     // Before its log names a registrar, a set's engine serves nothing,
     // as its own address and start would differ from the others'.
     #[test]
@@ -1867,7 +1893,7 @@ mod tests {
         };
         let mut n = sending(Nmos::from_env(&on, var, 7).unwrap().unwrap());
         // No DNS answers. The listener must keep serving through retries.
-        n.discovery = Mutex::new(Some(Discovery::from_resolv_conf(b"", true)));
+        n.discovery = Arc::new(Mutex::new(Some(Discovery::from_resolv_conf(b"", true))));
         let (served, stop, margin) = (
             Arc::new(Served::default()),
             AtomicBool::new(false),

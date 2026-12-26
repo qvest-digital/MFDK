@@ -354,7 +354,8 @@ documents.
 
 An engine that stops leading stops heartbeating without a DELETE.
 When the set stops (`stop` or `all departing`), it attempts a DELETE
-at every current registry after the last step completes. A roll keeps
+at every current registry after the last step completes, and goes on
+stopping after 2 s where one does not answer. A roll keeps
 the Node registered, also when an engine already replaced is evicted
 while another rolls. A stopped singleton leaves its Node to expire.
 
