@@ -151,10 +151,9 @@ fn an_engine_cut_off_as_it_commits_is_never_counted_silent() {
                         len: 100 * MS,
                     })
                     .collect();
-                let o = run(&case);
+                let o = run(&declared(case));
                 let what = format!("{voters} voters, witness {witness}, {block:?}, cut at {at_ms}");
-                let split = o.conflicts.iter().any(|c| c.0 == tick);
-                assert!(!split, "{what}: {:?}", o.conflicts);
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
                 let last = 1_800 / tau;
                 assert!(o.committers.contains_key(&last), "{what}: locked out");
                 clean += usize::from(o.committers.get(&tick).is_some_and(|by| by == &[0]));

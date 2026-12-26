@@ -47,6 +47,7 @@ fn a_class3_voter_commits_again_after_its_core_and_replay() {
                 ..JOIN
             },
         ));
+        assert!(without.conflicts.is_empty(), "seed {seed}: {without:?}");
         assert_eq!(without.after_install, 0, "seed {seed}: {without:?}");
         let joins = case(seed, JOIN);
         let with = run(&joins);
@@ -72,6 +73,7 @@ fn a_replay_too_slow_for_its_history_retries_and_does_not_commit() {
         ..JOIN
     };
     let out = run(&case(0, slow));
+    assert!(out.conflicts.is_empty(), "{out:?}");
     assert!(out.too_slow >= 1, "{out:?}");
     assert_eq!((out.handoffs, out.after_install), (0, 0), "{out:?}");
     let joins = case(
@@ -116,6 +118,7 @@ fn snapshots_due_more_often_than_an_attempt_lasts_report_replay_too_slow() {
             ..CUT
         },
     ));
+    assert!(out.conflicts.is_empty(), "{out:?}");
     assert_eq!(out.handoffs, 0, "{out:?}");
     assert_eq!((out.cut, out.too_slow), (4, 1), "{out:?}");
 }

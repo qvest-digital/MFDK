@@ -20,6 +20,7 @@ fn a_voter_lacking_entries_commits_again_once_it_installed_a_snapshot() {
             len: 100 * MS,
         }];
         let without = run(&case);
+        assert!(without.conflicts.is_empty(), "seed {seed}: {without:?}");
         assert!(without.committed_by[2] < 20, "seed {seed}: {without:?}");
         case.install = Some(Install {
             voter: 2,
@@ -87,6 +88,7 @@ fn an_install_beside_a_voter_that_lags_a_commit_withholds_none_of_its_ticks() {
             donor: None,
         });
         let with = run(&case);
+        assert!(without.conflicts.is_empty(), "seed {seed}: {without:?}");
         assert!(with.conflicts.is_empty(), "seed {seed}: {with:?}");
         assert_eq!(
             with.committed_by[1], without.committed_by[1],

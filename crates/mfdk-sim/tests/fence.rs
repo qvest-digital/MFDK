@@ -15,7 +15,7 @@ fn safe(case: &Case) -> Outcome {
 fn the_same_case_runs_the_same() {
     let mut case = Case::new(7);
     case.delay = (100_000, 12 * MS);
-    assert_eq!(run(&case), run(&case));
+    assert_eq!(safe(&case), run(&case));
 }
 
 #[test]
