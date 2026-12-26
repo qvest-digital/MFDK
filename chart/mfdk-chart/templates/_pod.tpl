@@ -44,8 +44,6 @@ livenessProbe:
   valueFrom: {fieldRef: {fieldPath: metadata.name}}
 - name: MFDK_NAMESPACE
   valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
-- name: MFDK_NODE_NAME
-  valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
 - name: MFDK_POD_IP
   valueFrom: {fieldRef: {fieldPath: status.podIP}}
 - name: MFDK_REVISION
@@ -166,8 +164,6 @@ spec:
           valueFrom: {resourceFieldRef: {resource: requests.cpu, divisor: 1m}}
         - name: MFDK_CPU_LIMIT
           valueFrom: {resourceFieldRef: {resource: limits.cpu, divisor: 1m}}
-        - name: MFDK_MEMORY_LIMIT
-          valueFrom: {resourceFieldRef: {resource: limits.memory}}
         {{- with .Values.mxl.memoryFsTypes }}
         {{- $types := list }}
         {{- range . }}{{ $types = append $types (int64 . | toString) }}{{ end }}

@@ -290,7 +290,7 @@ The engine's environment:
 
 | variable | value |
 |---|---|
-| `MFDK_POD_NAME`, `MFDK_NAMESPACE`, `MFDK_NODE_NAME`, `MFDK_POD_IP` | the pod's identity |
+| `MFDK_POD_NAME`, `MFDK_NAMESPACE`, `MFDK_POD_IP` | the pod's identity |
 | `MFDK_REVISION` | the pod's `controller-revision-hash` |
 | `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
@@ -301,7 +301,7 @@ The engine's environment:
 | `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN` | from `auth` and `oidc`, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
 | `MFDK_PUBLIC_ORIGIN`, `MFDK_SESSION_KEYS` | with `oidc` and the route: `https://` and the route host, and the mounted session keys |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
-| `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
+| `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT` | the container's CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL`, `MFDK_NMOS_INSTANCE`, `MFDK_NMOS_CONTROL` | with IS-04 on; the label is `<release> <namespace>`, the instance `<release>`, the control `http://<release>.<namespace>:8080/api/v1` ([NMOS IS-04](../concepts/nmos.md#configuration)) |
 | `MFDK_MEMORY_FS` | `mxl.memoryFsTypes`, comma separated, where it is set |
 | `MFDK_STORE` | `/var/lib/mfdk/store` at 1, the singleton's journal directory |
