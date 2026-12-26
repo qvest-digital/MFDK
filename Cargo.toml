@@ -7,3 +7,14 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/qvest-digital/MFDK"
+
+# The simulator's tests spend their time in these. The dev profile keeps its
+# debug assertions and overflow checks.
+[profile.dev.package.mfdk-replica]
+opt-level = 2
+
+[profile.dev.package.mfdk-sim]
+opt-level = 2
+
+[profile.dev.package.mfdk-time]
+opt-level = 2

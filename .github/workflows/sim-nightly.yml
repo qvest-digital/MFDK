@@ -37,7 +37,7 @@ jobs:
       - name: Random faults
         run: |
           set -o pipefail
-          cargo test --release --locked -p mfdk-sim --test decisions many_random_faults_never_split_a_tick \
+          cargo test --release --locked -p mfdk-sim --test sim decisions::many_random_faults_never_split_a_tick \
             -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/seeds.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/seeds.log"
 
@@ -45,14 +45,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          cargo test --release --locked -p mfdk-sim --test decisions many_random_late_reads_never_split_a_tick \
+          cargo test --release --locked -p mfdk-sim --test sim decisions::many_random_late_reads_never_split_a_tick \
             -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/late-reads.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/late-reads.log"
 
       # A release build makes every run of these tests.
       - name: Rolls
         if: ${{ !cancelled() }}
-        run: cargo test --release --locked -p mfdk-sim --test rolls
+        run: cargo test --release --locked -p mfdk-sim --test sim rolls::
 
       # The test prints each failing seed with what it hit, and a line with
       # every seed whose engines all diverged or went dark.

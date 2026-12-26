@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+autotests = false
+
+[[test]]
+name = "sim"
+path = "tests/main.rs"
 
 [dependencies]
 heapless = "0.7"

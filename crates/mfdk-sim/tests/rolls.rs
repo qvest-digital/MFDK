@@ -9,9 +9,9 @@ use mfdk_time::Rate;
 /// hold 15 pages of 1024 samples.
 const PAGES: u64 = 16;
 
-/// Whether every run of a sweep is made. That takes a debug build over half
-/// an hour, so there each test makes the few that reach what it is about;
-/// a release build, as in the workflow `sim-nightly`, makes them all.
+/// Whether every run of a sweep is made. That takes minutes, so in a debug
+/// build each test makes the few that reach what it is about; a release
+/// build, as in the workflow `sim-nightly`, makes them all.
 const ALL: bool = !cfg!(debug_assertions);
 
 /// `all` runs, or in a debug build `few` of them.
