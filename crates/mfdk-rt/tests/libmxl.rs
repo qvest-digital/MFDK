@@ -142,7 +142,7 @@ fn timing() -> Timing {
     Timing {
         margin: 10 * MS,
         hold: 10 * MS,
-        window: 8 * MS,
+        window: mfdk_time::WINDOW_NS,
         compute: 2 * MS,
         jitter: 0,
     }
@@ -5898,8 +5898,8 @@ impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
 }
 
 /// The largest copy admission leaves a donor at 50/1 with 2 ms of compute,
-/// one grain per tick: tau - C - w, 20 - 2 - 8 = 10 ms.
-const ADMITTED_COPY: u64 = 10 * MS;
+/// one grain per tick: tau - C - w, 20 - 2 - 6 = 12 ms.
+const ADMITTED_COPY: u64 = 18 * MS - mfdk_time::WINDOW_NS;
 
 // A class-3 donor copies the state after tick k0 once k0 has settled, and
 // tick k0 + 1 computes from the end of the copy. On a 20 ms tick with
@@ -5907,7 +5907,7 @@ const ADMITTED_COPY: u64 = 10 * MS;
 // - k0 settled on the pass its compute ends: an 18 ms copy, all the idle
 //   time, leaves every tick committed;
 // - k0 settled a pass after its compute: the copy still runs;
-// - k0 settled at its withhold instant, 18 ms past its due, the latest
+// - k0 settled at its withhold instant, D + w or 16 ms past its due, the latest
 //   there is: the copy admission allows keeps k0 + 1 within its bound,
 //   one ns more withholds it.
 // The tick thread passes each tick's number and, once it settles, the

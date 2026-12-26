@@ -1773,7 +1773,7 @@ fn a_clock_step_drops_the_exchanges_on_every_side() {
 
 // A step that leaves a voter's clock more than g from every peer, ahead
 // or behind, keeps it unverified for as long as the offset lasts, far
-// past the 64 exchanges an estimate draws on: each fresh exchange
+// past the 128 exchanges an estimate draws on: each fresh exchange
 // places it outside g. Back within g after a second step, it verifies.
 #[test]
 fn a_step_past_g_keeps_the_voter_unverified_while_it_lasts() {
@@ -2167,6 +2167,17 @@ fn a_2997p_input_stays_measured_through_jitter_and_a_missed_arrival() {
     }
 }
 
+// Counted in report periods, these stand for a time: the sent reports an
+// echo can still name, the exchanges a clock estimate draws on, and the wait
+// before an empty engine proposes again.
+#[test]
+fn what_is_counted_in_periods_keeps_its_time() {
+    let ms = |periods: u64| periods * PERIOD / MS;
+    assert_eq!((ms(SENT as u64), ms(EXCHANGES as u64)), (2_048, 128));
+    let (fewest, most) = crate::restart::RETRY_PERIODS;
+    assert_eq!((ms(fewest), ms(most)), (20, 40));
+}
+
 // 2's clock runs 30 ms behind, beyond the silence time of 18 ms, yet
 // its reports arrive every period: it counts, and with 3 it takes the
 // input down.
@@ -2432,6 +2443,22 @@ fn input_records_travel_in_reports() {
     assert_eq!(cs[0].input_records(0), [(2, record)]);
 }
 
+// A voter lost just before a tick's fence point, w before its end, is held
+// silent by the tick's bound, M + D past it, whatever M is. With 2 ms of M
+// or more that leaves a stalled voter 2 ms longer to report again.
+#[test]
+fn a_silence_takes_up_to_2_ms_of_the_margin() {
+    let at = |m| Timing {
+        w: 6 * MS,
+        g: 6 * MS,
+        d: 10 * MS,
+        m,
+        cap: 80 * MS,
+    };
+    let of = [0, MS, 2 * MS, 33 * MS].map(|m| at(m).silence());
+    assert_eq!(of, [16 * MS, 17 * MS, 18 * MS, 18 * MS]);
+}
+
 // A report carries one port's record, each port's in turn. A voter holds a
 // peer's newest of each port it has itself, for two seconds past the last
 // one that arrived.
@@ -2495,11 +2522,11 @@ fn measured(role: Role, rtt: u64) -> Contact {
 fn a_slow_witness_leaves_the_required_w_alone() {
     let now = mfdk_time::window::MEASURED * PERIOD;
     let fast = measured(Role::Engine, 100_000).required_w(now).unwrap();
-    assert_eq!(fast, 2 * PERIOD + 2 * MS + 150_000 + 50_000);
+    assert_eq!(fast, 4 * MS + 150_000 + 50_000);
     let slow = 5 * MS;
     let mut c = measured(Role::Engine, slow);
     let raised = c.required_w(now).unwrap();
-    assert_eq!(raised, 2 * PERIOD + 2 * MS + slow + 50_000 + 50_000);
+    assert_eq!(raised, 4 * MS + slow + 50_000 + 50_000);
     c.period(now, |_, _| {});
     assert_eq!(
         c.requirements(now)[0],

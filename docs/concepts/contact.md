@@ -1,7 +1,7 @@
 # Contact and the fence
 
 Every voter sends every other member of its configuration a contact
-report each period p = 2 ms. The reports, not the log, decide whether a
+report each period p = 1 ms. The reports, not the log, decide whether a
 voter may commit a tick and whether it knew an entry in time. The code
 is in `mfdk-replica`: `report` (the codec), `contact` (the core),
 `exchange` (its threads) and `quorum` (the quorum gate).
@@ -57,6 +57,15 @@ peer delays no other. A failed accept is tried again after 100 ms. A
 peer that refused this voter's wire version is not dialed until its
 backoff passed, on these connections and the log's alike.
 
+Every engine and witness of every instance sends one report a period to
+each peer, whatever the tick rate. Measured per voter over loopback, on
+a shared virtual machine without real-time scheduling, an idle set:
+
+| engines | sent | TCP segments | contact and contact I/O thread |
+|---|---|---|---|
+| 3 | 0.55 MB/s | 3200/s | 12 % of a core |
+| 5 | 1.4 MB/s | 6600/s | 17 % of a core |
+
 `Exchange::load` exports the round trip to each peer, how late each
 period started, the periods run and the contact thread's CPU time. The
 histograms count in buckets of 50 us over the last 300 s. Reports leave
@@ -70,7 +79,7 @@ round trip and not of the period lateness.
 | `from`, `process`, `seq`, `sent_at` | the sender, the number of its process (higher after each restart), its period counted from 1 in that process, its TAI send time |
 | `echo` | the addressee's newest report the sender has: its `process` and `seq`, when it arrived, and the latest instant at which the sender held the addressee silent or counted it silent, which never falls; none until the sender's clock was verified once |
 | `names` | how the sender's newest configuration names the addressee's slot: by the addressee's incarnation, as a voter or a learner; by another incarnation of the slot, as a voter in a half of a joint configuration that lost its majority as the sender heard it; or neither ([Replication](replication.md#restart-empty)) |
-| `silent` | the voters the sender holds silent, not heard for w + D, while its clock is verified; with each the latest send time of a report it received from it |
+| `silent` | the voters the sender holds silent, not heard for w + D and up to 2 ms of M more, while its clock is verified; with each the latest send time of a report it received from it |
 | `committed` | the sender's commit index |
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w, and whether each changes the timing: at most 64, lowest apply point first |

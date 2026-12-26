@@ -154,7 +154,7 @@ pub struct Engine {
     pub snapshot: Option<u64>,
     /// Heard within w.
     pub in_contact: bool,
-    /// Not heard for w + D: held silent.
+    /// Not heard for [`crate::contact::Timing::silence`]: held silent.
     pub silent: bool,
 }
 

@@ -377,7 +377,7 @@ The voters are as many as their addresses, or as an answering voter's
 configuration names where that is more. An engine is up when it answers
 as a voter of its own configuration, the witness when it also is ready
 and not measuring. A witness that restarted measures for 10 000 of its
-reports, 20 s, and an upgrade that rolls engines waits for it. A voter
+reports, 10 s, and an upgrade that rolls engines waits for it. A voter
 that is not up, such as one that gives no
 answer or a learner still joining, counts as down, and taking it costs
 nothing while a majority stays up. With no engine up, one that gives no

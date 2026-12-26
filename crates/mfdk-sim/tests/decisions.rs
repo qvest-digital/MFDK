@@ -268,7 +268,7 @@ fn random(seed: u64) -> Case {
                 ..case.timing
             },
             1 => Timing {
-                w: 6 * MS,
+                w: 5 * MS,
                 ..case.timing
             },
             _ => Timing {

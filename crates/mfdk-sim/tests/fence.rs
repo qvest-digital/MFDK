@@ -108,7 +108,7 @@ fn a_follower_cut_from_reports_and_appends_never_commits_different_content() {
 }
 
 // Offsets L 0, Q -5 ms, R +5 ms. The entry at 2000 ms has its apply
-// deadline at 1980 ms. Its append reaches Q and R only at 1980 ms, so the
+// deadline w + 2g before. Its append reaches Q and R only then, so the
 // leader learns the commit just past its deadline, Q learns it in time on
 // its slow clock and R late on its fast one. Only Q commits tick 100.
 #[test]
@@ -122,7 +122,7 @@ fn a_commit_known_only_after_the_deadline_leaves_the_entry_unresolved() {
             voter,
             part: Part::Control,
             at_ms: 1_939,
-            len: 41 * MS,
+            len: 61 * MS - case.timing.guard(),
         })
         .to_vec();
     case.run_ms = 2_200;
@@ -149,7 +149,7 @@ fn unresolved_on_l_and_r() -> Case {
             voter,
             part: Part::Control,
             at_ms: 1_939,
-            len: 41 * MS,
+            len: 61 * MS - case.timing.guard(),
         })
         .to_vec();
     case.run_ms = 2_200;

@@ -6,7 +6,7 @@
 //!
 //! | `mode` | `requested_time` | Apply point |
 //! | --- | --- | --- |
-//! | `activate_immediate` | none | the earliest the set can make |
+//! | `activate_immediate` | none | the earliest the set can make, after the immediate commands before it |
 //! | `activate_scheduled_absolute` | an instant | that instant |
 //! | `activate_scheduled_relative` | a duration | that long after receipt |
 

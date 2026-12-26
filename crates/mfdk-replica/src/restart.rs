@@ -42,7 +42,7 @@ use crate::{NodeId, epoch_above};
 
 /// The fewest and most report periods a proposal waits to form before
 /// its proposer proposes again; the wait is drawn between them.
-pub const RETRY_PERIODS: (u64, u64) = (10, 20);
+pub const RETRY_PERIODS: (u64, u64) = (20, 40);
 
 /// A voter a configuration names: its node id, slot and incarnation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

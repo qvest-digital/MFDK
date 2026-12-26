@@ -1252,7 +1252,7 @@ tests:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 6m, alertname: MfdkFenceHeld, exp_alerts: []}
   # r's leader stamps with the cap for 35 min, that of p for the 21 min
-  # one late entry holds it there; q's stays a tick below it.
+  # late entries a second apart hold it there; q's stays a tick below it.
   - interval: 1m
     input_series:
       - series: 'mfdk_replica_apply_lead_cap_seconds{namespace="a", release="r", pod="r-0"}'

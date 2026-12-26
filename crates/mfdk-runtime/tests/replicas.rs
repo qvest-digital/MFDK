@@ -3349,7 +3349,7 @@ fn offset_tai() -> u64 {
 }
 
 // A step that leaves a replica's clock more than g from its peers keeps
-// its ticks fenced for as long as the offset lasts, far past the 64
+// its ticks fenced for as long as the offset lasts, far past the 128
 // report periods an estimate draws on: fresh exchanges place it outside
 // g, so its decider never releases the fence, and a tick it decides is
 // withheld for the clock. Back within g after a second step, the fence is
@@ -3378,7 +3378,7 @@ fn a_step_past_g_fences_the_ticks_while_it_lasts() {
         for off in [2 * TIMING.g as i64, -2 * TIMING.g as i64] {
             OFF.store(off, Ordering::Relaxed);
             steps.step(offset_tai());
-            let lasts = Instant::now() + Duration::from_nanos(4 * 64 * PERIOD);
+            let lasts = Instant::now() + Duration::from_nanos(4 * 128 * PERIOD);
             while Instant::now() < lasts {
                 for (_, decider, _) in &mut fences {
                     decider.turn(&mfdk_time::Harness);
@@ -4373,6 +4373,54 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
             let (status, record) = http(r.api.unwrap(), "GET", &path, "");
             assert_eq!((status, &record["status"]), (200, &json!("cancelled")));
         }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A replica that starts to lead takes up the order of the commands the log
+// holds: one accepted now applies no earlier than one an earlier leader
+// stamped, here a minute ahead.
+#[test]
+fn a_new_leader_stamps_no_command_before_one_still_pending() {
+    use common::function::{Cmd, commands, enable};
+
+    let set = Set::new(3, false);
+    let replicas = start_set(&set);
+    let l = &replicas[leader(&replicas)];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let now = tai_now();
+    let at = now + 60_000 * MS;
+    let term = l.raft.metrics().borrow().current_term;
+    for e in [enable(), commands(now, term, &[(Cmd::Set { to: 9 }, at)])] {
+        let write = l.raft.client_write(e.encode().unwrap());
+        runtime.block_on(write).unwrap();
+    }
+    let pending = |r: &Replica| r.commands.timeline().lock().unwrap().next_due(0);
+    let deadline = Instant::now() + STUCK;
+    while replicas.iter().any(|r| pending(r) != Some(at)) {
+        assert!(Instant::now() < deadline, "the command is not pending");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    leading(&replicas, || {
+        committing(&mut fences, &mut tick);
+        let api = replicas[leader(&replicas)].api.unwrap();
+        let body = r#"{"args": {"to": 3}}"#;
+        // Answered once admitted, not once it applied.
+        let key = Some("n1\r\nprefer: respond-async");
+        let (status, record) = settled(
+            || keyed(api, "POST", "/api/v1/commands/set", body, key),
+            || committing(&mut fences, &mut tick),
+        );
+        assert_eq!(status, 202, "{record}");
+        let stamped = record["activation"]["activation_time"].as_str().unwrap();
+        assert_eq!(mfdk_api::activation::parse_time(stamped), Some(at));
     });
     for r in replicas {
         r.stop();

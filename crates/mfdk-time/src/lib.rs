@@ -213,7 +213,7 @@ pub const MIN_HOLD_NS: u64 = 2_250_000;
 
 /// The contact window w a set starts with, in ns, where the tick is long
 /// enough for it.
-pub const WINDOW_NS: u64 = 8_000_000;
+pub const WINDOW_NS: u64 = 6_000_000;
 
 /// The longest contact window w of a domain at tick period `tau`, in ns:
 /// what [`MIN_HOLD_NS`] leaves of a tick of a discrete domain, video and

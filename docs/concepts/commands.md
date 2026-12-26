@@ -98,7 +98,8 @@ E  most advanced processed end of the counted engines, the leader included,
    those engines less M, but at most one lead cap past that processed end
 P  = max(E + lead, on the grid, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
-     or the requested instant, on the grid, when it is not earlier
+     or the requested instant, on the grid, when it is not earlier;
+     an immediate command's no earlier than the immediate one before it
 ```
 
 - M is the margin in force. A tick that is due now ends M ago, so E does
@@ -119,7 +120,7 @@ A  = P + build time of the slowest engine, on the grid
 
   | Request | Outcome |
   | --- | --- |
-  | immediate | the earliest instant |
+  | immediate | the earliest instant, but no earlier than the immediate command before it |
   | an instant at or after the earliest | that instant, on the grid |
   | an instant before the earliest, `late: earliest` | the earliest, with `late_by`, how late it is |
   | an instant before the earliest, `late: reject` | refused `too_soon`, naming the earliest |
@@ -130,11 +131,21 @@ A  = P + build time of the slowest engine, on the grid
 - E and the lead are in ns, and only P is moved to the grid, so an
   immediate command waits for the grid once. The lead rises at once when
   the 0.01 % quantile of the slack replicas report falls below 2 ms, and
-  falls by up to one tick a minute after ten minutes with room. It is
+  falls by up to one tick a minute after ten minutes with room. Two
+  seconds after the worst stall in ten minutes the lead goes back to what
+  the other stalls need; slack short of the least lead that is reported
+  within 1 s counts as one stall. The lead is
   capped at the larger of 50 ms and one tick over its minimum. While
   capped, commands take 64 ms more, and the replica whose slack holds the
   lead there is named. A new term clears the slack history and keeps the
-  lead.
+  lead, but takes back a rise that one stall made less than 2 s before.
+- The immediate commands of the function apply in the order the leader
+  accepted them, across leaders too: where the lead or the build time
+  fell since the one before, the next one applies with it and after it.
+  A late one that a [decision](commit-and-withhold.md#decisions) moves
+  applies after those accepted before the decision and before those
+  accepted after it. A command for an instant applies at that instant, or
+  at the earliest, whatever was accepted before it.
 
 Stamped envelopes go into one entry (`entry::Batch`). The entry closes
 before the next envelope would take it past 128 KiB, which keeps every

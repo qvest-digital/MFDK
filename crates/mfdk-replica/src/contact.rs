@@ -26,18 +26,22 @@ use crate::withhold::{Branch, Unit};
 use crate::{Member, NodeId};
 
 /// The report period p, in ns.
-pub const PERIOD: u64 = 2_000_000;
+pub const PERIOD: u64 = 1_000_000;
 
 /// The least w any voter's measurements require
 /// ([`Contact::required_w`]), in ns: two periods and 2 ms.
 pub const LEAST_WINDOW: u64 = 2 * PERIOD + 2_000_000;
+
+/// How much of the margin a voter is waited for before it is held silent,
+/// in ns: a voter held silent in error withholds the ticks due meanwhile.
+const PATIENCE: u64 = 2_000_000;
 
 /// How long a peer's record of an NMOS port counts after it arrived, ns.
 /// A restart shorter than this is no engine lost to a monitor.
 pub const PORT_HELD: u64 = 2_000_000_000;
 
 /// Reports whose send time stays known for echoes: 2 s of periods.
-const SENT: usize = 1024;
+const SENT: usize = 2048;
 
 /// Entries known at once without allocating: the pending set and one
 /// report's listing.
@@ -53,8 +57,8 @@ const TAILS: usize = 8;
 
 /// Tick statuses held without allocating. A status stays until its
 /// `until`, `D + w + 2g` past its tick's `due + K`, so an output keeps
-/// `(D + w + 2g) / tau + 1` at most: 31 at the design's values (D 10 ms,
-/// w 8 ms, g 6 ms) and 1 ms ticks, so 256 hold eight such outputs. More
+/// `(D + w + 2g) / tau + 1` at most: 29 at the design's values (D 10 ms,
+/// w 6 ms, g 6 ms) and 1 ms ticks, so 256 hold eight such outputs. More
 /// allocate; none is dropped before its `until`.
 const TICKS: usize = 256;
 
@@ -66,7 +70,7 @@ const BUCKET: u64 = 50_000;
 const ARRIVAL_BUCKET: u64 = 1_000_000;
 
 /// The clock exchanges kept per peer for its offset estimate.
-const EXCHANGES: usize = 64;
+const EXCHANGES: usize = 128;
 
 /// The rank orders held at once: the first naming of each key a snapshot
 /// keeps, and as many reorderings after them.
@@ -150,9 +154,12 @@ impl Timing {
         }
     }
 
-    /// A voter not heard for this long is held silent.
+    /// A voter not heard for this long is held silent: w + D, and up to
+    /// 2 ms of M more. A voter lost just before the fence point of a tick
+    /// under this timing is so still held silent by the tick's bound,
+    /// `M + D` past its end.
     pub fn silence(&self) -> u64 {
-        self.w + self.d
+        self.w + self.d + self.m.min(PATIENCE)
     }
 }
 
@@ -1852,7 +1859,7 @@ impl Contact {
     }
 
     /// The offset of `peer`'s clock against this voter's, from the
-    /// exchange of lowest round trip among its last 64, and that
+    /// exchange of lowest round trip among its last 128, and that
     /// exchange's one-way delay, half its round trip.
     pub fn clock_offset(&self, peer: NodeId) -> Option<(i64, u64)> {
         let p = self.peer(peer)?;
@@ -4106,8 +4113,9 @@ impl Contact {
     }
 
     /// How far what the newest report of an engine not held silent shows
-    /// processed can trail the tick at `t`: it was sent within w + D of now,
-    /// on a clock within 2g, and at its send every tick past its hold end,
+    /// processed can trail the tick at `t`: it was sent within
+    /// [`Timing::silence`] of now, on a clock within 2g, and at its send
+    /// every tick past its hold end,
     /// w + D after the instant this voter decides a tick at the earliest,
     /// was processed.
     fn trail(&self, t: u64) -> u64 {

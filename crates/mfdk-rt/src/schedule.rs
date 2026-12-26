@@ -488,7 +488,7 @@ mod tests {
         assert_eq!((single.write, single.earliest), (12 * ms, 10 * ms));
     }
 
-    // A reference reader at 50p (w 8 ms, g 6 ms, jitter 0.2 ms, one tick
+    // A reference reader at 50p (w 6 ms, g 6 ms, jitter 0.2 ms, one tick
     // of catch-up) on libmxl's 200 ms, 9 grains readable, leaves 47.8 ms
     // to write ahead, 57.8 ms with a 1 ms guard. At 25p the 160 ms it
     // reads leaves nothing.
@@ -496,21 +496,30 @@ mod tests {
     fn the_ring_bound_is_what_a_reference_readers_fit_leaves() {
         let us = MS / 1000;
         let fifty = schedule(rate(50, 1), 1, 1, Profile::Singleton);
-        let bound = |g| ring_bound(180 * MS, fifty.reader(8 * MS, g, 200 * us));
+        let bound = |g| ring_bound(180 * MS, fifty.reader(mfdk_time::WINDOW_NS, g, 200 * us));
         assert_eq!(bound(6 * MS), 47_800 * us);
         assert_eq!(bound(MS), 57_800 * us);
         let slow = schedule(rate(25, 1), 1, 1, Profile::Singleton);
-        let at25 = ring_bound(160 * MS, slow.reader(8 * MS, 6 * MS, 200 * us));
+        let at25 = ring_bound(
+            160 * MS,
+            slow.reader(mfdk_time::WINDOW_NS, 6 * MS, 200 * us),
+        );
         assert_eq!(at25, 0);
-        // A tick at 120 a second leaves no w of 8 ms.
-        let fast = schedule(rate(120, 1), 1, 1, Profile::Singleton);
+        // A tick at 144 a second leaves no w of 6 ms.
+        let fast = schedule(rate(144, 1), 1, 1, Profile::Singleton);
         let longest = mfdk_time::longest_window(fast.tick_ns, false);
-        assert_eq!(fast.reader(8 * MS, 6 * MS, 200 * us).w, longest);
-        assert!(longest < 8 * MS);
+        assert_eq!(
+            fast.reader(mfdk_time::WINDOW_NS, 6 * MS, 200 * us).w,
+            longest
+        );
+        assert!(longest < mfdk_time::WINDOW_NS);
         // Audio at 1 ms blocks holds its 10 ms although its tick is
         // shorter than w: 105.8 ms of 200 readable.
         let audio = schedule(rate(48000, 1), 48, 1, Profile::Singleton);
-        let at48k = ring_bound(200 * MS, audio.reader(8 * MS, 6 * MS, 200 * us));
+        let at48k = ring_bound(
+            200 * MS,
+            audio.reader(mfdk_time::WINDOW_NS, 6 * MS, 200 * us),
+        );
         assert_eq!(at48k, 105_800 * us);
     }
 

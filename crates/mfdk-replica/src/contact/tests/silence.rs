@@ -83,7 +83,7 @@ fn what_was_told_of_a_dropped_voter_counts_for_the_others_only_later() {
         let c = &mut n.cs[2];
         let x = c.peer(1).unwrap();
         let (heard, silent) = (x.heard_through, x.silent_at);
-        assert!(heard == E + 8 * MS && silent == E + 58 * MS);
+        assert!(heard == E + 9 * MS && silent == E + 59 * MS);
         readded(c, now, after);
         let x = c.peer(1).unwrap();
         let floor = c.told_floor().unwrap();
@@ -502,7 +502,7 @@ fn an_echo_after_a_commit_on_a_silence_is_void() {
                 late = (to == 2).then(|| r.clone()).or(late.take());
             });
         }
-        14 => {
+        13 => {
             assert!(commits(&n.done[1]), "{:?}", n.done);
             n.cs[1].timings.push(((t, 9), w(40)));
             assert!(!n.cs[1].silent(1, t));
@@ -510,7 +510,7 @@ fn an_echo_after_a_commit_on_a_silence_is_void() {
         }
         _ => {}
     };
-    let cut = |a: usize, b: usize, ms| a == 0 && (b == 2 && ms >= -20 || ms >= -4);
+    let cut = |a: usize, b: usize, ms| a == 0 && (b == 2 && ms >= -21 || ms >= -5);
     n.run(&mut run, cut, |i| if i == 0 { 16 } else { 0 });
     let echo = n.cs[0].peer(2).unwrap().last.as_ref().unwrap().echo;
     assert_eq!(echo.unwrap().silent_at, Some(E + 13 * MS));
@@ -574,7 +574,7 @@ fn an_echo_of_the_same_number_of_an_earlier_process_passes_no_fence() {
         let mut n = Net::new(3, C3, 0);
         n.cs[2].own.role = role;
         let t0 = START + 200 * MS;
-        for t in (START..t0).step_by(PERIOD as usize) {
+        for t in (START..t0).step_by(2 * MS as usize) {
             n.round(t, |_, _| false);
         }
         n.off[0] = 900 * MS as i64;

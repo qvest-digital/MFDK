@@ -236,7 +236,7 @@ fn replay(d: &mut Describe, profile: Profile, rate: Rate, compute_us: u32) {
 
 const LOCKSTEP: Profile = Profile::per_booking(Mode::Lockstep);
 
-// At 60000/1001 half a tick is 8341.7 us, below the 8.68 ms hold there.
+// At 60000/1001 half a tick is 8341.7 us, below the 10 ms hold there.
 component!(ReplayWithin, St, |d: &mut Describe| replay(
     d,
     Profile::lockstep().witness(),
@@ -274,7 +274,7 @@ component!(ReplayAtRates, St, |d: &mut Describe| replay(
     Rate::param(Config::RATE),
     8_342
 ));
-// Above half a tick at 60000/1001, within the 8.68 ms hold there.
+// Above half a tick at 60000/1001, within the 10 ms hold there.
 component!(ReplaySingleton, St, |d: &mut Describe| replay(
     d,
     Profile::singleton(),
@@ -364,7 +364,7 @@ fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
 /// An `unbounded` lockstep 48 kHz component without outputs in blocks of
 /// 768 samples, a tick of 16 ms computing 4 ms, with `signal` bytes of
 /// signal state. The lane gates a domain without outputs as video, so
-/// the donor's copy has `tau - C - w`, 4 ms, of slack: 8_000_000 bytes.
+/// the donor's copy has `tau - C - w`, 6 ms, of slack: 12_000_000 bytes.
 fn no_outputs(d: &mut Describe, signal: u64) {
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(signal)
@@ -377,10 +377,10 @@ fn no_outputs(d: &mut Describe, signal: u64) {
 }
 
 component!(NoOutputsCopyWithin, St, |d: &mut Describe| no_outputs(
-    d, 8_000_000
+    d, 12_000_000
 ));
 component!(NoOutputsCopyOver, St, |d: &mut Describe| no_outputs(
-    d, 8_000_001
+    d, 12_000_001
 ));
 
 // A hard-rt 48 kHz domain without outputs at depth 1 in blocks of 48
@@ -394,7 +394,7 @@ component!(Meter, St, |d: &mut Describe| {
 });
 
 // A domain without outputs holds no grain in place, so it runs at depth 1
-// on a tick shorter than a discrete domain's 16 ms. Only a donor's copy
+// on a tick shorter than a discrete domain's 12 ms. Only a donor's copy
 // of its signal state takes the discrete slack.
 #[test]
 fn a_domain_without_outputs_runs_at_depth_1_on_a_short_tick() {
@@ -426,8 +426,8 @@ component!(SingletonAboveTheCeiling, St, |d: &mut Describe| short_tick(
 ));
 /// An `unbounded` 48 kHz lockstep component in blocks of 512 to 1024
 /// samples computing 9 ms at 1024, with `signal` bytes of signal state.
-/// The donor's copy has 5.5 ms of slack at 512 and 4.33 ms at 1024, but
-/// 2_406_250 ns at 864, an 18 ms tick: 4_812_500 bytes at 2 GB/s.
+/// The donor's copy has 5.5 ms of slack at 512 and 6.33 ms at 1024, but
+/// 3_250_000 ns at 768, a 16 ms tick: 6_500_000 bytes at 2 GB/s.
 fn long_tick(d: &mut Describe, signal: u64) {
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(signal)
@@ -444,9 +444,9 @@ fn long_tick(d: &mut Describe, signal: u64) {
         .geometry(Geometry::audio(Expr::lit(2)));
 }
 component!(LongCopyWithin, St, |d: &mut Describe| long_tick(
-    d, 4_812_500
+    d, 6_500_000
 ));
-component!(LongCopyOver, St, |d: &mut Describe| long_tick(d, 4_812_501));
+component!(LongCopyOver, St, |d: &mut Describe| long_tick(d, 6_500_001));
 component!(UnboundedUndeclared, St, |d: &mut Describe| {
     base(d);
     d.state_class(StateClass::Unbounded);
@@ -479,13 +479,13 @@ fn the_largest_signal_state_fits_the_donors_copy() {
     descriptor::descriptor::<LongCopyWithin>().unwrap();
     let e = descriptor::descriptor::<LongCopyOver>().unwrap_err();
     assert_eq!(e.at, at);
-    assert!(e.reason.contains("block 864"), "{e}");
+    assert!(e.reason.contains("block 768"), "{e}");
     // The lane gates a domain without outputs as video: a donor's copy
     // there has the video slack, not the audio slack of 6 ms.
     descriptor::descriptor::<NoOutputsCopyWithin>().unwrap();
     let e = descriptor::descriptor::<NoOutputsCopyOver>().unwrap_err();
     assert_eq!(e.at, at);
-    assert!(e.reason.contains("slack of 4000000 ns"), "{e}");
+    assert!(e.reason.contains("slack of 6000000 ns"), "{e}");
     for e in [
         descriptor::descriptor::<UnboundedUndeclared>(),
         descriptor::descriptor::<StatelessDeclared>(),
@@ -723,7 +723,7 @@ component!(FastStaged, St, |d: &mut Describe| fast(d, 2));
 fn a_grain_held_in_place_needs_a_tick_of_two_contact_windows() {
     let e = descriptor::descriptor::<FastInPlace>().unwrap_err();
     assert_eq!(e.at, "/components/0/domains/tick/depth");
-    assert!(e.reason.contains("16 ms"), "{e}");
+    assert!(e.reason.contains("12 ms"), "{e}");
     descriptor::descriptor::<FastStaged>().unwrap();
 }
 

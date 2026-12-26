@@ -25,7 +25,7 @@ flowchart LR
 
 Each report and its echo give four timestamps: the report's send time,
 its arrival, the echo's send time and the echo's arrival. A voter keeps
-the last 64 such exchanges per peer and takes the offset from the one of
+the last 128 such exchanges per peer and takes the offset from the one of
 lowest round trip. A peer counts as within g when that offset plus its
 one-way delay, half the round trip, is at most g. What is compared is
 the TAI clock itself, so a node whose kernel holds another TAI offset
@@ -102,7 +102,7 @@ singleton resumes at the newest due tick ([scheduler](scheduler.md)).
 The leader, an engine or a witness, judges every voter's clock, its own
 and the witness's included, and enters what it finds as a `ClockVerdict`
 (`observe::ClockJudge`). It measures each against its own clock by the
-exchanges above; a voter it holds silent, or with fewer than 64
+exchanges above; a voter it holds silent, or with fewer than 128
 exchanges since a clock step on either side, is not measured.
 
 ```mermaid

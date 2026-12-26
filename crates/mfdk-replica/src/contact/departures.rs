@@ -780,16 +780,17 @@ fn an_engine_departs_once_the_other_processed_a_tick_with_a_decision() {
 // unresolved: 1 still waits for 2's next tick. The leader, 3, has the
 // decision from its log, in a snapshot it installs or restarts on, before
 // it knows its peers or after, or commits it only after 2. The leader hears
-// 2 again as its log returns, or before.
+// 2 again as its log returns, or before. 2 processes a tick 3 ms after its
+// start: the report it sends then lets 1 go.
 #[test]
 fn an_engine_departs_once_the_other_caught_up_and_processed_a_tick() {
     for (how, heard, learns, granted) in [
-        ("log", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
-        ("heard", 90 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
-        ("snapshot", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
-        ("restart", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
-        ("no peers", 120 * MS, 90 * MS, (124 * MS, Some(121 * MS))),
-        ("late", 120 * MS, 140 * MS, (144 * MS, Some(141 * MS))),
+        ("log", 120 * MS, 90 * MS, (123 * MS, Some(121 * MS))),
+        ("heard", 90 * MS, 90 * MS, (123 * MS, Some(121 * MS))),
+        ("snapshot", 120 * MS, 90 * MS, (123 * MS, Some(121 * MS))),
+        ("restart", 120 * MS, 90 * MS, (123 * MS, Some(121 * MS))),
+        ("no peers", 120 * MS, 90 * MS, (123 * MS, Some(121 * MS))),
+        ("late", 120 * MS, 140 * MS, (143 * MS, Some(141 * MS))),
     ] {
         let mut cs = mesh(Some(3));
         built(&mut cs[..2]);

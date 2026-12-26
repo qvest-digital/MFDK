@@ -952,7 +952,7 @@ mod tests {
     }
 
     // Two engines are left, and every tick waits for the other's status,
-    // which takes a report. Reports go every 2 ms and ticks end every
+    // which takes a report. Reports arrive every 2 ms and ticks end every
     // 1 ms: held only in turn, the ticks would queue up until they are late.
     #[test]
     fn ticks_shorter_than_a_report_period_commit_through_in_time() {
@@ -2712,7 +2712,7 @@ mod tests {
     /// Three engines at `rate` whose content is a state that folds what
     /// each tick read, or with `stateless` what the tick read alone. In
     /// tick 1 engine 1 read a fill. 1 s and 10 ticks, one report round
-    /// every 2 ms. One unit a second is hashed whole, or `all` of them.
+    /// every period. One unit a second is hashed whole, or `all` of them.
     /// Per tick, who committed what.
     fn folded(
         bad: Bad,

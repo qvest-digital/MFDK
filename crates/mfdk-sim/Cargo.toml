@@ -12,3 +12,6 @@ heapless = "0.7"
 mfdk-replica = { path = "../mfdk-replica" }
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }
 openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
+
+[dev-dependencies]
+mfdk-describe = { path = "../mfdk-describe" }

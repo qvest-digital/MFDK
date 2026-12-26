@@ -327,8 +327,8 @@ withheld. The [fence](../concepts/contact.md#the-fence) guards that
 decision.
 
 For example, take a stateless video domain at 25/1, block 1 and
-depth 2. At 40 ms per tick, the 8 ms fence leaves 32 ms. A
-`computeUs` of 32001 fails. With 32000 the compute and fence fit.
+depth 2. At 40 ms per tick, the 6 ms fence leaves 34 ms. A
+`computeUs` of 34001 fails. With 34000 the compute and fence fit.
 
 `Admission::check` takes one domain at one rate and one block, in
 integers. The descriptor runs it at the literal rate or at each value
@@ -342,7 +342,7 @@ it scaled linearly. The checks use these durations:
 - [Tick timing](../concepts/scheduler.md#a-ticks-instants): tau is the
   tick period, C the scaled compute time, J the wake jitter, K the
   delay to earliest commit and D the hold after that.
-- [Contact](../concepts/contact.md#the-fence): w is the 8 ms contact
+- [Contact](../concepts/contact.md#the-fence): w is the 6 ms contact
   window, also where a set of a shorter tick starts below it.
 - The domain table below gives the latency bound b and fence time f.
 
@@ -386,8 +386,8 @@ At fixed C the middle interval is flat. At depth one, b is fixed
 and C scales with block size, so slack can fall as blocks grow.
 For audio at that depth, `Admission::copy_blocks` also checks the
 last block at or below b + w and the next block if in range. At 50/1 with
-half a tick of compute the slack is 2 ms, a copy of 4 MB; at 25/1 with
-1 ms of compute 31 ms, 62 MB; at 48 kHz with 1 ms blocks and half a
+half a tick of compute the slack is 4 ms, a copy of 8 MB; at 25/1 with
+1 ms of compute 33 ms, 66 MB; at 48 kHz with 1 ms blocks and half a
 tick of compute 0.5 ms, 1 MB. 2 GB/s is the rate of a `memcpy`; a list
 of a type deriving `Snapshot` copies slower, which the check does not
 see ([Declarations](declarations.md#field-types)).
@@ -405,7 +405,7 @@ Above depth 1 a discrete domain's commit of tick k blocks until the
 tick is committed or withheld, at the latest at the withhold instant
 [due(k)](../concepts/contact.md#the-fence) + K + D + w. Tick k + 1 is
 fenced by `due(k + 1) + K + D`, so it computes within tau - w at every
-depth above 1: at 25/1 a discrete domain is allowed 32 ms of compute at
+depth above 1: at 25/1 a discrete domain is allowed 34 ms of compute at
 depth 2. The time f from the end of the
 compute to the fence is taken at its bound w. An audio commit returns
 once the block is in the ring, so audio keeps K + D and f = 0. J, the
@@ -590,10 +590,10 @@ cargo test -p mfdk-example-gain --locked mfdk_descriptor_is_current -- --show-ou
 ```
 
 ```text
-press-to-commit of domain audio at 48000/1, block 48, singleton: 40.3 ms after a first-arrival upstream (margin 35.2 ms), 60.3 ms after an ordered one (margin 55.2 ms)
-press-to-commit of domain audio at 48000/1, block 48, replicated: 60.3 ms after a first-arrival upstream (margin 35.2 ms), 80.3 ms after an ordered one (margin 55.2 ms)
-press-to-commit of domain audio at 48000/1, block 960, singleton: 61.2 ms after a first-arrival upstream (margin 35.2 ms), 81.2 ms after an ordered one (margin 55.2 ms)
-press-to-commit of domain audio at 48000/1, block 960, replicated: 81.2 ms after a first-arrival upstream (margin 35.2 ms), 101.2 ms after an ordered one (margin 55.2 ms)
+press-to-commit of domain audio at 48000/1, block 48, singleton: 38.3 ms after a first-arrival upstream (margin 33.2 ms), 58.3 ms after an ordered one (margin 53.2 ms)
+press-to-commit of domain audio at 48000/1, block 48, replicated: 56.3 ms after a first-arrival upstream (margin 33.2 ms), 76.3 ms after an ordered one (margin 53.2 ms)
+press-to-commit of domain audio at 48000/1, block 960, singleton: 59.2 ms after a first-arrival upstream (margin 33.2 ms), 79.2 ms after an ordered one (margin 53.2 ms)
+press-to-commit of domain audio at 48000/1, block 960, replicated: 77.2 ms after a first-arrival upstream (margin 33.2 ms), 97.2 ms after an ordered one (margin 53.2 ms)
 ```
 
 There is a line for every rate, for the smallest and the largest block,
