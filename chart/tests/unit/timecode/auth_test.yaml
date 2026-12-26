@@ -111,3 +111,30 @@ tests:
     set: {auth: {mode: "on"}}
     asserts:
       - failedTemplate: {errorPattern: "auth"}
+  # A singleton reads the same Secrets as a set and holds to the same
+  # refusals.
+  - it: renders a singleton's Secrets
+    set:
+      redundancy: {enabled: false}
+      auth: {mode: oidc, token: true}
+      oidc: {issuer: "https://issuer.test", clientId: fn, clientSecret: s3, trustBundle: PEM}
+      ingress: {httproute: {enabled: true}, clusterDomain: example.test}
+    asserts:
+      - exists: {path: data.token}
+        documentSelector: {path: metadata.name, value: r-tcgen-api}
+      - exists: {path: data.k1}
+        documentSelector: {path: metadata.name, value: r-tcgen-session-key}
+      - equal: {path: data, value: {client-secret: czM=, trust.pem: UEVN}}
+        documentSelector: {path: metadata.name, value: r-tcgen-auth}
+  - it: renders a singleton's instance token for the token mode
+    set: {redundancy: {enabled: false}, auth: {mode: token}}
+    documentSelector: {path: metadata.name, value: r-tcgen-api}
+    asserts:
+      - exists: {path: data.token}
+  - it: refuses a singleton with sign-in off behind a route
+    set:
+      redundancy: {enabled: false}
+      auth: {mode: "off"}
+      ingress: {httproute: {enabled: true}, clusterDomain: example.test}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: auth.mode off with an HTTPRoute admits everybody as the admin"}
