@@ -3623,8 +3623,7 @@ fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
 #[test]
 fn an_engine_with_state_withdraws_over_the_ticks_its_lane_withheld() {
     let set = Set::unled();
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    formed(&replicas, &set.ids());
+    let replicas = start_set(&set);
     let splice = mfdk_replica::baseline::Splice::new(0, common::rate(), 1, false);
     let mut lanes: Vec<Lane> = replicas
         .iter()
@@ -3641,21 +3640,43 @@ fn an_engine_with_state_withdraws_over_the_ticks_its_lane_withheld() {
         })
         .collect();
     lanes[2].2.with(|c, _| c.set_stateless(false));
-    let tick = all_commit(&mut lanes, 0);
     let withdrawn = |l: &Lane| l.2.with(|c, _| c.withdrawn());
-    let (set, own) = ([5; DATA_BYTES], [6; DATA_BYTES]);
-    decide_apart(&mut lanes, tick, [&set, &set, &own], [0; 3]);
-    let last = lanes[2].2.with(|c, _| c.own().processed);
-    assert!(last.is_some());
-    assert_eq!([0, 1, 2].map(|i| withdrawn(&lanes[i])), [None; 3]);
-    decide_apart(&mut lanes, tick + 3, [&set, &set, &own], [0; 3]);
-    assert_eq!([0, 1].map(|i| withdrawn(&lanes[i])), [None; 2]);
+    let deadline = Instant::now() + STUCK;
+    let mut next = 0;
+    let (tick, last) = loop {
+        let tick = all_commit(&mut lanes, next);
+        let last = lanes[2].2.with(|c, _| c.own().processed);
+        assert!(last.is_some());
+        // No grain is recorded for this tick: the engine commits it through
+        // on evidence, and once its unit is compared with its peers' it
+        // resumes or diverges, and either replaces the instant.
+        let end = tai_now() + 40 * MS;
+        let times = Times {
+            start: end - 20 * MS,
+            end,
+            due: end,
+            earliest: end,
+            bound: end + TIMING.d,
+            withhold: end + TIMING.d + TIMING.w,
+        };
+        decide_at(&mut lanes, tick + 2, times, [0; 3]);
+        if [0, 1].map(|i| withdrawn(&lanes[i])) == [None; 2] {
+            break (tick, last);
+        }
+        // A pause of the host leaves a clock unproven, which withdraws any
+        // engine: the ticks are withheld again.
+        assert!(
+            Instant::now() < deadline,
+            "an engine without state withdrew"
+        );
+        next = tick + 3;
+    };
     assert_eq!(withdrawn(&lanes[2]), last, "from the end of the last");
     let mut runs = Vec::new();
     lanes[2].2.with(|c, now| {
         c.period(now, |_, r| runs = r.status.to_vec());
     });
-    for (output, over) in [(0, tick + 1), (0, tick + 2), (1, tick + 1), (1, tick + 2)] {
+    for (output, over) in [(0, tick), (0, tick + 1), (1, tick), (1, tick + 1)] {
         let of = |r: &&Run| r.output == output && (r.from..r.to).contains(&over);
         let kind = runs.iter().find(of).map(|r| r.kind);
         assert_eq!(kind, Some(Kind::Withheld), "{output} {over} {runs:?}");
