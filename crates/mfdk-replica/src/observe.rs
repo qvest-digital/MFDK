@@ -838,6 +838,16 @@ impl Observed {
         raised
     }
 
+    /// The parameters in force at `t` of each port one was activated on, by
+    /// command name.
+    pub fn ports_at(&self, t: u64) -> BTreeMap<String, String> {
+        let at = |(name, c): (&String, &Connection)| {
+            let (_, (params, _)) = c.active_at(t)?;
+            Some((name.clone(), params.clone()))
+        };
+        self.connections.iter().filter_map(at).collect()
+    }
+
     /// What [`Observed::activate`] writes, to undo it by.
     pub(crate) fn activations(&self) -> Activations {
         let active = |(name, c): (&String, &Connection)| (name.clone(), c.active.clone());

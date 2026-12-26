@@ -678,9 +678,14 @@ impl<R: Route> Served<R> {
 
     /// The view of the state `bytes` with each input's liveness `live`:
     /// every state field but those skipped from the view; an input is
-    /// lost from its `InputLiveness` going down to its going up. Nothing
-    /// disables an output.
-    fn view_of(&self, bytes: &[u8], live: &BTreeMap<u16, bool>) -> Result<Value, Problem> {
+    /// lost from its `InputLiveness` going down to its going up, and an
+    /// output is enabled unless its parameters in `ports` close it.
+    fn view_of(
+        &self,
+        bytes: &[u8],
+        live: &BTreeMap<u16, bool>,
+        ports: &BTreeMap<String, String>,
+    ) -> Result<Value, Problem> {
         let mut state = Value::Null;
         if !bytes.is_empty() {
             state = codec::decode(&self.state, bytes).map_err(|e| not_applied(&e.to_string()))?;
@@ -696,11 +701,11 @@ impl<R: Route> Served<R> {
                 let liveness = if lost { "lost" } else { "live" };
                 (port.clone(), json!({"liveness": liveness, "fill": fill}))
             });
-        let outputs = self
-            .fixed
-            .outputs
-            .iter()
-            .map(|port| (port.clone(), json!({"enabled": true})));
+        let outputs = self.fixed.outputs.iter().map(|port| {
+            let params = ports.get(&crate::routes::command("sender", port));
+            let on = params.is_none_or(|p| crate::routes::open(p));
+            (port.clone(), json!({"enabled": on}))
+        });
         Ok(json!({
             "state": state,
             "config": self.fixed.config,
@@ -742,7 +747,9 @@ impl<R: Route> Served<R> {
             let fresh = fresh.then(|| {
                 let (through, product) = c.product();
                 let (live, now) = live_at(&c.observed().live, through);
-                (product.to_vec(), now, c.changed().max(live).max(named))
+                let ports = c.observed().ports_at(through);
+                let at = c.changed().max(live).max(named);
+                (product.to_vec(), now, ports, at)
             });
             (c.take_changes(), resets, fresh, as_of, read)
         };
@@ -752,8 +759,8 @@ impl<R: Route> Served<R> {
             let hash = xxhash_rust::xxh3::xxh3_64(&canonical);
             Ok::<_, Problem>(Cursor { epoch, at, hash })
         };
-        if let Some((state, live, at)) = fresh {
-            let view = self.view_of(&state, &live)?;
+        if let Some((state, live, ports, at)) = fresh {
+            let view = self.view_of(&state, &live, &ports)?;
             let ring = Ring::new(cursor(at, &view)?, view);
             *held = Some(Held {
                 epoch,
@@ -772,13 +779,13 @@ impl<R: Route> Served<R> {
         let mut stepped = false;
         while let Some(first) = changes.next() {
             let at = first.at.max(head);
-            let (mut live, mut entries) = (first.live, first.applied);
+            let (mut live, mut ports, mut entries) = (first.live, first.ports, first.applied);
             h.state = first.state;
             while let Some(c) = changes.next_if(|c| c.at.max(head) == at) {
-                (h.state, live) = (c.state, c.live);
+                (h.state, live, ports) = (c.state, c.live, c.ports);
                 entries.extend(c.applied);
             }
-            let view = self.view_of(&h.state, &live)?;
+            let view = self.view_of(&h.state, &live, &ports)?;
             let cursor = cursor(at, &view)?;
             if cursor != h.ring.head().0 {
                 h.ring.push(cursor, view, entries);
@@ -2005,6 +2012,87 @@ mod tests {
         assert_eq!(admission.enabled, [("cut".to_owned(), true)].into());
         let pending: Vec<_> = admission.pending.iter().map(|p| &*p.name).collect();
         assert_eq!(pending, ["cut"]);
+    }
+
+    // An activation that disables a sender turns its output off in the view
+    // at its apply point, as a change a stream is sent, and a replica that
+    // takes the snapshot names the same view.
+    #[test]
+    fn a_disabled_sender_is_off_in_the_view() {
+        use mfdk_replica::state::State;
+        use mfdk_replica::timeline::Reduced;
+        use openraft::{CommittedLeaderId, LogId};
+        let name = format!("{IS05}sender.out");
+        let known = [(name.clone(), [1; 32])];
+        let served = |c| {
+            let route = Alone {
+                me: 1,
+                own: mpsc::channel(1).0,
+                applied: Arc::new(AtomicU64::new(0)),
+            };
+            let fixed = Fixed {
+                outputs: vec!["out".into(), "other".into()],
+                ..Fixed::default()
+            };
+            let types = serde_json::Map::new();
+            let state = json!({"u32": {}});
+            let decls = (Decls::new(), known.to_vec());
+            Served::new(route, Live::new(c), (&state, &types), decls, || 1, fixed).unwrap()
+        };
+        let new = || Commands::new(known.clone().into(), [0; 32], Decls::new());
+        let donor = served(new());
+        let enter = |index, body, through| {
+            let entry = Entry {
+                e_ns: S,
+                floor_ns: S,
+                body,
+            };
+            let at = LogId::new(CommittedLeaderId::new(1, 1), index);
+            let mut c = donor.commands.get();
+            c.apply(at, Some(&entry.encode().unwrap())).unwrap();
+            // The reducer marks these commands so: the activation alone moves the view.
+            c.advance(
+                through,
+                |_| false,
+                |due| Reduced {
+                    unchanged: (0..due.len()).collect(),
+                    ..Reduced::default()
+                },
+            );
+        };
+        let activate = |id, enable: bool, apply_at| {
+            let mut e = envelope(id, 1);
+            e.name = name.clone();
+            let flow = json!([{"mxl_flow_id": "f"}]);
+            let params = json!({"master_enable": enable, "transport_params": flow});
+            let activation = json!({"mode": "activate_immediate"});
+            let args = json!({"params": params, "activation": activation});
+            e.args = args.to_string().into_bytes();
+            let stamp = Stamp {
+                apply_at,
+                ..stamp()
+            };
+            Body::Commands(vec![(e, stamp)])
+        };
+        let outputs = |out| json!({"out": {"enabled": out}, "other": {"enabled": true}});
+        enter(1, Body::EnableCommands(known.to_vec()), 4 * S);
+        let (before, view, _) = donor.view().unwrap();
+        assert_eq!(view["io"]["outputs"], outputs(true));
+        enter(2, activate(1, false, 5 * S), 6 * S);
+        let (off, view, _) = donor.view().unwrap();
+        assert_eq!((off.at, &view["io"]["outputs"]), (5 * S, &outputs(false)));
+        let deltas = donor.since(&before).unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].cursor, off);
+        let mut joined = new();
+        joined
+            .install(&donor.commands.get().encode(), None)
+            .unwrap();
+        let (named, view, _) = served(joined).view().unwrap();
+        assert_eq!((named, &view["io"]["outputs"]), (off, &outputs(false)));
+        enter(3, activate(2, true, 7 * S), 8 * S);
+        let (on, view, _) = donor.view().unwrap();
+        assert_eq!((on.at, &view["io"]["outputs"]), (7 * S, &outputs(true)));
     }
 
     // A scheduled activation says how late its port was activated, on

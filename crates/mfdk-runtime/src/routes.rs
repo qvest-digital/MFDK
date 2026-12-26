@@ -30,6 +30,11 @@ pub fn flow(params: &Value) -> Option<String> {
     id.filter(|_| enabled(params)).map(str::to_owned)
 }
 
+/// Whether the parameters `params`, as the log holds them, open their port.
+pub fn open(params: &str) -> bool {
+    serde_json::from_str(params).map_or(true, |p| flow(&p).is_some())
+}
+
 /// The parameters the port of `command` runs by at `t`, with their apply
 /// point, once one was activated.
 fn active(observed: &Observed, command: &str, t: u64) -> Option<(u64, Value)> {
