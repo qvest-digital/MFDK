@@ -5,7 +5,7 @@
 use std::env;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mfdk_describe::describe::{Component, Ui};
 use mfdk_describe::reduce::EntryPoints;
@@ -246,6 +246,7 @@ impl<F: Component> Instance<'_, '_, F> {
         // before its schedule and member flows exist; slot 0 starting
         // the set enters it once it initialised the set.
         obs.health.start(0);
+        let (since, mut told) = (Instant::now(), VotersWait::default());
         let starting = loop {
             r.read_inputs(|| self.read_inputs());
             if let Some(t) = r.commands.get().observed().starting {
@@ -256,6 +257,9 @@ impl<F: Component> Instance<'_, '_, F> {
                 return Err(exit);
             }
             obs.health.beat(Beat::Supervisor);
+            if let Some((line, data)) = told.turn(since.elapsed(), || r.voters_heard(), obs) {
+                log(events::REPLICA_START_HELD, &line, data);
+            }
             let clock = ClockStatus::read(&math).ok();
             let rt = (threads.strict, threads.require_fifo);
             self.floor_sources(Some(&r), &[]);
@@ -267,6 +271,7 @@ impl<F: Component> Instance<'_, '_, F> {
                 return Err(Exit::clean());
             }
         };
+        obs.hold_start(None);
         Ok((r, starting))
     }
 
@@ -411,6 +416,48 @@ impl<F: Component> Instance<'_, '_, F> {
     }
 }
 
+/// What a start says while the log gives no timing: past 10 s `/status`
+/// holds the voters heard and the number needed, and a log line names them
+/// then and once a minute.
+struct VotersWait {
+    next: Duration,
+}
+
+impl Default for VotersWait {
+    fn default() -> VotersWait {
+        VotersWait {
+            next: VotersWait::FIRST,
+        }
+    }
+}
+
+impl VotersWait {
+    const FIRST: Duration = Duration::from_secs(10);
+
+    /// The line due `waited` into the wait, and its fields.
+    fn turn(
+        &mut self,
+        waited: Duration,
+        voters: impl FnOnce() -> (Vec<String>, usize),
+        obs: &obs::Obs,
+    ) -> Option<(String, Value)> {
+        if waited < VotersWait::FIRST {
+            return None;
+        }
+        let (heard, needed) = voters();
+        let line = format!(
+            "waiting for the set's log to give the timing: voters heard: {}; needed: {needed}",
+            heard.join(", ")
+        );
+        let data = json!({"reason": "voters_pending", "heard": heard, "needed": needed});
+        obs.hold_start(Some(obs::Hold::VotersPending { heard, needed }));
+        (waited >= self.next).then(|| {
+            self.next = waited + Duration::from_secs(60);
+            (line, data)
+        })
+    }
+}
+
 impl<F: Entry + EntryPoints> Instance<'_, '_, F> {
     /// Why an input's flow of `digest` and definition `def` does not build
     /// the lane, if it does not: the frame cap, `accept` and each
@@ -440,5 +487,38 @@ impl<F: Entry + EntryPoints> Instance<'_, '_, F> {
                 .filter(|out| follows(out, spec))
                 .find_map(unfit)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::Set;
+    use crate::obs::tests::obs;
+
+    // One engine of three, alone, says after 10 s which voters it hears and
+    // how many it needs, again a minute later, and in every `/status`
+    // between.
+    #[test]
+    fn a_start_short_of_a_majority_names_the_voters_it_hears() {
+        let set = Set::new(3, false);
+        let r = set.engine(0, [7; 32]).unwrap();
+        let o = obs("lockstep");
+        let mut wait = VotersWait::default();
+        let mut turn = |s| wait.turn(Duration::from_secs(s), || r.voters_heard(), &o);
+        let hold = || {
+            o.publish_status(false, None, 0, (false, false));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            serde_json::from_slice::<Value>(&page.body).unwrap()["startHold"].clone()
+        };
+        assert_eq!((turn(9), hold()), (None, Value::Null));
+        let held = json!({"reason": "voters_pending", "heard": ["0"], "needed": 2});
+        let (line, data) = turn(10).unwrap();
+        assert!(line.ends_with("voters heard: 0; needed: 2"), "{line}");
+        assert_eq!((data, hold()), (held.clone(), held.clone()));
+        o.hold_start(None);
+        assert_eq!((turn(69), hold()), (None, held));
+        assert!(turn(70).is_some());
+        r.stop();
     }
 }

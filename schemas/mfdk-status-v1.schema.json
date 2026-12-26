@@ -97,7 +97,9 @@
       "type": "object",
       "required": ["reason"],
       "properties": {
-        "reason": {"enum": ["inputs_pending", "lane_building", "opening"]},
+        "reason": {"enum": ["inputs_pending", "voters_pending", "lane_building", "opening"]},
+        "heard": {"type": "array", "items": {"type": "string"}},
+        "needed": {"type": "integer", "minimum": 1},
         "error": {"type": "string"},
         "inputs": {
           "type": "array",

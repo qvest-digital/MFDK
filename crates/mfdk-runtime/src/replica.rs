@@ -632,6 +632,15 @@ pub struct Replica {
 }
 
 impl Replica {
+    /// The slots of the voters it hears, its own included, and how many a
+    /// majority of the set needs.
+    pub(crate) fn voters_heard(&self) -> (Vec<String>, usize) {
+        let mut heard: Vec<String> = self.exchange.latest().into_keys().collect();
+        heard.push(self.slot.to_string());
+        heard.sort();
+        (heard, self.peers.len().div_ceil(2) + 1)
+    }
+
     /// Its current Raft term.
     pub fn term(&self) -> u64 {
         self.raft.metrics().borrow().current_term
@@ -1693,7 +1702,6 @@ fn command_keys(component: &Value) -> BTreeMap<String, Vec<String>> {
     commands.map(|(name, c)| (name.clone(), keys(c))).collect()
 }
 
-/// The 32 bytes of a `sha256:<hex>` digest.
 /// Opens the fault record at `fault` in the store directory `dir`, logs a
 /// fault an earlier run recorded there, which the reducer halts the
 /// restarted state on, and installs the handler.
@@ -1725,6 +1733,7 @@ pub(crate) fn fault_record(
     Ok((record, recorded))
 }
 
+/// The 32 bytes of a `sha256:<hex>` digest.
 pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
     let hex = s.strip_prefix("sha256:")?;
     let mut out = [0u8; 32];
