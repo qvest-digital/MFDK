@@ -18,6 +18,8 @@ output.
 
 MFDK has no release or published crates, images or charts. Its API,
 C ABI and file formats can change. CI tests amd64 and arm64.
+[Known limits](docs/concepts/limits.md) says which updates keep the output
+of a running set and which faults interrupt it.
 
 ## Where to start
 

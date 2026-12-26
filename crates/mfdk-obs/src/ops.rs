@@ -115,6 +115,16 @@ pub fn serve_any_origin(
     run(listener, Arc::new(respond), ANY_ORIGIN, upgrade)
 }
 
+/// A connection's place among the [`CONNECTIONS`], given back when its
+/// thread ends, by a panic of a route too.
+struct Held(Arc<AtomicUsize>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run(
     listener: TcpListener,
     routes: Arc<Respond>,
@@ -138,17 +148,15 @@ fn run(
                 open.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
-            let (held, routes, upgrade) = (open.clone(), routes.clone(), upgrade.clone());
-            let spawned = thread::Builder::new()
+            let held = Held(open.clone());
+            let (routes, upgrade) = (routes.clone(), upgrade.clone());
+            // One that fails to spawn drops the closure, and its place with it.
+            let _ = thread::Builder::new()
                 .name("ops-conn".into())
                 .spawn(move || {
+                    let _held = held;
                     let _ = answer(stream, &*routes, headers, upgrade.as_deref());
-                    held.fetch_sub(1, Ordering::AcqRel);
                 });
-            if spawned.is_err() {
-                // The closure, and with it the count, did not run.
-                open.fetch_sub(1, Ordering::AcqRel);
-            }
         }
     })?;
     Ok(addr)
@@ -395,6 +403,32 @@ mod tests {
         assert!(get(addr, &large).starts_with("HTTP/1.1 413"));
         let chunked = "PATCH / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
         assert!(get(addr, chunked).starts_with("HTTP/1.1 411 Length Required"));
+    }
+
+    // A route that panics as often as the port has places leaves it answering.
+    #[test]
+    fn a_route_that_panics_gives_its_place_back() {
+        let routes: Arc<Routes> = Arc::new(|path| {
+            assert_ne!(path, "/panics");
+            Some(Response::text(200, "x"))
+        });
+        let addr = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
+        for _ in 0..CONNECTIONS {
+            assert_eq!(get(addr, "GET /panics HTTP/1.1\r\n\r\n"), "");
+        }
+        // The last panicked thread may still be ending as its socket closes.
+        let deadline = Instant::now() + TIMEOUT;
+        let answers = || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let mut out = String::new();
+            s.write_all(b"GET / HTTP/1.1\r\n\r\n").is_ok()
+                && s.read_to_string(&mut out).is_ok()
+                && out.ends_with('x')
+        };
+        while !answers() {
+            assert!(Instant::now() < deadline, "no place is free");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     // A client that sends no request holds its connection only to the

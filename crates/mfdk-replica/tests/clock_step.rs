@@ -118,13 +118,13 @@ async fn a_clock_step_back_does_not_stall_the_contact_thread() {
     let dir = TempDir::new().unwrap();
     let (exchange, raft) = voter_on(stepping_back_tai, Role::Witness, &dir).await;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while exchange.load().periods < 10 {
+    while exchange.periods() < 10 {
         assert!(Instant::now() < deadline, "the thread runs");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     BACK.store(0, Ordering::Relaxed);
-    let (before, stepped) = (exchange.load().periods, Instant::now());
-    while exchange.load().periods < before + 10 {
+    let (before, stepped) = (exchange.periods(), Instant::now());
+    while exchange.periods() < before + 10 {
         assert!(stepped.elapsed() < Duration::from_millis(900), "stalled");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

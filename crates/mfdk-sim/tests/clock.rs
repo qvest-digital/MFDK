@@ -29,5 +29,7 @@ fn offsets_at_g_with_a_delay_on_top_verify_nobody() {
     assert!(o.conflicts.is_empty(), "{o:?}");
     assert_eq!(o.committed, 0, "{o:?}");
     case.offsets = vec![0, g / 2, -g / 2];
-    assert!(run(&case).committed > 0);
+    let o = run(&case);
+    assert!(o.conflicts.is_empty(), "{o:?}");
+    assert!(o.committed > 0, "{o:?}");
 }

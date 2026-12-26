@@ -330,8 +330,15 @@ impl Store {
             holds: 0,
             deferred: false,
         };
-        let whole = inner.load_log()?;
+        let mut whole = inner.load_log()?;
         inner.load_snapshot()?;
+        // No state for what the log lacks: the process ended while it emptied
+        // the store, or between a snapshot install's purge and its file. The
+        // voter may still be in its group, so it comes back as another one.
+        if inner.purged > inner.snapshot.as_ref().and_then(|(m, _)| m.last_log_id) {
+            inner.empty()?;
+            whole = 0;
+        }
         // The log since the last snapshot counts towards the next one
         // across a restart; its whole length stands in for its bytes.
         let last = inner.snapshot.as_ref().and_then(|(m, _)| m.last_log_id);
@@ -617,15 +624,7 @@ impl Store {
     /// voter exits next, and its next start draws a fresh incarnation, so
     /// it never answers as the voter that acked what the store held.
     pub fn empty(&self) -> Result<(), Error> {
-        let mut g = self.lock();
-        if g.record.is_some() {
-            g.update(|r| {
-                r.identity = None;
-                r.vote = None;
-                r.floor = None;
-            })?;
-        }
-        g.clear()
+        self.lock().empty()
     }
 
     /// Empties the store's Raft records for a restart empty: its group
@@ -858,8 +857,23 @@ impl Drop for PurgeHold {
 }
 
 impl Inner {
+    /// [`Store::empty`].
+    fn empty(&mut self) -> Result<(), Error> {
+        if self.record.is_some() {
+            self.update(|r| {
+                r.identity = None;
+                r.vote = None;
+                r.floor = None;
+            })?;
+        }
+        self.clear()
+    }
+
     /// Removes the Raft records, the group epoch last: an epoch found
-    /// without records at the next open is dropped there.
+    /// without records at the next open is dropped there. The snapshot goes
+    /// first: a purged log without one is emptied at the next open too, while
+    /// a snapshot without the log would run on in its group with the vote and
+    /// the entries above it forgotten.
     fn clear(&mut self) -> Result<(), Error> {
         remove(&self.dir, SNAPSHOT_FILE)?;
         self.log.set_len(0)?;
@@ -1351,6 +1365,11 @@ mod tests {
         let before = store.bytes();
 
         let upto = entry(90, b"").log_id;
+        let meta = SnapshotMeta {
+            last_log_id: Some(upto),
+            ..Default::default()
+        };
+        store.save_snapshot(&meta, b"").unwrap();
         store.purge(upto).await.unwrap();
         assert!(
             store.bytes() < before / 5,
@@ -1366,6 +1385,37 @@ mod tests {
         assert_eq!(store.lock().entries.keys().next(), Some(&91));
     }
 
+    // The snapshot is older than what the log lacks: one received was not
+    // written before the process ended.
+    #[tokio::test]
+    async fn a_log_purged_past_its_snapshot_opens_empty_as_another_voter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), 1 << 20).unwrap();
+        let me = |incarnation| Identity {
+            incarnation,
+            seq: incarnation,
+        };
+        store.identity(|| me(1)).unwrap();
+        let records: Vec<_> = (1..=9).map(|i| Record::Entry(entry(i, b""))).collect();
+        put(&store, &records).unwrap();
+        let meta = SnapshotMeta {
+            last_log_id: Some(entry(3, b"").log_id),
+            ..Default::default()
+        };
+        store.save_snapshot(&meta, b"").unwrap();
+        store.purge(entry(3, b"").log_id).await.unwrap();
+        drop(store);
+        let mut store = Store::open(dir.path(), 1 << 20).unwrap();
+        assert_eq!(store.snapshot_index(), Some(3), "a whole store stays");
+        assert_eq!(store.identity(|| unreachable!()).unwrap(), me(1));
+
+        store.purge(entry(6, b"").log_id).await.unwrap();
+        drop(store);
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        assert_eq!((store.purged(), store.snapshot_index()), (None, None));
+        assert_eq!(store.identity(|| me(2)).unwrap(), me(2));
+    }
+
     #[tokio::test]
     async fn a_purge_near_the_bound_keeps_the_log_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
@@ -1378,6 +1428,11 @@ mod tests {
         put(&store, &records).unwrap();
 
         let upto = entry(50, b"").log_id;
+        let meta = SnapshotMeta {
+            last_log_id: Some(upto),
+            ..Default::default()
+        };
+        store.save_snapshot(&meta, b"").unwrap();
         store.purge(upto).await.unwrap();
         assert!(!store.is_full());
         assert!(store.bytes() > size, "nothing was given back");

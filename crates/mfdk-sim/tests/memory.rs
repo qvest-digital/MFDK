@@ -131,6 +131,7 @@ fn a_set_whose_every_state_took_a_misread_goes_on_from_the_initial_one() {
                 let case = case(seed, block, engines, bad);
                 let o = run(&case);
                 let what = format!("{block:?}, {engines} engines, seed {seed}");
+                assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts.first());
                 let from = 800 * MS / case.tau();
                 let jumps: Vec<u64> = o.jumps.iter().copied().filter(|&t| t >= from).collect();
                 let reset = |t: &u64| o.resets.iter().any(|r| r.1 == *t);
@@ -248,6 +249,7 @@ fn a_read_missed_on_air_as_another_comes_back_splits_no_more_than_a_report_takes
             let ms = case.tau();
             let both = |o: &Outcome, t: u64| o.committers.get(&t).map_or(0, Vec::len) == 2;
             let o = run(&case);
+            assert!(o.conflicts.is_empty(), "{:?}", o.conflicts.first());
             let from = 1_000 * MS / ms;
             let back = (from..).find(|&t| both(&o, t)).unwrap();
             for before in (0..=(40 * MS).div_ceil(ms)).step_by(step) {
@@ -493,6 +495,8 @@ fn engines_reset_at_one_tick_need_no_transfer() {
                 input.suspect = (0..n).map(|v| (v, tick(800))).collect();
             });
             let o = run(&case);
+            let split = o.conflicts.first();
+            assert!(split.is_none(), "{block:?}, seed {seed}: {split:?}");
             if o.resets.len() == 3 && o.resets.iter().all(|r| r.1 == o.resets[0].1) {
                 runs += 1;
                 assert!(o.apart.is_empty(), "{block:?}, seed {seed}: {:?}", o.apart);

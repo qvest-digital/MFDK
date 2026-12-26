@@ -1,0 +1,234 @@
+# Known limits
+
+What an operator or a function's author can meet, by what it costs. Most
+entries concern a replicated instance: N engines, or two engines and a
+[witness](witness.md). "Keeps state" means a function declared `unbounded`:
+its [signal state](joins.md#join-classes) carries from tick to tick.
+
+The engine that writes is the one the leader *names* first. Engines compare
+what they write in *units*: a video frame, or 1024 samples of audio. An engine
+whose unit differs has *diverged* and stops writing. The *compatibility key*
+and the *config hash* are values an engine derives from its version and its
+settings, and the *wire version* is that of the protocol between engines.
+
+## Which updates keep the output
+
+For a set:
+
+```mermaid
+flowchart TD
+  u["an update"] --> h{"new config hash or snapshot format, no wire<br/>version in common, or a command removed or changed?"}
+  h -- yes --> f["refused, the old version stays on air:<br/>install anew, commands are lost"]
+  h -- no --> k{"new compatibility key?"}
+  k -- no --> r["engine by engine:<br/>the output goes on"]
+  k -- yes --> s{"keeps state?"}
+  s -- no --> p["the output passes over once:<br/>no gap unless an engine is lost meanwhile"]
+  s -- yes --> x["stops at the first new engine,<br/>the old version stays on air:<br/>install anew, commands are lost"]
+```
+
+| update of a set | output | commands |
+|---|---|---|
+| same config hash, compatibility key, snapshot format and wire version, and every command the set runs unchanged | kept | kept |
+| new compatibility key, no state kept | kept; the content changes at one tick, and a fault during the update can interrupt it | kept |
+| new compatibility key, state kept | the update stops, the old version stays on air; a new installation interrupts it | lost with the new installation |
+| new config hash, or a command removed or changed | the same, with exit 78 | lost with the new installation |
+| new snapshot format, or no wire version in common | the same, but the [roll gate](../reference/chart.md#roll-gate) refuses it before a pod is replaced | lost with the new installation |
+
+| update of a singleton | output | commands |
+|---|---|---|
+| without the `persistent` profile | interrupted while the pod is replaced | lost |
+| `persistent`, same config hash, and every command it ran unchanged | interrupted while the pod is replaced | kept |
+| `persistent`, new config hash, or a command removed or changed | stays off, exit 78, until the update is reverted or installed anew | kept by a revert, lost with a new installation |
+
+[Change classes](change-classes.md) says which change is which. Start an
+update only while every engine is ready.
+
+- **An engine lost while the output passes to a new key.** The output has a
+  gap; [the durations](#gaps-while-a-key-changes) are below.
+- **A new version that keeps failing.** Each time its engines turn ready they
+  get the output again, with a gap at each try. Revert the update.
+- **A completed update that added a command.** Once the last old engine is
+  gone it cannot be reverted: the old version lacks the command and exits 78.
+  Going back then takes a new installation.
+- **A late witness.** While one engine is away the other needs the witness for
+  every tick, so the output can miss single ticks, and seconds of them on a
+  badly loaded node. Look at `MfdkWitnessLate`
+  [before an update](../reference/chart.md#a-late-witness).
+- **A witness too far away.** Keep the round trip between the witness and every
+  engine below 12 ms with audio and up to 60 ticks a second, below 7 ms at 100
+  and below 5.3 ms at 120 ticks a second, and
+  [lower](witness.md#how-far-away-it-may-be) where the delay is uneven or the
+  clocks differ. Past it the witness turns unready and updates of the engines
+  are refused. Move it nearer to the engines.
+- **1 ms ticks and a slow link.** With little or no margin and frequent
+  commands, a witness or an engine whose round trip is longer than 4 ms plus the
+  margin makes the output lose ticks when a replacement joins. No update is
+  refused for it. Move it nearer to the engines.
+- **Every engine holds its start or crashes for over 60 s.** The
+  [roll gate](../reference/chart.md#roll-gate) then takes the set for down, and
+  an update deletes the commands and state it holds in memory. Bring the engines
+  up first.
+- **Interlaced outputs.** The content can change between the two fields of
+  one frame.
+- **Readers of the merged output.** The merged output goes on without being
+  opened again only where the reading node can replace a member flow of the
+  merge in place. Elsewhere the merge is built again as an engine is replaced,
+  and its readers open the output again.
+
+### A refused update
+
+- **Going back.** Use `helm rollback`, and the set keeps its commands. An
+  upgrade to the old version instead can be refused by the
+  [roll gate](../reference/chart.md#roll-gate), which counts the failed engine
+  as down. Without a witness, delete a pod of the failed version that
+  [stays](departures.md#the-pod-a-revert-left-behind).
+- **A new witness that does not start.** Its image cannot be pulled, for example,
+  or its version is incompatible and
+  [no gate ran](../reference/chart.md#roll-gate). The engine to be replaced next
+  waits for it for 11 minutes and then leaves, and the last engine alone writes
+  nothing. Go back before.
+
+### Gaps while a key changes
+
+In simulated updates, with switch points up to 320 ms apart. Blocks of 1001 or
+2002 samples have them [21.4 s apart](commit-and-withhold.md#where-a-key-can-switch).
+
+| case | gap |
+|---|---|
+| the leader is lost around a naming | up to 1.1 s: 600 ms to the election, 100 ms to the next naming, 80 ms until it applies, 320 ms to the switch point |
+| the only replica that commits crashes | up to 0.62 s: 300 ms until its silence shows, 320 ms to the switch point |
+| the log of a replica falls behind for 400 ms around a naming | up to 0.2 s |
+
+## Two contents for one tick
+
+A set withholds a tick rather than write it differently. These cases remain.
+
+- **State kept, and engines that do not hear each other.** The engine a
+  [naming](commit-and-withhold.md#the-rank-order) puts first can go on air
+  beside one it does not hear, over a link that loses reports or carries them
+  one way. Both write until a whole unit is compared, up to 1 s for video. An
+  L2 output is never compared, so there both write until the link is back or a
+  report tells one of them.
+- **State kept, and an engine that stood still.** It can wake just before a
+  naming that puts another engine first and go on air on the one before. Both
+  write until a unit is compared.
+- **State kept, and a read missed at the wrong moment.** The engine on air
+  misses a read just as another returns on a unit from before it. The other
+  writes beside it until a report tells it of that tick.
+- **A difference nobody compares.** L2 outputs are not compared, video is
+  [sampled](verification.md#unit-hashes), and engines that are all silent or
+  black look equal whatever state they hold. If one engine is wrong, restart it
+  while another writes.
+- **Two engines.** There is no third opinion: where they differ, the engine
+  named first stays on air, also if it is the wrong one.
+- **A function that breaks its promise.** One that keeps something from tick to
+  tick and is declared `stateless`, or that uses a clock or random numbers,
+  gives different content on each engine. See
+  [the rules for compute code](../guides/first-function.md#2-change-the-computation).
+- **Most clocks wrong alike.** Engines trust the time most voters agree on.
+  If most are wrong, engines can write different content. Monitor time
+  synchronization on every node.
+- **Pods deleted by force, or a lost node.** An engine that still runs where
+  Kubernetes no longer sees it can write beside its replacement. Power a lost
+  node off before removing it, and replace one pod at a time.
+- **A gap in an input copied from another node.** Where the copy does not show
+  it, one engine can read the gap as content.
+
+## The output stops or pauses
+
+- **No majority.** Without a majority of voters that hear each other nothing is
+  written. It resumes once they do.
+- **Every engine diverged and none can recover.** This takes a fault that
+  halted all of them, or snapshots that all hold a command dropped later
+  ([Restart empty](replication.md#restart-empty)); `MfdkReplicaDiverged` fires.
+  Delete every pod of the set: it starts on its default state, without the
+  commands.
+- **A late command beside an engine that hangs.** Where a command commits too
+  late at the only engine that writes, the output stays dark until the hang of
+  the other ends: the set's leader waits until that engine has processed the
+  tick. Restart the engine whose [`/livez`](../reference/observability.md#health)
+  answers 503.
+- **The only engine with a memory hangs.** The others wait for it while its
+  reports go on. Restart it; its `/livez` answers 503.
+- **The last engine with a memory is lost.** After 1 s without one the set
+  starts from the [initial signal
+  state](commit-and-withhold.md#no-engine-with-a-memory). The pause is 1 to
+  2.5 s in the simulation, and longer where an engine first finishes the replay
+  of a copy.
+- **A bad read on every engine that keeps state.** The set
+  [resets its memory](commit-and-withhold.md#a-reset-of-the-memory): a short
+  pause and a jump, at 1 ms ticks one jump per engine. An engine does so at
+  most once in 60 s; in between, or once such a tick was written, a wrong
+  memory leaves the output only as fast as the function forgets its input.
+- **A read missed by the engine on air.** With state kept, that tick is written
+  only once every other engine has reported on it. It is dark while one of them
+  is taking a state.
+- **An engine hangs or a link breaks as the writing engine withdraws.** The next
+  naming comes 1 s after the last, so the pause can last 1 to 2.5 s.
+- **One engine down and the clocks of the rest apart.** No majority of clocks
+  agrees, and nothing is written until they do or the engine is back.
+- **A tick no engine wrote.** A reader of an output merged in order can also
+  miss the next grain.
+
+## Commands
+
+- **A majority of voters restarts with empty stores.** Every command since the
+  start is gone, and `MfdkRestartedEmpty` fires. Send them again.
+- **After a stall.** One slow voter makes commands take about 100 ms longer for
+  2 s; two stalls within ten minutes keep it so while both lie in that time.
+  `MfdkApplyLeadAtCap` fires where it lasts.
+- **A command moved after it came late.** It applies after commands accepted
+  later, unless a later `set` of the same key replaced it.
+- **A command that takes effect or is undone at once.** After decisions that
+  contradicted every engine, each computes its commands again from its log, and
+  the content can jump as the output returns.
+- **No answer.** A command can commit though its answer was lost. Send it again
+  with the same `Idempotency-Key`, which counts for
+  [15 minutes, or less under many commands](commands.md#admission).
+- **An answer that no longer holds.** A command that crashes most engines is
+  taken back, also where one engine had already
+  [answered it](faults.md#the-leaders-verdict).
+- **Two clients cancel one NMOS activation.** The second can be told 500 though
+  the activation is cancelled. Read `/staged`.
+- **An NMOS cancel sent to an engine that lags.** An engine whose log does not
+  hold the activation yet answers 200 and cancels nothing. Send it to the
+  address the Device [lists](nmos.md#connection-api), and read `/staged` there.
+- **During an update.** A command only the new version knows answers 409 until
+  the last old engine is gone.
+
+## Operation
+
+- **Less redundancy while an engine is away.** Until a replaced or repaired
+  engine is back, the set survives one fault less. Of two engines the one left
+  is compared with nothing.
+- **An engine that leaves and joins again.** A late command, a command taken
+  back or a bad read can leave one engine with another state; it exits 75 and
+  takes the set's. If it repeats, `MfdkReplicaRejoining` fires: look for a slow
+  or overloaded node.
+- **A cut link between two engines with a witness.** Where state is kept, one of
+  them writes and the other waits until the link is back.
+- **A lost node.** Its engine is replaced only once the node is removed from the
+  cluster.
+- **Pods deleted directly, node shutdown, eviction by the kubelet.** The
+  disruption budget covers [none of them](departures.md#the-gate), so they can
+  take the majority. An evicted engine also waits at most 66 s for another to
+  take the only good state; past that the state is lost.
+- **Host stalls.** An engine that falls further behind than its
+  [catch-up budget](scheduler.md#a-ticks-instants), 10 ms at 1 ms ticks, exits
+  and joins again.
+- **Lateness past the allowance.** Inputs and contact get at most
+  `timing.raiseMs` more time than at the start. Past it an input that comes
+  later is replaced by its fill, a tick whose contact comes later is withheld,
+  and `MfdkMarginCeiling` fires. Remove the cause or install with a larger value.
+- **Engines far apart.** A dial to a peer has 250 ms, so voters further apart
+  than that do not connect. A new engine hears nobody while DNS still gives the
+  address of the one it replaced.
+- **A refused start while names do not resolve.** An engine of a set that finds
+  a cause to refuse its start while it looks up a peer's name exits only once
+  the lookup ends, 10 s where the name server does not answer. Until then it
+  logs no cause.
+- **NMOS takes no credentials.** Whoever reaches the port
+  [can switch ports](nmos.md#connection-api).
+- **Crashes outside MFDK's threads.** A crash on a thread the function or a
+  library started is [not recorded](faults.md#recording-a-crash), so it can
+  repeat on every engine.

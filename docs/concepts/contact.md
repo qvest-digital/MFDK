@@ -66,11 +66,10 @@ a shared virtual machine without real-time scheduling, an idle set:
 | 3 | 0.55 MB/s | 3200/s | 12 % of a core |
 | 5 | 1.4 MB/s | 6600/s | 17 % of a core |
 
-`Exchange::load` exports the round trip to each peer, how late each
-period started, the periods run and the contact thread's CPU time. The
-histograms count in buckets of 50 us over the last 300 s. Reports leave
-from the contact I/O thread, so the hop to it is part of the measured
-round trip and not of the period lateness.
+The contact core measures the round trip to each peer and how late each
+period started. The histograms count in buckets of 50 us over the last
+300 s. Reports leave from the contact I/O thread, so the hop to it is
+part of the measured round trip and not of the period lateness.
 
 ## The report
 

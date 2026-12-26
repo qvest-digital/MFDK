@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mfdk_replica::quorum::{CheckQuorum, check};
+use mfdk_replica::report::Ballot;
 use mfdk_replica::state::{State, StateMachine};
-use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
+use mfdk_replica::store::{DEFAULT_MAX_STATE, Floor, Identity, Store, store_bound};
 use mfdk_replica::{Member, NodeId, Raft, TypeConfig, config};
 use openraft::error::{
     InitializeError, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError,
@@ -437,8 +438,9 @@ async fn a_snapshot_the_network_declines_leaves_the_leader_running() {
     assert_eq!(two.log.bodies(), [&b"a"[..], b"b", b"c", b"d"]);
 }
 
-/// The voter's state machine, except that it never has a snapshot to send.
-struct NoSnapshot(StateMachine<Log>);
+/// The voter's state machine, except that it never has a snapshot to send,
+/// and hangs as it installs one if told to.
+struct NoSnapshot(StateMachine<Log>, bool);
 
 impl RaftStateMachine<TypeConfig> for NoSnapshot {
     type SnapshotBuilder = <StateMachine<Log> as RaftStateMachine<TypeConfig>>::SnapshotBuilder;
@@ -473,6 +475,9 @@ impl RaftStateMachine<TypeConfig> for NoSnapshot {
         meta: &SnapshotMeta<NodeId, Member>,
         s: Box<mfdk_replica::state::SnapshotBytes>,
     ) -> Result<(), StorageError<NodeId>> {
+        if self.1 {
+            std::future::pending::<()>().await;
+        }
         self.0.install_snapshot(meta, s).await
     }
 
@@ -490,7 +495,10 @@ async fn a_leader_without_a_snapshot_to_send_stops() {
     let router = Router::default();
     let dir = tempfile::tempdir().unwrap();
     let store = store(dir.path());
-    let state = NoSnapshot(StateMachine::new(store.clone(), Log::default()).unwrap());
+    let state = NoSnapshot(
+        StateMachine::new(store.clone(), Log::default()).unwrap(),
+        false,
+    );
     let one = start_raft(&router, 1, store, state).await;
     compact(&one).await;
     let _two = start(&router, 2, Log::default()).await;
@@ -809,4 +817,102 @@ async fn a_survivor_reforms_the_set_from_its_own_state() {
         assert_eq!(voters, BTreeSet::from([11, 12, 13]));
         assert_eq!(l.log.bodies().last().unwrap(), b"new");
     }
+}
+
+const ME: Identity = Identity {
+    incarnation: 1,
+    seq: 1,
+};
+
+/// The voter's store starts over: no group, no vote, and another identity,
+/// so it takes back no word it gave.
+fn starts_over(s: &Store) {
+    assert_eq!((s.purged(), s.group_epoch()), (None, None));
+    assert_eq!(s.snapshot_index(), None);
+    let record = s.record().unwrap();
+    assert_eq!((record.vote, record.floor), (None, None));
+    assert!(record.held && record.heard_group == 4);
+    let next = Identity {
+        incarnation: 2,
+        seq: 2,
+    };
+    assert_eq!(s.identity(|| next).unwrap(), next);
+}
+
+// A voter that leaves its group is killed once its snapshot is gone and its
+// log is not. The next open empties the rest.
+#[tokio::test(start_paused = true)]
+async fn a_store_killed_while_it_is_emptied_opens_empty() {
+    let router = Router::default();
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path());
+    s.identity(|| ME).unwrap();
+    s.take_epoch(4).unwrap();
+    let state = StateMachine::new(s.clone(), Log::default()).unwrap();
+    let raft = start_raft(&router, 1, s.clone(), state).await;
+    compact(&raft).await;
+    raft.client_write(vec![1]).await.unwrap();
+    raft.shutdown().await.unwrap();
+    assert!(s.purged().is_some());
+    drop((raft, s));
+    router.nodes.lock().unwrap().clear();
+    std::fs::remove_file(dir.path().join("snapshot")).unwrap();
+
+    let s = store(dir.path());
+    starts_over(&s);
+    let state = StateMachine::new(s.clone(), Log::default()).unwrap();
+    let raft = start_raft(&router, 1, s, state).await;
+    raft.initialize(BTreeSet::from([1])).await.unwrap();
+    raft.wait(WAIT)
+        .state(ServerState::Leader, "leads a new group")
+        .await
+        .unwrap();
+    raft.shutdown().await.unwrap();
+}
+
+// openraft purges the log up to a snapshot it receives before the state
+// machine installed it. A voter killed in between has no state for what its
+// log lacks. It is still in its group, where it voted: emptied under its old
+// identity it could vote again.
+#[tokio::test(start_paused = true)]
+async fn a_voter_killed_as_it_installs_a_snapshot_comes_back_as_another() {
+    let router = Router::default();
+    let one = start(&router, 1, Log::default()).await;
+    compact(&one.raft).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path());
+    s.identity(|| ME).unwrap();
+    s.take_epoch(4).unwrap();
+    let ballot = Ballot {
+        epoch: 5,
+        proposer: 3,
+    };
+    s.update(|r| {
+        r.vote = Some(ballot);
+        r.floor = Some(Floor {
+            ballot,
+            slot: "2".into(),
+        });
+    })
+    .unwrap();
+    let state = StateMachine::new(s.clone(), Log::default()).unwrap();
+    let hangs = NoSnapshot(state, true);
+    let _two = start_raft(&router, 2, s.clone(), hangs).await;
+    one.raft.add_learner(2, node(2), false).await.unwrap();
+    let purged = async {
+        while s.purged().is_none() {
+            idle(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), purged)
+        .await
+        .unwrap();
+    assert_eq!(s.snapshot_index(), None);
+
+    let killed = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), killed.path().join(file.file_name())).unwrap();
+    }
+    starts_over(&store(killed.path()));
 }

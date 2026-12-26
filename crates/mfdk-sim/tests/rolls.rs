@@ -404,7 +404,9 @@ fn handed_back(
     let at = if set.0 == 2 { 2_200 } else { 6_500 };
     roll.then = Some((at, then));
     case.run_ms += 1_800 + at;
-    let steps = run(&case).steps;
+    let o = run(&case);
+    assert!(o.conflicts.is_empty(), "{set:?}: {:?}", o.conflicts);
+    let steps = o.steps;
     let two = steps.iter().position(|s| s.1 == Rolled::Named(2))?;
     let one = steps[two..].iter().find(|s| s.1 == Rolled::Named(1))?;
     Some((case, one.0 / MS))

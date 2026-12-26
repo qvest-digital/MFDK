@@ -18,6 +18,9 @@ flowchart TD
 | `key` | the compatibility key | rolls to replicas of the new key |
 | `breaking` | the config hash | is replaced by a new instance |
 
+[Known limits](limits.md#which-updates-keep-the-output) says which of these
+keep the output.
+
 ## Rules
 
 A declared class may overstate a change but not understate it. The build

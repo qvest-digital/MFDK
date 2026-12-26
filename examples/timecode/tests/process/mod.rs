@@ -589,16 +589,23 @@ impl Set {
     /// Starts every engine and waits until each writes its member flow.
     pub fn spawn(&self) -> Engines {
         let children = self.launch();
+        self.written(|| {});
+        children
+    }
+
+    /// Waits until every engine writes its member flow, with a `turn` at
+    /// each look.
+    fn written(&self, mut turn: impl FnMut()) {
         let deadline = Instant::now() + Duration::from_secs(10);
         for k in 0..self.engines.len() {
             let member = member_flow_id(FLOW, k as u32);
             let flow = self.dir.join("mxl").join(format!("{member}.mxl-flow"));
             while !flow.is_dir() {
+                turn();
                 assert!(Instant::now() < deadline, "engine {k} wrote no member flow");
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        children
     }
 
     /// Starts every engine and waits until each writes its member flow,
@@ -1097,9 +1104,20 @@ pub struct Restarting<'s> {
 
 impl<'s> Restarting<'s> {
     /// Starts every engine of `set` and waits until each writes its member
-    /// flow.
+    /// flow. One that a stall of the host ends meanwhile starts again: before
+    /// the set formed, the others may not join without it.
     pub fn new(set: &'s Set) -> Restarting<'s> {
-        Self::from_engines(set, set.spawn())
+        let mut run = Self::from_engines(set, set.launch());
+        set.written(|| {
+            // Any other exit is for the test's first turn, by its own rules.
+            let past = |(c, _): &mut (Child, _)| {
+                c.try_wait().unwrap().is_some_and(|s| s.code() == Some(1))
+            };
+            if run.engines.0.iter_mut().any(past) {
+                run.tend();
+            }
+        });
+        run
     }
 
     /// Supervise engines already started by the test.

@@ -98,20 +98,17 @@ root: [Tests](#tests).
 TAI - UTC in whole seconds. The kernel holds that offset only where a
 time daemon sets it and holds 0 otherwise. Built where `CLOCK_TAI` is not
 defined, libmxl adds a fixed 37 s to `CLOCK_REALTIME` instead. TAI - UTC
-has been 37 s since 2017 (`TAI_UTC_OFFSET_S`).
+has been 37 s since 2017.
 
-`ClockStatus::read` reports two offsets and checks them. Neither check
-refuses anything.
+`ClockStatus::read` reports two offsets. They are equal where libmxl's
+clock is the kernel's `CLOCK_TAI`. A node whose kernel holds another
+offset than 37 places every index whole seconds away from a node at 37:
+1850 frames per 37 s at 50p. Neither value refuses anything.
 
 | field | value |
 |---|---|
 | `kernel_tai_offset_s` | the kernel's TAI offset, read with `adjtimex` |
 | `clock_offset_s` | libmxl's clock minus `CLOCK_REALTIME`, rounded to whole seconds |
-
-| check | true when | false means |
-|---|---|---|
-| `clock_is_tai()` | `clock_offset_s` equals `kernel_tai_offset_s` | libmxl's clock is not the kernel's `CLOCK_TAI` |
-| `offset_is_current()` | `kernel_tai_offset_s` is 37 | the node places every index whole seconds away from a node at 37: 1850 frames at 50p |
 
 `Reading::read` brackets one read of libmxl's clock between two reads of
 `CLOCK_MONOTONIC_RAW`. `Reading::moved` gives the most TAI can have moved

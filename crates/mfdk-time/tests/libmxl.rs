@@ -246,5 +246,10 @@ fn the_status_carries_the_kernel_tai_offset() {
         kernel_tai_offset_s(),
         "{status:?}"
     );
-    assert!(status.clock_is_tai(), "{status:?}");
+    // libmxl reads the kernel's CLOCK_TAI.
+    assert_eq!(
+        status.clock_offset_s,
+        i64::from(status.kernel_tai_offset_s),
+        "{status:?}"
+    );
 }

@@ -47,6 +47,9 @@ persistent volume.
   its incarnation, snapshot, log and vote. One that held any of them
   first records that it did, and no later emptying removes the record,
   so an emptied store is never taken for one that held nothing yet.
+- A store whose log is purged past its snapshot has no state for what the
+  log lacks. Its process ended while it emptied the store, or before the
+  snapshot it was receiving was written. The next open empties it in place.
 - The bound counts bytes, and tmpfs charges each file in whole pages.
   The `emptyDir`'s `sizeLimit` is twice the bound, so kubelet eviction
   never comes before `store_full`.
@@ -69,9 +72,11 @@ never replaces a snapshot with an older one, by last log id.
 
 A snapshot whose state does not decode, or that belongs to an instance of
 another config hash, is refused: at start, with exit code 78; at
-install, the store is left as it was and marked refused, openraft
-stops, and the replica exits 78. [Joins](joins.md) covers what a
-snapshot carries and what an install changes.
+install, the snapshot is not written, the store is marked refused,
+openraft stops, and the replica exits 78. The log is purged up to that
+snapshot by then, so the next open empties the store.
+[Joins](joins.md) covers what a snapshot carries and what an install
+changes.
 
 ## Channels
 
@@ -178,6 +183,9 @@ either store over it. What follows depends on the side:
 | a replica joining the set | exits with code 78 before writing anything |
 | a voter running in the set | keeps running; the roll stops at the joiner |
 
+The [roll gate](../reference/chart.md#roll-gate) refuses such an upgrade
+before it replaces a pod.
+
 The owner says whether its replica is joining when it creates the
 endpoint, and marks it joined later.
 
@@ -210,7 +218,8 @@ the trust bundle or signing certificate changes or the leaf reaches
 8 h. A failed read keeps the last CA and logs `replica.peer_ca_unread`.
 A failed issue keeps the current leaf, increments
 `mfdk_peer_leaf_reissue_failures_total` and logs `replica.peer_leaf_unissued`.
-Each logs once as it starts failing.
+The voter tries again at its next read of the CA. Each logs once as it
+starts failing.
 
 Rotate the CA without a restart in three writes to the Secret.
 After each write, confirm every voter has loaded the update before

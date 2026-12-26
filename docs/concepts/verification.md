@@ -375,10 +375,8 @@ point once the voter holds it in time.
 ### Margin floor
 
 Under `margin: auto` the margin of an input read from output U is at
-least `W_U + m + q + x + 2 ms`, with `x = 2g + J_w`, plus U's tolerance
-when U's merge is ordered and `(Skew_U - 1) tau_U` for an input that
-must not degrade. W_U is U's write lateness, m the mirror latency of a
-cross-node hop and q the merge publish latency.
+least `W_U + 2g + J_w + 2 ms`, plus U's tolerance when U's merge is
+ordered. W_U is U's write lateness and J_w the write jitter.
 
 The leader computes each input's floor from the definition its
 committed `InputFlow` entry carries, so every replica reads one value:
@@ -387,10 +385,9 @@ U's tolerance is 20 ms, half the skew budget the chart gives every
 [merged output](../reference/chart.md#merged-outputs) taken in order.
 It counts unless the definition's
 `urn:x-mfdk:ordered-merge` tag is `false`, as for an output merged by
-first arrival and for a singleton's. m and q are U's to cover in the
-raise allowance its W carries, and the skew term applies to no input:
-the descriptor has no key that marks one as an input that must not
-degrade. Where the entry carries its digest alone, or the definition no
+first arrival and for a singleton's. The latencies of a mirror between
+nodes and of publishing the merge are U's to cover in the raise
+allowance its W carries. Where the entry carries its digest alone, or the definition no
 tag, the floor is the input's `floorMs`, else two input periods and at
 least 12 ms. Either is less the input's content offset in input periods.
 

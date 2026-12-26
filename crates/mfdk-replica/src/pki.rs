@@ -318,9 +318,9 @@ impl Peer {
     }
 
     /// Re-reads the CA, and issues a new leaf with `issue` when the CA
-    /// changed or the leaf grew [`Renew::reissue`] old. A CA that fails to
-    /// read leaves the last one read in place, and a leaf that fails to
-    /// issue the current one.
+    /// changed, the last issue failed or the leaf grew [`Renew::reissue`]
+    /// old. A CA that fails to read leaves the last one read in place, and
+    /// a leaf that fails to issue the current one.
     fn renew(&self, issue: Issue) {
         let mut now = self.now();
         let read = Ca::read(&self.dir).and_then(|ca| match ca.same(&now.ca) {
@@ -347,7 +347,7 @@ impl Peer {
                 }
             }
         }
-        if !changed && now.issued.elapsed() < self.every.reissue {
+        if !changed && !now.unissued && now.issued.elapsed() < self.every.reissue {
             return;
         }
         let at = (self.cluster.as_str(), self.slot.as_str());
@@ -888,6 +888,23 @@ mod tests {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap();
         assert!(watch.leaf_expiry.get() > (now + LEAF_FOR - SKEW).as_secs_f64());
+    }
+
+    // The CA changed and the leaf of the new one fails to issue. The next
+    // turn reads the same CA and issues again, though the leaf is not due.
+    #[test]
+    fn a_leaf_a_new_ca_failed_to_issue_is_issued_at_the_next_turn() {
+        let (old, new) = (Kept::new(), Kept::new());
+        let peer = old.peer(&seat("ns/set", "0", 3), REISSUE_EVERY, Watch::default());
+        let first = peer.now().leaf.clone();
+        old.mount(&[&new], &new);
+        peer.renew(|_, _, _, _| Err("refused".into()));
+        assert!(Arc::ptr_eq(&peer.now().leaf, &first));
+        peer.renew(issue);
+        assert!(!Arc::ptr_eq(&peer.now().leaf, &first));
+        let second = peer.now().leaf.clone();
+        peer.renew(issue);
+        assert!(Arc::ptr_eq(&peer.now().leaf, &second), "not due");
     }
 
     // A rotation adds the new CA certificate, swaps the key, then drops

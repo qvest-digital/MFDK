@@ -521,6 +521,9 @@ git -C "$checkout" switch "$original"
 
 ## A running set
 
+[Known limits](../concepts/limits.md#which-updates-keep-the-output) lists which
+updates keep the output.
+
 The configuration hash now covers the port names in order, so it changed
 for every function, and that requires a fresh set, even with NMOS off: an
 engine refuses a log or a snapshot bound to another hash with exit 78.

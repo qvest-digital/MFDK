@@ -80,7 +80,7 @@ receiver, with the MXL transport parameters `mxl_flow_id` and
 | endpoint | answer |
 | --- | --- |
 | `constraints` | a sender: its output flow and the domain; a receiver: the domain, any flow |
-| `staged`, `active` | from the replicated state, the same on every replica |
+| `staged`, `active` | from the replicated state, the same on every replica that has applied the same log |
 | `transporttype` | `urn:x-nmos:transport:mxl` |
 | `transportfile` | 404: MXL has none |
 | `bulk/senders`, `bulk/receivers` | POST, one code per port; 400 for a body that names a port twice |

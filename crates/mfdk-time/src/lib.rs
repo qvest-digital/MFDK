@@ -71,7 +71,7 @@ mod clock;
 mod harness;
 pub mod window;
 
-pub use clock::{ClockStatus, Reading, Step, Steps, TAI_UTC_OFFSET_S, sleep_monotonic};
+pub use clock::{ClockStatus, Reading, Step, Steps, sleep_monotonic};
 #[cfg(any(test, feature = "harness"))]
 pub use harness::Harness;
 

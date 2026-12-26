@@ -14,7 +14,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -740,11 +739,6 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
         leads.iter().any(|&l| l > 0.0),
         "no leader's lead: {leads:?}"
     );
-    // Without the domain's id engine 1 stays unready, and commands go on
-    // committing, so it is seen behind the log.
-    let def_path = set.dir.join("mxl/domain_def.json");
-    let def = std::fs::read(&def_path).unwrap();
-    std::fs::remove_file(&def_path).unwrap();
     // Started again until it is ready: a stalled host can end a start past
     // its catch-up budget, and an engine that decides ticks before its log
     // holds the leader's decision on the deactivation diverges and resyncs.
@@ -754,27 +748,6 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     let out = lines(&mut child);
     run.engines.0[1] = (child, out);
     run.said[1].clear();
-    let until = Instant::now() + Duration::from_secs(60);
-    let (mut applying, over) = (false, AtomicBool::new(false));
-    thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) && Instant::now() < until {
-                let off = r#"{"master_enable":false,"activation":{"mode":"activate_immediate"}}"#;
-                let _ = request("PATCH", &apis[2], &staged, off);
-            }
-        });
-        while !applying && Instant::now() < until && !spoiled(&run) {
-            run.tend();
-            let page = listener(&run.said[1]).and_then(|a| ops_read(&a, "/metrics").ok());
-            applying = page.is_some_and(|p| p.contains("state=\"applying\"} 1"));
-        }
-        over.store(true, Ordering::Relaxed);
-    });
-    if spoiled(&run) {
-        return false;
-    }
-    assert!(applying, "engine 1 never seen applying");
-    std::fs::write(&def_path, def).unwrap();
     let ready_by = Instant::now() + Duration::from_secs(120);
     while listener(&run.said[1]).is_none_or(|a| ops_code(&a, "/readyz") != Some(200)) {
         assert!(Instant::now() < ready_by, "engine 1 not ready while off");

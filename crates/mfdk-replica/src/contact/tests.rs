@@ -717,10 +717,8 @@ fn a_voter_restarted_on_its_store_is_heard_at_once() {
     assert!(!cs[0].passed(0, end, later, now));
     assert!(cs[0].passed(0, end, later + 1, now));
     // An echo of a report of the earlier process is no round trip.
-    let mut stats = Stats::default();
-    cs[2].stats(&mut stats);
-    let longest = |h: &Histogram| h.quantile(1_000_000);
-    assert!(stats.rtt.iter().all(|(_, _, h)| longest(h) < Some(MS)));
+    let longest = |p: &Peer| p.rtt.total().quantile(1_000_000);
+    assert!(cs[2].peers.iter().all(|p| longest(p) < Some(MS)));
 }
 
 // A leader adds an incarnation only once a quorum was heard after it

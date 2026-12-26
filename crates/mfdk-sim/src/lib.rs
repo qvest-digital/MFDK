@@ -608,13 +608,11 @@ pub struct Outcome {
     pub diverged: u64,
     /// Every engine is diverged at the end.
     pub all_diverged: bool,
-    /// Every engine is diverged at the end because a decision contradicted
-    /// its timeline.
-    pub all_contradicted: bool,
     /// How often a voter computed its timeline again from its log.
     pub recomputed: u64,
     /// The longest time in ms, the run's start and end included, in which
-    /// no engine committed a tick.
+    /// no engine committed a tick no other had: from one such commit to the
+    /// next, when they happened and not the times the ticks stand for.
     pub gap_ms: u64,
     /// (tick, voter, voter) for every tick two voters committed with
     /// different content.
@@ -750,8 +748,6 @@ struct Voter {
     late: std::collections::BTreeSet<LogId<NodeId>>,
     /// Since when it is diverged, true time.
     diverged_at: Option<u64>,
-    /// What diverged its timeline was a decision.
-    contradicted: bool,
     /// Decides no tick before this true time.
     installing: u64,
     /// The next tick whose unit it records.
@@ -884,6 +880,8 @@ struct Sim<'a> {
     /// Per tick first committed: the voter, the content, and the signal
     /// state it ran on.
     contents: BTreeMap<u64, (usize, u64, u64)>,
+    /// When a tick was last first committed, true time.
+    aired: u64,
     install: Option<Install>,
     installed: Option<usize>,
     /// The log indices of the configurations a [`Resize`] entered.
@@ -1579,7 +1577,6 @@ impl Sim<'_> {
         let (through, product) = voter.commands.product();
         voter.state = product.try_into().map_or(0, u64::from_le_bytes);
         voter.loaded_at = through;
-        voter.contradicted = false;
         self.out.recomputed += 1;
     }
 
@@ -2160,11 +2157,7 @@ impl Sim<'_> {
                     EntryPayload::Normal(body) => Some(&body[..]),
                     _ => None,
                 };
-                let diverged = voter.commands.diverged();
                 voter.commands.apply(e.log_id, body).unwrap();
-                if voter.commands.diverged() && !diverged {
-                    voter.contradicted = e.decides().is_some();
-                }
                 let held = voter.snapshot.as_ref().map_or(0, |s| s.0);
                 let due = (self.case.snapshot_every).is_some_and(|n| e.log_id.index >= held + n);
                 if due && voter.commands.sound() {
@@ -2450,6 +2443,8 @@ impl Sim<'_> {
                 Some(_) => {}
                 None => {
                     self.contents.insert(i, (v, content, before));
+                    self.out.gap_ms = self.out.gap_ms.max((self.t - self.aired) / MS);
+                    self.aired = self.t;
                     if case.roll.is_some() {
                         let key = computes(case.roll, voter.key);
                         self.out.keys.insert(case.index(i), key);
@@ -2556,7 +2551,6 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         reads: BTreeMap::new(),
         late: Default::default(),
         diverged_at: None,
-        contradicted: false,
         installing: 0,
         loaded_at: 0,
         unit: 0,
@@ -2632,6 +2626,7 @@ pub fn run(case: &Case) -> Outcome {
         presses: vec![],
         core: core(case),
         contents: BTreeMap::new(),
+        aired: ORIGIN,
         install: case.install,
         installed: None,
         resized: vec![],
@@ -2708,12 +2703,7 @@ pub fn run(case: &Case) -> Outcome {
     sim.out.unresolved = unresolved.len() as u64;
     let engines = || (sim.voters.iter()).filter(|v| v.contact.role() == Role::Engine);
     sim.out.all_diverged = engines().all(|v| v.contact.diverged() || v.commands.diverged());
-    sim.out.all_contradicted = engines().all(|v| v.contradicted && v.commands.diverged());
-    let mut last = ORIGIN;
-    for at in (sim.contents.keys().map(|&i| case.start(i))).chain([end]) {
-        sim.out.gap_ms = sim.out.gap_ms.max(at.saturating_sub(last) / MS);
-        last = at;
-    }
+    sim.out.gap_ms = sim.out.gap_ms.max((end - sim.aired) / MS);
     if case.class3.is_some() {
         let ticks = || sim.contents.iter();
         let jumps = ticks()

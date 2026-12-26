@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use mfdk_replica::contact::{Contact, PERIOD, Timing};
-use mfdk_replica::exchange::{Exchange, Load};
+use mfdk_replica::contact::{Contact, Timing};
+use mfdk_replica::exchange::Exchange;
 use mfdk_replica::net::{Endpoint, Network};
 use mfdk_replica::report::Role;
 use mfdk_replica::state::StateMachine;
@@ -152,13 +152,15 @@ async fn three(ca: &Ca) -> Vec<Voter> {
     voters
 }
 
-fn round_trips(load: &Load) -> u64 {
-    load.stats
-        .rtt
-        .iter()
-        .map(|(_, _, h)| h.count())
-        .min()
-        .unwrap_or(0)
+/// Whether `v` measured a round trip to both peers and heard a report each
+/// sent after `since`.
+fn exchanged(v: &Voter, since: u64) -> bool {
+    v.exchange.with(|c, _| {
+        let of = |p: &NodeId| *p != c.me();
+        (1..=3).filter(of).all(|p| {
+            c.clock_offset(p).is_some() && c.heard(p).is_some_and(|(sent, _)| sent > since)
+        })
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -183,10 +185,12 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
     tokio::time::timeout(Duration::from_secs(30), fenced)
         .await
         .expect("each voter passed the fence");
-    while voters.iter().any(|v| round_trips(&v.exchange.load()) < 100) {
+    let started = mfdk_replica::exchange::tai_now();
+    while !voters.iter().all(|v| exchanged(v, started + 100 * MS)) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let before: Vec<_> = voters.iter().map(|v| v.exchange.load()).collect();
+    let before: Vec<_> = voters.iter().map(|v| v.exchange.periods()).collect();
+    let since = mfdk_replica::exchange::tai_now() + 200 * MS;
     let allocated = ON_CONTACT.load(Ordering::Relaxed);
 
     // Entries to list and fold while counting.
@@ -197,12 +201,10 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // 200 periods and 100 round trips to each peer, however long a loaded
-    // runner takes for them; the bound only catches a hang.
-    let counted = |v: &Voter, before: &Load| {
-        let after = v.exchange.load();
-        after.periods - before.periods > 200 && round_trips(&after) - round_trips(before) > 100
-    };
+    // 200 periods, and reports of each peer sent 200 ms on, however long a
+    // loaded runner takes for them; the bound only catches a hang.
+    let counted =
+        |v: &Voter, before: &u64| v.exchange.periods() - before > 200 && exchanged(v, since);
     let enough = async {
         while !voters.iter().zip(&before).all(|(v, b)| counted(v, b)) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -210,7 +212,7 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
     };
     tokio::time::timeout(Duration::from_secs(30), enough)
         .await
-        .expect("the exchanges ran 200 periods and 100 round trips");
+        .expect("the exchanges ran 200 periods and heard both peers");
 
     assert_eq!(
         ON_CONTACT.load(Ordering::Relaxed),
@@ -222,14 +224,6 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
         voters[1..].iter().all(|v| held(v) > 0),
         "listed to the others"
     );
-    for (v, before) in voters.iter().zip(before) {
-        let after = v.exchange.load();
-        let periods = after.periods - before.periods;
-        let cpu = after.cpu_ns - before.cpu_ns;
-        assert!(cpu > 0 && cpu < periods * PERIOD, "{cpu} ns of CPU");
-        assert_eq!(after.stats.rtt.len(), 2);
-        assert!(after.stats.jitter.count() > before.stats.jitter.count());
-    }
     // A slot nobody runs stays unmeasured beside the two in contact. A
     // sample taken while a loaded host holds a peer out of contact has no
     // value for it, so it is sampled until both have one.
