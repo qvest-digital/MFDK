@@ -26,7 +26,9 @@ is `None`.
 Normally a wake computes due ticks once each in index order. The
 catch-up budget is one tick for video and data or two for audio,
 raised to at least `ceil(10 ms / tau)` ticks. Beyond this budget a
-replica stops and a singleton resumes according to its state class.
+replica stops and a singleton goes on at the newest tick. Its signal state
+is not reset: it is that of the last tick computed, so a function that
+needs every tick looks for a jump in the tick number.
 The singleton skips computation for missed ticks. Each output's fill
 covers them, the newest the pending queue takes on the hard-rt host and
 every one the clock thread withholds on the pull host.

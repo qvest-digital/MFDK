@@ -163,6 +163,11 @@ impl Component for TcGen {
 }
 ```
 
+`anc` only announces the packet types: the author writes the packets into
+the grain, and MFDK neither frames nor checks them. The timecode example
+does not frame them yet: its grain holds the label and the user bits, two
+little-endian `u32`, not `video/smpte291` packets.
+
 The top level holds `format` (`mfdk-descriptor/v1`), `function` (name and
 compute version), `parameters` (the author's fields), `types` (the named
 struct types the state and parameters use), `components` (one), and the

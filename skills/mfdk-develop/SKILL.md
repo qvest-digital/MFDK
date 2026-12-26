@@ -33,6 +33,10 @@ against the merge base (MFDK-GLD-001) or the last release
 | what an output holds for the same inputs | `compute_version` in `#[mfdk::function(...)]` |
 | the state after a command | `version` in `#[mfdk(...)]` on the state |
 
+Give a new state field a default. Never remove, rename or retype a state field
+or change its default: no check finds it, and a running set cannot take it.
+Declare a parameter `roll` only if its value never reaches an output.
+
 ## The loop
 
 ```

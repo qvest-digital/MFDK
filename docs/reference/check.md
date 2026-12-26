@@ -101,7 +101,7 @@ at rate 25/1 and block 1 the outputs need an MXL history (urn:x-mxl:option:histo
 A domain needs the longest duration of the rates it runs. It is set in
 ns, as `urn:x-mxl:option:history_duration/v1.0` in the `options.json` at
 the MXL domain's root, and a flow created before the change keeps its
-history. A finding never
+history. A longer one takes more [memory](chart.md#pods). A finding never
 fails the step. An input at a larger margin than the reference reader's,
 such as one of an ordered merge, needs more.
 

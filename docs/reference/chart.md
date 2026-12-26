@@ -253,6 +253,20 @@ holds storeMiB: its `sizeLimit` is storeMiB, and the engine requests
 that much `ephemeral-storage`, so the scheduler counts the store against
 the node's disk.
 
+The formula counts 200 ms of history. In an MXL domain with more, raise
+`resources.memoryBaseMiB`, or the engine is killed for memory as the rings
+fill:
+
+```
+extra MiB = 1.1 x the sum over the outputs of
+            (history - 0.2 s) x rate x grain bytes / 1048576
+```
+
+One 1080p50 v210 output at 2 s: 1.8 x 50 x 5529600 bytes are 475 MiB, 523
+with the 1.1. For audio, count 8 bytes per sample and channel, as libmxl
+holds twice the history. Neither the chart nor `mfdk check` warns;
+`mfdk_process_ring_shortfall_bytes` above 0 shows rings larger than the limit.
+
 An output ring holds 200 ms of history plus one grain at the fastest
 rate an instance can run the domain at: its literal rate, or the fastest
 of the rate parameter's allowed rates. A rate parameter without allowed
@@ -334,6 +348,19 @@ zones where they can. The witness avoids every engine's node; the network
 between them has to stay within
 [its limits](../concepts/witness.md#how-far-away-it-may-be). A function
 built for one platform pins `kubernetes.io/arch` on the engines.
+
+### Kubernetes versions
+
+The chart sets no lowest version. CI runs it on Kubernetes 1.37, the
+[deployment guide](../guides/deploy.md) on 1.36.
+
+- A set does not depend on the feature gate `MaxUnavailableStatefulSet`, off by
+  default before 1.35 and from 1.35.4 to 1.36. With it off the API server drops
+  `maxUnavailable: 1`, and the controller still replaces one pod at a time and
+  waits until each is available.
+- `supplementalGroupsPolicy: Strict` takes a container runtime that supports it,
+  such as containerd 2.0 or CRI-O 1.31. From 1.33 the kubelet rejects the pod on
+  a node without one.
 
 ## Roll gate
 

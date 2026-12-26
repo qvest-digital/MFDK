@@ -121,6 +121,10 @@ domain runtime at, and takes its index math from it. It writes the
 scenario's row for its own triple to `<out>`, after three runs of the
 same calls the harness makes:
 
+The run calls no extension hook, so a device that a hook opens is not open.
+A function whose `process` computes on a device needs that device, or a
+stand-in that works there, wherever its rows are recorded or checked.
+
 | run | range | threads | placement and timing | must equal the plain run's |
 |---|---|---|---|---|
 | plain | the scenario's | one | as allocated; each grain on a 4096-byte boundary | -- |
