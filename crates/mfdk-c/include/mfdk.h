@@ -371,7 +371,9 @@ typedef struct mfdk_function {
     /* [init] Declares the function; pure, reads no environment. */
     mfdk_status (*describe)(void* user, mfdk_describer* d);
     /* [apply] Applies one command to the state at its apply point. Writes
-     * a rejection code into reason. No clock, I/O or randomness. */
+     * a rejection code into reason. The codes are a fixed set: the library
+     * keeps each distinct one for the life of the process. No clock, I/O or
+     * randomness. */
     mfdk_fn_result (*reduce)(void* user, void* state, const mfdk_apply_ctx* ctx, uint32_t cmd_type,
                              const void* cmd, mfdk_buf* reason);
     /* [apply] The parameters each tick reads, from the state and the

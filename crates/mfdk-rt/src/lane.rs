@@ -2883,7 +2883,6 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         (digest, outcome)
     }
 
-    /// What to do with pending tick `p` at `now`, or `None` to wait.
     /// Whether a clock step fences a tick whose earliest commit is
     /// `earliest` ([`Fence::clock_fenced`]).
     pub(crate) fn clock_fenced(&self, earliest: u64) -> bool {
@@ -2892,6 +2891,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             .is_some_and(|f| f.clock_fenced(earliest))
     }
 
+    /// What to do with pending tick `p` at `now`, or `None` to wait.
     pub(crate) fn verdict(&mut self, p: &Pending, now: u64) -> Option<Verdict> {
         let profile = self.schedule.profile();
         let allowance = self.schedule.allowance();

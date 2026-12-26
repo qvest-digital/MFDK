@@ -42,7 +42,8 @@
 //! ```text
 //! 0    8         "mfdk-flt"
 //! 8    1         stage: 0 no call, 1 reduce, 2 derive, 3 process
-//! 9    1         1 when a command applied before the tick
+//! 9    1         flags: bit 0 a command applied before the tick, bit 1
+//!                the call is a replay's
 //! 10   8         tick
 //! 18   16        the last command applied before the tick
 //! 34   4         the commands applied in the tick

@@ -1698,9 +1698,10 @@ fn is05_commands<F: mfdk_describe::describe::Component>(
     Vec::new()
 }
 
-/// The IS-05 ports of `n`, each with the flow configured for it, and
-/// each receiver's caps, by its IS-05 command.
+/// Each receiver's caps, by its IS-05 command.
 type Caps = std::collections::BTreeMap<String, mfdk_nmos::caps::Constraints>;
+/// The IS-05 ports of `n`, each with the flow configured for it, and
+/// their [`Caps`].
 fn connection_ports<F: mfdk_describe::describe::Component>(
     n: &nmos::Nmos,
     instance: &start::Booking<F>,
