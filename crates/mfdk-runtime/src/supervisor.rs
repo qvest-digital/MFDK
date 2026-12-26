@@ -182,44 +182,28 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
         }
     }
 
-    /// A revised record can move only an unstarted lane on the same
-    /// definitions. Even with enough build lead, a tick below the
-    /// takeover limit would reopen committed data. The replica
-    /// diverges if it cannot adopt the revision.
     fn follow_record(&mut self) {
         let instance = self.run.plane.instance;
         let math = &instance.math;
-        if let (Some((r, _)), Some(on)) = (self.run.plane.replica, &self.handed)
-            && let now = recorded(r.commands.get().observed())
-            && now != *on
-        {
-            let mut candidate = self.run.schedule;
-            let to = move_start(
-                on.as_ref(),
-                now.as_ref(),
-                &self.start,
-                |i| r.first_tick(&mut candidate, math.now(), i),
-                self.past,
-                |at| instance.start_tick(at),
-            );
-            if let Some(i) = to {
-                log(
-                    events::OUTPUT_BUILT,
-                    &format!("the lane handed over starts at tick {i}"),
-                    json!({"tick": i, "first": i}),
-                );
-                self.handed = Some(now);
-            } else {
-                log(
-                    events::REPLICA_START_MOVED,
-                    "the record moved after the lane started, to a start tick too soon \
-                     to start at, or onto other definitions: diverged",
-                    json!({"at": on.as_ref().map(|r| r.0), "moved_to": now.map(|r| r.0)}),
-                );
-                r.exchange.with(|c, _| c.diverge());
-                self.handed = None;
-            }
-        }
+        let Some((r, _)) = self.run.plane.replica else {
+            return;
+        };
+        let mut candidate = self.run.schedule;
+        follow_record(
+            &r.commands,
+            &mut self.handed,
+            |on, now| {
+                move_start(
+                    on,
+                    now,
+                    &self.start,
+                    |i| r.first_tick(&mut candidate, math.now(), i),
+                    self.past,
+                    |at| instance.start_tick(at),
+                )
+            },
+            || r.exchange.with(|c, _| c.diverge()),
+        );
     }
 
     /// Takes the departure's step, and returns whether it left: the lane is
@@ -701,6 +685,44 @@ fn replica_sample(
     })
 }
 
+/// A revised record can move only an unstarted lane on the same
+/// definitions, from `handed` by `to`. Even with enough build lead, a tick
+/// below the takeover limit would reopen committed data. The replica
+/// diverges if it cannot adopt the revision.
+///
+/// `to` and `diverge` ask for the exchange, whose holders wait for the
+/// commands: they run with the commands free.
+fn follow_record(
+    commands: &replica::Live,
+    handed: &mut Option<Option<Record>>,
+    to: impl FnOnce(Option<&Record>, Option<&Record>) -> Option<u64>,
+    diverge: impl FnOnce(),
+) {
+    let Some(on) = handed else { return };
+    // In a condition the guard would live through its body.
+    let now = recorded(commands.get().observed());
+    if now == *on {
+        return;
+    }
+    if let Some(i) = to(on.as_ref(), now.as_ref()) {
+        log(
+            events::OUTPUT_BUILT,
+            &format!("the lane handed over starts at tick {i}"),
+            json!({"tick": i, "first": i}),
+        );
+        *handed = Some(now);
+    } else {
+        log(
+            events::REPLICA_START_MOVED,
+            "the record moved after the lane started, to a start tick too soon \
+             to start at, or onto other definitions: diverged",
+            json!({"at": on.as_ref().map(|r| r.0), "moved_to": now.map(|r| r.0)}),
+        );
+        diverge();
+        *handed = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +736,29 @@ mod tests {
         let set = Set::new(3, false);
         let r = set.engine(0, [7; 32]).unwrap();
         (set, r)
+    }
+
+    // The exchange is asked for with the commands free: the leader holds it
+    // and asks for them.
+    #[test]
+    fn the_exchange_is_never_asked_for_while_the_commands_are_held() {
+        let (_set, r) = engine();
+        let free = || r.commands.timeline().try_lock().is_ok();
+        // Its log records no build yet.
+        let stale = Some((1, Vec::new()));
+        for moves in [Some(7), None] {
+            let (mut handed, mut asked) = (Some(stale.clone()), Vec::new());
+            let mut diverged = false;
+            let to = |_: Option<&Record>, _: Option<&Record>| {
+                asked.push(free());
+                moves
+            };
+            follow_record(&r.commands, &mut handed, to, || diverged = free());
+            assert_eq!(asked, [true]);
+            assert_eq!(diverged, moves.is_none());
+            assert_eq!(handed, moves.map(|_| None));
+        }
+        r.stop();
     }
 
     // What the replica counts reaches the series of its own name.
