@@ -60,7 +60,7 @@ use mfdk_replica::baseline::{PAGE, Splice, revision_digest};
 use mfdk_replica::contact::{Contact, LEAST_WINDOW, Tick, Timing};
 use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
-use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope, TooLarge};
+use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
 use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy, Starting};
@@ -636,7 +636,7 @@ impl Replica {
             floor_ns: now,
             body,
         };
-        let Some(bytes) = encoded(&entry) else {
+        let Some(bytes) = entry.encoded() else {
             return false;
         };
         let write = async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
@@ -1233,7 +1233,7 @@ impl Replica {
                 if stop.load(Ordering::Acquire) {
                     return false;
                 }
-                let Some(bytes) = encoded(&entry) else {
+                let Some(bytes) = entry.encoded() else {
                     return true;
                 };
                 leader.handing(&entry);
@@ -1676,19 +1676,6 @@ pub(crate) fn fault_record(
     Ok((record, recorded))
 }
 
-/// The bytes of `entry` to write to the log; `None`, with a line, for one
-/// larger than an entry may be, which is not written.
-fn encoded(entry: &Entry) -> Option<Vec<u8>> {
-    let refused = |e: &TooLarge| {
-        log::log(
-            events::REPLICA_ENTRY_REFUSED,
-            "an entry is larger than the log takes and is not written",
-            json!({"bytes": e.bytes, "max": e.max}),
-        );
-    };
-    entry.encode().inspect_err(refused).ok()
-}
-
 /// The voters and slot ordinals an API read was for, and its answer.
 type Classified = (Vec<(NodeId, u32)>, std::io::Result<depart::Api>);
 
@@ -1963,7 +1950,7 @@ impl<M: Marker + Send + Sync> Form<M> {
                     },
                 },
             };
-            if let Some(bytes) = encoded(&entry) {
+            if let Some(bytes) = entry.encoded() {
                 let raft = self.raft.clone();
                 self.writing = Some(tokio::spawn(async move {
                     let _ = raft.client_write(bytes).await;
@@ -2189,7 +2176,7 @@ impl<M: Marker + Send + Sync> Form<M> {
                 apply_ns: now + from.cap.max(to.cap),
             },
         };
-        if let Some(bytes) = encoded(&entry) {
+        if let Some(bytes) = entry.encoded() {
             let _ = within(deadline, self.raft.client_write(bytes)).await;
         }
     }
@@ -4400,8 +4387,8 @@ mod tests {
                     held: vec![("x".repeat(bytes), String::new(), String::new())],
                 },
             };
-            assert!(encoded(&entry(1)).is_some());
-            assert_eq!(encoded(&entry(max)), None);
+            assert!(entry(1).encoded().is_some());
+            assert_eq!(entry(max).encoded(), None);
             return;
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())

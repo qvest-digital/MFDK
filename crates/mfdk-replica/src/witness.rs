@@ -453,7 +453,7 @@ impl Witness {
                 own.then(|| clocks.turn(c, &out, now))
             });
             for entry in verdicts.into_iter().flatten() {
-                if let Ok(bytes) = entry.encode() {
+                if let Some(bytes) = entry.encoded() {
                     let write = self.raft.client_write(bytes);
                     let _ = tokio::time::timeout(TURN, write).await;
                 }
