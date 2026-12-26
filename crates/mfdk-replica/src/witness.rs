@@ -152,7 +152,7 @@ pub struct Engine {
     pub id: NodeId,
     /// The last entry of the newest snapshot it reported.
     pub snapshot: Option<u64>,
-    /// Heard within w.
+    /// [`Contact::in_contact`].
     pub in_contact: bool,
     /// Not heard for [`crate::contact::Timing::silence`]: held silent.
     pub silent: bool,

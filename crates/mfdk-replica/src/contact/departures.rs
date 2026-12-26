@@ -542,9 +542,9 @@ fn all_departing_successor_and_a_producing_peer_read_the_reports() {
     rounds(&mut cs, 0, 20 * MS, &[]);
     assert!(!cs[0].all_departing(false));
     assert!(cs[0].successor(2, 20 * MS) && !cs[0].successor(1, 20 * MS));
-    // Unheard for longer than w but not yet held silent, 2 stays a
-    // successor; held silent, it is none.
-    let gap = 20 * MS + T.w + 2 * PERIOD;
+    // Its last echo older than the silence, but its last report not yet, 2
+    // stays a successor; held silent, it is none.
+    let gap = 20 * MS + T.silence() - PERIOD;
     assert!(!cs[0].in_contact(2, gap) && cs[0].successor(2, gap));
     assert!(!cs[0].successor(2, 20 * MS + T.silence()));
     assert!(cs[0].has_successor(20 * MS));
@@ -586,7 +586,7 @@ fn all_departing_successor_and_a_producing_peer_read_the_reports() {
 }
 
 // At 2 + W an engine's other set is the witness and the witness's an
-// engine; one heard within w counts. At N no voter has another role.
+// engine; one in contact counts. At N no voter has another role.
 #[test]
 fn the_other_set_is_a_voter_of_the_other_role_in_contact() {
     let mut cs = mesh(Some(3));

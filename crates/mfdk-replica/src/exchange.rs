@@ -965,12 +965,13 @@ mod tests {
             }
         });
         assert_eq!(quorum(&a), (false, false));
-        b.period(120 * MS, |to, r| {
+        let late = 97 * MS + TIMING.silence();
+        b.period(late - MS, |to, r| {
             if to == 1 {
-                receive(&mut a, r, Some(7), 121 * MS);
+                receive(&mut a, r, Some(7), late);
             }
         });
-        assert!(!a.majority_contact(121 * MS));
+        assert!(!a.majority_contact(late));
     }
 
     #[test]

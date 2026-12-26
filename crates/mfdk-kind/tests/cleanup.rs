@@ -3,21 +3,8 @@
 //! `helm install` fails with the message in `FAKE_INSTALL`.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-
-const FAKE: &str = r#"#!/bin/sh
-tool=$(basename "$0")
-echo "$tool $*" >> "$FAKE_LOG"
-case "$tool $*" in
-*" get nodes "*) exit 1 ;;
-*" install mxl "*) exit 0 ;;
-*" install "*) echo "$FAKE_INSTALL" >&2; exit 1 ;;
-"kubectl "*" get "*) echo '{"items": []}' ;;
-esac
-exit 0
-"#;
 
 /// The calls of a run whose function install fails with
 /// `message`, and the run's exit code.
@@ -29,9 +16,9 @@ fn failed_install(case: &str, message: &str, function: bool) -> (Vec<String>, Op
     for d in ["bin", "tmp", "checkout", "library"] {
         std::fs::create_dir_all(dir.join(d)).unwrap();
     }
-    let fake = dir.join("bin/fake");
-    std::fs::write(&fake, FAKE).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A file of the repository: one written here can still be open for writing
+    // in a process another test starts, and running it then fails.
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake.sh");
     for tool in ["kind", "helm", "kubectl"] {
         std::os::unix::fs::symlink(&fake, dir.join("bin").join(tool)).unwrap();
     }

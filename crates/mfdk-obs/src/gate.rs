@@ -186,8 +186,14 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
             .filter(|(j, v)| *j != k && v.3)
             .count();
         if *rolls && *up && left <= n / 2 {
+            // A witness that answers and still counts as down.
+            let why = match witness {
+                Some(w) if w.measuring => ": the witness is still measuring",
+                Some(w) if !w.ready => ": the witness is not ready",
+                _ => "",
+            };
             return Err(format!(
-                "taking {addr} leaves {left} of {n} voters up, no majority"
+                "taking {addr} leaves {left} of {n} voters up, no majority{why}"
             ));
         }
     }
@@ -465,13 +471,17 @@ mod tests {
             ..w.clone()
         };
         let err = decide(&w2("engines"), &engines, Some(&measuring));
-        assert!(err.is_err(), "witness measuring");
+        assert!(
+            err.unwrap_err().ends_with("the witness is still measuring"),
+            "witness measuring"
+        );
         let unready = Page {
             ready: false,
             ..w.clone()
         };
+        let err = decide(&w2("engines"), &engines, Some(&unready));
         assert!(
-            decide(&w2("engines"), &engines, Some(&unready)).is_err(),
+            err.unwrap_err().ends_with("the witness is not ready"),
             "witness unready"
         );
         assert_eq!(

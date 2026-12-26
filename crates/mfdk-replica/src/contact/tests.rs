@@ -537,7 +537,7 @@ fn a_new_incarnation_counts_after_the_old_one_is_accepted_again() {
     c.name(12, "1");
     echo(&mut c, 2, 1, MS);
     c.name(2, "1");
-    let later = 2 * MS + T.w;
+    let later = 2 * MS + T.silence();
     echo(&mut c, 12, 2, later);
     echo(&mut c, 3, 1, later);
     c.name(3, "2");
@@ -4298,6 +4298,7 @@ fn an_unverified_clock_holds_no_start_check() {
 }
 
 mod evidence;
+mod far;
 mod late_change;
 mod listed;
 mod log_order;

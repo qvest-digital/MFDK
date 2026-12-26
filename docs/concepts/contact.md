@@ -352,7 +352,12 @@ stateDiagram-v2
 The timeout is the minimum election timeout. A leader no quorum has
 acknowledged in its term yet is timed from when the gate first saw it
 lead. Majority contact requires a majority of every counted set to
-echo a report sent within w. The local voter counts where named.
+be in contact: it echoed a report sent within w, or within the silence
+w + D + min(M, 2 ms) while each of its last 128 exchanges places its clock
+[within g](verification.md#the-clock-guard) of this voter's and is fast
+enough for that ([limits](witness.md#how-far-away-it-may-be)). A tick waits
+for its echoes up to its bound, so a voter that far away still lets it
+pass. The local voter counts where named.
 A peer supplies an echo only while named as a voter in its own
 configuration, including while in shadow. A restart-only answer
 invalidates its previous echo. Initial readiness counts distinct

@@ -461,6 +461,9 @@ pub struct Case {
     pub hidden_ms: u64,
     /// One-way delay range of every message, in ns.
     pub delay: (u64, u64),
+    /// A voter farther away than the others: what every message it sends,
+    /// and every one to it, takes longer, in ns.
+    pub far: Option<(usize, u64, u64)>,
 }
 
 impl Case {
@@ -517,6 +520,7 @@ impl Case {
             snapshot_every: None,
             hidden_ms: 0,
             delay: (100_000, 600_000),
+            far: None,
         }
     }
 
@@ -1201,7 +1205,12 @@ impl Sim<'_> {
             return;
         }
         let (lo, hi) = self.case.delay;
-        let at = self.t + self.rng.range(lo, hi);
+        let farther = match self.case.far {
+            Some((v, sends, _)) if v == from => sends,
+            Some((v, _, hears)) if v == to => hears,
+            _ => 0,
+        };
+        let at = self.t + self.rng.range(lo, hi) + farther;
         self.sent += 1;
         self.queue.insert((at, self.sent), (from, to, msg));
     }
