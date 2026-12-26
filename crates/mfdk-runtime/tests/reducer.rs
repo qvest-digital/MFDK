@@ -1503,7 +1503,7 @@ fn an_engine_with_a_snapshot_of_the_voided_command_stays_out() {
 // keeps its timeline and its divergence until it takes the state of one.
 #[test]
 fn an_engine_beside_a_donor_does_not_recompute() {
-    let (_set, replicas, leads, _) = set();
+    let (_set, replicas, leads, _) = form(Set::unled());
     all_commit(&mut fences(&replicas), 0);
     let out = &replicas[(leads + 1) % 3];
     let slot = applied(&replicas);
