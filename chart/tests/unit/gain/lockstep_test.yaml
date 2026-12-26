@@ -9,11 +9,11 @@ tests:
       - equal: {path: spec.replicas, value: 3}
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
       - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/mode"]', value: n}
-  - it: renders one engine at replicaCount 1 and keeps the quorum
+  - it: renders every configured engine at the default replicaCount 1
     set: {replicaCount: 1}
     documentSelector: *engine
     asserts:
-      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.replicas, value: 3}
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
   - it: sizes the set, the quorum and the members from the configured count
     set: {replicaCount: 5, mfdk: {component: {replicas: 5}}}

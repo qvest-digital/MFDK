@@ -41,13 +41,10 @@ witness says.
 {{- end -}}
 
 {{/*
-spec.replicas of the engine set: 0 parked, else the mode's engines. A
-profile offering lockstep alone renders replicaCount itself, 1 or N.
+spec.replicas of the engine set: 0 parked, else the mode's engines.
 */}}
 {{- define "mfdk.engineReplicas" -}}
-{{- $p := .Values.mfdk.profile -}}
 {{- if eq (int .Values.replicaCount) 0 -}}0
-{{- else if and $p.lockstep (not $p.singleton) (not $p.witness) -}}{{ .Values.replicaCount }}
 {{- else -}}{{ include "mfdk.engines" . }}
 {{- end -}}
 {{- end -}}

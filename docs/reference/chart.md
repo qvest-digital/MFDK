@@ -87,7 +87,7 @@ descriptor's parameters.
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
 | `config` | the parameters' defaults | the function's parameters |
-| `replicaCount` | `1` | 0 parks the instance, 1 runs it; a lockstep-only profile also takes N |
+| `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; a lockstep-only profile also takes N, which runs the same |
 | `image` | `options.image` | the engine image |
 | `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity` | empty | engine placement |
 | `runtimeClassName` | `""` | the engines' RuntimeClass; never the witness's |
@@ -176,7 +176,7 @@ flowchart TB
 
 | | 1 | n | 2w |
 |---|---|---|---|
-| engine `spec.replicas` | 1 | `mfdk.component.replicas`, or `replicaCount` for a lockstep-only profile | 2 |
+| engine `spec.replicas` | 1 | `mfdk.component.replicas` | 2 |
 | `podManagementPolicy` | OrderedReady | Parallel | Parallel |
 | `maxUnavailable`, `minReadySeconds` | -, 0 | 1, 10 | 1, 10 |
 | engine `ready-min` | 1 | floor(N/2) + 1 | 1 |

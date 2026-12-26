@@ -531,7 +531,7 @@
     },
     "redundancy": false,
     "replicaCount": {
-      "description": "0 parks the instance, mfdk.component.replicas (3, 5) runs that many\nengines, and 1 runs one engine of them.",
+      "description": "0 parks the instance; 1, or the count mfdk.component.replicas (3, 5)\nholds, runs that many engines.",
       "enum": [
         0,
         1,

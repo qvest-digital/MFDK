@@ -799,7 +799,7 @@ fn describe_properties(
     let parked = "0 parks the instance, 1 runs it";
     let text = if modes == [Mode::Lockstep] {
         format!(
-            "0 parks the instance, mfdk.component.replicas ({}) runs that many\nengines, and 1 runs one engine of them.",
+            "0 parks the instance; 1, or the count mfdk.component.replicas ({})\nholds, runs that many engines.",
             counted(counts)
         )
     } else {
