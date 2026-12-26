@@ -47,6 +47,9 @@ persistent volume.
   its incarnation, snapshot, log and vote. One that held any of them
   first records that it did, and no later emptying removes the record,
   so an emptied store is never taken for one that held nothing yet.
+- A store whose log is purged past its snapshot has no state for what the
+  log lacks. Its process ended while it emptied the store, or before the
+  snapshot it was receiving was written. The next open empties it in place.
 - The bound counts bytes, and tmpfs charges each file in whole pages.
   The `emptyDir`'s `sizeLimit` is twice the bound, so kubelet eviction
   never comes before `store_full`.
@@ -69,9 +72,11 @@ never replaces a snapshot with an older one, by last log id.
 
 A snapshot whose state does not decode, or that belongs to an instance of
 another config hash, is refused: at start, with exit code 78; at
-install, the store is left as it was and marked refused, openraft
-stops, and the replica exits 78. [Joins](joins.md) covers what a
-snapshot carries and what an install changes.
+install, the snapshot is not written, the store is marked refused,
+openraft stops, and the replica exits 78. The log is purged up to that
+snapshot by then, so the next open empties the store.
+[Joins](joins.md) covers what a snapshot carries and what an install
+changes.
 
 ## Channels
 
