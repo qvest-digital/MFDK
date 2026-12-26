@@ -20,7 +20,7 @@ use mfdk_rt::ring::Producer;
 use mfdk_rt::schedule::{Schedule, Timing};
 use mfdk_rt::start::Start;
 use mfdk_time::{ClockStatus, Mxl};
-use openraft::RaftMetrics;
+use openraft::{LogId, RaftMetrics};
 use serde_json::{Value, json};
 
 use crate::control::{Control, Run};
@@ -488,7 +488,7 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
             ClockStatus::read(&instance.math).map_or(0, |c| c.kernel_tai_offset_s)
         });
         let verified = sample.verified;
-        let applying = (r.exchange).with(|c, _| c.behind(m.last_applied));
+        let applying = applying(r, m.last_applied);
         obs.replica(sample);
         let mut nodes = config.nodes();
         let seat = nodes.find(|(_, n)| n.slot == witness::SLOT);
@@ -627,6 +627,12 @@ fn monitors(nmos: Option<&(nmos::Nmos, Arc<nmos::Served>)>) -> Option<&monitor::
     nmos.and_then(|(n, _)| n.monitors.as_deref())
 }
 
+/// Whether `r`, whose log is applied through `applied`, knows of a newer
+/// commit.
+fn applying(r: &replica::Replica, applied: Option<LogId<NodeId>>) -> bool {
+    r.exchange.with(|c, _| c.behind(applied))
+}
+
 /// The newest configuration of `r`'s set, as `/replicas` and `/status`
 /// carry it.
 fn configuration(r: &replica::Replica) -> Value {
@@ -730,6 +736,7 @@ mod tests {
     use crate::obs::tests::{obs, value};
     use mfdk_replica::depart::T_GATE;
     use mfdk_replica::exchange::tai_now;
+    use openraft::CommittedLeaderId;
 
     /// Slot 0 of a set of three, alone.
     fn engine() -> (Set, replica::Replica) {
@@ -758,6 +765,26 @@ mod tests {
             assert_eq!(diverged, moves.is_none());
             assert_eq!(handed, moves.map(|_| None));
         }
+        r.stop();
+    }
+
+    // A replica that knows of a commit its log has not applied exports so. In
+    // a running engine that lasts for milliseconds, or it withdraws.
+    #[test]
+    fn a_replica_behind_the_log_exports_applying() {
+        let (_set, r) = engine();
+        let o = obs("lockstep");
+        let exported = || {
+            let behind = applying(&r, r.raft.metrics().borrow().last_applied);
+            o.set_lifecycle(lane_lifecycle(None, true, false, false, true, behind));
+            let text = o.registry.render();
+            ["starting", "applying"]
+                .map(|s| value(&text, &format!("mfdk_lifecycle_state{{state=\"{s}\"}}")))
+        };
+        assert_eq!(exported(), [1.0, 0.0]);
+        let newer = LogId::new(CommittedLeaderId::new(1, r.id), 100);
+        r.exchange.with(|c, _| c.note_commit(newer));
+        assert_eq!(exported(), [0.0, 1.0]);
         r.stop();
     }
 
