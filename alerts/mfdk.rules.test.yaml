@@ -1,5 +1,5 @@
 # promtool test rules alerts/mfdk.rules.test.yaml: each alert fires on
-# the fault it names, for its booking only, not before its `for` runs
+# the fault it names, for its release only, not before its `for` runs
 # out, and not once the fault clears. Release r has the faults, release
 # q beside it none.
 rule_files: [mfdk.rules.yaml]

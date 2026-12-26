@@ -499,7 +499,7 @@ jobs:
 
       # A fresh `mfdk new` scaffold on this checkout: its workflow through
       # actionlint, the commands that workflow runs, unedited, and its
-      # hard-rt binary booked as a singleton, with the capabilities this
+      # hard-rt binary run as a singleton, with the capabilities this
       # container's root holds.
       - name: Scaffold
         run: |
