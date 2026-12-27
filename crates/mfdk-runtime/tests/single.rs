@@ -1598,7 +1598,8 @@ fn a_power_loss_between_a_commands_sync_and_its_stamps_loses_no_command() {
 }
 
 // A command that killed the process before its stamp reached the disk is
-// not stamped again, or each restart would die of it once more.
+// not stamped again, or each restart would die of it once more. The log of
+// the restart names it once.
 #[test]
 fn a_crash_on_a_command_without_its_stamp_does_not_repeat() {
     if child() {
@@ -1617,7 +1618,17 @@ fn a_crash_on_a_command_without_its_stamp_does_not_repeat() {
         at += 4 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
     }
     std::fs::write(&path, &bytes[..last]).unwrap();
-    assert_eq!(spawn(name, dir.path(), "restart", 5).0, None, "died again");
+    let dropped = r#""event":"fault.command_dropped""#;
+    let (died, log) = spawn(name, dir.path(), "restart", 5);
+    assert_eq!(died, None, "died again");
+    let mut lines = log.lines().filter(|l| l.contains(dropped));
+    let line: Value = serde_json::from_str(lines.next().expect("no line names it")).unwrap();
+    assert_eq!(
+        (&line["name"], &line["level"]),
+        (&json!("park"), &json!("warn"))
+    );
+    assert_eq!(line["id"].as_str().unwrap().len(), 32);
+    assert_eq!(lines.next(), None);
 }
 
 // A sync that fails ends the singleton with the journal's error, and the

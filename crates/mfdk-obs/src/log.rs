@@ -112,6 +112,7 @@ pub mod events {
     pub const REPLICA_SHADOW_UNRECORDED: Event = event("replica.shadow_unrecorded", Warn);
     pub const FAULT_RECORD: Event = event("fault.record", Warn);
     pub const FAULT_RECORD_NOT_CLEARED: Event = event("fault.record_not_cleared", Warn);
+    pub const FAULT_COMMAND_DROPPED: Event = event("fault.command_dropped", Warn);
     pub const FAULT_UNATTRIBUTED: Event = event("fault.unattributed", Error);
     pub const FAULT_REVERSAL: Event = event("fault.reversal", Warn);
     pub const DEPARTURE_CLASS: Event = event("departure.class", Info);
@@ -200,6 +201,7 @@ pub mod events {
         REPLICA_SHADOW_UNRECORDED,
         FAULT_RECORD,
         FAULT_RECORD_NOT_CLEARED,
+        FAULT_COMMAND_DROPPED,
         FAULT_UNATTRIBUTED,
         FAULT_REVERSAL,
         DEPARTURE_CLASS,

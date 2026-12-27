@@ -324,6 +324,7 @@ runtime leaves it as the environment gives it.
 | `replica.no_majority_hash` | error | a unit without a strict majority hash |
 | `replica.shadow_unrecorded` | warn | units withheld in shadow not recorded, the ring to the decider full; `units` |
 | `fault.record`, `fault.record_not_cleared` | warn | the fault record at start; a record not cleared |
+| `fault.command_dropped` | warn | a singleton's restart dropped a command: the process died in a call that ran on it before its apply point was [on disk](../concepts/reducer.md#a-singletons-journal). It has no record, and its client got no answer that accepted it; `id` and `name` |
 | `fault.unattributed` | error | a majority halted at a tick that applied no command |
 | `fault.reversal` | warn | commands voided after their ticks were on air |
 | `departure.class`, `departure.step`, `departure.api` | info, info, warn | a replica's departure |

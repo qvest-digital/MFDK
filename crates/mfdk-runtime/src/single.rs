@@ -485,8 +485,18 @@ impl Single {
             let taken = match &caller {
                 Some(_) if envelope.received.tai < stale => Err(Forward::NotLeading),
                 // Nobody was told of its stamp, and the process died of it:
-                // voided, as a verdict voids one whose stamp is on disk.
-                None if self.died_of(id.0) => Err(Forward::NotLeading),
+                // dropped, as a verdict voids one whose stamp is on disk.
+                None if self.died_of(id.0) => {
+                    let (id, name) = (mfdk_api::id_string(id), &envelope.name);
+                    log::log(
+                        events::FAULT_COMMAND_DROPPED,
+                        &format!(
+                            "command {id} ({name}) dropped: the process died in a call that ran on it"
+                        ),
+                        serde_json::json!({"id": id, "name": name}),
+                    );
+                    Err(Forward::NotLeading)
+                }
                 _ => leader.receive(envelope).map_err(Forward::Refused),
             };
             match (taken, caller) {

@@ -234,8 +234,8 @@ journal thread                        reducer thread, once per tick
   fails in between, the restart finds the command but perhaps not its
   stamp. It then stamps it anew, in the order received, so the command can
   apply at another point. One the [fault record](faults.md#the-fault-record)
-  names as applied when the process died is dropped instead, without a
-  record of it.
+  names as applied when the process died is dropped instead: it has no
+  record, and `fault.command_dropped` in the log names it.
 - An observation or a Void that was not on disk is observed or decided
   again after the restart.
 - The API gives a command up 2 s after receipt and answers `not_applied`.
