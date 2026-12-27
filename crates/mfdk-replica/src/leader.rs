@@ -3495,6 +3495,67 @@ mod tests {
         }
     }
 
+    // A new leader finds engine 2, the last of the key the log names, withdrawn
+    // and asking to depart, and engine 3, the only one that could follow, not
+    // ready. It names 2 again, which stays in flight past HOLD, and 3 turns
+    // ready meanwhile. The departure waits past HOLD for the naming of 3's
+    // key: before it, the output would have no engine until 3 is named.
+    #[test]
+    fn a_departure_waits_past_the_hold_for_a_ready_engine_not_named_yet() {
+        use crate::contact::tests::naming;
+        use crate::depart::Class;
+        use crate::store::Change;
+        let mut cs = three_hashes([7; 32]);
+        cs[1].set_identity([2; 32], Default::default(), [7; 32]);
+        for c in &mut cs {
+            c.follow(Change::Committed(&naming(&[2], 2, NOW, 1)), NOW - 100 * MS);
+        }
+        cs[0].set_built(false, false);
+        cs[2].set_ready(false);
+        cs[1].withdraw(NOW);
+        cs[1].depart(Some(Class::Eviction), false);
+        let mut l = leader();
+        let mut namings = vec![];
+        let led = NOW + 20 * MS;
+        for now in (NOW + 12 * MS..led + 2 * HOLD).step_by(crate::contact::PERIOD as usize) {
+            cs[2].set_ready(now >= led + HOLD / 2);
+            for c in &mut cs {
+                c.set_processed(Some(now), None);
+            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
+            // The runtime's leader takes a turn every 100 ms.
+            if now < led || !(now - led).is_multiple_of(100 * MS) {
+                continue;
+            }
+            if let Some(entry) = l.name(&Harness, &mut cs[0], &[], None, now) {
+                let Body::Baseline {
+                    order,
+                    key,
+                    apply_ns,
+                    ..
+                } = entry.body
+                else {
+                    panic!("{entry:?}");
+                };
+                namings.push((now - led, key[0]));
+                let logged = naming(&order, key[0], apply_ns, 1 + namings.len() as u64);
+                for c in &mut cs {
+                    c.follow(Change::Stored(&logged), now);
+                    c.follow(Change::Committed(&logged), now);
+                }
+                cs[1].resume();
+            }
+            if !l.depart(&Harness, &mut cs[0], &[], 1, now).is_empty() {
+                let keys: Vec<_> = namings.iter().map(|n| n.1).collect();
+                let at = now - led;
+                assert_eq!(keys, [2, 1], "departs after {at} ns, named {namings:?}");
+                assert!(at > HOLD, "within the hold: {at}");
+                return;
+            }
+        }
+        panic!("never departed, named {namings:?}");
+    }
+
     // Engine 2 alone computes under the key the log names last, and departs:
     // its departure waits until the log holds a naming of the others' key,
     // and then applies where the outputs switch to it. A new leader, which
