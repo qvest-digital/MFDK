@@ -39,7 +39,7 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
 | `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
 | `GET /api/v1/time` | `tai`, the replica's clock, and `floor`, the highest [stamping floor](../concepts/commands.md#stamping) its log recorded: it moves only with a log entry, so on a set without commands it can lie far behind `tai`. Both are instants |
-| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`, or null before the first |
+| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`, or null before the first, 0 on a singleton |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema, and the `telemetry` topics with their type and `maxHz` |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
@@ -689,8 +689,9 @@ The return path is taken only when it starts with one `/`, has at most
 
 The role comes from the access token. A session serves requests until
 its ID token expires. `renewBy` lies 60 s before that when the session
-holds a refresh token, else at the expiry; with one, from then `GET /auth/session` renews it with the
-refresh token and the role the issuer holds now. While the issuer cannot
+holds a refresh token, else at the expiry; with one, from then
+`GET /auth/session` renews it with the refresh token and the role the
+issuer holds now. While the issuer cannot
 be reached, or every token is refused for want of its keys, it answers
 200 and the session serves requests for 15 minutes past the expiry. A
 renewal the issuer refuses, as when another tab already used the refresh
@@ -715,7 +716,8 @@ limit:
 `issuer`, `subject`, `client` and `roles`. The outcome is what the
 client was answered: the record's status or the problem's code, or
 `abandoned` when the request ended before its answer, as when the
-client went away. A command answered `not_applied` can still commit.
+client went away. A command answered `not_applied` can still commit
+([on a singleton](../concepts/reducer.md#what-a-singletons-answer-promises)).
 `mfdk_audit_records_dropped_total` counts records stdout refused. A
 request refused 401 or 403 is an `auth.refused` record instead, under
 the event rate limit: its `method`, `target` and `status`, and the

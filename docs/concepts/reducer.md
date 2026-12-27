@@ -224,26 +224,25 @@ journal thread                        reducer thread, once per tick
 
 - An immediate command waits for its own sync, then for the next tick the
   reducer takes. It applies at the first tick that starts at least
-  `c`, 4 ms, after the start of that one. Without a write-ahead that is 20
-  to 40 ms after the sync at 50p, 40 to 80 ms at 25p, and about 24 ms at
-  1 ms audio blocks without inputs. What arrives during a sync shares the next one.
-- A command answered as accepted has its entry on disk: after a crash of
-  the process or a loss of power it applies at the point the answer named,
-  as long as the directory is kept.
+  `c`, 4 ms, after the start of the tick the reducer took. Without a
+  write-ahead that is 20 to 40 ms after the sync at 50p, 40 to 80 ms at
+  25p, and about 24 ms at 1 ms audio blocks without inputs. What arrives
+  during a sync shares the next one.
 - A command can be on air before its answer. If the process or the power
   fails in between, the restart finds the command but perhaps not its
-  stamp. It then stamps it anew, in the order received, so the command can
-  apply at another point. One the [fault record](faults.md#the-fault-record)
-  names as applied when the process died is dropped instead: it has no
-  record, and `fault.command_dropped` in the log names it.
+  stamp. It then stamps it anew, in the order received and however old it
+  is, so the command can apply at another point. One the
+  [fault record](faults.md#the-fault-record) names as applied when the
+  process died is dropped instead: it has no record, and
+  `fault.command_dropped` in the log names it. [What an answer
+  promises](#what-a-singletons-answer-promises) says what the client knows.
+- A clean stop drops the commands without a stamp, so none applies at a
+  start that can be hours away.
 - An observation or a Void that was not on disk is observed or decided
   again after the restart.
-- The API gives a command up 2 s after receipt and answers `not_applied`.
-  When the disk takes that long, a command can already be stamped, or be
-  written and stamped at the next start, and still apply.
 - A write that fails, as on a full disk, ends the process with exit 1 and
-  `journal append: ...` or `journal compact: ...`. A command that waited for
-  it is not answered as accepted, and the restart can still apply it.
+  `journal append: ...` or `journal compact: ...`. What the failed append
+  wrote is cut off again, since the kernel can drop pages it failed to write.
 - The journal, `MFDK_STORE/journal`, holds one frame per write, with a
   check: commands as received, entries with their index, and up to which
   command all are stamped or refused.
@@ -254,9 +253,9 @@ journal thread                        reducer thread, once per tick
 - A start replays the snapshot, `journal.snapshot`, then the entries above
   it, then the commands without a stamp. A frame cut short or failing its
   check at the end is a torn write and is cut off; one before the end is
-  damage to entries already answered, and the start fails. The journal carries the instance's
-  config hash in `MFDK_STORE/config`; a journal of another hash is
-  refused, exit 78.
+  damage to entries already answered, and the start fails. The journal
+  carries the instance's config hash in `MFDK_STORE/config`; a journal of
+  another hash is refused, exit 78.
 - At 4096 entries or 6 MiB above the snapshot, the state is written to a
   new snapshot, synced and renamed over the old one. Only then is the
   journal cut back to the commands without a stamp and the entries from
@@ -279,10 +278,29 @@ journal thread                        reducer thread, once per tick
   It has no window, skew or hold, since no peer is waited for, and no M,
   which in a set makes up for a processed end that lies M behind the clock.
 - The leader takes its first turn once the lane is built. A command
-  posted in the start hold waits for it. A turn drops each command
-  received more than 2 s less 62 ms before, as a replica's leader does, so
-  one answered `not_applied` before its stamp does not commit.
+  posted in the start hold waits for it in memory, not in the journal. A
+  turn drops each command received more than 2 s less 62 ms before, as a
+  replica's leader does.
 
 The directory is the pod's `emptyDir` on disk, or the claim of a
 `persistent` profile. An `emptyDir` lives as long as the pod: a container
 restart replays the journal, a pod replacement starts empty.
+
+### What a singleton's answer promises
+
+The API answers a command within 2 s of its receipt, or once an accepted
+one applied. The promise holds over a stop, a kill, a loss of power and a
+write that fails, as long as the directory is kept:
+
+| answer | the command |
+|---|---|
+| accepted, 200 or 202 | its stamp is on disk: it keeps the apply point the answer names |
+| refused, any other problem than `not_applied` | it never applies |
+| 503 `not_applied` with the detail `no leader stamped it` | it never applies, so a repeat is safe with or without a key |
+| any other 503 `not_applied`, or no answer | open: it can have applied, apply later, also after a restart, or never apply |
+
+An open command is sent again with the same payload and
+`Idempotency-Key`: the answer is then the first copy's, or the repeat
+applies in its place. Without a key it can apply twice. The
+[Connection API](nmos.md#connection-api) answers an open activation 500, and
+503 only one that never applies.

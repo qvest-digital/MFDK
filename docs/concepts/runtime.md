@@ -105,7 +105,7 @@ The engine's; the witness has [its own](witness.md#the-binary).
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
-| 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+| 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, a replica's store, its config hash or a peer's wire version while joining was refused, or a singleton's [journal](reducer.md#a-singletons-journal) is of another format or config hash |
 
 On a pull domain, `PullTick::run` catches a panic and returns
 `Err(Stop::Fault { tick })`. The [timecode loop](../../examples/timecode/src/main.rs)

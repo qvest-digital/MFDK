@@ -604,9 +604,9 @@ and for each kind of mode the profile offers, `replicated` covering
 lockstep and 2 + W. A domain without outputs has none. The figure is
 `L + tau + K + C`, with the terms of the
 [admission checks](#admission). L is the least lead a command is
-stamped with, `c + w + 2g + M`: c is 4 ms, g
-the declared clock guard, 6 ms by default, and M the input margin. Aligning to the tick grid adds up to one
-tick, and a command with a build lead adds that lead.
+stamped with, `c + w + 2g + M`: c is 4 ms, g the declared clock guard,
+6 ms by default, and M the input margin. Aligning to the tick grid adds
+up to one tick, and a command with a build lead adds that lead.
 
 A singleton has no w and no g, and
 [reduces a tick](../concepts/reducer.md#when-a-tick-is-reduced) at least

@@ -402,7 +402,9 @@ No action below needs a pod deleted unless it says so. Deleting one can
 stop the output: in a set, do it only while
 [every other voter is ready](../concepts/runtime.md#an-unready-pod); a
 singleton's output stops until its new pod runs, and it loses its commands
-unless its profile is `persistent`.
+unless its profile is `persistent`. A changed chart value or container
+limit replaces the pods too: a set rolls engine by engine, a singleton's
+output stops as above.
 
 | alert | severity | fires when, and what to do |
 |---|---|---|

@@ -101,7 +101,8 @@ apart at the same rate, so an engine takes 40 writes a second over both,
 and each engine of a set counts its own.
 
 After a 503 or a 500 read `/staged` before sending again: a leader lost
-after it took the command may have committed it.
+after it took the command may have committed it. On a singleton only the
+500 [leaves that open](reducer.md#what-a-singletons-answer-promises).
 
 A PATCH is merged with what is staged when it is received, and the log
 takes the whole result. Of two PATCHes of one port at the same time, the
