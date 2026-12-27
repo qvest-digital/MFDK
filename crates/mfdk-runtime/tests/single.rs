@@ -153,6 +153,69 @@ fn memory() -> tempfile::TempDir {
     tempfile::tempdir_in("/dev/shm").unwrap()
 }
 
+/// How the disk under a directory behaves, by the directory's path.
+static DISKS: Mutex<BTreeMap<std::path::PathBuf, Arc<Disk>>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct Disk {
+    /// How long a sync takes, in ms.
+    slow: AtomicU64,
+    /// A sync fails with ENOSPC.
+    full: AtomicBool,
+    /// How much of the journal the last sync brought to the disk, in bytes.
+    synced: AtomicU64,
+}
+
+/// A directory whose syncs the returned disk governs.
+fn disk() -> (tempfile::TempDir, Arc<Disk>) {
+    let dir = memory();
+    let disk = Arc::new(Disk::default());
+    let path = dir.path().to_owned();
+    DISKS.lock().unwrap().insert(path, disk.clone());
+    (dir, disk)
+}
+
+/// Stands in for the C library's in this test binary, which the standard
+/// library's `File::sync_data` calls.
+// SAFETY: the signature is the one of the C library, whose contract the
+// system call keeps; no other object of this binary defines the symbol.
+#[unsafe(no_mangle)]
+extern "C" fn fdatasync(fd: libc::c_int) -> libc::c_int {
+    let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_default();
+    let disks = DISKS.lock().unwrap_or_else(|e| e.into_inner());
+    let disk = path.parent().and_then(|dir| disks.get(dir)).cloned();
+    drop(disks);
+    let Some(disk) = disk else {
+        // SAFETY: the caller's descriptor, passed on.
+        return unsafe { libc::syscall(libc::SYS_fdatasync, fd) as libc::c_int };
+    };
+    let written = std::fs::metadata(&path).map_or(0, |m| m.len());
+    std::thread::sleep(Duration::from_millis(disk.slow.load(Ordering::Acquire)));
+    if disk.full.load(Ordering::Acquire) {
+        // SAFETY: errno is the calling thread's own.
+        unsafe { *libc::__errno_location() = libc::ENOSPC };
+        return -1;
+    }
+    disk.synced.store(written, Ordering::Release);
+    0
+}
+
+/// What a power loss now leaves of `dir`: its files, the journal cut to
+/// what is synced.
+fn after_power_loss(dir: &Path, disk: &Disk) -> tempfile::TempDir {
+    let left = memory();
+    let synced = disk.synced.load(Ordering::Acquire);
+    for file in std::fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), left.path().join(file.file_name())).unwrap();
+    }
+    let journal = std::fs::File::options()
+        .write(true)
+        .open(left.path().join("journal"));
+    journal.unwrap().set_len(synced).unwrap();
+    left
+}
+
 fn run(dir: &std::path::Path) -> Running {
     start(dir, [1; 32], |_| {}).unwrap_or_else(|e| panic!("{}", e.message))
 }
@@ -905,10 +968,11 @@ fn a_fault_in_reduce_is_voided_in_the_journal_and_a_restart_does_not_repeat_it()
 #[test]
 fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
     use mfdk_replica::entry::{Body, Entry};
+    use mfdk_replica::journal::Record;
     let dir = memory();
     // Three entries short of a compaction: the first turn's entry that
-    // enables the commands, then set, then park, whose write compacts
-    // before it applies.
+    // enables the commands, then set, then park, after which the next turn
+    // compacts before it decides on the fault.
     let (mut journal, _) = mfdk_replica::journal::Journal::open(dir.path()).unwrap();
     let body = Body::Commands(Vec::new());
     let empty = (Entry {
@@ -918,8 +982,9 @@ fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
     })
     .encode()
     .unwrap();
-    for _ in 0..mfdk_replica::store::SNAPSHOT_ENTRIES - 3 {
-        journal.append(&empty).unwrap();
+    for index in 1..=mfdk_replica::store::SNAPSHOT_ENTRIES - 3 {
+        let body = empty.clone();
+        journal.write(&[Record::Entry { index, body }]).unwrap();
     }
     drop(journal);
     let mut first = run(dir.path());
@@ -967,7 +1032,7 @@ fn a_journal_of_another_format_is_refused() {
         std::fs::read_to_string(&format).unwrap(),
         mfdk_replica::journal::FORMAT
     );
-    std::fs::write(&format, "mfdk-singleton-journal 2\n").unwrap();
+    std::fs::write(&format, "mfdk-singleton-journal 1\n").unwrap();
     let refused = start(dir.path(), [1; 32], |_| {}).err().expect("refused");
     assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
     assert!(
@@ -1385,4 +1450,147 @@ fn ticks_a_late_reducer_missed_still_get_their_params() {
         std::thread::sleep(Duration::from_millis(5));
     }
     s.end();
+}
+
+// While each sync of the journal takes 300 ms, no tick waits for it. A
+// command applies only once it is on disk, commands apply in the order they
+// were sent, and one sent again is answered with the first one's record.
+#[test]
+fn a_slow_journal_delays_a_command_and_no_tick() {
+    const SLOW: u64 = 300;
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    let before = s.late.lock().unwrap().len();
+    disk.slow.store(SLOW, Ordering::Release);
+    let api = s.api;
+    let send = |to: u64| {
+        let key = format!("idempotency-key: {to}\r\n");
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        let sent = tai_now();
+        let (status, record) = request(api, "POST", "/api/v1/commands/set", &body, &key);
+        assert_eq!(status, 200, "{record}");
+        let at = record["activation"]["activation_time"].as_str().unwrap();
+        let at = mfdk_api::activation::parse_time(at).unwrap();
+        assert!(at >= sent + SLOW * 1_000_000, "applied before its sync");
+        (at, record["id"].clone())
+    };
+    let sent = std::thread::scope(|scope| {
+        let sent = [2, 3, 4, 5].map(|to| {
+            let sent = scope.spawn(move || send(to));
+            std::thread::sleep(Duration::from_millis(40));
+            sent
+        });
+        sent.map(|s| s.join().unwrap())
+    });
+    assert!(sent.is_sorted_by_key(|(at, _)| *at), "{sent:?}");
+    let last = Harness.first_index_from(rate(), sent[3].0);
+    assert_eq!(s.params(last), 5);
+    let (_, again) = request(
+        api,
+        "POST",
+        "/api/v1/commands/set",
+        r#"{"args": {"to": 2}}"#,
+        "idempotency-key: 2\r\n",
+    );
+    assert_eq!(again["id"], sent[0].1, "{again}");
+    assert_eq!(s.params(last + 60), 5, "the repeat applied nothing");
+    let applied: Vec<u64> = s.ran.lock().unwrap().values().flatten().copied().collect();
+    assert!(applied.is_sorted(), "{applied:?}");
+    // A loaded runner can leave a tick late; one sync waited for leaves 15.
+    let late = s.late.lock().unwrap().len() - before;
+    assert!(late < 5, "{late} ticks late");
+    s.end();
+}
+
+// A command on air whose stamp a power loss took is not answered yet. The
+// restart finds it as received, stamps it anew and keeps it, and so does
+// every restart after that. One answered keeps the apply point it was
+// answered with.
+#[test]
+fn a_power_loss_between_a_commands_sync_and_its_stamps_loses_no_command() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(300, Ordering::Release);
+    let api = s.api;
+    let sent = std::thread::spawn(move || post(api, "set", r#"{"args": {"to": 7}}"#));
+    let deadline = Instant::now() + STUCK;
+    while s.ran.lock().unwrap().values().next_back() != Some(&Some(7)) {
+        assert!(Instant::now() < deadline, "not on air");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let unstamped = after_power_loss(dir.path(), &disk);
+    assert!(!sent.is_finished(), "answered before its stamp is on disk");
+    let (status, answered) = sent.join().unwrap();
+    assert_eq!(status, 200, "{answered}");
+    let stamped = after_power_loss(dir.path(), &disk);
+    s.end();
+
+    let id = answered["id"].as_str().unwrap();
+    let point = |s: &Running| {
+        let (status, record) = request(s.api, "GET", &format!("/api/v1/commands/{id}"), "", "");
+        assert_eq!(status, 200, "{record}");
+        record["activation"]["activation_time"].clone()
+    };
+    let mut again = run(unstamped.path());
+    assert_eq!(again.params(again.first), 1, "without its stamp");
+    assert_eq!(again.params(again.first + 60), 7, "stamped anew");
+    let anew = point(&again);
+    again.end();
+    let mut third = run(unstamped.path());
+    assert_eq!(third.params(third.first), 7);
+    assert_eq!(point(&third), anew, "stamped once");
+    third.end();
+
+    let mut kept = run(stamped.path());
+    assert_eq!(kept.params(kept.first), 7);
+    let was = &answered["activation"]["activation_time"];
+    assert_eq!(&point(&kept), was, "the answered apply point");
+    kept.end();
+}
+
+// A command that killed the process before its stamp reached the disk is
+// not stamped again, or each restart would die of it once more.
+#[test]
+fn a_crash_on_a_command_without_its_stamp_does_not_repeat() {
+    if child() {
+        return;
+    }
+    let name = "a_crash_on_a_command_without_its_stamp_does_not_repeat";
+    let dir = memory();
+    let crashed = spawn(name, dir.path(), "crash", 5).0;
+    assert_eq!(crashed, Some(libc::SIGABRT));
+    // Cuts off the last frame, a length and that many bytes: the stamp.
+    let path = dir.path().join("journal");
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut at, mut last) = (0, 0);
+    while at < bytes.len() {
+        last = at;
+        at += 4 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    }
+    std::fs::write(&path, &bytes[..last]).unwrap();
+    assert_eq!(spawn(name, dir.path(), "restart", 5).0, None, "died again");
+}
+
+// A sync that fails ends the singleton with the journal's error, and the
+// command it was for is neither applied nor answered as applied.
+#[test]
+fn a_full_disk_ends_the_singleton() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.full.store(true, Ordering::Release);
+    let (status, answer) = http(s.api, "/api/v1/commands/set", r#"{"args": {"to": 2}}"#);
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["code"], "not_applied", "{answer}");
+    let died = s.thread.take().unwrap().join().unwrap_err();
+    let why = died.downcast_ref::<String>().unwrap();
+    assert!(why.contains("journal append"), "{why}");
+    s.stop.store(true, Ordering::Release);
+    s.lane.take().unwrap().join().unwrap();
+    assert!(!s.ran.lock().unwrap().values().any(|p| *p == Some(2)));
 }

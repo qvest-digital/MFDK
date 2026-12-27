@@ -457,7 +457,7 @@ impl Route for Group {
 pub struct Alone {
     pub me: NodeId,
     pub own: mpsc::Sender<CommandCall>,
-    /// The index of the journal's last entry.
+    /// The index of the journal's last entry on disk.
     pub applied: std::sync::Arc<AtomicU64>,
 }
 

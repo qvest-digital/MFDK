@@ -55,6 +55,7 @@ mod supervisor;
 #[cfg(test)]
 mod test_support;
 pub mod verifier;
+mod writer;
 
 use std::io::Write;
 use std::path::Path;

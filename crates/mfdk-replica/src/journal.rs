@@ -1,9 +1,10 @@
 //! A singleton's log of one: an append-only file that reaches the disk
-//! before an entry is acknowledged, and a snapshot that bounds it.
+//! before a command applies or is acknowledged, and a snapshot that bounds
+//! it.
 //!
 //! ```text
 //! <dir>/format             the journal format, FORMAT
-//! <dir>/journal            frames: (index, entry bytes, check)
+//! <dir>/journal            frames: (records, check)
 //! <dir>/journal.snapshot   one frame: (index, state bytes, check)
 //! ```
 //!
@@ -11,20 +12,26 @@
 //! holds no journal yet, and refuses a journal of any other format, or of
 //! none, as [`io::ErrorKind::Unsupported`]: a build reads only its own.
 //!
-//! [`Journal::append`] writes one frame and `fdatasync`s it before it
-//! returns. [`Journal::compact`] writes the snapshot beside the journal,
-//! syncs it, renames it over the old one, syncs the directory and only then
-//! empties the journal, so a crash at any point leaves a snapshot and a
-//! journal that [`Journal::open`] replays to the same state: entries at or
-//! below the snapshot's index are not replayed but returned as retained. A
-//! compaction keeps the entries from the index its caller names on, those a
-//! fault Void may still look up. A frame that is cut short or fails its
-//! check is a torn write when it runs to the end of the journal, and cut off
-//! at open; before the end it is damage, and open refuses the journal.
+//! A command is written twice: as received ([`Record::Command`]), and then
+//! in the entry that stamps it, with [`Record::Settled`] in the same frame.
+//! One without the second was received and never stamped.
+//!
+//! [`Journal::write`] writes its records as one frame and `fdatasync`s it
+//! before it returns. [`Journal::compact`] writes the snapshot beside the
+//! journal, syncs it, renames it over the old one, syncs the directory and
+//! only then empties the journal, so a crash at any point leaves a snapshot
+//! and a journal that [`Journal::open`] replays to the same state: entries
+//! at or below the snapshot's index are not replayed but returned as
+//! retained. A compaction keeps the commands not settled, and the entries
+//! from the index its caller names on, those a fault Void may still look
+//! up. A frame that is cut short or fails its check is a torn write when it
+//! runs to the end of the journal, and cut off at open; before the end it
+//! is damage, and open refuses the journal.
 //!
 //! The thresholds are the replicated store's ([`SNAPSHOT_BYTES`],
 //! [`SNAPSHOT_ENTRIES`]).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -33,26 +40,59 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::store::{SNAPSHOT_BYTES, SNAPSHOT_ENTRIES};
-use crate::wire::{frame, framed, unframe};
+use crate::wire::{framed, unframe};
 
 const LOG: &str = "journal";
 const SNAPSHOT: &str = "journal.snapshot";
 const FORMAT_FILE: &str = "format";
 
 /// The one journal format of this build.
-pub const FORMAT: &str = "mfdk-singleton-journal 1\n";
+pub const FORMAT: &str = "mfdk-singleton-journal 2\n";
+
+/// What a frame of the journal holds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// A command as it was received, not stamped yet, under the next number.
+    Command { number: u64, envelope: Vec<u8> },
+    /// The entry at log index `index`, the one after the last.
+    Entry { index: u64, body: Vec<u8> },
+    /// The commands through this number wait for no stamp: an entry of this
+    /// frame or an earlier one holds it, or they were refused.
+    Settled(u64),
+}
+
+/// The records of one write, in postcard: all of them reach the disk or none.
+#[derive(Serialize, Deserialize)]
+struct Frame {
+    records: Vec<u8>,
+    check: u64,
+}
+
+impl Frame {
+    fn new(records: &[Record]) -> Frame {
+        let records = postcard::to_stdvec(records).expect("records encode");
+        let check = xxh3_64(&records);
+        Frame { records, check }
+    }
+
+    fn records(&self) -> Option<Vec<Record>> {
+        (self.check == xxh3_64(&self.records))
+            .then(|| postcard::from_bytes(&self.records).ok())
+            .flatten()
+    }
+}
 
 #[derive(Serialize, Deserialize)]
-struct Record {
+struct Snapshot {
     index: u64,
     body: Vec<u8>,
     check: u64,
 }
 
-impl Record {
-    fn new(index: u64, body: Vec<u8>) -> Record {
+impl Snapshot {
+    fn new(index: u64, body: Vec<u8>) -> Snapshot {
         let check = check(index, &body);
-        Record { index, body, check }
+        Snapshot { index, body, check }
     }
 
     fn sound(&self) -> bool {
@@ -75,6 +115,8 @@ pub struct Recovered {
     /// Each entry at or below the snapshot the journal still holds, which
     /// the snapshot covers: its index and bytes.
     pub retained: Vec<(u64, Vec<u8>)>,
+    /// Each command received and not settled: its number and bytes.
+    pub commands: Vec<(u64, Vec<u8>)>,
 }
 
 /// The open journal of one singleton.
@@ -82,6 +124,9 @@ pub struct Journal {
     dir: PathBuf,
     log: File,
     last: u64,
+    /// The number of the last command, and the last settled.
+    received: u64,
+    settled: u64,
     bytes: u64,
     entries: u64,
     syncs: u64,
@@ -134,7 +179,7 @@ fn read_snapshot(dir: &Path) -> io::Result<Option<(u64, Vec<u8>)>> {
             "the journal snapshot is unreadable",
         )
     };
-    let (record, _) = unframe::<Record>(&bytes).ok_or_else(unreadable)?;
+    let (record, _) = unframe::<Snapshot>(&bytes).ok_or_else(unreadable)?;
     let record = record.map_err(|_| unreadable())?;
     if !record.sound() {
         return Err(unreadable());
@@ -158,14 +203,21 @@ impl Journal {
             Err(e) => return Err(e),
         };
         let (mut entries, mut retained, mut at, mut last) = (Vec::new(), Vec::new(), 0, floor);
-        let mut above = 0;
-        while let Some((record, len)) = unframe::<Record>(&bytes[at..]) {
-            let good = record
-                .ok()
-                .filter(|r| r.sound() && (r.index <= floor || r.index == last + 1));
-            let Some(r) = good else {
-                // Each append is synced before the next, so only the last
-                // frame can be torn.
+        let (mut commands, mut received, mut settled) = (BTreeMap::new(), 0, 0);
+        while let Some((frame, len)) = unframe::<Frame>(&bytes[at..]) {
+            let good = frame.ok().and_then(|f| f.records()).filter(|records| {
+                let mut next = last;
+                records.iter().all(|r| match r {
+                    Record::Entry { index, .. } if *index > floor => {
+                        next += 1;
+                        *index == next
+                    }
+                    _ => true,
+                })
+            });
+            let Some(records) = good else {
+                // Each frame is synced before the next, so only the last
+                // one can be torn.
                 if at + len < bytes.len() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -174,14 +226,26 @@ impl Journal {
                 }
                 break;
             };
-            // At or below the snapshot: kept by a compaction, or one that
-            // crashed before it rewrote the journal.
-            if r.index > floor {
-                last = r.index;
-                above += len;
-                entries.push((r.index, r.body));
-            } else {
-                retained.push((r.index, r.body));
+            for record in records {
+                match record {
+                    Record::Command { number, envelope } => {
+                        received = number;
+                        commands.insert(number, envelope);
+                    }
+                    // At or below the snapshot: kept by a compaction, or one
+                    // that crashed before it rewrote the journal.
+                    Record::Entry { index, body } if index <= floor => {
+                        retained.push((index, body));
+                    }
+                    Record::Entry { index, body } => {
+                        last = index;
+                        entries.push((index, body));
+                    }
+                    Record::Settled(through) => {
+                        (received, settled) = (received.max(through), through);
+                        commands = commands.split_off(&(through + 1));
+                    }
+                }
             }
             at += len;
         }
@@ -190,7 +254,9 @@ impl Journal {
             dir: dir.to_path_buf(),
             log,
             last,
-            bytes: above as u64,
+            received,
+            settled,
+            bytes: at as u64,
             entries: entries.len() as u64,
             syncs: 0,
         };
@@ -203,6 +269,7 @@ impl Journal {
             snapshot,
             entries,
             retained,
+            commands: commands.into_iter().collect(),
         };
         Ok((journal, found))
     }
@@ -212,17 +279,28 @@ impl Journal {
         self.log.sync_data()
     }
 
-    /// Appends `body` as the next entry, `fdatasync`ed before it returns,
-    /// and returns its index.
-    pub fn append(&mut self, body: &[u8]) -> io::Result<u64> {
-        let index = self.last + 1;
-        let bytes = frame(&Record::new(index, body.to_vec()))?;
+    /// Writes `records` as one frame, `fdatasync`ed before it returns.
+    pub fn write(&mut self, records: &[Record]) -> io::Result<()> {
+        let bytes = framed(&Frame::new(records))?;
         self.log.write_all(&bytes)?;
         self.sync()?;
-        self.last = index;
+        for record in records {
+            match record {
+                Record::Command { number, .. } => self.received = *number,
+                Record::Entry { index, .. } => {
+                    self.last = *index;
+                    self.entries += 1;
+                }
+                Record::Settled(through) => self.settled = *through,
+            }
+        }
         self.bytes += bytes.len() as u64;
-        self.entries += 1;
-        Ok(index)
+        Ok(())
+    }
+
+    /// The number of the last command written.
+    pub fn received(&self) -> u64 {
+        self.received
     }
 
     /// The index of the last entry.
@@ -235,40 +313,45 @@ impl Journal {
         self.syncs
     }
 
-    /// Whether the journal holds enough above its snapshot that the next
-    /// one is due.
+    /// Whether the journal took enough since its snapshot that the next one
+    /// is due.
     pub fn due(&self) -> bool {
         self.bytes >= SNAPSHOT_BYTES || self.entries >= SNAPSHOT_ENTRIES
     }
 
     /// Replaces the snapshot with `state`, the state after the entry
-    /// [`Journal::last`], and keeps in the journal only the entries from
-    /// index `keep` on; all of them go at `None`.
+    /// [`Journal::last`], and keeps in the journal only the commands not
+    /// settled and the entries from index `keep` on, none of these at
+    /// `None`.
     pub fn compact(&mut self, state: &[u8], keep: Option<u64>) -> io::Result<()> {
         self.save(state)?;
         let path = self.dir.join(LOG);
-        let bytes = match keep {
-            Some(_) => fs::read(&path)?,
-            None => Vec::new(),
-        };
-        let mut at = 0;
-        while let Some((Ok(r), len)) = unframe::<Record>(&bytes[at..]) {
-            if keep.is_some_and(|k| r.index >= k) {
-                break;
+        let bytes = fs::read(&path)?;
+        let (mut at, mut kept) = (0, Vec::new());
+        while let Some((frame, len)) = unframe::<Frame>(&bytes[at..]) {
+            let damaged = || io::Error::new(io::ErrorKind::InvalidData, "a damaged entry");
+            let mut records = frame?.records().ok_or_else(damaged)?;
+            records.retain(|r| match r {
+                Record::Command { number, .. } => *number > self.settled,
+                Record::Entry { index, .. } => keep.is_some_and(|k| *index >= k),
+                Record::Settled(_) => false,
+            });
+            if !records.is_empty() {
+                kept.extend(framed(&Frame::new(&records))?);
             }
             at += len;
         }
-        if at < bytes.len() {
+        if kept.is_empty() {
+            self.log.set_len(0)?;
+            self.sync()?;
+        } else {
             let tmp = self.dir.join(format!("{LOG}.tmp"));
             let mut file = File::create(&tmp)?;
-            file.write_all(&bytes[at..])?;
+            file.write_all(&kept)?;
             file.sync_all()?;
             fs::rename(&tmp, &path)?;
             sync_dir(&self.dir)?;
             self.log = OpenOptions::new().append(true).open(&path)?;
-        } else {
-            self.log.set_len(0)?;
-            self.sync()?;
         }
         self.bytes = 0;
         self.entries = 0;
@@ -279,7 +362,7 @@ impl Journal {
     fn save(&self, state: &[u8]) -> io::Result<()> {
         let tmp = self.dir.join(format!("{SNAPSHOT}.tmp"));
         let mut file = File::create(&tmp)?;
-        file.write_all(&framed(&Record::new(self.last, state.to_vec()))?)?;
+        file.write_all(&framed(&Snapshot::new(self.last, state.to_vec()))?)?;
         file.sync_all()?;
         fs::rename(&tmp, self.dir.join(SNAPSHOT))?;
         sync_dir(&self.dir)
@@ -292,6 +375,66 @@ mod tests {
 
     fn bodies(r: &Recovered) -> Vec<(u64, &[u8])> {
         r.entries.iter().map(|(i, b)| (*i, b.as_slice())).collect()
+    }
+
+    impl Journal {
+        /// Writes `body` as the next entry and returns its index.
+        fn append(&mut self, body: &[u8]) -> io::Result<u64> {
+            let (index, body) = (self.last + 1, body.to_vec());
+            self.write(&[Record::Entry { index, body }])?;
+            Ok(index)
+        }
+    }
+
+    fn command(number: u64) -> Record {
+        let envelope = vec![number as u8];
+        Record::Command { number, envelope }
+    }
+
+    // A command counts as received until a frame settles it, across a
+    // reopen and a compaction, and the numbers go on after both.
+    #[test]
+    fn a_command_not_settled_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        j.write(&[command(1), command(2)]).unwrap();
+        let entry = Record::Entry {
+            index: 1,
+            body: b"a".to_vec(),
+        };
+        j.write(&[entry, Record::Settled(1), command(3)]).unwrap();
+        drop(j);
+        let left = [(2, vec![2]), (3, vec![3])];
+        let (mut j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!((&found.commands[..], j.received()), (&left[..], 3));
+        j.compact(b"s", None).unwrap();
+        drop(j);
+        let (mut j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!((&found.commands[..], j.received()), (&left[..], 3));
+        assert!(found.retained.is_empty() && found.entries.is_empty());
+        j.write(&[Record::Settled(3)]).unwrap();
+        drop(j);
+        let (j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!((found.commands, j.received()), (vec![], 3));
+    }
+
+    // The records of one write are found all or not at all: a stamp torn off
+    // leaves its command unsettled.
+    #[test]
+    fn a_torn_write_loses_all_its_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        j.write(&[command(1)]).unwrap();
+        let entry = Record::Entry {
+            index: 1,
+            body: b"a".to_vec(),
+        };
+        j.write(&[entry, Record::Settled(1)]).unwrap();
+        j.log.set_len(j.bytes - 1).unwrap();
+        drop(j);
+        let (_, found) = Journal::open(dir.path()).unwrap();
+        assert!(found.entries.is_empty());
+        assert_eq!(found.commands, [(1, vec![1])]);
     }
 
     #[test]
@@ -431,7 +574,11 @@ mod tests {
         drop(j);
         let path = dir.path().join(LOG);
         let mut bytes = fs::read(&path).unwrap();
-        let first = frame(&Record::new(1, b"a".to_vec())).unwrap().len();
+        let entry = Record::Entry {
+            index: 1,
+            body: b"a".to_vec(),
+        };
+        let first = framed(&Frame::new(&[entry])).unwrap().len();
         // A byte of the second frame's body.
         bytes[first + first / 2] ^= 0xff;
         fs::write(&path, &bytes).unwrap();

@@ -214,7 +214,7 @@ input observation -----------^                        |
   the entry and a check. An append returns once `fdatasync` returned, and
   a command is answered after that.
 - The directory carries its format in `format`,
-  `mfdk-singleton-journal 1`, written when the first start finds no
+  `mfdk-singleton-journal 2`, written when the first start finds no
   journal. A start that finds another format, or a journal without one,
   exits 78: a build reads only its own.
 - A start replays the snapshot, `journal.snapshot`, then the entries above
