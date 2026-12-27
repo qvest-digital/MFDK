@@ -221,17 +221,25 @@ A failed issue keeps the current leaf, increments
 The voter tries again at its next read of the CA. Each logs once as it
 starts failing.
 
-Rotate the CA without a restart in three writes to the Secret.
-After each write, confirm every voter has loaded the update before
-continuing. The runtime exposes no identifier for the loaded trust bundle.
-Expiry metrics and a quiet log cannot confirm both certificates are
-trusted. Stop before switching keys or removing the old certificate
-if you cannot confirm the update on every voter.
+### Rotate the peer CA
+
+Make a new P-256 CA certificate and key, then write the Secret three
+times:
 
 1. `ca.crt` holds the old and the new certificate; `ca.key` stays.
-2. `ca.key` is the new key; every voter reissues its leaf from the new
+2. `ca.key` is the new key; every voter issues its leaf from the new
    certificate.
 3. `ca.crt` holds the new certificate alone.
+
+Every voter has to hold one write before the next is made, else some
+refuse the leaves of others. No metric or log line shows which
+certificates a voter trusts, but a new pod reads the Secret as it starts.
+So after each write replace the voters, the witness included, one at a
+time: `kubectl delete pod POD`, and the next one only once
+[every voter is ready](runtime.md#an-unready-pod) again. The output goes
+on, and the set keeps its commands. After the second write
+`mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}` gives the new
+certificate's expiry on every voter.
 
 TLS checks that a peer's certificate chains to a certificate in
 `ca.crt`. After the `Hello` exchange, a seated voter checks the peer's
