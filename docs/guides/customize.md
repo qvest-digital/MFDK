@@ -198,9 +198,12 @@ kubectl get pods -l app.kubernetes.io/instance=timecode
 kubectl logs --previous timecode-tcgen-0
 ```
 
-A lockstep engine that falls [beyond its catch-up budget](../concepts/scheduler.md#a-ticks-instants)
-logs `beyond the catch-up budget` and exits 1. Kubernetes restarts the
-container. Check whether the node can schedule the engine in time.
+A lockstep engine that falls [beyond its catch-up budget](../concepts/scheduler.md#a-ticks-instants),
+here one tick of 20 ms, logs `beyond the catch-up budget` and exits 1.
+Kubernetes restarts the container, and the engine joins again. A loaded
+or virtual machine that pauses for longer causes such a restart now and
+then; restarts that go on mean that the node cannot schedule the engine
+in time.
 
 If jam fails, inspect the logs above. To stop here after any result,
 [remove the cluster](#remove-the-cluster). Otherwise continue below.
