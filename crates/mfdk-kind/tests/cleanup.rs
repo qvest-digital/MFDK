@@ -1,14 +1,15 @@
-//! An install that fails leaves nothing behind, with kind, helm
-//! and kubectl replaced by one script that logs each call. Its
-//! `helm install` fails with the message in `FAKE_INSTALL`.
+//! An install that fails leaves nothing behind, and an engine that
+//! restarts beside a ready release fails no case. kind, helm and kubectl
+//! are one script that logs each call; its `helm install` fails with the
+//! message in `FAKE_INSTALL`, if there is one.
 #![cfg(unix)]
 
 use std::path::Path;
 use std::process::Command;
 
-/// The calls of a run whose function install fails with
-/// `message`, and the run's exit code.
-fn failed_install(case: &str, message: &str, function: bool) -> (Vec<String>, Option<i32>) {
+/// The calls of a run of `cases` whose function install fails with
+/// `message`, unless that is empty, and the run's exit code.
+fn install(case: &str, message: &str, cases: &[&str]) -> (Vec<String>, Option<i32>) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("cleanup")
         .join(case);
@@ -35,11 +36,7 @@ fn failed_install(case: &str, message: &str, function: bool) -> (Vec<String>, Op
         .args(["--library", &at("library")])
         .args(["--node-image", "kindest/node:test"])
         .args(["--image", "fn:test"])
-        .args(if function {
-            &["--function"][..]
-        } else {
-            &["--case", "MFDK-CFG-004"][..]
-        })
+        .args(cases)
         .args(["--checkout", &at("checkout")])
         .args(["--out", &at("out")])
         .env("PATH", path)
@@ -91,17 +88,21 @@ fn cleaned(calls: &[String]) -> Result<(), String> {
 // objects, and those pods would hold node CPU the next case needs.
 #[test]
 fn a_failed_install_is_cleaned_up() {
-    let (calls, code) = failed_install("failed", "Error: context deadline exceeded", false);
+    let (calls, code) = install(
+        "failed",
+        "Error: context deadline exceeded",
+        &["--case", "MFDK-CFG-004"],
+    );
     assert_eq!(code, Some(2), "{calls:?}");
     cleaned(&calls).unwrap();
 }
 
 #[test]
 fn a_refused_install_is_cleaned_up() {
-    let (calls, code) = failed_install(
+    let (calls, code) = install(
         "refused",
         "Error: StatefulSet.apps \"fn-tcgen\" is invalid: spec: Forbidden",
-        false,
+        &["--case", "MFDK-CFG-004"],
     );
     assert_eq!(code, Some(1), "{calls:?}");
     cleaned(&calls).unwrap();
@@ -109,7 +110,11 @@ fn a_refused_install_is_cleaned_up() {
 
 #[test]
 fn function_waits_for_the_plain_domain_before_installing_engines() {
-    let (calls, code) = failed_install("domain", "Error: context deadline exceeded", true);
+    let (calls, code) = install(
+        "domain",
+        "Error: context deadline exceeded",
+        &["--function"],
+    );
     assert_eq!(code, Some(2));
     let installs: Vec<_> = calls.iter().filter(|c| c.contains(" install ")).collect();
     assert!(
@@ -128,4 +133,18 @@ fn function_waits_for_the_plain_domain_before_installing_engines() {
         .unwrap();
     assert_eq!(cold["status"], "error");
     assert!(cold["observed"].as_str().unwrap().contains("Soft RT only"));
+}
+
+// An engine that exits 75 to join again refuses connections for a moment,
+// while the release is ready. The fake refuses the first look at one
+// engine's `/status`; the case goes on to its failover step, which ends at
+// the Service the fake does not have.
+#[test]
+fn an_engine_that_restarts_is_asked_again() {
+    let (calls, code) = install("restart", "", &["--case", "MFDK-RED-001"]);
+    assert_eq!(code, Some(1), "{calls:?}");
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cleanup/restart/out/report.json");
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let reason = report["results"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("control stream failover"), "{reason}");
 }

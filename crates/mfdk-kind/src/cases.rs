@@ -181,7 +181,7 @@ pub fn red_001(run: &Run) -> Outcome {
                     return Ok(Err(why));
                 }
                 let (engines, _) = pods(run.cluster, rel)?;
-                if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                if let Err(why) = settled(run.cluster, rel, &engines)? {
                     return Ok(Err(why));
                 }
                 let (victim, uid) = match control::failover(run.cluster, rel, &engines) {
@@ -195,10 +195,10 @@ pub fn red_001(run: &Run) -> Outcome {
                 if let Err(why) = replaced(run.cluster, ns, &victim, &uid)? {
                     return Ok(Err(why));
                 }
-                if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                if let Err(why) = settled(run.cluster, rel, &engines)? {
                     return Ok(Err(format!("after {victim} came back: {why}")));
                 }
-                if let Err(why) = drained(run.cluster, ns, &engines)? {
+                if let Err(why) = drained(run.cluster, rel, &engines)? {
                     return Ok(Err(why));
                 }
                 ready(run, rel)
@@ -215,7 +215,12 @@ pub fn red_001(run: &Run) -> Outcome {
 /// others keep committing, and while it is away the disruption budget
 /// refuses the eviction of the second. With the node back in service the
 /// engine turns Ready and every engine commits.
-fn drained(cluster: &Cluster, ns: &str, engines: &[String]) -> Result<Result<(), String>, Infra> {
+fn drained(
+    cluster: &Cluster,
+    rel: &Release,
+    engines: &[String],
+) -> Result<Result<(), String>, Infra> {
+    let ns = &rel.namespace;
     let pod = |name: &str| cluster.get(&["get", "pod", name, "-n", ns]);
     let node = |pod: &Value| {
         pod["spec"]["nodeName"]
@@ -259,7 +264,7 @@ fn drained(cluster: &Cluster, ns: &str, engines: &[String]) -> Result<Result<(),
     if let Err(why) = replaced(cluster, ns, away, uid)? {
         return Ok(Err(why));
     }
-    advancing(cluster, ns, engines)
+    Ok(settled(cluster, rel, engines)?.map(drop))
 }
 
 /// MFDK-RED-007: at 2 + W the witness pod is deleted. Both engines keep
@@ -285,7 +290,7 @@ pub fn red_007(run: &Run) -> Outcome {
             let [witness] = &witnesses[..] else {
                 return Ok(Err(format!("{} witness pods, not one", witnesses.len())));
             };
-            if let Err(why) = advancing(run.cluster, ns, &engines)? {
+            if let Err(why) = settled(run.cluster, rel, &engines)? {
                 return Ok(Err(why));
             }
             let uid = delete(run.cluster, ns, witness)?;
@@ -600,7 +605,8 @@ fn ready(run: &Run, rel: &Release) -> Result<Result<(), String>, Infra> {
         match rel.handle(run.cluster)? {
             Ok(()) => return Ok(Ok(())),
             Err(why) if start.elapsed() >= READY_WITHIN => {
-                return Ok(Err(format!("the handle not ready: {why}")));
+                let exits = exits(run.cluster, &rel.namespace)?;
+                return Ok(Err(format!("the handle not ready: {why}{exits}")));
             }
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
@@ -1095,7 +1101,8 @@ fn delete(cluster: &Cluster, namespace: &str, pod: &str) -> Result<String, Infra
 }
 
 /// Waits up to [`READY_WITHIN`] until every engine is available and
-/// commits, and returns the engine StatefulSet. Availability can lag a
+/// commits, and returns the engine StatefulSet. An engine can exit 75 to
+/// join again beside a ready release, and availability can lag that
 /// restart, so one attempt establishes both.
 fn settled(
     cluster: &Cluster,
@@ -1114,7 +1121,8 @@ fn settled(
             "not every engine available".into()
         };
         if start.elapsed() >= READY_WITHIN {
-            return Ok(Err(format!("the set did not settle: {why}")));
+            let exits = exits(cluster, &rel.namespace)?;
+            return Ok(Err(format!("the set did not settle: {why}{exits}")));
         }
         thread::sleep(Duration::from_secs(2));
     }
@@ -1144,6 +1152,32 @@ fn replaced(
         }
         thread::sleep(Duration::from_secs(2));
     }
+}
+
+/// How each pod in `namespace` that restarted or stopped last exited, to
+/// end a message with.
+fn exits(cluster: &Cluster, namespace: &str) -> Result<String, Infra> {
+    let pods = cluster.get(&["get", "pods", "-n", namespace])?;
+    let pods = pods["items"].as_array().into_iter().flatten();
+    Ok(pods.filter_map(last_exit).collect())
+}
+
+/// `; POD last exited CODE: MESSAGE`, from the termination message, or None
+/// where no container of `pod` has exited.
+fn last_exit(pod: &Value) -> Option<String> {
+    let containers = pod["status"]["containerStatuses"].as_array()?;
+    let t = containers
+        .iter()
+        .flat_map(|c| [&c["state"], &c["lastState"]])
+        .map(|s| &s["terminated"])
+        .find(|t| t.is_object())?;
+    let why = t["message"].as_str().or(t["reason"].as_str());
+    let why = why.unwrap_or("no message").trim().replace('\n', " ");
+    Some(format!(
+        "; {} last exited {}: {why}",
+        name(pod),
+        t["exitCode"]
+    ))
 }
 
 /// Whether a container of `pod` exited with `code`, now or before its
@@ -1631,6 +1665,26 @@ mod tests {
         assert_eq!(moved(missing(), "a"), Ok(true));
         let down = Infra("connection refused".into());
         assert_eq!(moved(Err(down.clone()), "a"), Err(down));
+    }
+
+    #[test]
+    fn a_wait_that_fails_names_the_last_exit_of_a_pod() {
+        let pod =
+            |status| json!({"metadata":{"name":"f-1"},"status":{"containerStatuses":[status]}});
+        let gone =
+            json!({"terminated":{"exitCode":75,"reason":"Error","message":"rejoin: diverged\n"}});
+        let want = Some("; f-1 last exited 75: rejoin: diverged".to_owned());
+        let running = json!({"running":{}});
+        assert_eq!(last_exit(&pod(json!({"state":gone,"lastState":{}}))), want);
+        assert_eq!(
+            last_exit(&pod(json!({"state":running,"lastState":gone}))),
+            want
+        );
+        assert_eq!(
+            last_exit(&pod(json!({"state":running,"lastState":{}}))),
+            None
+        );
+        assert_eq!(last_exit(&json!({"metadata":{"name":"f-1"}})), None);
     }
 
     #[test]
