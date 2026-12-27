@@ -324,7 +324,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   geometry from keeps the old format in a set until the leader entered the new
   one, and its reads of the new flow fail. The leader looks every 100 ms, once the
   engines read the new flow, and enters the format at least 50 ms ahead: about
-  0.2 s after the switch.
+  0.2 s after the switch. Where the flow it leaves changed its own format right
+  before the switch was accepted, the new flow can be refused as long, even in
+  the format in use.
 - **An input without a flow at 25p or 24p.** Its
   [absent floor](verification.md#margin-floor) of two periods can need more than
   MXL's default history of 200 ms. A first start with another input there then

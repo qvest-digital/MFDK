@@ -491,10 +491,10 @@ ticks, at least two, before the leader enters `InputLiveness`. From its
 apply point the input's fill is state.
 
 Each activation of the input, also one to the flow it already reads,
-makes the vote hold anew. From
-where the leader's entries would apply at or after the activation until
-the clock reaches it, no vote counts: the engines still report the flow
-the input leaves, which says nothing of the one it reads next.
+makes the vote hold anew. From where the leader's entries would apply at
+or after the activation until the clock reaches it, no vote counts: the
+engines still report the flow the input leaves, which says nothing of
+the one it reads next.
 
 Engines also report each input's readable history, `(grainCount - 1)`
 grains of its flow, and a digest of its flow definition, with the apply

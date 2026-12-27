@@ -1052,12 +1052,15 @@ impl Leader {
                     return None;
                 }
                 let definition = (!unbuilt || passes(input, digest, &def)).then_some(def);
-                (!again).then(|| {
-                    let apply_ns = match latest {
-                        _ if !building => warm.apply_at,
-                        Some(at) => armed.max(self.lead.after(math, at)),
-                        None => armed,
-                    };
+                let apply_ns = match latest {
+                    _ if !building => warm.apply_at,
+                    Some(at) => armed.max(self.lead.after(math, at)),
+                    None => armed,
+                };
+                // It applies past the floor: an activation between the two
+                // routes the input to another flow by then.
+                let routed = route(input, apply_ns) == route(input, floor);
+                (!again && routed).then(|| {
                     if building {
                         (latest, self.followed_at) = (Some(apply_ns), Some(apply_ns));
                     }
@@ -3700,7 +3703,7 @@ mod tests {
 
     /// A switch of input 0 among three engines at 50p whose leader observes
     /// the inputs once in 100 ms.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     struct Switch {
         /// When in those 100 ms, in ms.
         phase: u64,
@@ -3723,6 +3726,8 @@ mod tests {
         /// 11 and a history of 20 ms, in ms. Before, and on the new route,
         /// they are 10 and 200 ms.
         changes: i64,
+        /// An output follows the input, and the lane is built.
+        followed: bool,
     }
 
     const SWITCH: Switch = Switch {
@@ -3735,6 +3740,7 @@ mod tests {
         ahead: 20,
         lag: 2,
         changes: i64::MAX,
+        followed: false,
     };
 
     /// An input as a tick reads it: up, its flow's digest and its history
@@ -3840,16 +3846,41 @@ mod tests {
             }
             if now % (100 * MS) == s.phase * MS {
                 let commands = &engines[led];
-                entries.extend(l.inputs(
+                let mut observed = commands.observed().clone();
+                let followed: &[u16] = if s.followed { &[0] } else { &[] };
+                if s.followed {
+                    let flow = crate::observe::Flow {
+                        digest: 10,
+                        definition: Some("{}".into()),
+                    };
+                    observed.built = Some(crate::observe::Built {
+                        at: 1,
+                        flows: vec![flow],
+                    });
+                }
+                let turn = l.inputs(
                     &Harness,
                     &mut cs[led],
-                    commands.observed(),
-                    (1, 20 * MS, &[], &|_, _, _| true),
-                    |_, _| None,
+                    &observed,
+                    (1, 20 * MS, followed, &|_, _, _| true),
+                    |_, d| s.followed.then(|| format!("{{\"id\":\"{d}\"}}")),
                     |_, at| commands.route(&name, at),
                     1 + led as u64,
                     now,
-                ));
+                );
+                // Once the switch is in the log, the flow it leaves is not
+                // entered for the route after it.
+                for e in turn.iter().filter(|_| now > sent) {
+                    if let Body::InputFlow {
+                        digest: 11,
+                        apply_ns,
+                        ..
+                    } = e.body
+                    {
+                        assert!(apply_ns < at, "{apply_ns} past {at}: {s:?}");
+                    }
+                }
+                entries.extend(turn);
             }
             log.extend(entries);
         }
@@ -3940,6 +3971,27 @@ mod tests {
             seen.len() == 3 && seen.values().all(|n| n[0] > 40 && n[1..] == [0, 0]),
             "{seen:?}"
         );
+    }
+
+    // The flow of an input an output follows applies a build past the floor,
+    // so a switch can fall between the two. `switched` asserts that no turn
+    // after the switch enters the old flow there. The new flow's format is in
+    // force soon after, also where the old one's was entered before.
+    #[test]
+    fn a_followed_flow_is_not_entered_past_the_switch_that_leaves_it() {
+        for (phase, changes) in (0..13).flat_map(|p| (-15..=4).map(move |c| (8 * p, 20 * c))) {
+            for lag in [2, 15, 40] {
+                let s = Switch {
+                    phase,
+                    changes,
+                    lag,
+                    followed: true,
+                    ..SWITCH
+                };
+                let (at, up) = switched(s);
+                assert_eq!(up[0][&(at + 280 * MS)].1, Some(10), "{s:?}");
+            }
+        }
     }
 
     // A switch holds back no more than that: a change is entered on the
