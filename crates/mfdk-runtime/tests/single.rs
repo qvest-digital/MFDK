@@ -1385,11 +1385,13 @@ fn an_immediate_command_applies_soon_after_its_receipt() {
         );
         assert!(ran.windows(2).all(|w| w[1] == w[0] + 1), "{name}: a gap");
         // The reducer leads a block by 20 ms, or a short stall of it would
-        // leave blocks without params. Load only adds to the delay.
+        // leave blocks without params. A late turn stamps closer, so some
+        // commands can take less.
         if block > 1 {
             assert!(took[20] >= 20_000_000 + ahead, "{name}: no lead");
         }
-        if took[20] >= 90_000_000 + ahead {
+        // Load delays some commands, a longer lead every one.
+        if took[4] >= 90_000_000 + ahead {
             slow.push(name);
         }
         s.end();
