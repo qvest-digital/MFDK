@@ -2117,18 +2117,18 @@ fn content_offset(spec: &InputSpec, def: Option<&str>, tick: (Rate, u64)) -> Opt
     Some(spec.offset as f64 * rate.denominator() as f64 / rate.numerator() as f64)
 }
 
-/// An input's floor source: for one `absent` at the end of the set's
-/// first read, `configured` where its floor is `configured`, else
-/// `default`; for any other `flow` or `untagged` as the definition `def`
-/// of the flow it reads carries the upstream's write lateness or not, and
-/// none while no flow is known.
+/// An input's floor source: `flow` where the definition `def` of the flow
+/// it reads carries the upstream's write lateness. Where that carries
+/// none, `configured` if its floor is `configured`, else `untagged`. While
+/// no flow is known, `configured` or `default` for an input `absent` at the
+/// end of the set's first read, and none for any other.
 fn floor_source(absent: bool, configured: bool, def: Option<&str>) -> Option<&'static str> {
-    match (absent, def.map(lateness)) {
-        (true, _) if configured => Some("configured"),
-        (true, _) => Some("default"),
-        (false, Some(Some(_))) => Some("flow"),
-        (false, Some(None)) => Some("untagged"),
-        (false, None) => None,
+    match def.map(lateness) {
+        Some(Some(_)) => Some("flow"),
+        None if !absent => None,
+        _ if configured => Some("configured"),
+        Some(None) => Some("untagged"),
+        None => Some("default"),
     }
 }
 
@@ -3544,9 +3544,10 @@ mod tests {
     // again while one is absent, and once the wait is over an input still
     // absent takes its default, two periods of its rate and at least what a
     // replicated generator's flow needs, named among the inputs on the
-    // default floor. A tagged flow counts the upstream's write lateness, here 30 ms plus 2g + J_w + 2 ms and the
-    // ordered-merge tolerance, and a flow written 50 ms ahead none. A
-    // configured floor takes the place of the default alone.
+    // default floor. A tagged flow counts the upstream's write lateness,
+    // here 30 ms plus 2g + J_w + 2 ms and the ordered-merge tolerance, and a
+    // flow written 50 ms ahead none. A configured floor takes the place of
+    // the default alone.
     #[test]
     fn the_first_read_waits_for_each_flow_and_takes_its_floor() {
         const MS: u64 = 1_000_000;
@@ -3604,6 +3605,40 @@ mod tests {
             assert_eq!(default, ["b"], "{n}/1");
             assert_eq!(waited, ["a,b", "a,b", "b", "b"], "{n}/1");
         }
+    }
+
+    // An absent input's floor is less its content offset, a discrete one's
+    // in periods of the domain's rate, and counts the compute allowance of
+    // the domain's depth, a tick each past the first.
+    #[test]
+    fn an_absent_input_counts_its_offset_and_the_depth() {
+        const MS: u64 = 1_000_000;
+        let g = replica::G_NS;
+        let at = |format, n, block, offset, depth, floor| {
+            let rate = Rate::new(n, 1).unwrap();
+            let spec = InputSpec {
+                name: "in".into(),
+                flow: "in".into(),
+                format,
+                events: false,
+                rate,
+                offset,
+                floor,
+                fill: Fill::Repeat,
+                constant: vec![],
+                channels: 1,
+                formats: vec![],
+                frame: None,
+            };
+            absent_margin(&spec, (rate, block, depth, g))
+        };
+        let video = |offset, depth, floor| at(Format::Video, 120, 1, offset, depth, floor);
+        assert_eq!(video(0, 1, None), 25_533_334);
+        assert_eq!(video(2, 1, None), 25_533_334 - 16_666_666);
+        assert_eq!(video(2, 1, Some(20 * MS)), 20 * MS - 16_666_666);
+        assert_eq!(video(0, 2, None), 25_533_334 + 8_333_334);
+        let audio = |depth| at(Format::Audio, 48_000, 48, 0, depth, None);
+        assert_eq!((audio(1), audio(2)), (53_200_000, 54_200_000));
     }
 
     // An input whose flow is absent at the start leaves room to connect it
@@ -3671,11 +3706,11 @@ mod tests {
         }
     }
 
-    // An input absent at the end of the first read names the floor it took
-    // then for the instance's life, whatever flow it reads later: the
-    // configured one, which raises no alert, or the default; any other
-    // names whether its flow carries the upstream's write lateness, and
-    // none before a flow is known.
+    // An input names whether its flow carries the upstream's write
+    // lateness, also one absent at the end of the first read and connected
+    // later: installed before its source it is not `untagged`, which raises
+    // an alert, and neither is one with a configured floor. While no flow is
+    // known, only an input absent then names a floor.
     #[test]
     fn an_input_names_where_its_floor_comes_from() {
         let def = |lateness| {
@@ -3692,17 +3727,16 @@ mod tests {
             .to_json()
         };
         let (tagged, untagged) = (def(Some((30_000_000, 0))), def(None));
-        assert_eq!(floor_source(true, false, Some(&tagged)), Some("default"));
-        assert_eq!(floor_source(true, false, None), Some("default"));
-        assert_eq!(floor_source(true, true, Some(&tagged)), Some("configured"));
-        assert_eq!(floor_source(true, true, None), Some("configured"));
-        for configured in [false, true] {
-            assert_eq!(floor_source(false, configured, Some(&tagged)), Some("flow"));
-            assert_eq!(
-                floor_source(false, configured, Some(&untagged)),
-                Some("untagged")
-            );
-            assert_eq!(floor_source(false, configured, None), None);
+        for (configured, without, none) in [
+            (false, "untagged", "default"),
+            (true, "configured", "configured"),
+        ] {
+            for absent in [false, true] {
+                let source = |def| floor_source(absent, configured, def);
+                assert_eq!(source(Some(&tagged)), Some("flow"));
+                assert_eq!(source(Some(&untagged)), Some(without));
+                assert_eq!(source(None), absent.then_some(none));
+            }
         }
     }
 

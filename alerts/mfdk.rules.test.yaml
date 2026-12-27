@@ -286,18 +286,19 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: v, input: key}
           - exp_labels: {severity: warning, namespace: a, release: w, input: key}
-  # An input on the default floor alerts after 10 min and stays alerting;
-  # one whose floor comes from its flow or is configured, or is not yet
-  # known, does not.
+  # An input whose flow names no write lateness alerts after 10 min and
+  # stays alerting. One installed before its source does not, neither while
+  # it has no flow nor once it reads one that names its lateness; nor does
+  # one with a configured floor.
   - interval: 1m
     input_series:
-      - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="key", source="default"}'
-        values: '1x30'
-      - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="fill", source="flow"}'
+      - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="key", source="untagged"}'
         values: '1x30'
       - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="fill", source="default"}'
-        values: '0x30'
-      - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-1", input="late", source="default"}'
+        values: '1x15 0x14'
+      - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="fill", source="flow"}'
+        values: '0x15 1x14'
+      - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-1", input="late", source="untagged"}'
         values: '0x30'
       - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="set", source="configured"}'
         values: '1x30'
