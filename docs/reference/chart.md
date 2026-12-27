@@ -489,11 +489,11 @@ Name the revision to go back to. `helm rollback NAME` without one takes the
 revision before the last, and an upgrade the gate refused is a revision too,
 `failed` in `helm history NAME`. Take the newest one before the stuck upgrade
 that is neither `failed` nor described as `Rollback ... failed`: the next
-successful upgrade turns a failed rollback into `superseded`. If an earlier upgrade was stuck as well, its revision
-does not say so: `helm history` calls it `Upgrade complete`. Go back past it
-too. Where that revision is older than a [revoked key](#revoke-a-key), do not
-roll back: run the upgrade to the old version given there, within the same
-11 minutes.
+successful upgrade turns a failed rollback into `superseded`. If an earlier
+upgrade was stuck as well, its revision does not say so: `helm history` calls
+it `Upgrade complete`. Go back past it too. Where that revision is older than
+a [revoked key](#revoke-a-key), do not roll back: run the upgrade to the old
+version given there, within the same 11 minutes.
 
 1. Where the new witness does not start, for example because its image cannot
    be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then

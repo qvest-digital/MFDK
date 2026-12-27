@@ -879,9 +879,7 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         b.set("MFDK_API_TOKEN", "held");
         b.set("MFDK_API_LISTEN", "127.0.0.1:0");
     }
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let api = free.local_addr().unwrap().to_string();
-    drop(free);
+    let api = process::free();
     set.engines[0].set("MFDK_API_LISTEN", &api);
     let mut run = Restarting::new(&set);
     run.join_and_commit_alike(&[], 0);

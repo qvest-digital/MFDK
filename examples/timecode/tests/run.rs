@@ -239,9 +239,7 @@ fn a_domain_it_cannot_write_never_turns_ready() {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_producing_singleton_serves_its_metrics() {
     let mut b = Booking::new("metrics");
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let api = free.local_addr().unwrap().to_string();
-    drop(free);
+    let api = process::free();
     b.set("MFDK_API_LISTEN", &api);
     b.set("MFDK_AUTH_MODE", "token");
     b.set("MFDK_API_TOKEN", "held");
