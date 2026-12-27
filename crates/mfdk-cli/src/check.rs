@@ -1017,20 +1017,22 @@ fn keys(function: &Function, native: Option<&[Row]>, breaking: bool, report: &mu
 // --- decisions ---
 
 /// The project skills against the ones this mfdk ships: off them, the
-/// check refuses before any other step, naming `mfdk skills sync`.
+/// check refuses before any other step, naming the pin and `mfdk skills
+/// sync`: a sync by the mfdk of another commit writes that one's skills.
 fn skills(function: &Function, report: &mut Report) -> bool {
     let (step, id) = (Step::Skills, Some("MFDK-SKL-001"));
     let outcome = match crate::skills::stale(&crate::skills::Place::project(&function.dir)) {
         Ok(off) if off.is_empty() => Outcome::new(step, id, Status::Pass, ""),
         Ok(off) => {
             let list: Vec<String> = off.iter().map(|p| p.display().to_string()).collect();
-            Outcome::new(
-                step,
-                id,
-                Status::Fail,
-                "the skills are not this mfdk's; run mfdk skills sync",
-            )
-            .saw("the skills this mfdk ships", &list.join("\n"))
+            let built = crate::new::SOURCE_REV.map(|rev| format!(", built from {rev}"));
+            let reason = format!(
+                "the skills are not this mfdk's{}: if Cargo.toml pins another MFDK commit \
+                 than this mfdk is built from, run that commit's mfdk, else mfdk skills sync",
+                built.unwrap_or_default()
+            );
+            Outcome::new(step, id, Status::Fail, &reason)
+                .saw("the skills this mfdk ships", &list.join("\n"))
         }
         Err(Fail(_, message)) => Outcome::new(step, id, Status::Error, &message),
     };
