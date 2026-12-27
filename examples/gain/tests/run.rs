@@ -382,40 +382,43 @@ fn connected_late(dir: &Path, nmos: &str, outputs: &[String], tend: &mut dyn FnM
 }
 
 // The ordinary use of a receiver: the function starts first, and its
-// inputs are connected once their sources exist.
+// inputs are connected once their sources exist. The singleton and the set
+// share the 120 s a first start waits for its inputs.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
-fn a_singleton_started_first_is_connected_to_its_sources_later() {
+fn a_function_started_first_is_connected_to_its_sources_later() {
     let mut b = Booking::new("late");
     configure(&mut b, r#"{"enabled":false,"witness":false}"#);
     let nmos = process::free();
     b.set("MFDK_NMOS_LISTEN", &nmos);
     b.set("MFDK_API_LISTEN", "127.0.0.1:0");
     b.set("MFDK_AUTH_MODE", "off");
+    let ops = process::free();
+    b.set("MFDK_OPS_LISTEN", &ops);
     let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let rest = lines(&mut child);
     let mut engines = Engines(vec![(child, rest)]);
-    connected_late(&b.dir, &nmos, &[FLOW.to_string()], &mut || {});
-    engines.end();
-}
 
-#[test]
-#[ignore = "needs the domain runtime at /opt/mxl"]
-fn a_set_started_first_is_connected_to_its_sources_later() {
-    let mut set = Set::new("late", 3, false);
+    let mut set = Set::new("late-set", 3, false);
     for b in &mut set.engines {
         configure(b, r#"{"enabled":true,"witness":false}"#);
         b.set("MFDK_API_LISTEN", "127.0.0.1:0");
         b.set("MFDK_AUTH_MODE", "off");
     }
     let flows: Vec<String> = (0..3).map(|k| member_flow_id(FLOW, k)).collect();
-    let nmos = &set.engines[0]
-        .env
-        .iter()
-        .find(|(k, _)| *k == "MFDK_NMOS_LISTEN");
-    let nmos = nmos.unwrap().1.clone();
+    let listen = |(k, _): &&(_, _)| *k == "MFDK_NMOS_LISTEN";
+    let of_set = set.engines[0].env.iter().find(listen).unwrap().1.clone();
     let mut run = Restarting::from_engines(&set, set.launch());
-    connected_late(&set.dir, &nmos, &flows, &mut || run.tend());
+
+    connected_late(&b.dir, &nmos, &[FLOW.to_string()], &mut || run.tend());
+    // Each input's floor comes from the flow it was connected to.
+    for (n, source) in ["flow", "flow", "untagged"].iter().enumerate() {
+        let name =
+            format!("mfdk_input_floor_source{{input=\"audio-in-0{n}\",source=\"{source}\"}}");
+        assert_eq!(process::series(&ops, &name), 1.0, "{name}");
+    }
+    engines.end();
+    connected_late(&set.dir, &of_set, &flows, &mut || run.tend());
     run.end();
 }
 
