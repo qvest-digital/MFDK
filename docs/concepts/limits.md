@@ -311,6 +311,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   later is replaced by its fill, a tick whose contact comes later is withheld,
   and `MfdkMarginCeiling` fires. Remove the cause, or install anew with a larger
   value, which interrupts the output and loses the commands.
+- **A switch to a flow of another format.** An input that an output takes its
+  geometry from keeps the old format in a set until the leader entered the new
+  one, and its reads of the new flow fail. The leader looks every 100 ms, once the
+  engines read the new flow, and enters the format at least 50 ms ahead: about
+  0.2 s after the switch.
 - **An input without a flow at 25p or 24p.** Its
   [absent floor](verification.md#margin-floor) of two periods can need more than
   MXL's default history of 200 ms. A first start with another input there then
