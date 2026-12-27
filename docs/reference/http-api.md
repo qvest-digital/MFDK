@@ -56,7 +56,9 @@ lists.
 
 `GET /api/v1/state` answers with the view the replica's reducer last
 recorded, the cursor that names it, and as `asOf` the tick boundary it
-was recorded at, an instant as a command's activation time is written:
+was recorded at, an instant as a command's activation time is written.
+The reducer runs ahead of the clock, by 1 s on a singleton, so `asOf`
+lies that far past the `tai` of `/time`:
 
 ```json
 {
@@ -332,7 +334,7 @@ client                               replica
                                   <-  delta {cursor, applyAt, ops, entries}  each change
                                   <-  commands {log, name, enabled}          an enable
                                   <-  pending {log, add | change | remove}   topic pending
-                                  <-  command {cursor, id, status, record}   topic pending
+                                  <-  command {cursor?, id, status, record}  topic pending
   command {id, name, args,        ->
            activation?, late?}
   cancel {id, target}             ->
@@ -391,6 +393,9 @@ client                               replica
   `refused`, after the `delta` of its change and at its cursor; one
   cancelled, expired or voided leaves with `remove` `{id, reason}`.
   Each `pending` event carries `log` as `commands` does.
+- A stream without the `view` topic gets no `snapshot`, `resume`, `delta`
+  or `commands`, and its `command` events and acks hold no `cursor`. On
+  the `pending` topic it gets each command already pending as an `add`.
 - Pending events are the replica's own reads of its admission, taken as
   it admits commands, as its view steps and every second. A command
   admitted and gone between two reads may never be sent, and `log` is
@@ -405,9 +410,10 @@ client                               replica
   needs the same role as its REST request. The answer is an `ack`
   with the record or a `problem`. The `ack` of a command that applied comes
   after the `delta` of its change and carries the view's `cursor`; that
-  of a scheduled one comes after its `pending` `add`. A stream holds at
-  most 64 calls unanswered, and the next is answered
-  `too_many_in_flight`.
+  of a scheduled one comes after its `pending` `add`. A stream that fell
+  behind takes a `snapshot` in place of the deltas and gets no `ack` of a
+  command whose change that already holds. A stream holds at most 64
+  calls unanswered, and the next is answered `too_many_in_flight`.
 - A [telemetry topic](../concepts/telemetry.md) named in `topics` is
   sent only against credit: `credit` names the `topic` as `topics` does
   and lets `n` more of its messages come, at least 1. A stream holds at
@@ -430,7 +436,7 @@ The extra space covers the stream fields.
 
 | Close code | Why |
 | --- | --- |
-| 1001 | the replica stopped or departs |
+| 1001 | the replica departs. A singleton that stops ends the connection without a close code |
 | 1009 | a client message longer than 65 KiB: a command body's 64 KiB and 1 KiB for the stream's members |
 | 1013 | the replica serves its most streams, 192; try again after a pause |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
@@ -468,7 +474,7 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 
 | `activation.mode` | `requested_time` | Apply point |
 | --- | --- | --- |
-| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it |
+| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it; on a singleton about 1 s after it was received |
 | `activate_scheduled_absolute` | an instant | that instant |
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it; the record names the instant, as `activate_scheduled_absolute` |
 
@@ -494,9 +500,11 @@ time after it. The shared 384 KiB limit can evict the oldest records of
 ended commands sooner. A retry after expiry or eviction can run the
 command again. The [Rust client](#rust-client) never resends an attempted write.
 
-Without `Prefer: respond-async`, an immediate command is answered once
-it is final. One still not final 2 s after its apply point, moved by
-each restamp, is answered 202 with its record as it stands, `scheduled`.
+A command answered 200 or 202 has its record's path,
+`/api/v1/commands/{id}`, in `Location`. Without `Prefer: respond-async`,
+an immediate command is answered once it is final. One still not final
+2 s after its apply point, moved by each restamp, is answered 202 with
+its record as it stands, `scheduled`.
 
 ```text
 request -> Idempotency-Key                400 malformed
