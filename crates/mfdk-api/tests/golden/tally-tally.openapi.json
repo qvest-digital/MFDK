@@ -904,6 +904,14 @@
               "pattern": "^[0-9a-f]{32}$",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "maxLength": 256,
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -979,27 +987,6 @@
               }
             },
             "description": "`forbidden`"
-          },
-          "404": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    }
-                  ],
-                  "properties": {
-                    "code": {
-                      "enum": [
-                        "not_found"
-                      ]
-                    }
-                  }
-                }
-              }
-            },
-            "description": "`not_found`"
           },
           "409": {
             "content": {
@@ -1096,11 +1083,134 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "api": {
+                      "const": "mfdk-control/1"
+                    },
+                    "commands": {
+                      "additionalProperties": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "args": {
+                            "type": "object"
+                          },
+                          "description": {
+                            "type": "string"
+                          },
+                          "digest": {
+                            "type": "string"
+                          },
+                          "effect": {
+                            "enum": [
+                              "set",
+                              "step"
+                            ]
+                          },
+                          "keys": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "lock": {
+                            "enum": [
+                              "none",
+                              "scheduled"
+                            ]
+                          },
+                          "role": {
+                            "enum": [
+                              "viewer",
+                              "operator",
+                              "admin"
+                            ]
+                          },
+                          "schema": {
+                            "type": "object"
+                          },
+                          "timing": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "late": {
+                                "enum": [
+                                  "earliest",
+                                  "reject"
+                                ]
+                              },
+                              "maxAheadMs": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "modes": {
+                                "items": {
+                                  "enum": [
+                                    "immediate",
+                                    "absolute",
+                                    "relative"
+                                  ]
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "late",
+                              "maxAheadMs",
+                              "modes"
+                            ],
+                            "type": "object"
+                          },
+                          "ui": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "args",
+                          "digest",
+                          "effect",
+                          "keys",
+                          "lock",
+                          "role",
+                          "schema",
+                          "timing"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "object"
+                    },
+                    "descriptor": {
+                      "type": "string"
+                    },
+                    "telemetry": {
+                      "additionalProperties": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "maxHz": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "type": {}
+                        },
+                        "required": [
+                          "maxHz",
+                          "type"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "api",
+                    "commands",
+                    "descriptor",
+                    "telemetry"
+                  ],
                   "type": "object"
                 }
               }
             },
-            "description": "The commands"
+            "description": "The commands and the telemetry topics"
           },
           "401": {
             "content": {
@@ -1427,6 +1537,21 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "floor": {
+                      "pattern": "^[0-9]+:[0-9]+$",
+                      "type": "string"
+                    },
+                    "tai": {
+                      "pattern": "^[0-9]+:[0-9]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "floor",
+                    "tai"
+                  ],
                   "type": "object"
                 }
               }

@@ -219,7 +219,7 @@ impl Backend for Fake {
     }
 
     fn time(&self) -> Value {
-        json!({"tai": "1:0"})
+        json!({"tai": "1:0", "floor": "0:0"})
     }
 
     fn replicas(&self) -> Value {
@@ -509,6 +509,9 @@ async fn records_cancels_and_reads_have_their_routes() {
             "{query}"
         );
     }
+    let document = call(&addr, "GET", "/api/v1/openapi.json", &[], "")
+        .await
+        .body;
     for (path, field) in [
         ("/api/v1/time", "tai"),
         ("/api/v1/replicas", "leader"),
@@ -521,6 +524,16 @@ async fn records_cancels_and_reads_have_their_routes() {
             r.status == StatusCode::OK && r.body.get(field).is_some(),
             "{path}"
         );
+        // The document gives each answer its shape: it takes this one and
+        // none that lacks the field.
+        let schema = &document["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let schema = jsonschema::draft202012::new(schema).unwrap();
+        assert!(schema.is_valid(&r.body), "{path}: {}", r.body);
+        let mut without = r.body.clone();
+        without.as_object_mut().unwrap().remove(field);
+        let is_document = path.ends_with(".json");
+        assert_eq!(schema.is_valid(&without), is_document, "{path}");
     }
     let r = call(&addr, "DELETE", "/api/v1/time", &[], "").await;
     assert_eq!(

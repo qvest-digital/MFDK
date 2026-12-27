@@ -167,6 +167,10 @@ pub(crate) fn closed(properties: Value) -> Value {
     })
 }
 
+fn idempotency_key() -> Value {
+    json!({"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 256}})
+}
+
 /// The operation of the command `name` with descriptor entry `entry`.
 fn command(name: &str, entry: &Value, schema: Value) -> Value {
     let mut responses = Map::new();
@@ -197,7 +201,7 @@ fn command(name: &str, entry: &Value, schema: Value) -> Value {
     let mut operation = json!({
         "operationId": name,
         "parameters": [
-            {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 256}},
+            idempotency_key(),
             {"name": "Prefer", "in": "header", "schema": {"const": "respond-async"}},
             {"name": "wait", "in": "query", "schema": {"const": "observed"}},
         ],
@@ -260,7 +264,6 @@ pub fn document(
         "malformed",
         "unauthenticated",
         "forbidden",
-        "not_found",
         "too_late",
         "idempotency_mismatch",
         "idempotency_expired",
@@ -269,7 +272,7 @@ pub fn document(
     ]));
     paths.insert(
         "/api/v1/commands/{id}:cancel".into(),
-        json!({"post": {"parameters": [id()], "responses": cancel}}),
+        json!({"post": {"parameters": [id(), idempotency_key()], "responses": cancel}}),
     );
     let mut records = problems(&[&READ[..], &["malformed"]].concat());
     records.insert(
@@ -302,7 +305,11 @@ pub fn document(
     state["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
         json!({"$ref": "#/components/schemas/State"});
     paths.insert("/api/v1/state".into(), state);
-    paths.insert("/api/v1/time".into(), read("The clock and the floor", &[]));
+    let instant = json!({"type": "string", "pattern": TIME_PATTERN});
+    let mut time = read("The clock and the floor", &[]);
+    time["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        closed(json!({"tai": instant, "floor": instant}));
+    paths.insert("/api/v1/time".into(), time);
     let node = json!({"type": "string", "pattern": NODE_PATTERN});
     let nodes = json!({"type": "array", "items": node});
     let mut replicas = read("The set and its leader", &[]);
@@ -315,7 +322,32 @@ pub fn document(
         "applied": {"type": ["integer", "null"], "minimum": 0},
     }));
     paths.insert("/api/v1/replicas".into(), replicas);
-    paths.insert("/api/v1/describe".into(), read("The commands", &[]));
+    let mut described = read("The commands and the telemetry topics", &[]);
+    let mut entry = closed(json!({
+        "args": {"type": "object"},
+        "schema": {"type": "object"},
+        "digest": {"type": "string"},
+        "keys": {"type": "array", "items": {"type": "string"}},
+        "effect": {"enum": ["set", "step"]},
+        "timing": closed(json!({
+            "modes": {"type": "array", "items": {"enum": ["immediate", "absolute", "relative"]}},
+            "maxAheadMs": {"type": "integer", "minimum": 0},
+            "late": {"enum": ["earliest", "reject"]},
+        })),
+        "lock": {"enum": ["none", "scheduled"]},
+        "role": {"enum": ["viewer", "operator", "admin"]},
+    }));
+    entry["properties"]["description"] = json!({"type": "string"});
+    entry["properties"]["ui"] = json!({"type": "object"});
+    described["get"]["responses"]["200"]["content"]["application/json"]["schema"] = closed(json!({
+        "api": {"const": "mfdk-control/1"},
+        "descriptor": {"type": "string"},
+        "commands": {"type": "object", "additionalProperties": entry},
+        "telemetry": {"type": "object", "additionalProperties": closed(json!({
+            "type": {}, "maxHz": {"type": "integer", "minimum": 1},
+        }))},
+    }));
+    paths.insert("/api/v1/describe".into(), described);
     paths.insert("/api/v1/openapi.json".into(), read("This document", &[]));
     paths.insert(
         "/api/v1/asyncapi.json".into(),
