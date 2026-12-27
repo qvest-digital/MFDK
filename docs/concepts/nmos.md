@@ -71,11 +71,11 @@ allows any origin. A PUT of an existing Receiver's deprecated `target`
 answers 501, any other PUT 404, and any other method 405. An error
 carries the NMOS body `{"code", "error", "debug"}`.
 
-At a first start with an input whose flow is absent, neither this listener
-nor the command API is up until the wait for inputs ends, up to 120 s;
-`/status` shows `startHold` meanwhile. Where an output's geometry follows
-the input, both stay down until its flow is there, so that input cannot
-get its first flow over IS-05.
+At a first start with an input whose flow is absent, neither this
+listener nor the command API is up until the wait for inputs ends, up to
+120 s; `/status` shows `startHold` meanwhile. Where an output's geometry
+follows the input, this listener stays down until its flow is there, so
+that input cannot get its first flow over IS-05.
 
 ## Connection API
 
