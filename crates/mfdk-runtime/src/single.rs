@@ -4,7 +4,7 @@
 //! [`mfdk_replica::leader`] stamps each against a contact core of one voter,
 //! its processed end the start of the tick being run.
 //!
-//! The journal thread ([`crate::writer`]) alone waits for the disk. It
+//! The journal thread (`crate::writer`) alone waits for the disk. It
 //! `fdatasync`s each command to the [`Journal`] as received, and only then
 //! is the command stamped and applied to the timeline. Its entry, with the
 //! stamp, is written behind that, and the command answered once the entry
