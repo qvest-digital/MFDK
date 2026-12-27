@@ -178,6 +178,13 @@ other voter, the witness included, is ready. The set writes only with a
 majority of its voters, and a pod deleted beside one that is down can
 take it: the output stops, and commands held in memory can be lost.
 
+To drain a node, run
+`kubectl drain NODE --ignore-daemonsets --delete-emptydir-data`, one node at
+a time and only while every voter is ready: the store goes with the pod, and
+the replacement takes the set's commands from the others. It needs a node
+that runs no other voter of the set, else it stays `Pending` until the
+drained node is back.
+
 Before rolling back or deleting a pod, read the
 [fault record restrictions](faults.md#the-fault-record),
 [rollback limits](faults.md#halting-on-a-fault) and
@@ -185,9 +192,9 @@ Before rolling back or deleting a pod, read the
 
 ### A lost node
 
-The pod of an engine or a witness on a node that is gone stays
-`Terminating` and is not replaced until the node is removed from the
-cluster.
+The pod of an engine or a witness on a node that is gone still shows
+`Running` for some minutes, then `Terminating`, and is not replaced until the
+node is removed from the cluster.
 
 If more than one voter is unreachable, first try to bring their nodes
 back: they can be cut off rather than dead, and without a majority of the
