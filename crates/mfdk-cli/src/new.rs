@@ -15,6 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use mfdk_describe::describe::function_name;
+
 use crate::bless::{self, Fail, run_ok};
 
 /// The commit of the MFDK this binary was built from, which a scaffold
@@ -133,7 +135,8 @@ impl Options {
 }
 
 /// A function name is a DNS label of at most [`MAX_NAME`] characters
-/// that starts with a letter, as the chart and the class take it.
+/// that starts with a letter, as the chart takes it, and none the
+/// runtime's own series and log events take.
 fn valid(name: &str) -> Result<(), String> {
     let label = name.len() <= MAX_NAME
         && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -141,14 +144,13 @@ fn valid(name: &str) -> Result<(), String> {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if label {
-        Ok(())
-    } else {
-        Err(format!(
+    if !label {
+        return Err(format!(
             "{name:?} is no function name: a-z, 0-9 and -, at most {MAX_NAME} characters, \
              starting with a letter and not ending in -"
-        ))
+        ));
     }
+    function_name(name).map_err(|e| e.to_string())
 }
 
 /// The MFDK a scaffold depends on: the inline table of its `Cargo.toml`,
@@ -573,6 +575,9 @@ mod tests {
             "a.b",
             "a b",
             &"a".repeat(MAX_NAME + 1),
+            // Names the runtime takes.
+            "input",
+            "mxl-demo",
         ] {
             assert!(valid(name).is_err(), "{name:?}");
         }
