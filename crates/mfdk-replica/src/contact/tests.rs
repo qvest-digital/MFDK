@@ -1752,6 +1752,10 @@ fn a_pair_apart_costs_three_voters_their_spare_and_not_five() {
         assert_eq!(cs[0].clock_within(2, end), Some(false));
         assert_eq!(cs[1].clock_within(1, at(1, end)), Some(false));
         assert_eq!(cs[0].clock_within(3, end), Some(true));
+        // The page the roll gate reads says the same.
+        let page = crate::series::voters(&cs[0], 1, &[1, 2, 3], end);
+        let within: std::vec::Vec<_> = page.iter().map(|v| &v["clockWithin"]).collect();
+        assert_eq!(within, [true, false, true]);
         let later = end + 100 * PERIOD;
         let left = &offsets[..offsets.len() - 1];
         skewed(&mut cs[..left.len()], left, end, later, 100_000);
