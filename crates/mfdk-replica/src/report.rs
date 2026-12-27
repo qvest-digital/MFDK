@@ -174,6 +174,8 @@ pub struct InputRecord {
     pub history_ns: u64,
     /// A digest of its flow definition.
     pub flow: u64,
+    /// The apply point of the activation it was read under, 0 without one.
+    pub route: u64,
 }
 
 /// What one engine's BCP-008 monitor judged of one NMOS port. The levels
@@ -540,6 +542,7 @@ pub(crate) fn full() -> Report {
                 input: u16::MAX,
                 history_ns: u64::MAX,
                 flow: u64::MAX,
+                route: u64::MAX,
             })
             .unwrap();
     }
@@ -609,7 +612,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_170, 1_142));
+        assert_eq!((len, MAX_REPORT - len), (12_330, 982));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

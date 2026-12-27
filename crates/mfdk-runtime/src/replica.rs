@@ -3336,6 +3336,7 @@ mod tests {
                 input: 0,
                 history_ns: 0,
                 flow: digest(&own),
+                route: 0,
             };
             let entries = |o: &Observed, at| {
                 let own = |_, d| (d == digest(&own)).then(|| own.clone());

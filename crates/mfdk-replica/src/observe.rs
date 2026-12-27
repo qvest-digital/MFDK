@@ -1993,6 +1993,7 @@ mod tests {
             input,
             history_ns,
             flow,
+            route: 0,
         }
     }
 

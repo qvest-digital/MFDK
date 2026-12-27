@@ -951,10 +951,11 @@ impl Leader {
     /// tick ([`Commands::route`]) once the clock reached its apply point:
     /// until then the vote is on the flow the input leaves; and
     /// `InputFlow` and `InputHistory` from the engines' input records
-    /// ([`Observed::input_entries`]), `own` giving this replica's
-    /// definition of an input's flow of a digest. The flow of an input in
-    /// `followed`, which an output takes its geometry from, is entered
-    /// only with its definition, and not again while it waits to apply
+    /// ([`Observed::input_entries`]) that were read under that route, `own`
+    /// giving this replica's definition of an input's flow of a digest. The
+    /// flow of an input in `followed`, which an output takes its geometry
+    /// from, is entered only with its definition, and not again while it
+    /// waits to apply
     /// unless its flow id or tags changed.
     /// While no build is recorded ([`Observed::built`]) or the recorded
     /// one applies after the floor, it is stamped past the floor by the
@@ -1012,7 +1013,8 @@ impl Leader {
                 })
             })
             .collect();
-        let records = contact.input_records(now);
+        let mut records = contact.input_records(now);
+        records.retain(|(_, r)| r.route == route(r.input, floor));
         let build = contact.build_lead(now).max(BUILD_NS);
         let warm = self
             .lead
@@ -2866,6 +2868,7 @@ mod tests {
             input,
             history_ns: 40 * MS,
             flow,
+            route: 0,
         };
         let def = |flow| ["A", "B", "C"][flow as usize - 1].to_string();
         let mut cs = three_hashes([7; 32]);
@@ -3637,6 +3640,7 @@ mod tests {
                 input: 0,
                 history_ns,
                 flow: 99,
+                route: 0,
             }]);
         }
         let own = |input: u16, digest: u64| (input, digest) == (0, 99);
@@ -3712,6 +3716,13 @@ mod tests {
         held: bool,
         /// w + 2g, in ms.
         ahead: u64,
+        /// How long after an apply point an engine reads its new route, in
+        /// ms.
+        lag: u64,
+        /// When, from the stamp, the flow the input leaves gets the digest
+        /// 11 and a history of 20 ms, in ms. Before, and on the new route,
+        /// they are 10 and 200 ms.
+        changes: i64,
     }
 
     const SWITCH: Switch = Switch {
@@ -3722,11 +3733,18 @@ mod tests {
         moved: false,
         held: false,
         ahead: 20,
+        lag: 2,
+        changes: i64::MAX,
     };
 
-    /// Runs `s` and returns the apply point and, by engine, whether each
-    /// tick up to 400 ms after the stamp and the lead reads the input as up.
-    fn switched(s: Switch) -> (u64, [BTreeMap<u64, bool>; 3]) {
+    /// An input as a tick reads it: up, its flow's digest and its history
+    /// in ms.
+    type Input = (bool, Option<u64>, Option<u64>);
+
+    /// Runs `s` and returns the apply point and, by engine, the input as
+    /// each tick up to 400 ms after the stamp and the lead reads it.
+    fn switched(s: Switch) -> (u64, [BTreeMap<u64, Input>; 3]) {
+        use crate::report::InputRecord;
         use crate::state::State;
         const P: u64 = crate::contact::PERIOD;
         let ahead = s.ahead * MS;
@@ -3750,7 +3768,7 @@ mod tests {
         }];
         let (mut l, mut led, mut applied) = (leader(), 0, 0);
         let (sent, mut at) = (NOW + 300 * MS, u64::MAX);
-        let mut up: [BTreeMap<u64, bool>; 3] = Default::default();
+        let mut up: [BTreeMap<u64, Input>; 3] = Default::default();
         for now in (NOW + 12 * MS..=sent + ahead + 380 * MS).step_by(P as usize) {
             for (i, entry) in log.iter().enumerate().skip(applied) {
                 for c in &mut engines {
@@ -3759,8 +3777,22 @@ mod tests {
                 }
             }
             applied = log.len();
-            let open = now < sent - s.closed * MS || s.opens && now >= at.saturating_add(P);
-            for c in &mut cs {
+            let since = (now as i64 - sent as i64) / MS as i64;
+            for (c, engine) in cs.iter_mut().zip(&engines) {
+                let port = engine.observed().connections.get(&name);
+                let active = port.and_then(|p| p.active_at(now - s.lag * MS));
+                let route = active.map_or(0, |a| a.0);
+                let open = now < sent - s.closed * MS || s.opens && route == at;
+                let (flow, history) = match route != at && since >= s.changes {
+                    true => (11, 20),
+                    false => (10, 200),
+                };
+                c.set_inputs(&[InputRecord {
+                    input: 0,
+                    history_ns: history * MS,
+                    flow,
+                    route,
+                }]);
                 c.set_readable(open.into());
                 c.set_processed(Some(now / (20 * MS) * (20 * MS)), None);
             }
@@ -3773,7 +3805,10 @@ mod tests {
                 } else if now % (20 * MS) == 2 * P {
                     c.record(vec![].into());
                     let tick = now - 2 * P + ahead;
-                    up.insert(tick, c.observed().live_at(0, tick));
+                    let o = c.observed();
+                    let flow = o.flow_at(0, tick).map(|f| f.digest);
+                    let history = o.history_at(0, tick).map(|h| h / MS);
+                    up.insert(tick, (o.live_at(0, tick), flow, history));
                 }
             }
             let mut entries = Vec::new();
@@ -3839,7 +3874,7 @@ mod tests {
                     ..SWITCH
                 };
                 let (at, up) = switched(s);
-                if up[0].range(at..).any(|(_, up)| !up) {
+                if up[0].range(at..).any(|(_, i)| !i.0) {
                     down.push((phase, closed, moved, ahead));
                 }
                 assert!(up[1] == up[0] && up[2] == up[0], "{up:?}");
@@ -3862,12 +3897,69 @@ mod tests {
             };
             for held in [false, true] {
                 let (at, up) = switched(Switch { held, ..s });
-                assert!(!up[1][&(at + 280 * MS)], "{phase} {held}");
+                assert!(!up[1][&(at + 280 * MS)].0, "{phase} {held}");
             }
             let mode = "activate_scheduled_absolute";
             let (at, up) = switched(Switch { mode, ..s });
             assert!(at > NOW + 60 * S);
-            assert!(!up[0][&(NOW + 700 * MS)], "{phase}");
+            assert!(!up[0][&(NOW + 700 * MS)].0, "{phase}");
+        }
+    }
+
+    // The flow an input leaves changes its format and its history shortly
+    // before the switch, to a flow of the format and history it had: what
+    // the engines read under the old route is not entered for the new one,
+    // however late they read the new one.
+    #[test]
+    fn a_flow_that_changes_as_it_is_left_is_not_entered_for_the_next() {
+        // By lag: the switches, and those with a wrong flow or history.
+        let mut seen = BTreeMap::<u64, [u32; 3]>::new();
+        for (phase, changes) in (0..13).flat_map(|p| (-15..=4).map(move |c| (8 * p, 20 * c))) {
+            for lag in [2, 15, 40] {
+                let s = Switch {
+                    phase,
+                    changes,
+                    lag,
+                    ..SWITCH
+                };
+                let (at, up) = switched(s);
+                assert!(up[1] == up[0] && up[2] == up[0], "{up:?}");
+                // Entered before the switch, the change is the state of the
+                // old route.
+                if up[0][&(at - 20 * MS)] != (true, Some(10), Some(200)) {
+                    continue;
+                }
+                let wrong = |f: fn(&Input) -> bool| u32::from(up[0].range(at..).any(|(_, i)| f(i)));
+                let [cases, flows, histories] = seen.entry(lag).or_default();
+                *cases += 1;
+                *flows += wrong(|i| i.1 != Some(10));
+                *histories += wrong(|i| i.2 != Some(200));
+            }
+        }
+        assert!(
+            seen.len() == 3 && seen.values().all(|n| n[0] > 40 && n[1..] == [0, 0]),
+            "{seen:?}"
+        );
+    }
+
+    // A switch holds back no more than that: a change is entered on the
+    // route it is read under, with a switch a minute ahead as well, and the
+    // new flow's format and history soon after the switch.
+    #[test]
+    fn a_flow_is_entered_on_the_route_it_is_read_under() {
+        for phase in (0..100).step_by(4) {
+            let s = Switch {
+                phase,
+                changes: -250,
+                lag: 15,
+                ..SWITCH
+            };
+            let (at, up) = switched(s);
+            assert_eq!(up[0][&(at - 20 * MS)], (true, Some(11), Some(20)));
+            assert_eq!(up[0][&(at + 160 * MS)], (true, Some(10), Some(200)));
+            let mode = "activate_scheduled_absolute";
+            let (_, up) = switched(Switch { mode, ..s });
+            assert_eq!(up[0][&(NOW + 300 * MS)], (true, Some(11), Some(20)));
         }
     }
 
@@ -3935,6 +4027,7 @@ mod tests {
                     input: 0,
                     history_ns: 40 * MS,
                     flow: 99,
+                    route: 0,
                 }]);
             }
             let mut l = leader();
@@ -4030,6 +4123,7 @@ mod tests {
                 input: 0,
                 history_ns: 40 * MS,
                 flow: 99,
+                route: 0,
             }]);
         }
         let mut l = leader();

@@ -2472,6 +2472,7 @@ fn input_records_travel_in_reports() {
         input: 1,
         history_ns: 140 * MS,
         flow: 9,
+        route: 7,
     };
     cs[1].set_inputs(&[record]);
     round(&mut cs, 0, &[]);

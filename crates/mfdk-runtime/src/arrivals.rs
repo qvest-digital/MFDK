@@ -282,7 +282,8 @@ impl Arrivals<'_, '_> {
 }
 
 /// The input records an engine reports of what it sees of its inputs
-/// `seen`: each read flow's digest and history.
+/// `seen`: each read flow's digest and history, and the route it was read
+/// under.
 pub fn records(seen: &[Seen]) -> Vec<InputRecord> {
     (0..)
         .zip(seen)
@@ -291,6 +292,7 @@ pub fn records(seen: &[Seen]) -> Vec<InputRecord> {
                 input,
                 history_ns: s.history_ns,
                 flow: digest(s.def.as_ref()?),
+                route: s.route,
             })
         })
         .collect()
@@ -961,7 +963,8 @@ mod tests {
 
     // A routed input is timed and seen on the flow it was routed to from
     // the first poll after, and counts as readable for the window before
-    // an arrival of it can show; one closed is seen without a flow.
+    // an arrival of it can show; one closed is seen without a flow. A record
+    // of the flow names the route it was read under.
     #[test]
     #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
     fn the_observer_follows_an_input_to_its_routed_flow() {
@@ -981,9 +984,13 @@ mod tests {
         let input = [spec(&flows[0], Format::Data)];
         let mut arrivals = Arrivals::new(&domain, &input, math, (rate, 1));
         let mut seen = |route: Option<Route>, now: u64| {
+            let at = route.as_ref().map_or(0, |r| r.at);
             arrivals.route(vec![route]);
             poll(&mut arrivals, math);
             let seen = arrivals.seen(now).remove(0);
+            let records = records(std::slice::from_ref(&seen));
+            assert!(records.iter().all(|r| r.route == at), "{records:?}");
+            assert_eq!(records.len(), usize::from(seen.def.is_some()));
             let id = seen
                 .def
                 .map(|d| serde_json::from_str::<serde_json::Value>(&d).unwrap());

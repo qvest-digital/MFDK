@@ -483,8 +483,10 @@ the clock reaches it, no vote counts: the engines still report the flow
 the input leaves, which says nothing of the one it reads next.
 
 Engines also report each input's readable history, `(grainCount - 1)`
-grains of its flow, and a digest of its flow definition. The leader
-enters, from the records of the engines it counts:
+grains of its flow, and a digest of its flow definition, with the apply
+point of the activation it read them under. The leader enters, from the
+records of the engines it counts that were read under the activation in
+force at the entry's apply point:
 
 - `InputHistory`, the least history over the engines, when it differs
   from the one in force at the entry's apply point;
