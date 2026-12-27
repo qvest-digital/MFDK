@@ -111,8 +111,7 @@ pub const DESCRIBE: &str = "--mfdk-describe";
 /// without the steps left, and an extension's drain in any mode.
 pub const T_DRAIN: Duration = Duration::from_secs(20);
 /// How far ahead of now the first tick is due, so the lane is built
-/// before it, and how long before it is due a singleton reduces each tick
-/// at the latest.
+/// before it.
 const LEAD_NS: u64 = mfdk_replica::leader::BUILD_NS;
 /// How often the main thread looks at the lane between signals.
 const POLL: Duration = Duration::from_millis(10);

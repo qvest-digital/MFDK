@@ -98,6 +98,10 @@ use crate::routes;
 
 /// The longest the reducer sleeps before it looks at the stop again.
 const POLL: Duration = Duration::from_millis(5);
+/// How long before it is due a singleton reduces a tick at the latest: one
+/// tick at 50p for `reduce`, `derive` and a late wake-up. Nothing in it
+/// waits for a disk.
+const LEAD_NS: u64 = 20_000_000;
 
 /// A function's state, the commands that reduce it and the params derived
 /// from it: the live reducer's, and a class-3 replay's copy of it.
@@ -914,12 +918,12 @@ where
 }
 
 /// A singleton's tick loop from tick `first` until `stop`: when tick `k`
-/// starts by `clock`, or [`crate::LEAD_NS`] before it is due where that is
+/// starts by `clock`, or [`LEAD_NS`] before it is due where that is
 /// earlier, the log of one takes what `seen` holds of the inputs and the
 /// commands that arrived, the state is reduced through `k` and its params
 /// and input changes pushed. An immediate command applies after the tick
 /// being reduced, so each instant earlier is one more it waits. The lead
-/// is what the journal's sync, `reduce` and `derive` may take: past it the
+/// is what `reduce` and `derive` may take: past it the
 /// lane fills the tick, and computes it once its params are there.
 /// The lane's margin in force is `margin`; the floors of the committed
 /// flows raise it, up to the starting one and the raise allowance as the
@@ -951,7 +955,7 @@ where
         let Some(Times { start, due, .. }) = schedule.times(k) else {
             return Ok(());
         };
-        let at = start.min(due.saturating_sub(crate::LEAD_NS));
+        let at = start.min(due.saturating_sub(LEAD_NS));
         loop {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
