@@ -74,6 +74,10 @@ When the alert fires:
    The [roll gate](../reference/chart.md#roll-gate) refuses an upgrade that
    takes one, in a set of any size. In a set of three, a voter of the pair
    itself can go: the other two verify each other.
+5. If an upgrade cannot wait, set `mfdk.rollGate.skipOnce` to the chart
+   version you install. It skips every check of the gate. In a set of three
+   the output then stops while the voter between the pair is replaced; in a
+   set of five or seven with one pair apart it goes on.
 
 ### Steps
 

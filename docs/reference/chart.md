@@ -419,7 +419,9 @@ through the peer Service and refuses while
 
 - two answering voters other than a rolling one do not hear each other
   directly, or do not [verify each other's
-  clocks](../concepts/verification.md#two-voters-apart);
+  clocks](../concepts/verification.md#two-voters-apart). One such pair
+  refuses the roll in a set of five or seven too, although that set would
+  survive it and `MfdkClockSpareLost` is quiet;
 - an engine is up, and the new version has no
   [wire version](../concepts/replication.md#hello) in common with the running
   one, so its pods could not join, or reads another
@@ -531,8 +533,10 @@ While it fires during a production, do not upgrade:
    1 min more.
 
 A witness [too far away](../concepts/witness.md#how-far-away-it-may-be) is
-not ready, and the gate refuses every upgrade that rolls an engine, with
-`the witness is not ready` in the Job's termination message. If
+not ready, and the gate refuses every upgrade that rolls an engine. The Job's
+termination message is `the witness is not ready`, or, where the witness and
+an engine that stays do not verify each other's clocks, `ENGINE and WITNESS do
+not verify each other's clocks` with their addresses. If
 `MfdkClockUnverified` fires with it, compare `mfdk_clock_offset_seconds`
 and `mfdk_peer_rtt_seconds` on the witness with the guard,
 `mfdk_clock_guard_seconds`: a wrong clock
