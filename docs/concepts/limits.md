@@ -91,11 +91,13 @@ update only while every engine is ready.
 
 ### A refused update
 
-- **An engine that restarts before the way back.** Helm has already replaced the
-  ConfigMap, which the old version's pods read too. An old engine whose container
-  restarts then reads the new values and, at a new config hash, exits 78 as the
-  new one does. Without a majority the output is dark until the rollback, so
-  roll back at once.
+- **An old engine that stops before the way back.** Its pod keeps its settings,
+  so on Kubernetes 1.36 an engine whose container restarts joins again. On 1.37
+  the StatefulSet controller replaces the pod as soon as its container stops,
+  with one of the new version, as on any version a pod that was deleted or
+  evicted. With a witness no old engine is then left: the output ends, and the
+  set can start anew on the refused version, without its commands. Roll back at
+  once.
 - **Readers of the merged output.** Where the refused update changes the rate,
   they open the output again, a pause of about 2 s, and once more at the
   rollback.

@@ -237,7 +237,7 @@ fn setup(
             "--version",
             DOMAIN_VERSION,
             "--namespace",
-            "mxl",
+            "mxl-system",
             "--create-namespace",
             "--set",
             "agent.csi.enabled=false",

@@ -640,7 +640,7 @@ outlives the process. A failed request for the marker at first start
 ends the start with exit 1.
 
 The marker belongs to one instance of the function. It records the UID
-of the release's config ConfigMap, `MFDK_CONFIG_MAP`, which every
+of the release's empty ConfigMap, `MFDK_CONFIG_MAP`, which every
 install creates anew and an upgrade keeps, and that ConfigMap owns it,
 so the garbage collector deletes it with the release. A marker of
 another UID, left by an earlier install under the same name before the

@@ -302,10 +302,13 @@ reads neither `image` nor `config`, so a change to either leaves it
 unchanged.
 
 Every StatefulSet carries `mfdk.qvest-digital.com/template`, the sha256 of
-its pod template. The engine pod template carries
-`mfdk.qvest-digital.com/static-config`, the sha256 of the ConfigMap's
-data, which holds `parameters.json` (`config` with the mode keys) and
-`io.json` (`mfdk.io`).
+its pod template. The engine pod template carries the settings themselves, in
+the annotations `mfdk.qvest-digital.com/parameters.json` (`config` with the
+mode keys) and `mfdk.qvest-digital.com/io.json` (`mfdk.io`), which a
+`downwardAPI` volume shows as files in `/etc/mfdk/config`. A change to them
+rolls the engines, and a pod keeps the settings it was made with, also when
+its container restarts beside a refused upgrade. Read those of a running
+engine with `kubectl get pod POD -o yaml`. `r-config` holds no data.
 
 The engine's environment:
 
@@ -316,7 +319,7 @@ The engine's environment:
 | `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
 | `MFDK_MARKER` | the bootstrap marker ConfigMap, `<release>-<component>-bootstrap` |
-| `MFDK_CONFIG_MAP` | the release's config ConfigMap, whose UID the marker records and whose object owns it |
+| `MFDK_CONFIG_MAP` | the release's empty ConfigMap, whose UID the marker records and whose object owns it |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
 | `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port |
 | `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN`, `MFDK_API_TOKEN_PREVIOUS` | from `auth` and `oidc`, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
@@ -345,7 +348,7 @@ the one the release holds; each voter issues its own leaf from it
 
 The engines' Role grants `get` on their StatefulSet, and the witness's
 at 2w; `get` and `delete` on the bootstrap marker, `get` on the
-release's config ConfigMap and `create` on ConfigMaps; at 2w
+release's empty ConfigMap and `create` on ConfigMaps; at 2w
 `get` and `delete` on the three voters' pods. The
 witness's Role grants `get` on its own StatefulSet only.
 
@@ -478,8 +481,8 @@ A refused upgrade leaves the old version on air. So does a stuck one, except
 with a witness: where the new witness does not start, the output ends after
 about [11 minutes](../concepts/departures.md#the-gate), so roll back
 before that. Where the new engine refused, roll back at once: an old engine
-that restarts meanwhile
-[can be refused too](../concepts/limits.md#a-refused-update).
+that stops meanwhile
+[can be replaced too](../concepts/limits.md#a-refused-update).
 
 To call off an upgrade that is still rolling, run
 `helm rollback NAME REVISION` too.
@@ -618,7 +621,8 @@ uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <k>
 ```
 
 The set installs with the CRD alone. The merged output needs mxl-k8s
-installed with its chart values `mxlfs.enabled: true` and
+installed in the namespace `mxl-system`, the only one where its agent may
+write its Leases, with its chart values `mxlfs.enabled: true` and
 `agent.csi.enabled: true`, both off by default, on nodes that have the
 mxlfs kernel module, and the function's `mxl.csi.enabled: true`. Without
 them the engines turn ready and no merged flow appears. On a node without
@@ -648,6 +652,8 @@ A render fails, naming the cause, when
 - `replicaCount` is above 1 and differs from `mfdk.component.replicas`;
 - a StatefulSet of the release runs another mode;
 - `resources.cpu` is set beside hard-rt capabilities;
+- the settings, `config` and `mfdk.io`, take more than 240 KiB as pod
+  annotations, of which Kubernetes allows 256 KiB on a pod;
 - neither `mxl.csi.enabled` nor `mxl.volume` names the MXL domain;
 - in a set, an output port matches no output, or names a domain other
   than a non-empty `mxl.domainName`;

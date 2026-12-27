@@ -83,7 +83,7 @@ metadata:
     {{- include "mfdk.engineSelector" . | nindent 4 }}
     mfdk.qvest-digital.com/voter: "true"
   annotations:
-    mfdk.qvest-digital.com/static-config: {{ include "mfdk.configData" . | sha256sum }}
+    {{- include "mfdk.configAnnotations" . | trim | nindent 4 }}
 spec:
   serviceAccountName: {{ include "mfdk.name" . }}
   terminationGracePeriodSeconds: {{ ternary 30 (ternary 736 196 (eq $mode "2w")) (eq $mode "1") }}
@@ -229,7 +229,11 @@ spec:
         sizeLimit: {{ printf "%dMi" (int .Values.mfdk.memory.storeMiB) }}
     {{- end }}
     - name: config
-      configMap: {name: {{ include "mfdk.configName" . }}}
+      downwardAPI:
+        items:
+          {{- range $file, $_ := include "mfdk.configData" . | fromYaml }}
+          - {path: {{ $file }}, fieldRef: {fieldPath: "metadata.annotations['mfdk.qvest-digital.com/{{ $file }}']"}}
+          {{- end }}
     - name: tmp
       emptyDir: {sizeLimit: 64Mi}
     {{- if $replicated }}
