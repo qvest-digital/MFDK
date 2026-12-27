@@ -87,7 +87,7 @@ with `NMOS is on and MFDK_NMOS_SEED is empty`.
 
 ```sh
 helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml
-kubectl wait --for=condition=Ready pod/timecode-tcgen-0 --timeout=180s
+kubectl wait --for=create --for=condition=Ready pod/timecode-tcgen-0 --timeout=180s
 ```
 
 Helm prints `STATUS: deployed`, and kubectl `pod/timecode-tcgen-0

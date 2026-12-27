@@ -124,13 +124,13 @@ ref=$(yq -r '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
 kubectl --context kind-mfdk-lockstep apply -f "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
 helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
   --set redundancy.enabled=true --set auth.mode=token
-kubectl wait --for=create --for=condition=Ready --timeout=300s \
-  pod/timecode-tcgen-0 pod/timecode-tcgen-1 pod/timecode-tcgen-2
+kubectl wait statefulset/timecode-tcgen --timeout=300s \
+  --for=jsonpath='{.status.availableReplicas}'=3
 ```
 
-A partitioned rollout can finish before every engine is Ready. Wait
-for both conditions (created and Ready) on all three pods before
-sending the command.
+kubectl prints `statefulset.apps/timecode-tcgen condition met` once all
+three engines have been Ready for 10 s. `kubectl rollout status` can
+return before that.
 
 ### Optional authenticated jam
 
@@ -209,26 +209,22 @@ If jam fails, inspect the logs above. To stop here after any result,
 
 2 + W runs two engines and a witness pod. The chart names the witness
 image `ghcr.io/qvest-digital/mfdk-witness` with `mfdk.chartContract` as
-its tag, so this builds it from the domain runtime of
-[Install](install.md#3-build-the-domain-runtime) step 3 under that name,
-then loads it. Read the tag from the fixture chart used here.
+its tag. This builds it from the domain runtime of
+[Install](install.md#3-build-the-domain-runtime) step 3 under a local
+name, loads it, and gives it the chart's name inside the kind nodes only,
+so an image of that name in the local Docker stays as it is.
 A mode change is a fresh install on the same cluster. The new
 instance has its own [bootstrap marker](../concepts/runtime.md#replicas).
 Slot 0 treats a marker from the previous install as absent.
 
 ```sh
 version=$(yq -r '.mfdk.chartContract' chart/fixtures/timecode/values.yaml)
-witness=ghcr.io/qvest-digital/mfdk-witness:$version
-docker image inspect "$witness" --format '{{.Id}}'
-```
-
-If this prints an image ID, stop here and [remove the cluster](#remove-the-cluster).
-The chart fixes the tag. Building with `--load` could replace another
-image. Continue only if Docker reports that the image does not exist.
-
-```sh
-images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
-kind load docker-image "$witness" --name mfdk-lockstep
+images/build.sh witness target/domain-runtime/opt/mxl --load -t mfdk-witness:local
+kind load docker-image mfdk-witness:local --name mfdk-lockstep
+for node in $(kind get nodes --name mfdk-lockstep); do
+  docker exec "$node" ctr -n k8s.io images tag docker.io/library/mfdk-witness:local \
+    "ghcr.io/qvest-digital/mfdk-witness:$version"
+done
 helm uninstall timecode --kube-context kind-mfdk-lockstep
 kubectl wait --for=delete --timeout=300s pod -l app.kubernetes.io/instance=timecode
 ```
@@ -276,12 +272,6 @@ kind delete cluster --name mfdk-lockstep
 Check the exit status and run `kind get clusters`. If deletion failed
 and `mfdk-lockstep` is still listed, inspect the error and retry the
 same deletion. Confirm the name is gone before creating another cluster.
-
-Remove the witness image built above, or a later run stops at its tag:
-
-```sh
-docker image rm "$witness"
-```
 
 ## Extensions and devices
 
