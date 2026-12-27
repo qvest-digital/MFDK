@@ -24,6 +24,8 @@ a part works; reference pages list what it holds.
 
 ## Declare a function
 
+- [Add an input](guides/first-function.md#add-an-input): declare it, read
+  it in `process`, and feed it in the tests.
 - [Declarations](reference/declarations.md): the derives that declare
   parameters, commands and state, and their attributes.
 - [Descriptor](reference/descriptor.md): the canonical JSON a function's
@@ -92,7 +94,8 @@ a part works; reference pages list what it holds.
   with a registry, connections through the IS-05 Connection API, and the
   IS-12 device model.
 - [Known limits](concepts/limits.md): which updates keep the output, and
-  what can stop it, split it or lose a command.
+  what can stop it, split it or lose a command;
+  [how far away a witness may be](concepts/witness.md#how-far-away-it-may-be).
 - [Command HTTP API](reference/http-api.md): the routes, the checks
   before the log, the problem registry, the OpenAPI document and the
   view stream.

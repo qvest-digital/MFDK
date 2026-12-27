@@ -211,10 +211,39 @@ return to the MFDK checkout (`cd ../../MFDK` for the default clone name).
 writes the ports through the tick. The crate's documentation lists the
 methods: in the MFDK checkout run
 `cargo doc --locked --no-deps -p mfdk -p mfdk-describe` and open
-`target/doc/mfdk/index.html`. [gain](../../examples/gain/) reads audio,
-[v210](../../examples/v210/) video. When the scaffold's type, state or output
+`target/doc/mfdk/index.html`. When the scaffold's type, state or output
 is renamed, change `src/main.rs`, `tests/no_alloc.rs` and the scenario in
 `tests/golden/` with it.
+
+### Add an input
+
+An input is a constant, a declaration in `describe` and a read in
+`process`. In `src/lib.rs`, with `In`, `Fill` and `Read` added to
+`use mfdk::{...}`:
+
+```rust
+/// The data input.
+pub const SRC: In<Data> = In::new("src");
+```
+
+```rust
+        // in describe
+        d.input(SRC).formats(["video/smpte291"]).fill(Fill::None);
+```
+
+```rust
+        // in process
+        let (ins, mut outs) = t.split();
+        let read = match ins.get(SRC) {
+            Read::Ready(grain) | Read::Filled(grain) => grain.len(),
+            Read::Missing => 0,
+        };
+```
+
+`grain` is the grain's bytes. The fill is what a failed read gives:
+[Input state and source](../concepts/mxl-io.md#input-state-and-source).
+[v210](../../examples/v210/) reads video and [gain](../../examples/gain/)
+a family of audio inputs.
 
 A new input is fed in both tests. In `tests/no_alloc.rs`, `NoInputs` panics
 on a read: return `Read::Ready` with a grain, or for audio with a type that
