@@ -92,9 +92,9 @@ golden rows.
 ## Devices and extensions
 
 `mfdk_d_device` declares a device with an `mfdk_device_desc`: the node
-resource, the count, the memory and a backend,
-`MFDK_BACKEND_ACCELERATOR` with kind and arch or
-`MFDK_BACKEND_BITSTREAM` with a digest.
+resource, the count and a backend, `MFDK_BACKEND_ACCELERATOR` with kind
+and arch or `MFDK_BACKEND_BITSTREAM` with a digest. `memory_mib` is
+reserved: another value than 0 is refused.
 
 `mfdk_d_extension` registers an `mfdk_ext_v1`, a static table of the
 extension's name, `MFDK_EXT_CONTENT_AFFECTING` or not, the ABI it was
@@ -194,7 +194,8 @@ sequenceDiagram
 `mfdk_pull_withhold` leaves the tick to the clock thread, which
 withholds it; a tick that ran is committed. Leave a tick unrun only if
 `process` carries nothing from tick to tick; otherwise run it
-late. The ABI has no calls for command UI hints in a declaration.
+late. The ABI has no calls for command UI hints or
+[secrets](../concepts/runtime.md#secrets) in a declaration.
 
 The `effect` of an `mfdk_command_desc` is `MFDK_EFFECT_SET` or, for a
 command that changes a value by a step, `MFDK_EFFECT_STEP`. Of two late
@@ -205,7 +206,9 @@ them too ([effect](declarations.md#attributes)).
 `mfdk_secret` copies a key of a declared secret, as the runtime last
 read it, into the caller's buffer and sets the length; a buffer too
 short for it gets `MFDK_ERR_SHORT`, the length and no bytes. It locks
-and copies, so `process` must not call it, and it logs nothing.
+and copies, so `process` must not call it, and it logs nothing. As no
+call declares a secret, it returns `MFDK_MISSING` in a function declared
+from C.
 
 ## Image
 
