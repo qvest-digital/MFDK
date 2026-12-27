@@ -680,7 +680,7 @@ keys, so every replica holding the keys serves every step.
 | --- | --- |
 | `GET /auth/login?return=<path>` | `__Host-mfdk_login` (10 min) with state, nonce, PKCE verifier and the path, else `/`; 302 to the issuer |
 | `GET /auth/callback` | state checked, code exchanged, ID token checked for the nonce; `__Host-mfdk_session`; 302 to the path |
-| `GET /auth/session` | `{sub, name, role, ends, renewBy}`; 401 signed out |
+| `GET /auth/session` | `{sub, name, role, ends, renewBy}`, `ends` and `renewBy` in Unix seconds; 401 signed out |
 | `POST /auth/logout` | own origin only, else 403; the session revoked on this replica; 302 to the issuer's end of session |
 
 The return path is taken only when it starts with one `/`, has at most
@@ -705,7 +705,8 @@ stops a signed-out session once its renewal fails and its ID token
 expired.
 
 A request by cookie that changes state needs an `Origin` equal to the
-public origin, or `Sec-Fetch-Site: same-origin`.
+public origin, or `Sec-Fetch-Site: same-origin`. Without either it is
+answered 401.
 
 ### Audit
 
