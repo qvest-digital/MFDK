@@ -101,7 +101,7 @@ COPY --from=build /out/runtime/ /out/runtime/
 COPY --from=domain-runtime lib/ /opt/mxl/lib/
 COPY --from=domain-runtime share/licenses/ /out/runtime/opt/mxl/share/licenses/
 COPY --from=domain-runtime share/mfdk/domain-runtime-key /out/runtime/opt/mxl/share/mfdk/
-COPY --from=meta bom.json /out/runtime/opt/mfdk/share/mfdk/bom.json
+COPY --chmod=0644 --from=meta bom.json /out/runtime/opt/mfdk/share/mfdk/bom.json
 
 # libmxl goes in as it is; closure adds what it, libmfdk.so and the
 # preflight load from Debian. nsswitch.conf sets the order of name
@@ -200,19 +200,19 @@ RUN --mount=type=bind,from=flavour-check,source=/flavour-check,target=/flavour-c
 
 FROM ${SMOKE_BASE} AS smoke-timecode
 COPY --from=build /out/timecode/ /
-COPY examples/timecode/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
+COPY --chmod=0644 examples/timecode/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/timecode"]
 
 
 FROM ${SMOKE_BASE} AS smoke-count
 COPY --from=build /out/count/ /
-COPY examples/count/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
+COPY --chmod=0644 examples/count/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/count"]
 
 
 FROM ${SMOKE_BASE} AS smoke-c
 COPY --from=build /out/c/ /
-COPY examples/timecode/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
+COPY --chmod=0644 examples/timecode/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/tcgen"]
 
 
