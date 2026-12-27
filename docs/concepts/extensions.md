@@ -39,7 +39,8 @@ next. A hook and any thread it starts keep SIGTERM, SIGINT and SIGHUP
 blocked; the runtime waits for them itself. Each hook but `drain` has a
 deadline. One past it ends the start with exit 78; a stop past it
 leaves that extension unstopped, the others stop, and the process exits
-78. A hook that panics exits 1.
+78. A hook that panics exits 1, but a panic in `drain` is only logged,
+and the drains not yet called are skipped.
 
 | hook | deadline |
 |---|---|
