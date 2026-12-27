@@ -250,3 +250,7 @@ on a read: return `Read::Ready` with a grain, or for audio with a type that
 implements `mfdk::Samples`. In the scenario, name a synth for it, as in
 `"inputs": {"src": "index-stamp@1"}`, or the function reads `Missing`
 ([Scenarios](../concepts/goldens.md#scenarios-and-rows)).
+
+With the input the descriptor is stale and the scenario's result differs
+from the merged row: repeat [step 4](#4-raise-the-compute-version) with
+the next compute version.

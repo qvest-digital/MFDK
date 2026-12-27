@@ -72,7 +72,8 @@ a part works; reference pages list what it holds.
 - Something is wrong: an
   [output or a command](reference/observability.md#logs), an
   [unready or restarting pod](concepts/runtime.md#an-unready-pod), a
-  [refused or stuck upgrade](reference/chart.md#after-a-refused-or-stuck-upgrade).
+  [refused or stuck upgrade, or one to call
+  off](reference/chart.md#after-a-refused-or-stuck-upgrade).
 - [Revoke a key](reference/chart.md#revoke-a-key): a session key, an API
   token or the issuer's key.
 - [Build an image](guides/build.md): a function's container image, and

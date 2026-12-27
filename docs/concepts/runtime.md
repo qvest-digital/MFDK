@@ -166,7 +166,7 @@ after a restart. Replace `POD` with the pod name.
 | exit 78 | [Start checks](#start-checks) and the input history requirements above for `history_short` |
 | `unable to retrieve container logs` | The container is gone; its termination message in `kubectl describe pod POD` names the cause |
 | no `exit.failed` in the previous log | The process was killed or crashed: `OOMKilled` as its last state is the [memory limit](../reference/chart.md#pods), the event `Killing` names the probe, liveness or startup, that ended it |
-| rollout stuck | [Roll gate](departures.md#the-gate) and the voters still up |
+| rollout stuck | [After a refused or stuck upgrade](../reference/chart.md#after-a-refused-or-stuck-upgrade) and the voters still up |
 
 Before rolling back or deleting a pod, read the
 [fault record restrictions](faults.md#the-fault-record),

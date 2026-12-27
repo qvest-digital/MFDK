@@ -478,6 +478,9 @@ with a witness: where the new witness does not start, the output ends after
 about [11 minutes](../concepts/departures.md#the-gate), so roll back
 before that.
 
+To call off an upgrade that is still rolling, run
+`helm rollback NAME REVISION` too.
+
 Name the revision to go back to. `helm rollback NAME` without one takes the
 revision before the last, and an upgrade the gate refused is a revision too,
 `failed` in `helm history NAME`. Take the newest one before the stuck upgrade
@@ -535,8 +538,9 @@ While it fires during a production, do not upgrade:
 A witness [too far away](../concepts/witness.md#how-far-away-it-may-be) is
 not ready, and the gate refuses every upgrade that rolls an engine. The Job's
 termination message is `the witness is not ready`, or, where the witness and
-an engine that stays do not verify each other's clocks, `ENGINE and WITNESS do
-not verify each other's clocks` with their addresses. If
+an engine that stays do not hear each other or do not verify each other's
+clocks, `ENGINE and WITNESS do not hear each other directly` or `ENGINE and
+WITNESS do not verify each other's clocks` with their addresses. If
 `MfdkClockUnverified` fires with it, compare `mfdk_clock_offset_seconds`
 and `mfdk_peer_rtt_seconds` on the witness with the guard,
 `mfdk_clock_guard_seconds`: a wrong clock

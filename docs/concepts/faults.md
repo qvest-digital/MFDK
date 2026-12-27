@@ -257,10 +257,12 @@ function's own code: report it to the function's authors. If every
 joiner logs it, roll the function back to a version that joins. With one
 joiner, move the engine
 once to a free node that holds none of the set: a fault there too is the
-function's, else it is the first node's. At N = 3
-and 2 + W the roll gate refuses that rollback while the joiners are down,
-since taking an up voter leaves no majority up, so the rollback sets
-`mfdk.rollGate.skipOnce` to the chart version it rolls to
+function's, else it is the first node's.
+
+`helm rollback` runs no roll gate. An upgrade to the older version does:
+at N = 3 and 2 + W the gate refuses it while the joiners are down, since
+taking an up voter leaves no majority up. That upgrade sets
+`mfdk.rollGate.skipOnce` to the chart version it installs
 ([Roll gate](../reference/chart.md#roll-gate)).
 
 The record names the command applied last before the faulted tick: the
