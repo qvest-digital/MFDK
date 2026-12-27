@@ -1777,3 +1777,27 @@ fn a_stop_drops_a_command_without_a_stamp() {
     assert_eq!(again.params(again.first + 100), 1);
     again.end();
 }
+
+// So does a stop in the start hold, of a command a crash left without a
+// stamp.
+#[test]
+fn a_stop_in_the_hold_drops_a_command_a_crash_left_without_a_stamp() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(300, Ordering::Release);
+    let api = s.api;
+    let sent = std::thread::spawn(move || post(api, "set", r#"{"args": {"to": 7}}"#));
+    s.on_air(7);
+    let left = after_power_loss(dir.path(), &disk);
+    sent.join().unwrap();
+    s.end();
+    let stopped = std::panic::catch_unwind(|| {
+        let _ = start(left.path(), [1; 32], |_| panic!("stopped in the hold"));
+    });
+    assert!(stopped.is_err());
+    let mut later = run(left.path());
+    assert_eq!(later.params(later.first + 100), 1);
+    later.end();
+}

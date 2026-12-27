@@ -177,12 +177,11 @@ impl Write {
                 next = jobs.recv() => match next {
                     // What has no stamp by now gets none from a later start,
                     // which could be hours away.
-                    None if open => {
+                    None => {
                         let settled = Record::Settled(self.journal.received());
                         return (self.journal.write(&[settled]))
                             .map_err(|e| Exit::error(format!("journal append: {e}")));
                     }
-                    None => return Ok(()),
                     some => job = some,
                 },
                 Some(call) = calls.recv(), if open => arrived.push(call),
