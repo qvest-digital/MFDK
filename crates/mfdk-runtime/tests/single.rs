@@ -50,6 +50,43 @@ fn rate() -> Rate {
     Rate::new(50, 1).unwrap()
 }
 
+/// The ticks a singleton runs.
+#[derive(Clone, Copy)]
+struct Ticks {
+    rate: Rate,
+    block: u64,
+    ahead: u64,
+    margin: u64,
+}
+
+impl Ticks {
+    fn schedule(self) -> Schedule<Harness> {
+        let timing = Timing {
+            margin: self.margin,
+            hold: 0,
+            window: 0,
+            compute: 0,
+            jitter: 0,
+        };
+        let (rate, block) = (self.rate, self.block);
+        let continuous = block > 1;
+        let profile = Profile::Singleton;
+        let mut schedule =
+            Schedule::new(Harness, rate, block, 1, continuous, profile, timing).unwrap();
+        schedule.write_ahead(self.ahead).unwrap();
+        schedule
+    }
+}
+
+fn ticks() -> Ticks {
+    Ticks {
+        rate: rate(),
+        block: 1,
+        ahead: 0,
+        margin: 0,
+    }
+}
+
 fn http(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, Value) {
     request(addr, "POST", path, body, "")
 }
@@ -76,13 +113,17 @@ fn request(
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+/// The params of each tick a lane ran, `None` for one halted.
+type Ran = BTreeMap<u64, Option<u64>>;
+
 /// A singleton on `dir` serving its API, with its tick loop running from
 /// now, until `stop`, and a lane that runs `process` under the singleton's
 /// catch and reports each tick it did not halt committed.
 struct Running {
     api: std::net::SocketAddr,
-    /// The params of each tick the lane ran, `None` for one halted.
-    ran: Arc<Mutex<BTreeMap<u64, Option<u64>>>>,
+    ran: Arc<Mutex<Ran>>,
+    /// The ticks whose params did not cover them when they were due.
+    late: Arc<Mutex<Vec<u64>>>,
     stop: &'static AtomicBool,
     thread: Option<std::thread::JoinHandle<()>>,
     lane: Option<std::thread::JoinHandle<()>>,
@@ -123,15 +164,15 @@ fn start(
     hash: [u8; 32],
     held: impl FnOnce(std::net::SocketAddr),
 ) -> Result<Running, mfdk_runtime::exit::Exit> {
-    start_serving(dir, hash, held, false)
+    start_serving(dir, hash, held, (ticks(), false))
 }
 
-/// As [`start`], with IS-12 on when `is12`.
+/// As [`start`], on `ticks`, with IS-12 on when `is12`.
 fn start_serving(
     dir: &std::path::Path,
     hash: [u8; 32],
     held: impl FnOnce(std::net::SocketAddr),
-    is12: bool,
+    (ticks, is12): (Ticks, bool),
 ) -> Result<Running, mfdk_runtime::exit::Exit> {
     let mut descriptor = descriptor("stateless");
     if is12 {
@@ -147,14 +188,9 @@ fn start_serving(
     };
     let start = Start {
         descriptor,
-        timing: mfdk_replica::contact::Timing {
-            w: 0,
-            g: 0,
-            d: 0,
-            ..TIMING
-        },
-        tick_rate: rate(),
-        tau: 20_000_000,
+        timing: TIMING,
+        tick_rate: ticks.rate,
+        tau: ticks.schedule().tick_ns(),
         config_hash: hash,
         followed: Vec::new(),
         is05: vec![SENDER.into(), RECEIVER.into()],
@@ -182,20 +218,13 @@ fn start_serving(
     let path = single.path.clone();
     let first_start = single.first_start;
     let is12 = single.is12.clone();
-    let timing = Timing {
-        margin: 0,
-        hold: 0,
-        window: 0,
-        compute: 0,
-        jitter: 0,
-    };
-    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
-    let first = Harness.first_index_from(rate(), tai_now() + 200_000_000);
+    let schedule = ticks.schedule();
+    let first = schedule.tick_from(tai_now() + 200_000_000 + ticks.ahead);
     let (feeder, taker) = feed();
     let (margins, out) = (taker.margins(), taker.outputs(1).next().unwrap());
     let (told, applied) = mfdk_rt::ring::ring(64);
     let (catch, committed) = single.catch(applied);
-    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let at = (1 << 20, Domain::new("tick"), ticks.rate, ticks.block);
     let mut reducer = Reducer::<Counter>::new(
         &single.commands.timeline().lock().unwrap(),
         &CONFIG,
@@ -222,15 +251,25 @@ fn start_serving(
         run.unwrap();
     });
     let ran = Arc::new(Mutex::new(BTreeMap::new()));
+    let late = Arc::new(Mutex::new(Vec::new()));
     let lane = {
-        let ran = ran.clone();
-        let times =
-            Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
-        std::thread::spawn(move || lane(taker, (catch, committed), &times, first, &ran, stop))
+        let (ran, late) = (ran.clone(), late.clone());
+        let times = ticks.schedule();
+        std::thread::spawn(move || {
+            lane(
+                taker,
+                (catch, committed),
+                &times,
+                first,
+                (&ran, &late),
+                stop,
+            )
+        })
     };
     Ok(Running {
         api,
         ran,
+        late,
         stop,
         thread: Some(thread),
         lane: Some(lane),
@@ -245,22 +284,31 @@ fn start_serving(
     })
 }
 
-/// The lane's part from tick `first` on: at each tick's start, `process`
+/// The lane's part from tick `first` on: once each tick is due, `process`
 /// runs under `catch` on the tick's params, aborts the process on
 /// [`FATAL`] and panics on [`PANICS`]; each tick neither the reducer nor
-/// the catch halted goes to `committed`. The reducer runs a turn
-/// `mfdk_rt::params::W_ARM_NS` ahead of each tick, so the turns of later
-/// ticks have run by then.
+/// the catch halted goes to `committed`. A tick not covered when it is due
+/// goes to `late` and runs once it is.
 fn lane(
     mut taker: Taker<u64>,
     (mut catch, mut committed): (Catch, Producer<u64>),
     times: &Schedule<Harness>,
     first: u64,
-    ran: &Mutex<BTreeMap<u64, Option<u64>>>,
+    (ran, late): (&Mutex<Ran>, &Mutex<Vec<u64>>),
     stop: &AtomicBool,
 ) {
     let mut armed = catch.arm().unwrap();
     for k in first.. {
+        let tick = times.times(k).unwrap();
+        while let Some(wait) = tick.due.checked_sub(tai_now()) {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_nanos(wait.min(1_000_000)));
+        }
+        if taker.take(k) == Take::Uncovered {
+            late.lock().unwrap().push(k);
+        }
         let params = loop {
             if stop.load(Ordering::Acquire) {
                 return;
@@ -271,13 +319,7 @@ fn lane(
                 Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
             }
         };
-        let start = times.times(k).unwrap().start;
-        while tai_now() < start {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let start = tick.start;
         let done = params.filter(|&p| {
             let outcome = catch.call(&mut armed, start, || {
                 if p == FATAL {
@@ -312,11 +354,16 @@ impl Running {
 
     /// The activation tick returned by the command API.
     fn set(&self, to: u64) -> u64 {
+        Harness.index_at(rate(), self.set_at(to))
+    }
+
+    /// The apply point of an immediate command.
+    fn set_at(&self, to: u64) -> u64 {
         let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
         let (status, record) = post(self.api, "set", &body);
         assert_eq!(status, 200, "{record}");
         let at = record["activation"]["activation_time"].as_str().unwrap();
-        Harness.index_at(rate(), mfdk_api::activation::parse_time(at).unwrap())
+        mfdk_api::activation::parse_time(at).unwrap()
     }
 
     /// The params of tick `k`, once the lane ran it.
@@ -504,7 +551,13 @@ fn a_scheduled_connection_outlives_a_restart() {
     assert_eq!(doc.0, 202, "{}", doc.1);
     first.end();
 
-    let again = run(dir.path());
+    // Written half a second ahead, so the reducer runs that far ahead too.
+    let ahead = Ticks {
+        ahead: 500_000_000,
+        ..ticks()
+    };
+    let again = start_serving(dir.path(), [1; 32], |_| {}, (ahead, false))
+        .unwrap_or_else(|e| panic!("{}", e.message));
     let (c, port) = connect(again.path.clone(), domain.path());
     let state = c.state(&port);
     let at = state.pending.expect("pending").1;
@@ -524,7 +577,7 @@ fn a_scheduled_connection_outlives_a_restart() {
     let tick = Harness.first_index_from(rate(), at);
     assert_eq!([tick - 1, tick].map(|k| again.out.at(k)), [true, false]);
 
-    // The reducer is past the next activation a second before the clock is:
+    // The reducer is past the next activation before the clock is:
     // until then the one in force is the active one, and the next one is
     // pending and can no longer be cancelled.
     let later = json!({"mode": "activate_scheduled_relative", "requested_time": "2:0"});
@@ -562,8 +615,8 @@ fn receiver() -> Port {
     }
 }
 
-// An input switched off and on again. The reducer runs a second ahead of the
-// clock, so until the second activation applies the observer still sees the
+// An input switched off and on again. The reducer runs ahead of the clock,
+// and an activation leaves the reader time to open, so until the second activation applies the observer still sees the
 // input closed: that says nothing of the flow it reads from there, which
 // stays live. The floor of a flow it committed raises the margin,
 // at most to its ceiling.
@@ -707,7 +760,7 @@ fn a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart() {
             .get(&(vec!["root".into()], 1, 6))
             .cloned()
     };
-    let first = start_serving(dir.path(), [1; 32], |_| {}, true).unwrap();
+    let first = start_serving(dir.path(), [1; 32], |_| {}, (ticks(), true)).unwrap();
     let submit = first.is12.clone().unwrap();
     let deadline = Instant::now() + STUCK;
     loop {
@@ -731,7 +784,7 @@ fn a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart() {
     };
     assert_eq!(submit(large), Err("too_large".into()));
     first.end();
-    let again = start_serving(dir.path(), [1; 32], |_| {}, true).unwrap();
+    let again = start_serving(dir.path(), [1; 32], |_| {}, (ticks(), true)).unwrap();
     assert_eq!(held(&again).as_deref(), Some(r#""studio""#));
     again.end();
 }
@@ -1098,7 +1151,7 @@ fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
 }
 
 // A tick whose `process` panics runs after the reducer's turns for the
-// ticks after it, which run W_ARM_NS ahead. The state kept from before
+// ticks after it, which run ahead. The state kept from before
 // the tick goes only once the lane committed the tick, so it is still
 // there when the fault arrives: the singleton voids the command as its
 // own leader, and the ticks run on with the state from before it.
@@ -1149,4 +1202,187 @@ fn a_journal_with_records_makes_a_later_start() {
         "a journal with records is a later start"
     );
     again.end();
+}
+
+// An immediate command applies within a few ticks of its receipt, at every
+// rate and block, and later by the write-ahead alone where the lane writes
+// ahead of the clock. The first tick at its apply point runs with it, and
+// no tick is left out.
+#[test]
+fn an_immediate_command_applies_soon_after_its_receipt() {
+    let video = |n| (Rate::new(n, 1).unwrap(), 1);
+    let audio = (Rate::new(48000, 1).unwrap(), 48);
+    let mut slow = Vec::new();
+    for (name, (rate, block), margin, ahead) in [
+        ("50p", video(50), 0, 0),
+        ("50p, 40 ms margin", video(50), 40, 0),
+        ("25p", video(25), 0, 0),
+        ("1 ms audio", audio, 0, 0),
+        ("50p, 40 ms ahead", video(50), 0, 40),
+        ("25p, 40 ms ahead", video(25), 0, 40),
+        ("1 ms audio, 40 ms ahead", audio, 0, 40),
+    ] {
+        let dir = memory();
+        let (margin, ahead) = (margin * 1_000_000, ahead * 1_000_000);
+        let ticks = Ticks {
+            rate,
+            block,
+            ahead,
+            margin,
+        };
+        let mut s = start_serving(dir.path(), [1; 32], |_| {}, (ticks, false))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        s.params(s.first);
+        let mut took = Vec::new();
+        for to in 1..=40 {
+            // Spread over the tick.
+            std::thread::sleep(Duration::from_micros(to * 7919 % 40_000));
+            let received = tai_now();
+            let at = s.set_at(to);
+            took.push(at.saturating_sub(received));
+            assert_eq!(s.params(ticks.schedule().tick_from(at)), to, "{name}");
+        }
+        took.sort_unstable();
+        let ms = |i: usize| took[i] as f64 / 1e6;
+        let ran: Vec<u64> = s.ran.lock().unwrap().keys().copied().collect();
+        println!(
+            "{name}: median {:.1} p95 {:.1} highest {:.1} ms; {} of {} ticks late",
+            ms(20),
+            ms(38),
+            ms(39),
+            s.late.lock().unwrap().len(),
+            ran.len()
+        );
+        assert!(ran.windows(2).all(|w| w[1] == w[0] + 1), "{name}: a gap");
+        if took[20] >= 90_000_000 + ahead {
+            slow.push(name);
+        }
+        s.end();
+    }
+    assert!(slow.is_empty(), "{slow:?}");
+}
+
+// A command scheduled half a second ahead applies at the instant it asks
+// for, not later, and one cancelled before then never does.
+#[test]
+fn a_command_scheduled_half_a_second_ahead_applies_then_or_is_cancelled() {
+    let dir = memory();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    // Enables the command.
+    s.set(1);
+    let api = s.api;
+    let schedule = |to: u32| {
+        let at = tai_now() + 500_000_000;
+        let body = json!({
+            "args": {"to": to},
+            "activation": {
+                "mode": "activate_scheduled_absolute",
+                "requested_time": format!("{}:{}", at / 1_000_000_000, at % 1_000_000_000),
+            },
+        });
+        let (status, record) = post(api, "set", &body.to_string());
+        assert_eq!(status, 202, "{record}");
+        (Harness.first_index_from(rate(), at), record)
+    };
+    let (tick, _) = schedule(2);
+    assert_eq!([tick - 1, tick].map(|k| s.params(k)), [1, 2]);
+    let (tick, record) = schedule(3);
+    let cancel = format!("/api/v1/commands/{}:cancel", record["id"].as_str().unwrap());
+    let (status, record) = request(s.api, "POST", &cancel, "", "");
+    assert_eq!((status, &record["status"]), (200, &json!("cancelled")));
+    assert_eq!(s.params(tick + 10), 2);
+    s.end();
+}
+
+// An input that appears, changes its format and goes is each entered for a
+// tick soon after it was seen so, one after the other.
+#[test]
+fn an_input_that_appears_changes_and_goes_is_entered_soon_after() {
+    let dir = memory();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    let see = |def: Option<&str>| {
+        *s.seen.lock().unwrap() = vec![Seen {
+            def: def.map(str::to_owned),
+            history_ns: 1_000_000_000,
+            readable: def.is_some(),
+            route: 0,
+            mismatch: None,
+        }];
+        tai_now()
+    };
+    let entered =
+        |what: &str, seen: u64, at: &dyn Fn(&mfdk_replica::observe::Observed) -> Option<u64>| {
+            let deadline = Instant::now() + STUCK;
+            loop {
+                if let Some(at) = at(s.live.timeline().lock().unwrap().observed()) {
+                    let after = at.saturating_sub(seen);
+                    assert!(after < 700_000_000, "{what}: {after} ns after it was seen");
+                    return at;
+                }
+                assert!(Instant::now() < deadline, "{what}: not entered");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+    let flow = |def: &'static str| {
+        move |o: &mfdk_replica::observe::Observed| {
+            let (at, flow) = o.flow.get(&0)?.last()?;
+            (flow.definition.as_deref() == Some(def)).then_some(*at)
+        }
+    };
+    let (a, b) = (
+        r#"{"id": "a", "format": "b"}"#,
+        r#"{"id": "a", "format": "c"}"#,
+    );
+    let one = entered("the flow", see(Some(a)), &flow(a));
+    let two = entered("its new format", see(Some(b)), &flow(b));
+    assert!(one < two, "{one} {two}");
+    entered("its loss", see(None), &|o| {
+        let &(at, live) = o.live.get(&0)?.last()?;
+        (!live).then_some(at)
+    });
+    s.end();
+}
+
+// A reducer held up past the lead leaves the ticks due meanwhile uncovered.
+// Each still gets its params, in order, once it goes on, a command posted
+// meanwhile applies, and later ticks are covered in time again.
+#[test]
+fn ticks_a_late_reducer_missed_still_get_their_params() {
+    let dir = memory();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    let held = s.seen.lock().unwrap();
+    let from = Harness.first_index_from(rate(), tai_now());
+    let at = std::thread::scope(|scope| {
+        let sent = scope.spawn(|| s.set(2));
+        std::thread::sleep(Duration::from_millis(500));
+        drop(held);
+        sent.join().unwrap()
+    });
+    let missed = s
+        .late
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|k| **k >= from)
+        .count();
+    assert!(missed > 0, "no tick was due while the reducer was held up");
+    for k in from..at {
+        assert_eq!(s.params(k), 1, "tick {k}");
+    }
+    assert_eq!(s.params(at), 2);
+    // Any stall of the runner can leave one late: a second without one.
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let last = s.late.lock().unwrap().last().copied().unwrap();
+        if s.ran.lock().unwrap().contains_key(&(last + 50)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still late at tick {last}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.end();
 }

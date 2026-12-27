@@ -285,13 +285,6 @@ impl<F: Component> Instance<'_, '_, F> {
     ) -> Result<single::Single, Exit> {
         let (booking, obs) = (self.booking, self.obs);
         let timing = self.floor(m)?;
-        // No peer to wait for: no window, no clock skew, no hold.
-        let timing = contact::Timing {
-            w: 0,
-            g: 0,
-            d: 0,
-            ..timing
-        };
         let start = single::Start {
             descriptor: &booking.descriptor,
             timing,

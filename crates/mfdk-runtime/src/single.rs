@@ -57,8 +57,8 @@ use crate::replica::{Live, exit, fault_record};
 /// What a singleton's log starts from.
 pub struct Start<'a> {
     pub descriptor: &'a Value,
-    /// The timing the contact core holds, and the tick rate and least lead
-    /// the stamp starts from.
+    /// The timing of a set, whose lead cap the contact core holds, and the
+    /// tick rate the stamp starts from.
     pub timing: Timing,
     pub tick_rate: Rate,
     pub tau: u64,
@@ -209,6 +209,16 @@ impl Single {
                 "snapshot": found.snapshot.as_ref().map(|(i, _)| i),
             }),
         );
+        // No peer to wait for: no window, no clock skew, no hold. The margin
+        // counts from a processed end behind the clock; the one here is the
+        // start of the tick being reduced.
+        let timing = Timing {
+            w: 0,
+            g: 0,
+            d: 0,
+            m: 0,
+            ..start.timing
+        };
         let me = mfdk_replica::draw();
         let (own, calls) = mpsc::channel(1024);
         let mut single = Single {
@@ -221,14 +231,14 @@ impl Single {
             liveness: Liveness::new(start.tau),
             receivers,
             leader: None,
-            contact: Contact::alone(me, start.timing),
+            contact: Contact::alone(me, timing),
             calls,
             own,
             parked: BTreeMap::new(),
             known: known.into_iter().collect(),
             decls,
             me,
-            lead: (start.tick_rate, start.timing.lead_min()),
+            lead: (start.tick_rate, timing.lead_min()),
             log,
             first_start,
             side: None,
