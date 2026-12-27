@@ -33,13 +33,13 @@ request body not received within 30 s is `malformed`.
 | Method and path | Answer |
 | --- | --- |
 | `POST /api/v1/commands/{name}` | the command's record: 202 scheduled, 200 applied or unchanged |
-| `GET /api/v1/commands/{id}` | the record of command `id` |
+| `GET /api/v1/commands/{id}` | the record of command `id`; `not_found` for an id that is none |
 | `POST /api/v1/commands/{id}:cancel` | the cancelled command's record |
-| `GET /api/v1/commands?status=&key=` | the records with that status, of commands setting that key |
+| `GET /api/v1/commands?status=&key=` | the [records](#records) with that status, of commands that set the key, a JSON Pointer such as `/mode`, one below it or one above it; one that no command sets answers `[]`. A record holds no arguments; those of a pending command are in the stream's [`pending`](#the-view-stream) topic |
 | `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
 | `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
-| `GET /api/v1/time` | the clock, the fence point, the stamping floor and the lead |
-| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied` |
+| `GET /api/v1/time` | `tai`, the replica's clock, and `floor`, the highest [stamping floor](../concepts/commands.md#stamping) its log recorded: it moves only with a log entry, so on a set without commands it can lie far behind `tai`. Both are instants |
+| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`, or null before the first |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema, and the `telemetry` topics with their type and `maxHz` |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
@@ -75,7 +75,7 @@ was recorded at, an instant as a command's activation time is written:
 
 | Member | Holds |
 | --- | --- |
-| `state` | the component's state with every field, defaulted ones too, but those declared `view = skip`; null before the first tick |
+| `state` | the component's state with every field, defaulted ones too, but those declared `view = skip`; null until a command first changes the state, while the function runs on its defaults |
 | `config` | the instance's values of its key- and breaking-class parameters |
 | `io.inputs` | per input port, `live` or `lost` by the set's liveness observations, and the fill it declares or null |
 | `io.outputs` | per output port, `enabled`: false while an [IS-05 activation](../concepts/nmos.md#connection-api) has the sender disabled or without a flow |
@@ -470,7 +470,7 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 | --- | --- | --- |
 | absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it |
 | `activate_scheduled_absolute` | an instant | that instant |
-| `activate_scheduled_relative` | a duration | that long after the receiving replica got it |
+| `activate_scheduled_relative` | a duration | that long after the receiving replica got it; the record names the instant, as `activate_scheduled_absolute` |
 
 `late` is `earliest` or `reject`, by default what the command declares,
 and only `reject` for a command declared `late: reject`; [Commands in
@@ -531,7 +531,8 @@ An error is an RFC 9457 problem, `application/problem+json`:
 }
 ```
 
-A retryable problem carries `Retry-After`: `0` for `not_serving`, `1`
+`detail` says what is wrong in this request, where there is more to say
+than the title. A retryable problem carries `Retry-After`: `0` for `not_serving`, `1`
 for the others.
 
 | Code | Status | Retryable | Fields |
@@ -539,9 +540,9 @@ for the others.
 | `malformed` | 400 | no | |
 | `unauthenticated` | 401 | no | |
 | `forbidden` | 403 | no | |
-| `not_found` | 404 | no | |
+| `not_found` | 404 | no | `id`, when the first copy of a resend has no record here |
 | `method_not_allowed` | 405 | no | `Allow` header |
-| `too_late` | 409 | no | |
+| `too_late` | 409 | no | `record` of the command to cancel, null for an id this replica does not know |
 | `command_unavailable` | 409 | yes | |
 | `too_large` | 413 | no | |
 | `schema` | 422 | no | `errors`: `pointer` and `message` each |
@@ -680,8 +681,8 @@ The return path is taken only when it starts with one `/`, has at most
 `._~!$&'()*+,;=:@/%?#-`, decoded.
 
 The role comes from the access token. A session serves requests until
-its ID token expires. `renewBy` lies 60 s before that, when the session
-holds a refresh token; from then `GET /auth/session` renews it with the
+its ID token expires. `renewBy` lies 60 s before that when the session
+holds a refresh token, else at the expiry; with one, from then `GET /auth/session` renews it with the
 refresh token and the role the issuer holds now. While the issuer cannot
 be reached, or every token is refused for want of its keys, it answers
 200 and the session serves requests for 15 minutes past the expiry. A
@@ -733,7 +734,7 @@ refused write or PATCH is an `nmos.write_refused` event instead.
 | --- | --- |
 | `id`, `name`, `status` | the command, and where it stands |
 | `activation` | the requested activation and `activation_time`, the apply point |
-| `late_by`, `restamps` | how late it was stamped, how often it was restamped |
+| `late_by`, `restamps` | how late it was stamped, in ns, how often it was restamped |
 | `reason` | why it failed or was voided |
 | `idem` | the idempotency key it was sent under |
 | `revision` | the log index of the entry that admitted it; in a record [made from a snapshot](../concepts/commands.md), of the one that moved it last, if any did |
