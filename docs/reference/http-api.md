@@ -57,8 +57,9 @@ lists.
 `GET /api/v1/state` answers with the view the replica's reducer last
 recorded, the cursor that names it, and as `asOf` the tick boundary it
 was recorded at, an instant as a command's activation time is written.
-The reducer runs ahead of the clock, by 1 s on a singleton, so `asOf`
-lies that far past the `tai` of `/time`:
+The reducer can run ahead of the clock, so `asOf` can lie some
+milliseconds past the `tai` of `/time`
+([when a tick is reduced](../concepts/reducer.md#when-a-tick-is-reduced)):
 
 ```json
 {
@@ -474,7 +475,7 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 
 | `activation.mode` | `requested_time` | Apply point |
 | --- | --- | --- |
-| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it; on a singleton about 1 s after it was received |
+| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it ([on a singleton](../concepts/reducer.md#a-singletons-journal)) |
 | `activate_scheduled_absolute` | an instant | that instant |
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it; the record names the instant, as `activate_scheduled_absolute` |
 

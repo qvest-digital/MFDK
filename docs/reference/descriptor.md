@@ -605,9 +605,16 @@ lockstep and 2 + W. A domain without outputs has none. The figure is
 `L + tau + K + C`, with the terms of the
 [admission checks](#admission). L is the least lead a command is
 stamped with, `c + w + 2g + M`: c is 4 ms, g
-the declared clock guard, 6 ms by default, and M the input margin. A
-singleton has no w and no g. Aligning to the tick grid adds up to one
+the declared clock guard, 6 ms by default, and M the input margin. Aligning to the tick grid adds up to one
 tick, and a command with a build lead adds that lead.
+
+A singleton has no w and no g, and
+[reduces a tick](../concepts/reducer.md#when-a-tick-is-reduced) at least
+20 ms before it is due. Its figure is `c + max(tau + M - X, 20 ms) + K + C`,
+X being its [write-ahead](../concepts/scheduler.md#writing-ahead). The
+printed line takes X as 0 and leaves out the 20 ms, so it is too low where
+`tau + M` is shorter. Its leader accepts a command only once it is
+[on disk](../concepts/reducer.md#a-singletons-journal).
 
 The descriptor does not say what an input will read, so M is the
 [margin floor](../concepts/verification.md#margin-floor) for one assumed

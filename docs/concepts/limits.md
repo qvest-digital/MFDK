@@ -37,8 +37,8 @@ flowchart TD
 | update of a singleton | output | commands |
 |---|---|---|
 | without the `persistent` profile | interrupted while the pod is replaced | lost |
-| `persistent`, same config hash, and every command it ran unchanged | interrupted while the pod is replaced | kept |
-| `persistent`, new config hash, or a command removed or changed | stays off, exit 78, until the update is reverted or installed anew | kept by a revert, lost with a new installation |
+| `persistent`, same config hash and [journal format](reducer.md#a-singletons-journal), and every command it ran unchanged | interrupted while the pod is replaced | kept |
+| `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is reverted or installed anew | kept by a revert, lost with a new installation |
 
 [Change classes](change-classes.md) says which change is which. Start an
 update only while every engine is ready.
@@ -248,6 +248,8 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **No answer.** A command can commit though its answer was lost. Send it again
   with the same `Idempotency-Key`, which counts for
   [15 minutes, or less under many commands](commands.md#admission).
+- **A slow disk under a singleton.** Its commands wait for the disk, its
+  output does not. See [its journal](reducer.md#a-singletons-journal).
 - **An answer that no longer holds.** A command that crashes most engines is
   taken back, also where one engine had already
   [answered it](faults.md#the-leaders-verdict).

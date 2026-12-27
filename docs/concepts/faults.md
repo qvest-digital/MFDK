@@ -475,10 +475,14 @@ tick thread                           reducer thread, before each tick
   enter process in the record           faults ring -> Commands::halt
   a panic: halt here -> faults ring     each tick the lane committed ->
 lane                                      Commands::processed, and the
-  a committed tick -> its index ->        record cleared once the tick is
-    the reducer thread                    at or after its fault
+  a committed tick -> its index ->        journal thread told to clear
+    the reducer thread                    the record once the tick is at
+                                          or after its fault
                                         halt intervals -> HaltView
 ```
+
+The journal thread clears the record once all it was handed before, a Void
+on that fault among it, is on disk.
 
 A fatal signal in `process` is recorded with the tick and its commands,
 and the restart halts on it by the rule above. The states the timeline

@@ -515,12 +515,12 @@ otherwise                -> Live
 ```
 
 A singleton is a log of one. It enters the same observations from what
-its own arrival observer sees, as a set of one engine would, and applies
-each once its journal holds it, with no quorum to wait for. Its input loop appends
-for a tick once the tick is within the arming window of its start, 1 s,
-then covers it, so a change in what it sees reaches `process` about 1 s
-later: for that second an input it lost still reads live, and its reads
-fail. The log is the singleton's journal ([Reducer](reducer.md#a-singletons-journal)):
+its own arrival observer sees, as a set of one engine would, with no quorum
+to wait for. It enters them as it
+[reduces a tick](reducer.md#when-a-tick-is-reduced), to apply at that tick,
+so a change in what it sees reaches `process` with the next tick it
+reduces. Until then an input it lost still reads live, and its reads
+fail. The log is the [singleton's journal](reducer.md#a-singletons-journal):
 a container restart replays it.
 
 No replica fetches a definition it lacks. A replica compares the
