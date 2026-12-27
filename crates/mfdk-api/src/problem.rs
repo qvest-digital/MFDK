@@ -112,7 +112,12 @@ pub const REGISTRY: &[(&str, u16, bool, &str)] = &[
         "The connection has 64 commands unanswered",
     ),
     ("internal", 500, false, "The server failed"),
-    ("not_applied", 503, true, "No leader took the command"),
+    (
+        "not_applied",
+        503,
+        true,
+        "The request could not be confirmed",
+    ),
     (
         "issuer_unreachable",
         503,
