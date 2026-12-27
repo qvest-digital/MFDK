@@ -769,6 +769,11 @@ flowchart LR
   domain of the replica that received the request, so a replica that is
   withdrawn answers too, except for audio. Where no merge writes that
   flow, every wait ends in 202.
+- Where the domain brings the merged flow to a node only while something
+  there reads it, a node without a reader has no such flow. The wait does
+  not ask for it, so a command that applied is always answered 202 with
+  `observed` false there. Read `GET /api/v1/commands/{id}` for `applied`,
+  and confirm the output on a node that reads it.
 - A withheld tick does not count; the next one that is committed does, as
   it carries the state too. Withheld audio is zeros, which the flow does
   not mark, so an audio tick counts only if this replica committed it:
