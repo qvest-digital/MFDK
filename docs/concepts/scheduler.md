@@ -179,8 +179,7 @@ RUSTFLAGS="--cfg loom" cargo test -p mfdk-rt --lib --release loom
 ```
 
 `RUSTFLAGS` gives every crate the cfg, so cargo compiles the whole crate
-graph again rather than reusing a build without it. The filter selects nine loom
-tests. All nine pass.
+graph again rather than reusing a build without it.
 
 ## The tick loop
 

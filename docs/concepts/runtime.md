@@ -16,6 +16,11 @@ For an idle engine, check [held starts](#the-lane) and
 [corrective commands](faults.md#halting-on-a-fault) and
 [rollback restrictions](faults.md#replay-failures-and-rollback).
 
+Below, a [lane](scheduler.md#the-tick-loop) is one clock domain with its
+inputs and outputs, a [member flow](mxl-io.md#writing-a-member-flow) one
+engine's own copy of an output, and the opener the thread that opens the
+input flows, again after a loss.
+
 ```text
 main thread                         other threads
   --mfdk-describe: print, exit 0
