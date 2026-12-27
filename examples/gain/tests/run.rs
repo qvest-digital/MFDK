@@ -227,16 +227,31 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
     let mut lines = said.lines();
     let ops = lines.find_map(|l| l.strip_prefix("mfdk: ops listener on "));
     let read = |name: &str| process::series(ops.unwrap(), name);
+    // The status is published every 100 ms, the first time perhaps before
+    // the inputs' flows were opened.
+    let settles = |name: &str, want: f64| {
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let page = process::ops_get(ops.unwrap(), "/metrics");
+            let mut lines = page.lines();
+            let found = lines.find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+            if found.is_some_and(|v| v.parse() == Ok(want)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no {name} {want} in:\n{page}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
     for (port, id, _) in MEMBERS {
         let domain = process::DOMAIN;
         let info =
             format!("mfdk_input_info{{input=\"{port}\",flow_id=\"{id}\",domain=\"{domain}\"}}");
         assert_eq!(read(&info), 1.0);
         let offset = format!("mfdk_input_offset_seconds{{input=\"{port}\"}}");
-        assert_eq!(read(&offset), 0.0);
+        settles(&offset, 0.0);
         // The flow its source writes names no lateness.
         let source = format!("mfdk_input_floor_source{{input=\"{port}\",source=\"untagged\"}}");
-        assert_eq!(read(&source), 1.0);
+        settles(&source, 1.0);
     }
     assert!(read("mfdk_rt_unlocked_buffers_total") > 0.0);
     let info = format!(
