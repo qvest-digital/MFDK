@@ -17,6 +17,9 @@ alone, so it needs `--arch host`. A builder with both arches takes
 
 - The name: at most 40 characters of `a-z`, `0-9` and `-`, starting with
   a letter, not ending in `-`. Ask the user for it; never invent one.
+  A name the runtime's own series or log events take, such as
+  `mxl-gain`, `input` or `clock`, ends with exit 2 and `error: test
+  failed`, which does not name the cause.
 - `git config user.name` and `user.email` set: the scaffold is committed
   as the caller.
 - `./<name>` absent or an empty directory.
