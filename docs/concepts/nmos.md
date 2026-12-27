@@ -360,9 +360,6 @@ stopping after 2 s where one does not answer. A roll keeps
 the Node registered, also when an engine already replaced is evicted
 while another rolls. A stopped singleton leaves its Node to expire.
 
-The changed configuration hash requires a
-[fresh set](../guides/upgrade.md#a-running-set).
-
 ## IS-12 device model
 
 With IS-12 on as well (`Nmos::on()` sets IS-04, IS-05 and IS-12), the

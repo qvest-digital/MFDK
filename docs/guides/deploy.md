@@ -2,7 +2,7 @@
 
 This guide runs the timecode example on a local Kubernetes cluster made
 with [kind](https://kind.sigs.k8s.io), installed with Helm. It needs the
-image from the [build guide](build.md), kind, kubectl, Helm and curl. It was
+image from the [build guide](build.md), kind, kubectl, Helm 4 and curl. It was
 run with kind 0.32 and its default node image, Kubernetes 1.36.1, and with
 Helm 4.2.
 

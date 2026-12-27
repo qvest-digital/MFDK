@@ -36,8 +36,9 @@ majority, itself included, is within g of it among the voters it does
 not hold silent. Two voters within g of a third are within 2g of each
 other, the bound the fence holds to. A tick decided while the clock is
 not verified is withheld, and the voter withdraws. The report carries
-the result, and E counts a peer's processed end only while the peer
-reports its clock verified and is not [judged out](#clock-verdicts).
+the result, and the leader's [E](commands.md#stamping) counts a peer's
+processed end only while the peer reports its clock verified and is not
+[judged out](#clock-verdicts).
 
 ### Two voters apart
 

@@ -11,6 +11,17 @@ Tick k of a domain with block B covers the indices `[kB, (k+1)B)` of its
 rate and ends at `T((k+1)B)`, libmxl's time of that index. Every other
 instant of the tick is that end plus durations:
 
+| symbol | duration |
+|---|---|
+| tau | the tick's period |
+| M | the margin: how long after the tick's end its inputs are read ([Timing](verification.md#timing)) |
+| K | `depth - 1` ticks, the period rounded up to a nanosecond; depth is 1 or 2 |
+| D | the hold: how long after its earliest commit a replicated tick may take to be fenced; 0 for a singleton |
+| w | the contact window after D, in which the peers' evidence can still commit the tick; 0 for a singleton |
+| C | the declared compute time, `computeUs`, at the configured block |
+| J | the wake jitter; the runtime takes 0 |
+| X | the write-ahead of [Writing ahead](#writing-ahead), 0 for a replica |
+
 | instant | replicated | singleton |
 |---|---|---|
 | due: inputs are read | end + M | end + M - X |
@@ -18,8 +29,7 @@ instant of the tick is that end plus durations:
 | bound: on time if computed (and fenced) by then | due + K + D | due + K + C + J |
 | last instant | bound + w: the withhold is committed | bound + one tick: committed late until then, filled after |
 
-K is `depth - 1` ticks of the period rounded up to a nanosecond; depth
-is 1 or 2. The timeline is libmxl's, `i64` nanoseconds. Every duration
+The timeline is libmxl's, `i64` nanoseconds. Every duration
 is checked against it when the schedule is made, and an instant past it
 is `None`.
 
@@ -33,15 +43,16 @@ The singleton skips computation for missed ticks. Each output's fill
 covers them, the newest the pending queue takes on the hard-rt host and
 every one the clock thread withholds on the pull host.
 
-A lane starts at the first tick due at least the build lead from now
-and starting no earlier than the build point, if any. A replica checks
+A lane starts at the first tick due at least the build lead, 50 ms, from
+now and starting no earlier than the build point, if any. That is
+P of [Geometry from an input](runtime.md#geometry-from-an-input). A replica checks
 each candidate at the margin its contact core applies at the tick's
 start. A raise learned too late cannot move the first tick back.
 
 Each output publishes its write lateness in its member flow's
 definition: W, `M + K + D + w` for a replica and `M + K + C + J - X` for
-a singleton, and E, `M + K - X`, the earliest an on-time member commits,
-X the write-ahead of [Writing ahead](#writing-ahead), 0 for a replica.
+a singleton, and E, `M + K - X`, the earliest an on-time member commits.
+The E of [Stamping](commands.md#stamping) is another: a processed end.
 Both are built from the declared floor the schedule is made with: M at
 its floor, the declared C, and the declared J or 0. The definition is
 written once, so the W it carries is that starting W plus the instance's

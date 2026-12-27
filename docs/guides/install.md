@@ -31,7 +31,7 @@ Cargo, before the first build. The builder requires a clean checkout.
 For a local limit, use a copy outside the checkout and pass its path
 as the final `--file PATH` option to `images/build.sh`.
 
-The [deploy guide](deploy.md) also needs kind, kubectl, Helm and curl.
+The [deploy guide](deploy.md) also needs kind, kubectl, Helm 4 and curl.
 
 Allow space for the images, the demo and the
 [example builds](../../examples/README.md#build-and-test). The guides need the

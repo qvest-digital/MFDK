@@ -91,8 +91,9 @@ update only while every engine is ready.
 
 ### A refused update
 
-- **Going back.** Use `helm rollback`, and the set keeps its commands. An
-  upgrade to the old version instead can be refused by the
+- **Going back.** Use `helm rollback` of
+  [Helm 4](../reference/chart.md#after-a-refused-or-stuck-upgrade), and the set
+  keeps its commands. An upgrade to the old version instead can be refused by the
   [roll gate](../reference/chart.md#roll-gate), which counts the failed engine
   as down. Without a witness, delete a pod of the failed version that
   [stays](departures.md#the-pod-a-revert-left-behind). The
@@ -137,8 +138,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   writes beside it until a report tells it of that tick.
 - **A difference nobody compares.** L2 outputs are not compared, video is
   [sampled](verification.md#unit-hashes), and engines that are all silent or
-  black look equal whatever state they hold. If one engine is wrong, restart it
-  while another writes.
+  black look equal whatever state they hold. If one engine is wrong, delete
+  its pod, but only while
+  [every other voter is ready](runtime.md#an-unready-pod).
 - **Two engines, or less than a majority that agrees.** There is no third
   opinion: where two differ, the engine named first stays on air, also if it is
   the wrong one. Both write until the first unit that differs is compared,
@@ -152,7 +154,8 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **A fault that comes and goes.** With less than a majority that agrees, an
   engine that lost returns once its units are equal again, also on black or
   silence, and writes other content again for about 0.1 s each time the fault
-  is back. Restart it.
+  is back. Delete its pod, but only while
+  [every other voter is ready](runtime.md#an-unready-pod).
 - **Suspect audio ticks that recur beside an engine that lost.** Where less than
   a majority agrees and no state is kept, a naming can put the engine that lost
   first again. Both then write until the suspect ticks stop, as no whole audio
@@ -186,7 +189,7 @@ A set withholds a tick rather than write it differently. These cases remain.
   written. It resumes once they do.
 - **Every engine diverged and none can recover.** This takes a fault that
   halted all of them, or snapshots that all hold a command dropped later
-  ([Restart empty](replication.md#restart-empty)); `MfdkReplicaDiverged` fires.
+  ([how](replication.md#an-engine-that-diverged)); `MfdkReplicaDiverged` fires.
   Delete every pod of the set: it starts on its default state, without the
   commands.
 - **A late command beside an engine that hangs.** Where a command commits too
@@ -262,6 +265,9 @@ A set withholds a tick rather than write it differently. These cases remain.
 
 ## Operation
 
+- **A function in C.** Only the example is packaged as an image:
+  [no tool](../reference/c-abi.md#image) writes the lock a C function needs
+  to start.
 - **Less redundancy while an engine is away.** Until a replaced or repaired
   engine is back, the set survives one fault less. Of two engines the one left
   is compared with nothing.

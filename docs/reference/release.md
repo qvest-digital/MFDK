@@ -5,7 +5,9 @@ function repository calls to release itself: one image per platform its
 descriptor declares, one index over them, and the chart
 [`mfdk-render`](chart.md#rendering-a-chart) writes for that index,
 pushed as an OCI chart. A scaffold's `.github/workflows/release.yml`
-calls it on each `v*` tag ([`mfdk new`](new.md)).
+calls it on each `v*` tag ([`mfdk new`](new.md)). A tag that a workflow
+made with the default `GITHUB_TOKEN` starts none: the scaffold's
+release-please needs the secret `RELEASE_PLEASE_TOKEN` for it.
 
 ```mermaid
 flowchart LR

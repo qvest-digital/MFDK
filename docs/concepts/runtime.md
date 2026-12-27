@@ -168,6 +168,11 @@ after a restart. Replace `POD` with the pod name.
 | no `exit.failed` in the previous log | The process was killed or crashed: `OOMKilled` as its last state is the [memory limit](../reference/chart.md#pods), the event `Killing` names the probe, liveness or startup, that ended it |
 | rollout stuck | [After a refused or stuck upgrade](../reference/chart.md#after-a-refused-or-stuck-upgrade) and the voters still up |
 
+To replace one engine or the witness, delete its pod only while every
+other voter, the witness included, is ready. The set writes only with a majority of its voters, and a pod
+deleted beside one that is down can take it: the output stops, and
+commands held in memory can be lost.
+
 Before rolling back or deleting a pod, read the
 [fault record restrictions](faults.md#the-fault-record),
 [rollback limits](faults.md#halting-on-a-fault) and

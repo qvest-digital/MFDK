@@ -207,6 +207,19 @@ read it, into the caller's buffer and sets the length; a buffer too
 short for it gets `MFDK_ERR_SHORT`, the length and no bytes. It locks
 and copies, so `process` must not call it, and it logs nothing.
 
+## Image
+
+Only the example is packaged. The target `smoke-c` of `images/Dockerfile`
+puts the timecode generator of `tests/c` on the runtime image with the
+lock of `examples/timecode`, which fits because the two descriptors are
+the same bytes.
+
+A C function with a descriptor of its own needs a
+[lock](../concepts/runtime.md#start-checks) of its own: without it the
+start and the [self-check](images.md#self-check) exit 78. No tool writes
+one from C. `mfdk new`, `mfdk bless` and `mfdk check` take a Rust function
+only.
+
 ## Compatibility
 
 - `MFDK_ABI_MAJOR` is the library's SONAME suffix. `mfdk_runtime_create`
