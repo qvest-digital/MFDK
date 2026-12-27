@@ -169,9 +169,9 @@ after a restart. Replace `POD` with the pod name.
 | rollout stuck | [After a refused or stuck upgrade](../reference/chart.md#after-a-refused-or-stuck-upgrade) and the voters still up |
 
 To replace one engine or the witness, delete its pod only while every
-other voter, the witness included, is ready. The set writes only with a majority of its voters, and a pod
-deleted beside one that is down can take it: the output stops, and
-commands held in memory can be lost.
+other voter, the witness included, is ready. The set writes only with a
+majority of its voters, and a pod deleted beside one that is down can
+take it: the output stops, and commands held in memory can be lost.
 
 Before rolling back or deleting a pod, read the
 [fault record restrictions](faults.md#the-fault-record),
@@ -182,7 +182,12 @@ Before rolling back or deleting a pod, read the
 
 The pod of an engine or a witness on a node that is gone stays
 `Terminating` and is not replaced until the node is removed from the
-cluster:
+cluster.
+
+If more than one voter is unreachable, first try to bring their nodes
+back: they can be cut off rather than dead, and without a majority of the
+stores the set [restarts empty](replication.md#restart-empty), without its
+commands. For a node that stays lost:
 
 1. Power the node off, and make sure that it is off. An engine that still
    runs there can write beside its replacement.

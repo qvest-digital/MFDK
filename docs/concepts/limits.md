@@ -84,8 +84,8 @@ update only while every engine is ready.
   merge in place. Elsewhere the merge is built again as an engine is replaced,
   and on every node as the definition of the output's set changes. Its readers
   then open the output again. A function built with the MFDK does so once its
-  input's head stood still for 2 s and 50 ticks, and reads the
-  [fill](mxl-io.md#input-state-and-source) until then.
+  input's head stood still for 2 s, or 50 ticks if that is longer, and
+  reads the [fill](mxl-io.md#input-state-and-source) until then.
 - **The merged output as it passes to a new key.** The merge can lack some
   tenths of a second that an engine wrote, on some nodes and not on others.
 
@@ -288,6 +288,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   disruption budget covers [none of them](departures.md#the-gate), so they can
   take the majority. An evicted engine also waits at most 66 s for another to
   take the only good state; past that the state is lost.
+- **A node that stops draining container logs.** An engine or a witness there can
+  wait as it writes a log line. Its `/livez` then answers 503, and the kubelet
+  restarts the container though the function did not fail.
 - **Host stalls.** An engine that falls further behind than its
   [catch-up budget](scheduler.md#a-ticks-instants), 10 ms at 1 ms ticks, exits
   and joins again.

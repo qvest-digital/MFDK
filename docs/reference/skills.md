@@ -70,14 +70,14 @@ the build.
 
 If [`mfdk check`](check.md#exit-codes) reports skills drift (exit 3),
 first compare the `rev` of `mfdk` in the function's `Cargo.toml` with the
-commit the `mfdk` command is built from. The message names that commit
-for the `mfdk` of a builder image; one put in `~/.cargo/bin` by
-[the install guide](../guides/install.md#2-install-the-command-line) is
-built from the commit the MFDK checkout was at then. If they differ, run the `mfdk` or the builder image of the pinned commit: a sync
-would write the skills of the other one. If they are the same, run
-`mfdk skills sync`. If sync refuses to overwrite a local edit,
-move the named file outside the skills directory to preserve the edit,
-then run sync again.
+commit the `mfdk` command is built from. The message names that commit for
+the `mfdk` of a builder image; one put in `~/.cargo/bin` by [the install
+guide](../guides/install.md#2-install-the-command-line) is built from the
+commit the MFDK checkout was at then. If they differ, run the `mfdk` or
+the builder image of the pinned commit: a sync would write the skills of
+the other one. If they are the same, run `mfdk skills sync`. If sync
+refuses to overwrite a local edit, move the named file outside the skills
+directory to preserve the edit, then run sync again.
 
 If the skills step reports an error (exit 2), fix the reported path
 or restore a valid `.mfdk-skills.json` before retrying.

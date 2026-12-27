@@ -285,17 +285,16 @@ The head is checked before every write, and by the hard-rt host at
 every wake. On the pull host the clock thread's find reaches the step
 at its next commit, and `next_tick` then refuses.
 
-An input whose head stands still for 2 s and 50 ticks, or that has no
-reader, goes to the opener thread, which reopens a flow created again
-and sizes the input's held slot from the flow. One request per input
-is unanswered at a time, and another follows no sooner than a stall
-time later unless the answer was to hand the reader back, so no flow
-is opened twice. A libmxl instance shares one reader per flow id, so
-the old reader is handed back and released before the new flow is
-opened: the tick thread hands it back before it asks again, and the
-opener takes that request before it releases what was handed back.
-The tick thread releases nothing: a reader or slot it replaces goes
-back to the opener.
+An input whose head stands still for 2 s, or 50 ticks if that is longer,
+or that has no reader, goes to the opener thread, which reopens a flow
+created again and sizes the input's held slot from the flow. One request
+per input is unanswered at a time, and another follows no sooner than a
+stall time later unless the answer was to hand the reader back, so no flow
+is opened twice. A libmxl instance shares one reader per flow id, so the
+old reader is handed back and released before the new flow is opened: the
+tick thread hands it back before it asks again, and the opener takes that
+request before it releases what was handed back. The tick thread releases
+nothing: a reader or slot it replaces goes back to the opener.
 
 A mount can bring a flow to the node only once a process there looks it
 up by name, and can hold that lookup for seconds. The opener and the
