@@ -2148,8 +2148,8 @@ fn encoding_and_loading_a_state_construct_no_default() {
 }
 
 // Every engine of a set took a failed read into its memory in one tick, each
-// another one. No engine is left whose memory the set could take, so the one
-// placed best starts again from the initial memory: its reducer thread offers
+// another one. No engine is left whose memory the set could take, so each
+// starts again from the initial memory: its reducer thread offers
 // it to the tick thread, and what goes on air next holds nothing of the reads.
 #[test]
 fn a_set_whose_every_memory_holds_a_misread_goes_on_from_the_initial_one() {
