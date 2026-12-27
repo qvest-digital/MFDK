@@ -947,7 +947,9 @@ impl Leader {
     /// The input observations to enter for `inputs` inputs on ticks of
     /// `tau` ns, stamped like any entry of this leader: `InputLiveness`
     /// once an input's readable vote held against the state in force for
-    /// the hold ([`Liveness`]), and
+    /// the hold ([`Liveness`]), on the route `route` gives an input at a
+    /// tick ([`Commands::route`]) once the clock reached its apply point:
+    /// until then the vote is on the flow the input leaves; and
     /// `InputFlow` and `InputHistory` from the engines' input records
     /// ([`Observed::input_entries`]), `own` giving this replica's
     /// definition of an input's flow of a digest. The flow of an input in
@@ -977,6 +979,7 @@ impl Leader {
         observed: &Observed,
         (inputs, tau, followed, passes): (u16, u64, &[u16], Passes<'_>),
         own: impl Fn(u16, u64) -> Option<String>,
+        route: impl Fn(u16, u64) -> Option<u64>,
         term: u64,
         now: u64,
     ) -> Vec<Entry> {
@@ -999,8 +1002,9 @@ impl Leader {
         let mut bodies: Vec<Body> = (0..inputs)
             .filter_map(|input| {
                 let committed = observed.live_at(input, floor);
-                let live =
-                    liveness.observe(input, committed, contact.readable_vote(input, now), now)?;
+                let vote = contact.readable_vote(input, now);
+                let route = route(input, floor).filter(|&at| at <= now);
+                let live = liveness.observe(input, committed, vote, route, now)?;
                 Some(Body::InputLiveness {
                     input,
                     live,
@@ -2883,6 +2887,7 @@ mod tests {
                     observed,
                     followed,
                     |_, f| Some(def(f)),
+                    |_, _| Some(0),
                     1,
                     now,
                 ) {
@@ -3583,6 +3588,7 @@ mod tests {
                 &observed,
                 (1, 20 * MS, &[], &|_, _, _| true),
                 own,
+                |_, _| Some(0),
                 1,
                 now,
             ) {
@@ -3621,6 +3627,142 @@ mod tests {
         );
         assert_eq!(t0, t1);
         assert!(t2 - t0 >= 60 * MS, "the hold at 50p is three ticks");
+    }
+
+    /// Three engines at 50p whose leader observes the inputs once in
+    /// 100 ms, `phase` on. Input 0 closes `closed` before a command of
+    /// activation `mode` is stamped, and opens on its new route if `opens`,
+    /// one poll after the apply point. `moved` hands the lead to another
+    /// engine right after the stamp. Returns the apply point and, by
+    /// engine, whether each tick up to 400 ms after the stamp reads the
+    /// input as up.
+    fn switched(
+        phase: u64,
+        closed: u64,
+        mode: &str,
+        opens: bool,
+        moved: bool,
+    ) -> (u64, [BTreeMap<u64, bool>; 3]) {
+        use crate::state::State;
+        const P: u64 = crate::contact::PERIOD;
+        const AHEAD: u64 = 20 * MS;
+        let id = |i| openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), i);
+        let name = format!("{IS05}receiver.in");
+        let known = vec![(name.clone(), [1; 32])];
+        let mut cs = three_hashes([7; 32]);
+        let mut engines: Vec<Commands> = (cs.iter())
+            .map(|_| Commands::new(known.iter().cloned().collect(), [0; 32], Decls::new()))
+            .collect();
+        let mut log = vec![Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(known.clone()),
+        }];
+        let (mut l, mut led, mut applied) = (leader(), 0, 0);
+        let (sent, mut at) = (NOW + 300 * MS, u64::MAX);
+        let mut up: [BTreeMap<u64, bool>; 3] = Default::default();
+        for now in (NOW + 12 * MS..=sent + 400 * MS).step_by(P as usize) {
+            for (i, entry) in log.iter().enumerate().skip(applied) {
+                for c in &mut engines {
+                    let i = i as u64 + 1;
+                    c.apply(id(i), Some(&entry.encode().unwrap())).unwrap();
+                }
+            }
+            applied = log.len();
+            let open = now < sent - closed || opens && now >= at.saturating_add(P);
+            for c in &mut cs {
+                c.set_readable(open.into());
+                c.set_processed(Some(now / (20 * MS) * (20 * MS)), None);
+            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
+            // The reducer takes a tick's commands w + 2g before it, and
+            // records them once it reduced them.
+            for (c, up) in engines.iter_mut().zip(&mut up) {
+                if now % (20 * MS) == 0 {
+                    c.take(now + AHEAD, |_| false);
+                } else if now % (20 * MS) == 2 * P {
+                    c.record(vec![].into());
+                    let tick = now - 2 * P + AHEAD;
+                    up.insert(tick, c.observed().live_at(0, tick));
+                }
+            }
+            let mut entries = Vec::new();
+            if now == sent {
+                let mut e = envelope(2, None, now, 0);
+                let args =
+                    serde_json::json!({"params": {}, "activation": {"mode": mode}, "input": 0});
+                (e.name, e.args) = (name.clone(), args.to_string().into());
+                if mode == "activate_scheduled_absolute" {
+                    e.requested = When::Absolute(now + 60 * S);
+                }
+                l.receive(e).unwrap();
+                let admission = engines[led].admission();
+                let turn = l.turn(&Harness, &mut cs[led], admission, &[&known], 1, 2, now);
+                let [
+                    Entry {
+                        body: Body::Commands(c),
+                        ..
+                    },
+                ] = &turn.entries[..]
+                else {
+                    panic!("{:?}", turn.refused);
+                };
+                at = c[0].1.apply_at;
+                entries = turn.entries;
+            } else if moved && now == sent + 2 * P {
+                (l, led) = (leader(), 1);
+                l.resume(&engines[led]);
+            }
+            if now % (100 * MS) == phase {
+                let commands = &engines[led];
+                entries.extend(l.inputs(
+                    &Harness,
+                    &mut cs[led],
+                    commands.observed(),
+                    (1, 20 * MS, &[], &|_, _, _| true),
+                    |_, _| None,
+                    |_, at| commands.route(&name, at),
+                    1 + led as u64,
+                    now,
+                ));
+            }
+            log.extend(entries);
+        }
+        (at, up)
+    }
+
+    // An input whose flow ended is switched to one that is there: what the
+    // engines reported of the old flow never takes it down on the new
+    // route, whenever the leader's turns fall and whichever engine leads,
+    // and every engine holds the same state.
+    #[test]
+    fn an_input_closed_as_it_is_switched_is_up_on_its_new_route() {
+        let mut down = Vec::new();
+        for (phase, closed) in (0..25).flat_map(|p| (0..=12).map(move |c| (4 * p, 20 * c))) {
+            for moved in [false, true] {
+                let mode = "activate_immediate";
+                let (at, up) = switched(phase * MS, closed * MS, mode, true, moved);
+                if up[0].range(at..).any(|(_, up)| !up) {
+                    down.push((phase, closed, moved));
+                }
+                assert!(up[1] == up[0] && up[2] == up[0], "{up:?}");
+            }
+        }
+        assert!(down.is_empty(), "{} down: {down:?}", down.len());
+    }
+
+    // A switch holds back no more than that: an input closed on its new
+    // route goes down after the hold, and one whose switch is a minute
+    // ahead goes down on the route it has.
+    #[test]
+    fn a_closed_input_goes_down_beside_its_switch() {
+        for phase in (0..100).step_by(10) {
+            let [(at, now), (later, ahead)] = ["activate_immediate", "activate_scheduled_absolute"]
+                .map(|mode| switched(phase * MS, 0, mode, false, false));
+            assert!(!now[0][&(at + 280 * MS)], "{phase}");
+            assert!(later > NOW + 60 * S);
+            assert!(!ahead[0][&(NOW + 700 * MS)], "{phase}");
+        }
     }
 
     // A followed input's flow builds the lane where it applies: the leader
@@ -3737,6 +3879,7 @@ mod tests {
                     &observed,
                     (1, 20 * MS, &[0], &|_, _, _| true),
                     own,
+                    |_, _| Some(0),
                     1,
                     now,
                 ) {
@@ -3804,6 +3947,7 @@ mod tests {
                 &observed,
                 (1, 20 * MS, &[0], &|_, _, _| true),
                 own,
+                |_, _| Some(0),
                 1,
                 now,
             ) {

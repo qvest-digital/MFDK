@@ -19,6 +19,12 @@ pub fn command(role: &str, name: &str) -> String {
     format!("{IS05}{role}.{name}")
 }
 
+/// The command that connects each of `inputs`, by name.
+pub fn receivers(inputs: &[(String, Value)]) -> Vec<String> {
+    let command = |(name, _): &(String, Value)| command("receiver", name);
+    inputs.iter().map(command).collect()
+}
+
 /// Whether the parameters `params` enable their port.
 fn enabled(params: &Value) -> bool {
     params["master_enable"] == true

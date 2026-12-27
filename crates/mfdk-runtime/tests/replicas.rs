@@ -5851,6 +5851,84 @@ fn an_engine_restarted_on_a_closed_input_commits_though_the_leader_lagged() {
     }
 }
 
+// An input's flow ends before the input is switched to one that is there.
+// The leader's floor passes the switch while the engines still report the
+// old flow: no replica holds the input down from the switch on, and all
+// hold the same state.
+#[test]
+fn an_input_closed_before_its_switch_is_up_from_the_switch_on() {
+    let mut set = Set::new(3, false);
+    set.is05 = vec![RECEIVER.into()];
+    let replicas = start_set(&set);
+    let domain = tempfile::TempDir::new().unwrap();
+    let mut lanes = fences(&replicas);
+    let mut tick = 0;
+    let report = |readable: bool| {
+        for r in &replicas {
+            *r.seen.lock().unwrap() = vec![Default::default()];
+            r.exchange.with(|c, _| c.set_readable(readable.into()));
+        }
+    };
+    // A lane takes a tick's commands w + 2g before it.
+    let reduce = || {
+        for r in &replicas {
+            if r.exchange.with(|c, _| c.unresolved_here().next().is_none()) {
+                let mut c = r.commands.timeline().lock().unwrap();
+                let through = tai_now() + TIMING.w + 2 * TIMING.g;
+                c.advance(through, |_| false, |_| Vec::<u8>::new());
+            }
+        }
+    };
+    leading(&replicas, || {
+        report(true);
+        committing(&mut lanes, &mut tick);
+        let (c, mut port) = connect(replicas[leader(&replicas)].path.clone(), domain.path());
+        port.role = mfdk_nmos::connection::Role::Receiver;
+        port.command = RECEIVER.into();
+        let later = json!({"mode": "activate_scheduled_relative", "requested_time": "8:0"});
+        let on = json!({"master_enable": true, "activation": later});
+        let deadline = Instant::now() + STUCK;
+        loop {
+            match patch(&port, &c, &on, tai_now(), &mut false) {
+                Err((409 | 503, why)) => assert!(Instant::now() < deadline, "{why}"),
+                answer => {
+                    assert_eq!(answer.unwrap().0, 202);
+                    break;
+                }
+            }
+            committing(&mut lanes, &mut tick);
+        }
+        let at = c.state(&port).pending.expect("pending").1;
+        report(false);
+        while tai_now() < at {
+            committing(&mut lanes, &mut tick);
+            reduce();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        report(true);
+        reduce();
+        let held = |r: &Replica| {
+            let c = r.commands.timeline().lock().unwrap();
+            let o = c.observed();
+            assert!(o.connections[RECEIVER].active_at(at).is_some());
+            o.live.clone()
+        };
+        let live = held(&replicas[0]);
+        // The old flow did go down: the switch raises only an input that was.
+        assert!(live.contains_key(&0));
+        assert!(
+            live[&0].iter().all(|(t, up)| *t < at || *up),
+            "{live:?} at {at}"
+        );
+        for r in &replicas[1..] {
+            assert_eq!(held(r), live);
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
 // Without an API to read, an engine classes its departure unknown and
 // waits at the gate. Once the others report theirs, the set stops and it
 // leaves; the gate would hold it for 120 s.

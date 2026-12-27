@@ -179,9 +179,7 @@ impl Single {
         let component = &start.descriptor["components"][0];
         let mut known = crate::replica::command_digests(start.descriptor);
         let mut decls = api::decls(component);
-        let receivers = (start.fixed.inputs.iter())
-            .map(|(name, _)| crate::routes::command("receiver", name))
-            .collect();
+        let receivers = crate::routes::receivers(&start.fixed.inputs);
         for name in &start.is05 {
             known.insert(name.clone(), mfdk_replica::entry::is05_digest(name));
             decls.insert(name.clone(), crate::nmos::is05_decl(name));
@@ -409,21 +407,19 @@ impl Single {
             let commands = self.commands.get();
             let observed = commands.observed();
             let there = |input: u16| {
-                let command = self.receivers.get(usize::from(input));
-                let route = command.and_then(|c| crate::routes::route_at(observed, c, start));
-                let applies = (commands.pending()).any(|(slot, e)| {
-                    slot.0 <= start
-                        && Some(&e.name) == command
-                        && crate::routes::activates(slot.0, &e.args).is_some()
-                });
-                !applies && route.map_or(0, |r| r.at) == seen[usize::from(input)].route
+                let input = usize::from(input);
+                let command = self.receivers.get(input);
+                let route = command.map_or(Some(0), |c| commands.route(c, start));
+                route.filter(|at| *at == seen[input].route)
             };
             let mut bodies: Vec<Body> = (0..)
                 .zip(seen)
                 .filter_map(|(input, s)| {
                     let live = observed.live_at(input, start);
-                    let vote = there(input).then_some(s.readable);
-                    let live = self.liveness.observe(input, live, vote, now)?;
+                    let vote = Some(s.readable);
+                    let live = self
+                        .liveness
+                        .observe(input, live, vote, there(input), now)?;
                     Some(Body::InputLiveness {
                         input,
                         live,
@@ -431,7 +427,9 @@ impl Single {
                     })
                 })
                 .collect();
-            let records = records(seen).into_iter().filter(|r| there(r.input));
+            let records = records(seen)
+                .into_iter()
+                .filter(|r| there(r.input).is_some());
             let records: Vec<_> = records.map(|r| (0, r)).collect();
             let own = |input, digest| own(seen, input, digest);
             bodies.extend(observed.input_entries(&records, 1, own, start));

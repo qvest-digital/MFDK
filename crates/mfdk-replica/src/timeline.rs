@@ -1318,6 +1318,18 @@ impl Commands {
         self.pending.iter().chain(taken.map(|(s, e)| (s, e)))
     }
 
+    /// The apply point of the activation of the IS-05 command `command` in
+    /// force at `at`, 0 before any; `None` while one that applies by then
+    /// is not recorded.
+    pub fn route(&self, command: &str, at: u64) -> Option<u64> {
+        let applies = self.unrecorded().any(|(slot, e)| {
+            slot.0 <= at && e.name == command && crate::observe::activates(&e.args)
+        });
+        let port = self.observed.connections.get(command);
+        let active = port.and_then(|c| c.active_at(at));
+        (!applies).then(|| active.map_or(0, |(at, _)| at))
+    }
+
     /// The pending commands of the entry at log index `index`, by position.
     pub fn pending_of(&self, index: u64) -> impl Iterator<Item = (&Slot, &Envelope)> {
         self.pending.iter().filter(move |(s, _)| s.1 == index)
