@@ -8,7 +8,8 @@ description: Take an MFDK version bump in a media function, sync the skills of t
 The `mfdk` dependency in `Cargo.toml` pins the MFDK by git at a commit.
 Run with the CLI of the new pin: the builder image of its version for a
 release commit, else the one the repository variable `MFDK_BUILDER`
-names.
+names or, while none is published, a local one built as step 2 of the
+MFDK's `docs/guides/upgrade.md` says.
 
 1. Move the pin, unless the pull request already has: the `rev` of the
    `mfdk` dependency in `Cargo.toml`, then

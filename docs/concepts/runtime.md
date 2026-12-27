@@ -173,6 +173,23 @@ Before rolling back or deleting a pod, read the
 [rollback limits](faults.md#halting-on-a-fault) and
 [stale pod after a revert](departures.md#the-pod-a-revert-left-behind).
 
+### A lost node
+
+The pod of an engine or a witness on a node that is gone stays
+`Terminating` and is not replaced until the node is removed from the
+cluster:
+
+1. Power the node off, and make sure that it is off. An engine that still
+   runs there can write beside its replacement.
+2. Remove it: `kubectl delete node NODE`.
+3. The replacement starts on another node that runs no other voter of the
+   set, an engine only on the arch of the other engines. Without such a
+   node it stays `Pending`: add one.
+4. Until every voter is ready, start no update and delete no other pod.
+
+Never delete the pod by force: its replacement would start while the old
+engine may still run.
+
 ## The lane
 
 Check `startHold` in `/status` even if the engine is [ready](#readiness).

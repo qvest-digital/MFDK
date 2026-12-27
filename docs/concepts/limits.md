@@ -22,14 +22,14 @@ flowchart TD
   h -- no --> k{"new compatibility key?"}
   k -- no --> r["engine by engine:<br/>the output goes on"]
   k -- yes --> s{"keeps state?"}
-  s -- no --> p["the output passes over once:<br/>no gap unless an engine is lost meanwhile"]
+  s -- no --> p["the output passes over once:<br/>the engines leave no gap unless<br/>one is lost meanwhile"]
   s -- yes --> x["stops at the first new engine,<br/>the old version stays on air:<br/>install anew, commands are lost"]
 ```
 
 | update of a set | output | commands |
 |---|---|---|
 | same config hash, compatibility key, snapshot format and wire version, and every command the set runs unchanged | kept | kept |
-| new compatibility key, no state kept | kept; the content changes at one tick, and a fault during the update can interrupt it | kept |
+| new compatibility key, no state kept | kept by the engines, while the merged output can have a short gap, below; the content changes at one tick, and a fault during the update can interrupt it | kept |
 | new compatibility key, state kept | the update stops, the old version stays on air; a new installation interrupts it | lost with the new installation |
 | new config hash, or a command removed or changed | the same, with exit 78 | lost with the new installation |
 | new snapshot format, or no wire version in common | the same, but the [roll gate](../reference/chart.md#roll-gate) refuses it before a pod is replaced | lost with the new installation |
@@ -82,7 +82,12 @@ update only while every engine is ready.
 - **Readers of the merged output.** The merged output goes on without being
   opened again only where the reading node can replace a member flow of the
   merge in place. Elsewhere the merge is built again as an engine is replaced,
-  and its readers open the output again.
+  and on every node as the definition of the output's set changes. Its readers
+  then open the output again. A function built with the MFDK does so once its
+  input's head stood still for 2 s and 50 ticks, and reads the
+  [fill](mxl-io.md#input-state-and-source) until then.
+- **The merged output as it passes to a new key.** The merge can lack some
+  tenths of a second that an engine wrote, on some nodes and not on others.
 
 ### A refused update
 
@@ -170,8 +175,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   verified clocks to lie within twice the guard of each other; clocks already at
   its edge can then be further apart.
 - **Pods deleted by force, or a lost node.** An engine that still runs where
-  Kubernetes no longer sees it can write beside its replacement. Power a lost
-  node off before removing it, and replace one pod at a time.
+  Kubernetes no longer sees it can write beside its replacement. Follow the
+  [steps for a lost node](runtime.md#a-lost-node), and replace one pod at a time.
 - **A gap in an input copied from another node.** Where the copy does not show
   it, one engine can read the gap as content.
 
@@ -271,8 +276,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   second departure is [not granted](departures.md#a-start-on-the-store-it-departed-with).
   It ends without one, at most 66 s after its
   [wait at the gate](departures.md#the-gate) has run out.
-- **A lost node.** Its engine is replaced only once the node is removed from the
-  cluster.
+- **A lost node.** Its engine is replaced only once the node is
+  [removed from the cluster](runtime.md#a-lost-node).
 - **Pods deleted directly, node shutdown, eviction by the kubelet.** The
   disruption budget covers [none of them](departures.md#the-gate), so they can
   take the majority. An evicted engine also waits at most 66 s for another to
