@@ -401,7 +401,9 @@ impl Single {
     /// the input reads by at `start` says nothing of it there, and nothing
     /// was seen yet under the route of an activation still to apply at
     /// `start`.
+    /// Ends with the exit of a journal write that failed.
     pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) -> Result<(), Exit> {
+        self.writer.check()?;
         let bodies: Vec<Body> = {
             let commands = self.commands.get();
             let observed = commands.observed();
@@ -465,6 +467,7 @@ impl Single {
         }
         self.contact.set_processed(Some(start), None);
         let mut leader = self.leader.take().unwrap_or_else(|| {
+            self.writer.open();
             Leader::new(
                 Lead::new(math, self.lead.0, self.lead.1),
                 self.decls.clone(),

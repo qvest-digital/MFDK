@@ -200,15 +200,20 @@ extern "C" fn fdatasync(fd: libc::c_int) -> libc::c_int {
     0
 }
 
+/// Copies the files of `dir` to `to`: what a kill now leaves.
+fn copy(dir: &Path, to: &Path) {
+    for file in std::fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+    }
+}
+
 /// What a power loss now leaves of `dir`: its files, the journal cut to
 /// what is synced.
 fn after_power_loss(dir: &Path, disk: &Disk) -> tempfile::TempDir {
     let left = memory();
     let synced = disk.synced.load(Ordering::Acquire);
-    for file in std::fs::read_dir(dir).unwrap() {
-        let file = file.unwrap();
-        std::fs::copy(file.path(), left.path().join(file.file_name())).unwrap();
-    }
+    copy(dir, left.path());
     let journal = std::fs::File::options()
         .write(true)
         .open(left.path().join("journal"));
@@ -438,6 +443,15 @@ impl Running {
             }
             assert!(Instant::now() < deadline, "tick {k} not covered");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Waits until the lane's last tick ran with the params `to`.
+    fn on_air(&self, to: u64) {
+        let deadline = Instant::now() + STUCK;
+        while self.ran.lock().unwrap().values().next_back() != Some(&Some(to)) {
+            assert!(Instant::now() < deadline, "not on air");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -939,7 +953,8 @@ fn an_applied_is12_write_leaves_an_audit_record() {
 // A command posted in the start hold of a later start, the journal having
 // enabled its digest, waits for a turn that no thread runs yet. The API
 // answers it `not_applied` once its wait passed, so the first turn after
-// the hold drops it rather than committing it.
+// the hold drops it rather than committing it, and a process killed in the
+// hold leaves nothing of it to the next start.
 #[test]
 fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
     let dir = memory();
@@ -949,14 +964,19 @@ fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
     assert_eq!(http(first.api, "/", "").0, 405);
     first.end();
 
+    let killed = memory();
     let held = |api| {
         let (status, body) = http(api, "/api/v1/commands/set", r#"{"args": {"to": 7}}"#);
         assert_eq!(status, 503, "{body}");
         assert_eq!(body["code"], "not_applied", "{body}");
+        copy(dir.path(), killed.path());
     };
     let mut again = start(dir.path(), [1; 32], held).unwrap_or_else(|e| panic!("{}", e.message));
     assert_eq!(again.params(again.first + 100), 5, "the command committed");
     again.end();
+    let mut next = run(killed.path());
+    assert_eq!(next.params(next.first + 100), 5, "the next start took it");
+    next.end();
 }
 
 /// Posts `body` to the command `name` under one idempotency key while the
@@ -1364,6 +1384,11 @@ fn an_immediate_command_applies_soon_after_its_receipt() {
             ran.len()
         );
         assert!(ran.windows(2).all(|w| w[1] == w[0] + 1), "{name}: a gap");
+        // The reducer leads a block by 20 ms, or a short stall of it would
+        // leave blocks without params. Load only adds to the delay.
+        if block > 1 {
+            assert!(took[20] >= 20_000_000 + ahead, "{name}: no lead");
+        }
         if took[20] >= 90_000_000 + ahead {
             slow.push(name);
         }
@@ -1562,11 +1587,7 @@ fn a_power_loss_between_a_commands_sync_and_its_stamps_loses_no_command() {
     disk.slow.store(300, Ordering::Release);
     let api = s.api;
     let sent = std::thread::spawn(move || post(api, "set", r#"{"args": {"to": 7}}"#));
-    let deadline = Instant::now() + STUCK;
-    while s.ran.lock().unwrap().values().next_back() != Some(&Some(7)) {
-        assert!(Instant::now() < deadline, "not on air");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    s.on_air(7);
     let unstamped = after_power_loss(dir.path(), &disk);
     assert!(!sent.is_finished(), "answered before its stamp is on disk");
     let (status, answered) = sent.join().unwrap();
@@ -1649,4 +1670,110 @@ fn a_full_disk_ends_the_singleton() {
     s.stop.store(true, Ordering::Release);
     s.lane.take().unwrap().join().unwrap();
     assert!(!s.ran.lock().unwrap().values().any(|p| *p == Some(2)));
+    disk.full.store(false, Ordering::Release);
+    let mut again = run(dir.path());
+    assert_eq!(again.params(again.first + 100), 1, "the restart took it");
+    again.end();
+}
+
+// An activation whose stamp fails to reach the disk is in force already, and
+// the restart stamps it again. So IS-05 answers 500, not the 503 on which a
+// controller may send it once more and activate twice.
+#[test]
+fn an_activation_whose_stamp_fails_to_sync_is_not_answered_as_untaken() {
+    let (dir, disk) = disk();
+    let domain = tempfile::tempdir().unwrap();
+    let mut s = run(dir.path());
+    let (c, port) = connect(s.path.clone(), domain.path());
+    let (status, doc) = s.patched(&c, &port, json!({"master_enable": false}));
+    assert_eq!(status, 200, "{doc}");
+    disk.slow.store(300, Ordering::Release);
+    let now = json!({"activation": {"mode": "activate_immediate"}});
+    let answer = std::thread::scope(|scope| {
+        let sent = scope.spawn(|| patch(&port, &c, &now, tai_now(), &mut false));
+        let deadline = Instant::now() + STUCK;
+        while c.state(&port).active.is_none() {
+            assert!(Instant::now() < deadline, "not in force");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        disk.full.store(true, Ordering::Release);
+        sent.join().unwrap()
+    });
+    assert_eq!(answer.unwrap_err().0, 500);
+    s.thread.take().unwrap().join().unwrap_err();
+    s.stop.store(true, Ordering::Release);
+    s.lane.take().unwrap().join().unwrap();
+    disk.full.store(false, Ordering::Release);
+    disk.slow.store(0, Ordering::Release);
+    let mut again = run(dir.path());
+    again.params(again.first + 100);
+    let (c, port) = connect(again.path.clone(), domain.path());
+    assert!(c.state(&port).active.is_some(), "not stamped again");
+    again.end();
+}
+
+// Each sync takes 1.2 s, so the stamp of a command on air is not on disk
+// when its 2 s are over. It is not answered as accepted then, as a power
+// loss could still move it. Sent again under its key it is answered with
+// the first copy's apply point, which a power loss keeps.
+#[test]
+fn a_command_is_answered_as_accepted_only_once_its_stamp_is_on_disk() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(1200, Ordering::Release);
+    let send = |api| {
+        let path = "/api/v1/commands/set";
+        request(
+            api,
+            "POST",
+            path,
+            r#"{"args": {"to": 7}}"#,
+            "idempotency-key: k\r\n",
+        )
+    };
+    let (status, answer) = send(s.api);
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(
+        (&answer["code"], &answer["retryable"]),
+        (&json!("not_applied"), &json!(true))
+    );
+    s.on_air(7);
+    disk.slow.store(0, Ordering::Release);
+    let (status, answer) = send(s.api);
+    assert_eq!(status, 200, "{answer}");
+    let left = after_power_loss(dir.path(), &disk);
+    s.end();
+    let again = run(left.path());
+    let path = format!("/api/v1/commands/{}", answer["id"].as_str().unwrap());
+    let (status, kept) = request(again.api, "GET", &path, "", "");
+    assert_eq!(status, 200, "{kept}");
+    let point = |r: &Value| r["activation"]["activation_time"].clone();
+    assert_eq!(point(&kept), point(&answer));
+    again.end();
+}
+
+// A clean stop leaves no command without a stamp to the next start, which
+// could be hours away.
+#[test]
+fn a_stop_drops_a_command_without_a_stamp() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(400, Ordering::Release);
+    let api = s.api;
+    let sent =
+        std::thread::spawn(move || http(api, "/api/v1/commands/set", r#"{"args": {"to": 7}}"#));
+    std::thread::sleep(Duration::from_millis(150));
+    s.end();
+    // The connection can close without an answer, on which `http` panics.
+    if let Ok((status, answer)) = sent.join() {
+        assert_eq!(status, 503, "{answer}");
+    }
+    disk.slow.store(0, Ordering::Release);
+    let mut again = run(dir.path());
+    assert_eq!(again.params(again.first + 100), 1);
+    again.end();
 }

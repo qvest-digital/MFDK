@@ -20,7 +20,7 @@ use mfdk_example_gain::{AUDIO_IN, Gain};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format};
 use mfdk_mxl::member_flow_id;
-use mfdk_time::{IndexMath, Mxl, Rate, W_ARM_NS};
+use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use process::{Booking, Engines, Restarting, Set, lines, ops_read, wait_for};
 
@@ -413,8 +413,8 @@ fn a_silence_is_as_long_as_the_block() {
     }
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
-    // The reducer commits for a tick that starts at most this far ahead.
-    let applied = Mxl::new(&libmxl).now() + W_ARM_NS;
+    // A singleton reduces a tick at most 20 ms before it starts.
+    let applied = Mxl::new(&libmxl).now() + 20_000_000;
     loop {
         let read = heard("member read at ");
         if read.rsplit(' ').next().unwrap().parse::<u64>().unwrap() >= applied {

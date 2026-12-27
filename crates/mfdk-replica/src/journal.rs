@@ -282,8 +282,13 @@ impl Journal {
     /// Writes `records` as one frame, `fdatasync`ed before it returns.
     pub fn write(&mut self, records: &[Record]) -> io::Result<()> {
         let bytes = framed(&Frame::new(records))?;
-        self.log.write_all(&bytes)?;
-        self.sync()?;
+        let len = self.log.metadata()?.len();
+        if let Err(e) = self.log.write_all(&bytes).and_then(|()| self.sync()) {
+            // The kernel can drop pages it failed to write and report the
+            // next sync of the file as good, so no restart may build on them.
+            let _ = self.log.set_len(len);
+            return Err(e);
+        }
         for record in records {
             match record {
                 Record::Command { number, .. } => self.received = *number,

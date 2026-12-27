@@ -83,6 +83,9 @@ pub enum Forward {
     /// The replica it reached does not lead, or stopped leading before
     /// its turn stamped it.
     NotLeading,
+    /// A singleton took it and ended before it answered: it can have
+    /// applied, and can still apply after a restart.
+    Unknown,
 }
 
 impl Refused {

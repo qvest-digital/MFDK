@@ -45,6 +45,8 @@ enum Job {
     Write(Vec<Record>, Vec<Answer>),
     Compact(Vec<u8>, Option<u64>),
     ClearFault,
+    /// The leader takes turns from now on, so commands are taken.
+    Open,
 }
 
 /// The reducer thread's end. Dropped, it waits until all it handed over is
@@ -132,6 +134,12 @@ impl Writer {
         self.send(Job::ClearFault);
     }
 
+    /// Takes commands from now on. One that came before waits off the disk,
+    /// so a start that ends before its first turn leaves none behind.
+    pub fn open(&self) {
+        self.send(Job::Open);
+    }
+
     /// A job a failed thread does not take is lost: the next
     /// [`Writer::check`] ends the process.
     fn send(&self, job: Job) {
@@ -161,16 +169,23 @@ impl Write {
         mut jobs: mpsc::UnboundedReceiver<Job>,
         mut calls: mpsc::Receiver<CommandCall>,
     ) -> Result<(), Exit> {
-        let mut asked = false;
+        let (mut asked, mut open) = (false, false);
         loop {
             let (mut job, mut arrived) = (None, Vec::new());
             tokio::select! {
                 biased;
                 next = jobs.recv() => match next {
+                    // What has no stamp by now gets none from a later start,
+                    // which could be hours away.
+                    None if open => {
+                        let settled = Record::Settled(self.journal.received());
+                        return (self.journal.write(&[settled]))
+                            .map_err(|e| Exit::error(format!("journal append: {e}")));
+                    }
                     None => return Ok(()),
                     some => job = some,
                 },
-                Some(call) = calls.recv() => arrived.push(call),
+                Some(call) = calls.recv(), if open => arrived.push(call),
             }
             let (mut records, mut answers) = (Vec::new(), Vec::new());
             while let Some(Job::Write(more, theirs)) = job {
@@ -178,7 +193,9 @@ impl Write {
                 answers.extend(theirs);
                 job = jobs.try_recv().ok();
             }
-            arrived.extend(std::iter::from_fn(|| calls.try_recv().ok()));
+            if open {
+                arrived.extend(std::iter::from_fn(|| calls.try_recv().ok()));
+            }
             let first = self.journal.received() + 1;
             records.extend((first..).zip(&arrived).map(|(number, call)| {
                 let envelope = postcard::to_stdvec(&call.envelope).expect("an envelope encodes");
@@ -214,6 +231,7 @@ impl Write {
                         );
                     }
                 }
+                Some(Job::Open) => open = true,
                 _ => {}
             }
             if self.journal.due() && !asked {
