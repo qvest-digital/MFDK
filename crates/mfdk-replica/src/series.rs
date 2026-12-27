@@ -1,7 +1,7 @@
 //! What a voter measures of its peers, as series of its registry: its own
 //! send jitter, and per peer slot the age of the last report heard
 //! directly, the round trip of its own reports, the offset of the peer's
-//! clock, the reports sent to it and the handshakes that failed.
+//! clock and whether it lies within the guard, the reports sent to it and the handshakes that failed.
 
 use std::io;
 
@@ -32,6 +32,7 @@ pub fn voters(c: &Contact, own: NodeId, ids: &[NodeId], now: u64) -> Vec<Value> 
             "id": id.to_string(),
             "self": id == own,
             "direct": c.in_contact(id, now),
+            "clockWithin": id == own || c.clock_within(id, now) == Some(true),
             "clockOut": c.clock_out(id),
             "heard": heard,
         })
@@ -53,6 +54,7 @@ struct Peer {
     age: Gauge,
     rtt: Gauge,
     offset: Gauge,
+    within: Gauge,
 }
 
 impl Peers {
@@ -71,6 +73,7 @@ impl Peers {
                     age: unmeasured("mfdk_peer_contact_age_seconds", &[("peer", &slot)]),
                     rtt: unmeasured("mfdk_peer_rtt_seconds", &[("peer", &slot)]),
                     offset: unmeasured("mfdk_clock_offset_seconds", &[("peer", &slot)]),
+                    within: unmeasured("mfdk_clock_peer_verified", &[("peer", &slot)]),
                     heard: None,
                     slot,
                 })
@@ -87,7 +90,8 @@ impl Peers {
                 let l = latest.get(&p.slot);
                 let offset = l.and_then(|l| c.clock_offset(l.node)).map(|(o, _)| o);
                 p.rtt.set(seconds(l.and_then(|l| c.round_trip(l.node))));
-                p.take(l.map(|l| l.at), offset, now);
+                let within = l.and_then(|l| c.clock_within(l.node, now));
+                p.take(l.map(|l| l.at), offset, within, now);
             }
         });
     }
@@ -95,12 +99,14 @@ impl Peers {
 
 impl Peer {
     /// Its last report arrived at `at`, and its clock lies `offset` ns
-    /// ahead of this voter's; neither while its contact is broken.
-    fn take(&mut self, at: Option<u64>, offset: Option<i64>, now: u64) {
+    /// ahead of this voter's, `within` the guard or not; none of them while
+    /// its contact is broken.
+    fn take(&mut self, at: Option<u64>, offset: Option<i64>, within: Option<bool>, now: u64) {
         self.heard = at.or(self.heard);
         let age = self.heard.map(|h| now.saturating_sub(h) as f64 / 1e9);
         self.age.set(age.unwrap_or(f64::NAN));
         self.offset.set(offset.map_or(f64::NAN, |o| o as f64 / 1e9));
+        self.within.set(within.map_or(f64::NAN, f64::from));
     }
 }
 
@@ -370,11 +376,15 @@ mod tests {
     fn a_peer_that_broke_off_keeps_ageing_and_loses_its_offset() {
         let mut s = Peers::register(&Registry::new(), ["0".to_owned()]);
         let p = &mut s.peers[0];
-        p.take(None, None, 5 * S);
+        p.take(None, None, None, 5 * S);
         assert!(p.age.get().is_nan() && p.offset.get().is_nan());
-        p.take(Some(5 * S), Some(-2_500_000), 6 * S);
+        p.take(Some(5 * S), Some(-2_500_000), Some(true), 6 * S);
+        assert_eq!(p.within.get(), 1.0);
+        p.take(Some(5 * S), Some(-2_500_000), Some(false), 6 * S);
+        assert_eq!(p.within.get(), 0.0);
         assert_eq!((p.age.get(), p.offset.get()), (1.0, -0.0025));
-        p.take(None, None, 9 * S);
+        p.take(None, None, None, 9 * S);
+        assert!(p.within.get().is_nan());
         assert_eq!(p.age.get(), 4.0);
         assert!(p.offset.get().is_nan());
     }

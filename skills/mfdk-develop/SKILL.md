@@ -12,7 +12,7 @@ Porting an existing function: read `references/port.md` first.
 | what | where |
 |---|---|
 | the computation | `compute/`: deterministic, its dependencies the allowlist, `compute/clippy.toml` what it may not call |
-| the declaration: outputs, domains, profile | `describe` in `src/lib.rs` |
+| the declaration: inputs, outputs, domains, profile | `describe` in `src/lib.rs` |
 | parameters | the `#[derive(mfdk::Parameters)]` struct |
 | commands | the `#[derive(mfdk::Commands)]` enum; `reduce` applies them to the state |
 | state | the `#[derive(mfdk::State)]` struct |
@@ -21,6 +21,23 @@ Porting an existing function: read `references/port.md` first.
 
 The declaration attributes are in the MFDK's
 `docs/reference/declarations.md`.
+
+## An input
+
+```rust
+pub const SRC: In<Data> = In::new("src");
+// in describe
+d.input(SRC).formats(["video/smpte291"]).fill(Fill::None);
+// in process
+let (ins, mut outs) = t.split();
+match ins.get(SRC) {
+    Read::Ready(grain) | Read::Filled(grain) => { /* the grain's bytes */ }
+    Read::Missing => { /* the read failed */ }
+}
+```
+
+Feed it in `tests/no_alloc.rs` and in the golden scenario:
+[Add an input](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/first-function.md#add-an-input).
 
 ## Versions
 
@@ -42,11 +59,14 @@ Declare a parameter `roll` only if its value never reaches an output.
 ## The loop
 
 ```
+cargo fmt --check
 cargo test --locked
 mfdk check
 ```
 
-`mfdk check` and `mfdk bless` run in the builder image the CI names.
+`mfdk check` and `mfdk bless` run in the builder image the CI names or,
+while none is published, in a local one by
+[this `docker run`](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#in-the-builder-image).
 The other arch's tests and goldens skip with reason `ci` on a host;
 its CI cell runs them natively. A `ci` skip is no pass.
 
@@ -62,16 +82,20 @@ MFDK_BLESS=1 cargo test --locked
 Then
 
 ```
-mfdk bless
+mfdk bless --arch host
 ```
 
-writes every golden row the merge base does not hold, for both arches, the other one under emulation. A row the
+writes every golden row of this machine's arch that the merge base does
+not hold; the other arch's rows come from CI, as below. In a builder with
+both arches, `mfdk bless` writes both, the other one under emulation. A row the
 merge base holds that now differs is never re-blessed: fix the code or
 bump the version. Never edit or delete a row by hand.
 
 - A row CI computes natively for the other arch that differs from the
   emulated one: with the user's OK, download the CI run's rows on the
-  host, then bless from them:
+  host, then bless from them. `<dir>` lies outside the workspace or under
+  the Cargo target directory, such as `target/ci`: elsewhere it changes the
+  source digest and the import is refused.
 
   ```
   gh run download <run> -p 'golden-rows-*' -D <dir>
@@ -81,10 +105,31 @@ bump the version. Never edit or delete a row by hand.
 - A row whose scenario or triple the build no longer computes:
 
   ```
-  mfdk bless --prune
+  mfdk bless --arch host --prune
   ```
 
 Commit the descriptor, the lock and the rows with the change.
+
+## Image and chart
+
+With the builder and runtime images of step 5 of the
+[install guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/install.md#5-start-a-function),
+in the function's repository, `<name>` its name:
+
+```
+docker build -t <name>:local --build-arg BUILDER=mfdk-builder:host \
+  --build-arg RUNTIME=mfdk-runtime:host .
+docker run --rm <name>:local --mfdk-selfcheck
+docker run --rm -v "$PWD:/w" -w /w -u "$(id -u):$(id -g)" -e HOME=/tmp \
+  mfdk-builder:host mfdk-render --descriptor mfdk.descriptor.json \
+  --image <name>:local --version 0.1.0 --out target/chart \
+  --library /opt/mfdk/share/mfdk-chart
+```
+
+The self-check prints nothing and exits 0. The chart in `target/chart`
+takes its values as
+[Rendering a chart](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/chart.md#rendering-a-chart)
+shows.
 
 ## Never
 

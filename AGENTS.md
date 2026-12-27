@@ -2,6 +2,8 @@
 
 Rules for everyone who changes this repository, people and agents alike.
 `CLAUDE.md` imports this file, so every harness reads the same rules.
+To write a function with the MFDK instead, start with
+[mfdk-new](skills/mfdk-new/SKILL.md).
 
 ## This repository is public
 

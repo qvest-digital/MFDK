@@ -137,7 +137,9 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **Two engines, or less than a majority that agrees.** There is no third
   opinion: where two differ, the engine named first stays on air, also if it is
   the wrong one. Both write until the first unit that differs is compared,
-  about 0.1 s where every unit is hashed whole. In the simulation it takes up
+  about 0.1 s where every unit is hashed whole. A majority does not prevent
+  these first 0.1 s: a clean tick goes out before anything is compared. It
+  decides who stays. In the simulation it takes up
   to 2.4 s where the engine named first is lost or itself withdrawn, until the
   naming that follows, or where a third engine hangs, whose unit the comparison
   waits for. An engine that returns with other content writes it until its
@@ -210,12 +212,16 @@ A set withholds a tick rather than write it differently. These cases remain.
   every log entry the leaving one holds, no leader can be elected and no command
   commits. The output goes on where the two compute alike, and is dark while one
   of them holds an entry undecided. It ends once the lost engine is back on its
-  store. The leaving one stays up to 66 s after its stop signal, 186 s where it
-  waits at [the gate](departures.md#the-gate). After that nothing is written
-  until the lost engine is back; without its store the set
-  [restarts empty](replication.md#restart-empty), without the commands.
+  store. If the third one has every entry, it is elected and commands go on. The
+  leaving one stays up to 66 s after its stop signal, 186 s where it waits at
+  [the gate](departures.md#the-gate). After that nothing is written in either
+  case until the lost engine is back with its store; without it the set
+  [restarts empty](replication.md#restart-empty), without the commands. Do not
+  replace its pod to end this.
 - **One engine down and the clocks of the rest apart.** No majority of clocks
   agrees, and nothing is written until they do or the engine is back.
+  `MfdkClockSpareLost` fires [before that](verification.md#two-voters-apart),
+  while every engine still runs.
 - **A tick no engine wrote.** A reader of an output merged in order can also
   miss the next grain.
 

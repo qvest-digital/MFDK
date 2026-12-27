@@ -52,7 +52,8 @@ jobs:
       # A release build makes every run of these tests.
       - name: Rolls
         if: ${{ !cancelled() }}
-        run: cargo test --release --locked -p mfdk-sim --test sim rolls::
+        run: |
+          cargo test --release --locked -p mfdk-sim --test sim rolls::
 
       # The test prints each failing seed with what it hit, and a line with
       # every seed whose engines all diverged or went dark.

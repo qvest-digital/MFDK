@@ -217,7 +217,10 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ("imagePullSecrets", "The engine pods' image pull secrets."),
     ("nodeSelector", "The engine pods' node selector."),
     ("tolerations", "The engine pods' tolerations."),
-    ("affinity", "The engine pods' affinity."),
+    (
+        "affinity",
+        "The affinity of the engine pods and of the witness pod.",
+    ),
     (
         "runtimeClassName",
         "The engines' RuntimeClass; never the witness's.",
@@ -538,10 +541,10 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     let mut io_item = closed(object(json!({
         "direction": {"enum": ["Input", "Output"]},
         "port": {"type": "string"},
-        "type": {"enum": ["MxlFlow", "Stream"]},
+        "type": {"const": "MxlFlow"},
         "id": {"type": "string"},
     })));
-    io_item["required"] = json!(["direction", "type", "id"]);
+    io_item["required"] = json!(["direction", "port", "type", "id"]);
     io_item["properties"]["domain"] = json!({"type": "string"});
     io_item["properties"]["mediaType"] = json!({"type": "string"});
     mfdk.insert("io".into(), json!([]));
@@ -799,7 +802,7 @@ fn describe_properties(
     let parked = "0 parks the instance, 1 runs it";
     let text = if modes == [Mode::Lockstep] {
         format!(
-            "0 parks the instance; 1, or the count mfdk.component.replicas ({})\nholds, runs that many engines.",
+            "0 parks the instance; 1, or the count mfdk.component.replicas ({})\nholds, runs it with every engine.",
             counted(counts)
         )
     } else {
@@ -814,7 +817,7 @@ fn describe_properties(
     describe(
         schema,
         "mfdk.io",
-        "Binds the declared ports to flows: per port its direction, Input or\nOutput, its name as port, its type, MxlFlow or Stream, and the flow id,\nwith an optional domain and mediaType.",
+        "Binds the declared ports to flows: per port its direction, Input or\nOutput, its name as port, MxlFlow as type, and the flow id. An optional\ndomain is checked against mxl.domainName on the outputs of a set; an\noptional mediaType is not read.",
     );
 }
 

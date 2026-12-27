@@ -215,7 +215,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
                 }
             };
             if let Err(e) = applied {
-                self.store.stop(&e);
+                self.store.stop(e.exit_code(), &e);
                 let subject = ErrorSubject::Apply(entry.log_id);
                 return Err(
                     StorageIOError::new(subject, ErrorVerb::Write, AnyError::new(&e)).into(),
@@ -281,7 +281,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
         let data = match decoded {
             Ok(data) => data,
             Err(e) => {
-                self.store.refuse();
+                self.store.stop(78, &e);
                 return Err(snapshot_error(ErrorVerb::Read, e));
             }
         };
@@ -666,7 +666,7 @@ mod tests {
 
         let undecodable = Box::new(SnapshotBytes::Whole(Cursor::new(b"short".to_vec())));
         assert!(sm.install_snapshot(&meta(9), undecodable).await.is_err());
-        assert!(store.is_refused());
+        assert_eq!(store.exit_code(), Some(78));
         assert_eq!(files(dir.path()), before);
         assert_eq!(sm.applied_state().await.unwrap().0, Some(at(3)));
         assert_eq!(sm.state.0, 3);
@@ -699,7 +699,9 @@ mod tests {
             let refusal = sm.apply([entry(1, &enable), entry(2, refused)]).await;
             let e = refusal.unwrap_err().to_string();
             assert!(e.contains(cause), "{e}");
-            assert_eq!(store.exit_code(), Some(78));
+            let stopped = store.take_stopped().unwrap_err();
+            assert_eq!(stopped.exit_code(), 78);
+            assert!(stopped.to_string().contains(cause), "{stopped}");
             assert_eq!(sm.applied_state().await.unwrap().0, Some(at(1)));
         }
     }
@@ -740,7 +742,9 @@ mod tests {
             let refusal = sm.install_snapshot(&meta(9), bytes).await;
             let e = refusal.unwrap_err().to_string();
             assert!(e.contains(cause), "{e}");
-            assert!(store.is_refused());
+            let stopped = store.take_stopped().unwrap_err();
+            assert_eq!(stopped.exit_code(), 78);
+            assert!(stopped.to_string().contains(cause), "{stopped}");
             assert_eq!(files(dir.path()), before);
         }
     }

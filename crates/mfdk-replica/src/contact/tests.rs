@@ -1737,6 +1737,34 @@ fn a_clock_within_g_of_a_majority_is_verified() {
     assert!((0..3).all(|i| !cs[i].clock_verified(at(i))));
 }
 
+// Two voters 8 ms apart do not verify each other at g of 6 ms, though each
+// is verified by the others halfway between. In a set of three both turn
+// unverified once the third is gone; of five, any one can go.
+#[test]
+fn a_pair_apart_costs_three_voters_their_spare_and_not_five() {
+    for (offsets, spare) in [(&[0, 8, 4][..], false), (&[0, 8, 4, 4, 4], true)] {
+        let offsets: std::vec::Vec<i64> = offsets.iter().map(|o| o * MS as i64).collect();
+        let mut cs = mesh(offsets.len() as u64);
+        let end = START + 10 * PERIOD;
+        skewed(&mut cs, &offsets, START, end, 100_000);
+        let at = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+        assert!((0..offsets.len()).all(|i| cs[i].clock_verified(at(i, end))));
+        assert_eq!(cs[0].clock_within(2, end), Some(false));
+        assert_eq!(cs[1].clock_within(1, at(1, end)), Some(false));
+        assert_eq!(cs[0].clock_within(3, end), Some(true));
+        // The page the roll gate reads says the same.
+        let page = crate::series::voters(&cs[0], 1, &[1, 2, 3], end);
+        let within: std::vec::Vec<_> = page.iter().map(|v| &v["clockWithin"]).collect();
+        assert_eq!(within, [true, false, true]);
+        let later = end + 100 * PERIOD;
+        let left = &offsets[..offsets.len() - 1];
+        skewed(&mut cs[..left.len()], left, end, later, 100_000);
+        assert_eq!(cs[0].clock_within(offsets.len() as u64, later), None);
+        let verified = [0, 1].map(|i| cs[i].clock_verified(at(i, later)));
+        assert_eq!(verified, [spare; 2], "{offsets:?}");
+    }
+}
+
 // Within g by its estimate, but not once the exchange's one-way delay
 // is added: 5.5 ms plus 0.6 ms is past 6 ms.
 #[test]
@@ -1745,6 +1773,7 @@ fn the_one_way_delay_counts_against_the_guard() {
     let offsets = [0, 5_500_000];
     skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 600_000);
     assert!(!cs[0].clock_verified(START + 10 * PERIOD));
+    assert_eq!(cs[0].clock_within(2, START + 10 * PERIOD), Some(false));
     let mut cs = mesh(2);
     skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 400_000);
     assert!(cs[0].clock_verified(START + 10 * PERIOD));

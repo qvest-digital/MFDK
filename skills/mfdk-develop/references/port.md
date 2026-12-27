@@ -4,7 +4,7 @@
    the builder image:
 
    ```
-   mfdk new <name>
+   mfdk new <name> --arch host
    ```
 
 2. Move the scaffold's files, the ones `git ls-files` lists in it, into
@@ -25,6 +25,6 @@
 
    ```
    MFDK_BLESS=1 cargo test --locked
-   mfdk bless
+   mfdk bless --arch host
    mfdk check
    ```

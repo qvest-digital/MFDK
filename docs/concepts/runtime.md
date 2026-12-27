@@ -91,6 +91,8 @@ defaults are where the chart and the image put them:
 
 ### Exit codes
 
+The engine's; the witness has [its own](witness.md#the-binary).
+
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
@@ -160,8 +162,11 @@ after a restart. Replace `POD` with the pod name.
 | symptom | check |
 |---|---|
 | exit 75 | Domain access, device availability or the `rejoin` termination message above |
+| exit 1, 70 or 73 | The [exit codes](#exit-codes) above; the termination message names the cause |
 | exit 78 | [Start checks](#start-checks) and the input history requirements above for `history_short` |
-| rollout stuck | [Roll gate](departures.md#the-gate) and the voters still up |
+| `unable to retrieve container logs` | The container is gone; its termination message in `kubectl describe pod POD` names the cause |
+| no `exit.failed` in the previous log | The process was killed or crashed: `OOMKilled` as its last state is the [memory limit](../reference/chart.md#pods), the event `Killing` names the probe, liveness or startup, that ended it |
+| rollout stuck | [After a refused or stuck upgrade](../reference/chart.md#after-a-refused-or-stuck-upgrade) and the voters still up |
 
 Before rolling back or deleting a pod, read the
 [fault record restrictions](faults.md#the-fault-record),
@@ -722,7 +727,9 @@ A secret the function declares with `Describe::secret` is read from
 files, key `k` of secret `s` from `MFDK_SECRETS/s/k`, which the start
 refuses unset when the function declares one. The runtime reads every
 key at the start, before the function's code runs, and every 10 s
-after. A secret one of whose keys cannot be read keeps the values it
+after. A mounted Secret changes there once the kubelet
+[refreshed it](https://kubernetes.io/docs/concepts/configuration/secret/#mounted-secrets-are-updated-automatically).
+A secret one of whose keys cannot be read keeps the values it
 holds, and the failure counts in `mfdk_secret_reload_failures_total`.
 
 `mfdk::secret(name, key)` and `mfdk_secret` give a key as last read;

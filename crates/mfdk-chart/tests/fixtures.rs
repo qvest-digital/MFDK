@@ -372,6 +372,17 @@ fn the_schema_is_closed_and_pins_the_descriptor() {
         refused("/mfdk/descriptorDigest", json!("sha256:00"));
         refused("/mfdk/chartContract", json!("0.0.1"));
         refused("/replicaCount", json!(2));
+        // The runtime refuses an entry of another type or without a port.
+        let entry = json!({"direction": "Input", "port": "in", "type": "MxlFlow", "id": "f"});
+        let mut configured = values.clone();
+        configured["mfdk"]["io"] = json!([entry]);
+        assert!(v.is_valid(&configured), "{name}: a flow refused");
+        let mut stream = entry.clone();
+        stream["type"] = json!("Stream");
+        refused("/mfdk/io", json!([stream]));
+        let mut unnamed = entry;
+        unnamed.as_object_mut().unwrap().remove("port");
+        refused("/mfdk/io", json!([unnamed]));
         let mut config = values["config"].clone();
         config["unknown"] = json!(1);
         refused("/config", config);

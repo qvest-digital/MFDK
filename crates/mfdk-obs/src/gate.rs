@@ -106,9 +106,9 @@ pub struct Page {
     pub measuring: bool,
     /// Its own id.
     pub id: String,
-    /// Each voter of its configuration, and whether it hears that one
-    /// directly.
-    pub voters: Vec<(String, bool)>,
+    /// Each voter of its configuration, whether it hears that one directly,
+    /// and whether it verifies that one's clock.
+    pub voters: Vec<(String, bool, bool)>,
 }
 
 impl Page {
@@ -132,7 +132,7 @@ impl Page {
             if flag(voter, "self")? {
                 id = Some(vid.clone());
             }
-            voters.push((vid, flag(voter, "direct")?));
+            voters.push((vid, flag(voter, "direct")?, flag(voter, "clockWithin")?));
         }
         let (ready, measuring) = (flag(v, "ready")?, witness && flag(v, "measuring")?);
         Ok(id.map(|id| Page {
@@ -144,7 +144,11 @@ impl Page {
     }
 
     fn hears(&self, id: &str) -> bool {
-        self.voters.iter().any(|(v, direct)| v == id && *direct)
+        self.voters.iter().any(|(v, direct, _)| v == id && *direct)
+    }
+
+    fn verifies(&self, id: &str) -> bool {
+        self.voters.iter().any(|(v, _, within)| v == id && *within)
     }
 }
 
@@ -187,6 +191,9 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
             for (y, py) in &others[i + 1..] {
                 if !(px.hears(&py.id) && py.hears(&px.id)) {
                     return Err(format!("{x} and {y} do not hear each other directly"));
+                }
+                if !(px.verifies(&py.id) && py.verifies(&px.id)) {
+                    return Err(format!("{x} and {y} do not verify each other's clocks"));
                 }
             }
         }
@@ -434,7 +441,7 @@ mod tests {
     fn page(id: char, config: &str, hears: &str) -> Option<Page> {
         let voters = config
             .chars()
-            .map(|v| (v.to_string(), v == id || hears.contains(v)));
+            .map(|v| (v.to_string(), v == id || hears.contains(v), true));
         Some(Page {
             ready: true,
             measuring: false,
@@ -608,7 +615,7 @@ mod tests {
         let page = |id: &str, config: &[&str], witness: bool| {
             let voters: Vec<Value> = config
                 .iter()
-                .map(|v| json!({"id": v, "self": *v == id, "direct": true}))
+                .map(|v| json!({"id": v, "self": *v == id, "direct": true, "clockWithin": true}))
                 .collect();
             let page = json!({"ready": true, "measuring": false, "voters": voters});
             Page::read(&page, witness).unwrap()
@@ -673,7 +680,7 @@ mod tests {
     // A page without a field the gate reads fails the gate.
     #[test]
     fn a_page_without_a_field_fails() {
-        let v = json!({"ready": true, "voters": [{"id": "1", "self": true, "direct": true}]});
+        let v = json!({"ready": true, "voters": [{"id": "1", "self": true, "direct": true, "clockWithin": true}]});
         assert!(Page::read(&v, false).unwrap().is_some());
         assert!(Page::read(&v, true).is_err(), "a witness's measuring");
         // A learner, an engine not yet added, or one in restart_wait:
@@ -732,7 +739,9 @@ mod tests {
             let routes: Arc<Routes> = Arc::new(move |path| {
                 let voters: Vec<Value> = ["A", "B", "C"]
                     .iter()
-                    .map(|v| json!({"id": v, "self": *v == id, "direct": true}))
+                    .map(
+                        |v| json!({"id": v, "self": *v == id, "direct": true, "clockWithin": true}),
+                    )
                     .collect();
                 let page = json!({"ready": true, "voters": voters});
                 (path == "/replicas").then(|| Response::json(200, &page))
@@ -835,7 +844,7 @@ mod tests {
                 let direct = healed.load(Ordering::Relaxed);
                 let voters: Vec<Value> = ["A", "B", "C"]
                     .iter()
-                    .map(|v| json!({"id": v, "self": *v == id, "direct": *v == id || direct}))
+                    .map(|v| json!({"id": v, "self": *v == id, "direct": *v == id || direct, "clockWithin": true}))
                     .collect();
                 let page = json!({"ready": true, "voters": voters});
                 (path == "/replicas").then(|| Response::json(200, &page))
@@ -873,5 +882,41 @@ mod tests {
             let err = wait(&args([&a, &b, third]), OWN, ms(20), ms(100)).unwrap_err();
             assert!(err.contains("no majority"), "{third}: {err}");
         }
+    }
+
+    // Voters that stay and lie more than the guard apart each lose their
+    // majority as the one between them goes, so taking that one is refused,
+    // of three voters and as strictly of five, where either side sees it.
+    // One of the pair itself may go.
+    #[test]
+    fn staying_voters_that_do_not_verify_each_other_refuse_the_roll() {
+        for config in ["ABC", "ABCDE"] {
+            let n = config.len();
+            let addrs: Vec<_> = config.chars().map(|v| format!("{v}:1")).collect();
+            let args = Args::parse(&[
+                "--rolling=engines".into(),
+                format!("--engines={}", addrs.join(",")),
+                format!("--voters={n}"),
+            ])
+            .unwrap();
+            let mut pages: Vec<_> = config.chars().map(|v| page(v, config, config)).collect();
+            assert_eq!(decide(&args, &pages, None), Ok(()));
+            pages[0].as_mut().unwrap().voters[2].2 = false;
+            let refused = decide(&args, &pages, None).unwrap_err();
+            assert_eq!(refused, "A:1 and C:1 do not verify each other's clocks");
+        }
+        let args = Args::parse(&[
+            "--rolling=witness",
+            "--engines=A:1,B:1",
+            "--witness=W:1",
+            "--voters=3",
+        ])
+        .unwrap();
+        let mut engines = [page('A', "ABW", "ABW"), page('B', "ABW", "ABW")];
+        let witness = page('W', "ABW", "ABW");
+        engines[0].as_mut().unwrap().voters[2].2 = false;
+        assert_eq!(decide(&args, &engines, witness.as_ref()), Ok(()));
+        engines[0].as_mut().unwrap().voters[1].2 = false;
+        assert!(decide(&args, &engines, witness.as_ref()).is_err());
     }
 }

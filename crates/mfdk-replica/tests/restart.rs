@@ -605,20 +605,36 @@ async fn a_swap_left_in_a_joint_configuration_is_completed() {
     set.stop(lost, true).await;
     let (id, member) = set.slots[lost].member(&set.slots[lost].store());
     let raft = set.voter(leader).raft.clone();
-    // A leader that lost its lead on a slow host takes it back.
-    within("the leader adds the fresh incarnation", async {
-        while raft.add_learner(id, member.clone(), false).await.is_err() {
-            tokio::time::sleep(Duration::from_nanos(PERIOD)).await;
-        }
-    })
-    .await;
     let to: std::collections::BTreeSet<_> = [id, set.voter(leader).id, set.voter(2).id].into();
-    {
-        // Polled once, the change sends its first step; dropped, it never
-        // sends the second.
-        let change = std::pin::pin!(raft.change_membership(to, false));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(change.poll(&mut cx).is_pending());
+    loop {
+        // A leader that lost its lead on a slow host takes it back.
+        within("the leader adds the fresh incarnation", async {
+            while raft.add_learner(id, member.clone(), false).await.is_err() {
+                tokio::time::sleep(Duration::from_nanos(PERIOD)).await;
+            }
+        })
+        .await;
+        // Alone, the leader commits nothing: the change writes its first
+        // step, and dropped before that commits it never sends the second.
+        set.stop(2, false).await;
+        let wait = raft.wait(None);
+        let joint = wait.metrics(
+            |m| m.membership_config.membership().get_joint_config().len() == 2,
+            "the first step is written",
+        );
+        let begun = within("the change begins", async {
+            tokio::select! {
+                ended = raft.change_membership(to.clone(), false) => Err(ended),
+                joint = joint => Ok(joint.unwrap()),
+            }
+        })
+        .await;
+        let witness = set.start(2).await;
+        set.voters[2] = Some(witness);
+        match begun {
+            Ok(_) => break,
+            Err(ended) => eprintln!("the change ended, it begins again: {ended:?}"),
+        }
     }
     let voter = set.start(lost).await;
     set.voters[lost] = Some(voter);

@@ -198,7 +198,8 @@ Routed again, the input counts as
 live at A whatever was seen of the flow before. A process that starts
 later starts on the flows then active.
 
-Until the tick the opener looks at the new flow every 100 ms, so one
+Until the tick the opener looks at the new flow every 100 ms, and asks
+for an absent one [by name](scheduler.md#the-tick-loop), so one
 created again meanwhile is opened anew and read as it is then. A flow
 created again while an input reads it is read again after the stall time,
 2 s or 50 ticks if that is longer, and once every input that read it let

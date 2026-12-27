@@ -348,7 +348,8 @@ impl<'l> Domain<'l> {
     /// The inode of flow `id`'s data file, 0 when there is none: a flow
     /// deleted and created again has another. Each name is taken from a
     /// directory listing, never looked up, so an absent flow costs no lookup
-    /// a mount may hold until the name appears.
+    /// a mount may hold until the name appears. A mount that brings a flow
+    /// only once it is looked up is asked by [`Asker`](crate::ask::Asker).
     pub fn data_inode(&self, id: &str) -> u64 {
         use std::os::unix::fs::DirEntryExt;
         let listed = |dir: &Path, name: &OsStr| {

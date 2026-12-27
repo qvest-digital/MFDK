@@ -239,7 +239,11 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
         loop {
             peers.sample(&voters[0].exchange);
             let text = registry.render();
-            let names = ["peer_contact_age_seconds", "clock_offset_seconds"];
+            let names = [
+                "peer_contact_age_seconds",
+                "clock_offset_seconds",
+                "clock_peer_verified",
+            ];
             let missing = |slot| (names.iter()).any(|name| value(&text, name, slot).is_nan());
             if !["2", "3"].into_iter().any(missing) {
                 return text;
@@ -256,9 +260,12 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
         // One host, one clock: the offset is the exchange's own error.
         let offset = value(&text, "clock_offset_seconds", slot);
         assert!(offset.abs() < 0.1, "{slot}: {offset}");
+        let verified = value(&text, "clock_peer_verified", slot);
+        assert!([0.0, 1.0].contains(&verified), "{slot}: {verified}");
     }
     assert!(value(&text, "peer_contact_age_seconds", "9").is_nan());
     assert!(value(&text, "clock_offset_seconds", "9").is_nan());
+    assert!(value(&text, "clock_peer_verified", "9").is_nan());
     for v in voters {
         drop(v.exchange);
         v.raft.shutdown().await.unwrap();

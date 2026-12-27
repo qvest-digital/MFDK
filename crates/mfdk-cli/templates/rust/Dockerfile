@@ -22,5 +22,5 @@ RUN case $TARGETARCH in \
 
 FROM ${RUNTIME}
 COPY --from=build /out/ /
-COPY mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
+COPY --chmod=0644 mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/{{name}}"]

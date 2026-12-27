@@ -1,6 +1,7 @@
 //! MXL I/O by index: the readers and writers of a function's flows, member
 //! flow ids, and the event envelope.
 //!
+//! - [`ask`]: lookups by name of the flows a mount brings only then.
 //! - [`domain`]: the libmxl instance on the domain, stale-flow collection,
 //!   and creation or take-over of the process's own flows.
 //! - [`read`]: readers that poll the head and read by index, and how
@@ -17,6 +18,7 @@
 //! libmxl is loaded at run time through `mxl-sys`; `docs/concepts/mxl-io.md`
 //! describes the policy.
 
+pub mod ask;
 pub mod domain;
 pub mod flow;
 pub mod member;

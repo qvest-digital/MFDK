@@ -1,5 +1,5 @@
 # Generated from mfdk.descriptor.json; do not edit.
-# The engine pods' affinity.
+# The affinity of the engine pods and of the witness pod.
 affinity: {}
 # Who may use the command API.
 auth:
@@ -49,8 +49,9 @@ mfdk:
   function: "single"
   hardRtDomains: 0
   # Binds the declared ports to flows: per port its direction, Input or
-  # Output, its name as port, its type, MxlFlow or Stream, and the flow id,
-  # with an optional domain and mediaType.
+  # Output, its name as port, MxlFlow as type, and the flow id. An optional
+  # domain is checked against mxl.domainName on the outputs of a set; an
+  # optional mediaType is not read.
   io: []
   memory:
     heapMiB: 10

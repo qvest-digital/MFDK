@@ -64,6 +64,7 @@ use mfdk_describe::family::Families;
 use mfdk_describe::tick::{
     InputState, Inputs, Outcome, Outputs, Read, Records, Samples, SamplesMut, Source,
 };
+use mfdk_mxl::ask::Asker;
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{
     Essence, FlowDef, Format, Mismatch, black, black_planes, check_frame, digest, lateness,
@@ -2185,6 +2186,7 @@ pub struct OpenerEnd<'d, 'l> {
     pub(crate) spent: Consumer<Spent<'d, 'l>>,
     pub(crate) refused: Producer<(usize, Absent)>,
     pub(crate) unlocked: Arc<AtomicU64>,
+    pub(crate) asker: Asker,
 }
 
 impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
@@ -2288,6 +2290,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             spent: spent_rx,
             refused,
             unlocked: unlocked.clone(),
+            asker: Asker::default(),
         };
         let lane = Lane {
             stall_ns: tick_ns.saturating_mul(50).max(2_000_000_000),

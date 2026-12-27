@@ -500,7 +500,8 @@ jobs:
       # A fresh `mfdk new` scaffold on this checkout: its workflow through
       # actionlint, the commands that workflow runs, unedited, and its
       # hard-rt binary run as a singleton, with the capabilities this
-      # container's root holds.
+      # container's root holds. actionlint reads this repository's own
+      # workflows first: GitHub does not start one that does not parse.
       - name: Scaffold
         run: |
           set -eu
@@ -512,6 +513,7 @@ jobs:
             "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_$arch.tar.gz"
           echo "$sha  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= .github/workflows/*.yml
           ACTIONLINT="$RUNNER_TEMP/actionlint" \
             cargo test --locked -p mfdk-cli --test new -- --include-ignored \
               --skip a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process

@@ -87,7 +87,7 @@ with `NMOS is on and MFDK_NMOS_SEED is empty`.
 
 ```sh
 helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml
-kubectl wait --for=condition=Ready pod/timecode-tcgen-0 --timeout=180s
+kubectl wait --for=create --for=condition=Ready pod/timecode-tcgen-0 --timeout=180s
 ```
 
 Helm prints `STATUS: deployed`, and kubectl `pod/timecode-tcgen-0
@@ -138,7 +138,8 @@ This checks the process and tick rate. To read a flow from another
 pod, [share a domain](../reference/chart.md#share-a-flow-between-two-functions).
 
 The singleton and each replica serve the command API on port 8080.
-With `auth.mode` unset as here, otherwise valid REST requests get 401.
+With `auth.mode` unset as here, otherwise valid REST requests get 401;
+[Optional authenticated jam](customize.md#optional-authenticated-jam) sends one with a token.
 See [Identity and roles](../reference/http-api.md#identity-and-roles)
 for exceptions.
 

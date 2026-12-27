@@ -21,6 +21,22 @@ flowchart LR
   skipped --> rt
 ```
 
+## In the builder image
+
+The builder image holds `mfdk`, libmxl and the toolchains the steps need.
+No release has published one yet, so this uses the image that step 5 of
+[Install](../guides/install.md#5-start-a-function) builds. Run it in the
+function's checkout; other `mfdk` commands take the place of
+`mfdk check --format json`.
+
+```sh
+docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" mfdk-builder:host sh -euc '
+  git config --global --add safe.directory /w
+  s=0 && "$@" || s=$?
+  chown -R "$OWNER" /w
+  exit $s' sh mfdk check --format json
+```
+
 ## Steps
 
 | step | what it runs | ids |
@@ -132,7 +148,8 @@ mismatch and [applicable replacement and configuration cases](kind.md#cases).
 It saves evidence under `target/mfdk/check/kind` before teardown.
 Each case contributes its status, observations and evidence paths to
 the check report. The [function run](kind.md#releases-and-readiness)
-uses a shared node directory and soft RT. A missing or unexpected
+uses a shared node directory and soft RT, and gives each input a flow
+nobody writes. A missing or unexpected
 case or a failed local image removal gives exit 2. A removal error
 names the image and keeps the case results.
 The other triple gets a `ci` skip for MFDK-KND-001.

@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "affinity": {
-      "description": "The engine pods' affinity.",
+      "description": "The affinity of the engine pods and of the witness pod.",
       "type": "object"
     },
     "auth": {
@@ -193,7 +193,7 @@
           "const": 1
         },
         "io": {
-          "description": "Binds the declared ports to flows: per port its direction, Input or\nOutput, its name as port, its type, MxlFlow or Stream, and the flow id,\nwith an optional domain and mediaType.",
+          "description": "Binds the declared ports to flows: per port its direction, Input or\nOutput, its name as port, MxlFlow as type, and the flow id. An optional\ndomain is checked against mxl.domainName on the outputs of a set; an\noptional mediaType is not read.",
           "items": {
             "additionalProperties": false,
             "properties": {
@@ -216,14 +216,12 @@
                 "type": "string"
               },
               "type": {
-                "enum": [
-                  "MxlFlow",
-                  "Stream"
-                ]
+                "const": "MxlFlow"
               }
             },
             "required": [
               "direction",
+              "port",
               "type",
               "id"
             ],
@@ -531,7 +529,7 @@
     },
     "redundancy": false,
     "replicaCount": {
-      "description": "0 parks the instance; 1, or the count mfdk.component.replicas (3, 5)\nholds, runs that many engines.",
+      "description": "0 parks the instance; 1, or the count mfdk.component.replicas (3, 5)\nholds, runs it with every engine.",
       "enum": [
         0,
         1,

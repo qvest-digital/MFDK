@@ -1896,12 +1896,13 @@ impl Contact {
         &self.config.sets
     }
 
-    /// Whether `peer`'s clock lies within g of this voter's: the estimate
+    /// Whether `voter`'s clock lies within g of this voter's: the estimate
     /// plus its one-way delay within g, so that two voters within g of a
     /// third are within 2g of each other whatever the estimate's error.
-    fn within_guard(&self, peer: &Peer, now: u64) -> bool {
-        self.clock_bound(peer)
-            .is_some_and(|b| b <= self.timing(now).g)
+    /// `None` for a voter held silent or without an exchange.
+    pub fn clock_within(&self, voter: NodeId, now: u64) -> Option<bool> {
+        let peer = self.peer(voter).filter(|_| !self.silent(voter, now))?;
+        Some(self.clock_bound(peer)? <= self.timing(now).g)
     }
 
     /// The offset bound of `peer`'s clock: the lowest round trip
@@ -2078,10 +2079,7 @@ impl Contact {
     /// silent, by [`Contact::clock_offset`].
     /// A voter produces output only while it is.
     pub fn clock_verified(&self, now: u64) -> bool {
-        let within = |v: NodeId| {
-            v == self.me
-                || !self.silent(v, now) && self.peer(v).is_some_and(|p| self.within_guard(p, now))
-        };
+        let within = |v: NodeId| v == self.me || self.clock_within(v, now) == Some(true);
         !self.unsure
             && !self.config.sets.is_empty()
             && self

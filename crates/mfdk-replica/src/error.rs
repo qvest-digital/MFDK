@@ -40,8 +40,9 @@ pub enum Error {
     /// snapshot: no engine holds the state at that log start.
     LogStranded,
     /// openraft stopped on a write or apply the store refused, which
-    /// recorded the code to exit with ([`crate::store::Store::exit_code`]).
-    Stopped(u8),
+    /// recorded the code to exit with ([`crate::store::Store::exit_code`])
+    /// and why.
+    Stopped { code: u8, why: String },
     /// The restart rules stopped the replica on its emptied store, to
     /// start again and join fresh: a designed rejoin, named by its rule.
     Restarted(&'static str),
@@ -73,7 +74,7 @@ impl Error {
             Error::Admission(_) => 70,
             Error::StoreFull { .. } | Error::LogStranded => 70,
             Error::Restarted(_) => 75,
-            Error::Stopped(code) => *code,
+            Error::Stopped { code, .. } => *code,
             Error::Io(_) => 1,
         }
     }
@@ -91,7 +92,7 @@ impl fmt::Display for Error {
                 write!(f, "store_full: {needed} bytes needed, bound {bound}")
             }
             Error::LogStranded => write!(f, "log_stranded: no engine holds the log start"),
-            Error::Stopped(code) => write!(f, "the log stopped on a refused write, exit {code}"),
+            Error::Stopped { why, .. } => write!(f, "the log stopped on a refused write: {why}"),
             Error::Restarted(why) => write!(f, "rejoin: {why}"),
             Error::NoCommonWire { ours, theirs } => write!(
                 f,

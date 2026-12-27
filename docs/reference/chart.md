@@ -35,6 +35,9 @@ EOF
 helm template demo target/demo-chart -f target/demo-values.yaml
 ```
 
+A function with an input whose flow is absent takes 120 s to turn ready at
+its first start.
+
 Look for StatefulSet `demo-demo` with image `demo:local`. To run it,
 use kind and kubectl with an unused cluster name, here `mfdk-demo`.
 
@@ -82,14 +85,15 @@ descriptor's parameters.
 | `mfdk.chartContract` | the MFDK version | the library version the chart was generated for |
 | `mfdk.descriptorDigest` | the descriptor's sha256 | passed to the engine |
 | `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
-| `mfdk.io` | `[]` | the instance's ports and flows |
+| `mfdk.io` | `[]` | the instance's ports and flows, an entry per port: `direction` `Input` or `Output`, `port` its name, `type` `MxlFlow`, `id` the flow's; an optional `domain` is checked on a set's [merged outputs](#merged-outputs), an optional `mediaType` is not read |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
 | `config` | the parameters' defaults | the function's parameters |
 | `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; a lockstep-only profile also takes N, which runs the same |
 | `image` | `options.image` | the engine image |
-| `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity` | empty | engine placement |
+| `imagePullSecrets`, `nodeSelector`, `tolerations` | empty | the engines' pull secrets and [placement](#place-the-engines-and-the-witness) |
+| `affinity` | empty | the affinity of the engines and, at 2 + W, of the witness |
 | `runtimeClassName` | `""` | the engines' RuntimeClass; never the witness's |
 | `witness.nodeSelector`, `witness.tolerations` | empty | witness placement, only where 2 + W is offered |
 | `witness.identity.uid`, `witness.identity.gid` | `65532` | the witness's user and group |
@@ -172,6 +176,8 @@ flowchart TB
     route["HTTPRoute r"]
     np["NetworkPolicy r-c"]
     sm["ServiceMonitor r, and r-c-w at 2w"]
+    mon["PrometheusRule r-mfdk, ConfigMap r-mfdk-dashboard"]
+    auth["Secrets r-c-auth, r-c-session-key, r-c-api"]
   end
 ```
 
@@ -308,11 +314,11 @@ The engine's environment:
 | `MFDK_REVISION` | the pod's `controller-revision-hash` |
 | `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
-| `MFDK_MARKER` | the bootstrap marker ConfigMap |
+| `MFDK_MARKER` | the bootstrap marker ConfigMap, `<release>-<component>-bootstrap` |
 | `MFDK_CONFIG_MAP` | the release's config ConfigMap, whose UID the marker records and whose object owns it |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
 | `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port |
-| `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN` | from `auth` and `oidc`, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
+| `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN`, `MFDK_API_TOKEN_PREVIOUS` | from `auth` and `oidc`, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
 | `MFDK_PUBLIC_ORIGIN`, `MFDK_SESSION_KEYS` | with `oidc` and the route: `https://` and the route host, and the mounted session keys |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT` | the container's CPU in millicores |
@@ -341,6 +347,21 @@ at 2w; `get` and `delete` on the bootstrap marker, `get` on the
 release's config ConfigMap and `create` on ConfigMaps; at 2w
 `get` and `delete` on the three voters' pods. The
 witness's Role grants `get` on its own StatefulSet only.
+
+### Place the engines and the witness
+
+`nodeSelector` places the engines alone, `witness.nodeSelector` the
+witness. With two nodes labelled `media: engine` and a third `media: witness`:
+
+```yaml
+nodeSelector: {media: engine}
+witness:
+  nodeSelector: {media: witness}
+```
+
+`affinity` binds the witness too, and it never shares a node with an
+engine: an `affinity` that admits just the two engines' nodes leaves it
+Pending, and the set without its third vote.
 
 At n and 2w the engines require one node each by hostname anti-affinity
 and one architecture by `kubernetes.io/arch` affinity, and spread over
@@ -392,11 +413,15 @@ set's `spec.replicas` at n. The Job has `backoffLimit` 0,
 `activeDeadlineSeconds` 300 and the label
 `mfdk.qvest-digital.com/gate: <release>`;
 `helm.sh/hook-delete-policy: before-hook-creation` keeps a failed Job
-until the next attempt. It reads `/replicas` on each voter's ops port
+until the next attempt. The live StatefulSet owns the Job, so Kubernetes
+deletes it after `helm uninstall`. It reads `/replicas` on each voter's ops port
 through the peer Service and refuses while
 
 - two answering voters other than a rolling one do not hear each other
-  directly;
+  directly, or do not [verify each other's
+  clocks](../concepts/verification.md#two-voters-apart). One such pair
+  refuses the roll in a set of five or seven too, although that set would
+  survive it and `MfdkClockSpareLost` is quiet;
 - an engine is up, and the new version has no
   [wire version](../concepts/replication.md#hello) in common with the running
   one, so its pods could not join, or reads another
@@ -453,12 +478,17 @@ with a witness: where the new witness does not start, the output ends after
 about [11 minutes](../concepts/departures.md#the-gate), so roll back
 before that.
 
+To call off an upgrade that is still rolling, run
+`helm rollback NAME REVISION` too.
+
 Name the revision to go back to. `helm rollback NAME` without one takes the
 revision before the last, and an upgrade the gate refused is a revision too,
 `failed` in `helm history NAME`. Take the newest one before the stuck upgrade
 that is not `failed`. If an earlier upgrade was stuck as well, its revision
 does not say so: `helm history` calls it `Upgrade complete`. Go back past it
-too.
+too. Where that revision is older than a [revoked key](#revoke-a-key), do not
+roll back: run the upgrade to the old version given there, within the same
+11 minutes.
 
 1. Where the new witness does not start, for example because its image cannot
    be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then
@@ -468,9 +498,14 @@ too.
    names the wire version or the snapshot format, or the new engine exits 78
    for the config hash, a command or the stored state, or it finds no memory to
    copy, where the function keeps state and the compatibility key is new. If
-   pods were replaced, go back with `helm rollback NAME REVISION`, which keeps
+   pods were replaced, go back with `helm rollback NAME REVISION`, which warns
+   `resource exists on cluster but not in original release` for the peer CA's
+   Secret, as expected, and keeps
    the commands, with a new witness that does not start within the 11 minutes. Install the
-   version anew when the output may stop; the commands are then lost.
+   version anew when the output may stop; the commands are then lost:
+   `helm uninstall NAME`, then
+   `kubectl wait --for=delete --timeout=300s pod -l app.kubernetes.io/instance=NAME`,
+   then `helm install`.
 3. After a rollback of N engines, delete the pod of the failed version if it
    [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
    `kubectl delete pod`, never with `--force`. Kubernetes 1.37 replaces it by
@@ -501,10 +536,14 @@ While it fires during a production, do not upgrade:
    1 min more.
 
 A witness [too far away](../concepts/witness.md#how-far-away-it-may-be) is
-not ready, and the gate refuses every upgrade that rolls an engine, with
-`the witness is not ready` in the Job's termination message. If
+not ready, and the gate refuses every upgrade that rolls an engine. The Job's
+termination message is `the witness is not ready`, or, where the witness and
+an engine that stays do not hear each other or do not verify each other's
+clocks, `ENGINE and WITNESS do not hear each other directly` or `ENGINE and
+WITNESS do not verify each other's clocks` with their addresses. If
 `MfdkClockUnverified` fires with it, compare `mfdk_clock_offset_seconds`
-and `mfdk_peer_rtt_seconds` on the witness with the guard: a wrong clock
+and `mfdk_peer_rtt_seconds` on the witness with the guard,
+`mfdk_clock_guard_seconds`: a wrong clock
 gives a high offset alone, a delay in one direction an offset of half the
 round trip. Mend the clock or the network, or move the witness to a node
 closer to the engines. `mfdk.rollGate.skipOnce` does not help: the engine
@@ -514,8 +553,10 @@ left alone withholds.
 
 [Deploy](../guides/deploy.md) checks one process in a private domain.
 To use these values, supply an existing shared domain, a
-live video source and the MXL CSI driver. Supply images and
-[generated charts](#rendering-a-chart) for both functions.
+live video source and the MXL CSI driver. They are the values of the
+examples v210 and probe, for which MFDK builds no image: put the ports of
+two functions of your own in their place, each with its image and
+[chart](#rendering-a-chart).
 
 The MXL domain uses shared memory on one node. Both singletons need
 the source's node and domain. In both releases replace `media` with
@@ -608,14 +649,62 @@ A render fails, naming the cause, when
   with the route and without `oidc.clientSecret`;
 - `auth.mode` is `off` with the route.
 
-With `auth.mode` `oidc` and the route, the chart keeps a Secret
+`<set>` below is `<release>-<component>`, the `r-c` of the diagram, such as
+`timecode-tcgen`. With `auth.mode` `oidc` and the route, the chart keeps a Secret
 `<set>-session-key` whose key `k1` it generates once; a key added
-beside it is read by every engine within 10 s, and the greatest name
-seals, its digit runs compared as numbers so `k10` follows `k9`. With
+beside it is read by every engine within 10 s of the kubelet
+[refreshing the mounted Secret](https://kubernetes.io/docs/concepts/configuration/secret/#mounted-secrets-are-updated-automatically),
+and the greatest name seals, its digit runs compared as numbers so `k10`
+follows `k9`. With
 `token`, or `oidc` and `auth.token`, it keeps `<set>-api`,
 whose `token` it generates once and whose optional `previous` is taken
 beside it; the engines read both only when they start, so a changed
 token needs a restart of the pods. Neither is removed on uninstall.
+
+### Revoke a key
+
+To end the trust in a key at once, change it as below, then delete the
+engines' pods one at a time, each once the one before is ready again. A
+set keeps its commands in memory, so a majority deleted together
+[restarts empty](../concepts/replication.md#restart-empty); a singleton
+that is not persistent loses its commands with its pod. The set keeps its
+output while its pods go one at a time; a singleton's stops until its new
+pod runs. Until the last pod is replaced, the engines disagree: a client
+of the Service gets 401 from some of them, with the old key or the new.
+
+| key | change | an engine not restarted takes the old one |
+|---|---|---|
+| session key | in `<set>-session-key`, replace the value of `k1` by at least 32 bytes and remove every other key. A key only added revokes nothing, and with no key left the engines keep those they hold. Everybody signs in again | until 10 s after the kubelet refreshed the mounted Secret |
+| API token | in `<set>-api`, replace `token` and remove `previous` | until its restart |
+| the issuer's signing key | remove it at the issuer | for [10 min, or 1 h](http-api.md#bearer-tokens) while the issuer gives no usable key |
+
+This gives the API token a new value and removes `previous`. For the session
+key, name its Secret and write `k1` for `token`.
+
+```sh
+new=$(openssl rand -hex 32 | tr -d '\n' | openssl base64 -A)
+kubectl patch secret timecode-tcgen-api --type=json \
+  -p '[{"op":"replace","path":"/data","value":{"token":"'"$new"'"}}]'
+```
+
+Removing the issuer's key ends bearer tokens, not browser sessions: replace
+the session key too to end those.
+
+After a change of the session key or the API token, run `helm upgrade` with
+the version and values in use, so that a revision holds the new key. A
+revision from before holds the old one. `helm rollback` to it fails with a
+conflict on the Secret, and may have changed the other objects by then; with
+`--force-conflicts`, or with Helm 3, it brings the revoked key back. To go
+back past the change, upgrade to the old version instead, which keeps the
+Secret as it is in the cluster:
+
+```sh
+helm get values NAME --revision REVISION -o yaml > old.yaml
+helm upgrade NAME OLD_CHART -f old.yaml --set mfdk.rollGate.skipOnce=OLD_CHART_VERSION
+```
+
+`OLD_CHART` is the chart of that revision. `skipOnce` leaves out the
+[roll gate](#roll-gate), which a rollback does not have either.
 
 Install with Helm against the cluster. A render without one, as
 `helm template` makes, cannot read back the Secrets the chart generated:

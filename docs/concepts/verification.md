@@ -39,6 +39,46 @@ not verified is withheld, and the voter withdraws. The report carries
 the result, and E counts a peer's processed end only while the peer
 reports its clock verified and is not [judged out](#clock-verdicts).
 
+### Two voters apart
+
+Two voters more than g apart do not verify each other, and both can still
+be verified by the others:
+
+```text
+three voters, g = 6 ms
+
+  0 ---- 3 ms ---- 1 ---- 3.1 ms ---- 2     0 and 2: 6.1 ms apart
+  all three verified; without 1, neither 0 nor 2 has a majority:
+  nothing is written
+```
+
+So a set of three engines, or of two and a witness, has no spare then:
+the next voter that stops, also in a roll, can stop the output. Each voter
+exports `mfdk_clock_peer_verified` per peer, by the rule above, and
+`MfdkClockSpareLost` fires once at least n - 1 of the n voters have half
+of their peers or more outside. For three voters that is one such pair,
+for five it takes four voters with two peers outside each.
+
+`mfdk_clock_offset_seconds` alone does not tell: it leaves out the one-way
+delay, so a pair can be outside with an offset just below g.
+When the alert fires:
+
+1. Find the pairs: `mfdk_clock_peer_verified == 0`, by `pod` and `peer`.
+2. Measure the clock of each voter's node against one and the same time
+   server. The offset a node's own time daemon reports does not show the
+   error: it is measured against the servers that daemon follows.
+3. Mend the clock of the node that is off. Where every clock is right, the
+   network delays one direction more than the other: compare
+   `mfdk_peer_rtt_seconds`.
+4. Until the alert clears, do not stop a voter that both of a pair verify.
+   The [roll gate](../reference/chart.md#roll-gate) refuses an upgrade that
+   takes one, in a set of any size. In a set of three, a voter of the pair
+   itself can go: the other two verify each other.
+5. If an upgrade cannot wait, set `mfdk.rollGate.skipOnce` to the chart
+   version you install. It skips every check of the gate. In a set of three
+   the output then stops while the voter between the pair is replaced; in a
+   set of five or seven with one pair apart it goes on.
+
 ### Steps
 
 A scheduler, the tick thread in hard-rt and the clock thread in

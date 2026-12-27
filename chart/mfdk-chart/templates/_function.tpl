@@ -203,7 +203,6 @@ data:
   ca.crt: {{ $ca.Cert | b64enc }}
   ca.key: {{ $ca.Key | b64enc }}
 {{- end }}
-{{- include "mfdk.authObjects" . }}
 {{- range .Values.mfdk.io }}
 {{- if and (eq .direction "Output") (eq .type "MxlFlow") }}
 {{- $out := include "mfdk.outputOf" (dict "port" (.port | default "") "outputs" $.Values.mfdk.outputs) }}
@@ -233,6 +232,7 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
+{{- include "mfdk.authObjects" . }}
 {{- if eq $mode "2w" }}
 ---
 {{ include "mfdk.statefulSet" (dict "root" . "name" (include "mfdk.witnessName" .) "pod" (include "mfdk.witnessPod" .) "replicas" (ternary 0 1 $parked) "readyMin" 0 "selector" (include "mfdk.witnessSelector" .) "parallel" true "minReady" 0 "serviceName" (include "mfdk.peersName" .)) }}

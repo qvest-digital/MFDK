@@ -14,7 +14,7 @@ true to the code on `main`, say each fact once, and stay short.
 |---|---|
 | `README.md` | the entry point: what MFDK is, what works today, where to start |
 | `docs/README.md` | the map: every page, grouped in learning order |
-| `docs/guides/` | where step-by-step walks through one stage of building a function go |
+| `docs/guides/` | step-by-step walks, each through one stage of building a function |
 | `docs/concepts/` | how a part works and why |
 | `docs/reference/` | lists: keys, routes, flags, codes, the ABI |
 | `examples/` | runnable functions, built and tested by CI, listed in `examples/README.md` |

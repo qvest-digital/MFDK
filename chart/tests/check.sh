@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT
 
 schemas=$work/schemas
 mkdir -p "$schemas"
-curl -fsSL "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$MXL_K8S_REF/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml" |
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$MXL_K8S_REF/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml" |
 	(cd "$tests" && go run ./crd2schema "$schemas")
 
 for fixture in "$chart"/fixtures/*/; do

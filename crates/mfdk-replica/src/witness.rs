@@ -621,6 +621,7 @@ mod tests {
         assert!(store.is_full());
         let err = store.take_stopped().unwrap_err();
         assert_eq!(err.exit_code(), 70);
+        assert!(err.to_string().contains("store_full"), "{err}");
         assert!(store.is_empty() && store.group_epoch().is_none());
         let record = store.record().unwrap();
         assert_eq!(
@@ -633,7 +634,7 @@ mod tests {
         let store = Store::open(dir.path(), 64 << 10).unwrap();
         store.identity(|| id(7)).unwrap();
         store.keep(vec![entry(1)]).unwrap();
-        store.refuse();
+        store.stop(78, &Error::StateUndecodable("short".into()));
         assert_eq!(store.take_stopped().unwrap_err().exit_code(), 78);
         assert!(!store.is_empty());
         assert_eq!(store.identity(|| id(8)).unwrap(), id(7));

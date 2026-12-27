@@ -43,10 +43,12 @@ MFDK's own repository on GitHub and kind's node image.
 Both the host and the builder need anonymous HTTPS access to the
 repository. If Git tries SSH, check URL rewrites (`insteadOf`).
 If a global rewrite redirects HTTPS to SSH, prefix just the clone
-below with `GIT_CONFIG_GLOBAL=/dev/null`. Use the same prefix for
-affected dependency fetches, for example `GIT_CONFIG_GLOBAL=/dev/null
-cargo fetch --locked` in `../functions/demo` after step 5. Exporting
-the variable also hides the global commit identity.
+below with `GIT_CONFIG_GLOBAL=/dev/null`. For affected dependency
+fetches run `CARGO_NET_GIT_FETCH_WITH_CLI=true
+GIT_CONFIG_GLOBAL=/dev/null cargo fetch --locked` in `../functions/demo`
+after step 5: Cargo's built-in Git does not read `GIT_CONFIG_GLOBAL`, the
+`git` command does. Exporting that variable also hides the global commit
+identity.
 
 ```sh
 git clone https://github.com/qvest-digital/MFDK.git
@@ -126,8 +128,9 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mx
   cargo test --locked -p mfdk-example-gain --test run -- --include-ignored
 ```
 
-It builds inside the container, so nothing it writes stays behind, and it
-ends with `test result: ok. 6 passed; 0 failed; 0 ignored`. Without
+It builds inside the container, so nothing it writes stays behind, and
+its result line starts with `test result: ok.` and counts `0 failed` and
+`0 ignored`. Without
 libmxl at that path the tests panic with `DlOpen { desc:
 "/opt/mxl/lib/libmxl.so.1: cannot open ..." }`.
 
@@ -198,6 +201,14 @@ wrote: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1)
 this machine's arch only; the builder for one arch holds that arch's
 sysroot (the target's headers and libraries) alone. For `--arch all`,
 use the builder with both sysroots that CI builds: [The bless flow](../concepts/goldens.md#the-bless-flow).
+
+If you set the identity for the MFDK checkout only, set it for the new
+repository too:
+
+```sh
+git -C ../functions/demo config --local user.name "$(git config user.name)"
+git -C ../functions/demo config --local user.email "$(git config user.email)"
+```
 
 Test without libmxl on the host. The first run fetches MFDK at the pin.
 
