@@ -8,18 +8,21 @@ enters, and the digest decides which replicas may run side by side.
 flowchart TD
   v["a parameter value changes"] --> c{"change class"}
   c -- roll --> r["rolling restart<br/>compatibility key and config hash kept:<br/>old and new replicas run as peers"]
-  c -- key --> k["roll to a new compatibility key:<br/>replicas of the old and the new key<br/>do not run as peers"]
-  c -- breaking --> b["fresh install:<br/>a new config hash,<br/>no snapshot crosses it"]
+  c -- key --> s{"keeps state?"}
+  s -- no --> k["roll to a new compatibility key:<br/>replicas of the old and the new key<br/>do not run as peers"]
+  s -- yes --> b
+  c -- breaking --> b["fresh install:<br/>the output stops,<br/>commands are lost"]
 ```
 
 | Class | Enters | A running set |
 |---|---|---|
 | `roll` | neither digest | restarts replica by replica; old and new values run as peers |
-| `key` | the compatibility key | rolls to replicas of the new key |
-| `breaking` | the config hash | is replaced by a new instance |
+| `key` | the compatibility key | `stateless`: rolls to replicas of the new key; `unbounded`: the update stops, install anew |
+| `breaking` | the config hash | refuses the update, install anew |
 
-[Known limits](limits.md#which-updates-keep-the-output) says which of these
-keep the output.
+A new installation interrupts the output and loses the commands.
+[Known limits](limits.md#which-updates-keep-the-output) says what each update
+costs, a singleton's too.
 
 ## Rules
 

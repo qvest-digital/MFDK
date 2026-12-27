@@ -132,7 +132,11 @@ refused: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1): conf
 
 A row's key holds the compute version, so a result that changes on
 purpose takes a new one; [Scenarios and
-rows](../concepts/goldens.md#scenarios-and-rows) lists the key.
+rows](../concepts/goldens.md#scenarios-and-rows) lists the key. `demo`
+keeps state from tick to tick, so a running set cannot take the new
+version by an update: it takes a new installation, which
+[interrupts the output and loses the
+commands](../concepts/limits.md#which-updates-keep-the-output).
 
 ## 4. Raise the compute version
 
@@ -214,9 +218,15 @@ methods: in the MFDK checkout run
 `cargo doc --locked --no-deps -p mfdk -p mfdk-describe` and open
 `target/doc/mfdk/index.html`. When the scaffold's type, state or output
 is renamed, change `src/main.rs`, `tests/no_alloc.rs` and the scenario in
-`tests/golden/` with it.
+`tests/golden/` with it. Where the scenario itself is renamed, delete the
+old `count.json` and `count.rows.json`.
 
 ### Add an input
+
+A running set or `persistent` singleton cannot take a new input by an
+update: it takes a
+[new installation](../concepts/limits.md#which-updates-keep-the-output),
+which interrupts the output and loses the commands.
 
 An input is a constant, a declaration in `describe` and a read in
 `process`. In `src/lib.rs`, with `In`, `Fill` and `Read` added to

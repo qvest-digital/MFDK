@@ -91,6 +91,14 @@ update only while every engine is ready.
 
 ### A refused update
 
+- **An engine that restarts before the way back.** Helm has already replaced the
+  ConfigMap, which the old version's pods read too. An old engine whose container
+  restarts then reads the new values and, at a new config hash, exits 78 as the
+  new one does. Without a majority the output is dark until the rollback, so
+  roll back at once.
+- **Readers of the merged output.** Where the refused update changes the rate,
+  they open the output again, a pause of about 2 s, and once more at the
+  rollback.
 - **Going back.** Use `helm rollback` of
   [Helm 4](../reference/chart.md#after-a-refused-or-stuck-upgrade), and the set
   keeps its commands. An upgrade to the old version instead can be refused by the
@@ -301,7 +309,8 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,
-  and `MfdkMarginCeiling` fires. Remove the cause or install with a larger value.
+  and `MfdkMarginCeiling` fires. Remove the cause, or install anew with a larger
+  value, which interrupts the output and loses the commands.
 - **An input without a flow at 25p or 24p.** Its
   [absent floor](verification.md#margin-floor) of two periods can need more than
   MXL's default history of 200 ms. A first start with another input there then

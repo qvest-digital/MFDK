@@ -42,7 +42,8 @@ their licence and notice are installed as
 `group` and `role` strings for [port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities).
 For audio or video inputs, `cap_formats` with `ncap_formats` selects
 a subset of `formats`. Set both `max_width` and `max_height` for video
-or `channels` for audio. Zero leaves a limit unset.
+or `channels` for audio. The frame is a maximum, the channel count
+exact; zero takes any.
 
 `mfdk_d_domain_ahead_ms` declares how far ahead of the
 clock a domain declared before may write at most

@@ -476,7 +476,8 @@ each only where it differs from its baseline: `raiseMs` 1, `aheadMs` 0,
 each offset 0. The declared `ahead.maxMs` only bounds `aheadMs`, so a
 domain that newly declares `ahead`, configured at 0, keeps its hash.
 Changing only `floorMs` rolls the instance and preserves its config
-hash. A breaking timing change requires a fresh instance. The runtime
+hash. A breaking timing change requires a fresh instance, which
+[loses the commands](../concepts/limits.md#which-updates-keep-the-output). The runtime
 reads each input's offset and floor from these keys.
 
 ### Digests and keys

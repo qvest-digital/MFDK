@@ -254,7 +254,9 @@ Each attempt that fails on a caught fault logs `replica.replay_fault` at warn,
 with the stage and the tick
 ([Observability](../reference/observability.md)). The fault is in the
 function's own code: report it to the function's authors. If every
-joiner logs it, roll the function back to a version that joins. With one
+joiner logs it, roll the function back to a version that joins, unless the
+update completed and [added a
+command](limits.md#which-updates-keep-the-output). With one
 joiner, move the engine
 once to a free node that holds none of the set: a fault there too is the
 function's, else it is the first node's.
@@ -263,7 +265,8 @@ function's, else it is the first node's.
 at N = 3 and 2 + W the gate refuses it while the joiners are down, since
 taking an up voter leaves no majority up. That upgrade sets
 `mfdk.rollGate.skipOnce` to the chart version it installs
-([Roll gate](../reference/chart.md#roll-gate)).
+([Roll gate](../reference/chart.md#roll-gate)), which skips every check of
+the gate.
 
 The record names the command applied last before the faulted tick: the
 reducer captures `Commands::last()` before it takes each tick's

@@ -28,7 +28,8 @@ Building needs Linux on amd64 or arm64, Rust and Docker:
 writes flows of an MXL domain on its own node, and its chart runs it on
 Kubernetes. The replicas of a set write one flow each, which
 [mxl-k8s](https://github.com/qvest-digital/mxl-k8s) merges into the output:
-a set needs its CRD to install and its controller for that output.
+a set needs its CRD to install, and for that output its controller with
+[mxlfs on](docs/reference/chart.md#merged-outputs).
 
 ## Where to start
 

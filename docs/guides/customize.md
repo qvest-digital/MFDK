@@ -22,7 +22,9 @@ kubectl rollout status statefulset/timecode-tcgen --timeout=180s
 ```
 
 Helm prints `STATUS: deployed`, and kubectl `statefulset rolling update
-complete` once the pod restarted with the new value. The chart's schema
+complete` once the pod restarted with the new value. Each update of a
+singleton interrupts its output, and one that is not `persistent`, as here,
+[loses its commands](../concepts/limits.md#which-updates-keep-the-output). The chart's schema
 checks each value before anything changes:
 
 ```sh
@@ -62,9 +64,11 @@ output flow, a custom resource of
 [mxl-k8s](https://github.com/qvest-digital/mxl-k8s). The cluster needs
 the resource definition (CRD) to accept it. The lockstep exercise
 installs the CRD and checks engine readiness. Observing merged output
-also needs the controller running. The fresh install
-a mode change needs removes the release and installs it again with the
-mode's keys:
+also needs mxl-k8s itself, with [mxlfs
+on](../reference/chart.md#merged-outputs), which its chart leaves off. The
+fresh install a mode change needs removes the release and installs it again
+with the mode's keys. The output stops meanwhile, and the
+[commands are lost](../concepts/limits.md#which-updates-keep-the-output):
 
 ```sh
 helm uninstall timecode --kube-context kind-mfdk
@@ -217,7 +221,8 @@ its tag. This builds it from the domain runtime of
 [Install](install.md#3-build-the-domain-runtime) step 3 under a local
 name, loads it, and gives it the chart's name inside the kind nodes only,
 so an image of that name in the local Docker stays as it is.
-A mode change is a fresh install on the same cluster. The new
+A mode change is a fresh install on the same cluster, so the jam above is
+gone. The new
 instance has its own [bootstrap marker](../concepts/runtime.md#replicas).
 Slot 0 treats a marker from the previous install as absent.
 

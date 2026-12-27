@@ -3,7 +3,9 @@
 A golden row pins what a function computes for one scenario: a hash per
 output and a hash of the state after each command. Rows are recorded per
 target triple, since identical results are claimed within one arch only.
-A content change that is not paired with a version bump fails CI.
+A content change that is not paired with a version bump fails CI. A
+running set of a function that keeps state cannot take a bump
+[by an update](limits.md#which-updates-keep-the-output).
 
 ## The harness
 

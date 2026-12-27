@@ -54,7 +54,8 @@ MFDK's `docs/guides/upgrade.md` says.
 6. A golden row that differs on the new pin is a change of the
    function's output: its compute version is bumped, as the
    `mfdk-develop` skill says, and the rows blessed. Never re-bless a row
-   at the same versions.
+   at the same versions. Tell the user what a running set then
+   [needs](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/upgrade.md#a-running-set).
 
 7. Commit the synced skills, `.mfdk-skills.json`, the template changes
    and the blessed rows on the upgrade's branch.

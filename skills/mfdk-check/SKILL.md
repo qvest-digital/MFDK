@@ -55,7 +55,7 @@ Each result has a `step`, an `id`, a `triple`, a `status`, a one-line
 | MFDK-DET-002 | two golden runs of one scenario differ | the nondeterminism in the code |
 | MFDK-GLD-001 | a golden row missing, stale or changed | `mfdk-develop`'s golden rows |
 | MFDK-KEY-001, 002 | an output or the state changed against the last release at the same versions | `mfdk-develop`'s versions |
-| MFDK-KEY-003 | a released command's digest in `mfdk.lock.json` changed or the command is gone | restore the command; or, on the user's decision, mark the change breaking: a `!` in the pull request title, `mfdk check --breaking` locally |
+| MFDK-KEY-003 | a released command's digest in `mfdk.lock.json` changed or the command is gone | restore the command; or, on the user's decision, mark the change breaking: a `!` in the pull request title, `mfdk check --breaking` locally. A running set then needs a new installation, which interrupts the output and loses the commands |
 
 `findings` fail nothing: `host` names a change to the machine, which
 needs the user's OK; `review` is for the reviewer.

@@ -459,6 +459,8 @@ writes it beside the merged one. A row that differs at the same key is
 an unintended change, which bless refuses there; a raised compute
 version takes the new result:
 [Raise the compute version](first-function.md#4-raise-the-compute-version).
+Both versions enter the compatibility key: see
+[A running set](#a-running-set) before installing the result.
 
 A hard-rt function scaffolded before `tests/no_alloc.rs` existed prints
 `skip  rt x86_64-unknown-linux-gnu: no_harness`; step 3 carries the
@@ -522,9 +524,10 @@ git -C "$checkout" switch "$original"
 ## A running set
 
 [Known limits](../concepts/limits.md#which-updates-keep-the-output) lists which
-updates keep the output.
+updates keep the output. The MFDK's core content version counts as a new
+compatibility key there.
 
-**A new installation loses state.** Where the table asks for one, uninstall
+**A new installation interrupts the output and loses state.** Where the table asks for one, uninstall
 the release first, so that every old engine and the witness are gone before
 the new set starts. The chart stores a set's logs and snapshots in memory
 volumes that disappear with the pods. The new set starts from the chart
@@ -538,7 +541,8 @@ IS-05 is on by default wherever NMOS and the command API are, and its
 Connection API takes no credentials: whoever reaches the NMOS port can
 switch outputs off and route inputs elsewhere. Limit that with
 `networkPolicy.enabled` and `networkPolicy.nmosFrom` before the upgrade,
-or declare IS-05 off. See
+or declare IS-05 off. A set that already ran with IS-05 refuses that as a
+command removed, exit 78, and takes a new installation. See
 [NMOS](../concepts/nmos.md#connection-api).
 
 With NMOS on, an engine is not ready until the MXL domain's
