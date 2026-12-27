@@ -985,8 +985,7 @@ impl Obs {
     }
 
     /// One turn of the supervisor: its heartbeat, the counts kept
-    /// elsewhere and the tick thread's telemetry
-    /// and log records.
+    /// elsewhere and the tick thread's telemetry and log records.
     pub fn sample(&self, s: Sample) {
         self.supervisor_beat.inc();
         self.health.beat(Beat::Supervisor);
@@ -2497,9 +2496,17 @@ pub(crate) mod tests {
         // SAFETY: `path` ends in a NUL and lives through the call.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         std::fs::write(cgroup.path().join("cpu.pressure"), "some avg10=12.50\n").unwrap();
-        let o = obs("singleton");
-        o.follow_cgroup(cgroup.path().to_str().unwrap()).unwrap();
-        o.sample(Sample::default());
+        let o = Arc::new(obs("singleton"));
+        // On a thread of its own, so a turn that waits fails the test.
+        let (done, turn) = std::sync::mpsc::channel();
+        let (of, root) = (o.clone(), cgroup.path().to_str().unwrap().to_owned());
+        std::thread::spawn(move || {
+            of.follow_cgroup(&root).unwrap();
+            of.sample(Sample::default());
+            let _ = done.send(());
+        });
+        turn.recv_timeout(Duration::from_secs(10))
+            .expect("the turn waits for the cgroup's files");
         let pressure = "mfdk_process_cpu_pressure_ratio";
         assert_eq!(value(&o.registry.render(), pressure), 0.0);
         std::fs::write(&stat, "throttled_usec 2500000\n").unwrap();

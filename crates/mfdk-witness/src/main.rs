@@ -635,6 +635,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A read of the cgroup the kernel holds back, here one of a FIFO nobody
+    // writes, holds up no turn, so the heartbeat goes on. The turn runs on a
+    // thread of its own, so one that waits fails the test.
+    #[test]
+    fn a_held_back_cgroup_read_holds_up_no_turn() {
+        let dir = std::env::temp_dir().join(format!("mfdk-witness-held-{}", std::process::id()));
+        let mut series = Series::new(&Registry::new(), []);
+        let params = alone(&dir, &series);
+        let root = dir.to_str().unwrap().to_owned();
+        let stat = std::ffi::CString::new(format!("{root}/cpu.stat")).unwrap();
+        // SAFETY: `stat` ends in a NUL and lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(stat.as_ptr(), 0o600) }, 0);
+        let (done, turn) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let w = leading(params).await;
+                series.follow_cgroup(&root).unwrap();
+                series.sample(&w, &Health::default(), "producing");
+                w.raft.shutdown().await.unwrap();
+            });
+            let _ = done.send(());
+        });
+        turn.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the turn waits for the cgroup's files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Records the logger did not write count in the series of the reason.
     #[test]
     fn lost_log_records_reach_their_series() {
