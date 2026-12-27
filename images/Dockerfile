@@ -101,12 +101,15 @@ COPY --from=build /out/runtime/ /out/runtime/
 COPY --from=domain-runtime lib/ /opt/mxl/lib/
 COPY --from=domain-runtime share/licenses/ /out/runtime/opt/mxl/share/licenses/
 COPY --from=domain-runtime share/mfdk/domain-runtime-key /out/runtime/opt/mxl/share/mfdk/
-COPY --chmod=0644 --from=meta bom.json /out/runtime/opt/mfdk/share/mfdk/bom.json
+COPY --from=meta bom.json /tmp/bom.json
 
 # libmxl goes in as it is; closure adds what it, libmfdk.so and the
 # preflight load from Debian. nsswitch.conf sets the order of name
 # sources in the image rather than leaving it to glibc's default.
+# install sets the BOM's mode, as COPY --chmod also applies to the
+# directories it creates.
 RUN root=/out/runtime \
+ && install -D -m 0644 /tmp/bom.json "$root/opt/mfdk/share/mfdk/bom.json" \
  && mkdir -p "$root/opt/mxl/lib" \
  && cp -P /opt/mxl/lib/libmxl.so.1* /opt/mxl/lib/libmxl-monitoring.so.* "$root/opt/mxl/lib/" \
  && mkdir -p "$root/etc" \
@@ -310,7 +313,8 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
  && install -D -m 0755 /target/release/mfdk-compare /out/bin/mfdk-compare \
  && install -D -m 0755 /target/release/mfdk-image-golden /out/bin/mfdk-image-golden \
  && mkdir -p /out/share \
- && cp -r chart/mfdk-chart /out/share/mfdk-chart
+ && cp -r chart/mfdk-chart /out/share/mfdk-chart \
+ && chmod -R a+rX /out/share/mfdk-chart
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=mfdk-builder-target,target=/target \
     find . -type f -exec touch {} + \

@@ -135,7 +135,8 @@ namespace and port.
 Each declared input gets an entry on a flow nobody writes. An input family
 gets its least count of members, named `<family>-00` and on; one whose name
 pattern refuses these names fails. The first start of each release waits
-120 s for the absent flows, so each case takes that much longer per mode.
+120 s for the absent flows, so a case that starts engines takes that much
+longer per mode.
 An output that follows an input's geometry is
 [not built](../concepts/runtime.md#geometry-from-an-input) without that
 flow, so a function with one passes MFDK-RED-009 and MFDK-CFG-004 and fails
