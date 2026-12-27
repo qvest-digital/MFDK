@@ -65,8 +65,8 @@ answers GET on `/x-nmos/node/v1.3/` with `self`, `devices`, `sources`,
 `flows`, `senders` and `receivers`, each collection and each resource by
 id. OPTIONS answers 200, as a browser's preflight needs, and every answer
 allows any origin. A PUT of an existing Receiver's deprecated `target`
-answers 501; any other method 405. An error carries the NMOS body
-`{"code", "error", "debug"}`.
+answers 501, any other PUT 404, and any other method 405. An error
+carries the NMOS body `{"code", "error", "debug"}`.
 
 ## Connection API
 
