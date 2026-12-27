@@ -293,9 +293,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   restarts the container though the function did not fail.
 - **Host stalls.** An engine that falls further behind than its
   [catch-up budget](scheduler.md#a-ticks-instants), 10 ms at 1 ms ticks, exits
-  and joins again. While an engine is away, a stall of another one leaves no
-  majority: the output misses ticks for about as long, or, if the stalled
-  engine exits, until it is back.
+  and joins again. While one of three voters is away, a stall of another one
+  leaves no majority: the output can miss ticks for about as long, or, if the
+  stalled engine exits, until it is back.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,
