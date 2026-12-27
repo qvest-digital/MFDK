@@ -374,11 +374,13 @@ groups:
           ) == 1
         for: 1m
         labels: {severity: warning}
-      # A flow that does not say how late it is written, on an input with no
-      # floor configured: the margin it needs is not known. An input without
-      # a flow has source="default" and does not alert.
-      - alert: MfdkInputDefaultFloor
-        expr: max by (namespace, release, input) (mfdk_input_floor_source{source="untagged"}) == 1
+      # A flow whose definition does not say how late it is written, on an
+      # input with no floor configured, reads well where the margin covers it.
+      - alert: MfdkInputLate
+        expr: |
+          max by (namespace, release, input) (mfdk_input_floor_source{source="untagged"}) == 1
+          and on (namespace, release, input)
+          sum by (namespace, release, input) (rate(mfdk_input_ticks_total{decision="failed"}[5m])) > 0
         for: 10m
         labels: {severity: warning}
       - alert: MfdkWitnessLate
