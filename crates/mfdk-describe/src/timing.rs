@@ -198,6 +198,11 @@ pub const SKEW_NS: u64 = 40_000_000;
 /// in ns. A margin floor behind the output counts it.
 pub const ORDERED_NS: u64 = SKEW_NS / 2;
 
+/// How long before it is due a singleton reduces a tick at the latest: one
+/// tick at 50p for `reduce`, `derive` and a late wake-up. Nothing in it
+/// waits for a disk.
+pub const SINGLETON_LEAD_NS: u64 = 20_000_000;
+
 /// The figures of a clock domain that its command latency follows from, at
 /// one rate and block, in ns.
 ///
@@ -267,16 +272,17 @@ impl Latency {
     /// From the leader accepting an immediate command to the commit of the
     /// first tick carrying it, at margin `margin`: `L + tau + K + C`, L
     /// being `c + w + 2g + M`. A singleton has no w and no
-    /// g. Up to one tick of grid alignment, and the build lead of a
-    /// command that has one, come on top.
+    /// g, and reduces a tick [`SINGLETON_LEAD_NS`] before it is due at the
+    /// latest, so `M + tau` counts at least that. Up to one tick of grid
+    /// alignment, and the build lead of a command that has one, come on
+    /// top.
     pub fn press_to_commit(&self, margin: u64, replicated: bool) -> u64 {
-        let contact = match replicated {
-            true => self.window() + 2 * self.guard,
-            false => 0,
+        let due = margin.saturating_add(self.periods(self.block));
+        let due = match replicated {
+            true => due.saturating_add(self.window() + 2 * self.guard),
+            false => due.max(SINGLETON_LEAD_NS),
         };
-        margin
-            .saturating_add(COMMIT_NS + contact)
-            .saturating_add(self.periods(self.block))
+        due.saturating_add(COMMIT_NS)
             .saturating_add(self.allowance())
             .saturating_add(self.compute)
     }
@@ -736,6 +742,11 @@ mod tests {
         // A singleton waits for no peer: its lead is 37.2 ms.
         let alone = video(50, 1, 10 * MS, 6);
         assert_eq!(alone.press_to_commit(33_200_000, false), 67_200_000);
+        // It reduces a tick 20 ms before it is due, also one of 1 ms.
+        let short = audio(48, MS, 6);
+        assert_eq!(short.press_to_commit(0, false), 25 * MS);
+        assert_eq!(short.press_to_commit(33_200_000, false), 39_200_000);
+        assert_eq!(alone.press_to_commit(0, false), 34 * MS);
     }
 
     // A line for each kind of mode the profile offers; the margin is that

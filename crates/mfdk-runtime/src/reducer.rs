@@ -76,6 +76,7 @@ use mfdk_describe::codec;
 use mfdk_describe::declare::{Commands as _, Vocabulary};
 use mfdk_describe::describe::{Component, Domain};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply, derive};
+use mfdk_describe::timing::SINGLETON_LEAD_NS;
 use mfdk_describe::vocab::Type;
 use mfdk_obs::log::{self, events};
 use mfdk_replica::decide::Stage;
@@ -98,10 +99,6 @@ use crate::routes;
 
 /// The longest the reducer sleeps before it looks at the stop again.
 const POLL: Duration = Duration::from_millis(5);
-/// How long before it is due a singleton reduces a tick at the latest: one
-/// tick at 50p for `reduce`, `derive` and a late wake-up. Nothing in it
-/// waits for a disk.
-const LEAD_NS: u64 = 20_000_000;
 
 /// A function's state, the commands that reduce it and the params derived
 /// from it: the live reducer's, and a class-3 replay's copy of it.
@@ -918,7 +915,7 @@ where
 }
 
 /// A singleton's tick loop from tick `first` until `stop`: when tick `k`
-/// starts by `clock`, or [`LEAD_NS`] before it is due where that is
+/// starts by `clock`, or [`SINGLETON_LEAD_NS`] before it is due where that is
 /// earlier, the log of one takes what `seen` holds of the inputs and the
 /// commands that arrived, the state is reduced through `k` and its params
 /// and input changes pushed. An immediate command applies after the tick
@@ -955,7 +952,7 @@ where
         let Some(Times { start, due, .. }) = schedule.times(k) else {
             return Ok(());
         };
-        let at = start.min(due.saturating_sub(LEAD_NS));
+        let at = start.min(due.saturating_sub(SINGLETON_LEAD_NS));
         loop {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
