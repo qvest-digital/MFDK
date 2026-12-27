@@ -36,10 +36,10 @@ pub const MAX_FRAME: usize = 4 << 20;
 /// The snapshot and core chunk size on the transfer channel.
 pub const SNAPSHOT_CHUNK: usize = 1 << 20;
 
-/// The wire versions this build speaks. Version 3 numbers the processes of a
-/// voter in its reports and their echoes, without which the fence proves
-/// nothing over a restart, so this build speaks no version before it.
-pub const WIRE: Wire = Wire { min: 3, max: 3 };
+/// The wire versions this build speaks. Version 4 names in its reports the
+/// route an input was read under, and reads no report without it, so this
+/// build speaks no version before it.
+pub const WIRE: Wire = Wire { min: 4, max: 4 };
 
 /// An inclusive range of wire versions.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
