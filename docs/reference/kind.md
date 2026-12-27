@@ -173,13 +173,14 @@ was refused, the release, its pods and the namespace are removed, whichever
 of them exists, the pods without their grace period, so the next install
 finds the nodes' CPU free. A wait for every engine asks one that
 restarts, and refuses connections meanwhile, again until its 300 s are
-over; if it fails, the reason names each pod's last exit code and
-termination message. An engine commits when, within 60 s, every output
-of its `/status` has ticks past an earlier read and its member is
-`committing`. MFDK-CFG-004 installs the chart rendered from the descriptor
-with its first description changed, which configures the same values under
-another digest. MFDK-CFG-005 also sets `timing.aheadMs` to 20 in the chart's
-values.
+over, so an engine that exits now and then can still pass. The reason of a
+wait that failed, and `observed` of a pass, name the last exit code and
+termination message of each pod still there that exited. An engine commits
+when, within 60 s, every output of its `/status` has ticks past an earlier
+read and its member is `committing`. MFDK-CFG-004 installs the chart
+rendered from the descriptor with its first description changed, which
+configures the same values under another digest. MFDK-CFG-005 also sets
+`timing.aheadMs` to 20 in the chart's values.
 
 ## Cases
 

@@ -24,7 +24,7 @@ fn install(case: &str, message: &str, cases: &[&str]) -> (Vec<String>, Option<i3
         std::os::unix::fs::symlink(&fake, dir.join("bin").join(tool)).unwrap();
     }
     let descriptor =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/count/mfdk.descriptor.json");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gain/mfdk.descriptor.json");
     let path = format!(
         "{}:{}",
         dir.join("bin").display(),
@@ -147,4 +147,16 @@ fn an_engine_that_restarts_is_asked_again() {
     let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let reason = report["results"][0]["reason"].as_str().unwrap();
     assert!(reason.contains("control stream failover"), "{reason}");
+}
+
+// The witness case waits for that engine too, and its pass names the exit.
+#[test]
+fn a_pass_names_the_exit_of_an_engine_that_restarted() {
+    let (calls, code) = install("witness", "", &["--case", "MFDK-RED-007"]);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cleanup/witness/out/report.json");
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(code, Some(0), "{report} {calls:?}");
+    let observed = report["results"][0]["observed"].as_str().unwrap();
+    let exit = "; in mode 2w; fn-count-1 last exited 75: rejoin: diverged";
+    assert!(observed.ends_with(exit), "{observed}");
 }
