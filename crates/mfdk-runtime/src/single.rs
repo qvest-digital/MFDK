@@ -409,17 +409,14 @@ impl Single {
             let there = |input: u16| {
                 let input = usize::from(input);
                 let command = self.receivers.get(input);
-                let route = command.map_or(Some(0), |c| commands.route(c, start));
-                route.filter(|at| *at == seen[input].route)
+                command.map_or(0, |c| commands.route(c, start)) == seen[input].route
             };
             let mut bodies: Vec<Body> = (0..)
                 .zip(seen)
                 .filter_map(|(input, s)| {
                     let live = observed.live_at(input, start);
-                    let vote = Some(s.readable);
-                    let live = self
-                        .liveness
-                        .observe(input, live, vote, there(input), now)?;
+                    let vote = there(input).then_some(s.readable);
+                    let live = self.liveness.observe(input, live, vote, s.route, now)?;
                     Some(Body::InputLiveness {
                         input,
                         live,
@@ -427,9 +424,7 @@ impl Single {
                     })
                 })
                 .collect();
-            let records = records(seen)
-                .into_iter()
-                .filter(|r| there(r.input).is_some());
+            let records = records(seen).into_iter().filter(|r| there(r.input));
             let records: Vec<_> = records.map(|r| (0, r)).collect();
             let own = |input, digest| own(seen, input, digest);
             bodies.extend(observed.input_entries(&records, 1, own, start));

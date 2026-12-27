@@ -1143,7 +1143,7 @@ impl Replica {
                     let inputs = (inputs, tau, followed, passes);
                     let route = |input: u16, at| {
                         let command = self.receivers.get(usize::from(input));
-                        command.map_or(Some(0), |c| commands.route(c, at))
+                        command.map_or(0, |c| commands.route(c, at))
                     };
                     leader.inputs(math, c, commands.observed(), inputs, own, route, term, now)
                 }));

@@ -13,7 +13,7 @@ use mfdk_describe::tick::{Outcome, Read};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Format, Scan};
 use mfdk_replica::observe::Floor;
-use mfdk_rt::lane::{InputSpec, Lane, Stop};
+use mfdk_rt::lane::{InputSpec, Lane, Report, Stop};
 use mfdk_rt::schedule::{Profile, Schedule, Timing as Ticks};
 use mfdk_rt::{fpenv, hard, opener, params};
 use mfdk_time::Mxl;
@@ -26,10 +26,11 @@ const MS: u64 = 1_000_000;
 const STALL: u64 = 100;
 
 // The input's flow appears, comes back with taller pictures and goes. Each
-// tick reads either the fill or a whole picture of the flow of the time, and
-// no tick is left out or repeated. The lane looks for a flow that is not
-// there, or whose head stands still, each stall time of 2 s, so one that
-// appears shows that much later at most; one that goes shows in 700 ms.
+// tick reads either the fill or a whole picture of the flow of the time, no
+// tick is repeated, and one is left out only in a gap the lane reports. The
+// lane looks for a flow that is not there, or whose head stands still, each
+// stall time of 2 s, so one that appears shows that much later at most; one
+// that goes shows in 700 ms.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_flow_that_appears_changes_its_format_and_goes_is_read_so() {
@@ -95,11 +96,12 @@ fn a_flow_that_appears_changes_its_format_and_goes_is_read_so() {
     .unwrap();
     reducer.inputs = InputChanges::new(specs.clone(), (rate, 1));
     let inputs = specs.clone();
-    let (mut lane, _reports, end) =
+    let (mut lane, mut reports, end) =
         Lane::new(&domain, schedule(), 1, first, taker, inputs, vec![], None).unwrap();
     let seen = Mutex::new(Vec::new());
     let stop = AtomicBool::new(false);
     let mut ran: Vec<(u64, usize, u8)> = Vec::new();
+    let mut gaps = Vec::new();
     let changes = std::thread::scope(|s| {
         s.spawn(|| opener::run(end, &stop));
         s.spawn(|| {
@@ -150,6 +152,11 @@ fn a_flow_that_appears_changes_its_format_and_goes_is_read_so() {
         let stopped = hard::run(
             &mut lane,
             |_, t, _| {
+                while let Some(report) = reports.pop() {
+                    if let Report::Gap { from, to } = report {
+                        gaps.push((from, to));
+                    }
+                }
                 let k = t.index();
                 let (ins, _) = t.split();
                 let (Read::Ready(v) | Read::Filled(v)) = ins.get(In::<Video>::new("in")) else {
@@ -165,7 +172,9 @@ fn a_flow_that_appears_changes_its_format_and_goes_is_read_so() {
         assert_eq!(stopped, Stop::Stopped);
         source.join().unwrap()
     });
-    assert!(ran.windows(2).all(|w| w[1].0 == w[0].0 + 1), "a gap");
+    let next =
+        |w: &[(u64, usize, u8)]| w[1].0 == w[0].0 + 1 || gaps.contains(&(w[0].0 + 1, w[1].0));
+    assert!(ran.windows(2).all(next), "a gap the lane did not report");
     let len = |byte| ran.iter().find(|r| r.2 == byte).map(|r| r.1);
     assert_eq!(len(2), len(1).map(|l| 2 * l), "the taller pictures");
     assert!(ran.iter().all(|r| Some(r.1) == len(r.2)), "a mix");

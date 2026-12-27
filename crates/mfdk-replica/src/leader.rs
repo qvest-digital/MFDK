@@ -979,7 +979,7 @@ impl Leader {
         observed: &Observed,
         (inputs, tau, followed, passes): (u16, u64, &[u16], Passes<'_>),
         own: impl Fn(u16, u64) -> Option<String>,
-        route: impl Fn(u16, u64) -> Option<u64>,
+        route: impl Fn(u16, u64) -> u64,
         term: u64,
         now: u64,
     ) -> Vec<Entry> {
@@ -1002,8 +1002,8 @@ impl Leader {
         let mut bodies: Vec<Body> = (0..inputs)
             .filter_map(|input| {
                 let committed = observed.live_at(input, floor);
-                let vote = contact.readable_vote(input, now);
-                let route = route(input, floor).filter(|&at| at <= now);
+                let route = route(input, floor);
+                let vote = contact.readable_vote(input, now).filter(|_| route <= now);
                 let live = liveness.observe(input, committed, vote, route, now)?;
                 Some(Body::InputLiveness {
                     input,
@@ -1555,6 +1555,10 @@ mod tests {
     /// Three engine voters of one configuration, 3 reporting the config
     /// hash `third`, after report exchanges up to `NOW + 10 ms`.
     fn three_hashes(third: [u8; 32]) -> Vec<Contact> {
+        three_timed(third, contact().timing(0))
+    }
+
+    fn three_timed(third: [u8; 32], timing: Timing) -> Vec<Contact> {
         use crate::report::Config;
         let mut config = Config::default();
         config
@@ -1563,7 +1567,7 @@ mod tests {
             .unwrap();
         let mut cs: Vec<Contact> = (1..=3)
             .map(|me| {
-                let mut c = Contact::new(me, Role::Engine, contact().timing(0));
+                let mut c = Contact::new(me, Role::Engine, timing);
                 c.set_config(config.clone(), &[]);
                 c.set_processed(Some(NOW), None);
                 c.set_built(true, false);
@@ -2887,7 +2891,7 @@ mod tests {
                     observed,
                     followed,
                     |_, f| Some(def(f)),
-                    |_, _| Some(0),
+                    |_, _| 0,
                     1,
                     now,
                 ) {
@@ -3649,7 +3653,7 @@ mod tests {
                 &observed,
                 (1, 20 * MS, &[], &|_, _, _| true),
                 own,
-                |_, _| Some(0),
+                |_, _| 0,
                 1,
                 now,
             ) {
@@ -3690,27 +3694,52 @@ mod tests {
         assert!(t2 - t0 >= 60 * MS, "the hold at 50p is three ticks");
     }
 
-    /// Three engines at 50p whose leader observes the inputs once in
-    /// 100 ms, `phase` on. Input 0 closes `closed` before a command of
-    /// activation `mode` is stamped, and opens on its new route if `opens`,
-    /// one poll after the apply point. `moved` hands the lead to another
-    /// engine right after the stamp. Returns the apply point and, by
-    /// engine, whether each tick up to 400 ms after the stamp reads the
-    /// input as up.
-    fn switched(
+    /// A switch of input 0 among three engines at 50p whose leader observes
+    /// the inputs once in 100 ms.
+    #[derive(Clone, Copy)]
+    struct Switch {
+        /// When in those 100 ms, in ms.
         phase: u64,
+        /// How long before the command is stamped the input closes, in ms.
         closed: u64,
-        mode: &str,
+        /// The activation's mode.
+        mode: &'static str,
+        /// The input's new flow is there.
         opens: bool,
+        /// Another engine leads right after the stamp.
         moved: bool,
-    ) -> (u64, [BTreeMap<u64, bool>; 3]) {
+        /// The leader holds the command unresolved.
+        held: bool,
+        /// w + 2g, in ms.
+        ahead: u64,
+    }
+
+    const SWITCH: Switch = Switch {
+        phase: 0,
+        closed: 0,
+        mode: "activate_immediate",
+        opens: true,
+        moved: false,
+        held: false,
+        ahead: 20,
+    };
+
+    /// Runs `s` and returns the apply point and, by engine, whether each
+    /// tick up to 400 ms after the stamp and the lead reads the input as up.
+    fn switched(s: Switch) -> (u64, [BTreeMap<u64, bool>; 3]) {
         use crate::state::State;
         const P: u64 = crate::contact::PERIOD;
-        const AHEAD: u64 = 20 * MS;
+        let ahead = s.ahead * MS;
         let id = |i| openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), i);
         let name = format!("{IS05}receiver.in");
         let known = vec![(name.clone(), [1; 32])];
-        let mut cs = three_hashes([7; 32]);
+        let timing = Timing {
+            w: ahead - 12 * MS,
+            g: 6 * MS,
+            cap: 4 * ahead,
+            ..contact().timing(0)
+        };
+        let mut cs = three_timed([7; 32], timing);
         let mut engines: Vec<Commands> = (cs.iter())
             .map(|_| Commands::new(known.iter().cloned().collect(), [0; 32], Decls::new()))
             .collect();
@@ -3722,7 +3751,7 @@ mod tests {
         let (mut l, mut led, mut applied) = (leader(), 0, 0);
         let (sent, mut at) = (NOW + 300 * MS, u64::MAX);
         let mut up: [BTreeMap<u64, bool>; 3] = Default::default();
-        for now in (NOW + 12 * MS..=sent + 400 * MS).step_by(P as usize) {
+        for now in (NOW + 12 * MS..=sent + ahead + 380 * MS).step_by(P as usize) {
             for (i, entry) in log.iter().enumerate().skip(applied) {
                 for c in &mut engines {
                     let i = i as u64 + 1;
@@ -3730,7 +3759,7 @@ mod tests {
                 }
             }
             applied = log.len();
-            let open = now < sent - closed || opens && now >= at.saturating_add(P);
+            let open = now < sent - s.closed * MS || s.opens && now >= at.saturating_add(P);
             for c in &mut cs {
                 c.set_readable(open.into());
                 c.set_processed(Some(now / (20 * MS) * (20 * MS)), None);
@@ -3738,12 +3767,12 @@ mod tests {
             crate::contact::departures::exchange(&mut cs, now, &[]);
             // The reducer takes a tick's commands w + 2g before it, and
             // records them once it reduced them.
-            for (c, up) in engines.iter_mut().zip(&mut up) {
+            for (i, (c, up)) in engines.iter_mut().zip(&mut up).enumerate() {
                 if now % (20 * MS) == 0 {
-                    c.take(now + AHEAD, |_| false);
+                    c.take(now + ahead, |_| s.held && i == led);
                 } else if now % (20 * MS) == 2 * P {
                     c.record(vec![].into());
-                    let tick = now - 2 * P + AHEAD;
+                    let tick = now - 2 * P + ahead;
                     up.insert(tick, c.observed().live_at(0, tick));
                 }
             }
@@ -3751,9 +3780,9 @@ mod tests {
             if now == sent {
                 let mut e = envelope(2, None, now, 0);
                 let args =
-                    serde_json::json!({"params": {}, "activation": {"mode": mode}, "input": 0});
+                    serde_json::json!({"params": {}, "activation": {"mode": s.mode}, "input": 0});
                 (e.name, e.args) = (name.clone(), args.to_string().into());
-                if mode == "activate_scheduled_absolute" {
+                if s.mode == "activate_scheduled_absolute" {
                     e.requested = When::Absolute(now + 60 * S);
                 }
                 l.receive(e).unwrap();
@@ -3770,11 +3799,11 @@ mod tests {
                 };
                 at = c[0].1.apply_at;
                 entries = turn.entries;
-            } else if moved && now == sent + 2 * P {
+            } else if s.moved && now == sent + 2 * P {
                 (l, led) = (leader(), 1);
                 l.resume(&engines[led]);
             }
-            if now % (100 * MS) == phase {
+            if now % (100 * MS) == s.phase * MS {
                 let commands = &engines[led];
                 entries.extend(l.inputs(
                     &Harness,
@@ -3794,17 +3823,24 @@ mod tests {
 
     // An input whose flow ended is switched to one that is there: what the
     // engines reported of the old flow never takes it down on the new
-    // route, whenever the leader's turns fall and whichever engine leads,
-    // and every engine holds the same state.
+    // route, whenever the leader's turns fall, however far ahead of the
+    // clock it stamps and whichever engine leads, and every engine holds
+    // the same state.
     #[test]
     fn an_input_closed_as_it_is_switched_is_up_on_its_new_route() {
         let mut down = Vec::new();
         for (phase, closed) in (0..25).flat_map(|p| (0..=12).map(move |c| (4 * p, 20 * c))) {
-            for moved in [false, true] {
-                let mode = "activate_immediate";
-                let (at, up) = switched(phase * MS, closed * MS, mode, true, moved);
+            for (moved, ahead) in [(false, 20), (true, 20), (false, 200)] {
+                let s = Switch {
+                    phase,
+                    closed,
+                    moved,
+                    ahead,
+                    ..SWITCH
+                };
+                let (at, up) = switched(s);
                 if up[0].range(at..).any(|(_, up)| !up) {
-                    down.push((phase, closed, moved));
+                    down.push((phase, closed, moved, ahead));
                 }
                 assert!(up[1] == up[0] && up[2] == up[0], "{up:?}");
             }
@@ -3813,16 +3849,25 @@ mod tests {
     }
 
     // A switch holds back no more than that: an input closed on its new
-    // route goes down after the hold, and one whose switch is a minute
-    // ahead goes down on the route it has.
+    // route goes down after the hold, also while the leader holds the
+    // switch unresolved, and one whose switch is a minute ahead goes down
+    // on the route it has.
     #[test]
     fn a_closed_input_goes_down_beside_its_switch() {
         for phase in (0..100).step_by(10) {
-            let [(at, now), (later, ahead)] = ["activate_immediate", "activate_scheduled_absolute"]
-                .map(|mode| switched(phase * MS, 0, mode, false, false));
-            assert!(!now[0][&(at + 280 * MS)], "{phase}");
-            assert!(later > NOW + 60 * S);
-            assert!(!ahead[0][&(NOW + 700 * MS)], "{phase}");
+            let s = Switch {
+                phase,
+                opens: false,
+                ..SWITCH
+            };
+            for held in [false, true] {
+                let (at, up) = switched(Switch { held, ..s });
+                assert!(!up[1][&(at + 280 * MS)], "{phase} {held}");
+            }
+            let mode = "activate_scheduled_absolute";
+            let (at, up) = switched(Switch { mode, ..s });
+            assert!(at > NOW + 60 * S);
+            assert!(!up[0][&(NOW + 700 * MS)], "{phase}");
         }
     }
 
@@ -3940,7 +3985,7 @@ mod tests {
                     &observed,
                     (1, 20 * MS, &[0], &|_, _, _| true),
                     own,
-                    |_, _| Some(0),
+                    |_, _| 0,
                     1,
                     now,
                 ) {
@@ -4008,7 +4053,7 @@ mod tests {
                 &observed,
                 (1, 20 * MS, &[0], &|_, _, _| true),
                 own,
-                |_, _| Some(0),
+                |_, _| 0,
                 1,
                 now,
             ) {

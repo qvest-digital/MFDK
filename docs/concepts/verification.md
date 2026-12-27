@@ -476,7 +476,8 @@ survivor of two engines decides alone. The vote holds 50 ms in whole
 ticks, at least two, before the leader enters `InputLiveness`. From its
 apply point the input's fill is state.
 
-An activation that switches the input makes the vote hold anew. From
+Each activation of the input, also one to the flow it already reads,
+makes the vote hold anew. From
 where the leader's entries would apply at or after the activation until
 the clock reaches it, no vote counts: the engines still report the flow
 the input leaves, which says nothing of the one it reads next.

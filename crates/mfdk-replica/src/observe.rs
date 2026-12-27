@@ -412,17 +412,16 @@ impl Liveness {
     /// once the vote for it held, and again each hold after while `live`
     /// is still the other. A vote counts for the `route` the input reads by,
     /// the apply point of its activation
-    /// ([`crate::timeline::Commands::route`]), and holds anew on another;
-    /// without one there is no vote.
+    /// ([`crate::timeline::Commands::route`]), and holds anew on another.
     pub fn observe(
         &mut self,
         input: u16,
         live: bool,
         vote: Option<bool>,
-        route: Option<u64>,
+        route: u64,
         now: u64,
     ) -> Option<bool> {
-        let Some((v, route)) = vote.filter(|&v| v != live).zip(route) else {
+        let Some(v) = vote.filter(|&v| v != live) else {
             self.pending.remove(&input);
             return None;
         };
@@ -1964,7 +1963,7 @@ mod tests {
     #[test]
     fn an_input_changes_state_once_the_vote_held() {
         let mut l = Liveness::new(TAU);
-        let mut on = |at, input, live, vote, now| l.observe(input, live, vote, Some(at), now);
+        let mut on = |at, input, live, vote, now| l.observe(input, live, vote, at, now);
         assert_eq!(on(0, 0, true, Some(false), 0), None);
         assert_eq!(on(0, 0, true, Some(false), 59 * MS), None);
         assert_eq!(on(0, 0, true, Some(false), 60 * MS), Some(false));
