@@ -113,7 +113,6 @@ pub const REGISTRY: &[(&str, u16, bool, &str)] = &[
     ),
     ("internal", 500, false, "The server failed"),
     ("not_applied", 503, true, "No leader took the command"),
-    ("not_serving", 503, true, "This replica serves no stream"),
     (
         "issuer_unreachable",
         503,

@@ -274,15 +274,13 @@ fn a_request_is_held_to_the_declared_timing() {
     assert_eq!(code(earliest), "schema");
 }
 
-// A retryable problem says when to retry: a replica not serving yet at
-// once, any other after a second.
+// A retryable problem says to retry after a second.
 #[test]
 fn a_retryable_problem_says_when_to_retry() {
     let after = |code| {
         let r = crate::problem(&Problem::new(code));
         r.headers().get(hyper::header::RETRY_AFTER).cloned()
     };
-    assert_eq!(after("not_serving").unwrap(), "0");
     assert_eq!(after("schedule_full").unwrap(), "1");
     assert_eq!(after("schema"), None);
 }

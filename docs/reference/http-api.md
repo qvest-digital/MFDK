@@ -541,8 +541,7 @@ An error is an RFC 9457 problem, `application/problem+json`:
 ```
 
 `detail` says what is wrong in this request, where there is more to say
-than the title. A retryable problem carries `Retry-After`: `0` for `not_serving`, `1`
-for the others.
+than the title. A retryable problem carries `Retry-After: 1`.
 
 | Code | Status | Retryable | Fields |
 | --- | --- | --- | --- |
@@ -566,7 +565,6 @@ for the others.
 | `too_many_in_flight` | 429 | yes | |
 | `internal` | 500 | no | the code the server failed to find |
 | `not_applied` | 503 | yes | |
-| `not_serving` | 503 | yes | |
 | `issuer_unreachable` | 503 | yes | sign-in only |
 
 ## OpenAPI
