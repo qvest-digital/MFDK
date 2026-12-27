@@ -1036,6 +1036,9 @@ where
         memory_fs: &memory_fs,
     });
     obs.setup(&report);
+    // Off the RT CPUs, as every thread the main thread spawns from now on.
+    obs.follow_cgroup(mfdk_obs::cgroup::ROOT)
+        .map_err(|e| Exit::error(format!("the cgroup's thread: {e}")))?;
     // Before the build, which creates the member flows.
     if let Some(refused) = strict(threads.strict, &report) {
         return Err(refused);

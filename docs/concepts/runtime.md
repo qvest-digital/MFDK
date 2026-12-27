@@ -708,6 +708,7 @@ roles](../reference/http-api.md#identity-and-roles) for exceptions.
 | `fence` | SCHED_OTHER: n and 2w, the fence's decisions, as the lane hands a tick over and every 500 us |
 | `leader` | SCHED_OTHER: n and 2w, the leader's namings and decisions, every 100 ms |
 | `secrets` | SCHED_OTHER: with a declared secret, its reload every 10 s |
+| `cgroup` | SCHED_OTHER: the cgroup's CPU throttling and pressure, every second; the read waits for a lock of the kernel that every container of the node shares, so the main thread, whose heartbeat `/livez` follows, does not make it |
 
 The `fence` and `leader` threads each run until the stop. The main
 thread watches both: one that ends before it, as a panic ends it, stops
