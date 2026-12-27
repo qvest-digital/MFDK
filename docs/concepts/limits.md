@@ -302,6 +302,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,
   and `MfdkMarginCeiling` fires. Remove the cause or install with a larger value.
+- **An input without a flow at 25p or 24p.** Its
+  [absent floor](verification.md#margin-floor) of two periods can need more than
+  MXL's default history of 200 ms. A first start with another input there then
+  exits 78, `history_short`, or a flow connected later is refused. Set the longer
+  [history](../reference/check.md#history) before the install.
 - **Engines far apart.** A dial to a peer has 250 ms, so voters further apart
   than that do not connect. A new engine hears nobody while DNS still gives the
   address of the one it replaced.

@@ -119,7 +119,10 @@ ns, as `urn:x-mxl:option:history_duration/v1.0` in the `options.json` at
 the MXL domain's root, and a flow created before the change keeps its
 history. A longer one takes more [memory](chart.md#pods). A finding never
 fails the step. An input at a larger margin than the reference reader's,
-such as one of an ordered merge, needs more.
+such as one of an ordered merge, needs more. One whose flow is absent at the
+first start is at two periods, 80 ms at 25p
+([Margin floor](../concepts/verification.md#margin-floor)). With a compute of
+2 ms that takes 172 ms readable: 200 ms leaves 160 ms, 240 ms leaves 200 ms.
 
 ## Kind
 

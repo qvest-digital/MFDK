@@ -447,7 +447,11 @@ at the domain's own rate, block and depth and the default raise
 allowance. With a guard of 6 ms that is 53.2 ms for audio, whose merge is
 ordered, 40 ms at 50p and 80 ms at 25p. The outputs publish that margin
 for the instance's life, so they are as much later as it exceeds what the
-inputs that were there need.
+inputs that were there need. A continuous input's content offset is not
+taken off, as its flow's rate is not known. At 25p and 24p the floor can need
+a longer [history](../reference/check.md#history) than MXL's default of
+200 ms: on that one a start with another input there can exit 78,
+`history_short`, and a flow connected later can be refused for it.
 
 When an `InputFlow` commits, the leader enters a timing that raises M
 to the largest floor of the flow each input reads and those scheduled

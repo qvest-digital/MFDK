@@ -96,9 +96,15 @@ receiver, with the MXL transport parameters `mxl_flow_id` and
 
 **It takes no credentials.** Whoever reaches the NMOS port can switch
 outputs off and route inputs elsewhere, a page of any web origin included,
-also where the command API asks for a sign-in. Declare `nmos.is05`
-false, or limit who reaches the port with the chart's
-`networkPolicy.enabled` and `networkPolicy.nmosFrom`.
+also where the command API asks for a sign-in. To close it, limit who
+reaches the port with the chart's `networkPolicy.enabled` and
+`networkPolicy.nmosFrom`, or declare `nmos.is05` false before the first
+install. A set that ran with IS-05 refuses an update that turns it off:
+the update removes the commands `mfdk.is05.*` its log has enabled, so the
+new engine exits 78. Turning it off then takes a
+[new installation](limits.md#which-updates-keep-the-output), which
+interrupts the output and loses the connections made over IS-05, the
+commands and the state.
 
 Every PATCH that changed something, or still can, leaves one
 [audit record](../reference/http-api.md#audit) per port. A refused one
@@ -171,7 +177,11 @@ without inputs whose output is audio or merged by first arrival
 ([Margin floor](verification.md#margin-floor)). A source that waits for
 inputs of its own publishes a later lateness and can need more. For it
 install with a larger `floorMs` on the input; an instance keeps the
-margin it started with.
+margin it started with. The reserve delays the outputs and every command,
+by up to 53.2 ms with audio and 80 ms with 25p video, for the instance's
+life, also if no flow ever comes or one that needs less. For an input that
+stays off set `floorMs: 0` before the first install; a flow that names a
+lateness and needs more than the raise allowance is then refused later.
 
 Each PATCH is a command `mfdk.is05.<sender|receiver>.<port>` in the log.
 It is taken only here: the command API neither lists nor accepts it. A
