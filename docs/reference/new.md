@@ -22,14 +22,13 @@ mfdk bless --base HEAD               the rows, amended into that one commit
 | exit | when |
 |---|---|
 | 0 | the repository is written and committed |
-| 2 | an error: a name that is no DNS label, no MFDK to pin, a failed build or bless |
+| 2 | an error: a name that is no DNS label or that the runtime takes, no MFDK to pin, a failed build or bless |
 | 3 | refused: `git config user.name` or `user.email` unset, or `./<name>` exists and is not an empty directory |
 
 A name is at most 40 characters of `a-z`, `0-9` and `-`, starts with a
 letter and does not end in `-`; the crate takes it with `_` for `-`.
 A name the runtime's own series or log events take, such as `mxl-gain`,
-`input` or `clock`, passes that check and ends with exit 2 and
-`error: test failed`, which does not name the cause:
+`input` or `clock`, is refused too:
 [the names the descriptor refuses](descriptor.md#names-and-limits-across-the-document-including-metrics-and-logevents).
 `--arch` is `bless`'s: `all`, the default, writes rows for both
 triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
