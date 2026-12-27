@@ -546,3 +546,7 @@ impl Single {
         call.is_some_and(|c| c.applied.contains(&id))
     }
 }
+
+#[cfg(test)]
+#[path = "single_lane_test.rs"]
+mod lane_test;
