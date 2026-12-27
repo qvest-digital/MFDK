@@ -69,15 +69,17 @@ export no metric series.
 
 An extension that changes content enters the compatibility key by name
 and by its pin in the lock: the version it declares and, for a Cargo
-package, the checksum or git commit `Cargo.lock` records. `package(env!("CARGO_PKG_NAME"),
-env!("CARGO_PKG_VERSION"))` in the extension's own crate declares both;
-`version(v)` declares a version alone. The version must change whenever
-the content the extension computes changes, since replicas of equal
-pins run as peers. A running set of a function that keeps state cannot take
-the new version [by an update](limits.md#which-updates-keep-the-output). A path package has no checksum or commit, so a change
-to its code under the same version keeps the key. A content-affecting extension that declares no
-version refuses the start with exit 78. `not_content_affecting()`
-declares one that changes no content.
+package, the checksum or git commit `Cargo.lock` records.
+`package(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))` in the
+extension's own crate declares both; `version(v)` declares a version
+alone. The version must change whenever the content the extension
+computes changes, since replicas of equal pins run as peers. A running
+set of a function that keeps state cannot take the new version [by an
+update](limits.md#which-updates-keep-the-output). A path package has no
+checksum or commit, so a change to its code under the same version keeps
+the key. A content-affecting extension that declares no version refuses
+the start with exit 78. `not_content_affecting()` declares one that
+changes no content.
 
 ## Devices
 

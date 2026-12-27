@@ -85,7 +85,7 @@ descriptor's parameters.
 | `mfdk.chartContract` | the MFDK version | the library version the chart was generated for |
 | `mfdk.descriptorDigest` | the descriptor's sha256 | passed to the engine |
 | `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
-| `mfdk.io` | `[]` | the instance's ports and flows, an entry per port: `direction` `Input` or `Output`, `port` its name, `type` `MxlFlow`, `id` the flow's; an optional `domain` is checked on a set's [merged outputs](#merged-outputs), an optional `mediaType` is not read |
+| `mfdk.io` | `[]` | the instance's ports and flows, an entry per port: `direction` `Input` or `Output`, `port` its name, `type` `MxlFlow`, `id` the flow's; an optional `domain` is checked on a set's [merged outputs](#merged-outputs), an optional `mediaType` is not read; a changed output `id` ends the merged output under the old id at once, before an engine is replaced, also where the update is then refused |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
@@ -308,7 +308,9 @@ mode keys) and `mfdk.qvest-digital.com/io.json` (`mfdk.io`), which a
 `downwardAPI` volume shows as files in `/etc/mfdk/config`. A change to them
 rolls the engines, and a pod keeps the settings it was made with, also when
 its container restarts beside a refused upgrade. Read those of a running
-engine with `kubectl get pod POD -o yaml`. `r-config` holds no data.
+engine with `kubectl get pod POD -o yaml`. `r-config` holds no data. Whoever may
+read pods sees `config` and `mfdk.io`, so a secret belongs in
+[`mfdk.secrets`](#generating-a-chart), never in them.
 
 The engine's environment:
 

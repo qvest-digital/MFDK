@@ -527,12 +527,13 @@ git -C "$checkout" switch "$original"
 updates keep the output. The MFDK's core content version counts as a new
 compatibility key there.
 
-**A new installation interrupts the output and loses state.** Where the table asks for one, uninstall
-the release first, so that every old engine and the witness are gone before
-the new set starts. The chart stores a set's logs and snapshots in memory
-volumes that disappear with the pods. The new set starts from the chart
-values, without the previous commands, the connections made through IS-05
-or the values written through [IS-12](../concepts/nmos.md#is-12-device-model).
+**A new installation interrupts the output and loses state.** Where the
+table asks for one, uninstall the release first, so that every old
+engine and the witness are gone before the new set starts. The chart
+stores a set's logs and snapshots in memory volumes that disappear with
+the pods. The new set starts from the chart values, without the previous
+commands, the connections made through IS-05 or the values written
+through [IS-12](../concepts/nmos.md#is-12-device-model).
 
 The function name `nmos` is reserved. Set `nmos.clusterSeed` whenever
 the Node API runs, even without a registry. See [Deploy](deploy.md).

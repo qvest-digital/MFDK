@@ -23,9 +23,10 @@ kubectl rollout status statefulset/timecode-tcgen --timeout=180s
 
 Helm prints `STATUS: deployed`, and kubectl `statefulset rolling update
 complete` once the pod restarted with the new value. Each update of a
-singleton interrupts its output, and one that is not `persistent`, as here,
-[loses its commands](../concepts/limits.md#which-updates-keep-the-output). The chart's schema
-checks each value before anything changes:
+singleton interrupts its output, and one that is not `persistent`, as
+here, [loses its
+commands](../concepts/limits.md#which-updates-keep-the-output). The
+chart's schema checks each value before anything changes:
 
 ```sh
 helm upgrade timecode chart/fixtures/timecode -f target/timecode-values.yaml --set config.drop_frame=maybe

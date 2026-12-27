@@ -91,13 +91,20 @@ update only while every engine is ready.
 
 ### A refused update
 
-- **An old engine that stops before the way back.** Its pod keeps its settings,
-  so on Kubernetes 1.36 an engine whose container restarts joins again. On 1.37
-  the StatefulSet controller replaces the pod as soon as its container stops,
-  with one of the new version, as on any version a pod that was deleted or
-  evicted. With a witness no old engine is then left: the output ends, and the
-  set can start anew on the refused version, without its commands. Roll back at
-  once.
+- **An old engine that stops before the way back.** Its pod keeps its
+  settings, so on Kubernetes 1.36 an engine whose container restarts joins
+  again. Secrets are not part of it: where the refused update also turns
+  sign-in off, Helm has deleted the client secret, and such an engine does not
+  start again. On 1.37 the StatefulSet controller replaces the pod as soon as
+  its container stops, with one of the new version, as on any version a pod
+  that was deleted or evicted. Which other versions do so was not tested
+  ([Kubernetes versions](../reference/chart.md#kubernetes-versions)). With a
+  witness no old engine is then left, and of three engines only one: the
+  output ends, and the set can start anew on the refused version, without its
+  commands. Roll back at once.
+- **A changed output `id`.** It ends the merged output under the old id at
+  once, before an engine is replaced, also where the update is then refused
+  ([`mfdk.io`](../reference/chart.md#generating-a-chart)).
 - **Readers of the merged output.** Where the refused update changes the rate,
   they open the output again, a pause of about 2 s, and once more at the
   rollback.
