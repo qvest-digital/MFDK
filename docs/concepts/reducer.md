@@ -236,8 +236,8 @@ journal thread                        reducer thread, once per tick
   process died is dropped instead: it has no record, and
   `fault.command_dropped` in the log names it. [What an answer
   promises](#what-a-singletons-answer-promises) says what the client knows.
-- A clean stop drops the commands without a stamp, so none applies at a
-  start that can be hours away.
+- A clean stop, also one in the start hold, drops the commands without a
+  stamp, so none applies at a start that can be hours away.
 - An observation or a Void that was not on disk is observed or decided
   again after the restart.
 - A write that fails, as on a full disk, ends the process with exit 1 and
@@ -294,13 +294,16 @@ write that fails, as long as the directory is kept:
 
 | answer | the command |
 |---|---|
-| accepted, 200 or 202 | its stamp is on disk: it keeps the apply point the answer names |
+| accepted, 200 or 202 | its stamp is on disk: it keeps the apply point the answer names, unless it is cancelled or [a fault](faults.md#on-a-singletons-reducer-thread) voids it |
 | refused, any other problem than `not_applied` | it never applies |
-| 503 `not_applied` with the detail `no leader stamped it` | it never applies, so a repeat is safe with or without a key |
+| 503 `not_applied` with the detail `no leader stamped it` | it never applies; a repeat is safe without a key too, unless an earlier copy is open |
 | any other 503 `not_applied`, or no answer | open: it can have applied, apply later, also after a restart, or never apply |
 
-An open command is sent again with the same payload and
-`Idempotency-Key`: the answer is then the first copy's, or the repeat
-applies in its place. Without a key it can apply twice. The
+Each answer is about the copy it answers. An open command stays open, whatever
+a repeat is refused with, until a copy of it is answered as accepted. Send it
+again with the same payload and `Idempotency-Key`: the answer is then the
+first copy's, or the repeat applies in its place. Without a key it can apply
+twice. `GET /api/v1/commands/{id}` and the view can show an open command as
+applied. The
 [Connection API](nmos.md#connection-api) answers an open activation 500, and
 503 only one that never applies.
