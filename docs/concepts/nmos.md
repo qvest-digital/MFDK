@@ -33,7 +33,10 @@ receiver/mxl/cam-a           45971d3a-bd84-5754-8e3f-18b445360dce
 The format part tells two formats of one port apart:
 `video:<w>x<h>{p|i}@<n>/<d>`, `audio:<rate>Hz/<channels>ch` or
 `data:@<n>/<d>`. A Flow uses its own id and the output's MXL definition.
-Its write lateness excludes the member flow's raise allowance. At a
+That id is not the MXL flow id: a controller takes `mxl_flow_id` from
+`transport_params` in the sender's `/active`. A PATCH with an id no flow
+has is accepted, and the input reads its fill.
+The Flow's write lateness excludes the member flow's raise allowance. At a
 committed timing change, the margin change moves both write lateness
 and earliest commit. Changes in D and w move only write lateness.
 A proposal changes neither. Write-ahead and input offsets stay fixed
@@ -67,6 +70,12 @@ id. OPTIONS answers 200, as a browser's preflight needs, and every answer
 allows any origin. A PUT of an existing Receiver's deprecated `target`
 answers 501, any other PUT 404, and any other method 405. An error
 carries the NMOS body `{"code", "error", "debug"}`.
+
+At a first start with an input whose flow is absent, neither this listener
+nor the command API is up until the wait for inputs ends, up to 120 s;
+`/status` shows `startHold` meanwhile. Where an output's geometry follows
+the input, both stay down until its flow is there, so that input cannot
+get its first flow over IS-05.
 
 ## Connection API
 
@@ -155,6 +164,14 @@ refused with the margin needed and the write lateness the set's outputs
 publish. A flow that publishes none is admitted. So is one whose
 definition is not in the domain on the replica that took the PATCH: the
 lateness its IS-04 Flow carries is not looked up at a registry.
+
+An input without a flow at the first start leaves room for a later
+connection: with the defaults to a singleton without inputs and to a set
+without inputs whose output is audio or merged by first arrival
+([Margin floor](verification.md#margin-floor)). A source that waits for
+inputs of its own publishes a later lateness and can need more. For it
+install with a larger `floorMs` on the input; an instance keeps the
+margin it started with.
 
 Each PATCH is a command `mfdk.is05.<sender|receiver>.<port>` in the log.
 It is taken only here: the command API neither lists nor accepts it. A

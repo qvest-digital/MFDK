@@ -305,6 +305,11 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **Engines far apart.** A dial to a peer has 250 ms, so voters further apart
   than that do not connect. A new engine hears nobody while DNS still gives the
   address of the one it replaced.
+  Long before that the contact window is too short: an engine needs 4 ms plus
+  the round trip and the lateness of a report. The window starts at 6 ms and
+  rises by `timing.raiseMs`, 1 ms by default, and at 100 video ticks a second it
+  is never above 7.75 ms. With the defaults keep the round trip between engines
+  below about 3 ms.
 - **A refused start while names do not resolve.** An engine of a set that finds
   a cause to refuse its start while it looks up a peer's name exits only once
   the lookup ends, 10 s where the name server does not answer. Until then it
