@@ -170,8 +170,6 @@ struct Series {
     log_bytes: Gauge,
     late: Gauge,
     roll_departed: Gauge,
-    /// Where the cgroup it reads is mounted.
-    cgroup: String,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
     rejoins: Vec<(&'static str, Counter)>,
@@ -230,7 +228,6 @@ impl Series {
             log_bytes: r.gauge("mfdk_witness_log_bytes", &[]),
             late: r.gauge("mfdk_witness_late", &[]),
             roll_departed: r.gauge("mfdk_replica_roll_departed", &[]),
-            cgroup: mfdk_obs::cgroup::ROOT.into(),
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             rejoins: (mfdk_replica::rejoin::CAUSES.iter())
@@ -343,7 +340,12 @@ impl Series {
             }),
         );
         self.log_bytes.set(w.store.bytes() as f64);
-        mfdk_obs::cgroup::sample(&self.cgroup, &self.throttled, &self.pressure);
+    }
+
+    /// Keeps the throttling and the pressure of the cgroup at `root` in
+    /// their series from now on.
+    fn follow_cgroup(&self, root: &str) -> std::io::Result<()> {
+        mfdk_obs::cgroup::follow(root, self.throttled.clone(), self.pressure.clone())
     }
 }
 
@@ -376,6 +378,9 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => return refuse(78, &e),
     };
+    if let Err(e) = series.follow_cgroup(mfdk_obs::cgroup::ROOT) {
+        return refuse(1, &format!("the cgroup's thread: {e}"));
+    }
     let health = Arc::new(Health::exported(&registry, tai_now));
     let listen = std::env::var("MFDK_OPS_LISTEN").ok();
     let served = mfdk_obs::ops::bind(listen.as_deref())
@@ -535,7 +540,7 @@ mod tests {
         let params = alone(&dir, &series);
         std::fs::write(dir.join("cpu.stat"), "throttled_usec 2500000\n").unwrap();
         std::fs::write(dir.join("cpu.pressure"), "some avg10=12.50\n").unwrap();
-        series.cgroup = dir.to_str().unwrap().into();
+        series.follow_cgroup(dir.to_str().unwrap()).unwrap();
         let health = Health::default();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut sample = |w: &Witness| {
@@ -556,6 +561,15 @@ mod tests {
             assert!(held > 0);
             assert_eq!(sample(&w), [held as f64, LOG_CAP as f64, 0.0]);
             // The throttled time, in seconds, and the pressure of its cgroup.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let unread = "mfdk_process_cpu_pressure_ratio 0\n";
+            while registry.render().contains(unread) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the files were not read"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             for line in [
                 "mfdk_process_cpu_throttled_seconds_total 2.5\n",
                 "mfdk_process_cpu_pressure_ratio 0.125\n",
@@ -618,6 +632,34 @@ mod tests {
             }
             w.raft.shutdown().await.unwrap();
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A read of the cgroup the kernel holds back, here one of a FIFO nobody
+    // writes, holds up no turn, so the heartbeat goes on. The turn runs on a
+    // thread of its own, so one that waits fails the test.
+    #[test]
+    fn a_held_back_cgroup_read_holds_up_no_turn() {
+        let dir = std::env::temp_dir().join(format!("mfdk-witness-held-{}", std::process::id()));
+        let mut series = Series::new(&Registry::new(), []);
+        let params = alone(&dir, &series);
+        let root = dir.to_str().unwrap().to_owned();
+        let stat = std::ffi::CString::new(format!("{root}/cpu.stat")).unwrap();
+        // SAFETY: `stat` ends in a NUL and lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(stat.as_ptr(), 0o600) }, 0);
+        let (done, turn) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let w = leading(params).await;
+                series.follow_cgroup(&root).unwrap();
+                series.sample(&w, &Health::default(), "producing");
+                w.raft.shutdown().await.unwrap();
+            });
+            let _ = done.send(());
+        });
+        turn.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the turn waits for the cgroup's files");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

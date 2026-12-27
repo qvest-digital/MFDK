@@ -20,7 +20,7 @@ The report is printed and written to `target/mfdk/check/report.json`.
 | 0 | no result failed or errored, and every `--require` step ran | done |
 | 1 | a check failed | fix each `fail` |
 | 2 | an error | report it; change no code for it |
-| 3 | refused: the skills are not this `mfdk`'s | `mfdk skills sync`, then run again |
+| 3 | refused: the skills are not this `mfdk`'s | if `Cargo.toml` pins another MFDK commit than this `mfdk` is built from (the reason names it for a builder image's), run the `mfdk` of the pinned commit; else `mfdk skills sync`, then run again |
 
 ## Reading a result
 

@@ -365,8 +365,9 @@ pub fn unstalled(attempt: impl Fn(usize) -> Result<(), String>) {
 
 /// Whether a test fails with the message `failed` where an engine is gone:
 /// its member flow, its listener, its answer, its next line or its process
-/// is missing, or a tick every engine wrote, or the roll gate finds that the
-/// voters left have no majority without the engine to roll.
+/// is missing, or a tick every engine wrote, or what the test polls for does
+/// not come, or the roll gate finds that the voters left have no majority
+/// without the engine to roll.
 fn absence(failed: &str) -> bool {
     let line = failed.lines().next().unwrap_or_default();
     let error = line.strip_prefix("called `Result::unwrap()` on an `Err` value: ");
@@ -376,10 +377,16 @@ fn absence(failed: &str) -> bool {
         "Os { code: 104, ",
         "Os { code: 111, ",
         r#"Custom { kind: Other, error: "invalid response: \"\"" }"#,
+        "Protocol(ResetWithoutClosingHandshake)",
+        r#"Error("EOF while parsing a value", line: 1, column: 0)"#,
     ];
     // A connection closed before its answer is reported as that answer.
     failed.is_empty()
         || error.is_some_and(|e| {
+            // A WebSocket wraps the error of its connection.
+            let e = e
+                .trim_start_matches("HandshakeError::Failure(")
+                .trim_start_matches("Io(");
             gone.iter().any(|g| e.starts_with(g))
                 || e.ends_with("exited past its catch-up budget\"")
                 || e.starts_with("\"mfdk: exit 1: tick ")
@@ -387,6 +394,8 @@ fn absence(failed: &str) -> bool {
         })
         || line.starts_with("no \"mfdk: ") && line.contains("sending half is closed")
         || line.starts_with("no common tally tick from ")
+        || line.contains(": not within ") && line.ends_with(" polls")
+        || line == "no answer"
         || line.contains(r#""event":"replica.roll_refused""#)
             && line.contains(" leaves 1 of 3 voters up, no majority")
         || line.starts_with("assertion failed: ")
@@ -1037,6 +1046,12 @@ fn a_missing_engine_explains_no_wrong_content() {
         unwrapped(&format!("\"mfdk: {BUDGET}, the newest due being 12\"")),
         "no \"mfdk: ready\", channel is empty and sending half is closed, in:\nmfdk: x".into(),
         "no common tally tick from 5, head 7".into(),
+        unwrapped(&format!("Io({refused:?})")),
+        unwrapped(&format!("HandshakeError::Failure(Io({refused:?}))")),
+        unwrapped("Protocol(ResetWithoutClosingHandshake)"),
+        unwrapped("Error(\"EOF while parsing a value\", line: 1, column: 0)"),
+        "a sender that commits: not within 10 polls".into(),
+        "no answer".into(),
         r#"assertion `left == right` failed: {"event":"replica.roll_refused","msg":"roll gate: taking 127.0.0.1:1 leaves 1 of 3 voters up, no majority"}"#.into(),
         "assertion failed: child.try_wait().unwrap().is_none()".into(),
     ] {

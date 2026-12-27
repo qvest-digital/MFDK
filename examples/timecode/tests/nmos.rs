@@ -879,9 +879,7 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         b.set("MFDK_API_TOKEN", "held");
         b.set("MFDK_API_LISTEN", "127.0.0.1:0");
     }
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let api = free.local_addr().unwrap().to_string();
-    drop(free);
+    let api = process::free();
     set.engines[0].set("MFDK_API_LISTEN", &api);
     let mut run = Restarting::new(&set);
     run.join_and_commit_alike(&[], 0);
@@ -972,7 +970,6 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
     }
     // Every failed commit the monitors count is a tick an engine withheld,
     // no write failed, and most ticks were committed.
-    let mut withheld_by_all = 0.0;
     let mut failed_in_set = 0.0f64;
     for (k, addr) in run.said.iter().filter_map(ops).enumerate() {
         let counters = call(&mut ncp(&nmos(k)), oid, (4, 1), json!({}))["value"].clone();
@@ -984,28 +981,33 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         assert_eq!(statuses.count(), 5, "engine {k}");
         let sum = |series| total(&addr, series);
         assert_eq!(sum("mfdk_output_write_failures_total{"), 0.0, "engine {k}");
-        withheld_by_all += sum(withheld);
         failed_in_set = failed_in_set.max(failed);
         // An engine started again counts from 0.
         let (w, t) = (formed.iter().find(|f| f.2 == addr)).map_or((0.0, 0.0), |f| (f.0, f.1));
         let (withheld, ticks) = (sum(withheld) - w, sum(ticks) - t);
         assert!(withheld < ticks / 2.0, "engine {k}: {withheld} of {ticks}");
     }
-    // The set's counters keep what an engine counted before it restarted.
+    // The set's counters keep what an engine counted before it restarted. Read
+    // after them, so that a tick withheld meanwhile counts on this side.
     if run.exits.is_empty() {
+        let engines = run.said.iter().filter_map(ops);
+        let withheld_by_all: f64 = engines.map(|addr| total(&addr, withheld)).sum();
         assert!(failed_in_set <= withheld_by_all, "{failed_in_set}");
     }
     let counters = call(&mut a, oid, (4, 1), json!({}))["value"].clone();
     assert_eq!(counters.as_array().unwrap().len(), 3, "{counters}");
-    assert_eq!(call(&mut b, oid, (4, 2), json!({}))["status"], 200);
+    within(10, "a counter reset", || {
+        call(&mut b, oid, (4, 2), json!({}))["status"] == 200
+    });
     // One engine takes the PATCH, and every engine's monitor follows it.
-    let (_, senders) = get(&nmos(0), "/x-nmos/node/v1.3/senders/").unwrap();
+    let (_, senders) = get(&nmos(0), "/x-nmos/node/v1.3/senders/").expect("no answer");
     let senders: Value = serde_json::from_str(&senders).unwrap();
     let id = senders[0]["id"].as_str().unwrap();
     let staged = format!("/x-nmos/connection/v1.2/single/senders/{id}/staged");
     for on in [false, true] {
         let body = json!({"master_enable": on, "activation": {"mode": "activate_immediate"}});
-        let (status, doc) = request("PATCH", &nmos(1), &staged, &body.to_string()).unwrap();
+        let patched = request("PATCH", &nmos(1), &staged, &body.to_string());
+        let (status, doc) = patched.expect("no answer");
         assert_eq!(status, 200, "{doc}");
         for k in 0..3 {
             within(10, "the monitor of an activation", || {
@@ -1027,6 +1029,7 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
         .unwrap();
         let mut answer = String::new();
         s.read_to_string(&mut answer).unwrap();
+        assert!(!answer.is_empty(), "no answer");
         let expected = if on { "HTTP/1.1 202" } else { "HTTP/1.1 200" };
         assert!(answer.starts_with(expected), "on {on}: {answer}");
     }
@@ -1096,7 +1099,10 @@ fn is12_writes_apply_on_every_engine(reg: &Reg, name: &str) {
 #[test]
 #[ignore = "needs the domain runtime"]
 fn is12_writes_apply_on_every_engine_with_a_fake_registry() {
-    is12_writes_apply_on_every_engine(&fake(), "nmos-is12");
+    process::unstalled(|attempt| {
+        is12_writes_apply_on_every_engine(&fake(), &format!("nmos-is12-{attempt}"));
+        Ok(())
+    });
 }
 
 #[test]

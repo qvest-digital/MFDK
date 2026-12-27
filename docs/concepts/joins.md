@@ -25,7 +25,7 @@ sequenceDiagram
     end
 ```
 
-The diagram leaves out two calls this crate does not make itself:
+The diagram leaves out two calls `mfdk-replica` does not make itself:
 `Store::bind_config` at start, and `Contact::restore` after the install
 or the load. `restore` takes the state as it stands then. It merges the
 timings and rank orders and replaces the clock verdicts, so its result does
@@ -65,7 +65,8 @@ A class-3 component carries content from tick to tick in its signal
 state, the `self` of `process`, which no snapshot holds. After the
 snapshot, a joiner or a replica that resyncs takes that state, its
 core, from a donor and replays the ticks since. The core is the signal
-state as the function encodes it; the MFDK moves it as bytes.
+state as the function encodes it; the MFDK moves it as bytes. Caught up,
+it goes on in [shadow](#shadow): it computes ticks and commits none.
 
 ```mermaid
 sequenceDiagram
@@ -433,8 +434,8 @@ A set grows and shrinks by two voters at a time, so its count stays odd,
 up to the member cap. openraft moves through a joint configuration, and
 the contact core counts both halves meanwhile, and each earlier
 configuration a little longer ([The fence](contact.md#the-fence)). An
-engine that joins commits its first tick about w + 2g after the new
-configuration committed, one that leaves its last when its log stores
+engine that joins commits its first tick about w + 2g
+([Timing](verification.md#timing)) after the new configuration committed, one that leaves its last when its log stores
 the joint one: until then, and from then on, not every voter asks it what
 it did with a tick.
 `membership::next` names the next set.

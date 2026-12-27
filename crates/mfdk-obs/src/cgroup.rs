@@ -1,11 +1,16 @@
 //! The container's CPU throttling and pressure, and its memory limit, from its cgroup v2 files.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use crate::metrics::Gauge;
 
 /// Where the container's cgroup is mounted.
 pub const ROOT: &str = "/sys/fs/cgroup";
+/// How often [`follow`] reads the files.
+const EVERY: Duration = Duration::from_secs(1);
 
 /// The `throttled_usec` of a `cpu.stat`.
 pub fn throttled_usec(cpu_stat: &str) -> Option<u64> {
@@ -28,9 +33,26 @@ pub fn memory_max(root: &str) -> Option<u64> {
     max.trim().parse().ok()
 }
 
+/// Samples the cgroup at `root` once a second into `throttled` and
+/// `pressure`, on a thread of its own, named `cgroup`, until the process
+/// ends. A read waits for a lock of the kernel that every container of
+/// the node shares, so no thread with a heartbeat makes it.
+pub fn follow(root: &str, throttled: Arc<AtomicU64>, pressure: Gauge) -> std::io::Result<()> {
+    let root = root.to_owned();
+    thread::Builder::new()
+        .name("cgroup".into())
+        .spawn(move || {
+            loop {
+                sample(&root, &throttled, &pressure);
+                thread::sleep(EVERY);
+            }
+        })?;
+    Ok(())
+}
+
 /// Raises `throttled` to the time throttled, in us, and sets `pressure`,
 /// each as far as the cgroup at `root` says it.
-pub fn sample(root: &str, throttled: &AtomicU64, pressure: &Gauge) {
+fn sample(root: &str, throttled: &AtomicU64, pressure: &Gauge) {
     let (time, some) = read(root);
     if let Some(t) = time {
         throttled.fetch_max(t, Ordering::Relaxed);

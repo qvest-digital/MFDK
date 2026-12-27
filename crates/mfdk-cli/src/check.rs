@@ -400,6 +400,26 @@ fn tail(bytes: &[u8]) -> String {
     lines[lines.len().saturating_sub(TAIL)..].join("\n")
 }
 
+/// The first error line of clippy's output `text`. Cargo also reports
+/// manifests it cannot read in a git dependency's checkout, such as the
+/// scaffold's templates in the MFDK's, and goes on: an error at a
+/// `Cargo.toml` counts only where there is no other.
+fn first_error(text: &str) -> &str {
+    let mut lines = text.lines().peekable();
+    let mut manifest = None;
+    while let Some(line) = lines.next() {
+        if !line.starts_with("error") {
+            continue;
+        }
+        let at = lines.peek().map_or("", |l| l.trim_start());
+        if !(at.starts_with("--> ") && at.contains("Cargo.toml:")) {
+            return line;
+        }
+        manifest.get_or_insert(line);
+    }
+    manifest.unwrap_or("clippy failed")
+}
+
 // --- environment ---
 
 /// A package of a `Cargo.lock`.
@@ -651,10 +671,7 @@ fn build(function: &Function, triples: &[&str], report: &mut Report) -> bool {
         }
         Ok(out) => {
             let text = tail(&out.stderr);
-            let first = text
-                .lines()
-                .find(|l| l.starts_with("error"))
-                .unwrap_or("clippy failed");
+            let first = first_error(&text);
             Outcome::new(step, Some("MFDK-LNT-001"), Status::Fail, first).saw(
                 "clippy -D warnings, the compute crate's deny list included",
                 &text,
@@ -1017,20 +1034,22 @@ fn keys(function: &Function, native: Option<&[Row]>, breaking: bool, report: &mu
 // --- decisions ---
 
 /// The project skills against the ones this mfdk ships: off them, the
-/// check refuses before any other step, naming `mfdk skills sync`.
+/// check refuses before any other step, naming the pin and `mfdk skills
+/// sync`: a sync by the mfdk of another commit writes that one's skills.
 fn skills(function: &Function, report: &mut Report) -> bool {
     let (step, id) = (Step::Skills, Some("MFDK-SKL-001"));
     let outcome = match crate::skills::stale(&crate::skills::Place::project(&function.dir)) {
         Ok(off) if off.is_empty() => Outcome::new(step, id, Status::Pass, ""),
         Ok(off) => {
             let list: Vec<String> = off.iter().map(|p| p.display().to_string()).collect();
-            Outcome::new(
-                step,
-                id,
-                Status::Fail,
-                "the skills are not this mfdk's; run mfdk skills sync",
-            )
-            .saw("the skills this mfdk ships", &list.join("\n"))
+            let built = crate::new::SOURCE_REV.map(|rev| format!(", built from {rev}"));
+            let reason = format!(
+                "the skills are not this mfdk's{}: if Cargo.toml pins another MFDK commit \
+                 than this mfdk is built from, run that commit's mfdk, else mfdk skills sync",
+                built.unwrap_or_default()
+            );
+            Outcome::new(step, id, Status::Fail, &reason)
+                .saw("the skills this mfdk ships", &list.join("\n"))
         }
         Err(Fail(_, message)) => Outcome::new(step, id, Status::Error, &message),
     };
@@ -1402,6 +1421,22 @@ dependencies = [
         let o = build_outcome(t, false, false, unreachable);
         assert_eq!(o.status, Status::Error);
         assert_eq!(build_outcome(t, true, true, || Ok(())).status, Status::Pass);
+    }
+
+    // What cargo clippy prints for a function that takes the MFDK by git:
+    // first the templates' manifests in the checkout, then the finding.
+    #[test]
+    fn a_lint_names_the_finding_before_a_manifest_cargo_passed_over() {
+        let templates = "error: missing key for inline table element, expected key\n  \
+             --> ../git/checkouts/MFDK/0b82ed8/templates/rust/Cargo.toml:19:10\n   |\n\
+             error: invalid character `{` in package name\n \
+             --> ../git/checkouts/MFDK/0b82ed8/templates/rust/compute/Cargo.toml:5:8\n";
+        let finding = "error: unused variable: `x`\n --> src/main.rs:1:17\n";
+        let first = first_error(templates);
+        assert!(first.contains("missing key"), "{first}");
+        let text = format!("{templates}{finding}error: could not compile `toy`\n");
+        assert_eq!(first_error(&text), "error: unused variable: `x`");
+        assert_eq!(first_error("warning: x\n"), "clippy failed");
     }
 
     // The host builder's linker for the other arch prints the line

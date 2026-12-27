@@ -622,7 +622,8 @@ fn a_build_that_fails_skips_the_steps_that_need_it() {
 }
 
 // Skills off this mfdk's refuse the check before any other step, and
-// the report names the file and `mfdk skills sync`.
+// the report names the file, the pin to compare first and `mfdk skills
+// sync`.
 #[test]
 fn skills_edited_by_hand_refuse_the_check() {
     let tmp = repository();
@@ -634,7 +635,8 @@ fn skills_edited_by_hand_refuse_the_check() {
     assert_eq!(results.len(), 1, "{report:#}");
     let (status, reason) = result(&report, "skills", Some("MFDK-SKL-001"));
     assert_eq!(status, "fail");
-    assert!(reason.contains("mfdk skills sync"), "{reason}");
+    let pin = reason.find("Cargo.toml").expect(reason);
+    assert!(reason.find("mfdk skills sync") > Some(pin), "{reason}");
     assert!(
         results[0]["observed"]
             .as_str()

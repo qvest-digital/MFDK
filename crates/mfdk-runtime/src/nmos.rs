@@ -845,7 +845,7 @@ impl mfdk_nmos::connection::Backend for Connect {
         {
             *read = domain_id(&self.domain).ok_or(Some(Instant::now()));
             if read.is_err() && at.is_none() {
-                let msg = "the domain's domain_def.json gives no id: not ready until it does";
+                let msg = "the domain's domain_def.json cannot be read or gives no id: not ready until it does";
                 log(events::NMOS_DOMAIN_UNREAD, msg, Value::Null);
             }
         }

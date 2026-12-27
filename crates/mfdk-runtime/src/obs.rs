@@ -13,7 +13,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use mfdk_api::telemetry::{Latest, Published};
 use mfdk_describe::telemetry::TelemetryType;
@@ -41,8 +40,6 @@ use crate::secrets::Secrets;
 
 /// The records of the tick thread its ring holds before it drops one.
 pub const RECORDS: usize = 1024;
-/// How often the cgroup files are read.
-const CGROUP_EVERY: Duration = Duration::from_secs(1);
 
 /// The process's [`Obs`], once [`start`] built it.
 pub fn get() -> Option<&'static Obs> {
@@ -325,8 +322,6 @@ pub struct Obs {
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
     ring_shortfall: Gauge,
-    read_cgroup: Mutex<Option<Instant>>,
-    cgroup: String,
     function: String,
     events: Vec<(String, Vec<String>)>,
     records: Mutex<Option<Consumer<Record>>>,
@@ -503,8 +498,6 @@ impl Obs {
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             ring_shortfall: r.gauge("mfdk_process_ring_shortfall_bytes", &[]),
-            read_cgroup: Mutex::default(),
-            cgroup: cgroup::ROOT.into(),
             build: {
                 let mut build = json!({
                     "mfdkVersion": mfdk_obs::VERSION,
@@ -992,8 +985,7 @@ impl Obs {
     }
 
     /// One turn of the supervisor: its heartbeat, the counts kept
-    /// elsewhere, the cgroup once a second and the tick thread's telemetry
-    /// and log records.
+    /// elsewhere and the tick thread's telemetry and log records.
     pub fn sample(&self, s: Sample) {
         self.supervisor_beat.inc();
         self.health.beat(Beat::Supervisor);
@@ -1007,12 +999,6 @@ impl Obs {
         if let Some(tai) = s.kernel_tai {
             self.kernel_tai.set(f64::from(tai));
         }
-        let mut read = self.read_cgroup.lock().unwrap_or_else(|e| e.into_inner());
-        if read.is_none_or(|at| at.elapsed() >= CGROUP_EVERY) {
-            *read = Some(Instant::now());
-            cgroup::sample(&self.cgroup, &self.throttled, &self.pressure);
-        }
-        drop(read);
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ring) = records.as_mut() {
             while let Some(record) = ring.pop() {
@@ -1037,6 +1023,12 @@ impl Obs {
                 json!({"dropped": dropped}),
             );
         }
+    }
+
+    /// Keeps the throttling and the pressure of the cgroup at `root` in
+    /// their series from now on.
+    pub fn follow_cgroup(&self, root: &str) -> std::io::Result<()> {
+        cgroup::follow(root, self.throttled.clone(), self.pressure.clone())
     }
 
     /// The series the peer TLS reports to.
@@ -1609,6 +1601,8 @@ impl Replica {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use mfdk_describe::telemetry::Telemetry;
 
@@ -2492,16 +2486,35 @@ pub(crate) mod tests {
     }
 
     // The throttled time, in seconds, and the pressure of the container's
-    // cgroup reach their series at a turn.
+    // cgroup reach their series. A read the kernel holds back, here one of
+    // a FIFO nobody writes yet, holds up no turn, so the heartbeat goes on.
     #[test]
     fn the_cgroups_throttling_and_pressure_reach_their_series() {
         let cgroup = tempfile::tempdir().unwrap();
-        let file = |name: &str, text: &str| std::fs::write(cgroup.path().join(name), text).unwrap();
-        file("cpu.stat", "throttled_usec 2500000\n");
-        file("cpu.pressure", "some avg10=12.50\n");
-        let mut o = obs("singleton");
-        o.cgroup = cgroup.path().to_str().unwrap().into();
-        o.sample(Sample::default());
+        let stat = cgroup.path().join("cpu.stat");
+        let path = std::ffi::CString::new(stat.to_str().unwrap()).unwrap();
+        // SAFETY: `path` ends in a NUL and lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        std::fs::write(cgroup.path().join("cpu.pressure"), "some avg10=12.50\n").unwrap();
+        let o = Arc::new(obs("singleton"));
+        // On a thread of its own, so a turn that waits fails the test.
+        let (done, turn) = std::sync::mpsc::channel();
+        let (of, root) = (o.clone(), cgroup.path().to_str().unwrap().to_owned());
+        std::thread::spawn(move || {
+            of.follow_cgroup(&root).unwrap();
+            of.sample(Sample::default());
+            let _ = done.send(());
+        });
+        turn.recv_timeout(Duration::from_secs(10))
+            .expect("the turn waits for the cgroup's files");
+        let pressure = "mfdk_process_cpu_pressure_ratio";
+        assert_eq!(value(&o.registry.render(), pressure), 0.0);
+        std::fs::write(&stat, "throttled_usec 2500000\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while value(&o.registry.render(), pressure) == 0.0 {
+            assert!(Instant::now() < deadline, "the files were not read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let text = o.registry.render();
         assert_eq!(
             value(&text, "mfdk_process_cpu_throttled_seconds_total"),

@@ -124,16 +124,11 @@ pub fn red_009(run: &Run) -> Outcome {
         modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
         READY_WITHIN.as_secs()
     );
-    let mut outcome = Outcome::pass(RED_009, &expected);
-    for mode in modes {
-        let o = installed(run, RED_009, &expected, mode, run.chart, |rel| {
+    let mut outcome = each(RED_009, &expected, modes, |mode| {
+        installed(run, RED_009, &expected, mode, run.chart, |rel| {
             cold(run, mode, rel)
-        });
-        if o.status != Status::Pass {
-            outcome = o;
-            break;
-        }
-    }
+        })
+    });
     if run.function && outcome.status == Status::Pass {
         outcome.observed.push_str(&format!(
             "; engine pods mount {} at /run/mxl",
@@ -168,8 +163,8 @@ pub fn red_001(run: &Run) -> Outcome {
     if modes.is_empty() {
         return Outcome::fail(RED_001, expected, "the profile offers no replicated mode");
     }
-    for mode in modes {
-        let o = installed_with(
+    each(RED_001, &expected, modes, |mode| {
+        installed_with(
             run,
             RED_001,
             &expected,
@@ -181,7 +176,7 @@ pub fn red_001(run: &Run) -> Outcome {
                     return Ok(Err(why));
                 }
                 let (engines, _) = pods(run.cluster, rel)?;
-                if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                if let Err(why) = settled(run.cluster, rel, &engines)? {
                     return Ok(Err(why));
                 }
                 let (victim, uid) = match control::failover(run.cluster, rel, &engines) {
@@ -195,27 +190,47 @@ pub fn red_001(run: &Run) -> Outcome {
                 if let Err(why) = replaced(run.cluster, ns, &victim, &uid)? {
                     return Ok(Err(why));
                 }
-                if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                if let Err(why) = settled(run.cluster, rel, &engines)? {
                     return Ok(Err(format!("after {victim} came back: {why}")));
                 }
-                if let Err(why) = drained(run.cluster, ns, &engines)? {
+                if let Err(why) = drained(run.cluster, rel, &engines)? {
                     return Ok(Err(why));
                 }
                 ready(run, rel)
             },
-        );
+        )
+    })
+}
+
+/// Runs `case` in each of `modes` up to the first it does not pass in. A
+/// pass observed what the pass in each mode did.
+fn each(
+    id: &'static str,
+    expected: &str,
+    modes: Vec<Mode>,
+    case: impl Fn(Mode) -> Outcome,
+) -> Outcome {
+    let mut passed = Outcome::pass(id, expected);
+    for mode in modes {
+        let o = case(mode);
         if o.status != Status::Pass {
             return o;
         }
+        passed.observed += o.observed.strip_prefix(expected).unwrap_or_default();
     }
-    Outcome::pass(RED_001, expected)
+    passed
 }
 
 /// Drains the node of the first of `engines` as node maintenance does. The
 /// others keep committing, and while it is away the disruption budget
 /// refuses the eviction of the second. With the node back in service the
 /// engine turns Ready and every engine commits.
-fn drained(cluster: &Cluster, ns: &str, engines: &[String]) -> Result<Result<(), String>, Infra> {
+fn drained(
+    cluster: &Cluster,
+    rel: &Release,
+    engines: &[String],
+) -> Result<Result<(), String>, Infra> {
+    let ns = &rel.namespace;
     let pod = |name: &str| cluster.get(&["get", "pod", name, "-n", ns]);
     let node = |pod: &Value| {
         pod["spec"]["nodeName"]
@@ -259,7 +274,7 @@ fn drained(cluster: &Cluster, ns: &str, engines: &[String]) -> Result<Result<(),
     if let Err(why) = replaced(cluster, ns, away, uid)? {
         return Ok(Err(why));
     }
-    advancing(cluster, ns, engines)
+    Ok(settled(cluster, rel, engines)?.map(drop))
 }
 
 /// MFDK-RED-007: at 2 + W the witness pod is deleted. Both engines keep
@@ -285,7 +300,7 @@ pub fn red_007(run: &Run) -> Outcome {
             let [witness] = &witnesses[..] else {
                 return Ok(Err(format!("{} witness pods, not one", witnesses.len())));
             };
-            if let Err(why) = advancing(run.cluster, ns, &engines)? {
+            if let Err(why) = settled(run.cluster, rel, &engines)? {
                 return Ok(Err(why));
             }
             let uid = delete(run.cluster, ns, witness)?;
@@ -433,9 +448,10 @@ pub fn cfg_004(run: &Run) -> Outcome {
 }
 
 /// Runs `check` on a release of `chart` installed in `mode` in a namespace
-/// of its own, keeps the namespace's evidence unless it passes, and
-/// removes the release and the namespace, also after an install that
-/// failed or was refused, so the next install finds the nodes free.
+/// of its own, keeps the namespace's evidence unless it passes, names the
+/// last exits of its pods in what a pass observed, and removes the release
+/// and the namespace, also after an install that failed or was refused, so
+/// the next install finds the nodes free.
 fn installed(
     run: &Run,
     id: &'static str,
@@ -467,7 +483,17 @@ fn installed_with(
         Err(e) => Err(e),
     };
     let mut o = match checked {
-        Ok(Ok(())) => Outcome::pass(id, expected),
+        Ok(Ok(())) => match pod_list(run.cluster, &namespace) {
+            Ok(pods) => {
+                let mut o = Outcome::pass(id, expected);
+                let exits = exits(&pods);
+                if !exits.is_empty() {
+                    o.observed += &format!("; in mode {}{exits}", mode.name());
+                }
+                o
+            }
+            Err(e) => Outcome::error(id, &e),
+        },
         Ok(Err(why)) => Outcome::fail(id, expected, format!("mode {}: {why}", mode.name())),
         Err(e) => Outcome::error(id, &e),
     };
@@ -595,14 +621,26 @@ fn cold(run: &Run, mode: Mode, rel: &Release) -> Result<Result<(), String>, Infr
 
 /// Waits up to [`READY_WITHIN`] for the release to turn ready.
 fn ready(run: &Run, rel: &Release) -> Result<Result<(), String>, Infra> {
+    let look = || {
+        let ready = rel.handle(run.cluster)?;
+        Ok(ready.map_err(|why| format!("the handle not ready: {why}")))
+    };
+    wait(READY_WITHIN, look, || pod_list(run.cluster, &rel.namespace))
+}
+
+/// Asks `look` every 2 s until it says Ok. Past `limit` it fails with the
+/// last answer and the [`exits`] of `pods`.
+fn wait<T>(
+    limit: Duration,
+    mut look: impl FnMut() -> Result<Result<T, String>, Infra>,
+    pods: impl FnOnce() -> Result<Value, Infra>,
+) -> Result<Result<T, String>, Infra> {
     let start = Instant::now();
     loop {
-        match rel.handle(run.cluster)? {
-            Ok(()) => return Ok(Ok(())),
-            Err(why) if start.elapsed() >= READY_WITHIN => {
-                return Ok(Err(format!("the handle not ready: {why}")));
-            }
+        match look()? {
+            Err(why) if start.elapsed() >= limit => return Ok(Err(why + &exits(&pods()?))),
             Err(_) => thread::sleep(Duration::from_secs(2)),
+            done => return Ok(done),
         }
     }
 }
@@ -1095,15 +1133,15 @@ fn delete(cluster: &Cluster, namespace: &str, pod: &str) -> Result<String, Infra
 }
 
 /// Waits up to [`READY_WITHIN`] until every engine is available and
-/// commits, and returns the engine StatefulSet. Availability can lag a
+/// commits, and returns the engine StatefulSet. An engine can exit 75 to
+/// join again beside a ready release, and availability can lag that
 /// restart, so one attempt establishes both.
 fn settled(
     cluster: &Cluster,
     rel: &Release,
     engines: &[String],
 ) -> Result<Result<Value, String>, Infra> {
-    let start = Instant::now();
-    loop {
+    let look = || {
         let set = engine_set(cluster, rel)?;
         let why = if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
             match advancing(cluster, &rel.namespace, engines)? {
@@ -1113,11 +1151,9 @@ fn settled(
         } else {
             "not every engine available".into()
         };
-        if start.elapsed() >= READY_WITHIN {
-            return Ok(Err(format!("the set did not settle: {why}")));
-        }
-        thread::sleep(Duration::from_secs(2));
-    }
+        Ok(Err(format!("the set did not settle: {why}")))
+    };
+    wait(READY_WITHIN, look, || pod_list(cluster, &rel.namespace))
 }
 
 /// Waits up to [`READY_WITHIN`] until `pod` is a Ready pod other than
@@ -1144,6 +1180,38 @@ fn replaced(
         }
         thread::sleep(Duration::from_secs(2));
     }
+}
+
+fn pod_list(cluster: &Cluster, namespace: &str) -> Result<Value, Infra> {
+    cluster.get(&["get", "pods", "-n", namespace])
+}
+
+/// How each of `pods` that restarted or stopped last exited, to end a
+/// message with.
+fn exits(pods: &Value) -> String {
+    let pods = pods["items"].as_array().into_iter().flatten();
+    pods.filter_map(last_exit).collect()
+}
+
+/// `; POD last exited CODE: MESSAGE`, from the termination message, or
+/// Kubernetes' reason where the process left none. None where no container
+/// of `pod` has exited.
+fn last_exit(pod: &Value) -> Option<String> {
+    let containers = pod["status"]["containerStatuses"].as_array()?;
+    let t = containers
+        .iter()
+        .flat_map(|c| [&c["state"], &c["lastState"]])
+        .map(|s| &s["terminated"])
+        .find(|t| t.is_object())?;
+    let why = match t["message"].as_str() {
+        Some(message) => format!(": {}", message.trim().replace('\n', " ")),
+        None => format!(" without a message, reason {}", t["reason"]),
+    };
+    Some(format!(
+        "; {} last exited {}{why}",
+        name(pod),
+        t["exitCode"]
+    ))
 }
 
 /// Whether a container of `pod` exited with `code`, now or before its
@@ -1631,6 +1699,63 @@ mod tests {
         assert_eq!(moved(missing(), "a"), Ok(true));
         let down = Infra("connection refused".into());
         assert_eq!(moved(Err(down.clone()), "a"), Err(down));
+    }
+
+    #[test]
+    fn a_wait_that_fails_names_the_last_exit_of_a_pod() {
+        let pod =
+            |status| json!({"metadata":{"name":"f-1"},"status":{"containerStatuses":[status]}});
+        let gone =
+            json!({"terminated":{"exitCode":75,"reason":"Error","message":"rejoin: diverged\n"}});
+        let want = Some("; f-1 last exited 75: rejoin: diverged".to_owned());
+        let running = json!({"running":{}});
+        assert_eq!(last_exit(&pod(json!({"state":gone,"lastState":{}}))), want);
+        assert_eq!(
+            last_exit(&pod(json!({"state":running,"lastState":gone}))),
+            want
+        );
+        assert_eq!(
+            last_exit(&pod(json!({"state":running,"lastState":{}}))),
+            None
+        );
+        assert_eq!(last_exit(&json!({"metadata":{"name":"f-1"}})), None);
+        let silent = json!({"terminated":{"exitCode":128,"reason":"StartError"}});
+        assert_eq!(
+            last_exit(&pod(json!({"state":silent,"lastState":gone}))).unwrap(),
+            r#"; f-1 last exited 128 without a message, reason "StartError""#
+        );
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_limit_with_the_exits() {
+        let mut looks = 0;
+        let look = || {
+            looks += 1;
+            assert_eq!(looks, 1, "asked again past the limit");
+            Ok(Err::<(), _>("not ready".into()))
+        };
+        let pods = json!({"items":[{"metadata":{"name":"f-1"},"status":{"containerStatuses":[
+            {"lastState":{"terminated":{"exitCode":1,"message":"late"}}}]}}]});
+        assert_eq!(
+            wait(Duration::ZERO, look, || Ok(pods)),
+            Ok(Err("not ready; f-1 last exited 1: late".into()))
+        );
+    }
+
+    #[test]
+    fn a_pass_in_every_mode_observed_what_each_did() {
+        let modes = vec![Mode::Lockstep, Mode::TwoPlusWitness];
+        let passed = |mode: Mode| {
+            let mut o = Outcome::pass(RED_001, "all commit");
+            o.observed += &format!("; in mode {}", mode.name());
+            o
+        };
+        let o = each(RED_001, "all commit", modes.clone(), passed);
+        assert_eq!(o.status, Status::Pass);
+        assert_eq!(o.observed, "all commit; in mode n; in mode 2w");
+        let failed = |mode: Mode| Outcome::fail(RED_001, "all commit", mode.name());
+        let first = failed(Mode::Lockstep);
+        assert_eq!(each(RED_001, "all commit", modes, failed), first);
     }
 
     #[test]

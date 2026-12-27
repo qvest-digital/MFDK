@@ -357,6 +357,8 @@ for a lost race to create the marker. The record outlives the exit, so
 rises across the container's restarts, and `MfdkReplicaRejoining` fires
 on a pod that rejoins more than twice in 30 min.
 
+### An engine that diverged
+
 A built engine that diverged takes the set's state again as a fresh
 incarnation. While an engine peer of its config hash commits, of any
 compatibility key, and has no `Departure` in the log, it asks for a
@@ -431,6 +433,8 @@ state. Only a set whose engines are all in that case stays dark. Each logs
 `replica.diverged` with a null `unit`, and `MfdkReplicaDiverged` fires.
 Then only deleting every pod of the set is left, which starts it on the
 default state.
+
+### The first entry of a new group
 
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.

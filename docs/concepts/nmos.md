@@ -95,7 +95,7 @@ Every PATCH that changed something, or still can, leaves one
 [audit record](../reference/http-api.md#audit) per port. A refused one
 leaves an `nmos.write_refused` event instead, under the event rate limit,
 whose `count` is the refusals since the one before it. An engine takes 256
-connections at once, then 20 a second, and answers 503 past that; a cancel
+such PATCHes at once, then 20 a second, and answers 503 past that; a cancel
 is not counted. So no client can fill the log. IS-12 writes are counted
 apart at the same rate, so an engine takes 40 writes a second over both,
 and each engine of a set counts its own.
@@ -359,9 +359,6 @@ at every current registry after the last step completes, and goes on
 stopping after 2 s where one does not answer. A roll keeps
 the Node registered, also when an engine already replaced is evicted
 while another rolls. A stopped singleton leaves its Node to expire.
-
-The changed configuration hash requires a
-[fresh set](../guides/upgrade.md#a-running-set).
 
 ## IS-12 device model
 

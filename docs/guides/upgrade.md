@@ -524,17 +524,12 @@ git -C "$checkout" switch "$original"
 [Known limits](../concepts/limits.md#which-updates-keep-the-output) lists which
 updates keep the output.
 
-The configuration hash now covers the port names in order, so it changed
-for every function, and that requires a fresh set, even with NMOS off: an
-engine refuses a log or a snapshot bound to another hash with exit 78.
-Stop every old engine and witness before starting the new set with empty
-stores. A rolling upgrade or rollback across this boundary is unsafe. A
-snapshot also carries the connections made through IS-05 and the values
-written through [IS-12](../concepts/nmos.md#is-12-device-model).
-
-**Replacement loses state.** The chart stores logs and snapshots in
-memory volumes that disappear with the pods. The new set starts from
-the chart values without the previous command history or saved state.
+**A new installation loses state.** Where the table asks for one, uninstall
+the release first, so that every old engine and the witness are gone before
+the new set starts. The chart stores a set's logs and snapshots in memory
+volumes that disappear with the pods. The new set starts from the chart
+values, without the previous commands, the connections made through IS-05
+or the values written through [IS-12](../concepts/nmos.md#is-12-device-model).
 
 The function name `nmos` is reserved. Set `nmos.clusterSeed` whenever
 the Node API runs, even without a registry. See [Deploy](deploy.md).

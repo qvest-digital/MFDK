@@ -280,11 +280,16 @@ snapshot's boundary, `Commands::last()` is then not the record's, and
 the replica restarts unhalted with the commands the fault fell on
 applied. That is bounded and does not crash-loop: if the restored state
 faults again, that fault is recorded on it, and the next restart halts
-on it. A Void of one of the commands diverges the replica.
+on it. A Void, the [verdict](#the-leaders-verdict) that takes a command
+out on every replica, of one of the commands diverges the replica.
 
 A record whose first command is no longer pending, because a verdict
 voiding it committed before the restart, halts nothing: the tick no
 longer applies what faulted.
+
+In the diagram A_v is the instant a Void applies at. A Void that reached
+the replica too late for it is held unresolved, until the leader
+restamps it, which gives it a later A_v, or lets the command stand.
 
 ```mermaid
 stateDiagram-v2

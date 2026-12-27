@@ -481,14 +481,19 @@ before that.
 To call off an upgrade that is still rolling, run
 `helm rollback NAME REVISION` too.
 
+Roll a set back with Helm 4: 4.2.2 was run. Helm 3.19.0 installs and upgrades,
+but its rollback fails with `no Secret with the name` and the peer CA's
+Secret, and the StatefulSet stays on the new version.
+
 Name the revision to go back to. `helm rollback NAME` without one takes the
 revision before the last, and an upgrade the gate refused is a revision too,
 `failed` in `helm history NAME`. Take the newest one before the stuck upgrade
-that is not `failed`. If an earlier upgrade was stuck as well, its revision
-does not say so: `helm history` calls it `Upgrade complete`. Go back past it
-too. Where that revision is older than a [revoked key](#revoke-a-key), do not
-roll back: run the upgrade to the old version given there, within the same
-11 minutes.
+that is neither `failed` nor described as `Rollback ... failed`: the next
+successful upgrade turns a failed rollback into `superseded`. If an earlier
+upgrade was stuck as well, its revision does not say so: `helm history` calls
+it `Upgrade complete`. Go back past it too. Where that revision is older than
+a [revoked key](#revoke-a-key), do not roll back: run the upgrade to the old
+version given there, within the same 11 minutes.
 
 1. Where the new witness does not start, for example because its image cannot
    be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then
@@ -694,7 +699,7 @@ After a change of the session key or the API token, run `helm upgrade` with
 the version and values in use, so that a revision holds the new key. A
 revision from before holds the old one. `helm rollback` to it fails with a
 conflict on the Secret, and may have changed the other objects by then; with
-`--force-conflicts`, or with Helm 3, it brings the revoked key back. To go
+`--force-conflicts` it brings the revoked key back. To go
 back past the change, upgrade to the old version instead, which keeps the
 Secret as it is in the cluster:
 

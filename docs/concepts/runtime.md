@@ -16,6 +16,11 @@ For an idle engine, check [held starts](#the-lane) and
 [corrective commands](faults.md#halting-on-a-fault) and
 [rollback restrictions](faults.md#replay-failures-and-rollback).
 
+Below, a [lane](scheduler.md#the-tick-loop) is one clock domain with its
+inputs and outputs, a [member flow](mxl-io.md#writing-a-member-flow) one
+engine's own copy of an output, and the opener the thread that opens the
+input flows, again after a loss.
+
 ```text
 main thread                         other threads
   --mfdk-describe: print, exit 0
@@ -168,10 +173,44 @@ after a restart. Replace `POD` with the pod name.
 | no `exit.failed` in the previous log | The process was killed or crashed: `OOMKilled` as its last state is the [memory limit](../reference/chart.md#pods), the event `Killing` names the probe, liveness or startup, that ended it |
 | rollout stuck | [After a refused or stuck upgrade](../reference/chart.md#after-a-refused-or-stuck-upgrade) and the voters still up |
 
+To replace one engine or the witness, delete its pod only while every
+other voter, the witness included, is ready. The set writes only with a
+majority of its voters, and a pod deleted beside one that is down can
+take it: the output stops, and commands held in memory can be lost.
+
+To drain a node, run
+`kubectl drain NODE --ignore-daemonsets --delete-emptydir-data`, one node at
+a time and only while every voter is ready: the store goes with the pod, and
+the replacement takes the set's commands from the others. It needs a node
+that runs no other voter of the set, else it stays `Pending` until the
+drained node is back.
+
 Before rolling back or deleting a pod, read the
 [fault record restrictions](faults.md#the-fault-record),
 [rollback limits](faults.md#halting-on-a-fault) and
 [stale pod after a revert](departures.md#the-pod-a-revert-left-behind).
+
+### A lost node
+
+The pod of an engine or a witness on a node that is gone still shows
+`Running` for some minutes, then `Terminating`, and is not replaced until the
+node is removed from the cluster.
+
+If more than one voter is unreachable, first try to bring their nodes
+back: they can be cut off rather than dead, and without a majority of the
+stores the set [restarts empty](replication.md#restart-empty), without its
+commands. For a node that stays lost:
+
+1. Power the node off, and make sure that it is off. An engine that still
+   runs there can write beside its replacement.
+2. Remove it: `kubectl delete node NODE`.
+3. The replacement starts on another node that runs no other voter of the
+   set, an engine only on the arch of the other engines. Without such a
+   node it stays `Pending`: add one.
+4. Until every voter is ready, start no update and delete no other pod.
+
+Never delete the pod by force: its replacement would start while the old
+engine may still run.
 
 ## The lane
 
@@ -686,6 +725,7 @@ roles](../reference/http-api.md#identity-and-roles) for exceptions.
 | `fence` | SCHED_OTHER: n and 2w, the fence's decisions, as the lane hands a tick over and every 500 us |
 | `leader` | SCHED_OTHER: n and 2w, the leader's namings and decisions, every 100 ms |
 | `secrets` | SCHED_OTHER: with a declared secret, its reload every 10 s |
+| `cgroup` | SCHED_OTHER: the cgroup's CPU throttling and pressure, every second; the read waits for a lock of the kernel that every container of the node shares, so the main thread, whose heartbeat `/livez` follows, does not make it |
 
 The `fence` and `leader` threads each run until the stop. The main
 thread watches both: one that ends before it, as a panic ends it, stops

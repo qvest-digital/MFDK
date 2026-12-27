@@ -196,7 +196,8 @@ other arch's needs.
 
 To test the generated function in every offered mode, follow
 [Kind](../reference/check.md#kind) on a host with libmxl. With the
-local images from the install guide and the matching witness image,
+local images from the install guide and the matching
+[witness image](../reference/kind.md#running-it),
 run `mfdk check --require kind --builder mfdk-builder:host --runtime mfdk-runtime:host`
 in the function directory. Each case appears in the check report.
 

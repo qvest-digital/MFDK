@@ -22,14 +22,14 @@ flowchart TD
   h -- no --> k{"new compatibility key?"}
   k -- no --> r["engine by engine:<br/>the output goes on"]
   k -- yes --> s{"keeps state?"}
-  s -- no --> p["the output passes over once:<br/>no gap unless an engine is lost meanwhile"]
+  s -- no --> p["the output passes over once:<br/>the engines leave no gap unless<br/>one is lost meanwhile"]
   s -- yes --> x["stops at the first new engine,<br/>the old version stays on air:<br/>install anew, commands are lost"]
 ```
 
 | update of a set | output | commands |
 |---|---|---|
 | same config hash, compatibility key, snapshot format and wire version, and every command the set runs unchanged | kept | kept |
-| new compatibility key, no state kept | kept; the content changes at one tick, and a fault during the update can interrupt it | kept |
+| new compatibility key, no state kept | kept by the engines, while the merged output can have a short gap, below; the content changes at one tick, and a fault during the update can interrupt it | kept |
 | new compatibility key, state kept | the update stops, the old version stays on air; a new installation interrupts it | lost with the new installation |
 | new config hash, or a command removed or changed | the same, with exit 78 | lost with the new installation |
 | new snapshot format, or no wire version in common | the same, but the [roll gate](../reference/chart.md#roll-gate) refuses it before a pod is replaced | lost with the new installation |
@@ -82,12 +82,18 @@ update only while every engine is ready.
 - **Readers of the merged output.** The merged output goes on without being
   opened again only where the reading node can replace a member flow of the
   merge in place. Elsewhere the merge is built again as an engine is replaced,
-  and its readers open the output again.
+  and on every node as the definition of the output's set changes. Its readers
+  then open the output again. A function built with the MFDK does so once its
+  input's head stood still for 2 s, or 50 ticks if that is longer, and
+  reads the [fill](mxl-io.md#input-state-and-source) until then.
+- **The merged output as it passes to a new key.** The merge can lack some
+  tenths of a second that an engine wrote, on some nodes and not on others.
 
 ### A refused update
 
-- **Going back.** Use `helm rollback`, and the set keeps its commands. An
-  upgrade to the old version instead can be refused by the
+- **Going back.** Use `helm rollback` of
+  [Helm 4](../reference/chart.md#after-a-refused-or-stuck-upgrade), and the set
+  keeps its commands. An upgrade to the old version instead can be refused by the
   [roll gate](../reference/chart.md#roll-gate), which counts the failed engine
   as down. Without a witness, delete a pod of the failed version that
   [stays](departures.md#the-pod-a-revert-left-behind). The
@@ -132,8 +138,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   writes beside it until a report tells it of that tick.
 - **A difference nobody compares.** L2 outputs are not compared, video is
   [sampled](verification.md#unit-hashes), and engines that are all silent or
-  black look equal whatever state they hold. If one engine is wrong, restart it
-  while another writes.
+  black look equal whatever state they hold. If one engine is wrong, delete
+  its pod, but only while
+  [every other voter is ready](runtime.md#an-unready-pod).
 - **Two engines, or less than a majority that agrees.** There is no third
   opinion: where two differ, the engine named first stays on air, also if it is
   the wrong one. Both write until the first unit that differs is compared,
@@ -147,7 +154,8 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **A fault that comes and goes.** With less than a majority that agrees, an
   engine that lost returns once its units are equal again, also on black or
   silence, and writes other content again for about 0.1 s each time the fault
-  is back. Restart it.
+  is back. Delete its pod, but only while
+  [every other voter is ready](runtime.md#an-unready-pod).
 - **Suspect audio ticks that recur beside an engine that lost.** Where less than
   a majority agrees and no state is kept, a naming can put the engine that lost
   first again. Both then write until the suspect ticks stop, as no whole audio
@@ -170,8 +178,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   verified clocks to lie within twice the guard of each other; clocks already at
   its edge can then be further apart.
 - **Pods deleted by force, or a lost node.** An engine that still runs where
-  Kubernetes no longer sees it can write beside its replacement. Power a lost
-  node off before removing it, and replace one pod at a time.
+  Kubernetes no longer sees it can write beside its replacement. Follow the
+  [steps for a lost node](runtime.md#a-lost-node), and replace one pod at a time.
 - **A gap in an input copied from another node.** Where the copy does not show
   it, one engine can read the gap as content.
 
@@ -181,7 +189,7 @@ A set withholds a tick rather than write it differently. These cases remain.
   written. It resumes once they do.
 - **Every engine diverged and none can recover.** This takes a fault that
   halted all of them, or snapshots that all hold a command dropped later
-  ([Restart empty](replication.md#restart-empty)); `MfdkReplicaDiverged` fires.
+  ([how](replication.md#an-engine-that-diverged)); `MfdkReplicaDiverged` fires.
   Delete every pod of the set: it starts on its default state, without the
   commands.
 - **A late command beside an engine that hangs.** Where a command commits too
@@ -257,6 +265,9 @@ A set withholds a tick rather than write it differently. These cases remain.
 
 ## Operation
 
+- **A function in C.** Only the example is packaged as an image:
+  [no tool](../reference/c-abi.md#image) writes the lock a C function needs
+  to start.
 - **Less redundancy while an engine is away.** Until a replaced or repaired
   engine is back, the set survives one fault less. Of two engines the one left
   is compared with nothing.
@@ -271,15 +282,20 @@ A set withholds a tick rather than write it differently. These cases remain.
   second departure is [not granted](departures.md#a-start-on-the-store-it-departed-with).
   It ends without one, at most 66 s after its
   [wait at the gate](departures.md#the-gate) has run out.
-- **A lost node.** Its engine is replaced only once the node is removed from the
-  cluster.
+- **A lost node.** Its engine is replaced only once the node is
+  [removed from the cluster](runtime.md#a-lost-node).
 - **Pods deleted directly, node shutdown, eviction by the kubelet.** The
   disruption budget covers [none of them](departures.md#the-gate), so they can
   take the majority. An evicted engine also waits at most 66 s for another to
   take the only good state; past that the state is lost.
+- **A node that stops draining container logs.** An engine or a witness there can
+  wait as it writes a log line. Its `/livez` then answers 503, and the kubelet
+  restarts the container though the function did not fail.
 - **Host stalls.** An engine that falls further behind than its
   [catch-up budget](scheduler.md#a-ticks-instants), 10 ms at 1 ms ticks, exits
-  and joins again.
+  and joins again. While one of three voters is away, a stall of another one
+  leaves no majority: the output can miss ticks for about as long, or, if the
+  stalled engine exits, until it is back.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,

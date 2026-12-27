@@ -389,10 +389,7 @@ fn rt_lint(function: &Function) -> Outcome {
     match run {
         Ok(out) if !out.status.success() => {
             let text = tail(&out.stderr);
-            let first = text
-                .lines()
-                .find(|l| l.starts_with("error"))
-                .unwrap_or("clippy failed");
+            let first = first_error(&text);
             Outcome::new(step, id, Status::Fail, first)
                 .saw("no call of the RT deny list in the library", &text)
         }
