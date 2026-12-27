@@ -678,9 +678,9 @@ fn receiver() -> Port {
     }
 }
 
-// An input switched off and on again. The reducer runs ahead of the clock,
-// and an activation leaves the reader time to open, so until the second activation applies the observer still sees the
-// input closed: that says nothing of the flow it reads from there, which
+// An input switched off and on again. The observer asks for the routes now
+// and then, so for some ticks from the second activation on it still sees
+// the input closed: that says nothing of the flow it reads from there, which
 // stays live. The floor of a flow it committed raises the margin,
 // at most to its ceiling.
 #[test]
@@ -740,7 +740,6 @@ fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
             assert!(Instant::now() < deadline, "not activated");
             std::thread::sleep(Duration::from_millis(1));
         };
-        assert!(tai_now() < on, "the reducer runs ahead of the clock");
         let down = |until: u64| {
             while tai_now() < until {
                 let live = run.live.timeline().lock().unwrap();
@@ -753,7 +752,7 @@ fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
-        down(on);
+        down(on + 200_000_000);
         see(on, true);
         down(on + 1_500_000_000);
         assert_eq!(sent.join().unwrap(), on);
@@ -762,6 +761,52 @@ fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
     let (status, listed) = request(run.api, "GET", "/api/v1/commands", "", "");
     assert_eq!(status, 200, "{listed}");
     assert!(!listed.to_string().contains("mfdk.is05"), "{listed}");
+    run.end();
+}
+
+// The input closed goes down in the very tick an activation applies at: what
+// was seen of it closed is not entered for the flow it reads from there. The
+// hold of 60 ms runs from the tick that first saw it closed, so it ends in
+// that tick or one beside it, as the reducer wakes.
+#[test]
+fn an_input_judged_in_the_tick_it_is_switched_on_in_stays_up() {
+    let dir = memory();
+    let domain = tempfile::tempdir().unwrap();
+    let run = run(dir.path());
+    let (c, _) = connect(run.path.clone(), domain.path());
+    let port = receiver();
+    let see = |route, readable: bool| {
+        *run.seen.lock().unwrap() = vec![Seen {
+            readable,
+            route,
+            ..Seen::default()
+        }];
+    };
+    let sleep_to = |at: u64| std::thread::sleep(Duration::from_nanos(at.saturating_sub(tai_now())));
+    let switch = |on: bool, status: u16, activation: Value| {
+        let body = json!({"master_enable": on, "activation": activation});
+        let answer = run.patched(&c, &port, body);
+        assert_eq!(answer.0, status, "{}", answer.1);
+    };
+    for early in [70, 90].repeat(6) {
+        switch(false, 200, json!({"mode": "activate_immediate"}));
+        let off = c.state(&port).active.expect("active").2;
+        see(off, true);
+        let later = json!({"mode": "activate_scheduled_relative", "requested_time": "0:500000000"});
+        switch(true, 202, later);
+        let on = c.state(&port).pending.expect("pending").1;
+        sleep_to(on - early * 1_000_000);
+        see(off, false);
+        sleep_to(on + 10_000_000);
+        see(on, true);
+        // Before the vote for it held, which would bring it up again.
+        sleep_to(on + 40_000_000);
+        let up = (run.live.timeline().lock().unwrap().observed()).live_at(0, on);
+        assert!(
+            up,
+            "down from its activation on, {early} ms after it closed"
+        );
+    }
     run.end();
 }
 

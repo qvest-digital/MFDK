@@ -398,7 +398,9 @@ impl Single {
     /// apply at `start`: `InputLiveness` once an input's readability held
     /// against its state for the hold, `InputFlow` and `InputHistory` as a
     /// set of one engine enters them. What was seen under another route than
-    /// the input reads by at `start` says nothing of it there.
+    /// the input reads by at `start` says nothing of it there, and nothing
+    /// was seen yet under the route of an activation still to apply at
+    /// `start`.
     pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) -> Result<(), Exit> {
         let bodies: Vec<Body> = {
             let commands = self.commands.get();
@@ -406,7 +408,12 @@ impl Single {
             let there = |input: u16| {
                 let command = self.receivers.get(usize::from(input));
                 let route = command.and_then(|c| crate::routes::route_at(observed, c, start));
-                route.map_or(0, |r| r.at) == seen[usize::from(input)].route
+                let applies = (commands.pending()).any(|(slot, e)| {
+                    slot.0 <= start
+                        && Some(&e.name) == command
+                        && crate::routes::activates(slot.0, &e.args).is_some()
+                });
+                !applies && route.map_or(0, |r| r.at) == seen[usize::from(input)].route
             };
             let mut bodies: Vec<Body> = (0..)
                 .zip(seen)
