@@ -413,7 +413,8 @@ set's `spec.replicas` at n. The Job has `backoffLimit` 0,
 `activeDeadlineSeconds` 300 and the label
 `mfdk.qvest-digital.com/gate: <release>`;
 `helm.sh/hook-delete-policy: before-hook-creation` keeps a failed Job
-until the next attempt. It reads `/replicas` on each voter's ops port
+until the next attempt. The live StatefulSet owns the Job, so Kubernetes
+deletes it after `helm uninstall`. It reads `/replicas` on each voter's ops port
 through the peer Service and refuses while
 
 - two answering voters other than a rolling one do not hear each other
@@ -492,9 +493,14 @@ roll back: run the upgrade to the old version given there, within the same
    names the wire version or the snapshot format, or the new engine exits 78
    for the config hash, a command or the stored state, or it finds no memory to
    copy, where the function keeps state and the compatibility key is new. If
-   pods were replaced, go back with `helm rollback NAME REVISION`, which keeps
+   pods were replaced, go back with `helm rollback NAME REVISION`, which warns
+   `resource exists on cluster but not in original release` for the peer CA's
+   Secret, as expected, and keeps
    the commands, with a new witness that does not start within the 11 minutes. Install the
-   version anew when the output may stop; the commands are then lost.
+   version anew when the output may stop; the commands are then lost:
+   `helm uninstall NAME`, then
+   `kubectl wait --for=delete --timeout=300s pod -l app.kubernetes.io/instance=NAME`,
+   then `helm install`.
 3. After a rollback of N engines, delete the pod of the failed version if it
    [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
    `kubectl delete pod`, never with `--force`. Kubernetes 1.37 replaces it by
