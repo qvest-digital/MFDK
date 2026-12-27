@@ -17,7 +17,7 @@
 //! A record is kept by the replica that received its command, for the
 //! last [`RECORDS`] commands it received.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -871,8 +871,9 @@ impl<R: Route> Served<R> {
         let (outcomes, waits) =
             (std::mem::take(&mut held.0).into_iter()).partition(|o| o.0 <= through);
         held.0 = waits;
-        let (settled, waits) = (std::mem::take(&mut held.1).into_iter())
-            .partition(|(id, _)| !held.0.iter().any(|o| o.1 == *id));
+        let waiting: BTreeSet<CommandId> = held.0.iter().map(|o| o.1).collect();
+        let (settled, waits) =
+            (std::mem::take(&mut held.1).into_iter()).partition(|(id, _)| !waiting.contains(id));
         held.1 = waits;
         (outcomes, settled)
     }
@@ -884,9 +885,9 @@ impl<R: Route> Served<R> {
         let mut c = self.commands.get();
         let (outcomes, settled, through) = (c.take_outcomes(), c.take_settled(), c.product().0);
         let moved = self.through.swap(through, Ordering::Relaxed) != through;
-        let news = !outcomes.is_empty() || !settled.is_empty();
+        let arrived = !outcomes.is_empty() || !settled.is_empty();
         let (outcomes, settled) = self.release(outcomes, settled);
-        let news = news || !outcomes.is_empty() || !settled.is_empty();
+        let news = arrived || !outcomes.is_empty() || !settled.is_empty();
         let mut tracked = lock(&self.tracked);
         for (_, id, admitted) in &outcomes {
             let Some(t) = tracked.0.get_mut(id) else {

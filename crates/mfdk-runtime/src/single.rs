@@ -401,6 +401,7 @@ impl Single {
     /// the input reads by at `start` says nothing of it there, and nothing
     /// was seen yet under the route of an activation still to apply at
     /// `start`.
+    ///
     /// Ends with the exit of a journal write that failed.
     pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) -> Result<(), Exit> {
         self.writer.check()?;
