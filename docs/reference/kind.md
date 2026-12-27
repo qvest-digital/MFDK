@@ -129,8 +129,18 @@ the cluster is.
 The runner renders the descriptor with `--image` and `--library` as
 [`mfdk-render`](chart.md#rendering-a-chart) does. It sets only the mode
 keys the profile offers. A lockstep-only profile gets its default
-engine count. Each output id is a stable UUID derived from the
+engine count. Each flow id is a stable UUID derived from the
 namespace and port.
+
+Each declared input gets an entry on a flow nobody writes. An input family
+gets its least count of members, named `<family>-00` and on; one whose name
+pattern refuses these names fails. The first start of each release waits
+120 s for the absent flows, so each case takes that much longer per mode.
+An output that follows an input's geometry is
+[not built](../concepts/runtime.md#geometry-from-an-input) without that
+flow, so a function with one passes MFDK-RED-009 and MFDK-CFG-004 and fails
+MFDK-RED-001, MFDK-RED-007, MFDK-CFG-003, MFDK-NMS-001 and MFDK-NMS-002
+where they apply.
 
 The kit uses an in-memory `emptyDir` per pod. With `--function`, the
 runner installs the pinned mxl-k8s chart with CSI off. The kernel

@@ -52,18 +52,35 @@ pub fn flow_id(namespace: &str, port: &str) -> String {
 
 pub const DOMAIN: &str = "/run/mxl/domain";
 
+/// The ports a run configures for the declared `input`: its own name, or
+/// for a family its least count of members, `<family>-00` and on.
+fn input_ports(input: &Value) -> Vec<String> {
+    let name = input["name"].as_str().unwrap_or_default();
+    match input["cardinality"]["min"].as_u64() {
+        Some(min) => (0..min).map(|k| format!("{name}-{k:02}")).collect(),
+        None => vec![name.to_owned()],
+    }
+}
+
+/// The values of one install: an entry in `mfdk.io` per output and input,
+/// the inputs' on flows nobody writes, and the mode's keys.
 /// Select only keys exposed by the profile. Function runs share the
 /// agent's node directory and run without real-time capabilities.
 pub fn values(descriptor: &Value, mode: Mode, namespace: &str, function: bool) -> Value {
-    let io: Vec<Value> = descriptor["components"][0]["outputs"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let entry = |direction: &str, port: &str, id: String| json!({"direction": direction, "port": port, "type": "MxlFlow", "id": id});
+    let component = &descriptor["components"][0];
+    let ports = |side: &str| component[side].as_array().into_iter().flatten();
+    let outputs = ports("outputs")
         .filter_map(|o| o["name"].as_str())
-        .map(|port| {
-            json!({"direction": "Output", "port": port, "type": "MxlFlow", "id": flow_id(namespace, port)})
-        })
-        .collect();
+        .map(|port| entry("Output", port, flow_id(namespace, port)));
+    let inputs = ports("inputs").flat_map(input_ports).map(|port| {
+        entry(
+            "Input",
+            &port,
+            flow_id(namespace, &format!("inputs/{port}")),
+        )
+    });
+    let io: Vec<Value> = outputs.chain(inputs).collect();
     let mut values = json!({"mfdk": {"io": io}});
     let modes = Mode::offered(descriptor);
     if modes == [Mode::Lockstep] {
@@ -284,6 +301,33 @@ mod tests {
         assert_eq!(seeded(&on), "kind");
         on["nmos"]["is04"] = json!(false);
         assert_eq!(seeded(&on), Value::Null);
+    }
+
+    // An engine refuses an input io.json does not configure, and an input
+    // may bear an output's name, whose flow it must not read.
+    #[test]
+    fn an_instance_configures_each_input_on_a_flow_of_its_own() {
+        let mut d = descriptor();
+        d["components"][0]["inputs"] = json!([
+            {"name": "timecode"},
+            {"name": "mic", "namePattern": "^mic-[0-9]{2}$", "cardinality": {"min": 2, "max": 4}},
+            {"name": "aux", "namePattern": "^aux-[0-9]{2}$", "cardinality": {"min": 0, "max": 4}},
+        ]);
+        let v = values(&d, Mode::Singleton, "ns", true);
+        let io = v["mfdk"]["io"].as_array().unwrap();
+        let ports: Vec<_> = io.iter().map(|e| (&e["direction"], &e["port"])).collect();
+        assert_eq!(
+            json!(ports),
+            json!([
+                ["Output", "timecode"],
+                ["Input", "timecode"],
+                ["Input", "mic-00"],
+                ["Input", "mic-01"]
+            ])
+        );
+        let ids: std::collections::BTreeSet<_> =
+            io.iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), io.len(), "a flow configured twice");
     }
 
     #[test]
