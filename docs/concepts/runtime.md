@@ -278,9 +278,10 @@ A singleton's margin M is the largest of its inputs' floors, each less
 the input's content offset in input periods, a period being one index
 at the input's rate: `floorMs` where declared, else under `auto` two
 input periods and at least 12 ms. Without inputs M is 0. M at start
-counts an audio input at the rate of its flow there then, and one whose
-flow is absent not at all. Each open of an audio input computes the
-input's floor at its flow's rate off the tick thread, and the lane
+counts an audio input at the rate of its flow there then, and an input
+whose flow is absent at the [absent floor](verification.md#margin-floor).
+Each open of an audio input computes the input's floor at its flow's
+rate off the tick thread, and the lane
 raises M to it, never lowers it, from the tick after the open on,
 logged as the `input.margin` event. The
 outputs' W stays at the M of the first start, which a later start
@@ -554,10 +555,9 @@ two need more than the starting w leaves them: 2 ms at 120 a second,
 At the set's first start slot 0 reads
 every input's flow first, waiting up to 120 s for one not there yet, its
 start held `inputs_pending` meanwhile: M is the largest floor of the
-inputs ([Margin floor](verification.md#margin-floor)), a followed input
-still absent then taking none and any other absent input its configured
-or default floor. Slot 0 creates the bootstrap marker carrying that
-timing, enters it as the first timing entry and adds no learner before
+inputs, an input still absent counting at its absent floor ([Margin
+floor](verification.md#margin-floor)). Slot 0 creates the bootstrap
+marker carrying that timing, enters it as the first timing entry and adds no learner before
 it is in the log. Every start takes the starting timing from the log,
 and waits for it, before its schedule and member flows exist: its member
 flows publish W and E from it, its lane starts at the margin in force,

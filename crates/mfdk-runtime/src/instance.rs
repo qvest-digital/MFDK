@@ -79,14 +79,15 @@ impl<F: Component> Instance<'_, '_, F> {
     pub(crate) fn starting_values(&self) -> Result<Starting, Exit> {
         let (obs, domain, math) = (self.obs, self.domain, self.math);
         let (threads, signals) = (self.threads, self.signals);
-        let ClockDomain { rate, block, .. } = *self.clock;
+        let ClockDomain {
+            rate, block, depth, ..
+        } = *self.clock;
         let deadline = Instant::now() + INPUTS_WAIT;
         let mut signalled = None;
         obs.health.start(0);
         let (m, default_floor) = starting_margin(
             &self.inputs,
-            &self.followed,
-            (rate, block, self.guard),
+            (rate, block, depth, self.guard),
             |flow| domain.flow_def(flow).ok(),
             |absent| {
                 obs.health.beat(Beat::Supervisor);
@@ -122,10 +123,12 @@ impl<F: Component> Instance<'_, '_, F> {
     /// A read of every input that waits for no flow, for a `Restart` that
     /// finds no bootstrap marker: an absent input takes the default floor.
     pub(crate) fn read_inputs(&self) -> Option<Starting> {
-        let ClockDomain { rate, block, .. } = *self.clock;
+        let ClockDomain {
+            rate, block, depth, ..
+        } = *self.clock;
         let read = |flow: &str| self.domain.flow_def(flow).ok();
-        let (rbg, wait) = ((rate, block, self.guard), |_: &[&str]| false);
-        let (m, default_floor) = starting_margin(&self.inputs, &self.followed, rbg, read, wait);
+        let (tick, wait) = ((rate, block, depth, self.guard), |_: &[&str]| false);
+        let (m, default_floor) = starting_margin(&self.inputs, tick, read, wait);
         let timing = self.floor(m).ok()?;
         Some(Starting {
             timing,

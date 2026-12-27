@@ -68,7 +68,7 @@ fn configure(b: &mut Booking, redundancy: &str) {
     );
 }
 
-/// Writes each member's flow in the domain at `dir`, its constant on
+/// Writes sources' flows in the domain at `dir`, each its constant on
 /// every sample, a few milliseconds ahead of the clock until dropped.
 struct Sources {
     stop: Arc<AtomicBool>,
@@ -76,7 +76,13 @@ struct Sources {
 }
 
 impl Sources {
+    /// Each member's flow, which names no lateness.
     fn start(dir: &Path) -> Sources {
+        Sources::of(dir, MEMBERS.map(|(_, id, value)| (id, value, None, false)))
+    }
+
+    /// Flows of an id, a constant, a write lateness and an ordered merge.
+    fn of(dir: &Path, flows: [(&'static str, f32, Option<i64>, bool); 3]) -> Sources {
         let stop = Arc::new(AtomicBool::new(false));
         let dir = dir.to_owned();
         let stopped = stop.clone();
@@ -84,16 +90,16 @@ impl Sources {
             // SAFETY: the path holds the domain runtime's libmxl.
             let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
             let domain = Domain::open(&libmxl, &dir).unwrap();
-            let mut writers: Vec<_> = MEMBERS
+            let mut writers: Vec<_> = flows
                 .iter()
-                .map(|(port, id, value)| {
+                .map(|(id, value, lateness, ordered_merge)| {
                     let def = FlowDef {
                         id: (*id).into(),
-                        label: (*port).into(),
-                        group_hint: format!("source:{port}"),
-                        lateness: None,
+                        label: (*id).into(),
+                        group_hint: format!("source:{id}"),
+                        lateness: lateness.map(|w| (w, 0)),
                         its_shift: Vec::new(),
-                        ordered_merge: false,
+                        ordered_merge: *ordered_merge,
                         rate: rate(),
                         essence: Essence::Audio { channels: 1 },
                     };
@@ -291,6 +297,126 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
         thread::sleep(Duration::from_millis(50));
     }
     engines.end();
+}
+
+/// The flows sources started late write, in the order of the members'
+/// names: a singleton's, a replicated generator's, which is merged in
+/// order, and one that names no lateness.
+const LATE: [(&str, f32, Option<i64>, bool); 3] = [
+    (
+        "0b6e4c1d-7f38-4a52-9d0e-3c8a5b2f7e14",
+        0.25,
+        Some(1_100_000),
+        false,
+    ),
+    (
+        "6d2a9f73-1e4b-4c85-b7d6-8f0c3e5a1b92",
+        0.5,
+        Some(19_000_000),
+        true,
+    ),
+    ("f93c7b05-5a8d-4e16-8b2f-2d7e6c4a0f38", 0.75, None, false),
+];
+
+/// Connects each member of `engine`, started without its sources, to a flow
+/// of [`LATE`] over IS-05, and waits until the flows `outputs` carry them.
+fn connected_late(dir: &Path, nmos: &str, outputs: &[String], tend: &mut dyn FnMut()) {
+    // The first start waits 120 s for its inputs, its listeners closed, and
+    // a set answers 503 while it has no leader.
+    let deadline = Instant::now() + 3 * STUCK;
+    let mut ask = |method: &str, path: &str, body: &str| loop {
+        let path = format!("/x-nmos/{path}");
+        match process::request(method, nmos, &path, body) {
+            Some((status, answer)) if status != 503 && status != 423 => {
+                let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                break (status, answer);
+            }
+            last => assert!(Instant::now() < deadline, "{method} {path}: {last:?}"),
+        }
+        tend();
+        thread::sleep(Duration::from_millis(200));
+    };
+    // A set's engines serve no receiver until one of them registers.
+    while ask("GET", "node/v1.3/receivers/", "").1 == serde_json::json!([]) {
+        assert!(Instant::now() < deadline, "no receiver");
+        thread::sleep(Duration::from_millis(200));
+    }
+    let _sources = Sources::of(&dir.join("mxl"), LATE);
+    let sender = "a1c3e5f7-2b4d-4f60-8a9c-1d3e5f7a9b0c";
+    let at = LATE[2].0;
+    while !dir
+        .join(format!("mxl/{at}.mxl-flow/flow_def.json"))
+        .exists()
+    {
+        assert!(Instant::now() < deadline, "no source");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut answers = Vec::new();
+    for (n, (flow, ..)) in LATE.iter().enumerate() {
+        let (_, receivers) = ask("GET", "node/v1.3/receivers/", "");
+        let port = format!("audio-in-0{n}");
+        let of_port = |r: &&serde_json::Value| r["label"].as_str().unwrap().ends_with(&port);
+        let receiver = receivers.as_array().unwrap().iter().find(of_port).unwrap();
+        // Active on the flow it was started with, whose sender nobody named.
+        let unnamed = serde_json::json!({"active": true, "sender_id": null});
+        assert_eq!(receiver["subscription"], unnamed);
+        let id = receiver["id"].as_str().unwrap();
+        let staged = format!("connection/v1.2/single/receivers/{id}/staged");
+        let body = serde_json::json!({
+            "master_enable": true, "sender_id": sender,
+            "transport_params": [{"mxl_flow_id": flow}],
+            "activation": {"mode": "activate_immediate"},
+        });
+        let (status, answer) = ask("PATCH", &staged, &body.to_string());
+        println!("{port}: {status} {answer}");
+        answers.push(status);
+        let node = format!("node/v1.3/receivers/{id}");
+        let named = serde_json::json!({"active": true, "sender_id": sender});
+        while status == 200 && ask("GET", &node, "").1["subscription"] != named {
+            assert!(Instant::now() < deadline, "{port} names no sender");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert_eq!(answers, [200; 3]);
+    members_on_their_channels(&dir.join("mxl"), outputs, tend);
+}
+
+// The ordinary use of a receiver: the function starts first, and its
+// inputs are connected once their sources exist.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_started_first_is_connected_to_its_sources_later() {
+    let mut b = Booking::new("late");
+    configure(&mut b, r#"{"enabled":false,"witness":false}"#);
+    let nmos = process::free();
+    b.set("MFDK_NMOS_LISTEN", &nmos);
+    b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+    b.set("MFDK_AUTH_MODE", "off");
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let rest = lines(&mut child);
+    let mut engines = Engines(vec![(child, rest)]);
+    connected_late(&b.dir, &nmos, &[FLOW.to_string()], &mut || {});
+    engines.end();
+}
+
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_set_started_first_is_connected_to_its_sources_later() {
+    let mut set = Set::new("late", 3, false);
+    for b in &mut set.engines {
+        configure(b, r#"{"enabled":true,"witness":false}"#);
+        b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+        b.set("MFDK_AUTH_MODE", "off");
+    }
+    let flows: Vec<String> = (0..3).map(|k| member_flow_id(FLOW, k)).collect();
+    let nmos = &set.engines[0]
+        .env
+        .iter()
+        .find(|(k, _)| *k == "MFDK_NMOS_LISTEN");
+    let nmos = nmos.unwrap().1.clone();
+    let mut run = Restarting::from_engines(&set, set.launch());
+    connected_late(&set.dir, &nmos, &flows, &mut || run.tend());
+    run.end();
 }
 
 /// Runs `set` on its members until every engine writes them to the

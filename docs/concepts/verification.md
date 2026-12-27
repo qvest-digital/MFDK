@@ -439,6 +439,16 @@ allowance its W carries. Where the entry carries its digest alone, or the defini
 tag, the floor is the input's `floorMs`, else two input periods and at
 least 12 ms. Either is less the input's content offset in input periods.
 
+An input whose flow is absent when the first start's wait ends, as one
+connected later over [IS-05](nmos.md#connection-api) is, counts towards
+the starting margin at its absent floor: its `floorMs`, else the larger
+of two input periods and what the flow of a replicated generator needs,
+at the domain's own rate, block and depth and the default raise
+allowance. With a guard of 6 ms that is 53.2 ms for audio, whose merge is
+ordered, 40 ms at 50p and 80 ms at 25p. The outputs publish that margin
+for the instance's life, so they are as much later as it exceeds what the
+inputs that were there need.
+
 When an `InputFlow` commits, the leader enters a timing that raises M
 to the largest floor of the flow each input reads and those scheduled
 after it, up to the raise allowance. A flow another replaced counts no
