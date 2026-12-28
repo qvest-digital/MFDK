@@ -1209,7 +1209,10 @@ fn a_command_above_a_snapshot_is_not_decided_again_after_a_set_restart() {
         let mut k = Harness.first_index_from(rate(), tai_now());
         let mut rx = start(s, &first, k, &stop);
         assert!(withholds(&mut rx, 0), "no commit is known yet");
-        let below = first.raft.metrics().borrow().last_applied.unwrap();
+        // The log publishes what it applied some time after the start.
+        let applied = || first.raft.metrics().borrow().last_applied;
+        wait("the log is open", || applied().is_some());
+        let below = applied().unwrap();
         assert!(below.index < index);
         first.exchange.with(|c, _| c.note_commit(below));
         let ahead = 2 * W_ARM_NS;
