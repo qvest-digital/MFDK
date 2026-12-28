@@ -373,6 +373,9 @@ fn absence(failed: &str) -> bool {
     let error = line.strip_prefix("called `Result::unwrap()` on an `Err` value: ");
     let gone = [
         "NotFound",
+        // Its flow, opened while the engine removes or writes it: libmxl's
+        // unknown error, which other causes give too.
+        r#"Mxl { call: "mxlCreateFlowReader", status: 1 }"#,
         "Os { code: 32, ",
         "Os { code: 104, ",
         "Os { code: 111, ",
@@ -1040,6 +1043,7 @@ fn a_missing_engine_explains_no_wrong_content() {
     for gone in [
         String::new(),
         unwrapped("NotFound"),
+        unwrapped(r#"Mxl { call: "mxlCreateFlowReader", status: 1 }"#),
         unwrapped(&format!("{refused:?}")),
         unwrapped(&format!("{empty:?}")),
         unwrapped("\"engine 2 exited past its catch-up budget\""),
@@ -1065,6 +1069,7 @@ fn a_missing_engine_explains_no_wrong_content() {
         "HTTP/1.1 500 no\r\n\r\nNotFound".into(),
         r#"assertion `left == right` failed: {"event":"replica.roll_refused","msg":"roll gate: other"}"#.into(),
         unwrapped("Error(\"expected value\", line: 1, column: 1)"),
+        unwrapped(r#"Mxl { call: "mxlCreateFlowReader", status: 2 }"#),
         format!("engine 1 exited; it said:\nmfdk: {BUDGET}"),
     ] {
         assert!(!absence(&wrong), "{wrong}");
