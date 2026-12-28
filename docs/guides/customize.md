@@ -121,7 +121,9 @@ helm upgrade NAME CHART -f VALUES --set mfdk.component.replicas=5 --set replicaC
 
 The first is done once `status.currentRevision` of the StatefulSet equals
 `status.updateRevision`. Before that, and where one upgrade takes both steps,
-the chart refuses the second. The output, the state and the commands are kept.
+the chart refuses the second. The state and the commands are kept, and the
+engines miss no tick, but the merged output can have a
+[short gap](../concepts/limits.md#which-updates-keep-the-output) at each step.
 
 From 3 to 7 the set goes through 5: `replicaCount` is a majority of N. A
 smaller N takes one upgrade, with `replicaCount` at its default or at the new N.

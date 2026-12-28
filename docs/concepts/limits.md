@@ -29,8 +29,8 @@ flowchart TD
 | update of a set | output | commands |
 |---|---|---|
 | same config hash, compatibility key, snapshot format and wire version, and every command the set runs unchanged | kept | kept |
-| a larger N (`mfdk.component.replicas`) | kept, in [two upgrades](../guides/customize.md#change-the-number-of-engines) | kept |
-| a smaller N | kept, from 7 to 3 [through 5](../guides/customize.md#change-the-number-of-engines) | kept |
+| a larger N (`mfdk.component.replicas`) | kept by the engines, while the merged output can have a short gap at each of the [two upgrades](../guides/customize.md#change-the-number-of-engines), below | kept |
+| a smaller N | kept by the engines, while the merged output can have a short gap, below; from 7 to 3 [through 5](../guides/customize.md#change-the-number-of-engines) | kept |
 | new compatibility key, no state kept | kept by the engines, while the merged output can have a short gap, below; the content changes at one tick, and a fault during the update can interrupt it | kept |
 | new compatibility key, state kept | the update stops, the old version stays on air; a new installation interrupts it | lost with the new installation |
 | new config hash, or a command removed or changed | the same, with exit 78 | lost with the new installation |
@@ -41,6 +41,12 @@ flowchart TD
 | without the [`persistent`](../reference/descriptor.md#profile-and-mode-keys) profile | interrupted while the pod is replaced | lost |
 | `persistent`, same config hash and [journal format](reducer.md#a-singletons-journal), and every command it ran unchanged | interrupted while the pod is replaced | kept |
 | `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is [reverted](../reference/chart.md#after-a-refused-or-stuck-upgrade) or installed anew | kept by a revert, lost with a new installation |
+
+An upgrade of a singleton installed before its StatefulSet had
+`podManagementPolicy: Parallel` is refused with `field is immutable`, and the
+old pod stays on air. Without `persistent`, run `kubectl delete statefulset
+RELEASE-COMPONENT --cascade=orphan` and then the same `helm upgrade`; a
+`persistent` one is installed anew.
 
 [Change classes](change-classes.md) says which change is which. Start an
 update only while every engine is ready.
@@ -101,6 +107,15 @@ update only while every engine is ready.
   reads the [fill](mxl-io.md#input-state-and-source) until then.
 - **The merged output as it passes to a new key.** The merge can lack some
   tenths of a second that an engine wrote, on some nodes and not on others.
+- **The merged output as the number of engines changes.** Each node builds the
+  merged flow again when the list of members changes, and again when the flow
+  of a new member first appears there. So growing a set by two engines
+  interrupts it once at the first upgrade and once or twice at the second, and
+  shrinking it interrupts it once. Its readers open it again. Measured on five
+  nodes with mxl-k8s 1.1.0-rc.76, not guaranteed: up to 45 ms of audio at 1 ms
+  ticks missing at each upgrade, and of a data flow at 50 ticks a second at most one
+  tick, once five. The first tick after such a gap in audio can start with
+  silence. The engines missed no tick.
 
 ### A refused update
 
@@ -249,6 +264,10 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **A read missed by the engine on air.** With state kept, that tick is written
   only once every other engine has reported on it. It is dark while one of them
   is taking a state.
+- **An input that arrives at the edge.** With state kept, engines can judge one
+  late input differently, each [by its own copy](mxl-io.md#reading-by-index).
+  Those that fail more ticks of it than the engine on air can diverge, leave
+  and [join again](commit-and-withhold.md#bad-ticks-and-carried-state).
 - **An engine hangs or a link breaks as the writing engine withdraws.** The next
   naming comes 1 s after the last, so the pause can last 1 to 2.5 s.
 - **The new leader is lost while the old one leaves.** In a set of three, a
