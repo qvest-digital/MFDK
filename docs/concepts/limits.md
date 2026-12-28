@@ -114,8 +114,11 @@ update only while every engine is ready.
   shrinking it interrupts it once. Its readers open it again. Measured on five
   nodes with mxl-k8s 1.1.0-rc.76, not guaranteed: up to 45 ms of audio at 1 ms
   ticks missing at each upgrade, and of a data flow at 50 ticks a second at most one
-  tick, once five. The first tick after such a gap in audio can start with
-  silence. The engines missed no tick.
+  tick, once five. The engines missed no tick.
+- **The start of a merged audio flow.** Wherever a node builds the merged flow
+  anew, also as its first reader there opens it, the first tick can start with
+  silence. A reader that looks back past that tick finds silence too, although
+  the engines wrote content then.
 
 ### A refused update
 
@@ -381,7 +384,10 @@ A set withholds a tick rather than write it differently. These cases remain.
   that has the memory exits, the memory
   [begins anew](commit-and-withhold.md#no-engine-with-a-memory); the commands
   stay. Engines on one machine can stall at once: run them on separate nodes,
-  with their CPU reserved.
+  with their CPU reserved. On a virtual machine its host can also stop a CPU,
+  which neither a reserved CPU nor real-time priority prevents. Measured on one
+  type of machine: about 30 ms once a minute, longer than the budget at 1 ms
+  ticks. The node's steal time shows it.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,
