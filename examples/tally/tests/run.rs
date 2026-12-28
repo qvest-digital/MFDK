@@ -302,11 +302,7 @@ fn a_wrong_grain_beside_a_budget_exit_fails_at_once() {
 fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
     process::unstalled(|attempt| {
         let mut set = Set::new(&format!("remap-{attempt}"), 3, false);
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
+        let addr = process::free();
         for engine in &mut set.engines {
             engine.write("io.json", &io());
             engine.set("MFDK_AUTH_MODE", "off");
