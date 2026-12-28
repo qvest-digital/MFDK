@@ -42,6 +42,26 @@ leaves that extension unstopped, the others stop, and the process exits
 78. A hook that panics exits 1, but a panic in `drain` is only logged,
 and the drains not yet called are skipped.
 
+A SIGTERM while the start is held calls `stop` alone. During the first read
+of the inputs, up to 120 s, and while a set waits for its log, the process
+then exits 0 even where a `stop` fails. In a later hold, such as for a
+followed input, a failed `stop` gives the exit.
+
+For a function with a hard-rt domain, [`mfdk check`](../reference/check.md)
+lints the whole library with the RT deny list, the hooks included, though
+they may lock, wait and print. Put
+this on the `impl Hooks` and on each item only the hooks use, never on the
+crate, which would open `process` too:
+
+```rust
+#[allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "off the tick threads"
+)]
+```
+
 | hook | deadline |
 |---|---|
 | `configure` | 1 s |
