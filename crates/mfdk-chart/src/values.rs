@@ -589,9 +589,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             .collect();
         component_values.insert("replicas".into(), r["default"].clone());
         component_schema.insert("replicas".into(), json!({"enum": n}));
-        if modes == [Mode::Lockstep] {
-            replica_counts.extend(n.iter().copied().map(Value::from));
-        }
+        replica_counts.extend(n.iter().copied().map(Value::from));
         counts = n;
     }
     mfdk.insert("component".into(), Value::Object(component_values));
@@ -800,9 +798,9 @@ fn describe_properties(
         describe(schema, vocab::RESERVED_PARAMETER, &text);
     }
     let parked = "0 parks the instance, 1 runs it";
-    let text = if modes == [Mode::Lockstep] {
+    let text = if modes.contains(&Mode::Lockstep) {
         format!(
-            "0 parks the instance; 1, or the count mfdk.component.replicas ({})\nholds, runs it with every engine.",
+            "0 parks the instance, 1 runs it with every engine of its mode. In lockstep\n{} runs that many, a majority of mfdk.component.replicas: the first step\nof growing a running set.",
             counted(counts)
         )
     } else {

@@ -87,7 +87,7 @@ Each check refuses the start with exit 78 and names its cause:
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
 | libmxl-monitoring | the engine serves [IS-12](nmos.md#status-monitors) and the library does not load, or lacks a function or the snapshot layout MFDK is built for |
 | the switch points | n and 2w: an audio output's blocks start on a [page](verification.md#unit-hashes) less than once every 60 s, so a departing engine could not [hand the output over](commit-and-withhold.md#where-a-key-can-switch) in time |
-| the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
+| the compatibility key | the descriptor declares a content-affecting extension the lock does not pin |
 
 The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,
 the MXL domain from `MFDK_MXL_DOMAIN` and the lock from `MFDK_LOCK`. The

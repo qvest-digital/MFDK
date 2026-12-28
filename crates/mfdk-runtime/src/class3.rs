@@ -465,11 +465,7 @@ where
         };
         if let Failed::Fault { stage, at } = failed {
             faulted = Some(at);
-            let stage = match stage {
-                Stage::Reduce => "reduce",
-                Stage::Derive => "derive",
-                Stage::Process => "process",
-            };
+            let stage = stage.as_str();
             let tick = j.schedule.tick_from(at);
             log::log(
                 events::REPLICA_REPLAY_FAULT,

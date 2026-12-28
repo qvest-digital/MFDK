@@ -26,13 +26,20 @@ stateDiagram-v2
 
 A successor is an engine voter of the newest configuration, not held
 silent, that neither departs nor reports itself diverged
-(`Contact::successor`). `Drain` returns the
-step for each instant: `HandOver`, `Wait` (unready, the departure
-reported in the contact reports), `Write { until: A }`, or `Leave`,
-naming the step a deadline cut short. A voter whose own `Departure`
-committed withholds every tick from A, or from when it learnt of the
-commit if that was later, for the skew budget, so the merge reads it as
-skipped from there.
+(`Contact::successor`). A diverged leader, and a witness where no such
+engine stays, [hand over to a departing one
+too](#the-hand-over-by-silence). `Drain` returns the step for each
+instant: `HandOver`, `Wait` (unready, the departure reported in the
+contact reports), `Write { until: A }`, or `Leave`, naming the step a
+deadline cut short. A voter whose own `Departure` committed withholds
+every tick from A, or from when it learnt of the commit if that was
+later, for the skew budget, so the merge reads it as skipped from there.
+
+Once its writers are released, however it came to leave, an engine sends
+one last contact report and then none: it decides no tick, while its
+process still joins its other threads. The others then hold it silent, so
+a tick that needs [evidence](commit-and-withhold.md#evidence) does not
+wait for that.
 
 ## Classes
 
@@ -55,7 +62,7 @@ whatever its peers report.
 | class | from | gate | hands over | asks for a `Departure` |
 |---|---|---|---|---|
 | stop | `spec.replicas` 0, StatefulSet or instance deleting or gone | no | no | no |
-| roll | revision not the StatefulSet's update revision | yes | yes | yes |
+| roll | revision not the StatefulSet's update revision, ordinal below `spec.replicas` | yes | yes | yes |
 | all departing | every other engine voter reports departing, none of them for a roll or a resync | no | no | no |
 | scale-in | ordinal at or above `spec.replicas` | no | yes | yes, then the voter is removed |
 | eviction | any other API answer: eviction, drain, node shutdown | no | yes | yes |
@@ -86,14 +93,16 @@ each request `Contact::grant` passes:
 ```text
 ungated request ----------------------------------------> Departure
 gated request --(none outstanding, for a resync no
-                 gated one; a roll or unknown:
+                 gated one but an overdue resync;
+                 a roll or unknown:
                  every voter of the newest configuration
                  in contact; a resync: the voters heard
                  without it a majority of every set, a
                  donor commits, every other engine heard,
                  built, not filling, and committing,
-                 withdrawn, diverged or withholding for
-                 its key alone)-------------------------> one Departure:
+                 withdrawn, diverged, withholding for its
+                 key alone, or away for its own resync
+                 for over 120 s)-------------------------> one Departure:
                                                           witness first,
                                                           then lowest id
 the leader's own, gated or not, while another voter
@@ -150,7 +159,7 @@ the leadership over.
 
 | bound | value | applies to |
 |---|---|---|
-| `T_GATE` | 120 s | a gated wait |
+| `T_GATE` | 120 s | a gated wait, and how long a resync waits for the return of one that left for its own before it |
 | grace less `DRAIN` and 10 s | 660 s at a 736 s grace | a roll at 2 + W: the witness's gated wait, and an engine's whose wait finds the witness out of contact at `T_gate` |
 | drain (`depart::DRAIN`) | 66 s: up to 60 s from one [switch point](commit-and-withhold.md#where-a-key-can-switch) of the outputs to the next, and 6 s for the hand-over | everything after the gate, or after SIGTERM without one |
 
@@ -193,6 +202,26 @@ caught up, and so does a diverged engine leader beside an engine that
 commits ([replication](replication.md#restart-empty)). Its successor may
 be an engine that departs, while the log holds no `Departure` of it: an
 engine that resyncs takes the leader's state, so a sound one has to lead.
+
+openraft draws a voter's election timeout once, as its process starts, so
+the same voter campaigns first each time. Were the first two both
+diverged, or one diverged and one the witness, they would hand the lead to
+each other for good, and no leader would stay to stamp a `Departure`: the
+witness stamps none at all. So a diverged engine beside an engine that
+commits keeps its election off for 4.2 s from each new leader it learns
+of. That is a sixth longer than the bound of a silence below, 3.6 s: where
+the engine that commits does not campaign either, the silence of a
+diverged leader ends first, at the latest after one more change of leader,
+and it leads on and stamps. The election goes on again past that: a sound
+engine whose log is behind cannot win.
+
+A departing engine whose state is sound has to lead where no other sound
+engine stays, so that a diverged engine or a replacement can take its
+state. It turns its election on again, also after it handed over, and a
+witness that leads hands over to it. It grants the others' resyncs before
+it departs itself. Its election goes off again once a sound engine that
+stays is back, or while it hears no majority of the voters.
+
 Without a successor a departing leader leads on, appending
 and stamping, and its quorum gate keeps running.
 
@@ -236,7 +265,10 @@ once the successor caught up.
 leads, a successor caught up --> silent: heartbeats and election off
 silent, another leads        --> heartbeats on, election stays off
 leads, no successor left     --> heartbeats on, election on
+follows, the last sound one  --> election on
+follows, no longer the last  --> election off again
 silent for a hand-over       --> heartbeats and election on, leads on
+diverged, a new leader       --> election off for 7/6 of a hand-over
 ```
 
 ## In the runtime
@@ -296,9 +328,9 @@ the outputs switched to the key named last
 
 When a failed upgrade is reverted, the StatefulSet's current and update
 revisions are equal again, and a pod still on the failed revision that
-never turned ready can stay. Kubernetes 1.37 replaces it by itself. At 2 + W the
-engine that leads within its quorum removes it (`kube::Remedy`, every
-5 s):
+never turned ready can stay in a set. Kubernetes 1.37 replaces it by
+itself; a singleton's is replaced on 1.36 too. At 2 + W the engine that
+leads within its quorum removes it (`kube::Remedy`, every 5 s):
 
 ```text
 each StatefulSet, engines' and witness's, currentRevision == updateRevision

@@ -16,8 +16,8 @@ use common::function::{
     enable, entry, timeline,
 };
 use common::{
-    MS, STUCK, Set, TIMING, again, all_commit, decide_after, decide_from, fences, formed,
-    start_set, with_witness,
+    Lane, MS, STUCK, Set, TIMING, again, all_commit, decide_after, decide_from, fences, formed,
+    keyed, start_set, with_witness,
 };
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
@@ -36,11 +36,13 @@ use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
 use mfdk_replica::store::Change;
 use mfdk_replica::timeline::{Commands, Reduced, Slot};
+use mfdk_rt::fault::Armed;
 use mfdk_rt::host::Class3;
 use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Times, Timing};
 use mfdk_rt::{donor, handoff};
+use mfdk_runtime::catch::Catch;
 use mfdk_runtime::class3::{self, Reducing};
 use mfdk_runtime::inputs::{Fit, InputChanges};
 use mfdk_runtime::reducer::{self, Reducer, Reduction};
@@ -1569,6 +1571,509 @@ fn an_engine_a_command_faulted_on_alone_does_not_recompute() {
     );
     contradicted(&replicas[out]);
     back_on_air(&replicas, Some(out), 9);
+    stop_all(replicas);
+}
+
+/// Where a fault falls: on the command in a slot, or on none, at a tick
+/// after every engine committed some.
+#[derive(Clone, Copy)]
+enum On {
+    Command(Slot),
+    Nothing,
+}
+
+/// Halts the engines `halted` of `replicas` by a fault in `stage`, then runs
+/// the set on for up to `turns` ticks: the others decide each, and the lanes
+/// of the halted ones, whose reducers push no params, hand none over. The
+/// first halted engine that stopped, and what with.
+fn halt_while_others_run(
+    replicas: &[Replica],
+    (halted, stage, on): (&[usize], Stage, On),
+    turns: u64,
+) -> Option<(usize, mfdk_runtime::exit::Exit)> {
+    common::leading(replicas, || {
+        let mut lanes = fences(replicas);
+        let mut tick = 0;
+        if let On::Nothing = on {
+            tick = all_commit(&mut lanes, tick);
+        }
+        let start = tai_now() + 20 * MS;
+        for &e in halted {
+            let mut c = replicas[e].commands.timeline().lock().unwrap();
+            c.advance(start, |_| false, |_| Reduced::default());
+            let at = match on {
+                On::Command(slot) => slot.0,
+                On::Nothing => start,
+            };
+            c.halt(stage, at, None);
+        }
+        let (mut out, mut running) = (Vec::new(), Vec::new());
+        for (e, lane) in lanes.into_iter().enumerate() {
+            match halted.contains(&e) {
+                true => out.push(lane),
+                false => running.push(lane),
+            }
+        }
+        for k in 0..turns {
+            out.iter_mut().for_each(|lane| lane.1.turn(&Harness));
+            let start = if k == 0 { start } else { tai_now() + 20 * MS };
+            decide_from(&mut running, tick + k, start, [0; 3], [0; 3]);
+            if running.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped = |&e: &usize| Some((e, replicas[e].stopped()?));
+            if let Some(stopped) = halted.iter().find_map(stopped) {
+                return Some(stopped);
+            }
+        }
+        None
+    })
+}
+
+/// Ticks enough for a resync on a loaded host.
+const LONG: u64 = 1500;
+/// Ticks enough for the gate to grant several departures.
+const SHORT: u64 = 100;
+
+fn assert_resyncs(replicas: Vec<Replica>, out: usize, stage: Stage, command: bool) {
+    let slot = applied(&replicas);
+    let on = if command {
+        On::Command(slot)
+    } else {
+        On::Nothing
+    };
+    let stopped = halt_while_others_run(&replicas, (&[out], stage, on), LONG);
+    let (_, exit) = stopped.expect("the engine halted alone left");
+    assert_eq!(exit.code, 75, "{}", exit.message);
+    assert!(exit.message.contains("diverged"), "{}", exit.message);
+    stop_all(replicas);
+}
+
+// The leader lets a command stand that faulted on one engine alone. That
+// engine's reducer pushes no params while it halts, so its lane hands over no
+// tick to diverge on: it leaves for a resync all the same, with no later
+// command, as a follower and as the leader.
+#[test]
+fn an_engine_a_command_faulted_on_alone_leaves_for_a_resync_without_another_command() {
+    for (stage, leads) in [
+        (Stage::Process, false),
+        (Stage::Derive, false),
+        (Stage::Process, true),
+    ] {
+        let set = Set::new(3, false);
+        let replicas = start_set(&set);
+        let lead = leader(&replicas).id;
+        let out = replicas.iter().position(|r| (r.id == lead) == leads);
+        assert_resyncs(replicas, out.unwrap(), stage, true);
+    }
+}
+
+// A fault that falls on no command gets no verdict. An engine that halts on
+// one while the others commit past its tick leaves for a resync too.
+#[test]
+fn an_engine_that_faults_alone_on_no_command_leaves_for_a_resync() {
+    let set = Set::new(3, false);
+    assert_resyncs(start_set(&set), 1, Stage::Process, false);
+}
+
+// Beside one engine and a witness: the engine left commits, and the two are
+// a majority without the one that leaves.
+#[test]
+fn an_engine_that_faults_alone_beside_a_witness_leaves_for_a_resync() {
+    for command in [true, false] {
+        let set = Set::new(2, true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (replicas, _witness) = with_witness(&set, &runtime);
+        assert_resyncs(replicas, 1, Stage::Process, command);
+    }
+}
+
+// Halted on no command, a majority or every engine stays: the function is at
+// fault, and a restart would fault again. So does one that committed nothing
+// since it started, which would restart without end.
+#[test]
+fn engines_that_halt_on_a_shared_or_repeated_fault_do_not_leave() {
+    for (halted, ran) in [(&[0, 1][..], true), (&[0, 1, 2], true), (&[1], false)] {
+        let set = Set::new(3, false);
+        let replicas = start_set(&set);
+        let slot = applied(&replicas);
+        let on = if ran {
+            On::Nothing
+        } else {
+            // Processed before, the command is not the fault's.
+            let mut c = replicas[1].commands.timeline().lock().unwrap();
+            c.processed(slot.0);
+            On::Command(slot)
+        };
+        let stopped = halt_while_others_run(&replicas, (halted, Stage::Process, on), SHORT);
+        assert!(stopped.is_none(), "{halted:?}");
+        let diverged = |r: &Replica| r.exchange.with(|c, _| c.diverged());
+        assert!(!replicas.iter().any(diverged), "{halted:?}");
+        stop_all(replicas);
+    }
+}
+
+/// Where the fault every engine shares falls.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shared {
+    /// `process` panics on the state every engine started with.
+    Panic,
+    /// The command that sets 13 makes `process` panic.
+    PanicOn13,
+    /// Every engine starts with the record of a crash on no command.
+    Crash,
+    /// Every engine starts with the record of a crash on the command that
+    /// sets 13, and `process` still panics on it.
+    CrashOn13,
+}
+
+impl Shared {
+    /// The fault falls on a command, whose Void ends the halt.
+    fn on_command(self) -> bool {
+        matches!(self, Shared::PanicOn13 | Shared::CrashOn13)
+    }
+}
+
+/// The lane of each replica, and its tick thread's catch.
+fn caught(replicas: &[Replica]) -> (Vec<Lane>, Vec<(Catch, Armed<'static>)>) {
+    let mut engines = Vec::new();
+    for r in replicas {
+        let splice = Splice::new(0, rate(), 1, false);
+        let applied = mfdk_rt::ring::ring(1).1;
+        let of = (vec![splice], vec![true], 1);
+        let (fence, decider, catch) =
+            mfdk_runtime::replica::fence(r, of.0, of.1, of.2, applied, common::shadow());
+        let armed = catch.arm().unwrap();
+        engines.push(((fence, decider, r.exchange.clone()), catch, armed));
+    }
+    (engines.into_iter()).map(|(l, c, a)| (l, (c, a))).unzip()
+}
+
+/// The params of tick `k`, once the reducer has them; `None` for one it
+/// halted.
+fn params(rx: &mut Taker<u64>, k: u64) -> Option<u64> {
+    loop {
+        match rx.take(k) {
+            Take::Uncovered if tai_now() < t(k + 1) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Take::Params(p) => return Some(*p),
+            _ => return None,
+        }
+    }
+}
+
+/// Decides tick `k` on the engines that `computed` it, with their params. A
+/// lane hands over no tick the reducer halted. Whether each of them
+/// committed it, and its params.
+fn hand_over(lanes: &mut Vec<Lane>, computed: &[(usize, u64)], k: u64) -> (Vec<bool>, [u64; 3]) {
+    let mut hashes = [0; 3];
+    (computed.iter().zip(&mut hashes)).for_each(|((_, p), h)| *h = *p);
+    let (running, mut halted): (Vec<_>, Vec<_>) =
+        (lanes.drain(..).enumerate()).partition(|(e, _)| computed.iter().any(|c| c.0 == *e));
+    halted.iter_mut().for_each(|(_, l)| l.1.turn(&Harness));
+    let (order, mut decided): (Vec<_>, Vec<_>) = running.into_iter().unzip();
+    let committed = match decided.is_empty() {
+        true => Vec::new(),
+        false => decide_from(&mut decided, k, t(k), [0; 3], hashes).0,
+    };
+    halted.extend(order.into_iter().zip(decided));
+    halted.sort_by_key(|(e, _)| *e);
+    lanes.extend(halted.into_iter().map(|(_, l)| l));
+    (committed, hashes)
+}
+
+/// Runs every engine of `replicas` with its live reducer, its leader and a
+/// tick thread's catch until all halted by `fault`, sends `set 9` once they
+/// were halted for `halted`, and runs on until every engine commits a tick
+/// computed with it, but one that leaves for a resync. No engine commits a tick while all are halted, and
+/// none another content than its peers.
+fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Duration) {
+    let api = replicas[0].api.unwrap();
+    let send = |to: u32| {
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        let key = format!("to{to}\r\nprefer: respond-async");
+        // Sent again under its key, as a client does that is told to retry.
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let answer = keyed(api, "POST", "/api/v1/commands/set", &body, Some(&key));
+            if answer.1["retryable"] != true || Instant::now() > deadline {
+                return answer;
+            }
+            eprintln!("{fault:?}: {}", answer.1);
+        }
+    };
+    let (mut lanes, mut catches) = caught(replicas);
+    common::leading(replicas, || {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            let first = Harness.first_index_from(rate(), tai_now());
+            let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+            let mut deadline = Instant::now() + halted + STUCK;
+            let mut last = first;
+            // From when `process` panics on 0, since when every engine is
+            // halted, and the request.
+            let mut faults_from = u64::MAX;
+            let mut since = None;
+            let mut asked = false;
+            let mut sent: Option<std::thread::ScopedJoinHandle<'_, (u16, serde_json::Value)>> =
+                None;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "{fault:?}, halted since {since:?}: no tick with 9, answered {}, {:?}",
+                    asked && sent.is_none(),
+                    (replicas.iter())
+                        .map(|r| r.exchange.with(|c, now| {
+                            let held: Vec<_> = c.unresolved_here().collect();
+                            (*c.own(), held, c.diverged(), c.faults(now))
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                if sent.as_ref().is_some_and(|s| s.is_finished()) {
+                    let (status, body) = sent.take().unwrap().join().unwrap();
+                    assert!([200, 202].contains(&status), "{fault:?}: {status} {body}");
+                }
+                let k = last.max(Harness.first_index_from(rate(), tai_now() + 20 * MS));
+                last = k + 1;
+                let mut computed = Vec::new();
+                for (e, rx) in takers.iter_mut().enumerate() {
+                    let taken = params(rx, k);
+                    let Some(p) = taken else { continue };
+                    let (catch, armed) = &mut catches[e];
+                    catch.call(armed, t(k), || {
+                        assert!(p != 13 && (p != 0 || k < faults_from), "the function's own");
+                        Outcome::Write
+                    });
+                    computed.push((e, p));
+                }
+                let (committed, hashes) = hand_over(&mut lanes, &computed, k);
+                if computed.is_empty() {
+                    let all = *since.get_or_insert_with(Instant::now);
+                    // A tick jumped over on a slow host can be the one 13
+                    // applied on. The fault then falls on a later one, on no
+                    // command, and waits for the next command as any other.
+                    let faults = replicas[0].exchange.with(|c, now| c.faults(now));
+                    let on_none = faults.iter().any(|(_, f)| f.commands.is_none());
+                    if !asked && (!fault.on_command() || on_none) && all.elapsed() >= halted {
+                        eprintln!("{fault:?}: 9 follows, faults {faults:?}");
+                        asked = true;
+                        deadline = Instant::now() + STUCK;
+                        sent = Some(s.spawn(|| send(9)));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                let on_air: Vec<u64> = (committed.iter().zip(hashes))
+                    .filter_map(|(c, h)| c.then_some(h))
+                    .collect();
+                assert!(
+                    on_air.windows(2).all(|w| w[0] == w[1]),
+                    "tick {k}: {hashes:?}"
+                );
+                let halts = fault == Shared::Crash || k >= faults_from;
+                assert!(
+                    !on_air.contains(&13) && !(halts && on_air.contains(&0)),
+                    "tick {k}"
+                );
+                // An engine a slow host kept from the command past its deadline
+                // lacks what the others applied, and leaves for a resync.
+                let gone = |r: &&Replica| r.exchange.with(|c, _| c.diverged());
+                let left = replicas.iter().filter(gone).count();
+                let on = committed.iter().filter(|c| **c).count();
+                let all = on > 0 && on + left >= replicas.len();
+                if all && hashes[0] == 9 {
+                    break;
+                }
+                if all && since.is_none() && sent.is_none() && faults_from == u64::MAX {
+                    match fault {
+                        Shared::PanicOn13 => sent = Some(s.spawn(|| send(13))),
+                        Shared::CrashOn13 => {}
+                        _ => faults_from = k + 1,
+                    }
+                } else if all && since.is_some() && fault.on_command() {
+                    // Voided: every engine resumed on the state before it.
+                    break;
+                }
+            }
+        });
+    });
+}
+
+/// Records a crash of `process` at tick start `at` in the store of each of
+/// `engines` engines of `set`, as a process that died left it, in a tick that
+/// applied `applied`.
+fn crash(set: &Set, engines: u32, at: u64, applied: &[[u8; 16]]) {
+    use mfdk_rt::fault::{Record, Stage};
+    for k in 0..engines {
+        let dir = set.path(&k.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (record, _) = Record::open(&dir.join("fault")).unwrap();
+        let mut armed = record.arm().unwrap();
+        let entered = armed.enter(Stage::Process, at, None, applied);
+        entered.write().unwrap();
+    }
+}
+
+/// How long the engines stay halted before the command: past the lead cap
+/// and the lead of [`TIMING`].
+const HALTED: Duration = Duration::from_secs(12);
+
+/// [`a_command_ends_the_halt_of`] a set of three engines, or of two beside a
+/// witness.
+fn a_command_ends(fault: Shared, witness: bool) {
+    let engines = 3 - u32::from(witness);
+    let set = Set::new(engines, witness);
+    if fault == Shared::Crash {
+        crash(&set, engines, tai_now(), &[]);
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (mut replicas, _witness) = match witness {
+        true => {
+            let (replicas, witness) = with_witness(&set, &runtime);
+            (replicas, Some(witness))
+        }
+        false => (start_set(&set), None),
+    };
+    if fault == Shared::CrashOn13 {
+        let term = leader(&replicas).raft.metrics().borrow().current_term;
+        let apply = t(Harness.first_index_from(rate(), tai_now()));
+        let set_13 = commands(apply, term, &[(Cmd::Set { to: 13 }, apply)]);
+        write(&runtime, leader(&replicas), &enable());
+        write(&runtime, leader(&replicas), &set_13);
+        stop_all(replicas);
+        crash(&set, engines, apply, &[[1; 16]]);
+        replicas = (0..engines).map(|k| again(&set, k)).collect();
+    }
+    a_command_ends_the_halt_of(&replicas, fault, HALTED);
+    stop_all(replicas);
+}
+
+// A fault every engine shares halts the whole set, so no engine processes a
+// tick to estimate the time from. The next command ends the halt all the
+// same, however long it lasted, with three engines and with two beside a
+// witness; one the fault falls on is voided, which ends it too.
+#[test]
+fn a_command_ends_a_panic_every_engine_shares() {
+    a_command_ends(Shared::Panic, false);
+    a_command_ends(Shared::Panic, true);
+}
+
+#[test]
+fn a_command_ends_a_crash_every_engine_restarted_on() {
+    a_command_ends(Shared::Crash, false);
+    a_command_ends(Shared::Crash, true);
+}
+
+#[test]
+fn a_command_every_engine_panics_on_is_voided() {
+    a_command_ends(Shared::PanicOn13, false);
+    a_command_ends(Shared::PanicOn13, true);
+}
+
+#[test]
+fn a_command_every_engine_crashed_on_is_voided() {
+    a_command_ends(Shared::CrashOn13, false);
+    a_command_ends(Shared::CrashOn13, true);
+}
+
+// A command ends a halt every engine shares, and the others process its tick
+// first: the engine still to process it has not faulted alone, and stays.
+#[test]
+fn an_engine_behind_the_others_as_a_command_ends_their_halt_does_not_leave() {
+    let set = Set::new(3, false);
+    crash(&set, 3, tai_now(), &[]);
+    let replicas = start_set(&set);
+    let (at, index, position) = applied(&replicas);
+    let on = On::Command((at - 1, index, position));
+    let stopped = halt_while_others_run(&replicas, (&[1], Stage::Process, on), SHORT);
+    assert!(stopped.is_none(), "{:?}", stopped.map(|(_, e)| e.message));
+    assert!(!replicas[1].exchange.with(|c, _| c.diverged()));
+    stop_all(replicas);
+}
+
+// One engine panics on every tick no command applies on, while commands keep
+// coming, each due within the lead cap of the one before. The others process
+// the ticks between, so it faulted alone and leaves; each command would end
+// its halt for one tick only.
+#[test]
+fn an_engine_that_panics_between_a_stream_of_commands_leaves() {
+    let set = Set::new(3, false);
+    let replicas = start_set(&set);
+    let term = leader(&replicas).raft.metrics().borrow().current_term;
+    write(&current_thread(), leader(&replicas), &enable());
+    let now = tai_now();
+    let first = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard());
+    let applies: Vec<u64> = (0..6).map(|i| first + i * 200).collect();
+    assert!(t(first + 200) - t(first) < TIMING.cap);
+    let stream: Vec<_> = (applies.iter().zip(20..))
+        .map(|(k, to)| (Cmd::Set { to }, t(*k)))
+        .collect();
+    write(
+        &current_thread(),
+        leader(&replicas),
+        &commands(now, term, &stream),
+    );
+    let (mut lanes, mut catches) = caught(&replicas);
+    common::leading(&replicas, || {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            let start_at = Harness.first_index_from(rate(), tai_now());
+            let mut takers: Vec<_> = (replicas.iter())
+                .map(|r| start(s, r, start_at, &stop))
+                .collect();
+            let mut last = start_at;
+            let mut committed = false;
+            while !replicas[1].exchange.with(|c, _| c.diverged()) {
+                let k = last.max(Harness.first_index_from(rate(), tai_now() + 20 * MS));
+                last = k + 1;
+                assert!(k < applies[4], "a command is still to come, and it stays");
+                let mut computed = Vec::new();
+                for (e, rx) in takers.iter_mut().enumerate() {
+                    let Some(p) = params(rx, k) else { continue };
+                    let (catch, armed) = &mut catches[e];
+                    let faulty = e == 1 && committed && k > first && !applies.contains(&k);
+                    catch.call(armed, t(k), || {
+                        assert!(!faulty, "the engine's own");
+                        Outcome::Write
+                    });
+                    computed.push((e, p));
+                }
+                let (on, _) = hand_over(&mut lanes, &computed, k);
+                committed |= on == [true; 3];
+            }
+            assert!(committed, "it left for its fault");
+        });
+    });
+    assert!(!replicas[0].exchange.with(|c, _| c.diverged()));
+    assert!(!replicas[2].exchange.with(|c, _| c.diverged()));
+    stop_all(replicas);
+}
+
+// The same where the engine's reducer has yet to take the command.
+#[test]
+fn an_engine_about_to_take_the_command_that_ends_a_halt_does_not_leave() {
+    let set = Set::new(3, false);
+    let replicas = start_set(&set);
+    let term = leader(&replicas).raft.metrics().borrow().current_term;
+    write(&current_thread(), leader(&replicas), &enable());
+    let now = tai_now();
+    let apply = t(Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard()));
+    let nine = commands(now, term, &[(Cmd::Set { to: 9 }, apply)]);
+    let index = write(&current_thread(), leader(&replicas), &nine);
+    let pends = |r: &Replica| {
+        let c = r.commands.timeline().lock().unwrap();
+        c.pending_of(index).next().is_some()
+    };
+    wait("the command pends on every engine", || {
+        replicas.iter().all(pends)
+    });
+    wait("it is due", || tai_now() + TIMING.g > apply);
+    let stopped = halt_while_others_run(&replicas, (&[1], Stage::Process, On::Nothing), SHORT);
+    assert!(stopped.is_none(), "{:?}", stopped.map(|(_, e)| e.message));
+    assert!(!replicas[1].exchange.with(|c, _| c.diverged()));
     stop_all(replicas);
 }
 

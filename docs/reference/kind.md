@@ -83,8 +83,11 @@ witness=ghcr.io/qvest-digital/mfdk-witness:$version
 docker image inspect "$witness" --format '{{.Id}}'
 ```
 
-If Docker prints an image ID, stop. The build would replace that tag.
-Continue in the same shell only if Docker reports no such image.
+If Docker prints an image ID, the tag holds an earlier build, perhaps of
+another commit: the version stays the same between releases. The build
+below moves the tag to this checkout, so stop if somebody else on this
+machine uses it. `docker tag "$witness" mfdk-witness:before` keeps the
+earlier image. Go on in the same shell.
 
 ```sh
 images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
@@ -245,7 +248,9 @@ before and after a restart. The new container must log a nonempty replay.
 | `profile.persistent: true` | Delete the pod | The volume bound to the persistent volume claim |
 
 The second case changes the storage setting in a temporary copy of the
-chart fixture. Both cases run the same image.
+chart fixture. It then upgrades to another frame rate, which the engine
+refuses with exit 78, and checks that `helm rollback` alone brings the pod
+back with the value. Both cases run the same image.
 
 ### Media by index
 

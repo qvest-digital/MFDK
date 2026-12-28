@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, Stop, TIMING, TOLERANCE,
     again, all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_apart_at,
-    decide_at, decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
-    leading, start_set, tend, with_witness, with_witness_of,
+    decide_at, decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, http,
+    keyed, leading, start_set, tend, with_witness, with_witness_of,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -3472,12 +3472,15 @@ fn the_leader_judges_a_replica_s_clock_out_and_clears_it() {
 // A replica that started with a fault record clears it once a tick at or
 // after the recorded fault ran `process`: its state moved past the fault.
 // Replica 0's state is not the one its record names, so it runs on and
-// clears it. Replica 1's restart halts at its fault, so it keeps the
-// record while the halt lasts, and a restart during it halts again.
+// clears it. Replica 1's restart halts at its fault, which falls on no
+// command, and keeps the record, so another restart halts again. Once the
+// others commit past the fault it leaves for a resync, though it committed
+// no tick, and clears the record, so its next start does not halt.
 #[test]
-fn a_fault_record_is_cleared_once_a_tick_past_its_fault_ran() {
+fn a_fault_record_is_cleared_past_its_fault_or_on_leaving_for_a_resync() {
     use common::function::{Config, Counter};
     use mfdk_describe::describe::Domain;
+    use mfdk_replica::timeline::Reduced;
     use mfdk_rt::fault::{Record, Stage};
     use mfdk_runtime::reducer::Reducer;
 
@@ -3510,17 +3513,30 @@ fn a_fault_record_is_cleared_once_a_tick_past_its_fault_ran() {
         .unwrap()
         .restart(timeline, fault, |_| false, None)
         .unwrap();
-    let mut fences = fences(&replicas);
-    leading(&replicas, || {
-        let deadline = Instant::now() + STUCK;
-        let mut tick = 0;
-        while !decide(&mut fences, tick, [5, 5, 5]).0[0] {
-            assert!(Instant::now() < deadline, "replica 0 committed no tick");
-            tick += 1;
-        }
-    });
-    assert_eq!(Record::open(&record(0)).unwrap().1, None);
+    // As the live reducer's first step takes the state to the fault's tick.
+    let mut c = timeline.lock().unwrap();
+    c.advance(at, |_| false, |_| Reduced::default());
+    drop(c);
     assert!(Record::open(&record(1)).unwrap().1.is_some());
+    let mut fences = fences(&replicas);
+    // Its reducer pushes no params, so its lane hands over no tick.
+    let mut halted = fences.remove(1);
+    let exit = leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        for tick in 0.. {
+            halted.1.turn(&mfdk_time::Harness);
+            decide_from(&mut fences, tick, tai_now() + 20 * MS, [0; 2], [0; 2]);
+            if let Some(exit) = replicas[1].stopped() {
+                return exit;
+            }
+            assert!(Instant::now() < deadline, "replica 1 stays halted");
+        }
+        unreachable!()
+    });
+    assert_eq!(exit.code, 75, "{}", exit.message);
+    for k in [0, 1] {
+        assert_eq!(Record::open(&record(k)).unwrap().1, None, "{k}");
+    }
 }
 
 /// Whether the rank order in force names voter `id` first, which resumes
@@ -4211,35 +4227,6 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
     let digests: Vec<_> = ticks.iter().filter_map(held).collect();
     assert_eq!((digests.len(), digests[0]), (4, digests[1]), "read alike");
     assert_eq!(BTreeSet::from_iter(&digests).len(), 3, "{digests:?}");
-}
-
-/// One HTTP/1.1 request to `addr`: the status and the JSON body.
-fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
-    keyed(addr, method, path, body, None)
-}
-
-/// [`http`] under the idempotency key `key`.
-fn keyed(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    body: &str,
-    key: Option<&str>,
-) -> (u16, Value) {
-    use std::io::{Read, Write};
-    let mut stream = std::net::TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(STUCK)).unwrap();
-    let key = key.map_or(String::new(), |k| format!("idempotency-key: {k}\r\n"));
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\n{key}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let status = response[9..12].parse().unwrap();
-    let (_, body) = response.split_once("\r\n\r\n").unwrap();
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
 // Engine 2 is replaced once the log holds more entries than a report lists.

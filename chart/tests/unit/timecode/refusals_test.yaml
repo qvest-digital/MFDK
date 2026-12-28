@@ -16,9 +16,13 @@ tests:
     asserts:
       - failedTemplate: {errorPattern: "descriptorDigest"}
   - it: refuses a replica count the profile does not take
-    set: {replicaCount: 3}
+    set: {replicaCount: 9}
     asserts:
       - failedTemplate: {errorPattern: "replicaCount"}
+  - it: refuses an engine count in a mode without lockstep
+    set: {replicaCount: 3, redundancy: {witness: true}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: replicaCount 3 counts the engines of lockstep; mode 2w takes 0 or 1"}
   - it: refuses a default role that is none of the roles
     set: {oidc: {defaultRole: vewer}}
     asserts:

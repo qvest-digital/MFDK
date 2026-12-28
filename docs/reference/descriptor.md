@@ -454,6 +454,10 @@ for `Mode::Lockstep`, two engines and a witness for
 `Mode::TwoPlusWitness`. `enabled: false` runs a singleton, and `witness`
 is then ignored.
 
+`.persistent()`, on a profile that offers the singleton, keeps a
+singleton's journal on a persistent volume, so its commands survive the
+pod. It is part of the function, and no chart value turns it on.
+
 ### Timing keys
 
 The group `timing` holds the MFDK's timing keys of an instance, derived

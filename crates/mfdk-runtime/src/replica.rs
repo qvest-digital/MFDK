@@ -70,7 +70,7 @@ use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
 use mfdk_replica::observe::{Floor, Requirement, Timings, derive as timing_for, margin_floor};
 use mfdk_replica::pki;
 use mfdk_replica::rejoin::Rejoin;
-use mfdk_replica::report::{Role, UnitRecord};
+use mfdk_replica::report::{Fault, Role, UnitRecord};
 use mfdk_replica::restart::Cause;
 use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::{State, StateMachine};
@@ -2459,6 +2459,11 @@ pub struct Decider {
     /// Whether the divergence in force was logged, at the first tick
     /// withheld under it.
     told_diverged: bool,
+    /// Whether a fault on no command that is this engine's alone makes it
+    /// leave for a resync: this run committed a tick, or started with a
+    /// fault record. Otherwise it stays halted: one that faults again as
+    /// soon as it is back would restart without end.
+    leaves: bool,
     /// No unverified page can include a tick skipped or withheld for
     /// another reason, even when shadow was already in force.
     clean_from: u64,
@@ -2540,6 +2545,7 @@ pub fn fence(
         keyed: replica.keyed.clone(),
         other_cause: false,
         told_diverged: false,
+        leaves: replica.recorded.is_some(),
         clean_from: 0,
         stepped: 0,
         newest: None,
@@ -2742,7 +2748,7 @@ impl Decider {
     fn step(&mut self, math: &impl IndexMath) -> bool {
         let mut open = self.open.front().copied();
         let mut later = Vec::new();
-        let (fault, halted, diverged, applied, read) = {
+        let (fault, halted, diverged, applied, read, halts, ends) = {
             let mut c = self.commands.get();
             // The tick was processed before the fence asked; one halted
             // was not, and its fault keeps the state from before it. A
@@ -2771,23 +2777,59 @@ impl Decider {
                 (h, (skipped || c.halts(start), c.read_at(start)))
             }));
             let read = open.map_or(0, |(h, _)| c.read_at(h.times.start));
-            (c.fault(), halted, c.diverged(), c.applied(), read)
+            let halts = Halts::new(c.halt_intervals());
+            // When a command the reducer has still to take ends the halt.
+            let ends = c.fault().and_then(|f| {
+                let later = c.unrecorded().map(|(slot, _)| slot.0);
+                later.filter(|a| *a > f.at).min()
+            });
+            let diverged = c.diverged();
+            (c.fault(), halted, diverged, c.applied(), read, halts, ends)
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
         if let (Some(at), Some((held, _)), Some(false)) = (self.recorded, open, halted)
             && held.times.start >= at
         {
-            self.recorded = None;
-            if let Err(e) = self.record.clear() {
-                log::log(
-                    events::FAULT_RECORD_NOT_CLEARED,
-                    &format!("fault record not cleared: {e}"),
-                    Value::Null,
-                );
-            }
+            self.clear_record();
         }
-        self.exchange.with(|c, _| c.set_fault(fault));
+        let leaves = self.leaves;
+        let mut alone = false;
+        let diverges = self.exchange.with(|c, now| {
+            c.set_fault(fault);
+            if open.is_none() && halts.halts(now) {
+                c.set_halted();
+            }
+            // The lane hands over no tick the reducer halted, so a fault
+            // that is this engine's alone diverges it here. As below, a
+            // commit the timeline read lacks waits for the next turn. Once a
+            // later command is due, the others may have processed it first:
+            // it ends the halt here too. One due later than their clocks can
+            // be ahead ends none of theirs, so this engine halted alone.
+            let soon = now + 2 * c.timing(now).g;
+            let behind = c.last_committed().is_some_and(|l| l.index > applied);
+            if open.is_some() || fault.is_none() || behind || c.diverged() {
+                return false;
+            }
+            if diverged {
+                c.contradict();
+            } else if leaves
+                && halts.halts(soon)
+                && ends.is_none_or(|a| a > soon)
+                && c.faulted_alone(now)
+            {
+                c.diverge();
+                alone = true;
+            }
+            c.diverged()
+        });
+        // The fresh incarnation would halt on the record again.
+        if alone && self.recorded.is_some() {
+            self.clear_record();
+        }
+        if diverges && !self.told_diverged {
+            self.tell_diverged(self.newest.map_or(0, |n| n + 1), None, fault);
+        }
         let (Some((held, _)), Some(halted)) = (open, halted) else {
             return false;
         };
@@ -2939,16 +2981,7 @@ impl Decider {
         match divergence {
             None => self.told_diverged = false,
             Some(by) if !self.told_diverged && withheld => {
-                self.told_diverged = true;
-                let (unit, index) = by.unzip();
-                log::log(
-                    events::REPLICA_DIVERGED,
-                    &format!(
-                        "diverged: withholds every tick from tick {} until a resync",
-                        held.tick
-                    ),
-                    json!({"tick": held.tick, "unit": unit, "log_index": index}),
-                );
+                self.tell_diverged(held.tick, by, fault);
             }
             Some(_) => {}
         }
@@ -2969,6 +3002,7 @@ impl Decider {
             false => Answer::Withhold,
         });
         let answered = answer.is_some_and(|a| self.answers.push((held.tick, a)).is_ok());
+        self.leaves |= answered && answer == Some(Answer::Commit);
         if answered && verdict(&self.decided) == Some(false) && !self.other_cause {
             self.keyed.store(held.tick + 1, Ordering::Release);
         }
@@ -2989,6 +3023,36 @@ impl Decider {
             self.other_cause = false;
         }
         done
+    }
+
+    fn clear_record(&mut self) {
+        self.recorded = None;
+        if let Err(e) = self.record.clear() {
+            log::log(
+                events::FAULT_RECORD_NOT_CLEARED,
+                &format!("fault record not cleared: {e}"),
+                Value::Null,
+            );
+        }
+    }
+
+    /// Logs the divergence in force, which withholds every tick from `tick`
+    /// on, with the unit and the log index of the verdict it is `by` and
+    /// the `fault` this engine reports.
+    fn tell_diverged(&mut self, tick: u64, by: Option<(u64, u64)>, fault: Option<Fault>) {
+        self.told_diverged = true;
+        let (unit, index) = by.unzip();
+        log::log(
+            events::REPLICA_DIVERGED,
+            &format!("diverged: withholds every tick from tick {tick} until a resync"),
+            json!({
+                "tick": tick,
+                "unit": unit,
+                "log_index": index,
+                "fault_stage": fault.map(|f| f.stage.as_str()),
+                "fault_at": fault.map(|f| f.at),
+            }),
+        );
     }
 }
 

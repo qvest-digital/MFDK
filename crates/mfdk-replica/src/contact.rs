@@ -1043,18 +1043,29 @@ impl Contact {
     /// voter of the newest configuration, not held silent, that neither
     /// departs nor reports itself diverged. A diverged leader hands over to
     /// one that departs too while no `Departure` of it is in the log: a
-    /// diverged engine that resyncs takes the leader's state.
+    /// diverged engine that resyncs takes the leader's state. So does a
+    /// witness where no engine stays, since it stamps no `Departure`.
     pub fn successor(&self, voter: NodeId, now: u64) -> bool {
-        let stays = |departing: Option<Departing>| {
-            departing.is_none()
-                || self.diverged && !self.departures.iter().any(|(_, d, _)| d.voter == voter)
+        let to_departing = || {
+            let logged = self.departures.iter().any(|(_, d, _)| d.voter == voter);
+            let stays = |&v: &NodeId| self.takes_over(v, false, now);
+            let witness = self.own.role == Role::Witness;
+            !logged && (self.diverged || witness && !self.voters().iter().any(stays))
         };
+        self.takes_over(voter, false, now) || self.takes_over(voter, true, now) && to_departing()
+    }
+
+    /// Whether `voter` is an engine voter of the newest configuration, not
+    /// held silent or diverged, that departs or does not, as `departs`.
+    fn takes_over(&self, voter: NodeId, departs: bool, now: u64) -> bool {
         voter != self.me
             && self.config.contains(voter)
             && !self.silent(voter, now)
             && self.peer(voter).is_some_and(|p| {
                 p.last.as_ref().is_some_and(|r| {
-                    r.own.role == Role::Engine && stays(r.departing) && !r.own.diverged
+                    r.own.role == Role::Engine
+                        && r.departing.is_some() == departs
+                        && !r.own.diverged
                 })
             })
     }
@@ -1095,7 +1106,8 @@ impl Contact {
     /// is not gated. A gated one waits at the departure gate: it passes
     /// only while no `Departure`, for a resync no gated one, is outstanding,
     /// one the log holds, `granted` or this call names, or a voter reports
-    /// committed, for a voter the configuration still names, and, for a
+    /// committed, for a voter the configuration still names, but for a
+    /// resync one of a resync overdue (`Contact::overdue`), and, for a
     /// roll or an unknown one, every voter of the newest
     /// configuration is in contact, for a resync the voters it leaves keep
     /// a quorum beside a donor (`Contact::resync_passes`) and no voter
@@ -1153,7 +1165,10 @@ impl Contact {
             (self.departures.iter().map(|(_, d, _)| (d.voter, d.class)))
                 .chain(granted.iter().chain(out).copied())
                 .chain(voters.iter().filter_map(|&v| reported(v)))
-                .any(|(v, c)| (c.gated() || class != Class::Resync) && voters.contains(&v))
+                .any(|(v, c)| match class {
+                    Class::Resync => c.gated() && voters.contains(&v) && !self.overdue(v, now),
+                    _ => voters.contains(&v),
+                })
         };
         if (asking.iter()).any(|a| a.0 != self.me || outstanding(a.1, &[])) {
             asking.retain(|a| a.0 != self.me);
@@ -1317,6 +1332,21 @@ impl Contact {
         self.own.processed = processed;
         self.own.build_ns = build_ns;
         self.own.replaying = false;
+        self.own.halted = false;
+    }
+
+    /// This engine is halted and processes no tick, until
+    /// [`Contact::set_processed`].
+    pub fn set_halted(&mut self) {
+        self.own.halted = true;
+    }
+
+    /// Whether a counted engine is halted and none processes: each other
+    /// one has processed no tick yet.
+    fn all_halted(&self, now: u64) -> bool {
+        let mut counted = self.counted_own(now).map(|(_, own)| own);
+        counted.clone().any(|own| own.halted)
+            && counted.all(|own| own.halted || own.processed.is_none())
     }
 
     /// This engine replays its log at a start and withholds every tick at
@@ -1331,7 +1361,7 @@ impl Contact {
 
     /// The engines counted at `now`: this voter and every engine it does
     /// not hold silent, by the `own` of each.
-    fn counted_own(&self, now: u64) -> impl Iterator<Item = (NodeId, Own)> + '_ {
+    fn counted_own(&self, now: u64) -> impl Iterator<Item = (NodeId, Own)> + Clone + '_ {
         let peers = self.peers.iter().filter_map(move |p| {
             let r = p.last.as_ref()?;
             let engine = r.own.role == Role::Engine && !self.silent(p.id, now);
@@ -1359,23 +1389,36 @@ impl Contact {
     /// verified clocks lie within 2g of each other, so no more is added. M
     /// is the one in force at `t`, so [`largest_from`] counts it from E on
     /// and a floor of E and the least lead stays `c + w + 2g` past `t`,
-    /// whatever changes of timing lie between. A set
-    /// halted by a fault keeps its processed ends: E runs one lead cap past
-    /// them, no further, for a timeline holds what E passed.
+    /// whatever changes of timing lie between. Where the processed ends
+    /// stand still, E runs one lead cap past them, no further, for a
+    /// timeline holds what E passed.
+    ///
+    /// While every counted engine is halted by a fault, `t - M` on the clock
+    /// of each stands for its processed end, also where it processed no tick
+    /// since it started: their reducers go on and take out what E passes,
+    /// and a command stamped in their past would never end the halt. So a
+    /// leader whose own clock does not count stamps by its peers'.
     ///
     /// [`largest_from`]: Contact::largest_from
     pub fn estimate(&self, now: u64) -> Option<u64> {
+        let halted = self.all_halted(now);
+        let m = self.timing(now).m;
+        // An engine's end, and where it is halted, its clock `t` less M.
+        let end = |own: &Own, t: u64| own.processed.max(halted.then(|| t.saturating_sub(m)));
         let peers = self
             .peers
             .iter()
             .filter(|p| !self.clock_out.contains(&p.id))
             .filter(|p| !self.silent(p.id, now))
-            .filter_map(|p| Some((p.id, p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
-            .filter(|(_, own, _)| own.role == Role::Engine && own.clock_verified)
-            .filter_map(|(id, own, age)| Some((id, own.processed?.saturating_add(age), own.built)));
+            .filter_map(|p| Some((p.id, p.last.as_ref()?, now.saturating_sub(p.rx_at))))
+            .filter(|(_, r, _)| r.own.role == Role::Engine && r.own.clock_verified)
+            .filter_map(|(id, r, age)| {
+                let end = end(&r.own, r.sent_at)?;
+                Some((id, end.saturating_add(age), r.own.built))
+            });
         let alone = peers.clone().all(|(.., built)| self.own.built && !built);
         let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
-        let own = self.own.processed.filter(|_| counted || alone);
+        let own = end(&self.own, now).filter(|_| counted || alone);
         let e = peers.clone().map(|(_, end, _)| end).max().max(own)?;
         if !counted && !alone {
             return Some(e);
@@ -1388,11 +1431,16 @@ impl Contact {
     }
 
     /// Whether every counted engine, this voter included, processed past
-    /// `t`: each has fixed whether its state applies an entry at `t`. One
-    /// that processed no tick yet has not, and neither has a witness.
-    pub fn processed_past(&self, t: u64, now: u64) -> bool {
+    /// `t`, or is halted and holds the entry at `index` unresolved: each has
+    /// fixed whether its state applies the entry at `t`. One that processed
+    /// no tick yet has not, and neither has a witness.
+    pub fn processed_past(&self, index: u64, t: u64, now: u64) -> bool {
+        let holds = |id: NodeId| match self.peer(id).and_then(|p| p.last.as_ref()) {
+            Some(r) => r.unresolved.contains(&index),
+            None => self.unresolved_here().any(|i| i == index),
+        };
         self.counted_own(now)
-            .all(|(_, own)| own.processed.is_some_and(|p| p >= t))
+            .all(|(id, own)| own.processed.is_some_and(|p| p >= t) || own.halted && holds(id))
     }
 
     /// Whether every counted engine, this voter included, processed past
@@ -3807,6 +3855,13 @@ impl Contact {
         self.contradicted = contradicted;
     }
 
+    /// Diverges this voter over a timeline a committed decision
+    /// contradicted, without a tick computed from it.
+    pub fn contradict(&mut self) {
+        self.set_contradicted(true);
+        self.diverge();
+    }
+
     /// The unit and the log index of the committed verdict that diverged
     /// this voter, if it is diverged and a verdict did.
     pub fn diverged_by(&self) -> Option<(u64, u64)> {
@@ -4004,6 +4059,24 @@ impl Contact {
             .filter(|(_, r)| r.own.role == Role::Engine)
             .filter_map(|(id, r)| Some((id, r.fault?)));
         own.into_iter().chain(peers).collect()
+    }
+
+    /// Whether this voter halted at `now` on a fault that falls on no
+    /// command and is its own: every other engine in contact processed past
+    /// the faulted tick or reports a fault as well, at most half of the
+    /// engines halt on one, and another commits. No verdict tells it so.
+    pub fn faulted_alone(&self, now: u64) -> bool {
+        let Some(own) = self.fault.filter(|f| f.commands.is_none()) else {
+            return false;
+        };
+        let faults = self.faults(now);
+        let sound: std::vec::Vec<Own> = (self.counted_own(now))
+            .filter(|(id, _)| !faults.iter().any(|(v, _)| v == id))
+            .map(|(_, o)| o)
+            .collect();
+        2 * faults.len() <= self.engines()
+            && sound.iter().all(|o| o.processed > Some(own.at))
+            && sound.iter().any(|o| self.committing(o, now))
     }
 
     /// Whether the leader may enter the timing `to` after `from` at `now`:
@@ -4387,6 +4460,19 @@ impl Contact {
         })
     }
 
+    /// Whether this voter is a departing engine whose state is sound and no
+    /// other engine stays that may take the lead: it has to lead then, so
+    /// that a diverged engine or a replacement can take that state. By the
+    /// rule a witness hands over to it ([`Contact::successor`]), so a sound
+    /// peer that stays counts also while its log is ahead. Without contact
+    /// to a majority it cannot tell a lost engine from its own lost link.
+    pub fn departs_last_sound(&self, now: u64) -> bool {
+        let stays = |&v: &NodeId| self.takes_over(v, false, now);
+        let sound = self.own.role == Role::Engine && self.own.built && !self.diverged;
+        let alone = !self.voters().iter().any(stays);
+        self.departs() && sound && alone && self.majority_contact(now)
+    }
+
     /// Whether `voter` departs as the last engine whose state is sound while
     /// one in contact that is not could take that state in a resync: its
     /// departure waits for it. A decision on an entry an engine holds
@@ -4438,8 +4524,8 @@ impl Contact {
     /// withholds for its key alone. A withdrawn engine keeps
     /// its store and its vote too, and resumes once the fresh incarnation
     /// commits beside the others. An engine down, unbuilt or filling holds
-    /// the resync, so a resync never takes a second engine out of a set
-    /// already short of one.
+    /// the resync, but for one that left for its own and is overdue
+    /// ([`Contact::overdue`]): the majority alone bounds how many are out.
     fn resync_passes(&self, voter: NodeId, now: u64) -> bool {
         let heard = |v: NodeId| v != voter && self.in_contact(v, now);
         let own = |v: NodeId| match v == self.me {
@@ -4452,6 +4538,7 @@ impl Contact {
         let runs = |v: NodeId| {
             own(v).is_some_and(|o| {
                 o.role == Role::Witness
+                    || self.overdue(v, now)
                     || (heard(v)
                         && o.built
                         && !o.filling
@@ -4467,6 +4554,18 @@ impl Contact {
             && !self.config.sets.is_empty()
             && (self.config.sets.iter())
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
+    }
+
+    /// Whether `voter` left for a resync and its slot was not swapped within
+    /// the gate's bound ([`depart::T_GATE`](crate::depart::T_GATE)): the
+    /// next diverged engine no longer waits for it.
+    fn overdue(&self, voter: NodeId, now: u64) -> bool {
+        self.departures.iter().any(|(_, d, committed)| {
+            *committed
+                && d.voter == voter
+                && d.class == Class::Resync
+                && now >= d.apply_ns.saturating_add(crate::depart::T_GATE)
+        })
     }
 
     /// Asks for a resync `Departure` at `now` while [`Contact::resync`]

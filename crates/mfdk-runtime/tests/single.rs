@@ -1313,6 +1313,29 @@ fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
     s.end();
 }
 
+// A singleton that restarts halted on a crash no command caused stays
+// halted until the next command, which ends the halt also past the lead cap.
+#[test]
+fn a_command_ends_a_halt_on_no_command() {
+    let dir = memory();
+    let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
+    let mut armed = record.arm().unwrap();
+    let entered = armed.enter(Stage::Process, tai_now(), None, &[]);
+    entered.write().unwrap();
+    let s = run(dir.path());
+    std::thread::sleep(Duration::from_secs(2));
+    let ran = s.ran.lock().unwrap().values().any(Option::is_some);
+    assert!(!ran, "halted until a command applies");
+    let applied = s.set(4);
+    let deadline = Instant::now() + STUCK;
+    // Under load the tick it applies on can still be a halted one.
+    while !(s.ran.lock().unwrap().range(applied..)).any(|(_, v)| *v == Some(4)) {
+        assert!(Instant::now() < deadline, "halted since tick {applied}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    s.end();
+}
+
 // A singleton whose journal held records at its start is on a later
 // start, as a replica whose store held records is, and its held lane is
 // ready at once; one on an empty journal is on its first start and waits

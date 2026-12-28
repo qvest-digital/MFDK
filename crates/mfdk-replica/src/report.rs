@@ -378,6 +378,9 @@ pub struct Own {
     /// The sender replays its log at a start: it withholds every tick, and
     /// `processed` is the time up to which what applies is final here.
     pub replaying: bool,
+    /// A fault or its Void halts the sender's processing: it processes no
+    /// tick, so `processed` stays where the halt began.
+    pub halted: bool,
     /// Whether the sender passes its own start check; `None` until it
     /// judged it, and for a witness.
     pub start_check: Option<bool>,
@@ -466,6 +469,7 @@ pub(crate) fn full() -> Report {
         filling: true,
         diverged: true,
         replaying: true,
+        halted: true,
         start_check: Some(true),
     };
     let silent = Silent {
@@ -612,7 +616,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_330, 982));
+        assert_eq!((len, MAX_REPORT - len), (12_344, 968));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

@@ -22,7 +22,8 @@ default `~/.docker`). On a shared machine, choose unused image tags.
 `--load -t` can move an existing tag. For example, replace `:host` with
 `:demo7` on both images throughout the guides, including `docker run`,
 `--build-arg BUILDER=mfdk-builder:demo7` and
-`--build-arg RUNTIME=mfdk-runtime:demo7`.
+`--build-arg RUNTIME=mfdk-runtime:demo7`. An `images/build.sh` waits
+while another one compiles on the same Docker daemon.
 
 A host Cargo job limit stops at the container boundary. To cap builds,
 pass `-e CARGO_BUILD_JOBS=2` to `docker run` before the image. For builds

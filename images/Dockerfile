@@ -35,7 +35,7 @@ RUN apt-get update \
 
 # cargo-auditable puts each Rust artifact's crate list into a section of
 # the binary.
-RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     cargo +1.100.1 install --locked cargo-auditable@0.7.8
 
 # The image's toolchain is the one rust-toolchain.toml names; naming it
@@ -50,11 +50,14 @@ COPY . .
 # cargo judges a local crate fresh by its files' times, and COPY keeps
 # the context's, so a tree older than the output in the shared /target
 # cache would reuse that output: every build into the cache touches the
-# sources first.
+# sources first. The cache mounts are locked, so builds run one at a time:
+# one that waited only for cargo's lock on /target would find output newer
+# than its touch and take another checkout's binary, and cargo's lock on
+# the registry lies outside that mount.
 # The witness is static against musl. setcap runs last on the count
 # example, as rewriting a file drops its capabilities.
-RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=mfdk-target,target=/target \
+RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=mfdk-target,target=/target,sharing=locked \
     find . -type f -exec touch {} + \
  && triple="$(uname -m)-linux-gnu" \
  && musl="$(uname -m)-unknown-linux-musl" \
@@ -299,10 +302,9 @@ ARG MFDK_SOURCE_REV
 ARG TRIPLES="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
 WORKDIR /src
 COPY . .
-# The sources are touched for the shared /target cache, as in the build
-# stage.
-RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=mfdk-builder-target,target=/target \
+# The sources are touched and the caches locked as in the build stage.
+RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=mfdk-builder-target,target=/target,sharing=locked \
     find . -type f -exec touch {} + \
  && test -n "$MFDK_SOURCE_REV" \
  && MFDK_SOURCE_REV=$MFDK_SOURCE_REV CARGO_TARGET_DIR=/target \
@@ -315,8 +317,8 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
  && mkdir -p /out/share \
  && cp -r chart/mfdk-chart /out/share/mfdk-chart \
  && chmod -R a+rX /out/share/mfdk-chart
-RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=mfdk-builder-target,target=/target \
+RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=mfdk-builder-target,target=/target,sharing=locked \
     find . -type f -exec touch {} + \
  && for t in $TRIPLES; do \
       CARGO_TARGET_DIR=/target cargo +1.100.1 build --release --locked --target "$t" \

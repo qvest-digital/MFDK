@@ -46,7 +46,7 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
-    mfdk.qvest-digital.com/gate: {{ .Release.Name }}
+    mfdk.qvest-digital.com/gate: {{ .Release.Name | quote }}
   annotations:
     helm.sh/hook: pre-upgrade
     helm.sh/hook-delete-policy: before-hook-creation
@@ -64,7 +64,7 @@ spec:
     metadata:
       labels:
         {{- include "mfdk.selector" . | nindent 8 }}
-        mfdk.qvest-digital.com/gate: {{ .Release.Name }}
+        mfdk.qvest-digital.com/gate: {{ .Release.Name | quote }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -98,7 +98,7 @@ spec:
             - --voters={{ ternary 3 $live (eq $mode "2w") }}
             - --min-ready={{ include "mfdk.engineMinReady" . }}
             {{- /* What this version's pods speak and read; a test of mfdk-replica holds both to the build. */}}
-            - --wire=4-4
+            - --wire=5-5
             - --snapshot=14
           securityContext:
             {{- include "mfdk.containerSecurity" (dict "caps" false) | nindent 12 }}

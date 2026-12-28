@@ -202,6 +202,7 @@ no call, or of a call a replay thread entered, halts nothing. `Record::clear` em
 | Condition | What happens |
 |---|---|
 | Processing halted | The replica withholds ticks but continues reducing commands. |
+| One engine halted while the others go on | It [leaves for a resync](#an-engine-that-faults-alone), with no command needed, unless a panic halts it before it committed a tick since its start: then it waits for a command. |
 | A later tick applies a command | Processing retries from that tick. A corrective command can let it resume. Past a fault in `reduce` the ticks lack its command, and [commit only on evidence](#retrying-past-an-undecided-fault) until the verdict. |
 | Startup finds an unsupported [fault record](#the-fault-record) format | The process exits 78. |
 
@@ -274,7 +275,8 @@ commands, and hands it to the tick thread with the commands the tick
 applies, which the thread enters with each call. The record is cleared
 once a tick at or after its fault ran `process` without a fault: the
 state has moved past it. While the restart halts at the fault, the
-record stays, and a restart then halts again.
+record stays, and a restart then halts again, until the engine [leaves for
+a resync](#an-engine-that-faults-alone).
 
 The reducer runs ahead of processing, so the snapshot can also sit past
 that boundary, and a state restored from it cannot be reduced back to
@@ -305,7 +307,7 @@ stateDiagram-v2
   Restored --> Restored: a Void held unresolved is restamped, to a later A_v
   Restored --> Diverged: a Void held unresolved stands
   Retrying --> Resumed: it falls on no command, tick u processed
-  Halted --> Diverged: one of them stands
+  Halted --> Diverged: one of them stands, or it faulted alone on no command
   Retrying --> Diverged: one of them stands
 ```
 
@@ -517,7 +519,8 @@ whichever is the baseline.
 
 `decide::unattributed` gives the tick at which a majority of engine
 voters halted with no command applied in it, from the ticks the halted
-voters report. There is no command to void for it.
+voters report. There is no command to void for it, and the engines stay
+halted until a later command applies.
 
 `Leader::faults` asks `on_fault` about each command the engine voters'
 reported faults fall on, with what each voter reports of it
@@ -555,5 +558,39 @@ A voided command is refused with the reason `reduce_fault`,
 the voided-command count. A replica that already answered the command
 and processed past its apply point, as one that retried at a later tick
 before the verdict did, does not revise that answer: the client keeps
-it. The time a halted minority may sit before it is removed from the
-set is not bounded yet.
+it.
+
+### An engine that faults alone
+
+The lane hands the decider no tick the reducer halted, so a halted
+engine does not wait for a tick to learn that the fault is its own. Each
+turn of its decider without a tick at hand checks:
+
+| the fault | the engine diverges once |
+|---|---|
+| fell on commands | the verdict that one of them stands applied here |
+| falls on no command, so no verdict comes | no later command is due within 2g, every other engine in contact processed past the faulted tick or reports a fault too, at most half of the engines halt on one, another engine commits, and this process committed a tick before the fault or started with a [fault record](#the-fault-record) |
+
+It then logs `replica.diverged` and resyncs as any [diverged
+engine](replication.md#an-engine-that-diverged) does: it exits 75 and
+joins again with the state of the set.
+
+The tick decides whether a fault is shared: engines that fault for one
+cause at different ticks each count as alone until the others fault too.
+
+An engine that a crash on no command restarted halts on its fault record
+and leaves in the same way. It clears the record first, so the fresh
+engine does not halt on it.
+
+A panic does not restart an engine without end. A command that faults
+again on the fresh engine has its verdict in the log and gets no second
+one, and an engine that panics on no command before it committed a tick
+does not leave, unless it started with a fault record. Either stays
+halted, unready, until a later command applies. The time it may then sit
+in the set is not bounded. Two faults do repeat: one that comes back after
+some committed ticks, and a crash.
+Each round ends in an exit, and only the kubelet's restart back-off slows
+them. A halted engine keeps its vote, while one that repeats a round is
+away for each back-off, up to five minutes: in a set of three voters the
+loss of one more then stops the output, and a roll waits, since its gate
+wants every voter in contact.

@@ -39,7 +39,7 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
 | `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
 | `GET /api/v1/time` | `tai`, the replica's clock, and `floor`, the highest [stamping floor](../concepts/commands.md#stamping) its log recorded: it moves only with a log entry, so on a set without commands it can lie far behind `tai`. Both are instants |
-| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`, or null before the first, 0 on a singleton |
+| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`; before the first it is null, on a singleton 0 |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema, and the `telemetry` topics with their type and `maxHz` |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
@@ -188,6 +188,9 @@ browser's [session cookie](#browser-sign-in). No build step is needed.
 
 This page sends one command to the timecode example. The button stays
 busy until the call settles. The page shows the current view separately.
+As a function's [own UI](#a-functions-own-ui), whose default policy
+refuses inline scripts, it needs the script in a file of its own:
+`<script type="module" src="./app.js"></script>`.
 
 ```html
 <button disabled>Jam</button>
@@ -475,7 +478,7 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 
 | `activation.mode` | `requested_time` | Apply point |
 | --- | --- | --- |
-| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it ([on a singleton](../concepts/reducer.md#a-singletons-journal)) |
+| absent, or `activate_immediate` | none; one given is ignored | the earliest the set can make, after the immediate commands before it ([on a singleton](../concepts/reducer.md#a-singletons-journal)) |
 | `activate_scheduled_absolute` | an instant | that instant |
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it; the record names the instant, as `activate_scheduled_absolute` |
 
@@ -505,7 +508,10 @@ A command answered 200 or 202 has its record's path,
 `/api/v1/commands/{id}`, in `Location`. Without `Prefer: respond-async`,
 an immediate command is answered once it is final. One still not final
 2 s after its apply point, moved by each restamp, is answered 202 with
-its record as it stands, `scheduled`.
+its record as it stands, `scheduled`. One case takes an answer
+`applied` back: a command that most engines fault on is
+[voided](../concepts/faults.md#the-leaders-verdict). Its record then says
+`voided`, and the state no longer holds it.
 
 ```text
 request -> Idempotency-Key                400 malformed
@@ -632,7 +638,8 @@ The runtime builds the authenticator from the environment:
 | `MFDK_OIDC_CLIENT_SECRET`, `MFDK_OIDC_SCOPES` | sign-in: the client secret, the scopes (`openid`) |
 | `MFDK_SESSION_KEYS` | sign-in: a directory of session keys, one file each, read every 10 s |
 
-`off` makes every request the admin's. It logs `auth.off` at start,
+`off` makes every request the admin's, who does not hold `preempt`: a
+request with `preempt: true` is refused 403. It logs `auth.off` at start,
 sets `mfdk_auth_mode{mode="off"}`, which `MfdkAuthOff` alerts on, and
 every answer carries `MFDK-Auth: off`. `/status` names the mode under
 `auth.mode`, `none` when it is unset. A mode missing a variable it needs
@@ -687,26 +694,29 @@ The return path is taken only when it starts with one `/`, has at most
 2048 bytes and holds nothing but letters, digits and
 `._~!$&'()*+,;=:@/%?#-`, decoded.
 
-The role comes from the access token. A session serves requests until
-its ID token expires. `renewBy` lies 60 s before that when the session
-holds a refresh token, else at the expiry; with one, from then
+The role comes from the access token. A session without a refresh token,
+because the issuer gave none for `MFDK_OIDC_SCOPES` or the cookie would
+pass 3800 bytes, is never renewed: it serves requests for 8 h from then
+with the role it had, whatever the ID token's lifetime, and `renewBy` equals
+`ends`. One with a refresh token serves requests until its ID token
+expires, and `renewBy` lies 60 s before that. From then
 `GET /auth/session` renews it with the refresh token and the role the
-issuer holds now. While the issuer cannot
-be reached, or every token is refused for want of its keys, it answers
-200 and the session serves requests for 15 minutes past the expiry. A
-renewal the issuer refuses, as when another tab already used the refresh
-token, answers 200 with the session as it
-stands before the expiry, and ends the session after it. A session ends
-by the issuer's refresh lifetime, else 12 h, and at most 7 days after
-sign-in; a cookie above 3800 bytes drops its refresh token and lasts 8
-h, or only to the end of those 15 minutes when it passes the limit in
-them. A replica remembers 65536 sessions signed out on it; another replica
-stops a signed-out session once its renewal fails and its ID token
-expired.
+issuer holds now. While the issuer cannot be reached, or every token is
+refused for want of its keys, it answers 200 with a new cookie, and under
+that one the session serves requests for 15 minutes past the expiry;
+without this call they get 401 from the expiry on. A renewal the issuer
+refuses, as when another tab already used the refresh token, answers 200
+with the session as it stands before the expiry, and ends the session
+after it. A session ends by the issuer's refresh lifetime, else 12 h, and
+at most 7 days after sign-in; one whose cookie passes 3800 bytes within those 15 minutes ends
+with them. A replica remembers 65536 sessions signed out on it; another
+replica stops a signed-out session once its renewal fails and its ID token
+expired, one without a refresh token only at its end. To end every session
+sooner, [replace the session key](chart.md#revoke-a-key).
 
 A request by cookie that changes state needs an `Origin` equal to the
-public origin, or `Sec-Fetch-Site: same-origin`. Without either it is
-answered 401.
+public origin, or without an `Origin`, `Sec-Fetch-Site: same-origin`.
+Any other is answered 401.
 
 ### Audit
 

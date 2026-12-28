@@ -286,9 +286,11 @@ leader names its key ([Handing the output back](#handing-the-output-back)). A
 `Restart` still to apply gives a whole new
 [group](replication.md#restart-empty) its memory instead.
 
-An engine that stands still or is cut off for less than 1 s keeps its memory.
-After longer its memory may be replaced: it hears another commit, stays out and
-takes that one's state.
+An engine that is cut off for less than 1 s keeps its memory, and so does one
+that stands still within its [catch-up budget](scheduler.md#a-ticks-instants).
+Beyond the budget it exits and starts again without one. Cut off for longer, its
+memory may be replaced: it hears another commit, stays out and takes that one's
+state.
 
 ## Evidence
 
@@ -706,7 +708,8 @@ voided command stand.
 The leader decides each such entry once, in a `Decide` entry
 with a verdict per command, once each command is decidable: some voter
 applied it, its apply point is at or after the point a restamp gets, or
-every engine voter in contact processed past its apply point. The log
+every engine voter in contact processed past its apply point, or is
+halted by a fault and holds the entry unresolved. The log
 holds at most one `Decide` per entry: the leader counts an entry decided
 once its `Decide` is in the leader's log, committed or not, or handed to
 it in the current term, since a second one would find the commands the
@@ -744,7 +747,9 @@ it](contact.md#a-decision-on-ticks-already-read). A replica whose state a decisi
 command it applied restamped or voided, or one it held back past its
 apply point standing, is diverged: the first tick it steps from that
 state diverges its contact core, which withholds every tick until a
-resync.
+resync. An engine [halted by a fault of its
+own](faults.md#an-engine-that-faults-alone) steps none, and diverges
+without one.
 
 ## Answers
 

@@ -424,7 +424,8 @@ impl Leader {
     /// voter applied stands; so does one applying at or after the point a
     /// restamp would give it. Any other is decided only once every engine
     /// voter in contact that processes has processed past its apply point,
-    /// so none can still apply it there, and an entry only once each of its
+    /// or is halted and holds it unresolved, so none can still apply it
+    /// there, and an entry only once each of its
     /// commands can be. A fault Void still to take effect on this leader's
     /// timeline is decided the same way, with an engine voter that holds it
     /// unresolved counted as past it, since one its fault halted never
@@ -590,7 +591,7 @@ impl Leader {
                 if holds || contact.applied_by_some(index, slot.0, now) || slot.0 >= restamp_at {
                     continue;
                 }
-                if !contact.processed_past(slot.0, now) {
+                if !contact.processed_past(index, slot.0, now) {
                     continue 'entries;
                 }
                 if target.is_some() {
@@ -2505,6 +2506,78 @@ mod tests {
         assert_eq!(verdicts(true, true), [stands; 3], "2 applied them");
     }
 
+    // Every engine is halted by a fault and holds a late command. None
+    // processes past its apply point, so holding it is enough to decide it:
+    // it moves to a point ahead of the clock, however long they are halted.
+    // One halted that does not say it holds the command may have taken it.
+    #[test]
+    fn a_late_command_every_halted_engine_holds_is_restamped() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::report::Report;
+        use crate::state::State;
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        for after in [S, 10 * S, 60 * S] {
+            for holds in [true, false] {
+                let now = NOW + after;
+                let digests = vec![("free".to_string(), [1; 32])];
+                let known = digests.iter().cloned().collect();
+                let mut commands = Commands::new(known, [0; 32], Default::default());
+                let mut e = envelope(5, None, now, 0);
+                e.name = "free".into();
+                let stamp = Stamp {
+                    apply_at: now - 100 * MS,
+                    floor: NOW,
+                    lead: 0,
+                    late_by: 0,
+                    term: 1,
+                };
+                let mut batch = Batch::new(NOW, NOW);
+                batch.push(e, stamp).unwrap();
+                let enable = Entry {
+                    e_ns: NOW,
+                    floor_ns: NOW,
+                    body: Body::EnableCommands(digests),
+                };
+                let log = [(1, enable), (2, batch.finish())];
+                for (index, entry) in &log {
+                    let bytes = entry.encode().unwrap();
+                    commands.apply(id(*index), Some(&bytes)).unwrap();
+                }
+                let raft = openraft::Entry::<crate::TypeConfig> {
+                    log_id: id(2),
+                    payload: EntryPayload::Normal(log[1].1.encode().unwrap()),
+                };
+                let mut c = contact();
+                c.follow(Change::Committed(&raft), now);
+                c.set_halted();
+                let mut r = Report {
+                    from: 2,
+                    seq: 1,
+                    committed: Some(id(2)),
+                    ..Report::default()
+                };
+                (r.own.processed, r.own.halted) = (Some(NOW), true);
+                if holds {
+                    r.unresolved.push(2).unwrap();
+                }
+                c.fold(&r, now, now);
+                let decided =
+                    leader().decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, now);
+                let points: Vec<_> = decided.iter().map(|e| &e.body).collect();
+                match points[..] {
+                    [Body::Decide { index: 2, verdicts }] if holds => assert!(
+                        matches!(verdicts[..], [Verdict::Restamp { apply_ns, .. }] if apply_ns > now),
+                        "{verdicts:?}"
+                    ),
+                    ref none => assert!(none.is_empty() && !holds, "{none:?}"),
+                }
+            }
+        }
+    }
+
     // A late cancel stands at once while its target is pending here,
     // wherever the target lies, also where the cancel asks to be refused
     // when late. Once the target left the timeline, the cancel is dropped,
@@ -3224,6 +3297,54 @@ mod tests {
         c.set_processed(Some(NOW), None);
         let (entries, _) = l.faults(&Harness, &mut c, &log, |_, _| true, 1, NOW);
         assert_eq!(entries.len(), 1, "decided once E is known");
+    }
+
+    // A fault on a command halts every engine, and the leader's own clock
+    // does not count. The Void is stamped at once by the clock of an engine
+    // whose does, ahead of it, however long they are halted.
+    #[test]
+    fn a_leader_whose_clock_does_not_count_voids_what_halted_every_engine() {
+        for after in [5 * MS, 60 * S] {
+            let mut c = contact();
+            c.set_built(true, false);
+            let slot = (NOW, 2, 0);
+            let fault = Some(crate::report::Fault {
+                stage: crate::decide::Stage::Process,
+                at: NOW,
+                commands: Some((slot, slot)),
+            });
+            c.set_fault(fault);
+            c.set_halted();
+            // The leader's clock is 1 s behind.
+            let (theirs, now) = (NOW + after, NOW + after - S);
+            let mut r = crate::report::Report {
+                from: 2,
+                seq: 1,
+                sent_at: theirs,
+                fault,
+                ..Default::default()
+            };
+            (r.own.processed, r.own.halted) = (Some(NOW), true);
+            (r.own.built, r.own.clock_verified) = (true, true);
+            c.fold(&r, now, now);
+            assert!(!c.clock_verified(now));
+            let mut batch = Batch::new(NOW, NOW);
+            let stamp = crate::entry::Stamp {
+                apply_at: NOW,
+                floor: NOW,
+                lead: 0,
+                late_by: 0,
+                term: 1,
+            };
+            batch.push(envelope(1, None, NOW, 0), stamp).unwrap();
+            let log = [(2, batch.finish())];
+            let (entries, _) = leader().faults(&Harness, &mut c, &log, |_, _| true, 1, now);
+            let bodies: Vec<_> = entries.iter().map(|e| &e.body).collect();
+            assert!(
+                matches!(bodies[..], [Body::FaultVerdict { void: Some((_, a_v)), .. }] if *a_v > theirs),
+                "{bodies:?}"
+            );
+        }
     }
 
     // At 48000/1024 a tick is no whole number of ns, and the index math

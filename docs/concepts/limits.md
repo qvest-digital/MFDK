@@ -29,6 +29,8 @@ flowchart TD
 | update of a set | output | commands |
 |---|---|---|
 | same config hash, compatibility key, snapshot format and wire version, and every command the set runs unchanged | kept | kept |
+| a larger N (`mfdk.component.replicas`) | kept, in [two upgrades](../guides/customize.md#change-the-number-of-engines) | kept |
+| a smaller N | kept, from 7 to 3 [through 5](../guides/customize.md#change-the-number-of-engines) | kept |
 | new compatibility key, no state kept | kept by the engines, while the merged output can have a short gap, below; the content changes at one tick, and a fault during the update can interrupt it | kept |
 | new compatibility key, state kept | the update stops, the old version stays on air; a new installation interrupts it | lost with the new installation |
 | new config hash, or a command removed or changed | the same, with exit 78 | lost with the new installation |
@@ -36,13 +38,23 @@ flowchart TD
 
 | update of a singleton | output | commands |
 |---|---|---|
-| without the `persistent` profile | interrupted while the pod is replaced | lost |
+| without the [`persistent`](../reference/descriptor.md#profile-and-mode-keys) profile | interrupted while the pod is replaced | lost |
 | `persistent`, same config hash and [journal format](reducer.md#a-singletons-journal), and every command it ran unchanged | interrupted while the pod is replaced | kept |
-| `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is reverted or installed anew | kept by a revert, lost with a new installation |
+| `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is [reverted](../reference/chart.md#after-a-refused-or-stuck-upgrade) or installed anew | kept by a revert, lost with a new installation |
 
 [Change classes](change-classes.md) says which change is which. Start an
 update only while every engine is ready.
 
+- **A set between the two upgrades that grow it.** It runs with the old count
+  of engines and settings for the larger one. The output bears the loss of as
+  many engines as before, but a [restart
+  empty](replication.md#restart-empty) after the whole set was lost needs a
+  majority of the larger count: all three engines from 3 to 5, four of five
+  from 5 to 7. An engine that restarts turns ready only while it hears that
+  majority too.
+- **A `helm rollback` to a larger N.** The new engines stay unready and no old
+  one is replaced, while the output goes on. Go back with `helm rollback NAME
+  REVISION` to a revision of the smaller N, then grow the set in two upgrades.
 - **An engine lost while the output passes to a new key.** The output has a
   gap; [the durations](#gaps-while-a-key-changes) are below.
 - **A new version that keeps failing.** Each time its engines turn ready they
@@ -73,10 +85,11 @@ update only while every engine is ready.
   commands, a witness or an engine whose round trip is longer than 4 ms plus the
   margin makes the output lose ticks when a replacement joins. No update is
   refused for it. Move it nearer to the engines.
-- **Every engine holds its start or crashes for over 60 s.** The
-  [roll gate](../reference/chart.md#roll-gate) then takes the set for down, and
-  an update deletes the commands and state it holds in memory. Bring the engines
-  up first.
+- **Every engine holds its start, crashes or waits in the kubelet's restart
+  back-off for over 60 s.** The [roll gate](../reference/chart.md#roll-gate)
+  then takes the set for down and lets an update go. The update deletes the
+  stores in memory, also one that still holds the commands and the state. The
+  back-off alone lasts up to 5 minutes. Bring the engines up first.
 - **Interlaced outputs.** The content can change between the two fields of
   one frame.
 - **Readers of the merged output.** The merged output goes on without being
@@ -99,8 +112,11 @@ update only while every engine is ready.
   its container stops, with one of the new version, as on any version a pod
   that was deleted or evicted. Which other versions do so was not tested
   ([Kubernetes versions](../reference/chart.md#kubernetes-versions)). With a
-  witness no old engine is then left, and of three engines only one: the
-  output ends, and the set can start anew on the refused version, without its
+  witness no old engine is then left, and of three engines only one. Where the
+  new version exits 78, the output ends, and the set can start anew on the
+  refused version, without its commands. Where it only finds no signal state to
+  copy, the output passes to it once the last old engine is gone, from the
+  [initial state](commit-and-withhold.md#no-engine-with-a-memory) and with the
   commands. Roll back at once.
 - **A changed output `id`.** It ends the merged output under the old id at
   once, before an engine is replaced, also where the update is then refused
@@ -209,6 +225,10 @@ A set withholds a tick rather than write it differently. These cases remain.
   ([how](replication.md#an-engine-that-diverged)); `MfdkReplicaDiverged` fires.
   Delete every pod of the set: it starts on its default state, without the
   commands.
+- **Every engine faults at one tick without a command.** The output stays off
+  until a command [applies](faults.md#halting-on-a-fault);
+  `MfdkProcessFaultUnattributed` fires. After a crash a restart of the
+  containers does not help: each engine halts on its fault record again.
 - **A late command beside an engine that hangs.** Where a command commits too
   late at the only engine that writes, the output stays dark until the hang of
   the other ends: the set's leader waits until that engine has processed the
@@ -291,9 +311,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   engine is back, the set survives one fault less. Of two engines the one left
   is compared with nothing.
 - **An engine that leaves and joins again.** A late command, a command taken
-  back or a bad read can leave one engine with another state; it exits 75 and
-  takes the set's. If it repeats, `MfdkReplicaRejoining` fires: look for a slow
-  or overloaded node.
+  back or a bad read can leave one engine with another state, and a fault can
+  [halt one alone](faults.md#an-engine-that-faults-alone); it exits 75 and
+  takes the set's state. If it repeats, `MfdkReplicaRejoining` fires. Where
+  `replica.diverged` in its log has a `fault_stage`, the function's own code
+  faults there; else look for a slow or overloaded node.
 - **A cut link between two engines with a witness.** Where state is kept, one of
   them writes and the other waits until the link is back.
 - **A voter stopped again right after its container restarted.** If it restarted
@@ -311,10 +333,18 @@ A set withholds a tick rather than write it differently. These cases remain.
   wait as it writes a log line. Its `/livez` then answers 503, and the kubelet
   restarts the container though the function did not fail.
 - **Host stalls.** An engine that falls further behind than its
-  [catch-up budget](scheduler.md#a-ticks-instants), 10 ms at 1 ms ticks, exits
-  and joins again. While one of three voters is away, a stall of another one
-  leaves no majority: the output can miss ticks for about as long, or, if the
-  stalled engine exits, until it is back.
+  [catch-up budget](scheduler.md#a-ticks-instants) exits 1 and joins again. The
+  budget is one tick for video and data and two for audio, and at least as many
+  as cover 10 ms. A standstill of the budget and one tick more is enough: two
+  ticks of video at up to 100 ticks a second, 11 ms at 1 ms ticks. The engine
+  is then away for the kubelet's restart back-off: about 1 s at first, up to
+  5 minutes when it exits again and again. While one of three voters is away, a
+  stall of another one leaves no majority: the output can miss ticks for about
+  as long, or, if the stalled engine exits, until it is back. If every engine
+  that has the memory exits, the memory
+  [begins anew](commit-and-withhold.md#no-engine-with-a-memory); the commands
+  stay. Engines on one machine can stall at once: run them on separate nodes,
+  with their CPU reserved.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,

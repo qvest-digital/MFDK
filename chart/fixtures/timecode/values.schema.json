@@ -615,10 +615,13 @@
       "type": "object"
     },
     "replicaCount": {
-      "description": "0 parks the instance, 1 runs it.",
+      "description": "0 parks the instance, 1 runs it with every engine of its mode. In lockstep\n3, 5, 7 runs that many, a majority of mfdk.component.replicas: the first step\nof growing a running set.",
       "enum": [
         0,
-        1
+        1,
+        3,
+        5,
+        7
       ]
     },
     "resources": {

@@ -72,6 +72,11 @@ add_test(NAME run_describe
 add_executable(harness_test harness_test.c tcgen.c)
 target_link_libraries(harness_test mfdk::harness)
 add_test(NAME harness COMMAND harness_test)
+add_executable(input_test input_test.c)
+target_link_libraries(input_test mfdk::harness)
+foreach(kind data event video audio)
+  add_test(NAME harness_input_${kind} COMMAND input_test ${kind})
+endforeach()
 
 # sin and the others from the pinned libm, and the check that fails a
 # binary taking them from libm.so.6.

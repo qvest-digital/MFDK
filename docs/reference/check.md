@@ -147,8 +147,9 @@ installed on the host, run `mfdk check --kind`.
 Docker builds the function from its Dockerfile. The CLI pulls missing
 `BUILDER` and `RUNTIME` images. Override either with `--builder <image>`
 or `--runtime <image>`. The report records both choices. For a witness,
-the CLI loads the matching local [witness image](kind.md#running-it)
-if present. Otherwise the nodes need to pull it.
+the CLI loads the local [witness image](kind.md#running-it) of the MFDK's
+version if present, whatever commit it was built from. Otherwise the
+nodes need to pull it.
 
 The runner checks node readiness, each offered mode, a descriptor
 mismatch and [applicable replacement and configuration cases](kind.md#cases).

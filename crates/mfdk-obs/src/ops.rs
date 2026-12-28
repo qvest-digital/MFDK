@@ -380,6 +380,33 @@ mod tests {
         assert!(get(addr, "GET / HTTP/1.1\r\n\r\n").ends_with("routes"));
     }
 
+    // One connection more than the port has places is closed, and its
+    // request reaches no route.
+    #[test]
+    fn a_connection_past_the_limit_is_closed_unread() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let any: Arc<AnyRoutes> = Arc::new(move |_, _, _| {
+            count.fetch_add(1, Ordering::AcqRel);
+            Response::text(200, "")
+        });
+        let addr = serve_any_origin(bind(Some("127.0.0.1:0")).unwrap(), any, None).unwrap();
+        let mut open: Vec<_> = (0..CONNECTIONS)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        let mut over = TcpStream::connect(addr).unwrap();
+        let mut out = String::new();
+        let _ = over.write_all(b"PATCH /x HTTP/1.1\r\n\r\n");
+        let _ = over.read_to_string(&mut out);
+        assert_eq!((out.as_str(), asked.load(Ordering::Acquire)), ("", 0));
+        // The places are held, so one of them is still answered.
+        let held = &mut open[0];
+        held.write_all(b"PATCH /x HTTP/1.1\r\n\r\n").unwrap();
+        held.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert_eq!(asked.load(Ordering::Acquire), 1);
+    }
+
     // An NMOS write reaches the routes with its body, read to its
     // Content-Length across reads, and a busy answer says when to retry.
     #[test]

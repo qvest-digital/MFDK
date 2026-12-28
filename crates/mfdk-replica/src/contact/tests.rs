@@ -137,6 +137,45 @@ fn a_resync_needs_a_quorum_without_the_engine_and_a_donor() {
     assert!(!cs[3].resync(140 * MS), "an unbuilt one joins as it does");
 }
 
+// 1, 2 and 3 of five, or 1 and 2 of three, diverge, and 1 leaves for its
+// resync and never comes back. The next waits for it up to the gate's bound
+// and then goes, where the voters left without it are a majority. In a set
+// of three they are not: the sound engine would lose its quorum.
+#[test]
+fn a_resync_goes_on_past_one_that_never_comes_back() {
+    let bound = 70 * MS + crate::depart::T_GATE;
+    for (n, passes) in [(5, vec![(2, Class::Resync)]), (3, vec![])] {
+        let mut cs = mesh(n);
+        super::departures::built(&mut cs);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        let diverged = n as usize / 2 + 1;
+        for c in &mut cs[..diverged] {
+            c.diverge();
+        }
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        for c in &mut cs[..diverged] {
+            assert!(c.ask_resync(40 * MS));
+        }
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        let last = n as usize - 1;
+        assert_eq!(cs[last].grant(60 * MS, &[]), [(1, Class::Resync)]);
+        let departure = crate::depart::Departure {
+            voter: 1,
+            class: Class::Resync,
+            apply_ns: 70 * MS,
+        };
+        for c in &mut cs {
+            c.note_departure(id(1, 9), departure, true);
+        }
+        let gone: std::vec::Vec<_> = (2..=n).map(|v| (1, v)).collect();
+        rounds(&mut cs, bound - 40 * MS, bound - PERIOD, &gone);
+        let granted = [(1, Class::Resync)];
+        assert_eq!(cs[last].grant(bound - 1, &granted), [], "{n}: in its turn");
+        rounds(&mut cs, bound, bound, &gone);
+        assert_eq!(cs[last].grant(bound, &granted), passes, "{n}");
+    }
+}
+
 // At N = 3, 2 is diverged and 3 withdrawn by a late tick, so only 1
 // commits: 3's mismatch with 1 alone diverges nobody. 2 resyncs beside
 // 1 and 3, which keep their stores and votes, and once its fresh
@@ -2415,6 +2454,42 @@ fn e_is_no_older_than_the_margin() {
     assert_eq!(e, halted + PERIOD - 100_000 + T.cap);
 }
 
+// Engines a fault halted process no tick to estimate from. While all of
+// them are halted E follows the clock, also where they restarted on the
+// fault and processed none, and that of the others where the leader's own
+// does not count. One that processes, or hangs, holds it to the
+// ends.
+#[test]
+fn e_follows_the_clock_while_every_engine_is_halted() {
+    let now = START + 5 * PERIOD;
+    let m = 30 * MS;
+    let e = |engines: [(Option<u64>, bool); 3], off: i64| {
+        let mut cs: std::vec::Vec<Contact> = (1..=3)
+            .map(|me| Contact::new(me, Role::Engine, Timing { m, ..T }))
+            .collect();
+        for (c, (processed, halted)) in cs.iter_mut().zip(engines) {
+            c.set_config(config(&[&[1, 2, 3]]), &[]);
+            c.set_processed(processed, None);
+            if halted {
+                c.set_halted();
+            }
+        }
+        skewed(&mut cs, &[off, 0, 0], START, now, 100_000);
+        cs[0].estimate(now.saturating_add_signed(off))
+    };
+    let old = Some(now - 1_000 * MS);
+    let capped = Some(now - 1_000 * MS + PERIOD - 100_000 + T.cap);
+    assert_eq!(e([(old, true); 3], 0), Some(now - m));
+    assert_eq!(e([(None, true); 3], 0), Some(now - m));
+    let joins = [(old, true), (None, true), (None, false)];
+    assert_eq!(e(joins, 0), Some(now - m));
+    assert_eq!(e([(old, true), (old, true), (old, false)], 0), capped);
+    assert_eq!(e([(None, false); 3], 0), None);
+    let theirs = Some(now - m - 100_000);
+    assert_eq!(e([(old, true); 3], OFF), theirs, "sent the delay before");
+    assert_eq!(e([(None, true); 3], OFF), theirs);
+}
+
 // A tick is due first on the most advanced clock: E is where that tick
 // ends, so an engine ahead of the leader has as long to take a command as
 // one at its clock. A clock behind the leader's adds nothing, nor does one
@@ -4131,12 +4206,12 @@ fn an_engine_that_processed_no_tick_is_past_no_point() {
     let mut cs = mesh(2);
     cs[0].set_processed(Some(A), None);
     round(&mut cs, 0, &[]);
-    assert!(!cs[0].processed_past(A, 0), "2 processed nothing");
+    assert!(!cs[0].processed_past(1, A, 0), "2 processed nothing");
     cs[1].set_processed(Some(A), None);
     round(&mut cs, PERIOD, &[]);
-    assert!(cs[0].processed_past(A, PERIOD));
+    assert!(cs[0].processed_past(1, A, PERIOD));
     let witness = Contact::new(3, Role::Witness, T);
-    assert!(!witness.processed_past(0, 0));
+    assert!(!witness.processed_past(1, 0, 0));
 }
 
 /// 1 and 2 of three voters, 3 never heard, having committed, applied and
@@ -4249,7 +4324,7 @@ fn a_replaying_engine_neither_commits_nor_applied_a_command() {
     }
     let slot = (A, 5, 0);
     let read = |c: &Contact, now| {
-        assert!(c.processed_past(A, now));
+        assert!(c.processed_past(1, A, now));
         let (all, seen) = (c.candidates(now), c.seen(&slot, now));
         (
             c.peer_produces(now),
@@ -4380,4 +4455,44 @@ fn a_long_stand_keeps_few_statuses() {
     crate::withhold::passed_over(&mut e, &c, 1, 10_000 * MS, tick.due + 1_000 * MS);
     assert_eq!(e.ticks.len(), 0);
     assert_eq!(e.missed_end, tick.start);
+}
+
+// Engines fault on one tick, on no command, and reach it up to 60 ms
+// apart. One takes the fault for its own only once every other engine is
+// past the tick or faulted too, at most half of them halted and another
+// commits: never while one still has the tick before it.
+#[test]
+fn a_shared_fault_is_no_engines_own_however_far_apart_they_reach_it() {
+    let tick = |k: u64| k * 20 * MS;
+    let at = tick(10);
+    let sets = (2..=5).flat_map(|n| (1..=n).map(move |halts| (n, halts)));
+    for (n, halts) in sets {
+        for ahead in 0..n {
+            let mut cs = mesh(n);
+            super::departures::built(&mut cs);
+            for k in 1..20 {
+                for (v, c) in (0..n).zip(&mut cs) {
+                    // The engine `ahead` runs 60 ms before the others.
+                    let start = tick(if v == ahead { k + 3 } else { k });
+                    if v < halts && start >= at {
+                        c.set_fault(Some(crate::report::Fault {
+                            stage: crate::decide::Stage::Process,
+                            at,
+                            commands: None,
+                        }));
+                        c.withdraw(at);
+                    } else {
+                        c.set_processed(Some(start + 20 * MS), None);
+                    }
+                }
+                rounds(&mut cs, tick(k), tick(k) + 18 * MS, &[]);
+                let alone = |v: u64| cs[v as usize].faulted_alone(tick(k) + 18 * MS);
+                let own = 2 * halts <= n && tick(k) >= at;
+                for v in 0..n {
+                    let what = format!("{v} of {halts} of {n}, {ahead} ahead, tick {k}");
+                    assert_eq!(alone(v), own && v < halts, "{what}");
+                }
+            }
+        }
+    }
 }

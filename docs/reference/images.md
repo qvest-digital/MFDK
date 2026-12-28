@@ -59,11 +59,12 @@ The runtime image carries the label
 witness image run as user and group 65532 unless the container names
 others; an image built on the runtime inherits that, one on the
 accelerator flavour has the user of its base.
-Every build into a shared `/target` cache mount touches its sources
-first: cargo judges a local crate fresh by its files' times, which
-`COPY` keeps from the context, so a checkout older than the cached
-output would reuse it. `images/cache_test.sh` checks both in CI's
-`builder` job.
+Every checkout built on one Docker daemon shares the cache mounts for
+the crates and for `/target`. Each build locks them, so a second one
+waits, and touches its sources first: cargo judges a local crate fresh
+by its files' times, which `COPY` keeps from the context, so a checkout
+older than the cached output would reuse it. `images/cache_test.sh`
+checks both in CI's `builder` job.
 
 ## SBOM and notices
 

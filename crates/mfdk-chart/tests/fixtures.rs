@@ -404,7 +404,7 @@ fn replica_counts_follow_the_profile() {
                 assert!(n.is_null(), "{name}");
             }
             _ => {
-                assert_eq!(*counts, json!([0, 1]), "{name}");
+                assert_eq!(*counts, json!([0, 1, 3, 5, 7]), "{name}");
                 assert_eq!(n["enum"], json!([3, 5, 7]), "{name}");
             }
         }

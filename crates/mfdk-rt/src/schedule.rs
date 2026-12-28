@@ -71,8 +71,7 @@ pub enum Next {
     /// Tick k is due; `behind` later ticks are due too.
     Run { tick: u64, behind: u64 },
     /// More ticks are due than the catch-up budget allows: a replica
-    /// resyncs, a singleton resumes per its state class. `newest` is the
-    /// last tick due.
+    /// stops, a singleton resumes at `newest`, the last tick due.
     Beyond { tick: u64, newest: u64 },
 }
 

@@ -67,7 +67,10 @@ The listener binds `MFDK_NMOS_LISTEN`, `0.0.0.0:8081` when unset, and
 answers GET on `/x-nmos/node/v1.3/` with `self`, `devices`, `sources`,
 `flows`, `senders` and `receivers`, each collection and each resource by
 id. OPTIONS answers 200, as a browser's preflight needs, and every answer
-allows any origin. A PUT of an existing Receiver's deprecated `target`
+allows any origin. The port takes 16 connections at once, beside the
+IS-12 sessions, and closes another without an answer and without reading
+its request, which so has no effect. A bulk request changes many ports
+over one connection. A PUT of an existing Receiver's deprecated `target`
 answers 501, any other PUT 404, and any other method 405. An error
 carries the NMOS body `{"code", "error", "debug"}`.
 
@@ -126,9 +129,12 @@ it activates, it can undo the activation of the other, though that was
 answered 200; if it only stages, the next activation can. A controller that
 shares a port with another reads `/staged` and `/active` afterwards.
 
-An activation is taken up to a second before its instant. It stays
-pending in `/staged` until then, but a cancel in that time answers 500,
-stages nothing, and the activation applies.
+A cancel is a command and applies about one
+[stamp lead](commands.md#stamping) after it is sent. An activation due
+before that stays pending in `/staged` until its instant, but the cancel
+answers 500, stages nothing, and the activation applies. After the 200 to
+a cancel the port stays locked for some tens of ms, until the log releases
+it: a PATCH in that time answers 423, so send it again.
 
 A port starts with the flow configured for it, enabled when it has one.
 A release that configures another flow for an output, or another domain,
@@ -239,7 +245,8 @@ does not make the process unready. No replica has content of it to
 compare, so one that joins a set whose hashed outputs are all off takes
 its place, as with outputs at identity L2, once it computed a whole unit.
 
-In IS-04 the port's `subscription.active` is its active `master_enable`.
+In IS-04 the port's `subscription.active` is its active `master_enable`,
+up to about 1 s later, as the Node API's resources are rebuilt once a second.
 A receiver names its `sender_id` only while active; a sender's
 `receiver_id` is always null, as IS-04 keeps it for a sender that pushes
 to one receiver. The versions of the Device, senders and receivers rise
@@ -289,12 +296,15 @@ stateDiagram-v2
 ### Finding a registry
 
 A nonempty `MFDK_NMOS_REGISTRY` supplies the complete list of HTTP
-URLs in priority order. Even if every URL fails, the registrar stays
-with that list. A host name is resolved for each request, and its
-addresses are tried until one accepts the connection: first the one that
-accepted the last request of the same step, then in the order the
-resolver gives. They share the request's 2 s to connect, so an address
-that never answers takes its part of them once a step.
+URLs in priority order. To try one, run the public registry image the
+kind suite uses, named in
+[`nmos-registry`](../../crates/mfdk-kind/nmos-registry); it serves on port
+8010. Even if every URL fails, the registrar stays with that list. A host
+name is resolved for each request, and its addresses are tried until one
+accepts the connection: first the one that accepted the last request of
+the same step, then in the order the resolver gives. They share the
+request's 2 s to connect, so an address that never answers takes its part
+of them once a step.
 
 With no URLs, the registrar looks up `_nmos-register._tcp` in the
 search domains from `/etc/resolv.conf`, in order. It uses the first

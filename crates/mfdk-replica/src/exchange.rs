@@ -201,6 +201,8 @@ struct Shared {
     /// The w in force, in ns.
     w: AtomicU64,
     stop: AtomicBool,
+    /// [`Exchange::quiet`]: one more report goes out to each peer.
+    quiet: AtomicBool,
     /// The TAI clock the contact thread reads: [`tai_now`].
     tai: fn() -> u64,
     /// The epochs of the endpoint the exchange runs on.
@@ -299,6 +301,7 @@ impl Exchange {
             departing: AtomicBool::new(false),
             w: AtomicU64::new(w),
             stop: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
             tai,
             epochs: endpoint.epochs().clone(),
             refused: Mutex::default(),
@@ -343,6 +346,14 @@ impl Exchange {
             stop_io: Some(stop_io),
             threads: vec![contact, io],
         })
+    }
+
+    /// Tries once to send each peer one more report, of what this engine
+    /// knows by now, and sends none after it, for an engine that decides no
+    /// tick any more while its process still ends: further reports would
+    /// keep the others from counting it silent, and tell them nothing new.
+    pub fn quiet(&self) {
+        self.shared.quiet.store(true, Ordering::Relaxed);
     }
 
     /// Runs `f` on the contact core with the TAI time now, between two
@@ -497,6 +508,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let mut silence = Silence::new(witness);
     let hand_over = crate::depart::hand_over(raft.config().election_timeout_max);
     let mut last = Ids::new();
+    let mut told_last = false;
     let started = std::time::Instant::now();
     let mut next = (shared.tai)().next_multiple_of(PERIOD);
     while !shared.stop.load(Ordering::Relaxed) {
@@ -514,11 +526,13 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         receive_reports(shared, &mut contact, inboxes, &mut frame[..], now);
         let epoch = shared.epochs.header();
+        let quiet = shared.quiet.load(Ordering::Relaxed);
         contact.exchange_period(now, epoch == crate::wire::NO_EPOCH, |to, report| {
-            if let Some(slot) = outboxes.iter().find(|s| s.peer() == to) {
+            if !told_last && let Some(slot) = outboxes.iter().find(|s| s.peer() == to) {
                 slot.encode(report, epoch);
             }
         });
+        told_last = quiet;
         let refused = shared.epochs.take_refused();
         for (&node, &e) in &refused {
             if e != epoch
@@ -544,7 +558,9 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         contact.ask_resync(now);
         let (leads, successor, caught_up) = led(raft, &contact, now);
+        silence.follow(raft.metrics().borrow().current_leader, now, hand_over);
         let diverged = contact.diverged() && contact.committing_donor(now);
+        let last_sound = contact.departs_last_sound(now);
         drop(contact);
         shared.periods.fetch_add(1, Ordering::Relaxed);
 
@@ -552,6 +568,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
             silence.depart();
         }
         silence.diverge(diverged);
+        silence.last_sound(last_sound);
         // The silence's heartbeat setting goes after the gate's, which may
         // turn them on at a term's start; its election setting goes before
         // both, so a leader whose successor went quiet campaigns again if

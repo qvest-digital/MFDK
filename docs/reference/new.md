@@ -32,6 +32,9 @@ A name the runtime's own series or log events take, such as `mxl-gain`,
 [the names the descriptor refuses](descriptor.md#names-and-limits-across-the-document-including-metrics-and-logevents).
 `--arch` is `bless`'s: `all`, the default, writes rows for both
 triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
+The builder of [Install](../guides/install.md#5-start-a-function) holds
+one arch and needs `--arch host`; without it `mfdk new` fails after the
+build.
 
 For [release](release.md#golden-replay), start with `--arch host` and
 import native rows from CI before merging.
@@ -41,7 +44,11 @@ import native rows from CI before merging.
 The scaffold depends on the MFDK by git at the commit the `mfdk` binary
 was built from, which the build reads from `MFDK_SOURCE_REV`; a binary
 built without it refuses unless `--mfdk-path` names a checkout, which
-the scaffold then depends on by path. The binary's MFDK version sets
+the scaffold then depends on by path. In the builder container, mount
+the checkout at its path on the host, so that the scaffold also builds
+outside, and let git read it there: `-v "$PWD:$PWD:ro"`, and
+`git config --global --add safe.directory <checkout>` before `mfdk new`.
+The binary's MFDK version sets
 the default builder and runtime image tags. Those images match only
 when the pin is the [release](images.md#release) commit. A later
 commit can carry the same version. The pull then succeeds but

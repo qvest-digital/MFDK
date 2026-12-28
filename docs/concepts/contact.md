@@ -86,7 +86,7 @@ part of the measured round trip and not of the period lateness.
 | `unlisted_through` | the last entry up to which the sender cannot list every one above the addressee's commit index |
 | `floor` | the highest stamping floor the sender has seen |
 | `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender's log committed it |
-| `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time, and the start of its withdrawal |
+| `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end, whether a fault halts it, its p99.99 build time, and the start of its withdrawal |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
 | `unresolved` | log indices of the entries sender holds unresolved: at most 64 |

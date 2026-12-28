@@ -62,6 +62,8 @@ struct Voter<S = Log> {
     server: JoinHandle<std::io::Result<()>>,
     /// Its TLS, which its contact exchange takes too.
     tls: (TlsAcceptor, TlsConnector),
+    /// What its contact reports say it is.
+    role: Role,
 }
 
 fn digests(id: NodeId) -> Vec<(String, [u8; 32])> {
@@ -213,6 +215,7 @@ impl<S: State + Clone> Voter<S> {
             refusals,
             server,
             tls,
+            role: Role::Engine,
         }
     }
 
@@ -240,6 +243,25 @@ async fn listener() -> TcpListener {
 /// learners, as the bootstrap slot does.
 async fn three(ca: &Ca, dirs: &[TempDir; 3]) -> Vec<Voter> {
     voters_with(ca, dirs, Log::default).await
+}
+
+/// [`three`], each at the timing `config` gives.
+async fn three_at(
+    ca: &Ca,
+    dirs: &[TempDir; 3],
+    config: impl Fn(NodeId) -> openraft::Config,
+) -> Vec<Voter> {
+    let mut v = Vec::new();
+    for (id, dir) in (1..).zip(dirs) {
+        let start = match id {
+            1 => Start::Member,
+            _ => Start::Joining,
+        };
+        let (dir, l) = (dir.path(), listener().await);
+        v.push(Voter::start_timed(ca, id, dir, WIRE, start, l, Log::default(), config(id)).await);
+    }
+    form(&v).await;
+    v
 }
 
 /// [`three`] with a voter per directory, over the state `state` makes for
@@ -1267,7 +1289,7 @@ fn exchange_on<S>(
 ) -> Exchange {
     voter.endpoint.epochs().try_start(1).unwrap();
     let (acceptor, connector) = voter.tls.clone();
-    let mut contact = Contact::new(voter.id, Role::Engine, timing);
+    let mut contact = Contact::new(voter.id, voter.role, timing);
     contact.set_standing(mfdk_replica::report::Standing {
         group_epoch: voter.endpoint.epochs().group(),
         ..Default::default()
@@ -2630,6 +2652,261 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     .await;
     let state = v[old as usize - 1].raft.metrics().borrow().state;
     assert_ne!(state, ServerState::Leader);
+}
+
+// Engines 1 and 2 diverged while 3 commits, and 3 waits longest for a
+// leader: openraft draws that timeout once per process, so the same voter
+// wins each race. A diverged leader hands over by silence and stamps no
+// `Departure`. If the two only handed the lead to each other, neither
+// would ever leave to take 3's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_diverged_engines_hand_the_lead_to_the_one_that_commits() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = three_at(&ca, &dirs, |id| {
+        let (min, max) = if id == 3 { (600, 610) } else { (300, 310) };
+        openraft::Config {
+            election_timeout_min: min,
+            election_timeout_max: max,
+            ..mfdk_replica::config()
+        }
+    })
+    .await;
+    let contacts = Contacts::start(&v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    for x in &v {
+        contacts.of(x.id).with(|c, now| {
+            c.set_identity([0; 32], Default::default(), [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(now), None);
+        });
+    }
+    until("every engine hears one that commits", || {
+        (1..=3).all(|i| contacts.of(i).with(|c, now| c.committing_donor(now)))
+    })
+    .await;
+    for id in [1, 2] {
+        contacts.of(id).with(|c, _| c.diverge());
+    }
+    let (mut led, mut asked) = (Vec::new(), Vec::new());
+    let deadline = std::time::Instant::now() + WAIT.unwrap();
+    while asked.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no resync granted, (term, leader): {led:?}"
+        );
+        for x in &v {
+            let m = x.raft.metrics().borrow().clone();
+            let term = (m.current_term, x.id);
+            if m.state == ServerState::Leader && led.last() != Some(&term) {
+                led.push(term);
+            }
+            if m.state == ServerState::Leader && contacts.of(x.id).may_lead() {
+                asked = contacts.of(x.id).with(|c, now| c.grant(now, &[]));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(led.last().map(|l| l.1), Some(3), "{led:?}");
+    assert_eq!(asked, [(1, Class::Resync)]);
+}
+
+/// Two engines that commit, 1 and 2, and a witness, 3, each at the timing
+/// `config` gives, once `first` leads. The elections of the others are off.
+async fn two_and_witness(
+    ca: &Ca,
+    dirs: &[TempDir; 3],
+    config: impl Fn(NodeId) -> openraft::Config,
+    first: NodeId,
+) -> (Vec<Voter>, Contacts) {
+    let mut v = three_at(ca, dirs, config).await;
+    v[2].role = Role::Witness;
+    let contacts = Contacts::start(&v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    for x in &v[..2] {
+        contacts.of(x.id).with(|c, now| {
+            c.set_identity([0; 32], Default::default(), [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(now), None);
+        });
+    }
+    until("engine 1 hears one that commits", || {
+        contacts.of(1).with(|c, now| c.committing_donor(now))
+    })
+    .await;
+    for x in v.iter().filter(|x| x.id != first) {
+        x.raft.runtime_config().elect(false);
+    }
+    until("the first leads", || {
+        let leads = leading(&v[first as usize - 1]);
+        if !leads {
+            let raft = v[first as usize - 1].raft.clone();
+            tokio::spawn(async move { raft.trigger().elect().await });
+        }
+        leads
+    })
+    .await;
+    (v, contacts)
+}
+
+fn leading(voter: &Voter) -> bool {
+    voter.raft.metrics().borrow().state == ServerState::Leader
+}
+
+// Two engines and a witness, 3. Engine 2 departs and engine 1 diverged, so
+// 2's state is the only sound one, and the witness leads. The witness stamps
+// no `Departure`, so 2 has to lead and pass 1's resync, also where its
+// election went off as it led before and handed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_witness_hands_the_lead_to_a_departing_engine_beside_a_diverged_one() {
+    use mfdk_replica::depart::Class;
+
+    for led_before in [false, true] {
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let (v, contacts) = two_and_witness(&ca, &dirs, |_| mfdk_replica::config(), 3).await;
+        (contacts.of(2)).with(|c, _| c.depart(Some(Class::Roll), true));
+        match led_before {
+            true => contacts.of(2).hand_over(),
+            false => v[1].raft.runtime_config().elect(true),
+        }
+        contacts.of(1).with(|c, _| c.diverge());
+        let mut asked = Vec::new();
+        until("engine 2 leads and grants the resync", || {
+            contacts
+                .of(2)
+                .with(|c, now| c.set_processed(Some(now), None));
+            if leading(&v[1]) && contacts.of(2).may_lead() {
+                asked = contacts.of(2).with(|c, now| c.grant(now, &[]));
+            }
+            !asked.is_empty()
+        })
+        .await;
+        assert_eq!(asked, [(1, Class::Resync)], "led before: {led_before}");
+        for voter in v {
+            voter.stop().await;
+        }
+    }
+}
+
+// As above, but engine 1 is gone. Only an engine that leads swaps its
+// replacement in, so 2 has to lead, its election off since it handed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_witness_hands_the_lead_to_a_departing_engine_whose_peer_is_gone() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (mut v, contacts) = two_and_witness(&ca, &dirs, |_| mfdk_replica::config(), 3).await;
+    contacts.of(1).quiet();
+    v.remove(0).stop().await;
+    until("engine 2 holds engine 1 silent", || {
+        contacts.of(2).with(|c, now| c.silent(1, now))
+    })
+    .await;
+    (contacts.of(2)).with(|c, _| c.depart(Some(Class::Roll), true));
+    contacts.of(2).hand_over();
+    until("engine 2 leads", || {
+        leading(&v[0]) && contacts.of(2).may_lead()
+    })
+    .await;
+    for voter in v {
+        voter.stop().await;
+    }
+}
+
+// Engine 2 leads, departs in a roll and hands over to engine 1, by way of the
+// witness, whose timeout is shorter. Its own is the shortest, so it would win
+// the lead back from the witness were its election on. 2 hears of a commit its
+// log lacks all the while, as it does for a moment after each entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_departing_engine_never_wins_the_lead_back_in_a_roll() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let config = |id: NodeId| {
+        let min = [550, 310, 400][id as usize - 1];
+        openraft::Config {
+            election_timeout_min: min,
+            election_timeout_max: min + 5,
+            ..mfdk_replica::config()
+        }
+    };
+    let (v, contacts) = two_and_witness(&ca, &dirs, config, 2).await;
+    for x in &v {
+        x.raft.runtime_config().elect(true);
+    }
+    let ahead = LogId::new(CommittedLeaderId::new(1_000, 1), 1_000);
+    contacts.of(1).with(|c, _| c.note_commit(ahead));
+    until("engine 2 hears of the commit", || {
+        contacts.of(2).with(|c, _| c.known_commit()) == Some(ahead)
+    })
+    .await;
+    (contacts.of(2)).with(|c, _| c.depart(Some(Class::Roll), true));
+    contacts.of(2).hand_over();
+    let mut led = Vec::new();
+    until("engine 1 leads", || {
+        for x in v.iter().filter(|x| leading(x)) {
+            let term = x.raft.metrics().borrow().current_term;
+            if !led.contains(&(term, x.id)) {
+                led.push((term, x.id));
+            }
+        }
+        led.iter().any(|l| l.1 == 1) || led.iter().filter(|l| l.1 == 2).count() > 1
+    })
+    .await;
+    assert_eq!(led.iter().filter(|l| l.1 == 2).count(), 1, "{led:?}");
+    for voter in v {
+        voter.stop().await;
+    }
+}
+
+// Engine 3 goes quiet at once after it learned the class of its departure.
+// Its last report still tells it: the others would otherwise wait at the gate
+// for a class it never sends again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_goes_quiet_tells_what_it_learned_last() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = three(&ca, &dirs).await;
+    let contacts = Contacts::start(&v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    for id in [1, 2] {
+        let unknown = Some(Class::Unknown);
+        contacts.of(id).with(|c, _| c.depart(unknown, true));
+    }
+    let all = |by| contacts.of(by).with(|c, _| c.all_departing(true));
+    assert!(!all(1) && !all(2));
+    (contacts.of(3)).with(|c, _| c.depart(Some(Class::AllDeparting), false));
+    contacts.of(3).quiet();
+    until("the others know its class", || all(1) && all(2)).await;
+}
+
+// Engine 3 left: it decides no tick any more, but its process and its log run
+// on for a while. The others hold it silent at once, so a tick they hold does
+// not wait for its process to end, and it still hears them and follows the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_went_quiet_is_held_silent_while_its_process_runs_on() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = three(&ca, &dirs).await;
+    let contacts = Contacts::start(&v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    let silent = |by, of| contacts.of(by).with(|c, now| c.silent(of, now));
+    assert!(!silent(1, 3) && !silent(2, 3));
+    contacts.of(3).quiet();
+    until("the others hold it silent", || silent(1, 3) && silent(2, 3)).await;
+    until("the others pass without it", || {
+        contacts.passes(1) && contacts.passes(2)
+    })
+    .await;
+    assert!(!silent(3, 1) && !silent(3, 2), "it hears them");
+    write(&v[0].raft, &[&v[0], &v[1], &v[2]], b"on").await;
 }
 
 // Voters 1 and 2 depart, 1 leading, and 3 is the sole successor. 2's

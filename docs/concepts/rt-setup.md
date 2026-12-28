@@ -47,7 +47,7 @@ decides what each costs.
 
 | step | what | degraded when |
 |---|---|---|
-| `stack` | default thread stack 512 KiB | the attribute call fails |
+| `stack` | 512 KiB as the default stack of threads created without a size of their own | the attribute call fails |
 | `limits` | raises the binary's permitted CAP_SYS_NICE and CAP_IPC_LOCK to effective when `capabilities` is set; reports the RT priority and memlock limits, and whether the nice limit admits the nice -20 fallback | neither a capability nor the limit admits the priority or the lock |
 | `dumpable` | `PR_SET_DUMPABLE` 1, so `/proc/self` stays readable after a capability raise | prctl fails |
 | `numa` | `set_mempolicy(MPOL_LOCAL)` | the call fails |

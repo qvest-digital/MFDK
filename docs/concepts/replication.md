@@ -192,8 +192,9 @@ endpoint, and marks it joined later.
 A later wire version only appends fields to `Hello`. postcard ignores
 the bytes after the fields it reads, so every build reads `node`, `wire`
 and `digests` from a later build's `Hello`, and reads a `Hello` without
-`seat` from wire version 1. This build speaks version 4 alone: earlier
-versions do not name in a report the route an input was read under, and
+`seat` from wire version 1. This build speaks version 5 alone: earlier
+versions do not say in a report whether a fault halts the sender, those
+before 4 do not name the route an input was read under, and
 those before 3 do not number a voter's processes, which
 [the fence](contact.md#the-fence) needs.
 
@@ -231,20 +232,41 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -days 1825 -subj /CN=mfdk-peer-ca -keyout new.key -out new.crt
 ```
 
-Then write the Secret `<release>-<component>-peer-ca` three times:
+Then write the Secret `<release>-<component>-peer-ca` three times, here for
+the release `timecode` and its component `tcgen`, with `jq` installed and
 
-1. `ca.crt` holds the old and the new certificate; `ca.key` stays.
-2. `ca.key` is the new key; every voter issues its leaf from the new
+```sh
+put() {
+  jq -n --arg key "$1" --rawfile pem "$2" '{stringData: {($key): $pem}}' |
+    kubectl patch secret timecode-tcgen-peer-ca --type=merge --patch-file=/dev/stdin
+}
+kubectl get secret timecode-tcgen-peer-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > old.crt
+cat old.crt new.crt > both.crt
+```
+
+1. `put ca.crt both.crt`: `ca.crt` holds the old and the new certificate;
+   `ca.key` stays.
+2. `put ca.key new.key`: every voter issues its leaf from the new
    certificate.
-3. `ca.crt` holds the new certificate alone.
+3. `put ca.crt new.crt`: `ca.crt` holds the new certificate alone. Then
+   delete `new.key`.
 
 Every voter has to hold one write before the next is made, else some
 refuse the leaves of others. No metric or log line shows which
 certificates a voter trusts, but a new pod reads the Secret as it starts.
 So after each write replace the voters, the witness included, one at a
-time: `kubectl delete pod POD`, and the next one only once
-[every voter is ready](runtime.md#an-unready-pod) again. The output goes
-on, and the set keeps its commands. After the second write
+time, each only once
+[every voter is ready](runtime.md#an-unready-pod) again:
+
+```sh
+kubectl delete pod POD
+kubectl wait --for=create --for=condition=Ready pod/POD --timeout=300s
+kubectl get pods -l app.kubernetes.io/instance=timecode
+```
+
+The last command has to show every voter `1/1`. Do not wait for the
+StatefulSet's `availableReplicas`: it can still count the deleted pod. The
+output goes on, and the set keeps its commands. After the second write
 `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}` gives the new
 certificate's expiry on every voter.
 
@@ -403,13 +425,24 @@ state, up to the bound of its gate. Without that a roll would replace it
 and leave only engines that cannot commit.
 The gate holds every other gated `Departure`, a roll's included, until
 the configuration swaps that slot's new incarnation in or removes the
-slot, so voters leave one at a time on every view. At the apply of its own
+slot, so voters leave one at a time on every view. An engine that has not
+come back 120 s (`T_GATE`) after its resync `Departure` applied no longer
+holds the next resync. That one passes if the voters heard without it are
+still a majority: two of five can be away, but in a set of three the
+other diverged engine stays, since the engine that commits would lose its
+quorum.
+
+At the apply of its own
 resync `Departure`, diverged or not by then, the engine empties its
 store in place and leaves with the cause `diverged`, and its next start
 joins through a snapshot or, for an unbounded state, a core. A diverged
 leader hands the lead over by silence first, as a departing leader
 does, to an engine voter that is not diverged, and leaves once it
-follows. A diverged engine with no such peer rebuilds in place instead,
+follows. Another diverged engine can win that election and hands over in
+turn. Each keeps its own election off for a while meanwhile, so an engine
+that commits gets the lead, also one that departs
+([the hand-over by silence](departures.md#the-hand-over-by-silence)).
+A diverged engine with no such peer rebuilds in place instead,
 unless the log holds its `Departure`: it takes its own state as the set's,
 withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
 

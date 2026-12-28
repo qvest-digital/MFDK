@@ -84,13 +84,13 @@ descriptor's parameters.
 |---|---|---|
 | `mfdk.chartContract` | the MFDK version | the library version the chart was generated for |
 | `mfdk.descriptorDigest` | the descriptor's sha256 | passed to the engine |
-| `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
+| `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered. A running set [grows in two upgrades](../guides/customize.md#change-the-number-of-engines) |
 | `mfdk.io` | `[]` | the instance's ports and flows, an entry per port: `direction` `Input` or `Output`, `port` its name, `type` `MxlFlow`, `id` the flow's; an optional `domain` is checked on a set's [merged outputs](#merged-outputs), an optional `mediaType` is not read; a changed output `id` ends the merged output under the old id at once, before an engine is replaced, also where the update is then refused |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
 | `config` | the parameters' defaults | the function's parameters; what a new value costs a running instance depends on its [change class](../concepts/change-classes.md) |
-| `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; a lockstep-only profile also takes N, which runs the same |
+| `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; in lockstep a count from a majority of N up to N runs that many, for [growing a running set](../guides/customize.md#change-the-number-of-engines) |
 | `image` | `options.image` | the engine image |
 | `imagePullSecrets`, `nodeSelector`, `tolerations` | empty | the engines' pull secrets and [placement](#place-the-engines-and-the-witness) |
 | `affinity` | empty | the affinity of the engines and, at 2 + W, of the witness |
@@ -112,7 +112,7 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
 | `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
-| `nmos.registry`, `nmos.clusterSeed` | `""` | IS-04 requires the seed. An empty registry list enables [DNS-SD](../concepts/nmos.md#finding-a-registry) |
+| `nmos.registry`, `nmos.clusterSeed` | `""` | IS-04 requires the seed. `nmos.registry` is a string of comma-separated URLs, each comma written `\,` with `--set`; empty enables [DNS-SD](../concepts/nmos.md#finding-a-registry) |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no [roll gate](#roll-gate) Job, so none of its checks protects the output and the commands |
 | `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
@@ -184,13 +184,20 @@ flowchart TB
 | | 1 | n | 2w |
 |---|---|---|---|
 | engine `spec.replicas` | 1 | `mfdk.component.replicas` | 2 |
-| `podManagementPolicy` | OrderedReady | Parallel | Parallel |
+| `podManagementPolicy` | Parallel | Parallel | Parallel |
 | `maxUnavailable`, `minReadySeconds` | -, 0 | 1, 10 | 1, 10 |
 | engine `ready-min` | 1 | floor(N/2) + 1 | 1 |
 | witness `spec.replicas`, `ready-min` | - | - | 1, 0 |
 | PDB `minAvailable` | - | floor(N/2) + 1 | 2 |
 | `terminationGracePeriodSeconds` | 30 | 196 | 736 |
 | engine store | disk emptyDir, or the claim when persistent | Memory emptyDir | Memory emptyDir |
+
+In lockstep a `replicaCount` above 1 takes the place of N in `spec.replicas`,
+`ready-min` and `minAvailable`, while the pod template and the merged output
+name N engines. An engine dials only the voters its pod template names, and the
+StatefulSet replaces no old engine while a new one is unready, so an upgrade
+that raises both on a running set would never finish. The chart
+[refuses](#refusals) it where it is rendered with access to the cluster.
 
 `replicaCount: 0` renders 0 replicas in every set and keeps each set's
 `ready-min`. It stops the output, and the stores go with the pods: only a
@@ -413,6 +420,9 @@ Job --mfdk-gate --rolling=<sets> --engines=<ops addresses>
       +-- exit 1 after 120 s, or 78: the upgrade fails, the Job stays
 ```
 
+A gate that refuses with exit 1 ends at 120 s, whatever it still waits for,
+with the last cause as its message. `helm upgrade` returns some 20 s later.
+
 A set rolls when its live `mfdk.qvest-digital.com/template` differs from
 the rendered one. The live voter count is 3 at 2w and the live engine
 set's `spec.replicas` at n. The Job has `backoffLimit` 0,
@@ -477,7 +487,8 @@ tokens only, and a binary skips a name it does not know.
 
 A failed gate Job is kept, with the cause in its termination message; so is
 that of a new pod that exits. `kubectl describe` of the pod shows either. A
-gate whose image cannot be pulled ends after 300 s and has none.
+gate that starts more than 180 s after its Job, or never, as when its image
+cannot be pulled, can reach the Job's 300 s and has none.
 
 A refused upgrade leaves the old version on air. So does a stuck one, except
 with a witness: where the new witness does not start, the output ends after
@@ -503,6 +514,14 @@ it `Upgrade complete`. Go back past it too. Where that revision is older than
 a [revoked key](#revoke-a-key), do not roll back: run the upgrade to the old
 version given there, within the same 11 minutes.
 
+Do not roll back to a revision with a larger N either, as where the stuck
+upgrade also made N smaller: the set then
+[hangs](../concepts/limits.md#which-updates-keep-the-output) with its new
+engines unready. Run the upgrade to the old version of
+[Revoke a key](#revoke-a-key) instead, and give it the smaller N, here 3, with
+`--set mfdk.component.replicas=3 --set replicaCount=3`. Where the rollback was
+already run, that upgrade takes the new engines away again.
+
 1. Where the new witness does not start, for example because its image cannot
    be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then
    repair the cause. Where the gate refused because the set was not healthy, a voter down
@@ -519,11 +538,12 @@ version given there, within the same 11 minutes.
    `helm uninstall NAME`, then
    `kubectl wait --for=delete --timeout=300s pod -l app.kubernetes.io/instance=NAME`,
    then `helm install`.
-3. After a rollback of N engines, delete the pod of the failed version if it
-   [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
-   `kubectl delete pod`, never with `--force`. Kubernetes 1.37 replaces it by
-   itself; while it stays, the set runs one engine short. With a witness the leader
-   deletes it.
+3. A rolled back singleton comes back by itself, a `persistent` one with its
+   commands. After a rollback of N engines, delete the pod of the failed
+   version if it [stays](../concepts/departures.md#the-pod-a-revert-left-behind),
+   with a plain `kubectl delete pod`, never with `--force`. Kubernetes 1.37
+   replaces it by itself; while it stays, the set runs one engine short. With
+   a witness the leader deletes it.
 
 ### A late witness
 
@@ -651,8 +671,16 @@ A render fails, naming the cause, when
 - the library version differs from `mfdk.chartContract`;
 - the engine set's name, or at 2w the witness set's, is longer than 52
   characters, since the controller-revision-hash label adds 11;
-- `replicaCount` is above 1 and differs from `mfdk.component.replicas`;
+- `replicaCount` is above 1 outside lockstep, or no majority of
+  `mfdk.component.replicas`, or above it;
 - a StatefulSet of the release runs another mode;
+- the upgrade starts further engines of a running set, and not every live one
+  runs on a pod template that names `mfdk.component.replicas` engines:
+  `MFDK_ENGINES` of the live StatefulSet is another count, its
+  `observedGeneration` is not its `generation`, or its current revision is not
+  its update revision;
+- the upgrade leaves running no majority of a set's live engines, as from 7 to
+  3, and more engines are ready than it leaves;
 - `resources.cpu` is set beside hard-rt capabilities;
 - the settings, `config` and `mfdk.io`, take more than 240 KiB as pod
   annotations, of which Kubernetes allows 256 KiB on a pod;
@@ -687,7 +715,8 @@ token needs a restart of the pods. Neither is removed on uninstall.
 ### Revoke a key
 
 To end the trust in a key at once, change it as below, then delete the
-engines' pods one at a time, each once the one before is ready again. A
+engines' pods one at a time, each once the one before is ready again
+([the commands](../concepts/replication.md#rotate-the-peer-ca)). A
 set keeps its commands in memory, so a majority deleted together
 [restarts empty](../concepts/replication.md#restart-empty); a singleton
 that is not persistent loses its commands with its pod. The set keeps its
@@ -697,7 +726,7 @@ of the Service gets 401 from some of them, with the old key or the new.
 
 | key | change | an engine not restarted takes the old one |
 |---|---|---|
-| session key | in `<set>-session-key`, replace the value of `k1` by at least 32 bytes and remove every other key. A key only added revokes nothing, and with no key left the engines keep those they hold. Everybody signs in again | until 10 s after the kubelet refreshed the mounted Secret |
+| session key | in `<set>-session-key`, replace the value of `k1` by at least 32 bytes and remove every other key. A key only added revokes nothing, and with no key left the engines keep those they hold until they restart, which then exits 78. Everybody signs in again | until 10 s after the kubelet refreshed the mounted Secret |
 | API token | in `<set>-api`, replace `token` and remove `previous` | until its restart |
 | the issuer's signing key | remove it at the issuer | for [10 min, or 1 h](http-api.md#bearer-tokens) while the issuer gives no usable key |
 

@@ -18,10 +18,17 @@ stateDiagram-v2
     Committed --> Duplicate: same key, same payload
     Committed --> Pending: admitted
     Pending --> Applied: the apply deadline passes the apply point
+    Pending --> Failed: reduce rejects it
+    Pending --> Cancelled: a cancel stands
+    Pending --> Voided: too late, superseded, or a fault
+    Applied --> Voided: most engines fault on it
     Duplicate --> [*]: answers with the first record
     Rejected --> [*]
     Refused --> [*]
     Applied --> [*]
+    Failed --> [*]
+    Cancelled --> [*]
+    Voided --> [*]
 ```
 
 ## Receipt
@@ -96,7 +103,8 @@ E  most advanced processed end of the counted engines, the leader included,
    the leader's own too while there is none, or once it built its state
    while none of them has;
    while the leader's own counts, at least the most advanced clock of
-   those engines less M, but at most one lead cap past that processed end
+   those engines less M, but at most one lead cap past that processed end;
+   while a fault halts all of them, their clocks less M stand for the ends
 P  = max(E + lead, on the grid, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
      or the requested instant, on the grid, when it is not earlier;
@@ -108,8 +116,14 @@ A  = P + build time of the slowest engine, on the grid
   the most advanced clock, which the leader measures as it does for the
   [clock guard](verification.md#the-clock-guard), and counts at most 2g
   ahead of its own. So a command has the whole lead to reach every engine.
-  The cap holds E near the processed ends of a set halted by a fault,
-  since a timeline keeps what E passed.
+  The cap holds E near the processed ends where they stand still, since a
+  timeline keeps what E passed.
+- Engines a fault [halted](faults.md#halting-on-a-fault) process no tick,
+  and one that restarted on it has no processed end. While every counted
+  engine that processed a tick or restarted on a fault is halted, E follows
+  their clocks alone, also where the leader's own does not count, so the
+  command that ends the halt is stamped ahead however long it lasted. Their
+  reducers still take out what E passes.
 - P only grows, across leaders too: a new leader whose E is behind
   stamps at the highest floor it knows.
 - A leader whose clock is ahead by more than the lead allows gets the
@@ -267,7 +281,9 @@ stateDiagram-v2
 ```
 
 Once E passes the cancel, a replacement can apply before the target's
-time. No decision restores a released lock.
+time. Until then a command on the target's keys is refused `locked`,
+though the cancel was answered 200: send it again. No decision restores a
+released lock.
 
 If the floor has passed a late scheduled command with a lock and
 no voter applied it, the leader voids it with `activation_late`.

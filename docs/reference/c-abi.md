@@ -220,9 +220,33 @@ the same bytes.
 
 A C function with a descriptor of its own needs a
 [lock](../concepts/runtime.md#start-checks) of its own: without it the
-start and the [self-check](images.md#self-check) exit 78. No tool writes
-one from C. `mfdk new`, `mfdk bless` and `mfdk check` take a Rust function
-only.
+start and the [self-check](images.md#self-check) exit 78. `mfdk new`,
+`mfdk bless` and `mfdk check` take a Rust function only, so for a C
+function `jq` writes the lock from the descriptor:
+
+```sh
+ext='{}'
+./myfn --mfdk-describe > mfdk.descriptor.json
+jq -cjS --argjson ext "$ext" \
+  --arg sha "$(sha256sum < mfdk.descriptor.json | cut -c1-64)" '
+  .components[0] as $c
+  | {format: "mfdk-lock/v1", descriptor: "sha256:\($sha)",
+     commands: ($c.commands | map_values(.digest)),
+     key: ({computeVersion: .function.computeVersion,
+            derivationVersion: $c.state.version,
+            stateMaxBytes: $c.state.maxBytes,
+            depths: ($c.domains | map_values(.depth)),
+            extensions: [.extensions[] | select(.contentAffecting) | .name],
+            backends: [$c.devices[]?.backend]}
+           + ($c.state | with_entries(select(.key == "signalMaxBytes"))))}
+  + if $ext == {} then {} else {extensions: $ext} end
+' mfdk.descriptor.json > mfdk.lock.json
+```
+
+`ext` names every extension that declares a version, as
+`{"<name>": {"version": "<version>", "digest": null}}`: the descriptor
+does not hold the version. The start compares the lock's bytes, so keep
+it as `jq` writes it: keys sorted, no white space, no newline at the end.
 
 ## Compatibility
 
@@ -290,7 +314,8 @@ commands at chosen indices, inputs fed with `index-stamp@1`, and the
 outcome and output bytes of each tick. The archive holds the C ABI and
 the pinned libm too, so a test links it alone. `mfdk_harness.h` declares
 it. `mfdk_harness_new` takes the ABI major and minor and refuses them as
-`mfdk_runtime_create` does.
+`mfdk_runtime_create` does. The harness calls no extension hook, so what
+a hook sets up is missing.
 
 ## Building and linking
 
@@ -311,6 +336,9 @@ installs into the directory its second argument names, here
 | `lib/libmfdk_harness.a`, `include/mfdk_harness.h` | `mfdk-harness` | `mfdk::harness` |
 | `bin/mfdk-libm-check` | | `MFDK_LIBM_CHECK`, `mfdk_check_libm()` |
 
+A CMake project finds them with `find_package(mfdk 0 CONFIG REQUIRED)`
+and `CMAKE_PREFIX_PATH` set to the prefix.
+
 The `mfdk-libm` and `mfdk-harness` modules and targets carry the
 compute flags above. `src/bindings.rs` is `mfdk.h` as bindgen reads it;
 `bindings.sh` regenerates it, CI checks that it matches, and the library
@@ -323,7 +351,7 @@ cmake -S crates/mfdk-c/tests/c -B target/c-build -DCMAKE_PREFIX_PATH="$PWD/targe
 cmake --build target/c-build && ctest --test-dir target/c-build
 ```
 
-ctest runs 16 tests and all pass. They need cmake 3.25 or later,
+ctest runs 20 tests and all pass. They need cmake 3.25 or later,
 pkg-config and a C compiler.
 
 With `-DMFDK_C_GOLDEN=ON` they also run the timecode generator built for
@@ -341,4 +369,4 @@ docker run --rm -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target mfdk-b
   cmake --build /tmp/c-build && ctest --test-dir /tmp/c-build'
 ```
 
-ctest runs 18 tests, the 16 above and the golden cases, and all pass.
+ctest runs 22 tests, the 20 above and the golden cases, and all pass.
