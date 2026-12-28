@@ -96,7 +96,7 @@ tests:
       - equal: {path: spec.template.spec.securityContext.runAsGroup, value: 1001}
   - it: passes the live voter count across a change of N
     kubernetesProvider: *live
-    set: {mfdk: {component: {replicas: 5}}}
+    set: {replicaCount: 3, mfdk: {component: {replicas: 5}}}
     documentSelector: *job
     asserts:
       - contains: {path: 'spec.template.spec.containers[0].args', content: --voters=3}

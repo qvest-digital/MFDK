@@ -1,0 +1,286 @@
+suite: timecode grows a running set
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1, upgrade: true}
+values: [modes/cluster.yaml, modes/timecode/n.yaml]
+# An old engine knows the voters of its own pod template only, so the new
+# engines start once every live one runs on a template that names them. The
+# mocked numbers are strings, since the mock client cannot copy an int.
+tests:
+  - it: runs the count of replicaCount and names every engine, without a live set
+    set: {replicaCount: 3, mfdk: {component: {replicas: 5}}}
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+        documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet')].kind"}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
+        documentSelector: *engine
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: MFDK_ENGINES, value: "5"}}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 2}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 5}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: runs every engine at the default replicaCount
+    set: {mfdk: {component: {replicas: 5}}}
+    asserts:
+      - equal: {path: spec.replicas, value: 5}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "3"}
+        documentSelector: *engine
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: MFDK_ENGINES, value: "5"}}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 3}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 5}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: gives the live engines the larger count first
+    set: {replicaCount: 3, mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "3"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
+        documentSelector: *engine
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: MFDK_ENGINES, value: "5"}}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 2}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 5}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: adds the engines once every live one names them
+    set: {replicaCount: 5, mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "5"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 5}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "3"}
+        documentSelector: *engine
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: MFDK_ENGINES, value: "5"}}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 3}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 5}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: adds them at the default replicaCount too
+    set: {mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "5"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 5}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "3"}
+        documentSelector: *engine
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: MFDK_ENGINES, value: "5"}}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 3}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 5}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: refuses both steps in one upgrade
+    set: {mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "3"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: not every one of the 3 live engines names 5 engines yet; upgrade to mfdk.component.replicas 5 with replicaCount 3, wait until that rolled out, then raise replicaCount"}
+  - it: refuses the second step while the first rolls
+    set: {replicaCount: 5, mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "5"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: b}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: not every one of the 3 live engines names 5 engines yet; upgrade to mfdk.component.replicas 5 with replicaCount 3, wait until that rolled out, then raise replicaCount"}
+  - it: refuses the second step before the controller saw the first
+    set: {replicaCount: 5, mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "5"}]}]}}
+          status: {observedGeneration: "1", currentRevision: a, updateRevision: a}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: not every one of the 3 live engines names 5 engines yet; upgrade to mfdk.component.replicas 5 with replicaCount 3, wait until that rolled out, then raise replicaCount"}
+  - it: refuses fewer engines than a majority of the named ones
+    set: {replicaCount: 3, mfdk: {component: {replicas: 7}}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: replicaCount 3 is neither 0, 1 nor a majority of the 7 engines of mfdk.component.replicas"}
+  - it: refuses more engines than are named
+    set: {replicaCount: 5, mfdk: {component: {replicas: 3}}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: replicaCount 5 is neither 0, 1 nor a majority of the 3 engines of mfdk.component.replicas"}
+  - it: shrinks a set in one upgrade
+    set: {mfdk: {component: {replicas: 3}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "5"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "5"}]}]}}
+          status: {readyReplicas: "5", observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
+        documentSelector: *engine
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: MFDK_ENGINES, value: "3"}}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 2}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 3}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: sends a set of three to five before seven
+    set: {mfdk: {component: {replicas: 7}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "3"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: 3 live engines are no majority of 7; grow the set to 5 engines first"}
+  - it: refuses to leave less than a majority of the live engines
+    set: {mfdk: {component: {replicas: 3}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "7"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "7"}]}]}}
+          status: {readyReplicas: "4", observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: 3 engines are no majority of the 7 live ones; upgrade to mfdk.component.replicas 5 with replicaCount 5 first, and wait until every engine is ready"}
+  - it: refuses that by replicaCount too
+    set: {replicaCount: 3, mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "7"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "7"}]}]}}
+          status: {readyReplicas: "4", observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: 3 engines are no majority of the 7 live ones; upgrade to mfdk.component.replicas 5 with replicaCount 5 first, and wait until every engine is ready"}
+  - it: takes back engines that never turned ready
+    set: {mfdk: {component: {replicas: 3}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "7"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "7"}]}]}}
+          status: {readyReplicas: "3", observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+        documentSelector: *engine
+  - it: parks a running set and raises its count at once
+    set: {replicaCount: 0, mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "3"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "3"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 0}
+        documentSelector: *engine
+  - it: parks a set of seven
+    set: {replicaCount: 0, mfdk: {component: {replicas: 3}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "7"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "7"}]}]}}
+          status: {readyReplicas: "4", observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 0}
+        documentSelector: *engine
+  - it: starts a parked set at the larger count
+    set: {mfdk: {component: {replicas: 5}}}
+    kubernetesProvider:
+      scheme: {"apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, uid: u, generation: "2", labels: {mfdk.qvest-digital.com/mode: n}}
+          spec:
+            replicas: "0"
+            template: {spec: {containers: [{name: tcgen, env: [{name: MFDK_ENGINES, value: "3"}]}]}}
+          status: {observedGeneration: "2", currentRevision: a, updateRevision: a}
+    asserts:
+      - equal: {path: spec.replicas, value: 5}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "3"}
+        documentSelector: *engine
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: MFDK_ENGINES, value: "5"}}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 3}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 5}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}

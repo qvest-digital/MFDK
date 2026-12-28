@@ -29,6 +29,8 @@ flowchart TD
 | update of a set | output | commands |
 |---|---|---|
 | same config hash, compatibility key, snapshot format and wire version, and every command the set runs unchanged | kept | kept |
+| a larger N (`mfdk.component.replicas`) | kept, in [two upgrades](../guides/customize.md#change-the-number-of-engines) | kept |
+| a smaller N | kept, from 7 to 3 [through 5](../guides/customize.md#change-the-number-of-engines) | kept |
 | new compatibility key, no state kept | kept by the engines, while the merged output can have a short gap, below; the content changes at one tick, and a fault during the update can interrupt it | kept |
 | new compatibility key, state kept | the update stops, the old version stays on air; a new installation interrupts it | lost with the new installation |
 | new config hash, or a command removed or changed | the same, with exit 78 | lost with the new installation |
@@ -43,6 +45,16 @@ flowchart TD
 [Change classes](change-classes.md) says which change is which. Start an
 update only while every engine is ready.
 
+- **A set between the two upgrades that grow it.** It runs with the old count
+  of engines and settings for the larger one. The output bears the loss of as
+  many engines as before, but a [restart
+  empty](replication.md#restart-empty) after the whole set was lost needs a
+  majority of the larger count: all three engines from 3 to 5, four of five
+  from 5 to 7. An engine that restarts turns ready only while it hears that
+  majority too.
+- **A `helm rollback` to a larger N.** The new engines stay unready and no old
+  one is replaced, while the output goes on. Go back with `helm rollback NAME
+  REVISION` to a revision of the smaller N, then grow the set in two upgrades.
 - **An engine lost while the output passes to a new key.** The output has a
   gap; [the durations](#gaps-while-a-key-changes) are below.
 - **A new version that keeps failing.** Each time its engines turn ready they

@@ -102,6 +102,35 @@ It prints `  replicas: 5`; with `4` Helm refuses the values. Do not apply what
 `helm template` prints to a running instance: it has
 [new secrets](../reference/chart.md#refusals).
 
+### Change the number of engines
+
+`replicaCount` says how many of the N engines run; left at its default, all of
+them do. A running set takes a larger N in two upgrades, from 3 to 5:
+
+```sh
+helm upgrade NAME CHART -f VALUES --set mfdk.component.replicas=5 --set replicaCount=3
+# once every engine is replaced and available
+helm upgrade NAME CHART -f VALUES --set mfdk.component.replicas=5 --set replicaCount=5
+```
+
+```text
+3 engines --(first: replaced one at a time, now naming 5)--> 3 engines
+3 engines --(second: engines 3 and 4 start and join)-------> 5 engines
+```
+
+The first is done once `status.currentRevision` of the StatefulSet equals
+`status.updateRevision`. Before that, and where one upgrade takes both steps,
+the chart refuses the second. The output, the state and the commands are kept.
+
+From 3 to 7 the set goes through 5: `replicaCount` is a majority of N. A
+smaller N takes one upgrade, with `replicaCount` at its default or at the new N.
+From 7 to 3 it goes through 5 too: the engines that stay must be a
+majority of those that ran. The chart refuses either way at once.
+Run each change while every engine is ready. An install leaves `replicaCount` at
+its default, since a new set starts only once all N engines hear each other.
+`helm rollback` checks nothing: do not grow a set with it, nor take one from 7
+to 3.
+
 ## Run lockstep and send a command
 
 Readiness needs no API token. The optional jam exercise needs permission

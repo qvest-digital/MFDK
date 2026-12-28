@@ -84,13 +84,13 @@ descriptor's parameters.
 |---|---|---|
 | `mfdk.chartContract` | the MFDK version | the library version the chart was generated for |
 | `mfdk.descriptorDigest` | the descriptor's sha256 | passed to the engine |
-| `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
+| `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered. A running set [grows in two upgrades](../guides/customize.md#change-the-number-of-engines) |
 | `mfdk.io` | `[]` | the instance's ports and flows, an entry per port: `direction` `Input` or `Output`, `port` its name, `type` `MxlFlow`, `id` the flow's; an optional `domain` is checked on a set's [merged outputs](#merged-outputs), an optional `mediaType` is not read; a changed output `id` ends the merged output under the old id at once, before an engine is replaced, also where the update is then refused |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
 | `config` | the parameters' defaults | the function's parameters; what a new value costs a running instance depends on its [change class](../concepts/change-classes.md) |
-| `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; a lockstep-only profile also takes N, which runs the same |
+| `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; in lockstep a count from a majority of N up to N runs that many, for [growing a running set](../guides/customize.md#change-the-number-of-engines) |
 | `image` | `options.image` | the engine image |
 | `imagePullSecrets`, `nodeSelector`, `tolerations` | empty | the engines' pull secrets and [placement](#place-the-engines-and-the-witness) |
 | `affinity` | empty | the affinity of the engines and, at 2 + W, of the witness |
@@ -191,6 +191,13 @@ flowchart TB
 | PDB `minAvailable` | - | floor(N/2) + 1 | 2 |
 | `terminationGracePeriodSeconds` | 30 | 196 | 736 |
 | engine store | disk emptyDir, or the claim when persistent | Memory emptyDir | Memory emptyDir |
+
+In lockstep a `replicaCount` above 1 takes the place of N in `spec.replicas`,
+`ready-min` and `minAvailable`, while the pod template and the merged output
+name N engines. An engine dials only the voters its pod template names, and the
+StatefulSet replaces no old engine while a new one is unready, so an upgrade
+that raises both on a running set would never finish. The chart
+[refuses](#refusals) it where it is rendered with access to the cluster.
 
 `replicaCount: 0` renders 0 replicas in every set and keeps each set's
 `ready-min`. It stops the output, and the stores go with the pods: only a
@@ -507,6 +514,14 @@ it `Upgrade complete`. Go back past it too. Where that revision is older than
 a [revoked key](#revoke-a-key), do not roll back: run the upgrade to the old
 version given there, within the same 11 minutes.
 
+Do not roll back to a revision with a larger N either, as where the stuck
+upgrade also made N smaller: the set then
+[hangs](../concepts/limits.md#which-updates-keep-the-output) with its new
+engines unready. Run the upgrade to the old version of
+[Revoke a key](#revoke-a-key) instead, and give it the smaller N, here 3, with
+`--set mfdk.component.replicas=3 --set replicaCount=3`. Where the rollback was
+already run, that upgrade takes the new engines away again.
+
 1. Where the new witness does not start, for example because its image cannot
    be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then
    repair the cause. Where the gate refused because the set was not healthy, a voter down
@@ -656,8 +671,16 @@ A render fails, naming the cause, when
 - the library version differs from `mfdk.chartContract`;
 - the engine set's name, or at 2w the witness set's, is longer than 52
   characters, since the controller-revision-hash label adds 11;
-- `replicaCount` is above 1 and differs from `mfdk.component.replicas`;
+- `replicaCount` is above 1 outside lockstep, or no majority of
+  `mfdk.component.replicas`, or above it;
 - a StatefulSet of the release runs another mode;
+- the upgrade starts further engines of a running set, and not every live one
+  runs on a pod template that names `mfdk.component.replicas` engines:
+  `MFDK_ENGINES` of the live StatefulSet is another count, its
+  `observedGeneration` is not its `generation`, or its current revision is not
+  its update revision;
+- the upgrade leaves running no majority of a set's live engines, as from 7 to
+  3, and more engines are ready than it leaves;
 - `resources.cpu` is set beside hard-rt capabilities;
 - the settings, `config` and `mfdk.io`, take more than 240 KiB as pod
   annotations, of which Kubernetes allows 256 KiB on a pod;

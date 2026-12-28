@@ -430,10 +430,13 @@ commands faulted on
 
 ## Membership
 
-A set grows and shrinks by two voters at a time, so its count stays odd,
-up to the member cap. openraft moves through a joint configuration, and
-the contact core counts both halves meanwhile, and each earlier
-configuration a little longer ([The fence](contact.md#the-fence)). An
+The log's voters grow and shrink by two at a time, so their count stays
+odd, up to the member cap. An engine adds only the slots its own pod
+template names, so an instance grows
+[in two upgrades](../guides/customize.md#change-the-number-of-engines).
+openraft moves through a joint configuration, and the contact core counts
+both halves meanwhile, and each earlier configuration a little longer
+([The fence](contact.md#the-fence)). An
 engine that joins commits its first tick about w + 2g
 ([Timing](verification.md#timing)) after the new configuration committed, one
 that leaves its last when its log stores the joint one: until then, and

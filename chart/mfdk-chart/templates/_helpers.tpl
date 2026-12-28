@@ -40,19 +40,24 @@ witness says.
 {{- if eq $mode "1" -}}1{{- else if eq $mode "2w" -}}2{{- else -}}{{ .Values.mfdk.component.replicas }}{{- end -}}
 {{- end -}}
 
+{{/* The engines that run while the instance is not parked: replicaCount above 1, else the mode's. */}}
+{{- define "mfdk.running" -}}
+{{- if gt (int .Values.replicaCount) 1 -}}{{ .Values.replicaCount }}{{- else -}}{{ include "mfdk.engines" . }}{{- end -}}
+{{- end -}}
+
 {{/*
-spec.replicas of the engine set: 0 parked, else the mode's engines.
+spec.replicas of the engine set: 0 parked, else the engines that run.
 */}}
 {{- define "mfdk.engineReplicas" -}}
 {{- if eq (int .Values.replicaCount) 0 -}}0
-{{- else -}}{{ include "mfdk.engines" . }}
+{{- else -}}{{ include "mfdk.running" . }}
 {{- end -}}
 {{- end -}}
 
-{{/* Ready pods needed for readiness: q of N, 1 engine at 2 + W. */}}
+{{/* Ready pods needed for readiness: q of the running engines, 1 engine at 2 + W. */}}
 {{- define "mfdk.readyMin" -}}
 {{- $mode := include "mfdk.mode" . -}}
-{{- if eq $mode "n" -}}{{ add (div (int .Values.mfdk.component.replicas) 2) 1 }}{{- else -}}1{{- end -}}
+{{- if eq $mode "n" -}}{{ add (div (int (include "mfdk.running" .)) 2) 1 }}{{- else -}}1{{- end -}}
 {{- end -}}
 
 {{- define "mfdk.selector" -}}
@@ -135,14 +140,45 @@ profile does not take, and a change of mode in place.
 {{- if gt (len $longest) 52 -}}
 {{- fail (printf "mfdk: the StatefulSet name %s is longer than 52 characters; shorten the release name" $longest) -}}
 {{- end -}}
-{{- $n := int .Values.replicaCount -}}
-{{- if and (gt $n 1) (ne $n (int .Values.mfdk.component.replicas)) -}}
-{{- fail (printf "mfdk: replicaCount %d is neither 0, 1 nor the configured %d replicas" $n (int .Values.mfdk.component.replicas)) -}}
+{{- $n := int (include "mfdk.engines" .) -}}
+{{- $running := int (include "mfdk.running" .) -}}
+{{- if and (gt (int .Values.replicaCount) 1) (ne $mode "n") -}}
+{{- fail (printf "mfdk: replicaCount %d counts the engines of lockstep; mode %s takes 0 or 1" $running $mode) -}}
+{{- end -}}
+{{- /* Its leader leads only while the voters are a majority of the slots the pod template names. */ -}}
+{{- if or (gt $running $n) (le (mul 2 $running) $n) -}}
+{{- fail (printf "mfdk: replicaCount %d is neither 0, 1 nor a majority of the %d engines of mfdk.component.replicas" $running $n) -}}
 {{- end -}}
 {{- with lookup "apps/v1" "StatefulSet" .Release.Namespace (include "mfdk.name" .) -}}
 {{- $live := dig "metadata" "labels" "mfdk.qvest-digital.com/mode" "" . -}}
 {{- if and $live (ne $live $mode) -}}
 {{- fail (printf "mfdk: the instance runs in mode %s and the values ask for %s; a mode change needs a fresh install" $live $mode) -}}
+{{- end -}}
+{{- /*
+An engine dials the voters its own pod template names, and the StatefulSet
+replaces no old engine while a new one is unready: new engines start only once
+every live one runs on a template that names them.
+*/ -}}
+{{- $live = int (dig "spec" "replicas" 0 .) -}}
+{{- if and (eq $mode "n") $live (lt $live $running) (gt (int $.Values.replicaCount) 0) -}}
+{{- $named := false -}}
+{{- range (first (dig "spec" "template" "spec" "containers" (list dict) .)).env -}}{{- if and (eq .name "MFDK_ENGINES") (eq (.value | default "") (toString $n)) -}}{{- $named = true -}}{{- end -}}{{- end -}}
+{{- $seen := eq (int (dig "metadata" "generation" 0 .)) (int (dig "status" "observedGeneration" 0 .)) -}}
+{{- $rolled := eq (dig "status" "currentRevision" "" .) (dig "status" "updateRevision" "" .) -}}
+{{- if not (and $named $seen $rolled) -}}
+{{- if le (mul 2 $live) $n -}}
+{{- fail (printf "mfdk: %d live engines are no majority of %d; grow the set to %d engines first" $live $n (sub (mul 2 $live) 1)) -}}
+{{- end -}}
+{{- fail (printf "mfdk: not every one of the %d live engines names %d engines yet; upgrade to mfdk.component.replicas %d with replicaCount %d, wait until that rolled out, then raise replicaCount" $live $n $n $live) -}}
+{{- end -}}
+{{- end -}}
+{{- /*
+The engines scaled in leave at once, while the log still counts them as
+voters. With no more ready than stay, the others never joined.
+*/ -}}
+{{- if and (eq $mode "n") (gt (int (dig "status" "readyReplicas" 0 .)) $running) (le (mul 2 $running) $live) (gt (int $.Values.replicaCount) 0) -}}
+{{- $next := sub $live 2 -}}
+{{- fail (printf "mfdk: %d engines are no majority of the %d live ones; upgrade to mfdk.component.replicas %d with replicaCount %d first, and wait until every engine is ready" $running $live $next $next) -}}
 {{- end -}}
 {{- end -}}
 {{- if and (gt (int .Values.mfdk.hardRtDomains) 0) (eq .Values.rt.mode "capabilities") .Values.resources.cpu -}}

@@ -169,7 +169,9 @@ redundancy:
   enabled: false
   # Two engines and a witness instead of lockstep N; ignored when enabled is false.
   witness: false
-# 0 parks the instance, 1 runs it.
+# 0 parks the instance, 1 runs it with every engine of its mode. In lockstep
+# 3, 5, 7 runs that many, a majority of mfdk.component.replicas: the first step
+# of growing a running set.
 replicaCount: 1
 # The engine's resources.
 resources:

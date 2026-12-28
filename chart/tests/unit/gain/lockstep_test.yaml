@@ -26,10 +26,10 @@ tests:
         documentSelector: {path: kind, value: PodDisruptionBudget}
       - lengthEqual: {path: spec.members, count: 5}
         documentSelector: {path: kind, value: MxlFlowRedundancySet}
-  - it: refuses a replicaCount other than the configured count
+  - it: refuses a replicaCount above the configured count
     set: {replicaCount: 5}
     asserts:
-      - failedTemplate: {errorMessage: "mfdk: replicaCount 5 is neither 0, 1 nor the configured 3 replicas"}
+      - failedTemplate: {errorMessage: "mfdk: replicaCount 5 is neither 0, 1 nor a majority of the 3 engines of mfdk.component.replicas"}
   - it: refuses a count outside the declared bounds
     set: {replicaCount: 7, mfdk: {component: {replicas: 7}}}
     asserts:

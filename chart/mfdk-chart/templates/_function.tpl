@@ -194,7 +194,7 @@ metadata:
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ ternary 2 (add (div $engines 2) 1) (eq $mode "2w") }}
+  minAvailable: {{ ternary 2 (add (div (int (include "mfdk.running" .)) 2) 1) (eq $mode "2w") }}
   unhealthyPodEvictionPolicy: IfHealthyBudget
   selector:
     matchLabels:
