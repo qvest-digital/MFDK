@@ -1963,6 +1963,45 @@ fn a_command_every_engine_crashed_on_is_voided() {
     a_command_ends(Shared::CrashOn13, true);
 }
 
+// A command ends a halt every engine shares, and the others process its tick
+// first: the engine still to process it has not faulted alone, and stays.
+#[test]
+fn an_engine_behind_the_others_as_a_command_ends_their_halt_does_not_leave() {
+    let set = Set::new(3, false);
+    crash(&set, 3, tai_now(), &[]);
+    let replicas = start_set(&set);
+    let (at, index, position) = applied(&replicas);
+    let on = On::Command((at - 1, index, position));
+    let stopped = halt_while_others_run(&replicas, (&[1], Stage::Process, on), SHORT);
+    assert!(stopped.is_none(), "{:?}", stopped.map(|(_, e)| e.message));
+    assert!(!replicas[1].exchange.with(|c, _| c.diverged()));
+    stop_all(replicas);
+}
+
+// The same where the engine's reducer has yet to take the command.
+#[test]
+fn an_engine_about_to_take_the_command_that_ends_a_halt_does_not_leave() {
+    let set = Set::new(3, false);
+    let replicas = start_set(&set);
+    let term = leader(&replicas).raft.metrics().borrow().current_term;
+    write(&current_thread(), leader(&replicas), &enable());
+    let now = tai_now();
+    let apply = t(Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard()));
+    let nine = commands(now, term, &[(Cmd::Set { to: 9 }, apply)]);
+    let index = write(&current_thread(), leader(&replicas), &nine);
+    let pends = |r: &Replica| {
+        let c = r.commands.timeline().lock().unwrap();
+        c.pending_of(index).next().is_some()
+    };
+    wait("the command pends on every engine", || {
+        replicas.iter().all(pends)
+    });
+    let stopped = halt_while_others_run(&replicas, (&[1], Stage::Process, On::Nothing), SHORT);
+    assert!(stopped.is_none(), "{:?}", stopped.map(|(_, e)| e.message));
+    assert!(!replicas[1].exchange.with(|c, _| c.diverged()));
+    stop_all(replicas);
+}
+
 // The leader is lost right after its decision hit every engine: the two
 // that stay elect one and come back. An entry one of them learned late keeps
 // both off air until a leader decides it.

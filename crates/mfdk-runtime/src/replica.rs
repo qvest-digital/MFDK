@@ -2748,7 +2748,7 @@ impl Decider {
     fn step(&mut self, math: &impl IndexMath) -> bool {
         let mut open = self.open.front().copied();
         let mut later = Vec::new();
-        let (fault, halted, diverged, applied, read, halts) = {
+        let (fault, halted, diverged, applied, read, halts, ends) = {
             let mut c = self.commands.get();
             // The tick was processed before the fence asked; one halted
             // was not, and its fault keeps the state from before it. A
@@ -2778,7 +2778,13 @@ impl Decider {
             }));
             let read = open.map_or(0, |(h, _)| c.read_at(h.times.start));
             let halts = Halts::new(c.halt_intervals());
-            (c.fault(), halted, c.diverged(), c.applied(), read, halts)
+            // When a command the reducer has still to take ends the halt.
+            let ends = c.fault().and_then(|f| {
+                let later = c.unrecorded().map(|(slot, _)| slot.0);
+                later.filter(|a| *a > f.at).min()
+            });
+            let diverged = c.diverged();
+            (c.fault(), halted, diverged, c.applied(), read, halts, ends)
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
@@ -2796,14 +2802,20 @@ impl Decider {
             }
             // The lane hands over no tick the reducer halted, so a fault
             // that is this engine's alone diverges it here. As below, a
-            // commit the timeline read lacks waits for the next turn.
+            // commit the timeline read lacks waits for the next turn. Once a
+            // later command ended the halt, the lane hands over its tick; one
+            // due within the lead cap is about to, on this engine too.
             let behind = c.last_committed().is_some_and(|l| l.index > applied);
             if open.is_some() || fault.is_none() || behind || c.diverged() {
                 return false;
             }
             if diverged {
                 c.contradict();
-            } else if leaves && c.faulted_alone(now) {
+            } else if leaves
+                && halts.halts(u64::MAX - 1)
+                && ends.is_none_or(|a| a > now + c.timing(now).cap)
+                && c.faulted_alone(now)
+            {
                 c.diverge();
                 alone = true;
             }

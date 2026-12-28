@@ -569,7 +569,7 @@ turn of its decider without a tick at hand checks:
 | the fault | the engine diverges once |
 |---|---|
 | fell on commands | the verdict that one of them stands applied here |
-| falls on no command, so no verdict comes | every other engine in contact processed past the faulted tick or reports a fault too, at most half of the engines halt on one, another engine commits, and this process committed a tick before the fault or started with a [fault record](#the-fault-record) |
+| falls on no command, so no verdict comes | no later command applied or is due within the lead cap, every other engine in contact processed past the faulted tick or reports a fault too, at most half of the engines halt on one, another engine commits, and this process committed a tick before the fault or started with a [fault record](#the-fault-record) |
 
 It then logs `replica.diverged` and resyncs as any [diverged
 engine](replication.md#an-engine-that-diverged) does: it exits 75 and
