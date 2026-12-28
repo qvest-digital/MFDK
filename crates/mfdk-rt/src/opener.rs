@@ -13,7 +13,12 @@
 //! the reader back between two ticks and asks again, and the opener
 //! takes that request and then releases the reader, before it opens the
 //! new flow. Where several inputs read that flow, each is detached so, and
-//! it is opened once the last of them let go.
+//! it is opened once the last of them let go. A head that stands still over
+//! the data file the input reads can be a flow whose data a mount stopped
+//! bringing, and brings again only once a process opens the flow. The input's
+//! own reader stays, so the opener has the ring opened beside it, by an
+//! [`Asker`](mfdk_mxl::ask::Asker), and that reader goes on once the head
+//! moves.
 //!
 //! ```text
 //! tick thread                         opener
@@ -184,6 +189,9 @@ pub fn run(mut end: OpenerEnd<'_, '_>, stop: &AtomicBool) {
         let spec = &*spec;
         let found = data_inode(end.domain, &spec.flow);
         let answer = if found == 0 || found == inode {
+            if found != 0 {
+                end.asker.ask(end.domain.flow_path(&spec.flow));
+            }
             Answer::Unchanged
         } else if held {
             Answer::Detach
@@ -360,42 +368,42 @@ mod tests {
         assert!(released, "old reader registered");
     }
 
-    // The flow of a route announced ahead, on a mount that brings it only
-    // once it is looked up by name, stood in for by a lookup that moves it
-    // into the domain: the opener hands it to the tick thread. The deadline
-    // only ends a stuck test.
-    #[test]
-    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-    fn a_routed_flow_a_mount_brings_only_by_name_is_opened_ahead() {
-        const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b11";
+    const NEXT: &str = "7c1f6a52-2f0e-4f43-9d0a-1f3f6f5f7b11";
+
+    fn libmxl() -> mxl_sys::Libmxl {
         let runtime = std::env::var("MFDK_DOMAIN_RUNTIME").unwrap();
         let lib = std::path::Path::new(&runtime).join("lib/libmxl.so.1");
         // SAFETY: the path names libmxl, whose initialisers need nothing
         // from the caller.
-        let libmxl = unsafe { mxl_sys::Libmxl::new(lib) }.unwrap();
-        let root = tempfile::tempdir_in("/dev/shm").unwrap();
-        let (dir, aside) = (root.path().join("domain"), root.path().join("flow"));
-        std::fs::create_dir(&dir).unwrap();
-        let domain = Domain::open(&libmxl, &dir).unwrap();
-        let rate = Rate::new(50, 1).unwrap();
-        let next = FlowDef {
+        unsafe { mxl_sys::Libmxl::new(lib) }.unwrap()
+    }
+
+    fn rate() -> Rate {
+        Rate::new(50, 1).unwrap()
+    }
+
+    /// Flow [`NEXT`].
+    fn next() -> FlowDef {
+        FlowDef {
             id: NEXT.into(),
             label: "next".into(),
             group_hint: "test:next".into(),
             lateness: None,
             its_shift: Vec::new(),
             ordered_merge: false,
-            rate,
+            rate: rate(),
             essence: Essence::Data { max_bytes: 16 },
-        };
-        let writer = domain.grain_writer(&next).unwrap();
-        std::fs::rename(domain.flow_path(NEXT), &aside).unwrap();
+        }
+    }
+
+    /// The end of an opener on `domain` whose one input reads `flow`.
+    fn end<'d, 'l>(domain: &'d Domain<'l>, flow: &str, asker: Asker) -> OpenerEnd<'d, 'l> {
         let spec = InputSpec {
             name: "in".into(),
-            flow: String::new(),
+            flow: flow.into(),
             format: Format::Data,
             events: false,
-            rate,
+            rate: rate(),
             offset: 0,
             floor: None,
             fill: Fill::None,
@@ -404,28 +412,47 @@ mod tests {
             formats: vec![],
             frame: None,
         };
-        let mut routes = [Routes::new(&spec)];
-        routes[0].announced(Route {
-            at: 100,
-            flow: Some(NEXT.into()),
-        });
-        let (aheads, mut handed) = ring(2);
-        let mut end = OpenerEnd {
-            domain: &domain,
+        OpenerEnd {
+            domain,
             inputs: vec![spec],
-            rate,
+            rate: rate(),
             block: 1,
             requests: ring(1).1,
             answers: ring(1).0,
-            aheads,
+            aheads: ring(1).0,
             routes: ring(1).1,
             spent: ring(1).1,
             refused: ring(1).0,
             unlocked: Default::default(),
-            asker: Asker::new(move |file| {
-                std::fs::rename(&aside, file.parent().unwrap()).unwrap();
-            }),
-        };
+            asker,
+        }
+    }
+
+    // The flow of a route announced ahead, on a mount that brings it only
+    // once it is looked up by name, stood in for by a lookup that moves it
+    // into the domain: the opener hands it to the tick thread. The deadline
+    // only ends a stuck test.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_routed_flow_a_mount_brings_only_by_name_is_opened_ahead() {
+        let libmxl = libmxl();
+        let root = tempfile::tempdir_in("/dev/shm").unwrap();
+        let (dir, aside) = (root.path().join("domain"), root.path().join("flow"));
+        std::fs::create_dir(&dir).unwrap();
+        let domain = Domain::open(&libmxl, &dir).unwrap();
+        let writer = domain.grain_writer(&next()).unwrap();
+        std::fs::rename(domain.flow_path(NEXT), &aside).unwrap();
+        let asker = Asker::new(move |file| {
+            std::fs::rename(&aside, file.parent().unwrap()).unwrap();
+        });
+        let mut end = end(&domain, "", asker);
+        let (aheads, mut handed) = ring(2);
+        end.aheads = aheads;
+        let mut routes = [Routes::new(&end.inputs[0])];
+        routes[0].announced(Route {
+            at: 100,
+            flow: Some(NEXT.into()),
+        });
         let deadline = Instant::now() + Duration::from_secs(20);
         while routes[0].handed.is_none() {
             assert!(Instant::now() < deadline, "the flow was not opened");
@@ -436,5 +463,45 @@ mod tests {
         assert!(matches!(handed.pop(), Some((0, 100, None))));
         assert!(matches!(handed.pop(), Some((0, 100, Some(_)))));
         drop((end, handed, writer));
+    }
+
+    // A mount can stop bringing the data of a flow an input reads and leave
+    // its files: the head stands still over the same data file. The opener
+    // asks for the flow, and the input keeps its reader.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_flow_whose_head_stands_still_is_asked_for() {
+        let libmxl = libmxl();
+        let root = tempfile::tempdir_in("/dev/shm").unwrap();
+        let domain = Domain::open(&libmxl, root.path()).unwrap();
+        let _writer = domain.grain_writer(&next()).unwrap();
+        let (tx, asked) = std::sync::mpsc::channel();
+        let asker = Asker::new(move |file| tx.send(file.to_owned()).unwrap());
+        let mut end = end(&domain, NEXT, asker);
+        let (mut requests, taken) = ring(1);
+        let (given, mut answers) = ring(1);
+        (end.requests, end.answers) = (taken, given);
+        let request = Request {
+            input: 0,
+            at: 0,
+            inode: data_inode(&domain, NEXT),
+            held: true,
+        };
+        assert!(requests.push(request).is_ok());
+        let stop = AtomicBool::new(false);
+        let (file, answer) = std::thread::scope(|s| {
+            s.spawn(|| run(end, &stop));
+            let file = asked.recv_timeout(Duration::from_secs(20));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut answer = None;
+            while answer.is_none() && Instant::now() < deadline {
+                answer = answers.pop();
+                std::thread::sleep(IDLE);
+            }
+            stop.store(true, Ordering::Release);
+            (file, answer)
+        });
+        assert_eq!(file, Ok(domain.flow_path(NEXT).join("flow_def.json")));
+        assert!(matches!(answer, Some((0, 0, Answer::Unchanged))));
     }
 }
