@@ -477,7 +477,8 @@ tokens only, and a binary skips a name it does not know.
 
 A failed gate Job is kept, with the cause in its termination message; so is
 that of a new pod that exits. `kubectl describe` of the pod shows either. A
-gate whose image cannot be pulled ends after 300 s and has none.
+gate that starts more than 180 s after its Job, or never, as when its image
+cannot be pulled, can reach the Job's 300 s and has none.
 
 A refused upgrade leaves the old version on air. So does a stuck one, except
 with a witness: where the new witness does not start, the output ends after

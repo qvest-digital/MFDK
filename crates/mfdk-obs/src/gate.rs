@@ -19,6 +19,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -388,20 +389,30 @@ fn poll(
 }
 
 /// Polls every `every` until the upgrade may roll or `limit` passed:
-/// `Ok` to roll, else the last reason it may not.
+/// `Ok` to roll, else the last reason it may not. The polls run on a thread
+/// of their own, left behind at the limit: a name lookup has no timeout, and
+/// an answer that trickles in never ends.
 pub fn wait(a: &Args, own: Formats, every: Duration, limit: Duration) -> Result<(), String> {
     let end = Instant::now() + limit;
-    let mut since = vec![Since::default(); a.engines.len()];
-    loop {
-        let why = match poll(a, own, every, limit / 2, &mut since) {
-            Ok(()) => return Ok(()),
-            Err(why) => why,
-        };
-        if Instant::now() + every > end {
-            return Err(why);
+    let (tx, polls) = mpsc::channel();
+    let args = a.clone();
+    std::thread::spawn(move || {
+        let mut since = vec![Since::default(); args.engines.len()];
+        while tx
+            .send(poll(&args, own, every, limit / 2, &mut since))
+            .is_ok()
+        {
+            std::thread::sleep(every);
         }
-        std::thread::sleep(every);
+    });
+    let mut why = format!("the voters did not answer in full within {limit:?}");
+    while let Ok(polled) = polls.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        match polled {
+            Ok(()) => return Ok(()),
+            Err(e) => why = e,
+        }
     }
+    Err(why)
 }
 
 /// Runs the gate of a build of `own` on the tokens after [`GATE`] and
@@ -828,6 +839,30 @@ mod tests {
         let started = Instant::now();
         assert_eq!(wait(&down.unwrap(), OWN, ms(20), ms(1000)), Ok(()));
         assert!(started.elapsed() >= ms(500), "{:?}", started.elapsed());
+    }
+
+    // A voter that never ends its answer holds a poll up without end: the
+    // gate still refuses at its limit, before the Job's deadline deletes
+    // the pod and the termination message with it.
+    #[test]
+    fn a_poll_that_does_not_end_is_refused_at_the_limit() {
+        let slow = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = slow.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut s = slow.accept().unwrap().0;
+            while s.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let a = Args::parse(&["--rolling=engines".into(), format!("--engines={addr}")]);
+            let ms = Duration::from_millis;
+            done.send(wait(&a.unwrap(), OWN, ms(20), ms(500))).unwrap();
+        });
+        let err = result.recv_timeout(Duration::from_secs(10));
+        let err = err.expect("the gate outlived its limit").unwrap_err();
+        assert!(err.contains("did not answer in full"), "{err}");
     }
 
     // The gate reads live pages: it waits for a cut to heal, and refuses
