@@ -231,20 +231,41 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -days 1825 -subj /CN=mfdk-peer-ca -keyout new.key -out new.crt
 ```
 
-Then write the Secret `<release>-<component>-peer-ca` three times:
+Then write the Secret `<release>-<component>-peer-ca` three times, here for
+the release `timecode` and its component `tcgen`, with `jq` installed and
 
-1. `ca.crt` holds the old and the new certificate; `ca.key` stays.
-2. `ca.key` is the new key; every voter issues its leaf from the new
+```sh
+put() {
+  jq -n --arg key "$1" --rawfile pem "$2" '{stringData: {($key): $pem}}' |
+    kubectl patch secret timecode-tcgen-peer-ca --type=merge --patch-file=/dev/stdin
+}
+kubectl get secret timecode-tcgen-peer-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > old.crt
+cat old.crt new.crt > both.crt
+```
+
+1. `put ca.crt both.crt`: `ca.crt` holds the old and the new certificate;
+   `ca.key` stays.
+2. `put ca.key new.key`: every voter issues its leaf from the new
    certificate.
-3. `ca.crt` holds the new certificate alone.
+3. `put ca.crt new.crt`: `ca.crt` holds the new certificate alone. Then
+   delete `new.key`.
 
 Every voter has to hold one write before the next is made, else some
 refuse the leaves of others. No metric or log line shows which
 certificates a voter trusts, but a new pod reads the Secret as it starts.
 So after each write replace the voters, the witness included, one at a
-time: `kubectl delete pod POD`, and the next one only once
-[every voter is ready](runtime.md#an-unready-pod) again. The output goes
-on, and the set keeps its commands. After the second write
+time, each only once
+[every voter is ready](runtime.md#an-unready-pod) again:
+
+```sh
+kubectl delete pod POD
+kubectl wait --for=create --for=condition=Ready pod/POD --timeout=300s
+kubectl get pods -l app.kubernetes.io/instance=timecode
+```
+
+The last command has to show every voter `1/1`. Do not wait for the
+StatefulSet's `availableReplicas`: it can still count the deleted pod. The
+output goes on, and the set keeps its commands. After the second write
 `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}` gives the new
 certificate's expiry on every voter.
 

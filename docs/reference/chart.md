@@ -688,7 +688,8 @@ token needs a restart of the pods. Neither is removed on uninstall.
 ### Revoke a key
 
 To end the trust in a key at once, change it as below, then delete the
-engines' pods one at a time, each once the one before is ready again. A
+engines' pods one at a time, each once the one before is ready again
+([the commands](../concepts/replication.md#rotate-the-peer-ca)). A
 set keeps its commands in memory, so a majority deleted together
 [restarts empty](../concepts/replication.md#restart-empty); a singleton
 that is not persistent loses its commands with its pod. The set keeps its
