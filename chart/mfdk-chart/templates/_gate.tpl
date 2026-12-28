@@ -46,7 +46,7 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
-    mfdk.qvest-digital.com/gate: {{ .Release.Name }}
+    mfdk.qvest-digital.com/gate: {{ .Release.Name | quote }}
   annotations:
     helm.sh/hook: pre-upgrade
     helm.sh/hook-delete-policy: before-hook-creation
@@ -64,7 +64,7 @@ spec:
     metadata:
       labels:
         {{- include "mfdk.selector" . | nindent 8 }}
-        mfdk.qvest-digital.com/gate: {{ .Release.Name }}
+        mfdk.qvest-digital.com/gate: {{ .Release.Name | quote }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false

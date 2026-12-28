@@ -6,7 +6,7 @@
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ .Release.Name | quote }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
@@ -16,7 +16,7 @@ spec:
   hostnames: [{{ include "mfdk.routeHost" . | quote }}]
   rules:
     - backendRefs:
-        - {name: {{ .Release.Name }}, port: 8080}
+        - {name: {{ .Release.Name | quote }}, port: 8080}
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
@@ -76,7 +76,7 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ ternary $.Release.Name (include "mfdk.witnessName" $) (eq $role "client") }}
+  name: {{ ternary $.Release.Name (include "mfdk.witnessName" $) (eq $role "client") | quote }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "mfdk.labels" $ | nindent 4 }}
@@ -93,7 +93,7 @@ spec:
       path: /metrics
       relabelings:
         - {targetLabel: function, replacement: {{ $.Values.mfdk.function }}}
-        - {targetLabel: release, replacement: {{ $.Release.Name }}}
+        - {targetLabel: release, replacement: {{ $.Release.Name | quote }}}
         - {targetLabel: component, replacement: {{ ternary "engine" "witness" (eq $role "client") }}}
 {{- end }}
 {{- end }}

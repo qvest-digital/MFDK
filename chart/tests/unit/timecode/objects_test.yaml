@@ -171,3 +171,18 @@ tests:
     documentSelector: *engine
     asserts:
       - matchRegex: {path: 'metadata.annotations["mfdk.qvest-digital.com/template"]', pattern: '^[0-9a-f]{64}$'}
+  # A bare true is a bool in YAML. kubeconform checks no metadata of a
+  # custom resource; check.sh renders the other objects as this release.
+  - it: writes a release name YAML reads as a bool as a string
+    release: &bool {name: "true"}
+    documentSelector: {path: kind, value: HTTPRoute}
+    asserts:
+      - equal: {path: metadata.name, value: "true"}
+      - equal: {path: 'metadata.labels["app.kubernetes.io/instance"]', value: "true"}
+      - equal: {path: 'spec.rules[0].backendRefs[0].name', value: "true"}
+  - it: names the ServiceMonitor after such a release
+    release: *bool
+    documentSelector: {path: kind, value: ServiceMonitor}
+    asserts:
+      - equal: {path: metadata.name, value: "true"}
+      - equal: {path: 'spec.endpoints[0].relabelings[1].replacement', value: "true"}

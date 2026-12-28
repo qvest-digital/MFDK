@@ -60,9 +60,13 @@ spec.replicas of the engine set: 0 parked, else the engines that run.
 {{- if eq $mode "n" -}}{{ add (div (int (include "mfdk.running" .)) 2) 1 }}{{- else -}}1{{- end -}}
 {{- end -}}
 
+{{/*
+toYaml quotes the release's name only where YAML reads it as no string:
+quote would change the text, and with it the hash, of every pod template.
+*/}}
 {{- define "mfdk.selector" -}}
 app.kubernetes.io/name: {{ .Values.mfdk.function }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ .Release.Name | toYaml }}
 {{- end -}}
 
 {{- define "mfdk.engineSelector" -}}

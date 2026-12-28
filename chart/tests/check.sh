@@ -27,7 +27,8 @@ for fixture in "$chart"/fixtures/*/; do
 
 	for mode in "$tests/modes/$name"/*.yaml; do
 		echo "kubeconform $name $(basename "$mode" .yaml)"
-		helm template r "$work/$name" -n ns1 -f "$tests/modes/cluster.yaml" -f "$mode" |
+		# A bare true is a bool in YAML: the release's name has to be quoted.
+		helm template true "$work/$name" -n ns1 -f "$tests/modes/cluster.yaml" -f "$mode" |
 			kubeconform -strict -summary \
 				-kubernetes-version "$KUBERNETES_VERSION" \
 				-schema-location "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/$KUBERNETES_SCHEMA_REF/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" \

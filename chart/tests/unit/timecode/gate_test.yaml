@@ -278,3 +278,25 @@ tests:
             - --min-ready=10
             - --wire=4-4
             - --snapshot=14
+  - it: labels the gate of a release whose name YAML reads as a bool
+    release: {name: "true"}
+    kubernetesProvider:
+      <<: *live
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: true-tcgen
+            namespace: ns1
+            labels: {mfdk.qvest-digital.com/mode: n}
+            annotations: {mfdk.qvest-digital.com/template: old}
+          spec: {replicas: "3"}
+          status: {currentRevision: true-tcgen-6d4f}
+        - apiVersion: apps/v1
+          kind: ControllerRevision
+          metadata: {name: true-tcgen-6d4f, namespace: ns1}
+          data: {spec: {template: {spec: {containers: [{name: tcgen, image: "ghcr.io/qvest-digital/mfdk-example-timecode:0.9.0"}]}}}}
+    documentSelector: *job
+    asserts:
+      - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/gate"]', value: "true"}
+      - equal: {path: 'spec.template.metadata.labels["mfdk.qvest-digital.com/gate"]', value: "true"}

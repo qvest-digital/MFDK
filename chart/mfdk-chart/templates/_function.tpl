@@ -54,7 +54,7 @@ metadata:
     mfdk.qvest-digital.com/template: {{ .pod | sha256sum }}
 spec:
   replicas: {{ .replicas }}
-  serviceName: {{ .serviceName }}
+  serviceName: {{ .serviceName | quote }}
   podManagementPolicy: Parallel
   minReadySeconds: {{ .minReady }}
   updateStrategy:
@@ -91,7 +91,7 @@ metadata:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ .Release.Name | quote }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
