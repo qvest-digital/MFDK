@@ -219,7 +219,8 @@ methods: in the MFDK checkout run
 `target/doc/mfdk/index.html`. When the scaffold's type, state or output
 is renamed, change `src/main.rs`, `tests/no_alloc.rs` and the scenario in
 `tests/golden/` with it. Where the scenario itself is renamed, delete the
-old `count.json` and `count.rows.json`.
+old `count.json` and run `mfdk_bless --base HEAD --prune`, which removes its
+rows.
 
 ### Add an input
 
