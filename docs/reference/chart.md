@@ -413,6 +413,9 @@ Job --mfdk-gate --rolling=<sets> --engines=<ops addresses>
       +-- exit 1 after 120 s, or 78: the upgrade fails, the Job stays
 ```
 
+A gate that refuses with exit 1 ends at 120 s, whatever it still waits for,
+with the last cause as its message. `helm upgrade` returns some 20 s later.
+
 A set rolls when its live `mfdk.qvest-digital.com/template` differs from
 the rendered one. The live voter count is 3 at 2w and the live engine
 set's `spec.replicas` at n. The Job has `backoffLimit` 0,
