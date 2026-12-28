@@ -99,8 +99,11 @@ update only while every engine is ready.
   its container stops, with one of the new version, as on any version a pod
   that was deleted or evicted. Which other versions do so was not tested
   ([Kubernetes versions](../reference/chart.md#kubernetes-versions)). With a
-  witness no old engine is then left, and of three engines only one: the
-  output ends, and the set can start anew on the refused version, without its
+  witness no old engine is then left, and of three engines only one. Where the
+  new version exits 78, the output ends, and the set can start anew on the
+  refused version, without its commands. Where it only finds no signal state to
+  copy, the output passes to it once the last old engine is gone, from the
+  [initial state](commit-and-withhold.md#no-engine-with-a-memory) and with the
   commands. Roll back at once.
 - **A changed output `id`.** It ends the merged output under the old id at
   once, before an engine is replaced, also where the update is then refused
