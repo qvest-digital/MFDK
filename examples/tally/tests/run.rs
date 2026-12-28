@@ -337,7 +337,12 @@ fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
             run.join_and_commit_alike(&[], 0);
             let (merging, rx) = mpsc::channel();
             scope.spawn(move || merge(path, rx));
-            assert!(map(&mut run));
+            // Engines that start again keep the merged flow back for longer
+            // than one request waits.
+            let deadline = Instant::now() + LIMIT;
+            while !map(&mut run) {
+                assert!(Instant::now() < deadline, "the merged flow lacks it");
+            }
             drop(merging);
             // An engine whose reduction differs diverges as well, but at every
             // attempt, so one with a resync proves nothing.
