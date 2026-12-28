@@ -726,7 +726,7 @@ of the Service gets 401 from some of them, with the old key or the new.
 
 | key | change | an engine not restarted takes the old one |
 |---|---|---|
-| session key | in `<set>-session-key`, replace the value of `k1` by at least 32 bytes and remove every other key. A key only added revokes nothing, and with no key left the engines keep those they hold. Everybody signs in again | until 10 s after the kubelet refreshed the mounted Secret |
+| session key | in `<set>-session-key`, replace the value of `k1` by at least 32 bytes and remove every other key. A key only added revokes nothing, and with no key left the engines keep those they hold until they restart, which then exits 78. Everybody signs in again | until 10 s after the kubelet refreshed the mounted Secret |
 | API token | in `<set>-api`, replace `token` and remove `previous` | until its restart |
 | the issuer's signing key | remove it at the issuer | for [10 min, or 1 h](http-api.md#bearer-tokens) while the issuer gives no usable key |
 

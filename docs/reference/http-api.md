@@ -188,6 +188,9 @@ browser's [session cookie](#browser-sign-in). No build step is needed.
 
 This page sends one command to the timecode example. The button stays
 busy until the call settles. The page shows the current view separately.
+As a function's [own UI](#a-functions-own-ui), whose default policy
+refuses inline scripts, it needs the script in a file of its own:
+`<script type="module" src="./app.js"></script>`.
 
 ```html
 <button disabled>Jam</button>
@@ -699,12 +702,13 @@ with the role it had, whatever the ID token's lifetime, and `renewBy` equals
 expires, and `renewBy` lies 60 s before that. From then
 `GET /auth/session` renews it with the refresh token and the role the
 issuer holds now. While the issuer cannot be reached, or every token is
-refused for want of its keys, it answers 200 and the session serves
-requests for 15 minutes past the expiry. A renewal the issuer refuses, as
-when another tab already used the refresh token, answers 200 with the
-session as it stands before the expiry, and ends the session after it. A session ends
-by the issuer's refresh lifetime, else 12 h, and at most 7 days after
-sign-in; one whose cookie passes 3800 bytes within those 15 minutes ends
+refused for want of its keys, it answers 200 with a new cookie, and under
+that one the session serves requests for 15 minutes past the expiry;
+without this call they get 401 from the expiry on. A renewal the issuer
+refuses, as when another tab already used the refresh token, answers 200
+with the session as it stands before the expiry, and ends the session
+after it. A session ends by the issuer's refresh lifetime, else 12 h, and
+at most 7 days after sign-in; one whose cookie passes 3800 bytes within those 15 minutes ends
 with them. A replica remembers 65536 sessions signed out on it; another
 replica stops a signed-out session once its renewal fails and its ID token
 expired, one without a refresh token only at its end. To end every session

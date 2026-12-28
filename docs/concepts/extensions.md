@@ -33,14 +33,14 @@ a start that fails:
   stop()                each extension provisioned, the last first
 ```
 
-The hooks run one at a time, each on a thread of its own, so a device
-API that keeps state per thread cannot carry it from one hook to the
-next. A hook and any thread it starts keep SIGTERM, SIGINT and SIGHUP
-blocked; the runtime waits for them itself. Each hook but `drain` has a
-deadline. One past it ends the start with exit 78; a stop past it
-leaves that extension unstopped, the others stop, and the process exits
-78. A hook that panics exits 1, but a panic in `drain` is only logged,
-and the drains not yet called are skipped.
+The hooks run one at a time, each on a thread of its own, the drains on
+one between them, so a device API that keeps state per thread cannot
+carry it from one hook to the next. A hook and any thread it starts keep
+SIGTERM, SIGINT and SIGHUP blocked; the runtime waits for them itself.
+Each hook but `drain` has a deadline. One past it ends the start with
+exit 78; a stop past it leaves that extension unstopped, the others
+stop, and the process exits 78. A hook that panics exits 1, but a panic
+in `drain` is only logged, and the drains not yet called are skipped.
 
 A SIGTERM while the start is held calls `stop` alone. During the first read
 of the inputs, up to 120 s, and while a set waits for its log, the process
