@@ -311,6 +311,9 @@ installs into the directory its second argument names, here
 | `lib/libmfdk_harness.a`, `include/mfdk_harness.h` | `mfdk-harness` | `mfdk::harness` |
 | `bin/mfdk-libm-check` | | `MFDK_LIBM_CHECK`, `mfdk_check_libm()` |
 
+A CMake project finds them with `find_package(mfdk 0 CONFIG REQUIRED)`
+and `CMAKE_PREFIX_PATH` set to the prefix.
+
 The `mfdk-libm` and `mfdk-harness` modules and targets carry the
 compute flags above. `src/bindings.rs` is `mfdk.h` as bindgen reads it;
 `bindings.sh` regenerates it, CI checks that it matches, and the library
@@ -323,7 +326,7 @@ cmake -S crates/mfdk-c/tests/c -B target/c-build -DCMAKE_PREFIX_PATH="$PWD/targe
 cmake --build target/c-build && ctest --test-dir target/c-build
 ```
 
-ctest runs 16 tests and all pass. They need cmake 3.25 or later,
+ctest runs 20 tests and all pass. They need cmake 3.25 or later,
 pkg-config and a C compiler.
 
 With `-DMFDK_C_GOLDEN=ON` they also run the timecode generator built for
@@ -341,4 +344,4 @@ docker run --rm -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target mfdk-b
   cmake --build /tmp/c-build && ctest --test-dir /tmp/c-build'
 ```
 
-ctest runs 18 tests, the 16 above and the golden cases, and all pass.
+ctest runs 22 tests, the 20 above and the golden cases, and all pass.

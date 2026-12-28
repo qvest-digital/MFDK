@@ -27,8 +27,12 @@ mfdk_status mfdk_harness_new(uint32_t abi_major, uint32_t abi_minor, const mfdk_
                              const char* config_json, mfdk_buf* error, mfdk_harness** out);
 void mfdk_harness_free(mfdk_harness* h);
 
-/* Feeds input with index-stamp@1: each grain holds the tick's index as
- * little-endian uint64_t, repeated. */
+/* Feeds input with index-stamp@1, by its kind, k the tick's index:
+ * - a data grain holds k as little-endian uint64_t, repeated;
+ * - an event grain holds one event, k as eight little-endian bytes;
+ * - every 10-bit value on line l of a v210 grain is (k + l) % 1024;
+ * - sample n of audio channel c, n counted as the index is, is the float
+ *   (n * (c + 1) % 65536) / 65536 - 0.5. */
 mfdk_status mfdk_harness_input(mfdk_harness* h, mfdk_port input);
 
 /* Applies the command name with the arguments args_json at index. */
