@@ -525,7 +525,9 @@ git -C "$checkout" switch "$original"
 
 [Known limits](../concepts/limits.md#which-updates-keep-the-output) lists which
 updates keep the output. The MFDK's core content version counts as a new
-compatibility key there.
+compatibility key there. A digest under `commands` in `mfdk.lock.json`
+that differs after step 5 counts there as a changed command, also where
+the function's own code did not change it.
 
 **A new installation interrupts the output and loses state.** Where the
 table asks for one, uninstall the release first, so that every old
