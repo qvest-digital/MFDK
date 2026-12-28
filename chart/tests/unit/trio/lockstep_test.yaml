@@ -1,10 +1,10 @@
-suite: gain, a lockstep-only hard-rt function
+suite: trio, a lockstep-only hard-rt function
 templates: [templates/function.yaml]
 release: {name: r, namespace: ns1}
-values: [modes/cluster.yaml, modes/gain/n3.yaml]
+values: [modes/cluster.yaml, modes/trio/n3.yaml]
 tests:
   - it: renders replicaCount as the engine count
-    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-gain')].kind"}
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-trio')].kind"}
     asserts:
       - equal: {path: spec.replicas, value: 3}
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}

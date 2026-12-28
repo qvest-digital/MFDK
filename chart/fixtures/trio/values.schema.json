@@ -164,7 +164,7 @@
           "description": "The component the chart runs.",
           "properties": {
             "name": {
-              "const": "gain"
+              "const": "trio"
             },
             "replicas": {
               "description": "The engine count of lockstep: 3, 5.",
@@ -181,13 +181,13 @@
           "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:823dff846e5d0cbe84b6d8c1398ebd229f12d3f8d164140c124b2dc64c556be2"
+          "const": "sha256:0b99886f00669cd0e6ba7eca581d4a8eea892c57b2a401e19bfc09ed35d8e369"
         },
         "devices": {
           "const": []
         },
         "function": {
-          "const": "gain"
+          "const": "trio"
         },
         "hardRtDomains": {
           "const": 1

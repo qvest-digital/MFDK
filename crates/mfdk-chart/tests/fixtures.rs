@@ -95,7 +95,7 @@ fixture!(single::Single, "single", |d| {
         .identity(Identity::L3);
 });
 
-fixture!(gain::Gain, "gain", |d| {
+fixture!(trio::Trio, "trio", |d| {
     d.profile(Profile::lockstep()).replicas(3, 3..=5);
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(1 << 20);
@@ -237,12 +237,23 @@ fn descriptors() -> Vec<(&'static str, Vec<u8>)> {
     let timecode = std::fs::read(root().join("examples/timecode/mfdk.descriptor.json")).unwrap();
     vec![
         ("single", bytes(descriptor::<Single>().unwrap())),
-        ("gain", bytes(descriptor::<Gain>().unwrap())),
+        ("trio", bytes(descriptor::<Trio>().unwrap())),
         ("choice", bytes(descriptor::<Choice>().unwrap())),
         ("detector", bytes(descriptor::<Detector>().unwrap())),
         ("pair", bytes(descriptor::<Pair>().unwrap())),
         ("timecode", timecode),
     ]
+}
+
+// A chart refuses the image of a function with another descriptor.
+#[test]
+fn a_fixture_named_as_an_example_is_its_chart() {
+    for (name, d) in descriptors() {
+        let example = root().join(format!("examples/{name}/mfdk.descriptor.json"));
+        if example.exists() {
+            assert!(std::fs::read(example).unwrap() == d, "{name}");
+        }
+    }
 }
 
 /// The library chart in this repository is version 0.0.0 between
@@ -309,7 +320,7 @@ fn only_the_keys_that_tell_offered_modes_apart_are_rendered() {
     };
     let expected = [
         ("single", vec![]),
-        ("gain", vec![]),
+        ("trio", vec![]),
         ("choice", vec!["enabled"]),
         ("detector", vec!["enabled"]),
         ("pair", vec!["witness"]),
@@ -395,7 +406,7 @@ fn replica_counts_follow_the_profile() {
         let counts = &schema["properties"]["replicaCount"]["enum"];
         let n = &schema["properties"]["mfdk"]["properties"]["component"]["properties"]["replicas"];
         match name {
-            "gain" => {
+            "trio" => {
                 assert_eq!(*counts, json!([0, 1, 3, 5]));
                 assert_eq!(n["enum"], json!([3, 5]));
             }
@@ -436,7 +447,7 @@ fn a_reader_counts_the_whole_wait_of_an_ordered_merge() {
             }
         }
     }
-    assert_eq!(ordered, ["gain", "choice", "detector"]);
+    assert_eq!(ordered, ["trio", "choice", "detector"]);
 }
 
 #[test]
@@ -470,15 +481,15 @@ fn derived_figures_follow_the_descriptor() {
     // 9601 samples of 16 channels, the top of the channel parameter's
     // range rather than its default of 2.
     assert_eq!(
-        get("gain")["outputs"][0],
+        get("trio")["outputs"][0],
         json!({"name": "out", "ringBytes": 614_464, "preference": "Ordered", "skewBudget": "40ms"})
     );
     assert_eq!(
-        get("gain")["component"],
-        json!({"name": "gain", "replicas": 3})
+        get("trio")["component"],
+        json!({"name": "trio", "replicas": 3})
     );
     assert_eq!(get("detector")["component"], json!({"name": "detector"}));
-    assert_eq!(get("gain")["hardRtDomains"], json!(1));
+    assert_eq!(get("trio")["hardRtDomains"], json!(1));
     assert_eq!(get("choice")["outputs"][0]["skewBudget"], json!("40ms"));
     // 13 data grains at 60/1, the fastest allowed rate, not 11 at the
     // default of 50/1.

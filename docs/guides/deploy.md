@@ -154,8 +154,9 @@ kind delete cluster --name mfdk
 
 ## Limits
 
-- `chart/fixtures` holds the examples' charts;
+- `chart/fixtures` holds the timecode example's chart; the others there
+  are test charts without a function.
   [`mfdk-render`](../reference/chart.md#rendering-a-chart) renders the
-  chart of a function outside this repository.
+  chart of any other function, another example included.
 - [Customize](customize.md) changes the instance: parameters, mode and
   replicas, and the image base.

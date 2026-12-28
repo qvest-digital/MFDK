@@ -20,7 +20,7 @@ identity:
   # The pods' user id.
   uid: 65532
 # The engine image.
-image: "ghcr.io/qvest-digital/mfdk-example-gain:1.0.0"
+image: "ghcr.io/qvest-digital/mfdk-example-trio:1.0.0"
 # The engine pods' image pull secrets.
 imagePullSecrets: []
 # An HTTPRoute to the api port.
@@ -47,12 +47,12 @@ mfdk:
   chartContract: "0.0.0"
   # The component the chart runs.
   component:
-    name: "gain"
+    name: "trio"
     # The engine count of lockstep: 3, 5.
     replicas: 3
-  descriptorDigest: "sha256:823dff846e5d0cbe84b6d8c1398ebd229f12d3f8d164140c124b2dc64c556be2"
+  descriptorDigest: "sha256:0b99886f00669cd0e6ba7eca581d4a8eea892c57b2a401e19bfc09ed35d8e369"
   devices: []
-  function: "gain"
+  function: "trio"
   hardRtDomains: 1
   # Binds the declared ports to flows: per port its direction, Input or
   # Output, its name as port, MxlFlow as type, and the flow id. An optional
