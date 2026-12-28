@@ -2803,8 +2803,10 @@ impl Decider {
             // The lane hands over no tick the reducer halted, so a fault
             // that is this engine's alone diverges it here. As below, a
             // commit the timeline read lacks waits for the next turn. Once a
-            // later command ended the halt, the lane hands over its tick; one
-            // due within the lead cap is about to, on this engine too.
+            // later command is due, the others may have processed it first:
+            // it ends the halt here too. One due later than their clocks can
+            // be ahead ends none of theirs, so this engine halted alone.
+            let soon = now + 2 * c.timing(now).g;
             let behind = c.last_committed().is_some_and(|l| l.index > applied);
             if open.is_some() || fault.is_none() || behind || c.diverged() {
                 return false;
@@ -2812,8 +2814,8 @@ impl Decider {
             if diverged {
                 c.contradict();
             } else if leaves
-                && halts.halts(u64::MAX - 1)
-                && ends.is_none_or(|a| a > now + c.timing(now).cap)
+                && halts.halts(soon)
+                && ends.is_none_or(|a| a > soon)
                 && c.faulted_alone(now)
             {
                 c.diverge();
