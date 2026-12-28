@@ -105,7 +105,8 @@ It prints `  replicas: 5`; with `4` Helm refuses the values. Do not apply what
 ### Change the number of engines
 
 `replicaCount` says how many of the N engines run; left at its default, all of
-them do. A running set takes a larger N in two upgrades, from 3 to 5:
+them do. Each engine needs a node of its own, so 5 engines take five nodes. A
+running set takes a larger N in two upgrades, from 3 to 5:
 
 ```sh
 helm upgrade NAME CHART -f VALUES --set mfdk.component.replicas=5 --set replicaCount=3
@@ -268,8 +269,9 @@ helm uninstall timecode --kube-context kind-mfdk-lockstep
 kubectl wait --for=delete --timeout=300s pod -l app.kubernetes.io/instance=timecode
 ```
 
-Helm keeps `timecode-tcgen-peer-ca` and `timecode-tcgen-api`. Stop if
-the wait fails. Once the old pods are gone, install the new set.
+Helm keeps the Secrets `timecode-tcgen-peer-ca` and `timecode-tcgen-api`;
+after an upgrade it lists only the second, and both stay. Stop if the
+wait fails. Once the old pods are gone, install the new set.
 
 ```sh
 helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
