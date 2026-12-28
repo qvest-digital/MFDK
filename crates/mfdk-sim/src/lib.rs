@@ -769,6 +769,8 @@ struct Voter {
     state: u64,
     /// The boundary the state installed last was reduced through.
     loaded_at: u64,
+    /// [`Commands::resets`] as its state was loaded last.
+    resets: u64,
     /// The fault of [`Case::halts_ms`] was raised here.
     faulted: bool,
     /// The state each tick was read with, until it is decided.
@@ -1628,9 +1630,6 @@ impl Sim<'_> {
         }
         voter.contact.outdate(now);
         voter.commands.retake(copy);
-        let (through, product) = voter.commands.product();
-        voter.state = product.try_into().map_or(0, u64::from_le_bytes);
-        voter.loaded_at = through;
         self.out.recomputed += 1;
     }
 
@@ -1647,6 +1646,13 @@ impl Sim<'_> {
         self.recompute(v);
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
+        // As the runtime's reducer: it loads a state the timeline replaced,
+        // as where a Void takes back the commands a fault fell on.
+        if voter.commands.resets() != voter.resets {
+            let (through, product) = voter.commands.product();
+            voter.state = product.try_into().map_or(0, u64::from_le_bytes);
+            (voter.resets, voter.loaded_at) = (voter.commands.resets(), through);
+        }
         loop {
             let start = self.case.start(voter.next_read);
             if now < start - voter.contact.timing(start).guard() {
@@ -2700,6 +2706,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         diverged_at: None,
         installing: 0,
         loaded_at: 0,
+        resets: 0,
         faulted: false,
         unit: 0,
         grain: None,

@@ -556,6 +556,39 @@ fn random_faults_beside_a_halted_voter_never_split_a_tick() {
     randoms(0..60, one_halts_with_state);
 }
 
+/// The fault falls on a command the leader then voids: the halted voter goes
+/// on from the state before it.
+#[test]
+fn a_voter_halted_on_a_voided_command_splits_no_tick() {
+    for seed in [
+        1_245, 1_257, 1_626, 1_638, 2_143, 2_656, 2_700, 3_116, 3_304, 3_752, 910_090, 910_233,
+        910_396, 910_606, 911_276, 911_362, 911_589, 911_728, 911_746, 912_084, 912_636, 912_702,
+        912_945,
+    ] {
+        let mut case = random(seed);
+        one_halts(&mut case);
+        safe(&case);
+    }
+}
+
+/// [`one_halts`], with the snapshots and the update as well.
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_beside_a_halted_voter_never_split_a_tick() {
+    randoms(910_000..913_000, one_halts);
+    randoms(940_000..943_000, one_halts);
+    let snapshots = |case: &mut Case| {
+        snapshots(case);
+        one_halts(case);
+    };
+    let update = |case: &mut Case| {
+        update(case);
+        one_halts(case);
+    };
+    randoms(920_000..923_000, snapshots);
+    randoms(930_000..933_000, update);
+}
+
 #[test]
 fn random_faults_never_split_a_tick() {
     randoms(0..60, |_| ());
