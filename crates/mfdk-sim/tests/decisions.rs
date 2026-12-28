@@ -571,22 +571,29 @@ fn a_voter_halted_on_a_voided_command_splits_no_tick() {
     }
 }
 
-/// [`one_halts`], with the snapshots and the update as well.
 #[test]
 #[ignore = "takes minutes"]
 fn many_random_faults_beside_a_halted_voter_never_split_a_tick() {
     randoms(910_000..913_000, one_halts);
     randoms(940_000..943_000, one_halts);
-    let snapshots = |case: &mut Case| {
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_beside_a_halted_voter_with_snapshots_never_split_a_tick() {
+    randoms(920_000..923_000, |case| {
         snapshots(case);
         one_halts(case);
-    };
-    let update = |case: &mut Case| {
+    });
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_beside_a_halted_voter_during_an_update_never_split_a_tick() {
+    randoms(930_000..933_000, |case| {
         update(case);
         one_halts(case);
-    };
-    randoms(920_000..923_000, snapshots);
-    randoms(930_000..933_000, update);
+    });
 }
 
 #[test]

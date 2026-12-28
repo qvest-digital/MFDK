@@ -41,6 +41,14 @@ jobs:
             -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/seeds.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/seeds.log"
 
+      - name: Random faults beside a halted voter
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p mfdk-sim --test sim decisions::many_random_faults_beside_a_halted_voter \
+            -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/halted.log"
+          grep -F 'test result: ok. 3 passed' "$RUNNER_TEMP/halted.log"
+
       - name: Random late reads
         if: ${{ !cancelled() }}
         run: |
@@ -64,5 +72,7 @@ jobs:
             echo '```text'
             grep -E 'seed [0-9]+:|^recomputed |[0-9]+ split;|^seeds \[|^test result' \
               "$RUNNER_TEMP/seeds.log" || echo 'the test did not run'
+            grep -E 'seed [0-9]+:|^recomputed |[0-9]+ split;|^seeds \[|^test ' \
+              "$RUNNER_TEMP/halted.log" || echo 'the tests beside a halted voter did not run'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
