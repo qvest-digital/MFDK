@@ -2083,6 +2083,8 @@ impl Sim<'_> {
             }
             let diverged = voter.contact.diverged() && voter.contact.committing_donor(now);
             voter.silence.diverge(diverged);
+            let last_sound = voter.contact.departs_last_sound(now);
+            voter.silence.last_sound(last_sound);
             let leader = Some(self.leader as NodeId + 1);
             voter.silence.follow(leader, now, depart::hand_over(600));
             if let Some(on) = voter.silence.elect() {

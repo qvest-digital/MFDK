@@ -578,27 +578,36 @@ fn engines_that_diverge_at_once_all_come_back() {
 }
 
 // The last slot leads as its roll begins, so it hands over and does not
-// campaign again. The other two diverge around the moment one of them wins:
-// the departing engine alone is sound then, so they must not hand the lead to
-// each other for good. One of them leads on once its silence lapsed, each
-// takes the departing engine's state in turn, and the roll goes on.
+// campaign again. The other engines diverge around the moment another voter
+// wins: the departing engine alone is sound then, so they and the witness must
+// not keep the lead from it. It campaigns again and leads, each takes its
+// state in turn, and the roll goes on.
 #[test]
 fn engines_that_diverge_as_the_sound_one_rolls_all_come_back() {
-    for seed in runs(0..12, &[0, 5]) {
-        for at in (1_400..1_720).step_by(if ALL { 10 } else { 40 }) {
-            let mut case = rolling(seed, SETS[0], 20 * MS, None);
+    let cases = |set| {
+        runs(0..12, &[0, 1, 5])
+            .into_iter()
+            .map(move |seed| (set, seed))
+    };
+    for (set, seed) in cases(SETS[0]).chain(cases(SETS[2])) {
+        let last = set.0 - 1;
+        for at in (1_400..1_720).step_by(if ALL { 20 } else { 40 }) {
+            let mut case = rolling(seed, set, 20 * MS, None);
             case.drawn_once = true;
             case.run_ms = 24_000;
             case.elect = Some(Elect {
                 at_ms: 300,
-                voters: vec![2, 0, 1],
+                voters: [last]
+                    .into_iter()
+                    .chain((0..case.voters).filter(|&v| v != last))
+                    .collect(),
             });
-            case.diverge = vec![(0, at), (1, at)];
+            case.diverge = (0..last).map(|v| (v, at)).collect();
             let o = run(&case);
-            let what = format!("seed {seed}, at {at}: {:?}", o.steps);
+            let what = format!("{set:?}, seed {seed}, at {at}: {:?}", o.steps);
             assert!(o.conflicts.is_empty(), "{what}: {:?}", o.conflicts);
             let runs = |l: &&Option<u64>| l.is_some_and(|l| l + END_MS >= case.run_ms);
-            assert_eq!(o.last_ms.iter().filter(runs).count(), 3, "{what}");
+            assert_eq!(o.last_ms.iter().filter(runs).count(), set.0, "{what}");
         }
     }
 }

@@ -467,13 +467,18 @@ impl Drain {
 /// holds a newer term. Once the leader holds it silent, the leader
 /// appends again, and the successor may miss those entries. Back in
 /// contact, it deposes the leader and cannot win on its older log, so
-/// the deposed leader campaigns again.
+/// the deposed leader campaigns again. It also does as the last engine
+/// whose state is sound: the others have to take that state from a leader
+/// that stamps, which no diverged engine beside it and no witness does.
+/// Once a sound engine that stays is back, the election goes off again.
 ///
 /// ```text
 /// leads, a successor caught up --> silent: heartbeats and election off,
 ///                                  nothing appended
 /// silent, another leads        --> heartbeats on, election stays off
 /// leads, no successor left     --> heartbeats on, election on
+/// follows, the last sound one  --> election on
+/// follows, no longer the last  --> election off again
 /// ```
 ///
 /// openraft draws a voter's election timeout once per process, so of two
@@ -481,10 +486,10 @@ impl Drain {
 /// donor therefore keeps its election off for a while from each new leader:
 /// two diverged engines would otherwise hand the lead to each other for
 /// good, before a sound one ever campaigned. That while is a sixth longer
-/// than a hand-over, so where the sound one departs and does not campaign,
-/// the silence of a diverged leader lapses first and it leads on. Past it
-/// the engine campaigns again, since a sound engine behind its log cannot
-/// win.
+/// than a hand-over, so where the sound one does not campaign either, the
+/// silence of a diverged leader lapses first, at the latest after one more
+/// change of leader, and it leads on. Past it the engine campaigns again,
+/// since a sound engine behind its log cannot win.
 ///
 /// ```
 /// use mfdk_replica::depart::Silence;
@@ -502,10 +507,12 @@ pub struct Silence {
     witness: bool,
     departing: bool,
     diverged: bool,
+    last_sound: bool,
     silent: bool,
     leads: bool,
     successor: bool,
-    /// The election is off as this engine diverged.
+    /// The election is off as this engine handed over or diverged; it is
+    /// on meanwhile as the last sound one.
     off: bool,
     /// The leader last known, and when this voter learned of it.
     leader: Option<(NodeId, u64)>,
@@ -543,6 +550,7 @@ impl Silence {
             witness,
             departing: false,
             diverged: false,
+            last_sound: false,
             silent: false,
             leads: false,
             successor: false,
@@ -570,6 +578,13 @@ impl Silence {
         self.diverged = diverged;
     }
 
+    /// Whether this voter departs as the last engine whose state is sound
+    /// ([`Contact::departs_last_sound`](crate::contact::Contact::departs_last_sound)),
+    /// read every period: while it is, its election stays on.
+    pub fn last_sound(&mut self, last: bool) {
+        self.last_sound = last;
+    }
+
     /// Takes the leader this voter knows of at `now`, read every period
     /// before [`Silence::elect`]: from each new one on, a diverged engine
     /// leaves the election to others for `hand_over` and a sixth of it.
@@ -580,7 +595,8 @@ impl Silence {
             self.leader = Some((id, now));
         }
         // The leader's own silence begins later, once a successor caught up,
-        // and has to lapse first. A clock stepped back ends the wait.
+        // and has to lapse first. A clock stepped back to before the leader
+        // was learned ends the wait.
         self.yields = (self.leader)
             .and_then(|(_, since)| now.checked_sub(since))
             .is_some_and(|d| d < hand_over + hand_over / 6);
@@ -640,10 +656,11 @@ impl Silence {
 
     /// The election setting a departing voter applies after
     /// [`Silence::observe`]: off while silent, on while it leads with no
-    /// successor left, and `None`, as it is, otherwise. A diverged engine's
-    /// is off while it is silent and while it leaves the election to others
-    /// ([`Silence::follow`]), then on again. Any other voter keeps its
-    /// election.
+    /// successor left or is the last sound engine, off after a silence
+    /// while another leads, and `None`, as it is, otherwise. A diverged
+    /// engine's is off while it is silent and while it leaves the election
+    /// to others ([`Silence::follow`]), then on again. Any other voter keeps
+    /// its election.
     pub fn elect(&mut self) -> Option<bool> {
         let alone = self.leads && !self.successor;
         if std::mem::take(&mut self.lapsed) {
@@ -651,7 +668,11 @@ impl Silence {
             return Some(true);
         }
         if self.departing {
-            return (self.silent || alone).then_some(!self.silent);
+            self.off = self.silent || self.off && !alone;
+            if self.silent || alone || self.last_sound {
+                return Some(!self.silent);
+            }
+            return (self.off && !self.leads).then_some(false);
         }
         if self.diverged && (self.silent || self.yields && !self.leads) {
             self.off = true;
@@ -1151,15 +1172,23 @@ mod tests {
         s.observe(true, true, true);
         assert_eq!(s.elect(), Some(false), "silent");
         s.observe(true, false, false);
+        s.last_sound(true);
         assert_eq!(s.elect(), Some(true), "no successor left");
         s.observe(true, true, false);
+        s.last_sound(false);
         assert_eq!(s.elect(), None, "a successor back, behind its log");
         s.observe(false, true, false);
         assert_eq!(s.elect(), None, "deposed");
         s.observe(true, true, true);
         assert_eq!(s.elect(), Some(false));
         s.observe(false, true, false);
-        assert_eq!(s.elect(), None, "another leads");
+        assert_eq!(s.elect(), Some(false), "another leads");
+        s.last_sound(true);
+        s.observe(false, false, false);
+        assert_eq!(s.elect(), Some(true), "no other engine stays");
+        s.last_sound(false);
+        s.observe(false, true, false);
+        assert_eq!(s.elect(), Some(false), "one that stays is back");
         // A voter that does not depart keeps its election, a witness
         // that hands over included.
         let mut w = Silence::new(true);

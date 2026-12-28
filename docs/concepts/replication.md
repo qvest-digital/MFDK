@@ -439,9 +439,8 @@ leader hands the lead over by silence first, as a departing leader
 does, to an engine voter that is not diverged, and leaves once it
 follows. Another diverged engine can win that election and hands over in
 turn. Each keeps its own election off for a while meanwhile, so an engine
-that commits gets the lead or, in a set without a witness where it departs
-and does not campaign, a diverged engine leads on and grants the other's
-resync ([the hand-over by silence](departures.md#the-hand-over-by-silence)).
+that commits gets the lead, also one that departs
+([the hand-over by silence](departures.md#the-hand-over-by-silence)).
 A diverged engine with no such peer rebuilds in place instead,
 unless the log holds its `Departure`: it takes its own state as the set's,
 withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).

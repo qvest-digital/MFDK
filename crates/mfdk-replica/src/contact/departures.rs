@@ -536,6 +536,49 @@ fn a_diverged_engine_is_no_successor() {
     assert!(!cs[2].has_successor(40 * MS), "the witness leads on");
 }
 
+// The witness stamps no `Departure`, so it hands over to a departing engine
+// where none stays, until the log holds that engine's own.
+#[test]
+fn a_witness_hands_over_to_a_departing_engine_where_none_stays() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    cs[0].depart(Some(Class::Roll), true);
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(!cs[2].successor(1, 30 * MS) && cs[2].successor(2, 30 * MS));
+    assert!(!cs[0].departs_last_sound(30 * MS));
+    cs[1].diverge();
+    rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+    assert!(cs[2].successor(1, 40 * MS) && !cs[2].successor(2, 40 * MS));
+    assert!(cs[0].departs_last_sound(40 * MS) && !cs[1].departs_last_sound(40 * MS));
+    cs[2].note_departure(id(4), departure(1, Class::Roll), false);
+    assert!(!cs[2].has_successor(40 * MS));
+}
+
+// A sound engine that stays and is one commit ahead of the departing one
+// still takes the lead, so the departing one is not to campaign. It is once
+// that engine is gone, and no longer once it is back, nor while the departing
+// one hears nobody itself: it cannot win, but its campaign would depose the
+// leader once it is back in contact.
+#[test]
+fn a_departing_engine_is_the_last_sound_one_only_while_none_stays() {
+    let mut cs = mesh(Some(3));
+    built(&mut cs);
+    rounds(&mut cs, 0, 20 * MS, &[]);
+    assert!(!cs[0].departs_last_sound(20 * MS), "it stays itself");
+    cs[0].depart(Some(Class::Roll), true);
+    cs[1].note_commit(id(9));
+    rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+    assert!(!cs[0].departs_last_sound(30 * MS));
+    rounds(&mut cs, 32 * MS, 200 * MS, &[2]);
+    assert!(cs[0].departs_last_sound(200 * MS) && cs[2].successor(1, 200 * MS));
+    rounds(&mut cs, 202 * MS, 220 * MS, &[]);
+    assert!(!cs[0].departs_last_sound(220 * MS));
+    rounds(&mut cs, 222 * MS, 400 * MS, &[1, 2, 3]);
+    assert!(!cs[0].takes_over(2, false, 400 * MS), "2 is not heard");
+    assert!(!cs[0].departs_last_sound(400 * MS), "out of contact itself");
+}
+
 #[test]
 fn all_departing_successor_and_a_producing_peer_read_the_reports() {
     let mut cs = mesh(None);

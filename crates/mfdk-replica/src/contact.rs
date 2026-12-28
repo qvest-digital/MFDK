@@ -1043,18 +1043,29 @@ impl Contact {
     /// voter of the newest configuration, not held silent, that neither
     /// departs nor reports itself diverged. A diverged leader hands over to
     /// one that departs too while no `Departure` of it is in the log: a
-    /// diverged engine that resyncs takes the leader's state.
+    /// diverged engine that resyncs takes the leader's state. So does a
+    /// witness where no engine stays, since it stamps no `Departure`.
     pub fn successor(&self, voter: NodeId, now: u64) -> bool {
-        let stays = |departing: Option<Departing>| {
-            departing.is_none()
-                || self.diverged && !self.departures.iter().any(|(_, d, _)| d.voter == voter)
+        let to_departing = || {
+            let logged = self.departures.iter().any(|(_, d, _)| d.voter == voter);
+            let stays = |&v: &NodeId| self.takes_over(v, false, now);
+            let witness = self.own.role == Role::Witness;
+            !logged && (self.diverged || witness && !self.voters().iter().any(stays))
         };
+        self.takes_over(voter, false, now) || self.takes_over(voter, true, now) && to_departing()
+    }
+
+    /// Whether `voter` is an engine voter of the newest configuration, not
+    /// held silent or diverged, that departs or does not, as `departs`.
+    fn takes_over(&self, voter: NodeId, departs: bool, now: u64) -> bool {
         voter != self.me
             && self.config.contains(voter)
             && !self.silent(voter, now)
             && self.peer(voter).is_some_and(|p| {
                 p.last.as_ref().is_some_and(|r| {
-                    r.own.role == Role::Engine && stays(r.departing) && !r.own.diverged
+                    r.own.role == Role::Engine
+                        && r.departing.is_some() == departs
+                        && !r.own.diverged
                 })
             })
     }
@@ -4414,6 +4425,19 @@ impl Contact {
                     && self.committing(&r.own, now)
             })
         })
+    }
+
+    /// Whether this voter is a departing engine whose state is sound and no
+    /// other engine stays that may take the lead: it has to lead then, so
+    /// that a diverged engine or a replacement can take that state. By the
+    /// rule a witness hands over to it ([`Contact::successor`]), so a sound
+    /// peer that stays counts also while its log is ahead. Without contact
+    /// to a majority it cannot tell a lost engine from its own lost link.
+    pub fn departs_last_sound(&self, now: u64) -> bool {
+        let stays = |&v: &NodeId| self.takes_over(v, false, now);
+        let sound = self.own.role == Role::Engine && self.own.built && !self.diverged;
+        let alone = !self.voters().iter().any(stays);
+        self.departs() && sound && alone && self.majority_contact(now)
     }
 
     /// Whether `voter` departs as the last engine whose state is sound while

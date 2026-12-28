@@ -348,10 +348,10 @@ impl Exchange {
         })
     }
 
-    /// Sends each peer one more report, of what this engine knows by now,
-    /// and none after it, for an engine that decides no tick any more while
-    /// its process still ends: further reports would keep the others from
-    /// counting it silent, and tell them nothing new.
+    /// Tries once to send each peer one more report, of what this engine
+    /// knows by now, and sends none after it, for an engine that decides no
+    /// tick any more while its process still ends: further reports would
+    /// keep the others from counting it silent, and tell them nothing new.
     pub fn quiet(&self) {
         self.shared.quiet.store(true, Ordering::Relaxed);
     }
@@ -560,6 +560,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         let (leads, successor, caught_up) = led(raft, &contact, now);
         silence.follow(raft.metrics().borrow().current_leader, now, hand_over);
         let diverged = contact.diverged() && contact.committing_donor(now);
+        let last_sound = contact.departs_last_sound(now);
         drop(contact);
         shared.periods.fetch_add(1, Ordering::Relaxed);
 
@@ -567,6 +568,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
             silence.depart();
         }
         silence.diverge(diverged);
+        silence.last_sound(last_sound);
         // The silence's heartbeat setting goes after the gate's, which may
         // turn them on at a term's start; its election setting goes before
         // both, so a leader whose successor went quiet campaigns again if

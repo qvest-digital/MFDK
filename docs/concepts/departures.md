@@ -36,8 +36,9 @@ skipped from there.
 
 Once its writers are released, however it came to leave, an engine sends
 one last contact report and then none: it decides no tick, while its
-process still joins its other threads. The others then hold it silent, so a tick that needs
-[evidence](commit-and-withhold.md#evidence) does not wait for that.
+process still joins its other threads. The others then hold it silent, so
+a tick that needs [evidence](commit-and-withhold.md#evidence) does not
+wait for that.
 
 ## Classes
 
@@ -208,14 +209,17 @@ each other for good, and no leader would stay to stamp a `Departure`: the
 witness stamps none at all. So a diverged engine beside an engine that
 commits keeps its election off for 4.2 s from each new leader it learns
 of. That is a sixth longer than the bound of a silence below, 3.6 s: where
-the engine that commits departs and no longer campaigns, the silence of a
-diverged leader ends first, and it leads on and stamps. The election goes
-on again past that: a sound engine whose log is behind cannot win.
+the engine that commits does not campaign either, the silence of a
+diverged leader ends first, at the latest after one more change of leader,
+and it leads on and stamps. The election goes on again past that: a sound
+engine whose log is behind cannot win.
 
-At 2 + W a witness that leads while one engine departs and the other
-diverged has no successor. It leads on and no resync is granted, until the
-departing engine leaves at the bound of its drain and the diverged one
-rebuilds in place.
+A departing engine whose state is sound has to lead where no other sound
+engine stays, so that a diverged engine or a replacement can take its
+state. It turns its election on again, also after it handed over, and a
+witness that leads hands over to it. It grants the others' resyncs before
+it departs itself. Its election goes off again once a sound engine that
+stays is back, or while it hears no majority of the voters.
 
 Without a successor a departing leader leads on, appending
 and stamping, and its quorum gate keeps running.
@@ -260,6 +264,8 @@ once the successor caught up.
 leads, a successor caught up --> silent: heartbeats and election off
 silent, another leads        --> heartbeats on, election stays off
 leads, no successor left     --> heartbeats on, election on
+follows, the last sound one  --> election on
+follows, no longer the last  --> election off again
 silent for a hand-over       --> heartbeats and election on, leads on
 diverged, a new leader       --> election off for 7/6 of a hand-over
 ```
