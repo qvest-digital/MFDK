@@ -191,18 +191,22 @@ fn source(path: &Path, ready: Sender<()>, stop: Receiver<()>) {
 }
 
 /// Writes the flow consumers read in the domain at `path` as a merge of
-/// the set would, from engine 0's member flow, until `stop` closes.
+/// the set would, from engine 0's member flow, until `stop` closes. An
+/// engine that starts again writes its flow anew, so it is opened each time.
 fn merge(path: &Path, stop: Receiver<()>) {
     // SAFETY: the path holds the domain runtime's libmxl.
     let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&lib, path).unwrap();
-    let member = domain
-        .reader(&member_flow_id(FLOW, 0), Format::Data, rate())
-        .unwrap();
     let mut writer = domain.grain_writer(&flow(FLOW, "merged")).unwrap();
-    let mut done = member.head().unwrap();
-    while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(2)) {
-        for index in done + 1..=member.head().unwrap() {
+    let mut done = None;
+    while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(5)) {
+        let Ok(member) = domain.reader(&member_flow_id(FLOW, 0), Format::Data, rate()) else {
+            continue;
+        };
+        let Ok(head) = member.head() else {
+            continue;
+        };
+        for index in done.map_or(head, |k| k + 1)..=head {
             let mut grain = writer.open(index).unwrap();
             match member.grain(index) {
                 Ok(from) => {
@@ -211,7 +215,7 @@ fn merge(path: &Path, stop: Receiver<()>) {
                 }
                 Err(_) => grain.commit_invalid().unwrap(),
             }
-            done = index;
+            done = Some(index);
         }
     }
 }
