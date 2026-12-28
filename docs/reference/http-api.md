@@ -475,7 +475,7 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 
 | `activation.mode` | `requested_time` | Apply point |
 | --- | --- | --- |
-| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it ([on a singleton](../concepts/reducer.md#a-singletons-journal)) |
+| absent, or `activate_immediate` | none; one given is ignored | the earliest the set can make, after the immediate commands before it ([on a singleton](../concepts/reducer.md#a-singletons-journal)) |
 | `activate_scheduled_absolute` | an instant | that instant |
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it; the record names the instant, as `activate_scheduled_absolute` |
 
@@ -688,26 +688,28 @@ The return path is taken only when it starts with one `/`, has at most
 2048 bytes and holds nothing but letters, digits and
 `._~!$&'()*+,;=:@/%?#-`, decoded.
 
-The role comes from the access token. A session serves requests until
-its ID token expires. `renewBy` lies 60 s before that when the session
-holds a refresh token, else at the expiry; with one, from then
+The role comes from the access token. A session without a refresh token,
+because the issuer gave none for `MFDK_OIDC_SCOPES` or the cookie would
+pass 3800 bytes, is never renewed: it serves requests for 8 h from then
+with the role it had, whatever the ID token's lifetime, and `renewBy` equals
+`ends`. One with a refresh token serves requests until its ID token
+expires, and `renewBy` lies 60 s before that. From then
 `GET /auth/session` renews it with the refresh token and the role the
-issuer holds now. While the issuer cannot
-be reached, or every token is refused for want of its keys, it answers
-200 and the session serves requests for 15 minutes past the expiry. A
-renewal the issuer refuses, as when another tab already used the refresh
-token, answers 200 with the session as it
-stands before the expiry, and ends the session after it. A session ends
+issuer holds now. While the issuer cannot be reached, or every token is
+refused for want of its keys, it answers 200 and the session serves
+requests for 15 minutes past the expiry. A renewal the issuer refuses, as
+when another tab already used the refresh token, answers 200 with the
+session as it stands before the expiry, and ends the session after it. A session ends
 by the issuer's refresh lifetime, else 12 h, and at most 7 days after
-sign-in; a cookie above 3800 bytes drops its refresh token and lasts 8
-h, or only to the end of those 15 minutes when it passes the limit in
-them. A replica remembers 65536 sessions signed out on it; another replica
-stops a signed-out session once its renewal fails and its ID token
-expired.
+sign-in; one whose cookie passes 3800 bytes within those 15 minutes ends
+with them. A replica remembers 65536 sessions signed out on it; another
+replica stops a signed-out session once its renewal fails and its ID token
+expired, one without a refresh token only at its end. To end every session
+sooner, [replace the session key](chart.md#revoke-a-key).
 
 A request by cookie that changes state needs an `Origin` equal to the
-public origin, or `Sec-Fetch-Site: same-origin`. Without either it is
-answered 401.
+public origin, or without an `Origin`, `Sec-Fetch-Site: same-origin`.
+Any other is answered 401.
 
 ### Audit
 
