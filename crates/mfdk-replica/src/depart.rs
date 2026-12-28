@@ -478,10 +478,13 @@ impl Drain {
 ///
 /// openraft draws a voter's election timeout once per process, so of two
 /// voters the same one always campaigns first. A diverged engine beside a
-/// donor therefore keeps its election off for the length of a hand-over
-/// from each new leader: two diverged engines would otherwise hand the lead
-/// to each other for good, before a sound one ever campaigned. Past that it
-/// campaigns again, since a sound engine behind its log cannot win.
+/// donor therefore keeps its election off for a while from each new leader:
+/// two diverged engines would otherwise hand the lead to each other for
+/// good, before a sound one ever campaigned. That while is a sixth longer
+/// than a hand-over, so where the sound one departs and does not campaign,
+/// the silence of a diverged leader lapses first and it leads on. Past it
+/// the engine campaigns again, since a sound engine behind its log cannot
+/// win.
 ///
 /// ```
 /// use mfdk_replica::depart::Silence;
@@ -504,10 +507,9 @@ pub struct Silence {
     successor: bool,
     /// The election is off as this engine diverged.
     off: bool,
-    /// The leader last known, and until when a diverged engine leaves the
-    /// election to others after it took the lead.
-    leader: Option<NodeId>,
-    yields_until: u64,
+    /// The leader last known, and when this voter learned of it.
+    leader: Option<(NodeId, u64)>,
+    /// That is recent: a diverged engine leaves the election to others.
     yields: bool,
     /// When the silence began, as [`Silence::lapse`] saw.
     since: Option<u64>,
@@ -546,7 +548,6 @@ impl Silence {
             successor: false,
             off: false,
             leader: None,
-            yields_until: 0,
             yields: false,
             since: None,
             retry: 0,
@@ -571,13 +572,18 @@ impl Silence {
 
     /// Takes the leader this voter knows of at `now`, read every period
     /// before [`Silence::elect`]: from each new one on, a diverged engine
-    /// leaves the election to others for `hand_over`.
+    /// leaves the election to others for `hand_over` and a sixth of it.
     pub fn follow(&mut self, leader: Option<NodeId>, now: u64, hand_over: u64) {
-        if leader.is_some() && leader != self.leader {
-            self.leader = leader;
-            self.yields_until = now + hand_over;
+        if let Some(id) = leader
+            && self.leader.is_none_or(|l| l.0 != id)
+        {
+            self.leader = Some((id, now));
         }
-        self.yields = now < self.yields_until;
+        // The leader's own silence begins later, once a successor caught up,
+        // and has to lapse first. A clock stepped back ends the wait.
+        self.yields = (self.leader)
+            .and_then(|(_, since)| now.checked_sub(since))
+            .is_some_and(|d| d < hand_over + hand_over / 6);
     }
 
     /// Bounds a leader's silence, whatever its cause, read every period
@@ -1026,13 +1032,15 @@ mod tests {
         assert_eq!(s.observe(true, true, true), None, "it leads on");
     }
 
-    // A diverged engine leaves the election to others for a hand-over from
-    // each new leader, one it deposed or not, so another diverged one that
-    // wins in between does not hand the lead back to it. It elects again
-    // past that, as a leader, and once it no longer diverges.
+    // A diverged engine leaves the election to others for a hand-over and a
+    // sixth from each new leader, one it deposed or not, so another diverged
+    // one that wins in between does not hand the lead back to it. It elects
+    // again past that, as a leader, once it no longer diverges, and once its
+    // clock stepped back.
     #[test]
     fn a_diverged_engine_leaves_the_election_to_others_after_each_new_leader() {
         let h = hand_over(crate::config().election_timeout_max);
+        let wait = h + h / 6;
         let mut s = Silence::new(false);
         s.diverge(true);
         let at = |s: &mut Silence, leader, now| {
@@ -1043,15 +1051,42 @@ mod tests {
         assert_eq!(at(&mut s, Some(2), 0), Some(false));
         assert_eq!(at(&mut s, None, S), Some(false), "2 is silent");
         assert_eq!(at(&mut s, Some(3), 2 * S), Some(false), "anew");
-        assert_eq!(at(&mut s, Some(3), 2 * S + h - 1), Some(false));
-        assert_eq!(at(&mut s, Some(3), 2 * S + h), Some(true));
-        assert_eq!(at(&mut s, Some(3), 3 * S + h), None);
+        assert_eq!(at(&mut s, Some(3), 2 * S + wait - 1), Some(false));
+        assert_eq!(at(&mut s, Some(3), 2 * S + wait), Some(true));
+        assert_eq!(at(&mut s, Some(3), 3 * S + wait), None);
         assert_eq!(at(&mut s, Some(2), 10 * S), Some(false));
         assert_eq!(at(&mut s, Some(1), 11 * S), Some(true), "it leads");
         assert_eq!(at(&mut s, Some(2), 12 * S), Some(false));
+        assert_eq!(at(&mut s, Some(2), 11 * S), Some(true), "stepped back");
+        assert_eq!(at(&mut s, Some(3), 12 * S), Some(false));
         s.diverge(false);
         assert_eq!(at(&mut s, Some(2), 13 * S), Some(true), "sound again");
         assert_eq!(at(&mut s, Some(3), 14 * S), None);
+    }
+
+    // Two diverged engines beside a sound one that departs: it is a
+    // successor, but its election stays off. The leader falls silent once
+    // the successor caught up, so its silence lapses later than a hand-over
+    // from its win. The other one's election is still off by then:
+    // otherwise it campaigns first, and the two hand the lead to each other.
+    #[test]
+    fn a_diverged_leaders_silence_lapses_before_another_diverged_one_campaigns() {
+        let h = hand_over(crate::config().election_timeout_max);
+        let (mut leader, mut other) = (Silence::new(false), Silence::new(false));
+        leader.diverge(true);
+        other.diverge(true);
+        for now in (0..2 * h).step_by(crate::contact::PERIOD as usize) {
+            leader.follow(Some(1), now, h);
+            other.follow(Some(1), now, h);
+            let lapsed = leader.lapse(now, h);
+            leader.observe(true, true, now >= 100 * MS);
+            other.observe(false, true, false);
+            assert_ne!(other.elect(), Some(true), "it campaigns at {now}");
+            if lapsed == Some(true) {
+                return assert!(!leader.handing_over(), "it leads on");
+            }
+        }
+        panic!("the silence never lapsed");
     }
 
     // A successor that never campaigns gets the diverged leader back: its

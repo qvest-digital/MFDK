@@ -456,9 +456,11 @@ pub struct Case {
     pub refuse_late: bool,
     /// Voters whose state diverges, each with when, in ms.
     pub diverge: Vec<(usize, u64)>,
-    /// Each voter draws its election timeout once, as openraft does, so a
-    /// hand-over by silence goes to the voter with the shortest whose
-    /// election is on. Without, it goes to an engine that may take the lead.
+    /// Each voter draws its election timeout once, as openraft does, so
+    /// after a hand-over by silence, a witness's included, and after a
+    /// crash the voter with the shortest whose election is on leads next.
+    /// Without, an engine that may take the lead does, on a timeout drawn
+    /// anew. No vote is split and no campaign lost.
     pub drawn_once: bool,
     /// A voter that diverged installs a snapshot this many ms later, from
     /// an engine that is not diverged; without, or while there is none, it
@@ -909,6 +911,8 @@ struct Sim<'a> {
     /// The pending election is the hand-over's: heartbeats back on cancel
     /// it.
     succession: bool,
+    /// Since when the leader hands over by silence.
+    quiet_since: Option<u64>,
     /// The voters of the configuration.
     config: Vec<usize>,
     /// Voters that left, each with the true time its replacement joins and
@@ -1741,6 +1745,7 @@ impl Sim<'_> {
         self.target = None;
         self.granted.clear();
         self.succession = false;
+        self.quiet_since = None;
         self.out.elections += 1;
     }
 
@@ -1900,11 +1905,16 @@ impl Sim<'_> {
     }
 
     /// The leader falls silent: a voter whose log is as new as any is
-    /// elected after an election timeout.
+    /// elected after an election timeout, or once one campaigns
+    /// ([`Case::drawn_once`]).
     fn lose(&mut self) {
         self.elect = None;
         self.succession = false;
-        self.silent_until = Some(self.t + self.rng.range(300, 600) * MS);
+        let timeout = match self.case.drawn_once {
+            true => 0,
+            false => self.rng.range(300, 600),
+        };
+        self.silent_until = Some(self.t + timeout * MS);
     }
 
     /// Elects after a leader fell silent, an engine that stays before one
@@ -1913,7 +1923,11 @@ impl Sim<'_> {
         if self.silent_until.is_none() && self.voters[self.leader].gone {
             self.lose();
         }
-        if self.silent_until.is_none_or(|at| self.t < at) {
+        let Some(at) = self.silent_until.filter(|&at| self.t >= at) else {
+            return;
+        };
+        let campaigns = self.campaigns(at);
+        if self.case.drawn_once && campaigns.is_none() {
             return;
         }
         let voters = &self.voters;
@@ -1922,7 +1936,8 @@ impl Sim<'_> {
         to.retain(|&v| !voters[v].gone && v != self.leader);
         let rank = |&v: &usize| {
             let c = &voters[v].contact;
-            (newest(v), c.role() == Role::Engine, !c.departs())
+            let first = self.case.drawn_once && campaigns == Some(v);
+            (first, newest(v), c.role() == Role::Engine, !c.departs())
         };
         to.sort_by_key(|v| std::cmp::Reverse(rank(v)));
         to.extend((!voters[self.leader].gone).then_some(self.leader));
@@ -2010,17 +2025,23 @@ impl Sim<'_> {
             let id = u as NodeId + 1;
             self.acked[u] == last && contact.successor(id, now) && contact.in_contact(id, now)
         });
-        let quiet =
-            (self.voters[self.leader].silence).observe(true, successor, caught_up.is_some());
+        let silence = &mut self.voters[self.leader].silence;
+        let lapsed = silence.lapse(now, depart::hand_over(600));
+        let quiet = (silence.observe(true, successor, caught_up.is_some())).or(lapsed);
         if quiet == Some(true) && self.succession {
             self.elect = None;
             self.succession = false;
         }
-        if quiet != Some(false) || self.elect.is_some() {
+        if quiet != Some(false) {
+            self.quiet_since = None;
+            return;
+        }
+        let since = *self.quiet_since.get_or_insert(self.t);
+        if self.elect.is_some() {
             return;
         }
         let to = match self.case.drawn_once {
-            true => self.first_to_campaign(),
+            true => self.campaigns(since).map(|u| (u, 0)),
             false => caught_up.map(|u| (u, self.rng.range(300, 600))),
         };
         if let Some((u, timeout)) = to {
@@ -2034,21 +2055,20 @@ impl Sim<'_> {
         }
     }
 
-    /// The voter that campaigns first once the leader is silent, and after
-    /// how long, in ms: the leader lease and the election timeout it drew
-    /// at its start.
-    fn first_to_campaign(&self) -> Option<(usize, u64)> {
-        let newest = self.voters[self.leader].last_id();
-        (self.config.iter().copied())
-            .filter(|&v| v != self.leader && !self.voters[v].gone && self.voters[v].elects)
+    /// The voter that campaigns by now and wins, the leader silent since
+    /// `since`: its election is on, its log as new as any, and the leader
+    /// lease and the election timeout it drew at its start passed.
+    fn campaigns(&self, since: u64) -> Option<usize> {
+        let there = || (self.config.iter().copied()).filter(|&v| !self.voters[v].gone);
+        let newest = there().map(|v| self.voters[v].last_id()).max()?;
+        let timeout = |v| Rng::new(mix(self.case.seed, v as u64)).range(300, 600);
+        there()
+            .filter(|&v| v != self.leader && self.voters[v].elects)
             .filter(|&v| self.voters[v].last_id() == newest)
-            .map(|v| {
-                (
-                    v,
-                    600 + Rng::new(mix(self.case.seed, v as u64)).range(300, 600),
-                )
-            })
-            .min_by_key(|c| c.1)
+            .map(|v| (since + (600 + timeout(v)) * MS, v))
+            .filter(|c| self.t >= c.0)
+            .min()
+            .map(|c| c.1)
     }
 
     /// Amid a roll a diverged voter leaves once its resync `Departure`
@@ -2058,7 +2078,7 @@ impl Sim<'_> {
         for v in self.config.clone() {
             let voter = &mut self.voters[v];
             let now = voter.local(self.t);
-            if voter.gone || voter.leaving {
+            if voter.gone {
                 continue;
             }
             let diverged = voter.contact.diverged() && voter.contact.committing_donor(now);
@@ -2067,6 +2087,9 @@ impl Sim<'_> {
             voter.silence.follow(leader, now, depart::hand_over(600));
             if let Some(on) = voter.silence.elect() {
                 voter.elects = on;
+            }
+            if voter.leaving {
+                continue;
             }
             if v == self.leader {
                 if self.silent_until.is_none() {
@@ -2141,7 +2164,8 @@ impl Sim<'_> {
                 let (now, last) = (l.local(self.t), l.last());
                 let takes =
                     |&v: &usize| self.acked[v] == last && l.contact.successor(v as NodeId + 1, now);
-                if self.config.iter().any(takes) {
+                // Else [`Silence`] hands over, as in its process.
+                if !self.case.drawn_once && self.config.iter().any(takes) {
                     self.lose();
                 } else if self.t.is_multiple_of(2 * MS) {
                     self.replicate();
@@ -2616,7 +2640,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         states: BTreeMap::new(),
         join: None,
         drain: None,
-        silence: Silence::new(false),
+        silence: Silence::new(case.drawn_once && role == Role::Witness),
         elects: true,
         process: 0,
         gone: false,
@@ -2689,6 +2713,7 @@ pub fn run(case: &Case) -> Outcome {
         departs: case.departs.clone(),
         granted: vec![],
         succession: false,
+        quiet_since: None,
         config: members,
         replacing: vec![],
         starting: vec![],

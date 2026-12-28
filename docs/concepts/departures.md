@@ -204,11 +204,18 @@ engine that resyncs takes the leader's state, so a sound one has to lead.
 openraft draws a voter's election timeout once, as its process starts, so
 the same voter campaigns first each time. Were the first two both
 diverged, or one diverged and one the witness, they would hand the lead to
-each other for good, and no leader would stay to stamp a `Departure`. So a
-diverged engine beside an engine that commits keeps its election off for
-3.6 s, the bound of a silence below, from each new leader it learns of. The
-election goes on again past that: a sound engine whose log is behind
-cannot win.
+each other for good, and no leader would stay to stamp a `Departure`: the
+witness stamps none at all. So a diverged engine beside an engine that
+commits keeps its election off for 4.2 s from each new leader it learns
+of. That is a sixth longer than the bound of a silence below, 3.6 s: where
+the engine that commits departs and no longer campaigns, the silence of a
+diverged leader ends first, and it leads on and stamps. The election goes
+on again past that: a sound engine whose log is behind cannot win.
+
+At 2 + W a witness that leads while one engine departs and the other
+diverged has no successor. It leads on and no resync is granted, until the
+departing engine leaves at the bound of its drain and the diverged one
+rebuilds in place.
 
 Without a successor a departing leader leads on, appending
 and stamping, and its quorum gate keeps running.
@@ -254,7 +261,7 @@ leads, a successor caught up --> silent: heartbeats and election off
 silent, another leads        --> heartbeats on, election stays off
 leads, no successor left     --> heartbeats on, election on
 silent for a hand-over       --> heartbeats and election on, leads on
-diverged, a new leader       --> election off for a hand-over
+diverged, a new leader       --> election off for 7/6 of a hand-over
 ```
 
 ## In the runtime
