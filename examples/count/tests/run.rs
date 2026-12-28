@@ -89,21 +89,45 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
         b.set("MFDK_LOCK", lock.to_str().unwrap());
         b.set("MFDK_DESCRIPTOR_DIGEST", digest.trim());
     }
-    let mut run = Restarting::new(&set);
-    run.join_and_commit_alike(&[1, 2], 0);
-    let faulted = "mfdk: the replay faulted in process at tick ";
-    let count = |said: &String| said.lines().filter(|l| l.starts_with(faulted)).count();
+    let mut run = Restarting::new(&set).resyncs();
+    run.join_and_commit_alike(&[], 0);
+    run.tend();
+    let count = |said: &str| {
+        let faulted = "mfdk: the replay faulted in process at tick ";
+        said.lines().filter(|l| l.starts_with(faulted)).count()
+    };
+    let joined = |said: &str| said.contains("\nmfdk: joined, the replayed state taken at tick ");
+    let reset =
+        |said: &str| said.contains("\nmfdk: the signal state is the initial one from tick ");
+    // A stall that ends every engine with a memory leaves none: each can
+    // start from the initial state, one commits, and the others resync.
+    // Without that no engine diverges.
+    assert!(
+        run.said.iter().any(|s| reset(s)) || run.exits.iter().all(|(_, c)| *c != Some(75)),
+        "exits {:?}, said: {:#?}",
+        run.exits,
+        run.said
+    );
+    // Engine 0 holds the set's memory from the start: no engine resets
+    // before it ended.
+    assert!(
+        !run.said.iter().any(|s| reset(s)) || run.exits.contains(&(0, Some(1))),
+        "exits {:?}, said: {:#?}",
+        run.exits,
+        run.said
+    );
     // An engine started again faults once more.
-    let joined = |k| 1 + run.exits.iter().filter(|(j, _)| *j == k).count();
+    let starts = |k| 1 + run.exits.iter().filter(|(j, _)| *j == k).count();
     for k in [1, 2] {
-        let faults = count(&run.said[k]);
-        assert!((1..=joined(k)).contains(&faults), "{}", run.said[k]);
-        let joins = "\nmfdk: joined, the replayed state taken at tick ";
-        assert!(run.said[k].contains(joins), "{}", run.said[k]);
+        let said = &run.said[k];
+        assert!(count(said) <= starts(k), "{said}");
+        assert!(reset(said) || count(said) > 0 && joined(said), "{said}");
     }
+    let past = |said: &String| count(said) > 0 && joined(said);
+    assert!(run.said.iter().any(past), "{:#?}", run.said);
     // Engine 0 starts the set without a replay. Started again, it joins as
     // the others do.
-    assert!(count(&run.said[0]) < joined(0), "{}", run.said[0]);
+    assert!(count(&run.said[0]) < starts(0), "{}", run.said[0]);
     run.end();
 }
 
