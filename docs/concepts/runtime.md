@@ -37,6 +37,7 @@ main thread                         other threads
   prefault the lane, lock memory
   rt.strict: a degraded lock exit 78
   open the inputs, their history mapped
+  choose the first tick
                                     opener thread
                                     tick thread: process every tick
                                     or pull thread: body(pull, signal)
@@ -240,7 +241,7 @@ it. Each output writes
 the flow id `io.json` gives its port, its geometry resolved from the
 instance's config, labelled `<function> <port>` with the
 [group hint](nmos.md#port-groups-and-receiver-capabilities) `<group>:<role>`. The first tick is due at least 50 ms after the
-start. A singleton's params come from its
+lane is set up. A singleton's params come from its
 [live reducer](reducer.md) as an engine's do, over the commands its
 journal holds.
 
@@ -304,7 +305,7 @@ start: the leader and the arrival observer run (a singleton: its log
      no:  wait; a signal ends the process, exit 0
      yes: P = the apply point of the entry that gave the last of them
   -> build the lane, each followed geometry from its input's definition
-  -> first tick: the first i with T(i) >= P, or, built later, the next
+  -> first tick: the first i with T(i) >= P, or, set up later, the next
 ```
 
 The leader enters a followed input's flow only with its definition.
@@ -323,8 +324,9 @@ build, P and each followed flow, as the entry that completes it
 applies; the record is never pruned and a snapshot carries it. Every
 replica builds on that record and starts at the same tick, also one
 that restarts or joins after a followed flow changed; one that learns
-of the entry too late starts at its next tick. `output.built` logs
-both. The geometry is taken from the definition's media fields, as
+of the entry too late, or is still setting its lane up then, starts at
+its next tick. `output.built` logs both as the lane is built. The
+geometry is taken from the definition's media fields, as
 `accept` judges them, and a later flow that changes it leaves the input
 `Absent`. After a restart that empties the store, the lane waits for
 the flow again.

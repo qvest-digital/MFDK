@@ -13,7 +13,8 @@ flowchart LR
   P --> B["Lane::build, Lane::prefault"]
   B --> L["setup::lock"]
   L --> O["Lane::open_inputs"]
-  O --> S["threads spawned"]
+  O --> F["first tick chosen"]
+  F --> S["threads spawned"]
   S --> T["setup::thread on each"]
   T --> R["tick, pull, reducer loops"]
 ```

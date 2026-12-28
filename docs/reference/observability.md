@@ -291,7 +291,7 @@ runtime leaves it as the environment gives it.
 | `clock.verdict` | warn | a [clock verdict](../concepts/verification.md#clock-verdicts) the leader entered committed: `voter`, whether it is judged `out` or cleared, its offset from the median, `offset_ns`, and the bound it was judged by, `bound_ns`, both null for a voter not measured |
 | `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back |
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
-| `output.built` | info | `tick` is the recorded start tick and `first` the start selected at build or handoff. A takeover or later handoff can change that selection. |
+| `output.built` | info | `tick` is the recorded start tick and `first` the start selected at build or handoff. The start is chosen again once the lane is set up, so it can be later than `first`; a takeover or a later handoff can move it too. |
 | `output.build_failed` | warn | such a lane's build was refused for the definitions its followed inputs give, and runs again: `tick`, the start tick it was built for, and `error` |
 | `output.taken_over` | warn | another writer already committed output data. `tick` is the proposed start and `first` the start selected at takeover. A later handoff can move it no earlier than `first`. |
 | `rt.records_dropped` | warn | the tick thread's ring was full |

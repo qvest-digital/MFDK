@@ -1173,7 +1173,7 @@ where
         }
     };
     let BuiltLane {
-        lane: (mut lane, reports, opener_end),
+        lane: (lane, reports, opener_end),
         built,
         first,
         mut reducer,
@@ -1185,7 +1185,7 @@ where
         reported,
     } = built_lane;
     let halted = catch.as_ref().map(Catch::halted_flag);
-    let schedule = build.schedule;
+    let mut schedule = build.schedule;
     if let Some((r, _)) = &replica {
         r.exchange.with(|c, now| c.set_building(Vec::new(), now));
     }
@@ -1214,12 +1214,6 @@ where
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
     let handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
     drop(live);
-    // A kept lane can cross a timing change before the record settles.
-    lane.set_margin(schedule.timing().margin);
-    let past = past_heads(&mut lane, first);
-    let first = past;
-    lane.start_at(first);
-    let start = lane.start();
     reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
     let mut lane = lane.with_members(booking.members.clone());
     // Written ahead, every output's ring must hold what a reference reader
@@ -1259,6 +1253,19 @@ where
         ),
         None => None,
     };
+    // Chosen again after the set-up since the build, which can take longer
+    // than the build lead and the catch-up budget: the lane would then end
+    // at its first tick.
+    let first = select_first(engine, &mut schedule, math.now(), first)?;
+    // A set's timing can have changed since the lane was built. A singleton's
+    // lane keeps the margin an input raised as it opened.
+    if engine.is_some() {
+        lane.set_margin(schedule.timing().margin);
+    }
+    let past = past_heads(&mut lane, first);
+    let first = past;
+    lane.start_at(first);
+    let start = lane.start();
     let mut joiner = match (joining, &replay_domain, &replica, replay) {
         (Some((giver, max)), Some(domain), Some((r, _)), Some(reduction)) => Some(class3::Joiner {
             replica: r,
