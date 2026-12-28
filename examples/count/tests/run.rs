@@ -101,7 +101,9 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
         let joins = "\nmfdk: joined, the replayed state taken at tick ";
         assert!(run.said[k].contains(joins), "{}", run.said[k]);
     }
-    assert_eq!(count(&run.said[0]), 0, "{}", run.said[0]);
+    // Engine 0 starts the set without a replay. Started again, it joins as
+    // the others do.
+    assert!(count(&run.said[0]) < joined(0), "{}", run.said[0]);
     run.end();
 }
 
