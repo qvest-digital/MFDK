@@ -1026,6 +1026,15 @@ impl Sim<'_> {
         voter.commands.install(&snapshot, Some(last)).unwrap();
         voter.snapshot = Some((last.index, snapshot));
         voter.replayed = None;
+        // An engine with signal state takes a snapshot in a new process, as
+        // after a resync or a replacement: it has no tick read before, and
+        // decides none a second time. One sent to a running engine, which keeps
+        // its state and the ticks it read, is not modelled, nor for the install
+        // of a case.
+        let anew = self.case.class3.is_some_and(|c| c.core);
+        if anew {
+            voter.reads.clear();
+        }
         for (i, read) in reads {
             voter.reads.entry(i).or_insert(read);
         }
@@ -1033,8 +1042,11 @@ impl Sim<'_> {
         voter.loaded_at = voter.commands.product().0;
         voter.fed = fed;
         voter.hashed.clear();
-        voter.next_tick = next_tick;
-        voter.unit = next_tick;
+        voter.next_tick = match anew {
+            true => next_tick.max(voter.decided),
+            false => next_tick,
+        };
+        voter.unit = voter.next_tick;
         voter.diverged_at = None;
         voter.installing = self.t + len;
         voter.grain = None;

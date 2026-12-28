@@ -571,6 +571,30 @@ fn random_faults_beside_signal_state_never_split_a_tick() {
     randoms(0..60, signal_state);
 }
 
+// 1 holds a command back past another. It stands, so 1 diverges and joins
+// again with 0's state. Its clock is apart from 0's, so the ticks it read or
+// decided before end elsewhere than 0's, and none of them may enter the state
+// it takes. No output is hashed, so nothing would compare that state. The
+// random faults above run hashed alone: without a hash a read missed or a
+// memory reset during a join can split a tick, as docs/concepts/limits.md says.
+#[test]
+fn an_unhashed_engine_that_joins_again_splits_no_tick() {
+    for rate in RATES {
+        for ahead in [-5, 0, 5] {
+            for seed in 0..4 {
+                let mut case = quiet(seed, rate);
+                signal_state(&mut case);
+                (case.outage, case.unhashed) = (None, true);
+                case.offsets = vec![0, ahead * MS as i64, 0];
+                case.stamps = vec![(480, 545), (500, 540)];
+                case.stalls = vec![stall(1, Part::Commit, 498, 60)];
+                let o = safe(&case);
+                assert!(o.diverged > 0 && o.handoffs > 0, "{case:?}: {o:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn random_faults_during_an_update_never_split_a_tick() {
     randoms(0..60, update);
