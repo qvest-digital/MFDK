@@ -40,7 +40,7 @@ else may reach the port.
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
 | `/delivering` | JSON: per output, the newest tick written, null while disabled, whether the process writes at the clock, which a ready replica that withholds for its key does not, and whether an NMOS connection `disabled` it, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
-| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, whether that voter's clock lies [within the guard](../concepts/verification.md#two-voters-apart) of its own, `clockWithin`, whether a [clock verdict](../concepts/verification.md#clock-verdicts) judges it out, `clockOut`, and what it last heard from it; a replica only, and 404 on an engine whose start is still held; its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
+| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, whether that voter's clock lies [within the guard](../concepts/verification.md#two-voters-apart) of its own, `clockWithin`, whether a [clock verdict](../concepts/verification.md#clock-verdicts) judges it out, `clockOut`, and what it last heard from it; a replica only, and 404 on an engine whose start is still held; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty; an engine's also its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
 The chart's startup, readiness and liveness probes read `/startupz`,
@@ -48,7 +48,8 @@ The chart's startup, readiness and liveness probes read `/startupz`,
 100 ms, the witness after each turn. A reader of `/status` ignores a
 field it does not know. An engine's page carries its build, in a set
 with the config hash it joins under, `build.configHash`, its RT set-up,
-clock, outputs, inputs and, in a set, its replica state, with its newest
+clock, outputs, inputs and, in a set, its replica state, `replica`, null
+early in the start, with its newest
 configuration as `/replicas` carries it, `membership`, and while the
 first read waits for an input's flow, the log gives no timing 10 s into
 the start, a followed input holds its lane unbuilt or the lane builds the

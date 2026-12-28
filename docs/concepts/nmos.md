@@ -132,7 +132,9 @@ shares a port with another reads `/staged` and `/active` afterwards.
 A cancel is a command and applies about one
 [stamp lead](commands.md#stamping) after it is sent. An activation due
 before that stays pending in `/staged` until its instant, but the cancel
-answers 500, stages nothing, and the activation applies.
+answers 500, stages nothing, and the activation applies. After the 200 to
+a cancel the port stays locked for some tens of ms, until the log releases
+it: a PATCH in that time answers 423, so send it again.
 
 A port starts with the flow configured for it, enabled when it has one.
 A release that configures another flow for an output, or another domain,
@@ -243,7 +245,8 @@ does not make the process unready. No replica has content of it to
 compare, so one that joins a set whose hashed outputs are all off takes
 its place, as with outputs at identity L2, once it computed a whole unit.
 
-In IS-04 the port's `subscription.active` is its active `master_enable`.
+In IS-04 the port's `subscription.active` is its active `master_enable`,
+up to about 1 s later, as the Node API's resources are rebuilt once a second.
 A receiver names its `sender_id` only while active; a sender's
 `receiver_id` is always null, as IS-04 keeps it for a sender that pushes
 to one receiver. The versions of the Device, senders and receivers rise
