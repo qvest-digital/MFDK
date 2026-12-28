@@ -4381,3 +4381,43 @@ fn a_long_stand_keeps_few_statuses() {
     assert_eq!(e.ticks.len(), 0);
     assert_eq!(e.missed_end, tick.start);
 }
+
+// Engines fault on one tick, on no command, and reach it up to 60 ms
+// apart. One takes the fault for its own only once every other engine is
+// past the tick or faulted too, at most half of them halted and another
+// commits: never while one still has the tick before it.
+#[test]
+fn a_shared_fault_is_no_engines_own_however_far_apart_they_reach_it() {
+    let tick = |k: u64| k * 20 * MS;
+    let at = tick(10);
+    let sets = (2..=5).flat_map(|n| (1..=n).map(move |halts| (n, halts)));
+    for (n, halts) in sets {
+        for ahead in 0..n {
+            let mut cs = mesh(n);
+            super::departures::built(&mut cs);
+            for k in 1..20 {
+                for (v, c) in (0..n).zip(&mut cs) {
+                    // The engine `ahead` runs 60 ms before the others.
+                    let start = tick(if v == ahead { k + 3 } else { k });
+                    if v < halts && start >= at {
+                        c.set_fault(Some(crate::report::Fault {
+                            stage: crate::decide::Stage::Process,
+                            at,
+                            commands: None,
+                        }));
+                        c.withdraw(at);
+                    } else {
+                        c.set_processed(Some(start + 20 * MS), None);
+                    }
+                }
+                rounds(&mut cs, tick(k), tick(k) + 18 * MS, &[]);
+                let alone = |v: u64| cs[v as usize].faulted_alone(tick(k) + 18 * MS);
+                let own = 2 * halts <= n && tick(k) >= at;
+                for v in 0..n {
+                    let what = format!("{v} of {halts} of {n}, {ahead} ahead, tick {k}");
+                    assert_eq!(alone(v), own && v < halts, "{what}");
+                }
+            }
+        }
+    }
+}

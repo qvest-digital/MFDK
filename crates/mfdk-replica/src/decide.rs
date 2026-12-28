@@ -106,6 +106,15 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// The stage as the logs name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Reduce => "reduce",
+            Stage::Derive => "derive",
+            Stage::Process => "process",
+        }
+    }
+
     /// The reason of a Void for a fault in this stage, as a refused
     /// command's answer and the voided-command count name it.
     pub fn reason(self) -> &'static str {

@@ -224,6 +224,10 @@ A set withholds a tick rather than write it differently. These cases remain.
   ([how](replication.md#an-engine-that-diverged)); `MfdkReplicaDiverged` fires.
   Delete every pod of the set: it starts on its default state, without the
   commands.
+- **Every engine faults at one tick without a command.** The output stays off
+  until a command [applies](faults.md#halting-on-a-fault);
+  `MfdkProcessFaultUnattributed` fires. After a crash a restart of the
+  containers does not help: each engine halts on its fault record again.
 - **A late command beside an engine that hangs.** Where a command commits too
   late at the only engine that writes, the output stays dark until the hang of
   the other ends: the set's leader waits until that engine has processed the
