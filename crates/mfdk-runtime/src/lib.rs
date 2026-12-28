@@ -1343,6 +1343,9 @@ where
             // Dropping the lane releases its writers, and the member flows
             // go.
             drop(lane);
+            if let Some((r, _)) = &replica {
+                r.exchange.quiet();
+            }
             ended
         });
         let ready = obs.health.ready();

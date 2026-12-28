@@ -2698,6 +2698,28 @@ async fn two_diverged_engines_hand_the_lead_to_the_one_that_commits() {
     assert_eq!(asked, [(1, Class::Resync)]);
 }
 
+// Engine 3 left: it decides no tick any more, but its process and its log run
+// on for a while. The others hold it silent at once, so a tick they hold does
+// not wait for its process to end, and it still hears them and follows the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_went_quiet_is_held_silent_while_its_process_runs_on() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = three(&ca, &dirs).await;
+    let contacts = Contacts::start(&v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    let silent = |by, of| contacts.of(by).with(|c, now| c.silent(of, now));
+    assert!(!silent(1, 3) && !silent(2, 3));
+    contacts.of(3).quiet();
+    until("the others hold it silent", || silent(1, 3) && silent(2, 3)).await;
+    until("the others pass without it", || {
+        contacts.passes(1) && contacts.passes(2)
+    })
+    .await;
+    assert!(!silent(3, 1) && !silent(3, 2), "it hears them");
+    write(&v[0].raft, &[&v[0], &v[1], &v[2]], b"on").await;
+}
+
 // Voters 1 and 2 depart, 1 leading, and 3 is the sole successor. 2's
 // election is off, as after it led and handed over in turn. Once 1 is
 // silent, 3 goes away; 1 holds it silent and appends with 2. 3 comes back

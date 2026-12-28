@@ -201,6 +201,8 @@ struct Shared {
     /// The w in force, in ns.
     w: AtomicU64,
     stop: AtomicBool,
+    /// [`Exchange::quiet`]: no report goes out any more.
+    quiet: AtomicBool,
     /// The TAI clock the contact thread reads: [`tai_now`].
     tai: fn() -> u64,
     /// The epochs of the endpoint the exchange runs on.
@@ -299,6 +301,7 @@ impl Exchange {
             departing: AtomicBool::new(false),
             w: AtomicU64::new(w),
             stop: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
             tai,
             epochs: endpoint.epochs().clone(),
             refused: Mutex::default(),
@@ -343,6 +346,13 @@ impl Exchange {
             stop_io: Some(stop_io),
             threads: vec![contact, io],
         })
+    }
+
+    /// Sends no report from now on, for an engine that decides no tick any
+    /// more while its process still ends: its reports would keep the others
+    /// from counting it silent, and say nothing of the ticks they hold.
+    pub fn quiet(&self) {
+        self.shared.quiet.store(true, Ordering::Relaxed);
     }
 
     /// Runs `f` on the contact core with the TAI time now, between two
@@ -515,7 +525,9 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         receive_reports(shared, &mut contact, inboxes, &mut frame[..], now);
         let epoch = shared.epochs.header();
         contact.exchange_period(now, epoch == crate::wire::NO_EPOCH, |to, report| {
-            if let Some(slot) = outboxes.iter().find(|s| s.peer() == to) {
+            if !shared.quiet.load(Ordering::Relaxed)
+                && let Some(slot) = outboxes.iter().find(|s| s.peer() == to)
+            {
                 slot.encode(report, epoch);
             }
         });
