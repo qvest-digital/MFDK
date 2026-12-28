@@ -451,6 +451,9 @@ pub struct Case {
     /// `process` faults at every voter on the first tick from this time on,
     /// in ms after the start, whatever command it applies.
     pub halts_ms: Option<u64>,
+    /// Only this voter faults at [`Case::halts_ms`], and stays halted until a
+    /// command applies: it does not leave for a resync.
+    pub halts_alone: Option<usize>,
     /// The entry of an explicit stamp holds a second command, which applies
     /// at this time, in ms after the start.
     pub second_ms: Option<u64>,
@@ -529,6 +532,7 @@ impl Case {
             margin_shows: false,
             faults: None,
             halts_ms: None,
+            halts_alone: None,
             second_ms: None,
             refuse_late: false,
             diverge: vec![],
@@ -746,6 +750,9 @@ struct Voter {
     commits: Vec<Entry>,
     committed: u64,
     next_tick: u64,
+    /// The ticks a halt passed over since the last one decided, and the start
+    /// of the first.
+    over: (u64, u64),
     /// The ticks before it are decided: an install takes the voter back to
     /// its donor's next tick, but a lane hands no tick over twice.
     decided: u64,
@@ -762,6 +769,8 @@ struct Voter {
     state: u64,
     /// The boundary the state installed last was reduced through.
     loaded_at: u64,
+    /// [`Commands::resets`] as its state was loaded last.
+    resets: u64,
     /// The fault of [`Case::halts_ms`] was raised here.
     faulted: bool,
     /// The state each tick was read with, until it is decided.
@@ -1019,6 +1028,15 @@ impl Sim<'_> {
         voter.commands.install(&snapshot, Some(last)).unwrap();
         voter.snapshot = Some((last.index, snapshot));
         voter.replayed = None;
+        // An engine with signal state takes a snapshot in a new process, as
+        // after a resync or a replacement: it has no tick read before, and
+        // decides none a second time. One sent to a running engine, which keeps
+        // its state and the ticks it read, is not modelled, nor for the install
+        // of a case.
+        let anew = self.case.class3.is_some_and(|c| c.core);
+        if anew {
+            voter.reads.clear();
+        }
         for (i, read) in reads {
             voter.reads.entry(i).or_insert(read);
         }
@@ -1026,8 +1044,11 @@ impl Sim<'_> {
         voter.loaded_at = voter.commands.product().0;
         voter.fed = fed;
         voter.hashed.clear();
-        voter.next_tick = next_tick;
-        voter.unit = next_tick;
+        voter.next_tick = match anew {
+            true => next_tick.max(voter.decided),
+            false => next_tick,
+        };
+        voter.unit = voter.next_tick;
         voter.diverged_at = None;
         voter.installing = self.t + len;
         voter.grain = None;
@@ -1134,7 +1155,7 @@ impl Sim<'_> {
         // A turn of the replica finds the state a reset built.
         let voter = &mut self.voters[v];
         if voter.join.is_none() && !voter.contact.built() && self.t.is_multiple_of(TURN) {
-            voter.contact.took_state();
+            voter.contact.took_state(0);
         }
         let Some(j) = self.voters[v].join.as_ref().filter(|j| self.t >= j.at) else {
             return;
@@ -1161,8 +1182,10 @@ impl Sim<'_> {
             }
             return;
         };
-        // The hand-off waits until the voter asks for a tick past the core's.
-        if self.t < from || self.voters[v].next_tick <= k0 {
+        // The hand-off waits until the voter asks for a tick past the core's,
+        // which it does for one it processes: none before the state installed.
+        let next = self.case.start(self.voters[v].next_tick);
+        if self.t < from || self.voters[v].next_tick <= k0 || next < self.voters[v].loaded_at {
             return;
         }
         let voter = &mut self.voters[v];
@@ -1178,7 +1201,7 @@ impl Sim<'_> {
                 .fold(core, |s, (_, &x)| mix(s, x));
             voter.states.clear();
             voter.join = None;
-            voter.contact.took_state();
+            voter.contact.took_state(next);
             self.out.handoffs += 1;
             self.out.handoff_ms = Some((self.t - ORIGIN) / MS);
             return;
@@ -1592,6 +1615,9 @@ impl Sim<'_> {
     fn recompute(&mut self, v: usize) {
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
+        if voter.contact.committing_donor(now) {
+            voter.commands.faulted_again();
+        }
         if self.case.no_recompute
             || !voter.commands.diverged()
             || voter.commands.fault().is_some()
@@ -1607,9 +1633,6 @@ impl Sim<'_> {
         }
         voter.contact.outdate(now);
         voter.commands.retake(copy);
-        let (through, product) = voter.commands.product();
-        voter.state = product.try_into().map_or(0, u64::from_le_bytes);
-        voter.loaded_at = through;
         self.out.recomputed += 1;
     }
 
@@ -1626,6 +1649,13 @@ impl Sim<'_> {
         self.recompute(v);
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
+        // As the runtime's reducer: it loads a state the timeline replaced,
+        // as where a Void takes back the commands a fault fell on.
+        if voter.commands.resets() != voter.resets {
+            let (through, product) = voter.commands.product();
+            voter.state = product.try_into().map_or(0, u64::from_le_bytes);
+            (voter.resets, voter.loaded_at) = (voter.commands.resets(), through);
+        }
         loop {
             let start = self.case.start(voter.next_read);
             if now < start - voter.contact.timing(start).guard() {
@@ -2327,20 +2357,39 @@ impl Sim<'_> {
                 return;
             };
             let faults = |ms| start >= ORIGIN + ms * MS;
-            if !voter.faulted && case.halts_ms.is_some_and(faults) {
+            let here = case.halts_alone.is_none_or(|alone| alone == v);
+            if !voter.faulted && here && case.halts_ms.is_some_and(faults) {
                 voter.faulted = true;
                 voter
                     .commands
                     .halt(mfdk_replica::decide::Stage::Process, start, None);
             }
             voter.contact.set_fault(voter.commands.fault());
-            // The runtime's lane hands over no tick the commands halt.
+            // The runtime's lane hands over no tick the commands halt, and
+            // tells that it withholds it.
             if case.halts_ms.is_some() && voter.commands.halts(start) {
                 voter.contact.set_halted();
+                let tick = Tick {
+                    output: 0,
+                    index: i,
+                    start,
+                    end,
+                    due,
+                };
+                withhold::halted(&mut voter.contact, &tick, case.compute);
+                if voter.over.0 == 0 {
+                    voter.over.1 = start;
+                }
+                voter.over.0 += 1;
                 voter.reads.remove(&i);
                 voter.next_tick += 1;
                 self.out.withheld += 1;
                 continue;
+            }
+            // As the runtime's decider: the state from before a processed
+            // tick goes.
+            if !voter.commands.halts(start) {
+                voter.commands.processed(start);
             }
             voter.contact.set_processed(Some(end), None);
             let state = match start < ORIGIN + case.hidden_ms * MS {
@@ -2424,6 +2473,12 @@ impl Sim<'_> {
                     .map(|(u, first)| withhold::Unit::at(u, Harness.time_of(case.rate, first))),
                 boundary,
             };
+            // As the runtime's decider does with the ticks it was not handed.
+            let (over, from) = std::mem::take(&mut voter.over);
+            if over > 0 {
+                let halts = |t| voter.commands.halts(t);
+                withhold::passed_over(&mut voter.contact, &computed, over, from, now, halts);
+            }
             // As the runtime's decider does where no output is hashed.
             if case.unhashed && !joining {
                 let contact = &mut voter.contact;
@@ -2647,6 +2702,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         commits: vec![],
         committed: 0,
         next_tick: 0,
+        over: (0, 0),
         decided: 0,
         commands: commands(),
         snapshot: None,
@@ -2658,6 +2714,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         diverged_at: None,
         installing: 0,
         loaded_at: 0,
+        resets: 0,
         faulted: false,
         unit: 0,
         grain: None,
@@ -2769,7 +2826,7 @@ pub fn run(case: &Case) -> Outcome {
             }
         }
         sim.stop();
-        if case.hands_over() {
+        if case.hands_over() || sim.voters[sim.leader].gone {
             sim.succeed();
         }
         if let Some(roll) = case.roll {

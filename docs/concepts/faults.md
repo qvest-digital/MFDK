@@ -562,9 +562,12 @@ it.
 
 ### An engine that faults alone
 
-The lane hands the decider no tick the reducer halted, so a halted
-engine does not wait for a tick to learn that the fault is its own. Each
-turn of its decider without a tick at hand checks:
+The lane hands the decider no tick the reducer halted to decide. It
+withholds such a tick itself and tells the decider, whose reports say so:
+an engine that is withdrawn has then [the
+evidence](commit-and-withhold.md#evidence) of the halted one and
+commits again. So a halted engine does not wait for a tick to learn that the
+fault is its own. Each turn of its decider without a tick at hand checks:
 
 | the fault | the engine diverges once |
 |---|---|
@@ -573,7 +576,13 @@ turn of its decider without a tick at hand checks:
 
 It then logs `replica.diverged` and resyncs as any [diverged
 engine](replication.md#an-engine-that-diverged) does: it exits 75 and
-joins again with the state of the set.
+joins again with the state of the set. An engine with memory that has yet to
+take the set's state has diverged before the fault, and leaves on the same
+conditions. The exit waits while another engine is down, joins or replays
+its log, and at 2 + W also while the witness is down. Until then the engine
+stays halted and unready, and a later command that applies ends the halt. An
+engine with memory then lacks the ticks of the halt, so its state is [in
+doubt](commit-and-withhold.md#bad-ticks-and-carried-state).
 
 The tick decides whether a fault is shared: engines that fault for one
 cause at different ticks each count as alone until the others fault too.
@@ -586,7 +595,8 @@ A panic does not restart an engine without end. A command that faults
 again on the fresh engine has its verdict in the log and gets no second
 one, and an engine that panics on no command before it committed a tick
 does not leave, unless it started with a fault record. Either stays
-halted, unready, until a later command applies. The time it may then sit
+halted, unready, until a later command applies, and can then leave once
+more to resync. The time it may sit
 in the set is not bounded. Two faults do repeat: one that comes back after
 some committed ticks, and a crash.
 Each round ends in an exit, and only the kubelet's restart back-off slows

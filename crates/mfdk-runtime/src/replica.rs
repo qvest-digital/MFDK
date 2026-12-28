@@ -1418,16 +1418,22 @@ impl Replica {
     /// contradicted it ([`mfdk_replica::join::recompute`]) and no donor
     /// commits: beside one the replica leaves for a resync. Nor while the
     /// timeline halts on a fault: a command that faulted here alone and
-    /// stands would fault again, its verdict given, and leave the replica
-    /// halted but not diverged, so it would never ask for a resync. The
+    /// stands would fault again. Once a later command let processing retry
+    /// that fault is over, and the replica computes again all the same.
+    /// Where the command then faults again, the replica diverges again as
+    /// soon as a donor commits ([`Commands::faulted_again`]). The
     /// contact core then rebuilds in place on what the log decided. A
     /// store that led to no sound timeline, by the last entry of its
     /// snapshot in `tried`, is tried again only with another snapshot.
     /// Only the reducer's thread calls it, between two steps.
     pub(crate) fn recompute(&self, tried: &mut Option<Option<u64>>) -> Result<(), Exit> {
         let snapshot = self.store.snapshot_index();
+        let donor = self.exchange.with(|c, now| c.committing_donor(now));
         let (diverged, faulted) = {
-            let commands = self.commands.get();
+            let mut commands = self.commands.get();
+            if donor {
+                commands.faulted_again();
+            }
             (commands.diverged(), commands.fault().is_some())
         };
         if !diverged || faulted || *tried == Some(snapshot) {
@@ -1849,7 +1855,8 @@ impl<M: Marker + Send + Sync> Form<M> {
             )
         };
         if self.built.load(Ordering::Acquire) {
-            self.exchange.with(|c, _| reset(c));
+            let start = restarted.map_or(0, |(_, _, start)| start);
+            self.exchange.with(|c, _| reset(c, start));
         }
         let caught_up = self.exchange.with(|c, now| {
             let caught_up = c.known_commit().is_some_and(|k| m.last_applied >= Some(k));
@@ -2350,6 +2357,8 @@ async fn within<F: std::future::Future>(
 pub struct ContactFence {
     /// Each tick, and whether the tick thread's [`Catch`] skipped it.
     asks: Producer<(Held, bool)>,
+    /// The ticks the reducer halted, for the decider to report withheld.
+    halted: Producer<Held>,
     answers: Consumer<(u64, Answer)>,
     /// An answer for a tick after the one asked about last, kept until
     /// the lane asks about that tick.
@@ -2419,6 +2428,8 @@ pub struct Decider {
     /// The samples of an audio tick.
     block: u64,
     asks: Consumer<(Held, bool)>,
+    /// The ticks the reducer halted, which the lane withholds itself.
+    halted: Consumer<Held>,
     answers: Producer<(u64, Answer)>,
     /// The units the fence hashed of ticks withheld in shadow.
     units: Consumer<UnitRecord>,
@@ -2489,6 +2500,7 @@ pub fn fence(
     shadow: Shadow,
 ) -> (ContactFence, Decider, Catch) {
     let (ask, asks) = ring(IN_FLIGHT);
+    let (halt, halted) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
     let (unit, units) = ring(IN_FLIGHT);
     let (fault, faults) = ring(4);
@@ -2501,6 +2513,7 @@ pub fn fence(
     let (rate, unrecorded) = (shadow.rate(), Arc::new(AtomicU64::new(0)));
     let fence = ContactFence {
         asks: ask,
+        halted: halt,
         answers,
         ahead: None,
         asked: None,
@@ -2527,6 +2540,7 @@ pub fn fence(
         senders: Vec::new(),
         block,
         asks,
+        halted,
         answers: answer,
         units,
         rate,
@@ -2595,6 +2609,11 @@ impl Fence for ContactFence {
             }
         }
         pushed
+    }
+
+    fn halted(&mut self, held: &Held) {
+        // Full, it leaves the tick unreported: a peer then waits it out.
+        let _ = self.halted.push(*held);
     }
 
     fn clock(&self) -> Option<Arc<ClockSteps>> {
@@ -2687,6 +2706,21 @@ impl Decider {
                 c.record_shadow_unit(first);
                 while let Some(u) = units.pop() {
                     c.record_shadow_unit(u);
+                }
+            });
+        }
+        while let Some(held) = self.halted.pop() {
+            let t = held.times;
+            self.exchange.with(|c, _| {
+                for output in 0..self.decided.len() {
+                    let tick = Tick {
+                        output: output as u16,
+                        index: held.tick,
+                        start: t.start,
+                        end: t.end,
+                        due: t.due,
+                    };
+                    withhold::halted(c, &tick, held.allowance);
                 }
             });
         }
@@ -2808,17 +2842,22 @@ impl Decider {
             // be ahead ends none of theirs, so this engine halted alone.
             let soon = now + 2 * c.timing(now).g;
             let behind = c.last_committed().is_some_and(|l| l.index > applied);
-            if open.is_some() || fault.is_none() || behind || c.diverged() {
+            // One not built has diverged before its fault, and leaves for it
+            // on the same terms.
+            let told = c.diverged() && c.built();
+            if open.is_some() || fault.is_none() || behind || told {
                 return false;
             }
             if diverged {
                 c.contradict();
+                c.set_halted_alone();
             } else if leaves
                 && halts.halts(soon)
                 && ends.is_none_or(|a| a > soon)
                 && c.faulted_alone(now)
             {
                 c.diverge();
+                c.set_halted_alone();
                 alone = true;
             }
             c.diverged()
@@ -2916,7 +2955,7 @@ impl Decider {
             if over > 0 {
                 for output in 0..decided.len() {
                     let c = computed(contact, &held, (halted, read), output);
-                    withhold::passed_over(contact, &c, over, self.stepped, now);
+                    withhold::passed_over(contact, &c, over, self.stepped, now, |t| halts.halts(t));
                 }
             }
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
@@ -3141,10 +3180,10 @@ fn admits(
 /// since every engine resets to the start values there, so the replica
 /// takes it as a joiner takes the set's state: built, no longer diverged
 /// for the ticks it decided without a state, and withdrawn in shadow
-/// until it resumes ([`Contact::took_state`]).
-fn reset(contact: &mut Contact) {
+/// until it resumes ([`Contact::took_state`]). `start` is the start tick's.
+fn reset(contact: &mut Contact, start: u64) {
     if !contact.built() {
-        contact.took_state();
+        contact.took_state(start);
     }
 }
 
@@ -3551,7 +3590,7 @@ mod tests {
         let mut c = Contact::new(1, mfdk_replica::report::Role::Engine, timing);
         c.set_built(false, false);
         c.diverge();
-        reset(&mut c);
+        reset(&mut c, 0);
         assert!(c.built());
         assert!(!c.diverged(), "the ticks decided without a state");
         assert_eq!(c.withdrawn(), Some(0));
@@ -3996,6 +4035,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: Some(4),
@@ -4041,6 +4081,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::new(OnceLock::from(thread::current())),
             asks: ring(1).0,
+            halted: ring(1).0,
             answers: ring(1).1,
             ahead: None,
             asked: None,
@@ -4086,6 +4127,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: None,
@@ -4158,6 +4200,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: None,
@@ -4391,6 +4434,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: None,

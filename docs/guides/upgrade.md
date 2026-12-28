@@ -537,6 +537,16 @@ the pods. The new set starts from the chart values, without the previous
 commands, the connections made through IS-05 or the values written
 through [IS-12](../concepts/nmos.md#is-12-device-model).
 
+**2 + W needs the witness of the new commit too.** The chart names the image
+`ghcr.io/qvest-digital/mfdk-witness` with `mfdk.chartContract` as its tag. Two
+commits of one version share that tag, so an old witness image can stay under
+it. Where the two have no wire version in common, the witness then exits with
+`no common wire version` and the engines stay unready. For a commit that is not
+a release, check that commit out again, build its domain runtime as in
+[step 2](#2-build-the-images-and-the-command-line) and then the witness, and
+put the image on every node under the chart's name before the install, as
+[Customize](customize.md#run-2--w) does.
+
 The function name `nmos` is reserved. Set `nmos.clusterSeed` whenever
 the Node API runs, even without a registry. See [Deploy](deploy.md).
 

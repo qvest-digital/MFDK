@@ -306,8 +306,17 @@ pub fn for_key_alone(contact: &Contact, c: &Computed, branch: Branch, now: u64) 
 /// withheld them itself and never hands them over, and a peer can have
 /// committed one from another state, on this voter's silence. They are judged
 /// here, before the voter decides `c`. Their bad reads the next tick handed
-/// over names ([`Contact::misread`]). A function without state commits on.
-pub fn passed_over(contact: &mut Contact, c: &Computed, over: u64, from: u64, now: u64) {
+/// over names ([`Contact::misread`]). One that starts where the reducer
+/// `halted` was never computed, so the state lacks it, whatever a peer did
+/// with it. A function without state commits on.
+pub fn passed_over(
+    contact: &mut Contact,
+    c: &Computed,
+    over: u64,
+    from: u64,
+    now: u64,
+    halted: impl Fn(u64) -> bool,
+) {
     if contact.stateless() {
         return;
     }
@@ -339,12 +348,27 @@ pub fn passed_over(contact: &mut Contact, c: &Computed, over: u64, from: u64, no
         let until = hold_cap(&contact.timing(t.start), t.due, c.k);
         let (digest, rank) = (contact.apart(), contact.rank(t.start));
         contact.withdraw(t.start);
+        if halted(t.start) {
+            contact.lacks(t.end);
+        }
         if contact.in_doubt(t.start, now) {
             contact.missed(t.end);
         }
         contact.set_status(&t, Kind::Withheld, digest, rank, Ids::new(), until);
     }
     contact.judge_withheld(now);
+}
+
+/// Reports `t`, of compute allowance `k`, withheld: the reducer halted it, so
+/// no decision follows and nothing commits it. An engine that is withdrawn
+/// commits only on what every other did with a tick, so it would wait for as
+/// long as this one is halted. Not computed, the tick is missing from this
+/// voter's state (`Contact::lacks`).
+pub fn halted(contact: &mut Contact, t: &Tick, k: u64) {
+    contact.lacks(t.end);
+    let until = hold_cap(&contact.timing(t.start), t.due, k);
+    let (digest, rank) = (contact.apart(), contact.rank(t.start));
+    contact.set_status(t, Kind::Withheld, digest, rank, Ids::new(), until);
 }
 
 /// Decides `c` at `now`, or `None` while it waits. A decided tick's status
@@ -479,6 +503,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
                 contact.bad_read(t, digest ^ apart, until);
             } else if digest != apart || other {
                 contact.missed(t.end);
+            } else if c.halted {
+                contact.lacks(t.end);
             }
             // Only a unit it computes in shadow can show it equal again.
             if contact.apart() != 0 && contact.committed_by_peer(t) {
@@ -1381,7 +1407,7 @@ mod tests {
             step(&mut cs[0], &missing, TICK.due),
             Some(Decision::Withheld)
         );
-        cs[0].took_state();
+        cs[0].took_state(0);
         assert!(!cs[0].diverged());
         let tick = |index: u64| Tick {
             index,
@@ -1453,7 +1479,7 @@ mod tests {
             step(&mut cs[0], &missing, TICK.due),
             Some(Decision::Withheld)
         );
-        cs[0].took_state();
+        cs[0].took_state(0);
         let tick = |index: u64| Tick {
             index,
             start: index * 20 * MS,
@@ -1790,6 +1816,205 @@ mod tests {
         }
     }
 
+    // Engine 2 is halted and computes no tick. Engine 1 was late with one and
+    // withdrew, so it commits only on what every other engine did with a
+    // tick. Told that 2 withheld each, it comes back beside engine 3, which
+    // commits, with a state and without. Beside a witness nobody else
+    // commits: it writes every tick from then on. Untold, it is out for as
+    // long as 2 is halted.
+    #[test]
+    fn an_engine_late_once_comes_back_beside_a_halted_one() {
+        const LATE: u64 = 3;
+        for (third, stateless, tells) in [
+            (Role::Engine, true, true),
+            (Role::Engine, false, true),
+            (Role::Witness, true, true),
+            (Role::Witness, false, true),
+            (Role::Engine, false, false),
+            (Role::Witness, false, false),
+        ] {
+            let mut cs = mesh_of([Role::Engine, Role::Engine, third]);
+            cs.iter_mut().for_each(|c| c.set_stateless(stateless));
+            let mut next = [0u64; 3];
+            let mut written = 0;
+            for now in (0..600 * MS).step_by(PERIOD as usize) {
+                for v in 0..3 {
+                    let c = at_tick(next[v]);
+                    if v == 2 && third == Role::Witness || now < c.tick.due {
+                        continue;
+                    }
+                    if v == 1 {
+                        cs[1].set_halted();
+                        if tells {
+                            halted(&mut cs[1], &c.tick, c.k);
+                        }
+                        next[1] += 1;
+                        continue;
+                    }
+                    if v == 0 && next[0] == LATE && now < c.tick.due + T.d {
+                        continue;
+                    }
+                    cs[v].set_processed(Some(c.tick.end), None);
+                    let unit = Unit::at(c.tick.index, c.tick.start);
+                    let c = Computed {
+                        unit: Some(unit),
+                        ..c
+                    };
+                    let Some(decision) = step(&mut cs[v], &c, now) else {
+                        continue;
+                    };
+                    if decision != Decision::Withheld {
+                        written += u64::from(v == 0 && next[0] > LATE);
+                        cs[v].record_unit(crate::report::UnitRecord {
+                            output: 0,
+                            unit: c.tick.index,
+                            hash: 5,
+                            fingerprint: 1,
+                            whole: true,
+                        });
+                    }
+                    next[v] += 1;
+                }
+                round(&mut cs, now, &[]);
+            }
+            let case = format!("{third:?} {stateless} {tells}");
+            let after = next[0] - LATE - 1;
+            assert!(after > 20, "{case}");
+            assert_eq!(written, if tells { after } else { 0 }, "{case}");
+            let back = tells && third == Role::Engine;
+            assert_eq!(cs[0].withdrawn().is_none(), back, "{case}");
+        }
+    }
+
+    // Engine 2 took its state at tick 1 and hashes no output. It learns only
+    // then that tick 0 was halted: the state lacks nothing, and it leaves
+    // shadow. A tick halted after the hand-off is missing from the state, which
+    // no hash can show equal: it diverges.
+    #[test]
+    fn a_tick_halted_before_the_state_was_taken_puts_it_in_no_doubt() {
+        for (at, way) in [0, 1].into_iter().flat_map(|t| [(t, 0), (t, 1), (t, 2)]) {
+            let case = format!("tick {at}, way {way}");
+            let mut cs = mesh();
+            for c in &mut cs {
+                c.set_stateless(false);
+                c.set_built(true, false);
+            }
+            cs[1].set_built(false, true);
+            cs[1].took_state(at_tick(1).tick.start);
+            let mut left = false;
+            for i in 0..12 {
+                let c = at_tick(i);
+                let now = c.tick.due + 20 * MS;
+                for now in (c.tick.due..now).step_by(PERIOD as usize) {
+                    for v in [0, 2] {
+                        cs[v].set_processed(Some(c.tick.end), None);
+                        let until = now + 100 * MS;
+                        cs[v].set_status(&c.tick, Kind::Committed, 0, 1, Ids::new(), until);
+                    }
+                    round(&mut cs, now, &[]);
+                }
+                if i == at {
+                    let handed = Computed { halted: true, ..c };
+                    match way {
+                        0 => halted(&mut cs[1], &c.tick, 0),
+                        1 => {
+                            let next = at_tick(i + 1);
+                            passed_over(&mut cs[1], &next, 1, c.tick.start, now, |_| true);
+                        }
+                        _ => assert!(step(&mut cs[1], &handed, now).is_some(), "{case}"),
+                    }
+                }
+                if i == 0 {
+                    cs[1].set_joined(c.tick.end);
+                }
+                if i == 0 || i == at {
+                    continue;
+                }
+                cs[1].set_processed(Some(c.tick.end), None);
+                step(&mut cs[1], &c, now);
+                let unit = Some(Unit::at(i, c.tick.start));
+                left |= cs[1].leave_shadow_unverified(now, std::iter::once((0, unit)));
+            }
+            assert_eq!(left, at == 0, "{case}");
+            assert_eq!(cs[1].diverged(), at == 1, "{case}");
+        }
+    }
+
+    // Engine 2 alone computes nothing at tick 9, which the others commit: its
+    // state lacks the tick, so from there on its content is not theirs. It
+    // commits none of it, whether its lane told of the tick, did not, or
+    // handed it over, and it diverges on the first unit it compares. Without
+    // a state it lacks nothing and commits again.
+    #[test]
+    fn an_engine_commits_nothing_on_a_state_that_lacks_a_halted_tick() {
+        const HALTED: u64 = 9;
+        let ways = ["told", "untold", "handed over"];
+        for (way, stateless) in ways.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+            let case = format!("{way}, stateless {stateless}");
+            let mut cs = mesh();
+            for c in &mut cs {
+                c.set_stateless(stateless);
+                c.set_built(true, false);
+            }
+            let (mut next, mut over, mut written) = ([0u64; 3], 0, 0);
+            for now in (0..600 * MS).step_by(PERIOD as usize) {
+                for v in 0..3 {
+                    let c = at_tick(next[v]);
+                    if now < c.tick.due {
+                        continue;
+                    }
+                    let halts = v == 1 && next[v] == HALTED;
+                    if halts && way != "handed over" {
+                        cs[v].set_halted();
+                        if way == "told" {
+                            halted(&mut cs[v], &c.tick, c.k);
+                        }
+                        (over, next[v]) = (1, next[v] + 1);
+                        continue;
+                    }
+                    cs[v].set_processed(Some(c.tick.end), None);
+                    let c = Computed {
+                        unit: Some(Unit::at(c.tick.index, c.tick.start)),
+                        halted: halts,
+                        ..c
+                    };
+                    if v == 1 && over > 0 {
+                        let from = at_tick(HALTED).tick.start;
+                        // Told, the report alone has to do.
+                        let halts = |t| way == "untold" && t == from;
+                        passed_over(&mut cs[v], &c, over, from, now, halts);
+                        over = 0;
+                    }
+                    let lacks = v == 1 && next[v] > HALTED && !stateless;
+                    let Some(decision) = step(&mut cs[v], &c, now) else {
+                        continue;
+                    };
+                    if v == 1 && next[v] >= HALTED && decision != Decision::Withheld {
+                        written += 1;
+                    }
+                    // As the runtime hashes a unit: on air, or withheld in shadow.
+                    let unit = crate::report::UnitRecord {
+                        output: 0,
+                        unit: c.tick.index,
+                        hash: 5 + u64::from(lacks),
+                        fingerprint: 1,
+                        whole: true,
+                    };
+                    if decision != Decision::Withheld {
+                        cs[v].record_unit(unit);
+                    } else if cs[v].shadow() && !halts {
+                        cs[v].record_shadow_unit(unit);
+                    }
+                    next[v] += 1;
+                }
+                round(&mut cs, now, &[]);
+            }
+            assert_eq!(written > 0, stateless, "{case}: {written} written");
+            assert_eq!(cs[1].diverged(), !stateless, "{case}");
+            assert!(cs[0].withdrawn().is_none(), "{case}");
+        }
+    }
+
     // Engine 1 read a tick its runtime withheld without a command that is
     // unresolved: its state may lack what the others' holds.
     #[test]
@@ -1800,7 +2025,7 @@ mod tests {
             cs[0].set_stateless(false);
             let id = LogId::new(CommittedLeaderId::new(1, 1), 5);
             cs[0].committed(id, at, None, at);
-            passed_over(&mut cs[0], &at_tick(3), 1, 40 * MS, 0);
+            passed_over(&mut cs[0], &at_tick(3), 1, 40 * MS, 0, |_| false);
             assert_eq!(cs[0].apart() != 0, doubted, "{at}");
         }
     }
@@ -1858,7 +2083,7 @@ mod tests {
             (None, 101 * MS, true),
         ] {
             let mut c = told_by_all(&[at_tick(2).tick], |_| told, now);
-            passed_over(&mut c, &at_tick(3), 1, 40 * MS, now);
+            passed_over(&mut c, &at_tick(3), 1, 40 * MS, now, |_| false);
             assert_eq!(c.apart() != 0, doubted, "{told:?} {now}");
         }
     }
@@ -1881,7 +2106,7 @@ mod tests {
             let mut e = told_by_all(&ticks, told, now);
             e.follow(Change::Committed(&naming(&[2], 0, at, 7)), 0);
             // At a fractional rate the start counted back can be off.
-            passed_over(&mut e, &c, 90, from, now);
+            passed_over(&mut e, &c, 90, from, now, |_| false);
             assert_eq!(e.withdrawn(), Some(from));
             assert_eq!(e.apart(), 0, "told of every tick");
             let through = matches!(step(&mut e, &c, now), Some(Decision::Through(_)));
@@ -1902,7 +2127,7 @@ mod tests {
                 false => Some(withheld),
             };
             let mut e = told_by_all(&ticks, told, c.tick.due);
-            passed_over(&mut e, &c, 80, MS, c.tick.due);
+            passed_over(&mut e, &c, 80, MS, c.tick.due, |_| false);
             assert_eq!(e.apart() != 0, other.is_some(), "{other:?}");
         }
         let c = at_ms(61);
@@ -1910,7 +2135,7 @@ mod tests {
             let late = c.tick.due + 30 * MS;
             let told = |i| (i <= last).then_some(withheld);
             let mut e = told_by_all(&ticks[..60], told, late);
-            passed_over(&mut e, &c, 60, MS, late);
+            passed_over(&mut e, &c, 60, MS, late, |_| false);
             assert_eq!(e.apart() != 0, last < 60, "{last}");
         }
     }
@@ -1939,14 +2164,14 @@ mod tests {
             for t in (34 * MS..=now).step_by(PERIOD as usize) {
                 round(&mut cs, t, &[(2, 1), (2, 3)]);
             }
-            passed_over(&mut cs[0], &c, upto, MS, now);
+            passed_over(&mut cs[0], &c, upto, MS, now, |_| false);
             assert_ne!(cs[0].apart(), 0, "{upto}");
         }
         let ticks: std::vec::Vec<_> = (1..=91).map(|i| at_ms(i).tick).collect();
         for (over, doubted) in [(90, false), (91, true)] {
             let c = at_ms(over + 1);
             let mut e = told_by_all(&ticks, |_| Some((Kind::Withheld, 0)), c.tick.due);
-            passed_over(&mut e, &c, over, MS - 7, c.tick.due);
+            passed_over(&mut e, &c, over, MS - 7, c.tick.due, |_| false);
             assert_eq!(e.apart() != 0, doubted, "{over}");
             assert_eq!(e.withdrawn(), Some(MS - 7), "{over}");
         }
@@ -1964,7 +2189,7 @@ mod tests {
                 c.misread(1);
             }
             let apart = c.apart();
-            passed_over(&mut c, &at_tick(5), 2, 60 * MS, now);
+            passed_over(&mut c, &at_tick(5), 2, 60 * MS, now, |_| false);
             let mut runs = std::vec::Vec::new();
             c.period(now, |_, r| runs = r.status.to_vec());
             let [run] = &runs[..] else {
@@ -2019,7 +2244,7 @@ mod tests {
                 }
             }
             if over {
-                passed_over(&mut cs[0], &c, 1, 40 * MS, 0);
+                passed_over(&mut cs[0], &c, 1, 40 * MS, 0, |_| false);
             }
             for now in (TICK.due..=c.tick.due).step_by(PERIOD as usize) {
                 round(&mut cs, now, &[]);
@@ -2039,9 +2264,9 @@ mod tests {
             let order = naming(&[1], 0, 40 * MS, 7);
             if known_before {
                 cs[0].follow(Change::Committed(&order), 0);
-                cs[0].took_state();
+                cs[0].took_state(0);
             } else {
-                cs[0].took_state();
+                cs[0].took_state(0);
                 cs[0].follow(Change::Committed(&order), 0);
             }
             for now in (TICK.due..=70 * MS).step_by(PERIOD as usize) {
@@ -2187,7 +2412,7 @@ mod tests {
             for c in &mut cs {
                 c.set_built(true, false);
             }
-            cs[0].took_state();
+            cs[0].took_state(0);
             cs[0].set_joined(joined);
             for c in &mut cs {
                 c.follow(Change::Committed(&naming(&[3, 1], 1, 100 * MS, 8)), 0);
@@ -3679,7 +3904,7 @@ mod tests {
         };
         assert!(misread_after(&|_| (), &misread));
         assert!(!misread_after(&|c| c.resume(), &misread));
-        assert!(!misread_after(&|c| c.took_state(), &misread));
+        assert!(!misread_after(&|c| c.took_state(0), &misread));
         assert!(misread_after(&rebuilt, &misread));
         assert!(misread_after(&rebuilt, &failed), "judged before");
     }

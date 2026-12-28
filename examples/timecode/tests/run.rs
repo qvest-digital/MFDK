@@ -562,9 +562,10 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
         // The process ends; the flow stays, held by the writer here.
         assert_eq!(libc::kill(old.id() as i32, libc::SIGTERM), 0);
         assert_eq!(wait(&mut old, Duration::from_secs(5)), Some(0));
-        // The lane opens the existing definition after choosing its proposed
-        // tick and before reading the head. A write lease blocks that open
-        // until the raw writer has committed. Poll the lease without SIGIO.
+        // The lane opens the existing definition before it chooses its first
+        // tick and reads the head. A write lease blocks that open until the
+        // raw writer has committed, so far ahead that no set-up gets past it.
+        // Poll the lease without SIGIO.
         let definition = fs::File::options()
             .write(true)
             .open(domain.flow_path(&flow).join("flow_def.json"))
@@ -594,7 +595,7 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
             thread::sleep(Duration::from_millis(1));
         }
         let now = mxl.now();
-        let ahead = mxl.index_at(rate, now + 500_000_000);
+        let ahead = mxl.index_at(rate, now + 2_000_000_000);
         for i in mxl.index_at(rate, now) + 1..=ahead {
             let status = libmxl.mxlFlowWriterOpenGrain(held.writer, i, &mut info, &mut payload);
             assert_eq!(status, MXL_STATUS_OK);
@@ -652,6 +653,51 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_lockstep_set_of_three_runs() {
     Set::new("n3", 3, false).run();
+}
+
+/// Makes `instances` take 500 ms for the memory lock, which runs once the
+/// lane is built: a library `name` that the dynamic linker puts before
+/// libc's `mlockall`. Built in cargo's directory, as an instance's can be
+/// mounted `noexec`.
+fn lock_slowly(name: &str, instances: &mut [Booking]) {
+    let source = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.c"));
+    let library = source.with_extension("so");
+    let slow = "#include <sys/syscall.h>\n#include <unistd.h>\n\
+                int mlockall(int flags) { usleep(500000); return syscall(SYS_mlockall, flags); }\n";
+    fs::write(&source, slow).unwrap();
+    let mut cc = Command::new("cc");
+    cc.args(["-D_GNU_SOURCE", "-shared", "-fPIC", "-o"]);
+    assert!(cc.args([&library, &source]).status().unwrap().success());
+    for b in instances {
+        b.set("LD_PRELOAD", library.to_str().unwrap());
+    }
+}
+
+// A set-up that takes many ticks between the lane's build and its loop
+// makes an engine start later. It does not end it past its catch-up
+// budget: started again, it would only be as slow again.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_set_whose_set_up_takes_many_ticks_runs() {
+    let mut set = Set::new("slow-n3", 3, false);
+    lock_slowly("slow-n3", &mut set.engines);
+    set.run();
+}
+
+// Nor does a singleton skip the ticks of that time: it starts after them.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_whose_set_up_takes_many_ticks_starts_after_them() {
+    let mut b = Booking::new("slow");
+    lock_slowly("slow", std::slice::from_mut(&mut b));
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let said = lines(&mut child);
+    let mut all = wait_for(&said, "mfdk: ready");
+    // SAFETY: kill reads its two integer arguments.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(wait(&mut child, Duration::from_secs(10)), Some(0));
+    all.extend(said.iter());
+    assert!(!all.contains("not computed"), "{all}");
 }
 
 // Two engines and a witness form a set the same way.

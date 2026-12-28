@@ -3,10 +3,12 @@
 //! A mount may bring a flow to this node only once a process here looks it
 //! up by name, and may hold that lookup for seconds until the flow is
 //! there. A directory listing asks for nothing, so a reader that only lists
-//! waits forever for such a flow.
+//! waits forever for such a flow. A mount may also list a flow it brings no
+//! data for until a process here opens its ring, so a lookup that finds the
+//! flow opens that too.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
@@ -15,9 +17,10 @@ use std::time::{Duration, Instant};
 /// How long after one lookup of a flow started the next may start.
 pub const AGAIN: Duration = Duration::from_secs(5);
 
-/// The lookups of the flows a listing does not name, each on a thread of
-/// its own: at most one per flow at a time, and one per [`AGAIN`]. Whoever
-/// asks never waits for one, and finds the flow in a later listing.
+/// The lookups of flows a listing does not name, or whose head stands
+/// still, each on a thread of its own: at most one per flow at a time, and
+/// one per [`AGAIN`]. Whoever asks never waits for one, and finds the flow in
+/// a later listing or its head moving.
 pub struct Asker {
     lookup: Arc<dyn Fn(&Path) + Send + Sync>,
     asked: BTreeMap<PathBuf, (Instant, JoinHandle<()>)>,
@@ -25,7 +28,16 @@ pub struct Asker {
 
 impl Default for Asker {
     fn default() -> Self {
-        Asker::new(|file| drop(fs::metadata(file)))
+        Asker::new(open_ring)
+    }
+}
+
+/// Looks up the definition `file` of a flow and, where it is there, opens
+/// the flow's ring as a reader does: the channels, or the first grain.
+fn open_ring(file: &Path) {
+    if let (Ok(_), Some(flow)) = (fs::metadata(file), file.parent()) {
+        let _ =
+            File::open(flow.join("channels")).or_else(|_| File::open(flow.join("grains/data.0")));
     }
 }
 
@@ -65,6 +77,41 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    // A pipe in place of the ring opens for writing without waiting only
+    // while a reader has it open, or waits to: a lookup that does not open
+    // the ring leaves the test waiting until its deadline.
+    #[test]
+    fn a_lookup_opens_the_ring_of_a_flow_that_is_there() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        for (i, ring) in ["channels", "grains/data.0"].into_iter().enumerate() {
+            let name = format!("mfdk-ask-{}-{i}", std::process::id());
+            let flow = std::env::temp_dir().join(name);
+            fs::create_dir_all(flow.join("grains")).unwrap();
+            fs::write(flow.join("flow_def.json"), "{}").unwrap();
+            let pipe = flow.join(ring);
+            let path = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `path` is a string that ends in NUL.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let mut asker = Asker::default();
+            asker.ask(flow.clone());
+            let mut write = fs::OpenOptions::new();
+            write.write(true).custom_flags(libc::O_NONBLOCK);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let opened = loop {
+                if write.open(&pipe).is_ok() {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            fs::remove_dir_all(&flow).unwrap();
+            assert!(opened, "{ring} was not opened");
+        }
+    }
 
     // A lookup a mount holds neither holds the caller nor another flow's,
     // and no second one of the same flow starts beside it.

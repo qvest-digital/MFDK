@@ -299,6 +299,49 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
     engines.end();
 }
 
+// The sources say that they write long before their samples' time, so the
+// start asks for no margin. An audio input takes 12 ms at least, so each one
+// opened raises the margin as far as the raise allowance of 1 ms lets it. That
+// is before the first tick is chosen, and the choice leaves it so. The flow's
+// definition counts the allowance in from the start, and the Node API gives
+// the margin in force: the two agree only where the raise is kept.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_keeps_the_margin_its_inputs_raised_at_the_start() {
+    let mut b = Booking::new("margin");
+    configure(&mut b, r#"{"enabled":false,"witness":false}"#);
+    let nmos = process::free();
+    b.set("MFDK_NMOS_LISTEN", &nmos);
+    b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+    b.set("MFDK_AUTH_MODE", "off");
+    let early = MEMBERS.map(|(_, id, value)| (id, value, Some(-50_000_000), false));
+    let _sources = Sources::of(&b.dir.join("mxl"), early);
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let rest = lines(&mut child);
+    wait_for(&rest, "mfdk: ready");
+    let mut engines = Engines(vec![(child, rest)]);
+    let lateness = |flow: &serde_json::Value| -> i64 {
+        let tag = &flow["tags"]["urn:x-mfdk:write-lateness-ns"][0];
+        tag.as_str().unwrap().parse().unwrap()
+    };
+    let def = b.dir.join(format!("mxl/{FLOW}.mxl-flow/flow_def.json"));
+    let def = std::fs::read_to_string(def).unwrap();
+    let published = lateness(&serde_json::from_str(&def).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let path = "/x-nmos/node/v1.3/flows/";
+        let (_, flows) = process::request("GET", &nmos, path, "").unwrap();
+        let flows: serde_json::Value = serde_json::from_str(&flows).unwrap();
+        let short = published - lateness(&flows[0]);
+        if short == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{short} ns short of the raise");
+        thread::sleep(Duration::from_millis(50));
+    }
+    engines.end();
+}
+
 /// The flows sources started late write, in the order of the members'
 /// names: a singleton's, a replicated generator's, which is merged in
 /// order, and one that names no lateness.

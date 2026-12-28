@@ -44,8 +44,11 @@ covers them, the newest the pending queue takes on the hard-rt host and
 every one the clock thread withholds on the pull host.
 
 A lane starts at the first tick due at least the build lead, 50 ms, from
-now and starting no earlier than the build point, if any. That is
-P of [Geometry from an input](runtime.md#geometry-from-an-input). A replica checks
+now and starting no earlier than the build point, if any. The process
+chooses it once the lane is built, its memory locked and its inputs
+open, so a slow set-up delays the start and uses up no catch-up budget.
+The build point is P of
+[Geometry from an input](runtime.md#geometry-from-an-input). A replica checks
 each candidate at the margin its contact core applies at the tick's
 start. A raise learned too late cannot move the first tick back.
 
@@ -301,9 +304,13 @@ arrival observer find flows in a directory listing, which never waits and
 asks for nothing. While the listing lacks an input's flow, the observer
 has it looked up by name on a `flow-lookup` thread, one per flow at a
 time and one every 5 s, also after a flow the input read is gone. The
-opener does the same for a flow an input is to switch to. No other thread
-waits for a lookup, except at the start, where the main thread opens each
-input by name before the lane runs.
+opener does the same for a flow an input is to switch to. A mount can also
+stop bringing the data of a flow and leave its files, until a process
+opens the flow's ring again. So the lookup opens the ring of a flow it
+finds, and the opener asks for one also when an input's head stands still
+over the data file the input reads. The input keeps its reader and reads
+on once the head moves. No other thread waits for a lookup, except at the
+start, where the main thread opens each input by name before the lane runs.
 
 The pull host's step claims every output's token for a tick before it
 runs it and releases them at its commit. The clock thread claims the

@@ -537,6 +537,95 @@ fn update(case: &mut Case) {
     case.replace_ms = Some(100);
 }
 
+/// One voter halts amid the faults, until a command applies.
+fn one_halts(case: &mut Case) {
+    let mut r = Rng::new(case.seed ^ 0x4a17);
+    case.halts_ms = Some(r.range(200, 900));
+    case.halts_alone = Some(r.range(0, 2) as usize);
+}
+
+/// The halted voter carries a state, so it lacks the ticks of its halt.
+fn one_halts_with_state(case: &mut Case) {
+    signal_state(case);
+    one_halts(case);
+}
+
+/// Every voter halts amid the faults, each until a command applies or the
+/// leader voids those its fault falls on.
+fn all_halt(case: &mut Case) {
+    one_halts(case);
+    case.halts_alone = None;
+}
+
+#[test]
+fn random_faults_beside_a_halted_voter_never_split_a_tick() {
+    randoms(0..60, one_halts);
+    randoms(0..60, one_halts_with_state);
+}
+
+#[test]
+fn random_faults_where_every_voter_halts_never_split_a_tick() {
+    randoms(0..60, all_halt);
+}
+
+/// The fault falls on a command the leader then voids: the halted voter goes
+/// on from the state before it.
+#[test]
+fn a_voter_halted_on_a_voided_command_splits_no_tick() {
+    for seed in [
+        1_245, 1_257, 1_626, 1_638, 2_143, 2_656, 2_700, 3_116, 3_304, 3_752, 910_090, 910_233,
+        910_396, 910_606, 911_276, 911_362, 911_589, 911_728, 911_746, 912_084, 912_636, 912_702,
+        912_945,
+    ] {
+        let mut case = random(seed);
+        one_halts(&mut case);
+        safe(&case);
+    }
+}
+
+/// The voter the update replaces won the election just before it left. The
+/// others elect another, whose verdict ends the halt of the one that stayed.
+#[test]
+fn a_voter_halted_after_the_leader_was_replaced_comes_back() {
+    let mut case = random(932_006);
+    update(&mut case);
+    one_halts(&mut case);
+    let o = safe(&case);
+    assert!(o.departed_ms[1].is_some() && o.leader != 1, "{o:?}");
+    assert!(o.gap_ms <= LONGEST, "{o:?}");
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_beside_a_halted_voter_never_split_a_tick() {
+    randoms(910_000..913_000, one_halts);
+    randoms(940_000..943_000, one_halts);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_where_every_voter_halts_never_split_a_tick() {
+    randoms(1_000..4_000, all_halt);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_beside_a_halted_voter_with_snapshots_never_split_a_tick() {
+    randoms(920_000..923_000, |case| {
+        snapshots(case);
+        one_halts(case);
+    });
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_beside_a_halted_voter_during_an_update_never_split_a_tick() {
+    randoms(930_000..933_000, |case| {
+        update(case);
+        one_halts(case);
+    });
+}
+
 #[test]
 fn random_faults_never_split_a_tick() {
     randoms(0..60, |_| ());
@@ -552,6 +641,30 @@ fn random_faults_beside_signal_state_never_split_a_tick() {
     randoms(0..60, signal_state);
 }
 
+// 1 holds a command back past another. It stands, so 1 diverges and joins
+// again with 0's state. Its clock is apart from 0's, so the ticks it read or
+// decided before end elsewhere than 0's, and none of them may enter the state
+// it takes. No output is hashed, so nothing would compare that state. The
+// random faults above run hashed alone: without a hash a read missed or a
+// memory reset during a join can split a tick, as docs/concepts/limits.md says.
+#[test]
+fn an_unhashed_engine_that_joins_again_splits_no_tick() {
+    for rate in RATES {
+        for ahead in [-5, 0, 5] {
+            for seed in 0..4 {
+                let mut case = quiet(seed, rate);
+                signal_state(&mut case);
+                (case.outage, case.unhashed) = (None, true);
+                case.offsets = vec![0, ahead * MS as i64, 0];
+                case.stamps = vec![(480, 545), (500, 540)];
+                case.stalls = vec![stall(1, Part::Commit, 498, 60)];
+                let o = safe(&case);
+                assert!(o.diverged > 0 && o.handoffs > 0, "{case:?}: {o:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn random_faults_during_an_update_never_split_a_tick() {
     randoms(0..60, update);
@@ -560,7 +673,14 @@ fn random_faults_during_an_update_never_split_a_tick() {
 #[test]
 #[ignore = "takes minutes"]
 fn many_random_faults_never_split_a_tick() {
-    for also in [|_: &mut Case| (), snapshots, signal_state, update] {
+    for also in [
+        |_: &mut Case| (),
+        snapshots,
+        signal_state,
+        update,
+        one_halts,
+        one_halts_with_state,
+    ] {
         randoms(1_000..4_000, also);
     }
 }

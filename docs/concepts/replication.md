@@ -401,8 +401,12 @@ on a pod that rejoins more than twice in 30 min.
 
 ### An engine that diverged
 
-A built engine that diverged takes the set's state again as a fresh
-incarnation. While an engine peer of its config hash commits, of any
+An engine that diverged takes the set's state again as a fresh
+incarnation, once it is built. One not built yet takes a donor's state at a
+tick it processes, and leaves only where it
+[halted on a fault of its own](faults.md#an-engine-that-faults-alone), since
+it then processes none.
+While an engine peer of its config hash commits, of any
 compatibility key, and has no `Departure` in the log, it asks for a
 resync `Departure`. The leader commits one through the departure gate
 ([departures](departures.md)) while the voters it hears other than that
@@ -455,7 +459,12 @@ applied, where each decision comes before the commands are taken. No
 command is lost, and engines that do so at once arrive at the same state,
 since they hold the same log. An engine halted on a fault does not: a
 command that faulted on it alone and stands would fault there again, so it
-waits for a peer's state.
+waits for a peer's state. A later command that applies ends the halt, and the
+engine then computes again like the others. Where the first command faults
+there again, the engine diverges again as soon as a peer commits, and
+resyncs from it. The fresh engine halts once more if the log it gets still
+holds the command, see
+[An engine that faults alone](faults.md#an-engine-that-faults-alone).
 
 ```
 a decision contradicts the timeline   diverged, withholds every tick
@@ -482,7 +491,9 @@ command back, until the log used up its share of the store bound. An
 engine that applied the command in time does not know that a decision will
 drop it, and can still take such a snapshot. It then stays diverged
 (`replica.recomputed` with `recomputed` false) until it takes a peer's
-state. Only a set whose engines are all in that case stays dark. Each logs
+state. A set whose engines are all in that case stays dark. So does one where
+one engine is halted on a command that stands and all others are in that
+case, until a later command applies and ends the halt. Each logs
 `replica.diverged` with a null `unit`, and `MfdkReplicaDiverged` fires.
 Then only deleting every pod of the set is left, which starts it on the
 default state.

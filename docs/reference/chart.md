@@ -648,12 +648,23 @@ write its Leases, with its chart values `mxlfs.enabled: true` and
 `agent.csi.enabled: true`, both off by default, on nodes that have the
 mxlfs kernel module, and the function's `mxl.csi.enabled: true`. Without
 them the engines turn ready and no merged flow appears. On a node without
-the module mxl-k8s records the event `MxlfsUnavailable`.
+the module mxl-k8s records the event `MxlfsUnavailable`. The merge was run
+with mxl-k8s 1.1.0-rc.76 and mxlfs 0.1.0-rc.2, for video and audio outputs.
+
+Set the function's `mxl.memoryFsTypes: [1836608614]` too, the type of
+mxlfs. Without it the RT set-up step
+[`domain`](../concepts/rt-setup.md#steps) is degraded, which `rt.strict`
+refuses with exit 78.
+
+A node has the merged flow only once a process there opens it by its id.
+Listing the domain's directory does not ask for it, and while no node
+does, the set's `OutputReady` condition is `True` with the message
+`no node wants the output`.
 
 An L3 output other than audio takes `FirstArrival`, every other output
 `Ordered` with a `skewBudget` of 40 ms. The merge waits up to half of
 it, 20 ms, for the member it prefers, then takes another one for good. A
-function reading the output counts these 20 ms in its
+function reading an `Ordered` output counts these 20 ms in its
 [margin floor](../concepts/verification.md#margin-floor). Whether readers keep
 the merged output open as an engine is replaced depends on
 [their node](../concepts/limits.md#which-updates-keep-the-output).

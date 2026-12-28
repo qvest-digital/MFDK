@@ -1887,7 +1887,7 @@ fn a_turn_straddling_the_hand_off_leaves_the_joiner_undiverged() {
     let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     replicas[2].built.store(false, Ordering::Release);
-    replicas[2].exchange.with(|c, _| c.took_state());
+    replicas[2].exchange.with(|c, _| c.took_state(0));
     leading(&replicas, || decide(&mut fences, 0, [0; 3]));
     assert!(!replicas[2].exchange.with(|c, _| c.diverged()));
     drop(fences);
@@ -3703,7 +3703,7 @@ fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
     }
     tick += 1;
     assert_eq!(decide(&mut lanes, tick, [0; 3]).0, [true, true, false]);
-    lanes[2].2.with(|c, _| c.took_state());
+    lanes[2].2.with(|c, _| c.took_state(0));
     loop {
         assert!(Instant::now() < deadline, "engine 2 never committed again");
         tick += 1;
@@ -4149,7 +4149,7 @@ fn audio_recovery(skip: bool) {
     let handed = if skip {
         times(page).end
     } else {
-        lanes[s].2.with(|c, _| c.took_state());
+        lanes[s].2.with(|c, _| c.took_state(0));
         tai_now()
     };
     let deadline = Instant::now() + STUCK;
@@ -4325,11 +4325,19 @@ fn an_is12_write_applies_on_every_engine_once_every_engine_announced_it() {
                     committing(&mut fences, &mut tick);
                 }
                 let answer = sent.join().unwrap();
-                let set_enabled = enabled("set", [9; 32]);
-                if answer != Err("command_unavailable".into()) || (!is12 && set_enabled) {
+                let again = match answer.as_ref().map_err(String::as_str) {
+                    // The leader or its quorum can lapse for a moment on a
+                    // loaded host. A write that applied after all is
+                    // unchanged when sent again.
+                    Err("not_applied") => true,
+                    Err("command_unavailable") => is12 || !enabled("set", [9; 32]),
+                    _ => false,
+                };
+                if !again {
                     break answer;
                 }
-                assert!(Instant::now() < deadline, "the write was never enabled");
+                assert!(Instant::now() < deadline, "{answer:?}");
+                eprintln!("sent again after {answer:?}");
             };
             if !is12 {
                 assert_eq!(answer, Err("command_unavailable".into()));

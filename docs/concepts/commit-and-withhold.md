@@ -83,7 +83,7 @@ state it ran on.
 ```mermaid
 stateDiagram-v2
     [*] --> commits
-    commits --> doubt: withheld a bad tick,<br/>or one a peer committed<br/>under another digest
+    commits --> doubt: withheld a bad tick,<br/>one its reducer halted, or one<br/>a peer committed under another digest
     doubt --> doubt: hears no better engine:<br/>commits through by rank alone
     doubt --> shadow: saw a peer commit
     shadow --> doubt: hears no better engine
@@ -99,6 +99,9 @@ such as lateness, once a report shows it committed under another digest,
 or once the tick left the reports and neither a peer told that it
 committed it alike nor every other engine that it withheld it: an engine
 that was cut off cannot know what the others committed meanwhile.
+So does one whose reducer halted a tick, at once: it never computed the tick,
+so its state lacks it, whatever the others did with it. A state it took at a
+later tick does not.
 So does one that took a state from a donor and has not compared a unit yet.
 Until it resumes, it holds its ticks under a digest no peer has
 (`Contact::apart`), so no peer's commit is evidence for its own, nor its
@@ -299,7 +302,7 @@ of every configuration [in force](contact.md#the-fence) for it gave
 evidence: also one that left and may have committed the tick before. A
 voter gives evidence when it:
 
-- withheld the tick;
+- withheld the tick, also as one its reducer halted;
 - holds the tick at a lower rank, or, for an engine whose state is
   [in doubt](#bad-ticks-and-carried-state), at the same rank under a
   higher id;

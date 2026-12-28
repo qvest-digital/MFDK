@@ -453,7 +453,7 @@ IS-12 and cannot load the library refuses the start, exit 78.
 | `connectionStatus` of a receiver | whether its flow delivers, and units that were missing, lost or late |
 | `transmissionStatus` of a sender | whether its ticks are committed. A withheld tick and a failed write are errors: a withheld one reads `1 failed commit: 1 write_error`, or `flow flow_error` where it was the last before the judgement |
 | `externalSynchronizationStatus` | in a set, whether the engine's clock is verified; not used by a singleton. `synchronizationSourceId` is null in a set, whose source the engine does not know, and `internal` on a singleton |
-| `streamStatus` of a receiver, `essenceStatus` of a sender | what is wrong with the content: invalid, incomplete, of the wrong size or format |
+| `streamStatus` of a receiver, `essenceStatus` of a sender | what is wrong with the content: invalid, incomplete, of the wrong size or format. A tick a singleton filled, as after a pause, reads `1 grain without input in time`, also of a function without inputs |
 | `overallStatus` | the worst of them |
 
 A worse status is reported with the next judgement and counted as a

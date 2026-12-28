@@ -54,8 +54,10 @@ fn a_retry_past_an_undecided_fault_splits_no_tick() {
                 let case = retried(seed, rate, voters, witness);
                 let o: Outcome = run(&case);
                 assert!(o.conflicts.is_empty(), "{case:?}: {o:?}");
-                // The fault is decided, and 1 is back after its resync.
-                assert!(o.decisions > 0 && o.diverged == 1, "{case:?}: {o:?}");
+                // The fault is decided, and 1 is back after its resync. Where it
+                // computed again first, it faulted and diverged once more.
+                let diverged = 1 + o.recomputed;
+                assert!(o.decisions > 0 && o.diverged == diverged, "{case:?}: {o:?}");
                 assert!(!o.all_diverged && o.gap_ms <= 40, "{case:?}: {o:?}");
                 assert!(
                     o.last_ms

@@ -29,8 +29,8 @@ flowchart TD
 | update of a set | output | commands |
 |---|---|---|
 | same config hash, compatibility key, snapshot format and wire version, and every command the set runs unchanged | kept | kept |
-| a larger N (`mfdk.component.replicas`) | kept, in [two upgrades](../guides/customize.md#change-the-number-of-engines) | kept |
-| a smaller N | kept, from 7 to 3 [through 5](../guides/customize.md#change-the-number-of-engines) | kept |
+| a larger N (`mfdk.component.replicas`) | kept by the engines, while the merged output can have a short gap at each of the [two upgrades](../guides/customize.md#change-the-number-of-engines), below | kept |
+| a smaller N | kept by the engines, while the merged output can have a short gap, below; from 7 to 3 [through 5](../guides/customize.md#change-the-number-of-engines) | kept |
 | new compatibility key, no state kept | kept by the engines, while the merged output can have a short gap, below; the content changes at one tick, and a fault during the update can interrupt it | kept |
 | new compatibility key, state kept | the update stops, the old version stays on air; a new installation interrupts it | lost with the new installation |
 | new config hash, or a command removed or changed | the same, with exit 78 | lost with the new installation |
@@ -41,6 +41,12 @@ flowchart TD
 | without the [`persistent`](../reference/descriptor.md#profile-and-mode-keys) profile | interrupted while the pod is replaced | lost |
 | `persistent`, same config hash and [journal format](reducer.md#a-singletons-journal), and every command it ran unchanged | interrupted while the pod is replaced | kept |
 | `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is [reverted](../reference/chart.md#after-a-refused-or-stuck-upgrade) or installed anew | kept by a revert, lost with a new installation |
+
+An upgrade of a singleton installed before its StatefulSet had
+`podManagementPolicy: Parallel` is refused with `field is immutable`, and the
+old pod stays on air. Without `persistent`, run `kubectl delete statefulset
+RELEASE-COMPONENT --cascade=orphan` and then the same `helm upgrade`; a
+`persistent` one is installed anew.
 
 [Change classes](change-classes.md) says which change is which. Start an
 update only while every engine is ready.
@@ -101,6 +107,18 @@ update only while every engine is ready.
   reads the [fill](mxl-io.md#input-state-and-source) until then.
 - **The merged output as it passes to a new key.** The merge can lack some
   tenths of a second that an engine wrote, on some nodes and not on others.
+- **The merged output as the number of engines changes.** Each node builds the
+  merged flow again when the list of members changes, and again when the flow
+  of a new member first appears there. So growing a set by two engines
+  interrupts it once at the first upgrade and once or twice at the second, and
+  shrinking it interrupts it once. Its readers open it again. Measured on five
+  nodes with mxl-k8s 1.1.0-rc.76, not guaranteed: up to 45 ms of audio at 1 ms
+  ticks missing at each upgrade, and of a data flow at 50 ticks a second at most one
+  tick, once five. The engines missed no tick.
+- **The start of a merged audio flow.** Wherever a node builds the merged flow
+  anew, also as its first reader there opens it, the first tick can start with
+  silence. A reader that looks back past that tick finds silence too, although
+  the engines wrote content then.
 
 ### A refused update
 
@@ -169,6 +187,24 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **State kept, and a read missed at the wrong moment.** The engine on air
   misses a read just as another returns on a unit from before it. The other
   writes beside it until a report tells it of that tick.
+- **State kept, and only L2 outputs.** Nothing compares the memories of the
+  engines. One whose memory went another way can go on air with it, for example
+  after a read missed or a [memory
+  reset](commit-and-withhold.md#a-reset-of-the-memory) while another engine
+  joins, a command that applied late, or a snapshot taken in while it runs. Two
+  engines then write different content until one of them joins again. To avoid
+  it, declare an output that shows the memory `Identity::L3`, equal bit for bit
+  on every engine: the first unit of it that differs takes an engine off the
+  air. An NMOS sender that is switched off compares nothing meanwhile. Or run
+  the function as a singleton, which has no second writer.
+- **State kept, a wrong memory, and units that look equal.** An engine that
+  joins while the engine it copies resets its memory can end up with another
+  memory. Hashed outputs do not show it while they look equal, as on black or
+  silence, and one equal unit puts the engine on air. From the first unit that
+  differs both write, until that unit is compared: about 140 ms in the
+  simulation where every unit is hashed whole, and up to about 1 s longer for
+  [sampled](verification.md#unit-hashes) video. The engine then leaves and joins
+  again.
 - **A difference nobody compares.** L2 outputs are not compared, video is
   [sampled](verification.md#unit-hashes), and engines that are all silent or
   black look equal whatever state they hold. If one engine is wrong, delete
@@ -221,7 +257,8 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **No majority.** Without a majority of voters that hear each other nothing is
   written. It resumes once they do.
 - **Every engine diverged and none can recover.** This takes a fault that
-  halted all of them, or snapshots that all hold a command dropped later
+  halted all of them, or snapshots that all hold a command dropped later, or one
+  engine halted on a command that stands while all others hold such snapshots
   ([how](replication.md#an-engine-that-diverged)); `MfdkReplicaDiverged` fires.
   Delete every pod of the set: it starts on its default state, without the
   commands.
@@ -249,6 +286,10 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **A read missed by the engine on air.** With state kept, that tick is written
   only once every other engine has reported on it. It is dark while one of them
   is taking a state.
+- **An input that arrives at the edge.** With state kept, engines can judge one
+  late input differently, each [by its own copy](mxl-io.md#reading-by-index).
+  Those that fail more ticks of it than the engine on air can diverge, leave
+  and [join again](commit-and-withhold.md#bad-ticks-and-carried-state).
 - **An engine hangs or a link breaks as the writing engine withdraws.** The next
   naming comes 1 s after the last, so the pause can last 1 to 2.5 s.
 - **The new leader is lost while the old one leaves.** In a set of three, a
@@ -344,7 +385,10 @@ A set withholds a tick rather than write it differently. These cases remain.
   that has the memory exits, the memory
   [begins anew](commit-and-withhold.md#no-engine-with-a-memory); the commands
   stay. Engines on one machine can stall at once: run them on separate nodes,
-  with their CPU reserved.
+  with their CPU reserved. On a virtual machine its host can also stop a CPU,
+  which neither a reserved CPU nor real-time priority prevents. Measured on one
+  type of machine: about 30 ms once a minute, longer than the budget at 1 ms
+  ticks. The node's steal time shows it.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,

@@ -1,8 +1,9 @@
 name: sim-nightly
 
 # The simulator's runs that take too long for every pull request: random
-# faults and random late reads over 3000 seeds each, of which ci runs 60,
-# and every roll of a set to another key, of which ci runs a few per test.
+# faults and random late reads over 3000 seeds or more each, of which ci
+# runs 60, and every roll of a set to another key, of which ci runs a few
+# per test.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -33,13 +34,13 @@ jobs:
         with:
           key: sim-nightly
 
-      # The last line fails a run whose filter matched no test.
+      # The last line fails a run whose filter matched fewer tests.
       - name: Random faults
         run: |
           set -o pipefail
-          cargo test --release --locked -p mfdk-sim --test sim decisions::many_random_faults_never_split_a_tick \
-            -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/seeds.log"
-          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/seeds.log"
+          cargo test --release --locked -p mfdk-sim --test sim decisions::many_random_faults \
+            -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/seeds.log"
+          grep -F 'test result: ok. 5 passed' "$RUNNER_TEMP/seeds.log"
 
       - name: Random late reads
         if: ${{ !cancelled() }}
@@ -55,14 +56,14 @@ jobs:
         run: |
           cargo test --release --locked -p mfdk-sim --test sim rolls::
 
-      # The test prints each failing seed with what it hit, and a line with
+      # Each test prints each failing seed with what it hit, and a line with
       # every seed whose engines all diverged or went dark.
       - name: Failing seeds
         if: always()
         run: |
           {
             echo '```text'
-            grep -E 'seed [0-9]+:|^recomputed |[0-9]+ split;|^seeds \[|^test result' \
+            grep -E 'seed [0-9]+:|^recomputed |[0-9]+ split;|^seeds \[|^test .*(ok|FAILED)' \
               "$RUNNER_TEMP/seeds.log" || echo 'the test did not run'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

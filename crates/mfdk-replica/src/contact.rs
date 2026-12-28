@@ -503,6 +503,8 @@ pub struct Contact {
     /// A decision contradicted the command timeline, as the last tick
     /// decided found it: only a resync replaces that state.
     contradicted: bool,
+    /// [`Contact::set_halted_alone`].
+    halted_alone: bool,
     /// As [`Peer::settling`], of this voter.
     settling: Option<u64>,
     /// The unit and the log index of the committed verdict that diverged
@@ -555,6 +557,9 @@ pub struct Contact {
     /// Since the last reset: a naming that applied before says nothing of
     /// this voter's memory.
     memory_from: u64,
+    /// The start of the tick the state was taken at last
+    /// ([`Contact::took_state`]).
+    taken_at: u64,
     /// When this voter asked for a reset last.
     reset_asked: Option<u64>,
     /// Since when no engine heard of has a memory, this voter included.
@@ -690,6 +695,7 @@ impl Contact {
             diverged: false,
             diverged_from: None,
             contradicted: false,
+            halted_alone: false,
             settling: None,
             diverged_by: None,
             verified: Ids::new(),
@@ -706,6 +712,7 @@ impl Contact {
             bad_reads: Vec::with_capacity(TICKS),
             reset: None,
             memory_from: 0,
+            taken_at: 0,
             reset_asked: None,
             no_donor: None,
             lost: false,
@@ -1333,12 +1340,19 @@ impl Contact {
         self.own.build_ns = build_ns;
         self.own.replaying = false;
         self.own.halted = false;
+        self.halted_alone = false;
     }
 
     /// This engine is halted and processes no tick, until
     /// [`Contact::set_processed`].
     pub fn set_halted(&mut self) {
         self.own.halted = true;
+    }
+
+    /// The fault this engine halted on is its own alone, and it leaves for it:
+    /// also while not built ([`Contact::resync`]), until it processes a tick.
+    pub fn set_halted_alone(&mut self) {
+        self.halted_alone = true;
     }
 
     /// Whether a counted engine is halted and none processes: each other
@@ -2869,8 +2883,17 @@ impl Contact {
     /// may differ ([`Contact::missed`]), and no naming it knew before
     /// resumes it. Its join counts again from the next
     /// [`Contact::set_joined`]: a unit begun before the hand-off holds
-    /// samples computed without the state.
-    pub fn took_state(&mut self) {
+    /// samples computed without the state. `at` is the start of the tick the
+    /// state was taken at, 0 where a memory reset placed it or none is known:
+    /// it lacks no tick before (`Contact::lacks`).
+    pub fn took_state(&mut self, at: u64) {
+        let reset = self.reset.filter(|&r| r != u64::MAX).unwrap_or(0);
+        let reset = reset.max(self.memory_from.saturating_sub(1));
+        self.taken_at = self.taken_at.max(at).max(reset);
+        // It has the state it asked to leave for.
+        if self.departure().is_none() {
+            (self.departing).take_if(|d| d.class == Some(Class::Resync));
+        }
         self.memory_sound(u64::MAX);
         self.set_built(true, false);
         self.contradicted = false;
@@ -3431,6 +3454,16 @@ impl Contact {
             self.withdraw(end);
             self.missed_end = self.missed_end.max(end);
             self.lost = true;
+        }
+    }
+
+    /// Counts a tick that ended at `end`, and that the reducer halted, as
+    /// missed ([`Contact::missed`]): it was not computed, so this voter's state
+    /// lacks it, but for one taken since, at a tick that starts by then or
+    /// later ([`Contact::took_state`]).
+    pub(crate) fn lacks(&mut self, end: u64) {
+        if end > self.taken_at {
+            self.missed(end);
         }
     }
 
@@ -4505,13 +4538,16 @@ impl Contact {
             && others().any(|(o, _)| o.role == Role::Engine && o.built)
     }
 
-    /// Whether this diverged, built engine asks to leave and join again as
+    /// Whether this diverged engine asks to leave and join again as
     /// a fresh incarnation, which takes the set's state: a donor commits
-    /// ([`Contact::committing_donor`]). It leaves at the
+    /// ([`Contact::committing_donor`]), and this one is built, or halted
+    /// alone ([`Contact::set_halted_alone`]): an unbuilt one takes a donor's
+    /// state at a tick it processes, and a halted one processes none. It
+    /// leaves at the
     /// apply of its resync `Departure` ([`Contact::resynced`]), which the
     /// leader commits through the departure gate ([`Contact::grant`]).
     pub fn resync(&self, now: u64) -> bool {
-        self.diverged && self.own.built && self.committing_donor(now)
+        self.diverged && (self.own.built || self.halted_alone) && self.committing_donor(now)
     }
 
     /// Whether the leader commits a resync `Departure` of `voter` at `now`:
@@ -4601,11 +4637,9 @@ impl Contact {
             && self.departure().is_none()
             && !self.committing_donor(now);
         if rebuilds {
-            // The donor whose state it asked to leave for is gone.
-            (self.departing).take_if(|d| d.class == Some(Class::Resync));
             self.judge_bad_reads(now, true);
             let misread = self.misread_end;
-            self.took_state();
+            self.took_state(0);
             self.missed(1);
             self.misread_end = misread;
         }
