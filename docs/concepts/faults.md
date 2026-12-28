@@ -202,6 +202,7 @@ no call, or of a call a replay thread entered, halts nothing. `Record::clear` em
 | Condition | What happens |
 |---|---|
 | Processing halted | The replica withholds ticks but continues reducing commands. |
+| One engine halted while the others go on | It [leaves for a resync](#an-engine-that-faults-alone), with no command needed. |
 | A later tick applies a command | Processing retries from that tick. A corrective command can let it resume. Past a fault in `reduce` the ticks lack its command, and [commit only on evidence](#retrying-past-an-undecided-fault) until the verdict. |
 | Startup finds an unsupported [fault record](#the-fault-record) format | The process exits 78. |
 
@@ -305,7 +306,7 @@ stateDiagram-v2
   Restored --> Restored: a Void held unresolved is restamped, to a later A_v
   Restored --> Diverged: a Void held unresolved stands
   Retrying --> Resumed: it falls on no command, tick u processed
-  Halted --> Diverged: one of them stands
+  Halted --> Diverged: one of them stands, or it faulted alone on no command
   Retrying --> Diverged: one of them stands
 ```
 
@@ -517,7 +518,8 @@ whichever is the baseline.
 
 `decide::unattributed` gives the tick at which a majority of engine
 voters halted with no command applied in it, from the ticks the halted
-voters report. There is no command to void for it.
+voters report. There is no command to void for it, and the engines stay
+halted until a later command applies.
 
 `Leader::faults` asks `on_fault` about each command the engine voters'
 reported faults fall on, with what each voter reports of it
@@ -555,5 +557,27 @@ A voided command is refused with the reason `reduce_fault`,
 the voided-command count. A replica that already answered the command
 and processed past its apply point, as one that retried at a later tick
 before the verdict did, does not revise that answer: the client keeps
-it. The time a halted minority may sit before it is removed from the
-set is not bounded yet.
+it.
+
+### An engine that faults alone
+
+The lane hands the decider no tick the reducer halted, so a halted
+engine does not wait for a tick to learn that the fault is its own. Each
+turn of its decider without a tick at hand checks:
+
+| the fault | the engine diverges once |
+|---|---|
+| fell on commands | the verdict that one of them stands applied here |
+| falls on no command, so no verdict comes | every other engine in contact processed past the faulted tick or reports a fault too, at most half of the engines halt on one, another engine commits, and this process committed a tick before the fault |
+
+It then logs `replica.diverged` and resyncs as any [diverged
+engine](replication.md#an-engine-that-diverged) does: it exits 75 and
+joins again with the state of the set.
+
+It does not restart without end. A command that faults again on the
+fresh engine has its verdict in the log and gets no second one, and an
+engine that faults on no command before it committed a tick does not
+leave. Either stays halted, unready, until a later command applies. So
+does an engine that a crash on no command restarted, since it halts on
+the [fault record](#the-fault-record) before it commits. The time it may then sit in
+the set is not bounded.

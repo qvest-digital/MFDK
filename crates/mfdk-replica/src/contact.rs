@@ -3807,6 +3807,13 @@ impl Contact {
         self.contradicted = contradicted;
     }
 
+    /// Diverges this voter over a timeline a committed decision
+    /// contradicted, without a tick computed from it.
+    pub fn contradict(&mut self) {
+        self.set_contradicted(true);
+        self.diverge();
+    }
+
     /// The unit and the log index of the committed verdict that diverged
     /// this voter, if it is diverged and a verdict did.
     pub fn diverged_by(&self) -> Option<(u64, u64)> {
@@ -4004,6 +4011,24 @@ impl Contact {
             .filter(|(_, r)| r.own.role == Role::Engine)
             .filter_map(|(id, r)| Some((id, r.fault?)));
         own.into_iter().chain(peers).collect()
+    }
+
+    /// Whether this voter halted at `now` on a fault that falls on no
+    /// command and is its own: every other engine in contact processed past
+    /// the faulted tick or reports a fault as well, at most half of the
+    /// engines halt on one, and another commits. No verdict tells it so.
+    pub fn faulted_alone(&self, now: u64) -> bool {
+        let Some(own) = self.fault.filter(|f| f.commands.is_none()) else {
+            return false;
+        };
+        let faults = self.faults(now);
+        let sound: std::vec::Vec<Own> = (self.counted_own(now))
+            .filter(|(id, _)| !faults.iter().any(|(v, _)| v == id))
+            .map(|(_, o)| o)
+            .collect();
+        2 * faults.len() <= self.engines()
+            && sound.iter().all(|o| o.processed > Some(own.at))
+            && sound.iter().any(|o| self.committing(o, now))
     }
 
     /// Whether the leader may enter the timing `to` after `from` at `now`:

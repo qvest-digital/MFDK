@@ -968,7 +968,7 @@ pub fn all_commit(lanes: &mut [Lane], mut tick: u64) -> u64 {
         let withdrawn = lanes
             .iter()
             .any(|l| l.2.with(|c, _| c.withdrawn().is_some()));
-        if committed == [true; 3] && !withdrawn {
+        if !committed.contains(&false) && !withdrawn {
             return tick;
         }
     }

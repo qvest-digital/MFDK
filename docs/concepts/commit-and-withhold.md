@@ -744,7 +744,9 @@ it](contact.md#a-decision-on-ticks-already-read). A replica whose state a decisi
 command it applied restamped or voided, or one it held back past its
 apply point standing, is diverged: the first tick it steps from that
 state diverges its contact core, which withholds every tick until a
-resync.
+resync. An engine [halted by a fault of its
+own](faults.md#an-engine-that-faults-alone) steps none, and diverges
+without one.
 
 ## Answers
 

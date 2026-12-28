@@ -1572,6 +1572,145 @@ fn an_engine_a_command_faulted_on_alone_does_not_recompute() {
     stop_all(replicas);
 }
 
+/// Where a fault falls: on the command in a slot, or on none, at a tick
+/// after every engine committed some.
+#[derive(Clone, Copy)]
+enum On {
+    Command(Slot),
+    Nothing,
+}
+
+/// Halts the engines `halted` of `replicas` by a fault in `stage`, then runs
+/// the set on for up to `turns` ticks: the others decide each, and the lanes
+/// of the halted ones, whose reducers push no params, hand none over. The
+/// first halted engine that stopped, and what with.
+fn halt_while_others_run(
+    replicas: &[Replica],
+    (halted, stage, on): (&[usize], Stage, On),
+    turns: u64,
+) -> Option<(usize, mfdk_runtime::exit::Exit)> {
+    common::leading(replicas, || {
+        let mut lanes = fences(replicas);
+        let mut tick = 0;
+        if let On::Nothing = on {
+            tick = all_commit(&mut lanes, tick);
+        }
+        let start = tai_now() + 20 * MS;
+        for &e in halted {
+            let mut c = replicas[e].commands.timeline().lock().unwrap();
+            c.advance(start, |_| false, |_| Reduced::default());
+            let at = match on {
+                On::Command(slot) => slot.0,
+                On::Nothing => start,
+            };
+            c.halt(stage, at, None);
+        }
+        let (mut out, mut running) = (Vec::new(), Vec::new());
+        for (e, lane) in lanes.into_iter().enumerate() {
+            match halted.contains(&e) {
+                true => out.push(lane),
+                false => running.push(lane),
+            }
+        }
+        for k in 0..turns {
+            out.iter_mut().for_each(|lane| lane.1.turn(&Harness));
+            let start = if k == 0 { start } else { tai_now() + 20 * MS };
+            decide_from(&mut running, tick + k, start, [0; 3], [0; 3]);
+            if running.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped = |&e: &usize| Some((e, replicas[e].stopped()?));
+            if let Some(stopped) = halted.iter().find_map(stopped) {
+                return Some(stopped);
+            }
+        }
+        None
+    })
+}
+
+/// Ticks enough for a resync on a loaded host.
+const LONG: u64 = 1500;
+/// Ticks enough for the gate to grant several departures.
+const SHORT: u64 = 100;
+
+fn assert_resyncs(replicas: Vec<Replica>, out: usize, stage: Stage, command: bool) {
+    let slot = applied(&replicas);
+    let on = if command {
+        On::Command(slot)
+    } else {
+        On::Nothing
+    };
+    let stopped = halt_while_others_run(&replicas, (&[out], stage, on), LONG);
+    let (_, exit) = stopped.expect("the engine halted alone left");
+    assert_eq!(exit.code, 75, "{}", exit.message);
+    assert!(exit.message.contains("diverged"), "{}", exit.message);
+    stop_all(replicas);
+}
+
+// The leader lets a command stand that faulted on one engine alone. That
+// engine's reducer pushes no params while it halts, so its lane hands over no
+// tick to diverge on: it leaves for a resync all the same, with no later
+// command, as a follower and as the leader.
+#[test]
+fn an_engine_a_command_faulted_on_alone_leaves_for_a_resync_without_another_command() {
+    for (stage, leads) in [
+        (Stage::Process, false),
+        (Stage::Derive, false),
+        (Stage::Process, true),
+    ] {
+        let set = Set::new(3, false);
+        let replicas = start_set(&set);
+        let lead = leader(&replicas).id;
+        let out = replicas.iter().position(|r| (r.id == lead) == leads);
+        assert_resyncs(replicas, out.unwrap(), stage, true);
+    }
+}
+
+// A fault that falls on no command gets no verdict. An engine that halts on
+// one while the others commit past its tick leaves for a resync too.
+#[test]
+fn an_engine_that_faults_alone_on_no_command_leaves_for_a_resync() {
+    let set = Set::new(3, false);
+    assert_resyncs(start_set(&set), 1, Stage::Process, false);
+}
+
+// Beside one engine and a witness: the engine left commits, and the two are
+// a majority without the one that leaves.
+#[test]
+fn an_engine_that_faults_alone_beside_a_witness_leaves_for_a_resync() {
+    for command in [true, false] {
+        let set = Set::new(2, true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (replicas, _witness) = with_witness(&set, &runtime);
+        assert_resyncs(replicas, 1, Stage::Process, command);
+    }
+}
+
+// Halted on no command, a majority or every engine stays: the function is at
+// fault, and a restart would fault again. So does one that committed nothing
+// since it started, which would restart without end.
+#[test]
+fn engines_that_halt_on_a_shared_or_repeated_fault_do_not_leave() {
+    for (halted, ran) in [(&[0, 1][..], true), (&[0, 1, 2], true), (&[1], false)] {
+        let set = Set::new(3, false);
+        let replicas = start_set(&set);
+        let slot = applied(&replicas);
+        let on = if ran {
+            On::Nothing
+        } else {
+            // Processed before, the command is not the fault's.
+            let mut c = replicas[1].commands.timeline().lock().unwrap();
+            c.processed(slot.0);
+            On::Command(slot)
+        };
+        let stopped = halt_while_others_run(&replicas, (halted, Stage::Process, on), SHORT);
+        assert!(stopped.is_none(), "{halted:?}");
+        let diverged = |r: &Replica| r.exchange.with(|c, _| c.diverged());
+        assert!(!replicas.iter().any(diverged), "{halted:?}");
+        stop_all(replicas);
+    }
+}
+
 // The leader is lost right after its decision hit every engine: the two
 // that stay elect one and come back. An entry one of them learned late keeps
 // both off air until a leader decides it.
