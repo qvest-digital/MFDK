@@ -11,7 +11,7 @@ use mxl_sys::{LIBMXL_PATH, Libmxl};
 use process::{Restarting, Set, copied};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -56,23 +56,34 @@ fn page(addr: &str) {
 
 /// Maps cue 7 to tally 3 and waits for the output flow consumers read:
 /// whether that flow carries it, and the TAI instant it applied at. Each
-/// call sends the same command.
+/// call sends the same command under one key, so one that got no answer from
+/// an engine that ended is sent again.
 fn map_cue(addr: &str) -> (bool, u64) {
     let deadline = Instant::now() + LIMIT;
     let body = r#"{"args":{"cue":7,"tally":3}}"#;
-    loop {
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let send = || -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(LIMIT))?;
         write!(
             stream,
             "POST /api/v1/commands/map_cue?wait=observed HTTP/1.1\r\n\
              host: api\r\nconnection: close\r\nidempotency-key: map7\r\n\
              content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        )?;
         let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
+        stream.read_to_string(&mut reply)?;
+        Ok(reply)
+    };
+    loop {
+        let reply = match send() {
+            Ok(reply) if !reply.is_empty() => reply,
+            gone => {
+                assert!(Instant::now() < deadline, "no answer: {gone:?}");
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         match reply.split_whitespace().nth(1) {
             Some(status @ ("200" | "202")) => {
                 let (_, record) = reply.split_once("\r\n\r\n").unwrap();
@@ -312,20 +323,37 @@ fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
             let (engines, _) = set.start();
             let before = agree(&dir, 0, false);
             page(&addr);
+            // A host that stalls longer than the command's lead brings it to
+            // an engine past its apply point. Where another applied it in
+            // time, that engine diverged: it leaves to resync and starts again.
+            let mut run = Restarting::from_engines(&set, engines).resyncs();
+            let map = |run: &mut Restarting| {
+                let answer = scope.spawn(|| map_cue(&addr));
+                while !answer.is_finished() {
+                    run.tend();
+                    thread::sleep(Duration::from_millis(10));
+                }
+                answer.join().unwrap_or_else(|e| resume_unwind(e)).0
+            };
             // The engines read the merged flow, not their member flows, which
             // carry the command before the merged one is there.
-            let (observed, _) = map_cue(&addr);
-            assert!(!observed, "answered from the engine's own commits");
+            assert!(!map(&mut run), "answered from the engine's own commits");
+            run.join_and_commit_alike(&[], 0);
             let (merging, rx) = mpsc::channel();
             scope.spawn(move || merge(path, rx));
-            let (observed, _) = map_cue(&addr);
-            assert!(observed);
+            assert!(map(&mut run));
             drop(merging);
+            // An engine whose reduction differs diverges as well, but at every
+            // attempt, so one with a resync proves nothing.
+            if run.exits.iter().any(|(_, code)| *code == Some(75)) {
+                return Err(format!("engines exited {:?}", run.exits));
+            }
             agree(&dir, before + 1, true);
             // The replacement takes the map command from the log without a
             // resync. It can still exit past its catch-up budget, and where
-            // another engine does, that one replays the map too.
-            let mut run = Restarting::from_engines(&set, engines);
+            // another engine does, that one replays the map too. No command
+            // is on its way now, so an engine that diverges fails the test.
+            let mut run = Restarting::from_engines(&set, run.engines);
             run.restart_slot(2, true, false);
             if run.exits.iter().any(|(slot, _)| *slot != 2) {
                 return Err(format!("engines exited {:?}", run.exits));
