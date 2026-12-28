@@ -1332,6 +1332,21 @@ impl Contact {
         self.own.processed = processed;
         self.own.build_ns = build_ns;
         self.own.replaying = false;
+        self.own.halted = false;
+    }
+
+    /// This engine is halted and processes no tick, until
+    /// [`Contact::set_processed`].
+    pub fn set_halted(&mut self) {
+        self.own.halted = true;
+    }
+
+    /// Whether a counted engine is halted and none processes: each other
+    /// one has processed no tick yet.
+    fn all_halted(&self, now: u64) -> bool {
+        let mut counted = self.counted_own(now).map(|(_, own)| own);
+        counted.clone().any(|own| own.halted)
+            && counted.all(|own| own.halted || own.processed.is_none())
     }
 
     /// This engine replays its log at a start and withholds every tick at
@@ -1346,7 +1361,7 @@ impl Contact {
 
     /// The engines counted at `now`: this voter and every engine it does
     /// not hold silent, by the `own` of each.
-    fn counted_own(&self, now: u64) -> impl Iterator<Item = (NodeId, Own)> + '_ {
+    fn counted_own(&self, now: u64) -> impl Iterator<Item = (NodeId, Own)> + Clone + '_ {
         let peers = self.peers.iter().filter_map(move |p| {
             let r = p.last.as_ref()?;
             let engine = r.own.role == Role::Engine && !self.silent(p.id, now);
@@ -1374,12 +1389,20 @@ impl Contact {
     /// verified clocks lie within 2g of each other, so no more is added. M
     /// is the one in force at `t`, so [`largest_from`] counts it from E on
     /// and a floor of E and the least lead stays `c + w + 2g` past `t`,
-    /// whatever changes of timing lie between. A set
-    /// halted by a fault keeps its processed ends: E runs one lead cap past
-    /// them, no further, for a timeline holds what E passed.
+    /// whatever changes of timing lie between. Where the processed ends
+    /// stand still, E runs one lead cap past them, no further, for a
+    /// timeline holds what E passed.
+    ///
+    /// While every counted engine is halted by a fault, E is `t - M` with
+    /// no cap, also where none processed a tick since it started: their
+    /// reducers go on and take out what E passes, and a command stamped in
+    /// their past would never end the halt.
     ///
     /// [`largest_from`]: Contact::largest_from
     pub fn estimate(&self, now: u64) -> Option<u64> {
+        let halted = self.all_halted(now);
+        // The end of an engine that processed no tick counts for nothing.
+        let end = |own: &Own| own.processed.or(halted.then_some(0));
         let peers = self
             .peers
             .iter()
@@ -1387,27 +1410,38 @@ impl Contact {
             .filter(|p| !self.silent(p.id, now))
             .filter_map(|p| Some((p.id, p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
             .filter(|(_, own, _)| own.role == Role::Engine && own.clock_verified)
-            .filter_map(|(id, own, age)| Some((id, own.processed?.saturating_add(age), own.built)));
+            .filter_map(|(id, own, age)| Some((id, end(&own)?.saturating_add(age), own.built)));
         let alone = peers.clone().all(|(.., built)| self.own.built && !built);
         let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
-        let own = self.own.processed.filter(|_| counted || alone);
+        let own = end(&self.own).filter(|_| counted || alone);
         let e = peers.clone().map(|(_, end, _)| end).max().max(own)?;
         if !counted && !alone {
-            return Some(e);
+            // No clock to follow, and the ends of a halted set lie behind.
+            return (!halted).then_some(e);
         }
         let offsets = peers.filter_map(|(id, ..)| self.clock_offset(id));
         let ahead = offsets.map(|(o, _)| o).max().unwrap_or(0).max(0) as u64;
         let now = now + ahead.min(2 * self.timing(now).g);
         let t = self.timing(now);
-        Some(e.max(now.saturating_sub(t.m).min(e.saturating_add(t.cap))))
+        let most = if halted {
+            u64::MAX
+        } else {
+            e.saturating_add(t.cap)
+        };
+        Some(e.max(now.saturating_sub(t.m).min(most)))
     }
 
     /// Whether every counted engine, this voter included, processed past
-    /// `t`: each has fixed whether its state applies an entry at `t`. One
-    /// that processed no tick yet has not, and neither has a witness.
-    pub fn processed_past(&self, t: u64, now: u64) -> bool {
+    /// `t`, or is halted and holds the entry at `index` unresolved: each has
+    /// fixed whether its state applies the entry at `t`. One that processed
+    /// no tick yet has not, and neither has a witness.
+    pub fn processed_past(&self, index: u64, t: u64, now: u64) -> bool {
+        let holds = |id: NodeId| match self.peer(id).and_then(|p| p.last.as_ref()) {
+            Some(r) => r.unresolved.contains(&index),
+            None => self.unresolved_here().any(|i| i == index),
+        };
         self.counted_own(now)
-            .all(|(_, own)| own.processed.is_some_and(|p| p >= t))
+            .all(|(id, own)| own.processed.is_some_and(|p| p >= t) || own.halted && holds(id))
     }
 
     /// Whether every counted engine, this voter included, processed past

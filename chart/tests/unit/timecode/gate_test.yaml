@@ -72,7 +72,7 @@ tests:
             - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090,r-tcgen-2.r-tcgen-peers.ns1.svc:9090
             - --voters=3
             - --min-ready=10
-            - --wire=4-4
+            - --wire=5-5
             - --snapshot=14
   # The live voter count is the live set's spec.replicas, read before the
   # upgrade changes it.
@@ -190,7 +190,7 @@ tests:
             - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
             - --voters=3
             - --min-ready=10
-            - --wire=4-4
+            - --wire=5-5
             - --snapshot=14
   - it: runs the gate for a witness-only roll at 2 + W
     values: [modes/cluster.yaml, modes/timecode/2w.yaml]
@@ -232,7 +232,7 @@ tests:
             - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
             - --voters=3
             - --min-ready=10
-            - --wire=4-4
+            - --wire=5-5
             - --snapshot=14
   - it: runs the gate for an MFDK bump, which rolls both sets
     values: [modes/cluster.yaml, modes/timecode/2w.yaml]
@@ -276,7 +276,7 @@ tests:
             - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
             - --voters=3
             - --min-ready=10
-            - --wire=4-4
+            - --wire=5-5
             - --snapshot=14
   - it: labels the gate of a release whose name YAML reads as a bool
     release: {name: "true"}

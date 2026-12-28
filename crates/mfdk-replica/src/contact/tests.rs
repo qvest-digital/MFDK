@@ -2454,6 +2454,39 @@ fn e_is_no_older_than_the_margin() {
     assert_eq!(e, halted + PERIOD - 100_000 + T.cap);
 }
 
+// Engines a fault halted process no tick to estimate from. While all of
+// them are halted E follows the clock, also where they restarted on the
+// fault and processed none. One that processes, or hangs, holds it to the
+// ends.
+#[test]
+fn e_follows_the_clock_while_every_engine_is_halted() {
+    let now = START + 5 * PERIOD;
+    let m = 30 * MS;
+    let e = |engines: [(Option<u64>, bool); 3], off: i64| {
+        let mut cs: std::vec::Vec<Contact> = (1..=3)
+            .map(|me| Contact::new(me, Role::Engine, Timing { m, ..T }))
+            .collect();
+        for (c, (processed, halted)) in cs.iter_mut().zip(engines) {
+            c.set_config(config(&[&[1, 2, 3]]), &[]);
+            c.set_processed(processed, None);
+            if halted {
+                c.set_halted();
+            }
+        }
+        skewed(&mut cs, &[off, 0, 0], START, now, 100_000);
+        cs[0].estimate(now.saturating_add_signed(off))
+    };
+    let old = Some(now - 1_000 * MS);
+    let capped = Some(now - 1_000 * MS + PERIOD - 100_000 + T.cap);
+    assert_eq!(e([(old, true); 3], 0), Some(now - m));
+    assert_eq!(e([(None, true); 3], 0), Some(now - m));
+    let joins = [(old, true), (None, true), (None, false)];
+    assert_eq!(e(joins, 0), Some(now - m));
+    assert_eq!(e([(old, true), (old, true), (old, false)], 0), capped);
+    assert_eq!(e([(None, false); 3], 0), None);
+    assert_eq!(e([(old, true); 3], OFF), None, "no clock to follow");
+}
+
 // A tick is due first on the most advanced clock: E is where that tick
 // ends, so an engine ahead of the leader has as long to take a command as
 // one at its clock. A clock behind the leader's adds nothing, nor does one
@@ -4170,12 +4203,12 @@ fn an_engine_that_processed_no_tick_is_past_no_point() {
     let mut cs = mesh(2);
     cs[0].set_processed(Some(A), None);
     round(&mut cs, 0, &[]);
-    assert!(!cs[0].processed_past(A, 0), "2 processed nothing");
+    assert!(!cs[0].processed_past(1, A, 0), "2 processed nothing");
     cs[1].set_processed(Some(A), None);
     round(&mut cs, PERIOD, &[]);
-    assert!(cs[0].processed_past(A, PERIOD));
+    assert!(cs[0].processed_past(1, A, PERIOD));
     let witness = Contact::new(3, Role::Witness, T);
-    assert!(!witness.processed_past(0, 0));
+    assert!(!witness.processed_past(1, 0, 0));
 }
 
 /// 1 and 2 of three voters, 3 never heard, having committed, applied and
@@ -4288,7 +4321,7 @@ fn a_replaying_engine_neither_commits_nor_applied_a_command() {
     }
     let slot = (A, 5, 0);
     let read = |c: &Contact, now| {
-        assert!(c.processed_past(A, now));
+        assert!(c.processed_past(1, A, now));
         let (all, seen) = (c.candidates(now), c.seen(&slot, now));
         (
             c.peer_produces(now),

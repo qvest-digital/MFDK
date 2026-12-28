@@ -1045,3 +1045,34 @@ pub fn connect(path: Option<replica::api::Path>, domain: &Path) -> (Connect, Por
     );
     (c, port)
 }
+
+/// One HTTP/1.1 request to `addr`: the status and the JSON body.
+#[allow(dead_code)]
+pub fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
+    keyed(addr, method, path, body, None)
+}
+
+/// [`http`] under the idempotency key `key`.
+#[allow(dead_code)]
+pub fn keyed(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    key: Option<&str>,
+) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(STUCK)).unwrap();
+    let key = key.map_or(String::new(), |k| format!("idempotency-key: {k}\r\n"));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\n{key}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}

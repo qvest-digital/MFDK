@@ -424,7 +424,8 @@ impl Leader {
     /// voter applied stands; so does one applying at or after the point a
     /// restamp would give it. Any other is decided only once every engine
     /// voter in contact that processes has processed past its apply point,
-    /// so none can still apply it there, and an entry only once each of its
+    /// or is halted and holds it unresolved, so none can still apply it
+    /// there, and an entry only once each of its
     /// commands can be. A fault Void still to take effect on this leader's
     /// timeline is decided the same way, with an engine voter that holds it
     /// unresolved counted as past it, since one its fault halted never
@@ -590,7 +591,7 @@ impl Leader {
                 if holds || contact.applied_by_some(index, slot.0, now) || slot.0 >= restamp_at {
                     continue;
                 }
-                if !contact.processed_past(slot.0, now) {
+                if !contact.processed_past(index, slot.0, now) {
                     continue 'entries;
                 }
                 if target.is_some() {
@@ -2503,6 +2504,78 @@ mod tests {
             [void(Void::ActivationLate), None, stands]
         );
         assert_eq!(verdicts(true, true), [stands; 3], "2 applied them");
+    }
+
+    // Every engine is halted by a fault and holds a late command. None
+    // processes past its apply point, so holding it is enough to decide it:
+    // it moves to a point ahead of the clock, however long they are halted.
+    // One halted that does not say it holds the command may have taken it.
+    #[test]
+    fn a_late_command_every_halted_engine_holds_is_restamped() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::report::Report;
+        use crate::state::State;
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        for after in [S, 10 * S, 60 * S] {
+            for holds in [true, false] {
+                let now = NOW + after;
+                let digests = vec![("free".to_string(), [1; 32])];
+                let known = digests.iter().cloned().collect();
+                let mut commands = Commands::new(known, [0; 32], Default::default());
+                let mut e = envelope(5, None, now, 0);
+                e.name = "free".into();
+                let stamp = Stamp {
+                    apply_at: now - 100 * MS,
+                    floor: NOW,
+                    lead: 0,
+                    late_by: 0,
+                    term: 1,
+                };
+                let mut batch = Batch::new(NOW, NOW);
+                batch.push(e, stamp).unwrap();
+                let enable = Entry {
+                    e_ns: NOW,
+                    floor_ns: NOW,
+                    body: Body::EnableCommands(digests),
+                };
+                let log = [(1, enable), (2, batch.finish())];
+                for (index, entry) in &log {
+                    let bytes = entry.encode().unwrap();
+                    commands.apply(id(*index), Some(&bytes)).unwrap();
+                }
+                let raft = openraft::Entry::<crate::TypeConfig> {
+                    log_id: id(2),
+                    payload: EntryPayload::Normal(log[1].1.encode().unwrap()),
+                };
+                let mut c = contact();
+                c.follow(Change::Committed(&raft), now);
+                c.set_halted();
+                let mut r = Report {
+                    from: 2,
+                    seq: 1,
+                    committed: Some(id(2)),
+                    ..Report::default()
+                };
+                (r.own.processed, r.own.halted) = (Some(NOW), true);
+                if holds {
+                    r.unresolved.push(2).unwrap();
+                }
+                c.fold(&r, now, now);
+                let decided =
+                    leader().decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, now);
+                let points: Vec<_> = decided.iter().map(|e| &e.body).collect();
+                match points[..] {
+                    [Body::Decide { index: 2, verdicts }] if holds => assert!(
+                        matches!(verdicts[..], [Verdict::Restamp { apply_ns, .. }] if apply_ns > now),
+                        "{verdicts:?}"
+                    ),
+                    ref none => assert!(none.is_empty() && !holds, "{none:?}"),
+                }
+            }
+        }
     }
 
     // A late cancel stands at once while its target is pending here,

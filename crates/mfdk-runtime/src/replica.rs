@@ -2748,7 +2748,7 @@ impl Decider {
     fn step(&mut self, math: &impl IndexMath) -> bool {
         let mut open = self.open.front().copied();
         let mut later = Vec::new();
-        let (fault, halted, diverged, applied, read) = {
+        let (fault, halted, diverged, applied, read, halts) = {
             let mut c = self.commands.get();
             // The tick was processed before the fence asked; one halted
             // was not, and its fault keeps the state from before it. A
@@ -2777,7 +2777,8 @@ impl Decider {
                 (h, (skipped || c.halts(start), c.read_at(start)))
             }));
             let read = open.map_or(0, |(h, _)| c.read_at(h.times.start));
-            (c.fault(), halted, c.diverged(), c.applied(), read)
+            let halts = Halts::new(c.halt_intervals());
+            (c.fault(), halted, c.diverged(), c.applied(), read, halts)
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
@@ -2790,6 +2791,9 @@ impl Decider {
         let mut alone = false;
         let diverges = self.exchange.with(|c, now| {
             c.set_fault(fault);
+            if open.is_none() && halts.halts(now) {
+                c.set_halted();
+            }
             // The lane hands over no tick the reducer halted, so a fault
             // that is this engine's alone diverges it here. As below, a
             // commit the timeline read lacks waits for the next turn.

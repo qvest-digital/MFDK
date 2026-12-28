@@ -192,8 +192,9 @@ endpoint, and marks it joined later.
 A later wire version only appends fields to `Hello`. postcard ignores
 the bytes after the fields it reads, so every build reads `node`, `wire`
 and `digests` from a later build's `Hello`, and reads a `Hello` without
-`seat` from wire version 1. This build speaks version 4 alone: earlier
-versions do not name in a report the route an input was read under, and
+`seat` from wire version 1. This build speaks version 5 alone: earlier
+versions do not say in a report whether a fault halts the sender, those
+before 4 do not name the route an input was read under, and
 those before 3 do not number a voter's processes, which
 [the fence](contact.md#the-fence) needs.
 

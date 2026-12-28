@@ -16,8 +16,8 @@ use common::function::{
     enable, entry, timeline,
 };
 use common::{
-    MS, STUCK, Set, TIMING, again, all_commit, decide_after, decide_from, fences, formed,
-    start_set, with_witness,
+    Lane, MS, STUCK, Set, TIMING, again, all_commit, decide_after, decide_from, fences, formed,
+    keyed, start_set, with_witness,
 };
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
@@ -1709,6 +1709,258 @@ fn engines_that_halt_on_a_shared_or_repeated_fault_do_not_leave() {
         assert!(!replicas.iter().any(diverged), "{halted:?}");
         stop_all(replicas);
     }
+}
+
+/// Where the fault every engine shares falls.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shared {
+    /// `process` panics on the state every engine started with.
+    Panic,
+    /// The command that sets 13 makes `process` panic.
+    PanicOn13,
+    /// Every engine starts with the record of a crash on no command.
+    Crash,
+    /// Every engine starts with the record of a crash on the command that
+    /// sets 13, and `process` still panics on it.
+    CrashOn13,
+}
+
+impl Shared {
+    /// The fault falls on a command, whose Void ends the halt.
+    fn on_command(self) -> bool {
+        matches!(self, Shared::PanicOn13 | Shared::CrashOn13)
+    }
+}
+
+/// Runs every engine of `replicas` with its live reducer, its leader and a
+/// tick thread's catch until all halted by `fault`, sends `set 9` once they
+/// were halted for `halted`, and runs on until every engine commits a tick
+/// computed with it, but one that leaves for a resync. No engine commits a tick while all are halted, and
+/// none another content than its peers.
+fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Duration) {
+    let api = replicas[0].api.unwrap();
+    let send = |to: u32| {
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        let key = format!("to{to}\r\nprefer: respond-async");
+        // Sent again under its key, as a client does that is told to retry.
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let answer = keyed(api, "POST", "/api/v1/commands/set", &body, Some(&key));
+            if answer.1["retryable"] != true || Instant::now() > deadline {
+                return answer;
+            }
+            eprintln!("{fault:?}: {}", answer.1);
+        }
+    };
+    let mut engines = Vec::new();
+    for r in replicas {
+        let splice = Splice::new(0, rate(), 1, false);
+        let applied = mfdk_rt::ring::ring(1).1;
+        let of = (vec![splice], vec![true], 1);
+        let (fence, decider, catch) =
+            mfdk_runtime::replica::fence(r, of.0, of.1, of.2, applied, common::shadow());
+        let armed = catch.arm().unwrap();
+        engines.push(((fence, decider, r.exchange.clone()), catch, armed));
+    }
+    let (mut lanes, mut catches): (Vec<_>, Vec<_>) =
+        (engines.into_iter()).map(|(l, c, a)| (l, (c, a))).unzip();
+    common::leading(replicas, || {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            let first = Harness.first_index_from(rate(), tai_now());
+            let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+            let mut deadline = Instant::now() + halted + STUCK;
+            let mut last = first;
+            // From when `process` panics on 0, since when every engine is
+            // halted, and the request.
+            let mut faults_from = u64::MAX;
+            let mut since = None;
+            let mut asked = false;
+            let mut sent: Option<std::thread::ScopedJoinHandle<'_, (u16, serde_json::Value)>> =
+                None;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "{fault:?}, halted since {since:?}: no tick with 9, answered {}, {:?}",
+                    asked && sent.is_none(),
+                    (replicas.iter())
+                        .map(|r| r.exchange.with(|c, now| {
+                            let held: Vec<_> = c.unresolved_here().collect();
+                            (*c.own(), held, c.diverged(), c.faults(now))
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                if sent.as_ref().is_some_and(|s| s.is_finished()) {
+                    let (status, body) = sent.take().unwrap().join().unwrap();
+                    assert!([200, 202].contains(&status), "{fault:?}: {status} {body}");
+                }
+                let k = last.max(Harness.first_index_from(rate(), tai_now() + 20 * MS));
+                last = k + 1;
+                let mut computed = Vec::new();
+                for (e, rx) in takers.iter_mut().enumerate() {
+                    let taken = loop {
+                        match rx.take(k) {
+                            Take::Uncovered if tai_now() < t(k + 1) => {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Take::Params(p) => break Some(*p),
+                            _ => break None,
+                        }
+                    };
+                    let Some(p) = taken else { continue };
+                    let (catch, armed) = &mut catches[e];
+                    catch.call(armed, t(k), || {
+                        assert!(p != 13 && (p != 0 || k < faults_from), "the function's own");
+                        Outcome::Write
+                    });
+                    computed.push((e, p));
+                }
+                // A lane hands over no tick the reducer halted; the others
+                // hand over theirs.
+                let taken = |e: &usize| computed.iter().any(|c| c.0 == *e);
+                let mut hashes = [0; 3];
+                (computed.iter().zip(&mut hashes)).for_each(|((_, p), h)| *h = *p);
+                let order: Vec<usize> = (0..replicas.len()).filter(taken).collect();
+                let (mut running, mut halts): (Vec<_>, Vec<_>) =
+                    (lanes.drain(..).enumerate()).partition(|(e, _)| order.contains(e));
+                halts.iter_mut().for_each(|(_, l)| l.1.turn(&Harness));
+                let mut decided: Vec<Lane> = running.drain(..).map(|(_, l)| l).collect();
+                let committed = match decided.is_empty() {
+                    true => Vec::new(),
+                    false => decide_from(&mut decided, k, t(k), [0; 3], hashes).0,
+                };
+                running.extend(order.into_iter().zip(decided));
+                running.append(&mut halts);
+                running.sort_by_key(|(e, _)| *e);
+                lanes = running.into_iter().map(|(_, l)| l).collect();
+                if computed.is_empty() {
+                    let all = *since.get_or_insert_with(Instant::now);
+                    // A tick jumped over on a slow host can be the one 13
+                    // applied on. The fault then falls on a later one, on no
+                    // command, and waits for the next command as any other.
+                    let faults = replicas[0].exchange.with(|c, now| c.faults(now));
+                    let on_none = faults.iter().any(|(_, f)| f.commands.is_none());
+                    if !asked && (!fault.on_command() || on_none) && all.elapsed() >= halted {
+                        eprintln!("{fault:?}: 9 follows, faults {faults:?}");
+                        asked = true;
+                        deadline = Instant::now() + STUCK;
+                        sent = Some(s.spawn(|| send(9)));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                let on_air: Vec<u64> = (committed.iter().zip(hashes))
+                    .filter_map(|(c, h)| c.then_some(h))
+                    .collect();
+                assert!(
+                    on_air.windows(2).all(|w| w[0] == w[1]),
+                    "tick {k}: {hashes:?}"
+                );
+                let halts = fault == Shared::Crash || k >= faults_from;
+                assert!(
+                    !on_air.contains(&13) && !(halts && on_air.contains(&0)),
+                    "tick {k}"
+                );
+                // An engine a slow host kept from the command past its deadline
+                // lacks what the others applied, and leaves for a resync.
+                let gone = |r: &&Replica| r.exchange.with(|c, _| c.diverged());
+                let left = replicas.iter().filter(gone).count();
+                let on = committed.iter().filter(|c| **c).count();
+                let all = on > 0 && on + left >= replicas.len();
+                if all && hashes[0] == 9 {
+                    break;
+                }
+                if all && since.is_none() && sent.is_none() && faults_from == u64::MAX {
+                    match fault {
+                        Shared::PanicOn13 => sent = Some(s.spawn(|| send(13))),
+                        Shared::CrashOn13 => {}
+                        _ => faults_from = k + 1,
+                    }
+                } else if all && since.is_some() && fault.on_command() {
+                    // Voided: every engine resumed on the state before it.
+                    break;
+                }
+            }
+        });
+    });
+}
+
+/// Records a crash of `process` at tick start `at` in the store of each of
+/// `engines` engines of `set`, as a process that died left it, in a tick that
+/// applied `applied`.
+fn crash(set: &Set, engines: u32, at: u64, applied: &[[u8; 16]]) {
+    use mfdk_rt::fault::{Record, Stage};
+    for k in 0..engines {
+        let dir = set.path(&k.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (record, _) = Record::open(&dir.join("fault")).unwrap();
+        let mut armed = record.arm().unwrap();
+        let entered = armed.enter(Stage::Process, at, None, applied);
+        entered.write().unwrap();
+    }
+}
+
+/// How long the engines stay halted before the command: past the lead cap
+/// and the lead of [`TIMING`].
+const HALTED: Duration = Duration::from_secs(12);
+
+/// [`a_command_ends_the_halt_of`] a set of three engines, or of two beside a
+/// witness.
+fn a_command_ends(fault: Shared, witness: bool) {
+    let engines = 3 - u32::from(witness);
+    let set = Set::new(engines, witness);
+    if fault == Shared::Crash {
+        crash(&set, engines, tai_now(), &[]);
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (mut replicas, _witness) = match witness {
+        true => {
+            let (replicas, witness) = with_witness(&set, &runtime);
+            (replicas, Some(witness))
+        }
+        false => (start_set(&set), None),
+    };
+    if fault == Shared::CrashOn13 {
+        let term = leader(&replicas).raft.metrics().borrow().current_term;
+        let apply = t(Harness.first_index_from(rate(), tai_now()));
+        let set_13 = commands(apply, term, &[(Cmd::Set { to: 13 }, apply)]);
+        write(&runtime, leader(&replicas), &enable());
+        write(&runtime, leader(&replicas), &set_13);
+        stop_all(replicas);
+        crash(&set, engines, apply, &[[1; 16]]);
+        replicas = (0..engines).map(|k| again(&set, k)).collect();
+    }
+    a_command_ends_the_halt_of(&replicas, fault, HALTED);
+    stop_all(replicas);
+}
+
+// A fault every engine shares halts the whole set, so no engine processes a
+// tick to estimate the time from. The next command ends the halt all the
+// same, however long it lasted, with three engines and with two beside a
+// witness; one the fault falls on is voided, which ends it too.
+#[test]
+fn a_command_ends_a_panic_every_engine_shares() {
+    a_command_ends(Shared::Panic, false);
+    a_command_ends(Shared::Panic, true);
+}
+
+#[test]
+fn a_command_ends_a_crash_every_engine_restarted_on() {
+    a_command_ends(Shared::Crash, false);
+    a_command_ends(Shared::Crash, true);
+}
+
+#[test]
+fn a_command_every_engine_panics_on_is_voided() {
+    a_command_ends(Shared::PanicOn13, false);
+    a_command_ends(Shared::PanicOn13, true);
+}
+
+#[test]
+fn a_command_every_engine_crashed_on_is_voided() {
+    a_command_ends(Shared::CrashOn13, false);
+    a_command_ends(Shared::CrashOn13, true);
 }
 
 // The leader is lost right after its decision hit every engine: the two

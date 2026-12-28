@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, Stop, TIMING, TOLERANCE,
     again, all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_apart_at,
-    decide_at, decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
-    leading, start_set, tend, with_witness, with_witness_of,
+    decide_at, decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed, http,
+    keyed, leading, start_set, tend, with_witness, with_witness_of,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_nmos::connection::{Backend, State, patch};
@@ -4227,35 +4227,6 @@ fn the_ticks_behind_a_waiting_one_are_reported_held() {
     let digests: Vec<_> = ticks.iter().filter_map(held).collect();
     assert_eq!((digests.len(), digests[0]), (4, digests[1]), "read alike");
     assert_eq!(BTreeSet::from_iter(&digests).len(), 3, "{digests:?}");
-}
-
-/// One HTTP/1.1 request to `addr`: the status and the JSON body.
-fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
-    keyed(addr, method, path, body, None)
-}
-
-/// [`http`] under the idempotency key `key`.
-fn keyed(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    body: &str,
-    key: Option<&str>,
-) -> (u16, Value) {
-    use std::io::{Read, Write};
-    let mut stream = std::net::TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(STUCK)).unwrap();
-    let key = key.map_or(String::new(), |k| format!("idempotency-key: {k}\r\n"));
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\n{key}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let status = response[9..12].parse().unwrap();
-    let (_, body) = response.split_once("\r\n\r\n").unwrap();
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
 // Engine 2 is replaced once the log holds more entries than a report lists.

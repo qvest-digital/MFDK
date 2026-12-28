@@ -708,7 +708,8 @@ voided command stand.
 The leader decides each such entry once, in a `Decide` entry
 with a verdict per command, once each command is decidable: some voter
 applied it, its apply point is at or after the point a restamp gets, or
-every engine voter in contact processed past its apply point. The log
+every engine voter in contact processed past its apply point, or is
+halted by a fault and holds the entry unresolved. The log
 holds at most one `Decide` per entry: the leader counts an entry decided
 once its `Decide` is in the leader's log, committed or not, or handed to
 it in the current term, since a second one would find the commands the
