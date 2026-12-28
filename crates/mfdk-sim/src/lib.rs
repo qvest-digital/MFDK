@@ -2383,6 +2383,11 @@ impl Sim<'_> {
                 self.out.withheld += 1;
                 continue;
             }
+            // As the runtime's decider: the state from before a processed
+            // tick goes.
+            if !voter.commands.halts(start) {
+                voter.commands.processed(start);
+            }
             voter.contact.set_processed(Some(end), None);
             let state = match start < ORIGIN + case.hidden_ms * MS {
                 true => 0,

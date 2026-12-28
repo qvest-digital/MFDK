@@ -550,10 +550,22 @@ fn one_halts_with_state(case: &mut Case) {
     one_halts(case);
 }
 
+/// Every voter halts amid the faults, each until a command applies or the
+/// leader voids those its fault falls on.
+fn all_halt(case: &mut Case) {
+    one_halts(case);
+    case.halts_alone = None;
+}
+
 #[test]
 fn random_faults_beside_a_halted_voter_never_split_a_tick() {
     randoms(0..60, one_halts);
     randoms(0..60, one_halts_with_state);
+}
+
+#[test]
+fn random_faults_where_every_voter_halts_never_split_a_tick() {
+    randoms(0..60, all_halt);
 }
 
 /// The fault falls on a command the leader then voids: the halted voter goes
@@ -588,6 +600,12 @@ fn a_voter_halted_after_the_leader_was_replaced_comes_back() {
 fn many_random_faults_beside_a_halted_voter_never_split_a_tick() {
     randoms(910_000..913_000, one_halts);
     randoms(940_000..943_000, one_halts);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_where_every_voter_halts_never_split_a_tick() {
+    randoms(1_000..4_000, all_halt);
 }
 
 #[test]
