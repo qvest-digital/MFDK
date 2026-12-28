@@ -26,13 +26,14 @@ stateDiagram-v2
 
 A successor is an engine voter of the newest configuration, not held
 silent, that neither departs nor reports itself diverged
-(`Contact::successor`). `Drain` returns the
-step for each instant: `HandOver`, `Wait` (unready, the departure
-reported in the contact reports), `Write { until: A }`, or `Leave`,
-naming the step a deadline cut short. A voter whose own `Departure`
-committed withholds every tick from A, or from when it learnt of the
-commit if that was later, for the skew budget, so the merge reads it as
-skipped from there.
+(`Contact::successor`). A diverged leader, and a witness where no such
+engine stays, [hand over to a departing one
+too](#the-hand-over-by-silence). `Drain` returns the step for each
+instant: `HandOver`, `Wait` (unready, the departure reported in the
+contact reports), `Write { until: A }`, or `Leave`, naming the step a
+deadline cut short. A voter whose own `Departure` committed withholds
+every tick from A, or from when it learnt of the commit if that was
+later, for the skew budget, so the merge reads it as skipped from there.
 
 Once its writers are released, however it came to leave, an engine sends
 one last contact report and then none: it decides no tick, while its
