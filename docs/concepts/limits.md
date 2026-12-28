@@ -184,6 +184,24 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **State kept, and a read missed at the wrong moment.** The engine on air
   misses a read just as another returns on a unit from before it. The other
   writes beside it until a report tells it of that tick.
+- **State kept, and only L2 outputs.** Nothing compares the memories of the
+  engines. One whose memory went another way can go on air with it, for example
+  after a read missed or a [memory
+  reset](commit-and-withhold.md#a-reset-of-the-memory) while another engine
+  joins, a command that applied late, or a snapshot taken in while it runs. Two
+  engines then write different content until one of them joins again. To avoid
+  it, declare an output that shows the memory `Identity::L3`, equal bit for bit
+  on every engine: the first unit of it that differs takes an engine off the
+  air. An NMOS sender that is switched off compares nothing meanwhile. Or run
+  the function as a singleton, which has no second writer.
+- **State kept, a wrong memory, and units that look equal.** An engine that
+  joins while the engine it copies resets its memory can end up with another
+  memory. Hashed outputs do not show it while they look equal, as on black or
+  silence, and one equal unit puts the engine on air. From the first unit that
+  differs both write, until that unit is compared: about 140 ms in the
+  simulation where every unit is hashed whole, and up to about 1 s longer for
+  [sampled](verification.md#unit-hashes) video. The engine then leaves and joins
+  again.
 - **A difference nobody compares.** L2 outputs are not compared, video is
   [sampled](verification.md#unit-hashes), and engines that are all silent or
   black look equal whatever state they hold. If one engine is wrong, delete
