@@ -101,6 +101,18 @@ fn a_name_that_is_no_dns_label_is_an_error() {
     assert!(!tmp.path().join("Demo").exists());
 }
 
+// The descriptor refuses such a name too, but only once the scaffold is
+// written and built.
+#[test]
+fn a_name_the_runtime_takes_is_refused_before_anything_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    for name in ["input", "mxl-demo"] {
+        refused(&new(tmp.path(), &config, name), 2, "take this name");
+        assert!(!tmp.path().join(name).exists());
+    }
+}
+
 // The binary under test is built without MFDK_SOURCE_REV, so with no
 // checkout it names no MFDK to pin, and says so before writing.
 #[test]

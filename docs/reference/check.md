@@ -55,7 +55,9 @@ docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" mfdk-builder:hos
 `--breaking` marks the change breaking, so MFDK-KEY-003 passes a changed
 or dropped command at the same version; a scaffold's CI passes it when
 the pull request's title or a commit subject since the last `v*` tag
-carries the `!` release-please bumps the major version for.
+carries the `!` release-please bumps the major version for. A running
+set still refuses the release: it takes a
+[new installation](../concepts/limits.md#which-updates-keep-the-output).
 Editing the pull request title reruns the check.
 
 The golden step reads merged rows at the merge base of HEAD and
@@ -68,7 +70,9 @@ descriptor, lock and golden rows from the checkout.
 In the scaffold, run `MFDK_BLESS=1 cargo test --locked` to update the
 descriptor and lock. Then use the guide's `mfdk_bless --base HEAD`
 helper to run `mfdk bless` in the builder and refresh the golden rows. See [Raise the
-compute version](../guides/first-function.md#4-raise-the-compute-version).
+compute version](../guides/first-function.md#4-raise-the-compute-version),
+which a running set may not take
+[by an update](../concepts/limits.md#which-updates-keep-the-output).
 
 The other declared triple's `unit` and `golden` results are `skip` with
 reason `ci`: they run only natively, in the CI cell of that arch, and
@@ -119,7 +123,10 @@ ns, as `urn:x-mxl:option:history_duration/v1.0` in the `options.json` at
 the MXL domain's root, and a flow created before the change keeps its
 history. A longer one takes more [memory](chart.md#pods). A finding never
 fails the step. An input at a larger margin than the reference reader's,
-such as one of an ordered merge, needs more.
+such as one of an ordered merge, needs more. One whose flow is absent at the
+first start is at two periods, 80 ms at 25p
+([Margin floor](../concepts/verification.md#margin-floor)). With a compute of
+2 ms that takes 172 ms readable: 200 ms leaves 160 ms, 240 ms leaves 200 ms.
 
 ## Kind
 

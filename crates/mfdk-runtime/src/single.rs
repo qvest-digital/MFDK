@@ -2,13 +2,21 @@
 //!
 //! Commands take the replicated path with no quorum. The leader of
 //! [`mfdk_replica::leader`] stamps each against a contact core of one voter,
-//! its processed end the start of the tick being run. Every entry, a
-//! command's or an observation of an input, is appended to the
-//! [`Journal`] and `fdatasync`ed before it is applied to the timeline
-//! and before its command is answered. A restart replays the journal into
-//! the timeline, from its snapshot when it has one. A fatal signal in
-//! `reduce` is written to a fault record beside the journal, which the
-//! restart halts on.
+//! its processed end the start of the tick being run.
+//!
+//! The journal thread (`crate::writer`) alone waits for the disk. It
+//! `fdatasync`s each command to the [`Journal`] as received, and only then
+//! is the command stamped and applied to the timeline. Its entry, with the
+//! stamp, is written behind that, and the command answered once the entry
+//! is on disk: one answered applies at the point the answer names, also
+//! after a crash or a power loss. The entry of an observation or of a fault
+//! verdict is written behind too; a restart that lacks it observes or
+//! decides again.
+//!
+//! A restart replays the journal into the timeline, from its snapshot when
+//! it has one, and stamps the commands it holds without a stamp anew, in
+//! the order received. A fatal signal in `reduce` is written to a fault
+//! record beside the journal, which the restart halts on.
 //!
 //! The singleton's tick thread runs `process` under a [`Catch`], as a
 //! replica's does, and [`Single::caught`] plays the decider's part off RT:
@@ -24,15 +32,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
 use mfdk_replica::contact::{Contact, Timing};
 use mfdk_replica::decide::Stage;
-use mfdk_replica::entry::{Body, CommandDigest, CommandId, Decls, Entry, Stamp};
+use mfdk_replica::entry::{Body, CommandDigest, Decls, Entry, Envelope};
 use mfdk_replica::exchange::tai_now;
-use mfdk_replica::journal::Journal;
+use mfdk_replica::journal::{self, Journal};
 use mfdk_replica::leader::{Forward, Leader};
 use mfdk_replica::net::CommandCall;
 use mfdk_replica::observe::{Liveness, Observed};
@@ -46,19 +54,20 @@ use mfdk_time::{IndexMath, Rate};
 use openraft::{CommittedLeaderId, LogId};
 use serde_json::Value;
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::arrivals::{Seen, own, records};
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::replica::api::{self, Alone, Fixed};
 use crate::replica::{Live, exit, fault_record};
+use crate::writer::{Received, Writer};
 
 /// What a singleton's log starts from.
 pub struct Start<'a> {
     pub descriptor: &'a Value,
-    /// The timing the contact core holds, and the tick rate and least lead
-    /// the stamp starts from.
+    /// The timing of a set, whose lead cap the contact core holds, and the
+    /// tick rate the stamp starts from.
     pub timing: Timing,
     pub tick_rate: Rate,
     pub tau: u64,
@@ -86,17 +95,18 @@ pub struct Single {
     /// The fault the record held at start, which the reducer halts the
     /// replayed state on.
     pub recorded: Option<Recorded>,
-    journal: Journal,
+    writer: Writer,
+    /// The index of the last entry applied.
+    last: u64,
     liveness: Liveness,
     /// Per input, its IS-05 command.
     receivers: Vec<String>,
     leader: Option<Leader>,
     contact: Contact,
-    calls: mpsc::Receiver<CommandCall>,
     own: mpsc::Sender<CommandCall>,
-    parked: BTreeMap<CommandId, oneshot::Sender<Result<Stamp, Forward>>>,
     known: Vec<(String, CommandDigest)>,
     decls: Decls,
+    /// The index of the last entry on disk.
     applied: Arc<AtomicU64>,
     me: u64,
     lead: (Rate, u64),
@@ -169,9 +179,7 @@ impl Single {
         let component = &start.descriptor["components"][0];
         let mut known = crate::replica::command_digests(start.descriptor);
         let mut decls = api::decls(component);
-        let receivers = (start.fixed.inputs.iter())
-            .map(|(name, _)| crate::routes::command("receiver", name))
-            .collect();
+        let receivers = crate::routes::receivers(&start.fixed.inputs);
         for name in &start.is05 {
             known.insert(name.clone(), mfdk_replica::entry::is05_digest(name));
             decls.insert(name.clone(), crate::nmos::is05_decl(name));
@@ -188,8 +196,7 @@ impl Single {
                 _ => Exit::error(message),
             }
         })?;
-        let first_start =
-            found.snapshot.is_none() && found.entries.is_empty() && found.retained.is_empty();
+        let first_start = found == journal::Recovered::default();
         if let Some((index, state)) = &found.snapshot {
             commands.install(state, Some(at(*index))).map_err(exit)?;
         }
@@ -201,6 +208,16 @@ impl Single {
             commands.apply(at(*index), Some(body)).map_err(exit)?;
             log.push((*index, Entry::decode(body).map_err(exit)?));
         }
+        let mut replayed = Vec::new();
+        for (number, bytes) in found.commands {
+            let envelope: Envelope = postcard::from_bytes(&bytes)
+                .map_err(|e| Exit::error(format!("journal command {number}: {e}")))?;
+            replayed.push(Received {
+                number,
+                envelope,
+                caller: None,
+            });
+        }
         log::log(
             events::JOURNAL_REPLAYED,
             &format!("journal replayed: {} entries", found.entries.len()),
@@ -209,26 +226,38 @@ impl Single {
                 "snapshot": found.snapshot.as_ref().map(|(i, _)| i),
             }),
         );
+        // No peer to wait for: no window, no clock skew, no hold. The margin
+        // counts from a processed end behind the clock; the one here is the
+        // start of the tick being reduced.
+        let timing = Timing {
+            w: 0,
+            g: 0,
+            d: 0,
+            m: 0,
+            ..start.timing
+        };
         let me = mfdk_replica::draw();
         let (own, calls) = mpsc::channel(1024);
+        let last = journal.last();
+        let applied = Arc::new(AtomicU64::new(last));
+        let writer = Writer::start(journal, replayed, calls, applied.clone(), record)?;
         let mut single = Single {
             is12: None,
             commands: Live::new(commands),
             record,
             recorded,
-            applied: Arc::new(AtomicU64::new(journal.last())),
-            journal,
+            applied,
+            writer,
+            last,
             liveness: Liveness::new(start.tau),
             receivers,
             leader: None,
-            contact: Contact::alone(me, start.timing),
-            calls,
+            contact: Contact::alone(me, timing),
             own,
-            parked: BTreeMap::new(),
             known: known.into_iter().collect(),
             decls,
             me,
-            lead: (start.tick_rate, start.timing.lead_min()),
+            lead: (start.tick_rate, timing.lead_min()),
             log,
             first_start,
             side: None,
@@ -342,62 +371,52 @@ impl Single {
             c.processed(start);
             if side.recorded.is_some_and(|at| start >= at) {
                 side.recorded = None;
-                if let Err(e) = self.record.clear() {
-                    log::log(
-                        events::FAULT_RECORD_NOT_CLEARED,
-                        &format!("fault record not cleared: {e}"),
-                        Value::Null,
-                    );
-                }
+                self.writer.clear_fault();
             }
         }
         side.view.publish(Halts::new(c.halt_intervals()), taken);
     }
 
-    /// Appends `entry`, applies it, and compacts the journal when it is
-    /// due. The entry is on disk before it applies.
-    fn write(&mut self, entry: &Entry) -> Result<u64, Exit> {
-        let bytes = entry
+    /// Applies `entry` and returns its record, for the caller to hand to
+    /// the journal thread.
+    fn apply(&mut self, entry: &Entry) -> Result<journal::Record, Exit> {
+        let body = entry
             .encode()
             .map_err(|_| Exit::error("an entry is too large"))?;
-        let index = (self.journal.append(&bytes))
-            .map_err(|e| Exit::error(format!("journal append: {e}")))?;
+        let index = self.last + 1;
         let mut commands = self.commands.get();
-        commands.apply(at(index), Some(&bytes)).map_err(exit)?;
-        self.applied.store(index, Ordering::Relaxed);
+        commands.apply(at(index), Some(&body)).map_err(exit)?;
+        self.last = index;
         self.contact.note_commit(at(index));
         self.log.push((index, entry.clone()));
-        if self.journal.due() {
-            // A fault can still fall on a command whose tick is not
-            // processed, and its Void needs the command's entry.
-            let keep = commands.unprocessed();
-            (self.journal.compact(&commands.encode(), keep))
-                .map_err(|e| Exit::error(format!("journal compact: {e}")))?;
-            self.log.retain(|(i, _)| keep.is_some_and(|k| *i >= k));
-        }
-        Ok(index)
+        Ok(journal::Record::Entry { index, body })
     }
 
-    /// Appends and applies the observations of `seen`, taken at `now`, to
+    /// Applies and hands to the journal the observations of `seen`, taken at `now`, to
     /// apply at `start`: `InputLiveness` once an input's readability held
     /// against its state for the hold, `InputFlow` and `InputHistory` as a
     /// set of one engine enters them. What was seen under another route than
-    /// the input reads by at `start` says nothing of it there.
+    /// the input reads by at `start` says nothing of it there, and nothing
+    /// was seen yet under the route of an activation still to apply at
+    /// `start`.
+    ///
+    /// Ends with the exit of a journal write that failed.
     pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) -> Result<(), Exit> {
+        self.writer.check()?;
         let bodies: Vec<Body> = {
             let commands = self.commands.get();
             let observed = commands.observed();
             let there = |input: u16| {
-                let command = self.receivers.get(usize::from(input));
-                let route = command.and_then(|c| crate::routes::route_at(observed, c, start));
-                route.map_or(0, |r| r.at) == seen[usize::from(input)].route
+                let input = usize::from(input);
+                let command = self.receivers.get(input);
+                command.map_or(0, |c| commands.route(c, start)) == seen[input].route
             };
             let mut bodies: Vec<Body> = (0..)
                 .zip(seen)
                 .filter_map(|(input, s)| {
                     let live = observed.live_at(input, start);
                     let vote = there(input).then_some(s.readable);
-                    let live = self.liveness.observe(input, live, vote, now)?;
+                    let live = self.liveness.observe(input, live, vote, s.route, now)?;
                     Some(Body::InputLiveness {
                         input,
                         live,
@@ -411,45 +430,77 @@ impl Single {
             bodies.extend(observed.input_entries(&records, 1, own, start));
             bodies
         };
+        let mut records = Vec::new();
         for body in bodies {
-            let entry = Entry {
+            records.push(self.apply(&Entry {
                 e_ns: start,
                 floor_ns: 0,
                 body,
-            };
-            self.write(&entry)?;
+            })?);
+        }
+        if !records.is_empty() {
+            self.writer.write(records, Vec::new());
         }
         Ok(())
     }
 
     /// One turn of the leader at `now`, the tick starting at `start` being
-    /// the one the state is reduced through: stamps what arrived, writes
-    /// the entries and answers each command with its stamp.
+    /// the one the state is reduced through: stamps the commands that are on
+    /// disk, applies the entries, and hands them to the journal thread with
+    /// each command's answer. Ends with the exit of a journal write that
+    /// failed.
     pub fn turn<M: IndexMath>(&mut self, math: &M, start: u64, now: u64) -> Result<(), Exit> {
+        self.writer.check()?;
+        if self.writer.due() {
+            let commands = self.commands.get();
+            // A fault can still fall on a command whose tick is not
+            // processed, and its Void needs the command's entry.
+            let keep = commands.unprocessed();
+            self.writer.compact(commands.encode(), keep);
+            self.log.retain(|(i, _)| keep.is_some_and(|k| *i >= k));
+        }
         self.contact.set_processed(Some(start), None);
         let mut leader = self.leader.take().unwrap_or_else(|| {
+            self.writer.open();
             Leader::new(
                 Lead::new(math, self.lead.0, self.lead.1),
                 self.decls.clone(),
             )
         });
-        while let Ok(call) = self.calls.try_recv() {
-            let id = call.envelope.id;
-            match leader.receive(call.envelope) {
-                Ok(()) => {
-                    self.parked.insert(id, call.answer);
-                }
-                Err(r) => {
-                    let _ = call.answer.send(Err(Forward::Refused(r)));
-                }
-            }
-        }
+        let (mut settled, mut callers, mut answers) = (None, BTreeMap::new(), Vec::new());
         // A command its turn comes too late for, as one posted in the
         // start hold before any turn runs: the API answered it
         // `not_applied`, so it must not commit.
         let wait = (api::WAIT - api::UNQUEUE_MARGIN).as_nanos() as u64;
-        for id in leader.unqueue(now.saturating_sub(wait)) {
-            self.answer(id, Err(Forward::NotLeading));
+        let stale = now.saturating_sub(wait);
+        while let Some(command) = self.writer.received() {
+            settled = Some(command.number);
+            let Received {
+                envelope, caller, ..
+            } = command;
+            let id = envelope.id;
+            let taken = match &caller {
+                Some(_) if envelope.received.tai < stale => Err(Forward::NotLeading),
+                // Nobody was told of its stamp, and the process died of it:
+                // dropped, as a verdict voids one whose stamp is on disk.
+                None if self.died_of(id.0) => {
+                    let (id, name) = (mfdk_api::id_string(id), &envelope.name);
+                    log::log(
+                        events::FAULT_COMMAND_DROPPED,
+                        &format!(
+                            "command {id} ({name}) dropped: the process died in a call that ran on it"
+                        ),
+                        serde_json::json!({"id": id, "name": name}),
+                    );
+                    Err(Forward::NotLeading)
+                }
+                _ => leader.receive(envelope).map_err(Forward::Refused),
+            };
+            match (taken, caller) {
+                (Ok(()), Some(caller)) => drop(callers.insert(id, caller)),
+                (Err(why), Some(caller)) => answers.push((caller, Err(why))),
+                (_, None) => {}
+            }
         }
         let announced = [self.known.as_slice()];
         let enable = to_enable(
@@ -458,25 +509,24 @@ impl Single {
         );
         let turn = (leader.queued() || !enable.is_empty()).then(|| {
             let commands = self.commands.get();
-            let next = self.journal.last() + 1;
+            let next = self.last + 1;
             let admission = commands.admission();
             leader.turn(math, &mut self.contact, admission, &announced, 1, next, now)
         });
-        let mut written = Ok(());
-        for (id, why) in turn.iter().flat_map(|t| &t.refused) {
-            self.answer(*id, Err(Forward::Refused(*why)));
+        // Alone the leader always has an estimate, so it stamps or refuses
+        // all it took: what `settled` says.
+        debug_assert!(!leader.queued());
+        let turn = turn.unwrap_or_default();
+        for (id, why) in turn.refused {
+            answers.extend(callers.remove(&id).map(|c| (c, Err(Forward::Refused(why)))));
         }
-        for entry in turn.into_iter().flat_map(|t| t.entries) {
-            match self.write(&entry) {
-                Ok(index) => leader.written(index, &entry, now),
-                Err(e) => {
-                    written = Err(e);
-                    break;
-                }
-            }
+        let mut records = Vec::new();
+        for entry in turn.entries {
+            records.push(self.apply(&entry)?);
+            leader.written(self.last, &entry, now);
             if let Body::Commands(commands) = &entry.body {
                 for (envelope, stamp) in commands {
-                    self.answer(envelope.id, Ok(*stamp));
+                    answers.extend(callers.remove(&envelope.id).map(|c| (c, Ok(*stamp))));
                 }
             }
         }
@@ -486,17 +536,24 @@ impl Single {
         self.contact.set_fault(self.commands.get().fault());
         let (verdicts, _) = leader.faults(math, &mut self.contact, &self.log, |_, _| true, 1, now);
         for entry in verdicts {
-            if written.is_ok() {
-                written = self.write(&entry).map(drop);
-            }
+            records.push(self.apply(&entry)?);
+        }
+        records.extend(settled.map(journal::Record::Settled));
+        if !records.is_empty() {
+            self.writer.write(records, answers);
         }
         self.leader = Some(leader);
-        written
+        Ok(())
     }
 
-    fn answer(&mut self, id: CommandId, answer: Result<Stamp, Forward>) {
-        if let Some(tx) = self.parked.remove(&id) {
-            let _ = tx.send(answer);
-        }
+    /// Whether the fault the record held at start is of a call that ran on
+    /// the command `id`.
+    fn died_of(&self, id: [u8; 16]) -> bool {
+        let call = self.recorded.as_ref().and_then(|f| f.call.as_ref());
+        call.is_some_and(|c| c.applied.contains(&id))
     }
 }
+
+#[cfg(test)]
+#[path = "single_lane_test.rs"]
+mod lane_test;

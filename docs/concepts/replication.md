@@ -192,8 +192,9 @@ endpoint, and marks it joined later.
 A later wire version only appends fields to `Hello`. postcard ignores
 the bytes after the fields it reads, so every build reads `node`, `wire`
 and `digests` from a later build's `Hello`, and reads a `Hello` without
-`seat` from wire version 1. This build speaks version 3 alone: earlier
-versions do not number a voter's processes in its reports, which
+`seat` from wire version 1. This build speaks version 4 alone: earlier
+versions do not name in a report the route an input was read under, and
+those before 3 do not number a voter's processes, which
 [the fence](contact.md#the-fence) needs.
 
 ## Peer certificates
@@ -221,17 +222,36 @@ A failed issue keeps the current leaf, increments
 The voter tries again at its next read of the CA. Each logs once as it
 starts failing.
 
-Rotate the CA without a restart in three writes to the Secret.
-After each write, confirm every voter has loaded the update before
-continuing. The runtime exposes no identifier for the loaded trust bundle.
-Expiry metrics and a quiet log cannot confirm both certificates are
-trusted. Stop before switching keys or removing the old certificate
-if you cannot confirm the update on every voter.
+### Rotate the peer CA
+
+Make a new P-256 CA certificate and key, here for five years:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 1825 -subj /CN=mfdk-peer-ca -keyout new.key -out new.crt
+```
+
+Then write the Secret `<release>-<component>-peer-ca` three times:
 
 1. `ca.crt` holds the old and the new certificate; `ca.key` stays.
-2. `ca.key` is the new key; every voter reissues its leaf from the new
+2. `ca.key` is the new key; every voter issues its leaf from the new
    certificate.
 3. `ca.crt` holds the new certificate alone.
+
+Every voter has to hold one write before the next is made, else some
+refuse the leaves of others. No metric or log line shows which
+certificates a voter trusts, but a new pod reads the Secret as it starts.
+So after each write replace the voters, the witness included, one at a
+time: `kubectl delete pod POD`, and the next one only once
+[every voter is ready](runtime.md#an-unready-pod) again. The output goes
+on, and the set keeps its commands. After the second write
+`mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}` gives the new
+certificate's expiry on every voter.
+
+Do not roll back to the revision of the install after that: it holds the
+old CA. The rollback ends in a conflict, or puts the old CA back with
+`--force-conflicts`. Upgrade to the old version instead, as after a
+[revoked key](../reference/chart.md#revoke-a-key).
 
 TLS checks that a peer's certificate chains to a certificate in
 `ca.crt`. After the `Hello` exchange, a seated voter checks the peer's

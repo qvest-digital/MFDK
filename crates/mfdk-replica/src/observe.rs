@@ -391,8 +391,9 @@ pub fn required_margin(arrival_p9999: u64) -> u64 {
 #[derive(Clone, Debug)]
 pub struct Liveness {
     hold: u64,
-    /// Per input, the vote against the committed state and since when.
-    pending: BTreeMap<u16, (bool, u64)>,
+    /// Per input, the vote against the committed state, the route it is on
+    /// and since when.
+    pending: BTreeMap<u16, (bool, u64, u64)>,
 }
 
 impl Liveness {
@@ -409,21 +410,24 @@ impl Liveness {
     /// [`crate::contact::Contact::readable_vote`]) against its committed
     /// state `live`; returns the state to enter as [`Body::InputLiveness`]
     /// once the vote for it held, and again each hold after while `live`
-    /// is still the other.
+    /// is still the other. A vote counts for the `route` the input reads by,
+    /// the apply point of its activation
+    /// ([`crate::timeline::Commands::route`]), and holds anew on another.
     pub fn observe(
         &mut self,
         input: u16,
         live: bool,
         vote: Option<bool>,
+        route: u64,
         now: u64,
     ) -> Option<bool> {
         let Some(v) = vote.filter(|&v| v != live) else {
             self.pending.remove(&input);
             return None;
         };
-        let (to, since) = *self.pending.entry(input).or_insert((v, now));
-        if to != v {
-            self.pending.insert(input, (v, now));
+        let (to, on, since) = *self.pending.entry(input).or_insert((v, route, now));
+        if (to, on) != (v, route) {
+            self.pending.insert(input, (v, route, now));
         } else if now.saturating_sub(since) >= self.hold {
             self.pending.remove(&input);
             return Some(v);
@@ -1959,23 +1963,28 @@ mod tests {
     #[test]
     fn an_input_changes_state_once_the_vote_held() {
         let mut l = Liveness::new(TAU);
-        assert_eq!(l.observe(0, true, Some(false), 0), None);
-        assert_eq!(l.observe(0, true, Some(false), 59 * MS), None);
-        assert_eq!(l.observe(0, true, Some(false), 60 * MS), Some(false));
+        let mut on = |at, input, live, vote, now| l.observe(input, live, vote, at, now);
+        assert_eq!(on(0, 0, true, Some(false), 0), None);
+        assert_eq!(on(0, 0, true, Some(false), 59 * MS), None);
+        assert_eq!(on(0, 0, true, Some(false), 60 * MS), Some(false));
         // Not committed yet: entered again a hold later.
-        assert_eq!(l.observe(0, true, Some(false), 80 * MS), None);
-        assert_eq!(l.observe(0, true, Some(false), 140 * MS), Some(false));
-        assert_eq!(l.observe(0, false, Some(true), 150 * MS), None);
-        assert_eq!(l.observe(0, false, None, 170 * MS), None, "no vote resets");
-        assert_eq!(l.observe(0, false, Some(true), 190 * MS), None);
-        assert_eq!(l.observe(0, false, Some(true), 249 * MS), None);
-        assert_eq!(l.observe(0, false, Some(true), 250 * MS), Some(true));
+        assert_eq!(on(0, 0, true, Some(false), 80 * MS), None);
+        assert_eq!(on(0, 0, true, Some(false), 140 * MS), Some(false));
+        assert_eq!(on(0, 0, false, Some(true), 150 * MS), None);
+        assert_eq!(on(0, 0, false, None, 170 * MS), None, "no vote resets");
+        assert_eq!(on(0, 0, false, Some(true), 190 * MS), None);
+        assert_eq!(on(0, 0, false, Some(true), 249 * MS), None);
+        assert_eq!(on(0, 0, false, Some(true), 250 * MS), Some(true));
         // A vote for the committed state resets.
-        assert_eq!(l.observe(1, true, Some(false), 0), None);
-        assert_eq!(l.observe(1, true, Some(true), 30 * MS), None);
-        assert_eq!(l.observe(1, true, Some(false), 40 * MS), None);
-        assert_eq!(l.observe(1, true, Some(false), 99 * MS), None);
-        assert_eq!(l.observe(1, true, Some(false), 100 * MS), Some(false));
+        assert_eq!(on(0, 1, true, Some(false), 0), None);
+        assert_eq!(on(0, 1, true, Some(true), 30 * MS), None);
+        assert_eq!(on(0, 1, true, Some(false), 40 * MS), None);
+        assert_eq!(on(0, 1, true, Some(false), 99 * MS), None);
+        assert_eq!(on(0, 1, true, Some(false), 100 * MS), Some(false));
+        // It holds anew once the input reads by another route.
+        assert_eq!(on(0, 2, true, Some(false), 0), None);
+        assert_eq!(on(9, 2, true, Some(false), 60 * MS), None);
+        assert_eq!(on(9, 2, true, Some(false), 120 * MS), Some(false));
         assert_eq!(Liveness::new(100 * MS).hold, 200 * MS);
     }
 
@@ -1984,6 +1993,7 @@ mod tests {
             input,
             history_ns,
             flow,
+            route: 0,
         }
     }
 

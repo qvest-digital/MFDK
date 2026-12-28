@@ -71,14 +71,14 @@ tests:
       - equal: {path: spec.preference, value: Ordered}
       - equal: {path: spec.skewBudget, value: 40ms}
   - it: leaves the input lateness histogram off unless the values turn it on
-    documentSelector: &config {path: metadata.name, value: r-config}
+    documentSelector: *engine
     asserts:
-      - matchRegex: {path: 'data["parameters.json"]', pattern: '"metrics":\{"inputLatenessHistogram":false\}'}
+      - matchRegex: {path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/parameters.json"]', pattern: '"metrics":\{"inputLatenessHistogram":false\}'}
   - it: hands a configured input lateness histogram to the runtime
     set: {metrics: {inputLatenessHistogram: true}}
-    documentSelector: *config
+    documentSelector: *engine
     asserts:
-      - matchRegex: {path: 'data["parameters.json"]', pattern: '"metrics":\{"inputLatenessHistogram":true\}'}
+      - matchRegex: {path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/parameters.json"]', pattern: '"metrics":\{"inputLatenessHistogram":true\}'}
   - it: refuses a metrics key the function does not offer
     set: {metrics: {other: true}}
     asserts:

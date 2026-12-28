@@ -4,39 +4,46 @@ release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml, modes/timecode/n.yaml]
 tests:
   - it: hands the parameters, the mode and timing keys and the io to the runtime
-    documentSelector: {path: metadata.name, value: r-config}
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
-      - equal: {path: metadata.name, value: r-config}
       - equal:
-          path: 'data["parameters.json"]'
+          path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/parameters.json"]'
           value: '{"drop_frame":false,"grain_rate":{"denominator":1,"numerator":50},"redundancy":{"enabled":true,"witness":false},"tai_utc_s":37,"timing":{"aheadMs":0,"raiseMs":1},"utc_offset_s":0}'
-      - matchRegex: {path: 'data["io.json"]', pattern: '"port":"timecode"'}
+      - matchRegex: {path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/io.json"]', pattern: '"port":"timecode"'}
   - it: refuses a timing key the function does not offer
     set: {timing: {holdMs: 5}}
     asserts:
       - failedTemplate: {errorPattern: "holdMs"}
   - it: takes a write-ahead up to the domain's declared maximum
     set: {timing: {aheadMs: 5}}
-    documentSelector: {path: metadata.name, value: r-config}
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
-      - matchRegex: {path: 'data["parameters.json"]', pattern: '"aheadMs":5'}
+      - matchRegex: {path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/parameters.json"]', pattern: '"aheadMs":5'}
   - it: refuses a write-ahead past the domain's declared maximum
     set: {timing: {aheadMs: 41}}
     asserts:
       - failedTemplate: {errorPattern: "aheadMs"}
-  # The two tests below share one checksum: the configuration is part of
-  # the engine pod template, so a change to it rolls the engines.
-  - it: stamps the engine pod template with the configuration's checksum
+  # A volume over an object an upgrade changes in place would hand an old
+  # pod the new settings as its container restarts.
+  - it: gives each engine pod the settings of its own template
     documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
-      - equal: &staticConfig
-          path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/static-config"]'
-          value: 1f293997aaca467e44d1b38ce4cac956b9451ac65a5bef97fd40b804a7764241
-  - it: restarts the engines when the configuration changes
-    set: {config: {utc_offset_s: 3600}}
-    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            downwardAPI:
+              items:
+                - {path: io.json, fieldRef: {fieldPath: "metadata.annotations['mfdk.qvest-digital.com/io.json']"}}
+                - {path: parameters.json, fieldRef: {fieldPath: "metadata.annotations['mfdk.qvest-digital.com/parameters.json']"}}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: config, mountPath: /etc/mfdk/config, readOnly: true}
+  - it: keeps an empty ConfigMap, whose UID is the instance's identity
+    documentSelector: {path: metadata.name, value: r-config}
     asserts:
-      - notEqual: *staticConfig
+      - equal: {path: kind, value: ConfigMap}
+      - notExists: {path: data}
   - it: runs the engine as a restricted pod with its identity and contract
     documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
@@ -84,9 +91,13 @@ tests:
         contains:
           path: spec.template.spec.containers[0].volumeMounts
           content: {name: config, mountPath: /run/mxl/domain_def.json, subPath: domain_def.json, readOnly: true}
-      - documentSelector: {path: metadata.name, value: r-config}
+      - documentSelector: *engine
+        contains:
+          path: spec.template.spec.volumes[1].downwardAPI.items
+          content: {path: domain_def.json, fieldRef: {fieldPath: "metadata.annotations['mfdk.qvest-digital.com/domain_def.json']"}}
+      - documentSelector: *engine
         matchRegex:
-          path: data["domain_def.json"]
+          path: spec.template.metadata.annotations["mfdk.qvest-digital.com/domain_def.json"]
           pattern: '"id":"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"'
   - it: leaves the id of a domain from elsewhere to its owner
     set: {mxl: {csi: {enabled: false}, volume: {hostPath: {path: /run/mxl/domain}}}}
@@ -95,8 +106,8 @@ tests:
         notContains:
           path: spec.template.spec.containers[0].volumeMounts
           content: {name: config, mountPath: /run/mxl/domain_def.json, subPath: domain_def.json, readOnly: true}
-      - documentSelector: {path: metadata.name, value: r-config}
-        notExists: {path: 'data["domain_def.json"]'}
+      - documentSelector: *engine
+        notExists: {path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/domain_def.json"]'}
   - it: gives a soft-rt engine Burstable resources with memory request equal to limit
     documentSelector: *engine
     asserts:

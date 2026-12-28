@@ -161,9 +161,9 @@ fn a_restarting_upgrade_rolls_both_sets_on_one_configuration() {
         let is_engine = |s: &&Value| s["spec"]["replicas"] == 2;
         let engine = sets.iter().find(is_engine).unwrap();
         let witness = sets.iter().find(|s| !is_engine(s)).unwrap();
-        let config = &engine["spec"]["template"]["metadata"]["annotations"]["mfdk.qvest-digital.com/static-config"];
-        assert!(config.is_string());
-        ([template(engine), template(witness)], config.clone())
+        let settings = &engine["spec"]["template"]["metadata"]["annotations"];
+        assert!(settings["mfdk.qvest-digital.com/parameters.json"].is_string());
+        ([template(engine), template(witness)], settings.clone())
     };
     let rolled = cases::restarting(configured.clone(), cases::ROLLED_S);
     let mut keyed = rolled.clone();

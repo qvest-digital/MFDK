@@ -91,7 +91,7 @@ kubectl wait --for=create --for=condition=Ready pod/timecode-tcgen-0 --timeout=1
 ```
 
 Helm prints `STATUS: deployed`, and kubectl `pod/timecode-tcgen-0
-condition met` once the pod is ready. Its log is JSON lines;
+condition met` twice, once per `--for`, the second as the pod is ready. Its log is JSON lines;
 the line with `"event":"readiness"` says `"ready":true`:
 
 ```sh

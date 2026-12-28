@@ -55,6 +55,7 @@ mod supervisor;
 #[cfg(test)]
 mod test_support;
 pub mod verifier;
+mod writer;
 
 use std::io::Write;
 use std::path::Path;
@@ -69,6 +70,7 @@ use mfdk_describe::describe::{Fill, Port};
 use mfdk_describe::descriptor::{self, compute_at, hold_refusal, within_half_tick};
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
+use mfdk_describe::timing::Latency;
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, check_scan, geometry, lateness};
 use mfdk_mxl::member_flow_id;
@@ -2051,13 +2053,10 @@ const INPUTS_WAIT: Duration = Duration::from_secs(120);
 /// ([`replica::input_floor`]), each from its flow's definition as `read`
 /// gives it, and the names of the inputs on the default floor. While some
 /// are not there, `wait` waits with their names and returns false once the
-/// wait is over; a followed input still absent then takes no floor, as the
-/// lane waits for it, and any other the default floor, its configured one
-/// or `max(2 periods, 12 ms)`.
+/// wait is over; an input still absent then takes [`absent_margin`].
 fn starting_margin(
     inputs: &[InputSpec],
-    followed: &[u16],
-    (rate, block, g): (Rate, u64, u64),
+    (rate, block, depth, g): (Rate, u64, u8, u64),
     read: impl Fn(&str) -> Option<String>,
     mut wait: impl FnMut(&[&str]) -> bool,
 ) -> (u64, Vec<String>) {
@@ -2068,19 +2067,44 @@ fn starting_margin(
             .map(|(spec, _)| spec.name.as_str())
             .collect();
         if absent.is_empty() || !wait(&absent) {
-            let floored = (0..)
-                .zip(inputs.iter().zip(&defs))
-                .filter(|(i, (_, def))| def.is_some() || !followed.contains(i));
-            let m = (floored.clone())
-                .map(|(_, (spec, def))| {
-                    replica::input_floor(spec, def.as_deref(), (rate, block), g).m
+            let m = (inputs.iter().zip(&defs))
+                .map(|(spec, def)| match def {
+                    Some(def) => replica::input_floor(spec, Some(def), (rate, block), g).m,
+                    None => absent_margin(spec, (rate, block, depth, g)),
                 })
                 .max()
                 .unwrap_or(0);
-            let default = floored.filter(|(_, (_, def))| def.is_none());
-            return (m, default.map(|(_, (spec, _))| spec.name.clone()).collect());
+            return (m, absent.into_iter().map(str::to_owned).collect());
         }
     }
+}
+
+/// The starting margin of an input without a flow: its configured floor,
+/// else the larger of its default one and what a flow of a replicated
+/// generator needs ([`Latency::upstream_margin`]). The outputs publish the
+/// margin once, so a flow connected later has only this and the raise
+/// allowance. A continuous input's content offset counts in samples of a
+/// rate not known yet and is left in.
+fn absent_margin(spec: &InputSpec, (rate, block, depth, guard): (Rate, u64, u8, u64)) -> u64 {
+    let discrete = spec.format.discrete();
+    let upstream = Latency {
+        rate: Rational::new(rate.numerator(), rate.denominator()),
+        block,
+        depth,
+        compute: 0,
+        guard,
+        discrete,
+    };
+    // A replicated audio output is merged in order.
+    let least = upstream.upstream_margin(!discrete);
+    let (default, offset) = match discrete {
+        true => {
+            let span = |n| arrivals::span_ns(n, rate);
+            (span(2).max(least), span(spec.offset))
+        }
+        false => (least, 0),
+    };
+    spec.floor.unwrap_or(default).saturating_sub(offset)
 }
 
 /// The content offset of `spec` in seconds, `None` while the definition
@@ -2093,18 +2117,18 @@ fn content_offset(spec: &InputSpec, def: Option<&str>, tick: (Rate, u64)) -> Opt
     Some(spec.offset as f64 * rate.denominator() as f64 / rate.numerator() as f64)
 }
 
-/// An input's floor source: for one `absent` at the end of the set's
-/// first read, `configured` where its floor is `configured`, else
-/// `default`; for any other `flow` or `untagged` as the definition `def`
-/// of the flow it reads carries the upstream's write lateness or not, and
-/// none while no flow is known.
+/// An input's floor source: `flow` where the definition `def` of the flow
+/// it reads carries the upstream's write lateness. Where that carries
+/// none, `configured` if its floor is `configured`, else `untagged`. While
+/// no flow is known, `configured` or `default` for an input `absent` at the
+/// end of the set's first read, and none for any other.
 fn floor_source(absent: bool, configured: bool, def: Option<&str>) -> Option<&'static str> {
-    match (absent, def.map(lateness)) {
-        (true, _) if configured => Some("configured"),
-        (true, _) => Some("default"),
-        (false, Some(Some(_))) => Some("flow"),
-        (false, Some(None)) => Some("untagged"),
-        (false, None) => None,
+    match def.map(lateness) {
+        Some(Some(_)) => Some("flow"),
+        None if !absent => None,
+        _ if configured => Some("configured"),
+        Some(None) => Some("untagged"),
+        None => Some("default"),
     }
 }
 
@@ -3517,13 +3541,13 @@ mod tests {
     }
 
     // The first read takes each input's floor from its flow: it reads
-    // again while one is absent, and once the wait is over a followed
-    // input still absent takes no floor and any other its default, two
-    // periods of its rate and at least 12 ms, named among the inputs on
-    // the default floor. A tagged flow counts the
-    // upstream's write lateness, here 30 ms plus 2g + J_w + 2 ms and the
-    // ordered-merge tolerance, and a flow written 50 ms ahead none. A
-    // configured floor takes the place of the default alone.
+    // again while one is absent, and once the wait is over an input still
+    // absent takes its default, two periods of its rate and at least what a
+    // replicated generator's flow needs, named among the inputs on the
+    // default floor. A tagged flow counts the upstream's write lateness,
+    // here 30 ms plus 2g + J_w + 2 ms and the ordered-merge tolerance, and a
+    // flow written 50 ms ahead none. A configured floor takes the place of
+    // the default alone.
     #[test]
     fn the_first_read_waits_for_each_flow_and_takes_its_floor() {
         const MS: u64 = 1_000_000;
@@ -3555,44 +3579,138 @@ mod tests {
             .to_json()
         };
         let g = replica::G_NS;
-        for (n, w, followed, floor, want) in [
-            (5, 30, true, None, 64_200_000),
-            (5, -50, true, None, 0),
-            (5, -50, false, None, 400 * MS),
-            (5, -50, false, Some(90 * MS), 90 * MS),
-            (120, 30, true, None, 64_200_000),
-            (120, -50, true, None, 0),
-            (120, -50, false, None, 16_666_666),
-            (120, -50, false, Some(90 * MS), 90 * MS),
-            (120, 30, false, Some(50 * MS), 64_200_000),
+        for (n, w, floor, want) in [
+            (5, 30, None, 400 * MS),
+            (5, -50, None, 400 * MS),
+            (5, -50, Some(90 * MS), 90 * MS),
+            (120, 30, None, 64_200_000),
+            (120, -50, None, 25_533_334),
+            (120, -50, Some(90 * MS), 90 * MS),
+            (120, 30, Some(50 * MS), 64_200_000),
         ] {
             let rate = Rate::new(n, 1).unwrap();
             let specs = ["a", "b"].map(|name| InputSpec {
                 floor,
                 ..spec(name, rate)
             });
-            let followed: &[u16] = if followed { &[1] } else { &[] };
             let (reads, mut waited) = (std::cell::Cell::new(0), Vec::new());
             let read =
                 |flow: &str| (flow == "a" && reads.get() >= 2).then(|| def(rate, w * MS as i64));
-            let (m, default) = starting_margin(&specs, followed, (rate, 1, g), read, |absent| {
+            let (m, default) = starting_margin(&specs, (rate, 1, 1, g), read, |absent| {
                 waited.push(absent.join(","));
                 reads.set(reads.get() + 1);
                 reads.get() < 4
             });
             assert_eq!(m, want, "{n}/1, W {w} ms");
-            // `b` is absent at the end: on the default floor unless followed.
-            let want: &[&str] = if followed.is_empty() { &["b"] } else { &[] };
-            assert_eq!(default, want, "{n}/1");
+            assert_eq!(default, ["b"], "{n}/1");
             assert_eq!(waited, ["a,b", "a,b", "b", "b"], "{n}/1");
         }
     }
 
-    // An input absent at the end of the first read names the floor it took
-    // then for the instance's life, whatever flow it reads later: the
-    // configured one, which raises no alert, or the default; any other
-    // names whether its flow carries the upstream's write lateness, and
-    // none before a flow is known.
+    // An absent input's floor is less its content offset, a discrete one's
+    // in periods of the domain's rate, and counts the compute allowance of
+    // the domain's depth, a tick each past the first.
+    #[test]
+    fn an_absent_input_counts_its_offset_and_the_depth() {
+        const MS: u64 = 1_000_000;
+        let g = replica::G_NS;
+        let at = |format, n, block, offset, depth, floor| {
+            let rate = Rate::new(n, 1).unwrap();
+            let spec = InputSpec {
+                name: "in".into(),
+                flow: "in".into(),
+                format,
+                events: false,
+                rate,
+                offset,
+                floor,
+                fill: Fill::Repeat,
+                constant: vec![],
+                channels: 1,
+                formats: vec![],
+                frame: None,
+            };
+            absent_margin(&spec, (rate, block, depth, g))
+        };
+        let video = |offset, depth, floor| at(Format::Video, 120, 1, offset, depth, floor);
+        assert_eq!(video(0, 1, None), 25_533_334);
+        assert_eq!(video(2, 1, None), 25_533_334 - 16_666_666);
+        assert_eq!(video(2, 1, Some(20 * MS)), 20 * MS - 16_666_666);
+        assert_eq!(video(0, 2, None), 25_533_334 + 8_333_334);
+        let audio = |depth| at(Format::Audio, 48_000, 48, 0, depth, None);
+        assert_eq!((audio(1), audio(2)), (53_200_000, 54_200_000));
+    }
+
+    // An input whose flow is absent at the start leaves room to connect it
+    // later: the margin it starts with and the raise allowance of 1 ms hold
+    // what the flow of a singleton or a replicated generator needs, and an
+    // audio input counts though its sample rate is not known. A configured
+    // floor stands as it is, and an input whose flow is there costs no more
+    // than that flow needs.
+    #[test]
+    fn an_input_absent_at_the_start_takes_a_flow_connected_later() {
+        const MS: u64 = 1_000_000;
+        let g = replica::G_NS;
+        let spec = |format, rate, floor| InputSpec {
+            name: "in".into(),
+            flow: "in".into(),
+            format,
+            events: false,
+            rate,
+            offset: 0,
+            floor,
+            fill: Fill::Repeat,
+            constant: vec![],
+            channels: 1,
+            formats: vec![],
+            frame: None,
+        };
+        let audio = (Format::Audio, 48_000, 48, 53_200_000);
+        for (format, n, block, want) in [
+            audio,
+            (Format::Video, 25, 1, 80 * MS),
+            (Format::Video, 50, 1, 40 * MS),
+            (Format::Video, 60, 1, 33_333_333),
+        ] {
+            let rate = Rate::new(n, 1).unwrap();
+            let tick = (rate, block, 1, g);
+            let start = |floor, def: Option<String>| {
+                let specs = [spec(format, rate, floor)];
+                starting_margin(&specs, tick, |_| def.clone(), |_| false).0
+            };
+            assert_eq!(start(None, None), want, "{format:?} {n}");
+            assert_eq!(start(Some(5 * MS), None), 5 * MS, "{format:?} {n}");
+            let discrete = format.discrete();
+            let tau = tick_ns(rate, block);
+            let window = mfdk_time::starting_window(tau, !discrete);
+            let set = 3 * MS + mfdk_time::hold(tau, window, !discrete) + window;
+            // A singleton's at the 10 ms bound of compute, and a set's.
+            for (w, ordered_merge) in [(11 * MS, false), (set, !discrete)] {
+                let def = FlowDef {
+                    id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                    label: "up".into(),
+                    group_hint: "up:out".into(),
+                    lateness: Some((w as i64, 0)),
+                    its_shift: vec![],
+                    ordered_merge,
+                    rate,
+                    essence: match format {
+                        Format::Audio => Essence::Audio { channels: 1 },
+                        _ => Essence::Data { max_bytes: 64 },
+                    },
+                };
+                let needs = start(None, Some(def.to_json()));
+                assert!(needs <= want + MS, "{format:?} {n}: {needs}");
+                assert!(needs > 0);
+            }
+        }
+    }
+
+    // An input names whether its flow carries the upstream's write
+    // lateness, also one absent at the end of the first read and connected
+    // later: installed before its source it is not `untagged`, which raises
+    // an alert, and neither is one with a configured floor. While no flow is
+    // known, only an input absent then names a floor.
     #[test]
     fn an_input_names_where_its_floor_comes_from() {
         let def = |lateness| {
@@ -3609,17 +3727,16 @@ mod tests {
             .to_json()
         };
         let (tagged, untagged) = (def(Some((30_000_000, 0))), def(None));
-        assert_eq!(floor_source(true, false, Some(&tagged)), Some("default"));
-        assert_eq!(floor_source(true, false, None), Some("default"));
-        assert_eq!(floor_source(true, true, Some(&tagged)), Some("configured"));
-        assert_eq!(floor_source(true, true, None), Some("configured"));
-        for configured in [false, true] {
-            assert_eq!(floor_source(false, configured, Some(&tagged)), Some("flow"));
-            assert_eq!(
-                floor_source(false, configured, Some(&untagged)),
-                Some("untagged")
-            );
-            assert_eq!(floor_source(false, configured, None), None);
+        for (configured, without, none) in [
+            (false, "untagged", "default"),
+            (true, "configured", "configured"),
+        ] {
+            for absent in [false, true] {
+                let source = |def| floor_source(absent, configured, def);
+                assert_eq!(source(Some(&tagged)), Some("flow"));
+                assert_eq!(source(Some(&untagged)), Some(without));
+                assert_eq!(source(None), absent.then_some(none));
+            }
         }
     }
 

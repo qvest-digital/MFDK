@@ -85,11 +85,11 @@ descriptor's parameters.
 | `mfdk.chartContract` | the MFDK version | the library version the chart was generated for |
 | `mfdk.descriptorDigest` | the descriptor's sha256 | passed to the engine |
 | `mfdk.component.replicas` | the descriptor's default replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
-| `mfdk.io` | `[]` | the instance's ports and flows, an entry per port: `direction` `Input` or `Output`, `port` its name, `type` `MxlFlow`, `id` the flow's; an optional `domain` is checked on a set's [merged outputs](#merged-outputs), an optional `mediaType` is not read |
+| `mfdk.io` | `[]` | the instance's ports and flows, an entry per port: `direction` `Input` or `Output`, `port` its name, `type` `MxlFlow`, `id` the flow's; an optional `domain` is checked on a set's [merged outputs](#merged-outputs), an optional `mediaType` is not read; a changed output `id` ends the merged output under the old id at once, before an engine is replaced, also where the update is then refused |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
-| `config` | the parameters' defaults | the function's parameters |
+| `config` | the parameters' defaults | the function's parameters; what a new value costs a running instance depends on its [change class](../concepts/change-classes.md) |
 | `replicaCount` | `1` | 0 parks the instance, 1 runs it with every engine of its mode; a lockstep-only profile also takes N, which runs the same |
 | `image` | `options.image` | the engine image |
 | `imagePullSecrets`, `nodeSelector`, `tolerations` | empty | the engines' pull secrets and [placement](#place-the-engines-and-the-witness) |
@@ -113,7 +113,7 @@ descriptor's parameters.
 | `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
 | `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | IS-04 requires the seed. An empty registry list enables [DNS-SD](../concepts/nmos.md#finding-a-registry) |
-| `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
+| `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no [roll gate](#roll-gate) Job, so none of its checks protects the output and the commands |
 | `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
 | `oidc.issuer`, `clientId`, `clientSecret` | `""` | the issuer and this function's client; the secret for browser sign-in |
@@ -193,7 +193,8 @@ flowchart TB
 | engine store | disk emptyDir, or the claim when persistent | Memory emptyDir | Memory emptyDir |
 
 `replicaCount: 0` renders 0 replicas in every set and keeps each set's
-`ready-min`. The engine selector carries the mode label
+`ready-min`. It stops the output, and the stores go with the pods: only a
+`persistent` singleton keeps its commands. The engine selector carries the mode label
 `mfdk.qvest-digital.com/mode`, so a render that would change the mode of
 a running instance fails. Voters, engines and the witness alike, carry
 `mfdk.qvest-digital.com/voter: "true"`; the peer Service and the PDB
@@ -301,10 +302,15 @@ reads neither `image` nor `config`, so a change to either leaves it
 unchanged.
 
 Every StatefulSet carries `mfdk.qvest-digital.com/template`, the sha256 of
-its pod template. The engine pod template carries
-`mfdk.qvest-digital.com/static-config`, the sha256 of the ConfigMap's
-data, which holds `parameters.json` (`config` with the mode keys) and
-`io.json` (`mfdk.io`).
+its pod template. The engine pod template carries the settings themselves, in
+the annotations `mfdk.qvest-digital.com/parameters.json` (`config` with the
+mode keys) and `mfdk.qvest-digital.com/io.json` (`mfdk.io`), which a
+`downwardAPI` volume shows as files in `/etc/mfdk/config`. A change to them
+rolls the engines, and a pod keeps the settings it was made with, also when
+its container restarts beside a refused upgrade. Read those of a running
+engine with `kubectl get pod POD -o yaml`. `r-config` holds no data. Whoever may
+read pods sees `config` and `mfdk.io`, so a secret belongs in
+[`mfdk.secrets`](#generating-a-chart), never in them.
 
 The engine's environment:
 
@@ -315,7 +321,7 @@ The engine's environment:
 | `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
 | `MFDK_MARKER` | the bootstrap marker ConfigMap, `<release>-<component>-bootstrap` |
-| `MFDK_CONFIG_MAP` | the release's config ConfigMap, whose UID the marker records and whose object owns it |
+| `MFDK_CONFIG_MAP` | the release's empty ConfigMap, whose UID the marker records and whose object owns it |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
 | `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port |
 | `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN`, `MFDK_API_TOKEN_PREVIOUS` | from `auth` and `oidc`, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
@@ -344,7 +350,7 @@ the one the release holds; each voter issues its own leaf from it
 
 The engines' Role grants `get` on their StatefulSet, and the witness's
 at 2w; `get` and `delete` on the bootstrap marker, `get` on the
-release's config ConfigMap and `create` on ConfigMaps; at 2w
+release's empty ConfigMap and `create` on ConfigMaps; at 2w
 `get` and `delete` on the three voters' pods. The
 witness's Role grants `get` on its own StatefulSet only.
 
@@ -476,7 +482,9 @@ gate whose image cannot be pulled ends after 300 s and has none.
 A refused upgrade leaves the old version on air. So does a stuck one, except
 with a witness: where the new witness does not start, the output ends after
 about [11 minutes](../concepts/departures.md#the-gate), so roll back
-before that.
+before that. Where the new engine refused, roll back at once: an old engine
+that stops meanwhile
+[can be replaced too](../concepts/limits.md#a-refused-update).
 
 To call off an upgrade that is still rolling, run
 `helm rollback NAME REVISION` too.
@@ -614,6 +622,14 @@ writes:
 uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <k>)
 ```
 
+The set installs with the CRD alone. The merged output needs mxl-k8s
+installed in the namespace `mxl-system`, the only one where its agent may
+write its Leases, with its chart values `mxlfs.enabled: true` and
+`agent.csi.enabled: true`, both off by default, on nodes that have the
+mxlfs kernel module, and the function's `mxl.csi.enabled: true`. Without
+them the engines turn ready and no merged flow appears. On a node without
+the module mxl-k8s records the event `MxlfsUnavailable`.
+
 An L3 output other than audio takes `FirstArrival`, every other output
 `Ordered` with a `skewBudget` of 40 ms. The merge waits up to half of
 it, 20 ms, for the member it prefers, then takes another one for good. A
@@ -638,6 +654,8 @@ A render fails, naming the cause, when
 - `replicaCount` is above 1 and differs from `mfdk.component.replicas`;
 - a StatefulSet of the release runs another mode;
 - `resources.cpu` is set beside hard-rt capabilities;
+- the settings, `config` and `mfdk.io`, take more than 240 KiB as pod
+  annotations, of which Kubernetes allows 256 KiB on a pod;
 - neither `mxl.csi.enabled` nor `mxl.volume` names the MXL domain;
 - in a set, an output port matches no output, or names a domain other
   than a non-empty `mxl.domainName`;
@@ -709,7 +727,9 @@ helm upgrade NAME OLD_CHART -f old.yaml --set mfdk.rollGate.skipOnce=OLD_CHART_V
 ```
 
 `OLD_CHART` is the chart of that revision. `skipOnce` leaves out the
-[roll gate](#roll-gate), which a rollback does not have either.
+[roll gate](#roll-gate), which a rollback does not have either. An old
+version that lacks a command the set has enabled
+[exits 78](../concepts/limits.md#which-updates-keep-the-output).
 
 Install with Helm against the cluster. A render without one, as
 `helm template` makes, cannot read back the Secrets the chart generated:

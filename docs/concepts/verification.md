@@ -439,6 +439,20 @@ allowance its W carries. Where the entry carries its digest alone, or the defini
 tag, the floor is the input's `floorMs`, else two input periods and at
 least 12 ms. Either is less the input's content offset in input periods.
 
+An input whose flow is absent when the first start's wait ends, as one
+connected later over [IS-05](nmos.md#connection-api) is, counts towards
+the starting margin at its absent floor: its `floorMs`, else the larger
+of two input periods and what the flow of a replicated generator needs,
+at the domain's own rate, block and depth and the default raise
+allowance. With a guard of 6 ms that is 53.2 ms for audio, whose merge is
+ordered, 40 ms at 50p and 80 ms at 25p. The outputs publish that margin
+for the instance's life, so they are as much later as it exceeds what the
+inputs that were there need. A continuous input's content offset is not
+taken off, as its flow's rate is not known. At 25p and 24p the floor can need
+a longer [history](../reference/check.md#history) than MXL's default of
+200 ms: on that one a start with another input there can exit 78,
+`history_short`, and a flow connected later can be refused for it.
+
 When an `InputFlow` commits, the leader enters a timing that raises M
 to the largest floor of the flow each input reads and those scheduled
 after it, up to the raise allowance. A flow another replaced counts no
@@ -476,9 +490,17 @@ survivor of two engines decides alone. The vote holds 50 ms in whole
 ticks, at least two, before the leader enters `InputLiveness`. From its
 apply point the input's fill is state.
 
+Each activation of the input, also one to the flow it already reads,
+makes the vote hold anew. From where the leader's entries would apply at
+or after the activation until the clock reaches it, no vote counts: the
+engines still report the flow the input leaves, which says nothing of
+the one it reads next.
+
 Engines also report each input's readable history, `(grainCount - 1)`
-grains of its flow, and a digest of its flow definition. The leader
-enters, from the records of the engines it counts:
+grains of its flow, and a digest of its flow definition, with the apply
+point of the activation it read them under. The leader enters, from the
+records of the engines it counts that were read under the activation in
+force at the entry's apply point:
 
 - `InputHistory`, the least history over the engines, when it differs
   from the one in force at the entry's apply point;
@@ -515,12 +537,12 @@ otherwise                -> Live
 ```
 
 A singleton is a log of one. It enters the same observations from what
-its own arrival observer sees, as a set of one engine would, and applies
-each once its journal holds it, with no quorum to wait for. Its input loop appends
-for a tick once the tick is within the arming window of its start, 1 s,
-then covers it, so a change in what it sees reaches `process` about 1 s
-later: for that second an input it lost still reads live, and its reads
-fail. The log is the singleton's journal ([Reducer](reducer.md#a-singletons-journal)):
+its own arrival observer sees, as a set of one engine would, with no quorum
+to wait for. It enters them as it
+[reduces a tick](reducer.md#when-a-tick-is-reduced), to apply at that tick,
+so a change in what it sees reaches `process` with the next tick it
+reduces. Until then an input it lost still reads live, and its reads
+fail. The log is the [singleton's journal](reducer.md#a-singletons-journal):
 a container restart replays it.
 
 No replica fetches a definition it lacks. A replica compares the

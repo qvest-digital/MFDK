@@ -2245,7 +2245,7 @@ fn an_input_unreadable_on_a_majority_goes_down_and_comes_back_up() {
     let mut down = None;
     for t in (2 * PERIOD..100 * MS).step_by(PERIOD as usize) {
         round(&mut cs, t, &[]);
-        if let Some(to) = live.observe(2, true, cs[0].readable_vote(2, t), t) {
+        if let Some(to) = live.observe(2, true, cs[0].readable_vote(2, t), 0, t) {
             down = Some((to, t));
             break;
         }
@@ -2256,7 +2256,7 @@ fn an_input_unreadable_on_a_majority_goes_down_and_comes_back_up() {
     for t in (100 * MS..200 * MS).step_by(PERIOD as usize) {
         round(&mut cs, t, &[]);
         up = up.or(live
-            .observe(2, false, cs[0].readable_vote(2, t), t)
+            .observe(2, false, cs[0].readable_vote(2, t), 0, t)
             .map(|to| (to, t)));
     }
     assert_eq!(up, Some((true, 160 * MS)));
@@ -2472,6 +2472,7 @@ fn input_records_travel_in_reports() {
         input: 1,
         history_ns: 140 * MS,
         flow: 9,
+        route: 7,
     };
     cs[1].set_inputs(&[record]);
     round(&mut cs, 0, &[]);

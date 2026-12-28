@@ -128,12 +128,16 @@ gain: f32   line: Vec<f32>                                   taps: Box<[f32]>
   value outside it. The derive refuses it on another type, empty, with
   a value repeated or not of the form `"n/d"`, or with a literal
   default outside the set.
+- `change` is the parameter's [change class](../concepts/change-classes.md):
+  what a new value costs a running instance.
 - `provisional` marks the default of a `breaking` parameter as one a
   template or a tool chose, not yet decided; the derive refuses it on
   any other class.
 - `view = skip` leaves a state field out of the view a client reads.
 - `version` is the derivation version of a component's state type,
-  `State::VERSION`; a state type nested in another needs none.
+  `State::VERSION`; a state type nested in another needs none. It is part of
+  the compatibility key, and a field removed, renamed or retyped
+  [can stop an update](../concepts/change-classes.md#rules) whatever it says.
 - A doc comment on a field or variant is its description.
 - Each parameter field gets a const naming it, `GRAIN_RATE` for
   `grain_rate`.
@@ -158,7 +162,9 @@ unique within the enum.
 | `ui` | none | presentation hints, written only into a descriptor with documentation |
 
 The descriptor entry lists keys, outputs and modes sorted, so the order of
-the attribute does not change it.
+the attribute does not change it. Any other change of an entry but its
+description and `ui`, and a command removed, is one a running set
+[refuses](../concepts/limits.md#which-updates-keep-the-output).
 
 The derive refuses an enum without variants. A function that takes no
 commands sets `type Command = mfdk::NoCommands;`, which declares none.
@@ -182,7 +188,10 @@ runs the function calls the same compiled code.
 
 An input declared with `InputDecl::caps_from_plan()` gets its
 capabilities from `Component::plan` instead of a fixed list. Both forms
-use a nonempty subset of the input formats and positive limits. See
+use a nonempty subset of the input formats. A frame is a maximum. An
+audio channel count is exact: a flow with more or fewer channels is
+refused and the input reads its fill. Without a frame or channel count
+the input takes any. See
 [receiver capabilities](../concepts/nmos.md#port-groups-and-receiver-capabilities).
 [Change classes](../concepts/change-classes.md#the-sweep) explains
 how the build checks the plan.

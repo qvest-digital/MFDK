@@ -16,7 +16,8 @@ use common::function::{
     enable, entry, timeline,
 };
 use common::{
-    MS, STUCK, Set, TIMING, again, all_commit, decide_from, fences, formed, start_set, with_witness,
+    MS, STUCK, Set, TIMING, again, all_commit, decide_after, decide_from, fences, formed,
+    start_set, with_witness,
 };
 use mfdk_describe::describe::{Domain, Fill};
 use mfdk_describe::tick::InputState;
@@ -38,7 +39,7 @@ use mfdk_replica::timeline::{Commands, Reduced, Slot};
 use mfdk_rt::host::Class3;
 use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
-use mfdk_rt::schedule::{Profile, Schedule, Timing};
+use mfdk_rt::schedule::{Profile, Schedule, Times, Timing};
 use mfdk_rt::{donor, handoff};
 use mfdk_runtime::class3::{self, Reducing};
 use mfdk_runtime::inputs::{Fit, InputChanges};
@@ -742,6 +743,34 @@ fn reading<'s>(
     stop: &'s AtomicBool,
     specs: Vec<InputSpec>,
 ) -> Taker<u64> {
+    spawn(s, replica, first, stop, |r| {
+        r.inputs = InputChanges::new(specs, (rate(), 1));
+    })
+}
+
+/// [`start`] of a class-3 replica: also the tick thread's end of its reset
+/// plans.
+fn start_class3<'s>(
+    s: &'s std::thread::Scope<'s, '_>,
+    replica: &'s Replica,
+    first: u64,
+    stop: &'s AtomicBool,
+) -> (Taker<u64>, handoff::Taker<Counter>) {
+    let (giver, plans) = handoff::slot();
+    let taker = spawn(s, replica, first, stop, |r| {
+        r.plans = Some((giver, Box::<Counter>::default as fn() -> Box<Counter>));
+    });
+    (taker, plans)
+}
+
+/// [`start`] with the reducer as `with` changes it.
+fn spawn<'s>(
+    s: &'s std::thread::Scope<'s, '_>,
+    replica: &'s Replica,
+    first: u64,
+    stop: &'s AtomicBool,
+    with: impl FnOnce(&mut Reducer<'static, Counter>),
+) -> Taker<u64> {
     let (feeder, taker) = feed();
     let at = (1 << 20, Domain::new("tick"), rate(), 1);
     let mut r = Reducer::<Counter>::new(
@@ -752,7 +781,7 @@ fn reading<'s>(
         (feeder, mfdk_rt::ring::ring(1).0),
     )
     .unwrap();
-    r.inputs = InputChanges::new(specs, (at.2, at.3));
+    with(&mut r);
     let schedule = schedule();
     s.spawn(move || reducer::run(r, replica, &schedule, first, stop).unwrap());
     taker
@@ -2116,6 +2145,100 @@ fn encoding_and_loading_a_state_construct_no_default() {
     assert_eq!(St::decode(&bytes).unwrap(), St { value: 7 });
     reduction.load(&bytes).unwrap();
     assert_eq!(defaults() - before, 0);
+}
+
+// Every engine of a set took a failed read into its memory in one tick, each
+// another one. No engine is left whose memory the set could take, so each
+// starts again from the initial memory: its reducer thread offers
+// it to the tick thread, and what goes on air next holds nothing of the reads.
+#[test]
+fn a_set_whose_every_memory_holds_a_misread_goes_on_from_the_initial_one() {
+    const MISREAD: u64 = 1 << 32;
+    let (_set, replicas, _, _) = set();
+    for r in &replicas {
+        r.exchange.with(|c, _| c.set_stateless(false));
+    }
+    let mut lanes = fences(&replicas);
+    let splices = [Splice::new(0, rate(), 1, false)];
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut next = Harness.first_index_from(rate(), tai_now());
+        let mut engines = Vec::new();
+        for r in &replicas {
+            let (splices, stop) = (&splices, &stop);
+            engines.push((start_class3(s, r, next, stop), Box::new(Counter::default())));
+            s.spawn(move || {
+                let leading: (_, _, &[u16], Passes<'_>) =
+                    (rate(), TIMING.lead_min(), &[], &|_, _, _| true);
+                r.lead(&schedule(), splices, leading, stop)
+            });
+        }
+        let deadline = Instant::now() + STUCK;
+        let mut misread = None;
+        loop {
+            assert!(Instant::now() < deadline, "off air, misread in {misread:?}");
+            let k = Harness.first_index_from(rate(), tai_now() + 20 * MS);
+            // Whether each engine computed tick `k`.
+            let mut ran = [false; 3];
+            for (ran, ((rx, plans), state)) in ran.iter_mut().zip(&mut engines) {
+                for tick in next..=k {
+                    let taken = loop {
+                        match rx.take(tick) {
+                            Take::Uncovered if Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            taken => break matches!(taken, Take::Params(_)),
+                        }
+                    };
+                    plans.take(tick, state);
+                    state.sum += u64::from(taken);
+                    *ran = taken;
+                }
+            }
+            next = k + 1;
+            if ran != [true; 3] {
+                continue;
+            }
+            let hashes = [0, 1, 2].map(|e: usize| engines[e].1.sum);
+            let Some(misread) = misread else {
+                let (committed, _) = decide_from(&mut lanes, k, t(k), [0; 3], hashes);
+                if committed == [true; 3] {
+                    // The next tick: each lane withholds it itself, and tells
+                    // of it with the ticks after it.
+                    for (e, (_, state)) in (1..).zip(&mut engines) {
+                        state.sum += e * MISREAD;
+                    }
+                    misread = Some(next);
+                }
+                continue;
+            };
+            if k == misread {
+                continue;
+            }
+            let end = t(k + 1);
+            let times = Times {
+                start: t(k),
+                end,
+                due: end,
+                earliest: end,
+                bound: end + TIMING.d,
+                withhold: end + TIMING.d + TIMING.w,
+            };
+            let told = [t(misread + 1); 3];
+            let (committed, _) = decide_after(&mut lanes, k, times, [0; 3], told);
+            if let Some(e) = committed.iter().position(|c| *c) {
+                assert!(
+                    hashes[e] < MISREAD,
+                    "engine {e} plays a misread at tick {k}"
+                );
+                break;
+            }
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
 }
 
 /// Set in the child process of

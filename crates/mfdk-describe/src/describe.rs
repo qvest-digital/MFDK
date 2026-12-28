@@ -1280,7 +1280,8 @@ impl Caps {
         self
     }
 
-    /// Audio only.
+    /// The exact channel count, not a maximum: a flow with another count is
+    /// refused. Audio only.
     pub fn channels(mut self, channels: u32) -> Self {
         self.channels = Some(channels);
         self

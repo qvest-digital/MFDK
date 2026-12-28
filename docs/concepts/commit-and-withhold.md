@@ -359,7 +359,7 @@ due while it is withdrawn. A tick shorter than a report's round trip
 would otherwise queue up behind the ones before it until it is late. A
 held tick commits through or not at all, and keeps the digest and the
 rank it was first held with, so a status reported ahead stays true. At
-1 ms ticks an output has up to 31 statuses in the reports, in at most 16
+1 ms ticks an output has up to 29 statuses in the reports, in at most 16
 runs. A tick is reported ahead only while every run fits, so it never
 crowds out the status of the tick the others wait for.
 

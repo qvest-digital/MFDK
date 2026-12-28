@@ -37,8 +37,8 @@ flowchart TD
 | update of a singleton | output | commands |
 |---|---|---|
 | without the `persistent` profile | interrupted while the pod is replaced | lost |
-| `persistent`, same config hash, and every command it ran unchanged | interrupted while the pod is replaced | kept |
-| `persistent`, new config hash, or a command removed or changed | stays off, exit 78, until the update is reverted or installed anew | kept by a revert, lost with a new installation |
+| `persistent`, same config hash and [journal format](reducer.md#a-singletons-journal), and every command it ran unchanged | interrupted while the pod is replaced | kept |
+| `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is reverted or installed anew | kept by a revert, lost with a new installation |
 
 [Change classes](change-classes.md) says which change is which. Start an
 update only while every engine is ready.
@@ -91,6 +91,23 @@ update only while every engine is ready.
 
 ### A refused update
 
+- **An old engine that stops before the way back.** Its pod keeps its
+  settings, so on Kubernetes 1.36 an engine whose container restarts joins
+  again. Secrets are not part of it: where the refused update also turns
+  sign-in off, Helm has deleted the client secret, and such an engine does not
+  start again. On 1.37 the StatefulSet controller replaces the pod as soon as
+  its container stops, with one of the new version, as on any version a pod
+  that was deleted or evicted. Which other versions do so was not tested
+  ([Kubernetes versions](../reference/chart.md#kubernetes-versions)). With a
+  witness no old engine is then left, and of three engines only one: the
+  output ends, and the set can start anew on the refused version, without its
+  commands. Roll back at once.
+- **A changed output `id`.** It ends the merged output under the old id at
+  once, before an engine is replaced, also where the update is then refused
+  ([`mfdk.io`](../reference/chart.md#generating-a-chart)).
+- **Readers of the merged output.** Where the refused update changes the rate,
+  they open the output again, a pause of about 2 s, and once more at the
+  rollback.
 - **Going back.** Use `helm rollback` of
   [Helm 4](../reference/chart.md#after-a-refused-or-stuck-upgrade), and the set
   keeps its commands. An upgrade to the old version instead can be refused by the
@@ -248,6 +265,8 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **No answer.** A command can commit though its answer was lost. Send it again
   with the same `Idempotency-Key`, which counts for
   [15 minutes, or less under many commands](commands.md#admission).
+- **A slow disk under a singleton.** Its commands wait for the disk, its
+  output does not. See [its journal](reducer.md#a-singletons-journal).
 - **An answer that no longer holds.** A command that crashes most engines is
   taken back, also where one engine had already
   [answered it](faults.md#the-leaders-verdict).
@@ -299,10 +318,28 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,
-  and `MfdkMarginCeiling` fires. Remove the cause or install with a larger value.
+  and `MfdkMarginCeiling` fires. Remove the cause, or install anew with a larger
+  value, which interrupts the output and loses the commands.
+- **A switch to a flow of another format.** An input that an output takes its
+  geometry from keeps the old format in a set until the leader entered the new
+  one, and its reads of the new flow fail. The leader looks every 100 ms, once the
+  engines read the new flow, and enters the format at least 50 ms ahead: about
+  0.2 s after the switch. Where the flow it leaves changed its own format right
+  before the switch was accepted, the new flow can be refused as long, even in
+  the format in use.
+- **An input without a flow at 25p or 24p.** Its
+  [absent floor](verification.md#margin-floor) of two periods can need more than
+  MXL's default history of 200 ms. A first start with another input there then
+  exits 78, `history_short`, or a flow connected later is refused. Set the longer
+  [history](../reference/check.md#history) before the install.
 - **Engines far apart.** A dial to a peer has 250 ms, so voters further apart
   than that do not connect. A new engine hears nobody while DNS still gives the
   address of the one it replaced.
+  Long before that the contact window is too short: an engine needs 4 ms plus
+  the round trip and the lateness of a report. The window starts at 6 ms and
+  rises by `timing.raiseMs`, 1 ms by default, and at 100 video ticks a second it
+  is never above 7.75 ms. With the defaults keep the round trip between engines
+  below about 3 ms.
 - **A refused start while names do not resolve.** An engine of a set that finds
   a cause to refuse its start while it looks up a peer's name exits only once
   the lookup ends, 10 s where the name server does not answer. Until then it

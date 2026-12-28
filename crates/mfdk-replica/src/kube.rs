@@ -352,8 +352,8 @@ pub enum Found {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Starting {
     pub timing: Timing,
-    /// The inputs absent at the end of the first read's wait, which keep
-    /// the default floor for the instance's life.
+    /// The inputs absent at the end of the first read's wait, which the
+    /// starting margin counts at their absent floor.
     pub default_floor: Vec<String>,
 }
 

@@ -83,6 +83,9 @@ pub enum Forward {
     /// The replica it reached does not lead, or stopped leading before
     /// its turn stamped it.
     NotLeading,
+    /// A singleton took it and ended before it answered: it can have
+    /// applied, and can still apply after a restart.
+    Unknown,
 }
 
 impl Refused {
@@ -944,12 +947,15 @@ impl Leader {
     /// The input observations to enter for `inputs` inputs on ticks of
     /// `tau` ns, stamped like any entry of this leader: `InputLiveness`
     /// once an input's readable vote held against the state in force for
-    /// the hold ([`Liveness`]), and
+    /// the hold ([`Liveness`]), on the route `route` gives an input at a
+    /// tick ([`Commands::route`]) once the clock reached its apply point:
+    /// until then the vote is on the flow the input leaves; and
     /// `InputFlow` and `InputHistory` from the engines' input records
-    /// ([`Observed::input_entries`]), `own` giving this replica's
-    /// definition of an input's flow of a digest. The flow of an input in
-    /// `followed`, which an output takes its geometry from, is entered
-    /// only with its definition, and not again while it waits to apply
+    /// ([`Observed::input_entries`]) that were read under that route, `own`
+    /// giving this replica's definition of an input's flow of a digest. The
+    /// flow of an input in `followed`, which an output takes its geometry
+    /// from, is entered only with its definition, and not again while it
+    /// waits to apply
     /// unless its flow id or tags changed.
     /// While no build is recorded ([`Observed::built`]) or the recorded
     /// one applies after the floor, it is stamped past the floor by the
@@ -974,6 +980,7 @@ impl Leader {
         observed: &Observed,
         (inputs, tau, followed, passes): (u16, u64, &[u16], Passes<'_>),
         own: impl Fn(u16, u64) -> Option<String>,
+        route: impl Fn(u16, u64) -> u64,
         term: u64,
         now: u64,
     ) -> Vec<Entry> {
@@ -996,8 +1003,9 @@ impl Leader {
         let mut bodies: Vec<Body> = (0..inputs)
             .filter_map(|input| {
                 let committed = observed.live_at(input, floor);
-                let live =
-                    liveness.observe(input, committed, contact.readable_vote(input, now), now)?;
+                let route = route(input, floor);
+                let vote = contact.readable_vote(input, now).filter(|_| route <= now);
+                let live = liveness.observe(input, committed, vote, route, now)?;
                 Some(Body::InputLiveness {
                     input,
                     live,
@@ -1005,7 +1013,8 @@ impl Leader {
                 })
             })
             .collect();
-        let records = contact.input_records(now);
+        let mut records = contact.input_records(now);
+        records.retain(|(_, r)| r.route == route(r.input, floor));
         let build = contact.build_lead(now).max(BUILD_NS);
         let warm = self
             .lead
@@ -1043,12 +1052,15 @@ impl Leader {
                     return None;
                 }
                 let definition = (!unbuilt || passes(input, digest, &def)).then_some(def);
-                (!again).then(|| {
-                    let apply_ns = match latest {
-                        _ if !building => warm.apply_at,
-                        Some(at) => armed.max(self.lead.after(math, at)),
-                        None => armed,
-                    };
+                let apply_ns = match latest {
+                    _ if !building => warm.apply_at,
+                    Some(at) => armed.max(self.lead.after(math, at)),
+                    None => armed,
+                };
+                // It applies past the floor: an activation between the two
+                // routes the input to another flow by then.
+                let routed = route(input, apply_ns) == route(input, floor);
+                (!again && routed).then(|| {
                     if building {
                         (latest, self.followed_at) = (Some(apply_ns), Some(apply_ns));
                     }
@@ -1548,6 +1560,10 @@ mod tests {
     /// Three engine voters of one configuration, 3 reporting the config
     /// hash `third`, after report exchanges up to `NOW + 10 ms`.
     fn three_hashes(third: [u8; 32]) -> Vec<Contact> {
+        three_timed(third, contact().timing(0))
+    }
+
+    fn three_timed(third: [u8; 32], timing: Timing) -> Vec<Contact> {
         use crate::report::Config;
         let mut config = Config::default();
         config
@@ -1556,7 +1572,7 @@ mod tests {
             .unwrap();
         let mut cs: Vec<Contact> = (1..=3)
             .map(|me| {
-                let mut c = Contact::new(me, Role::Engine, contact().timing(0));
+                let mut c = Contact::new(me, Role::Engine, timing);
                 c.set_config(config.clone(), &[]);
                 c.set_processed(Some(NOW), None);
                 c.set_built(true, false);
@@ -2855,6 +2871,7 @@ mod tests {
             input,
             history_ns: 40 * MS,
             flow,
+            route: 0,
         };
         let def = |flow| ["A", "B", "C"][flow as usize - 1].to_string();
         let mut cs = three_hashes([7; 32]);
@@ -2880,6 +2897,7 @@ mod tests {
                     observed,
                     followed,
                     |_, f| Some(def(f)),
+                    |_, _| 0,
                     1,
                     now,
                 ) {
@@ -3487,6 +3505,67 @@ mod tests {
         }
     }
 
+    // A new leader finds engine 2, the last of the key the log names, withdrawn
+    // and asking to depart, and engine 3, the only one that could follow, not
+    // ready. It names 2 again, which stays in flight past HOLD, and 3 turns
+    // ready meanwhile. The departure waits past HOLD for the naming of 3's
+    // key: before it, the output would have no engine until 3 is named.
+    #[test]
+    fn a_departure_waits_past_the_hold_for_a_ready_engine_not_named_yet() {
+        use crate::contact::tests::naming;
+        use crate::depart::Class;
+        use crate::store::Change;
+        let mut cs = three_hashes([7; 32]);
+        cs[1].set_identity([2; 32], Default::default(), [7; 32]);
+        for c in &mut cs {
+            c.follow(Change::Committed(&naming(&[2], 2, NOW, 1)), NOW - 100 * MS);
+        }
+        cs[0].set_built(false, false);
+        cs[2].set_ready(false);
+        cs[1].withdraw(NOW);
+        cs[1].depart(Some(Class::Eviction), false);
+        let mut l = leader();
+        let mut namings = vec![];
+        let led = NOW + 20 * MS;
+        for now in (NOW + 12 * MS..led + 2 * HOLD).step_by(crate::contact::PERIOD as usize) {
+            cs[2].set_ready(now >= led + HOLD / 2);
+            for c in &mut cs {
+                c.set_processed(Some(now), None);
+            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
+            // The runtime's leader takes a turn every 100 ms.
+            if now < led || !(now - led).is_multiple_of(100 * MS) {
+                continue;
+            }
+            if let Some(entry) = l.name(&Harness, &mut cs[0], &[], None, now) {
+                let Body::Baseline {
+                    order,
+                    key,
+                    apply_ns,
+                    ..
+                } = entry.body
+                else {
+                    panic!("{entry:?}");
+                };
+                namings.push((now - led, key[0]));
+                let logged = naming(&order, key[0], apply_ns, 1 + namings.len() as u64);
+                for c in &mut cs {
+                    c.follow(Change::Stored(&logged), now);
+                    c.follow(Change::Committed(&logged), now);
+                }
+                cs[1].resume();
+            }
+            if !l.depart(&Harness, &mut cs[0], &[], 1, now).is_empty() {
+                let keys: Vec<_> = namings.iter().map(|n| n.1).collect();
+                let at = now - led;
+                assert_eq!(keys, [2, 1], "departs after {at} ns, named {namings:?}");
+                assert!(at > HOLD, "within the hold: {at}");
+                return;
+            }
+        }
+        panic!("never departed, named {namings:?}");
+    }
+
     // Engine 2 alone computes under the key the log names last, and departs:
     // its departure waits until the log holds a naming of the others' key,
     // and then applies where the outputs switch to it. A new leader, which
@@ -3564,6 +3643,7 @@ mod tests {
                 input: 0,
                 history_ns,
                 flow: 99,
+                route: 0,
             }]);
         }
         let own = |input: u16, digest: u64| (input, digest) == (0, 99);
@@ -3580,6 +3660,7 @@ mod tests {
                 &observed,
                 (1, 20 * MS, &[], &|_, _, _| true),
                 own,
+                |_, _| 0,
                 1,
                 now,
             ) {
@@ -3618,6 +3699,320 @@ mod tests {
         );
         assert_eq!(t0, t1);
         assert!(t2 - t0 >= 60 * MS, "the hold at 50p is three ticks");
+    }
+
+    /// A switch of input 0 among three engines at 50p whose leader observes
+    /// the inputs once in 100 ms.
+    #[derive(Clone, Copy, Debug)]
+    struct Switch {
+        /// When in those 100 ms, in ms.
+        phase: u64,
+        /// How long before the command is stamped the input closes, in ms.
+        closed: u64,
+        /// The activation's mode.
+        mode: &'static str,
+        /// The input's new flow is there.
+        opens: bool,
+        /// Another engine leads right after the stamp.
+        moved: bool,
+        /// The leader holds the command unresolved.
+        held: bool,
+        /// w + 2g, in ms.
+        ahead: u64,
+        /// How long after an apply point an engine reads its new route, in
+        /// ms.
+        lag: u64,
+        /// When, from the stamp, the flow the input leaves gets the digest
+        /// 11 and a history of 20 ms, in ms. Before, and on the new route,
+        /// they are 10 and 200 ms.
+        changes: i64,
+        /// An output follows the input, and the lane is built.
+        followed: bool,
+    }
+
+    const SWITCH: Switch = Switch {
+        phase: 0,
+        closed: 0,
+        mode: "activate_immediate",
+        opens: true,
+        moved: false,
+        held: false,
+        ahead: 20,
+        lag: 2,
+        changes: i64::MAX,
+        followed: false,
+    };
+
+    /// An input as a tick reads it: up, its flow's digest and its history
+    /// in ms.
+    type Input = (bool, Option<u64>, Option<u64>);
+
+    /// Runs `s` and returns the apply point and, by engine, the input as
+    /// each tick up to 400 ms after the stamp and the lead reads it.
+    fn switched(s: Switch) -> (u64, [BTreeMap<u64, Input>; 3]) {
+        use crate::report::InputRecord;
+        use crate::state::State;
+        const P: u64 = crate::contact::PERIOD;
+        let ahead = s.ahead * MS;
+        let id = |i| openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), i);
+        let name = format!("{IS05}receiver.in");
+        let known = vec![(name.clone(), [1; 32])];
+        let timing = Timing {
+            w: ahead - 12 * MS,
+            g: 6 * MS,
+            cap: 4 * ahead,
+            ..contact().timing(0)
+        };
+        let mut cs = three_timed([7; 32], timing);
+        let mut engines: Vec<Commands> = (cs.iter())
+            .map(|_| Commands::new(known.iter().cloned().collect(), [0; 32], Decls::new()))
+            .collect();
+        let mut log = vec![Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(known.clone()),
+        }];
+        let (mut l, mut led, mut applied) = (leader(), 0, 0);
+        let (sent, mut at) = (NOW + 300 * MS, u64::MAX);
+        let mut up: [BTreeMap<u64, Input>; 3] = Default::default();
+        for now in (NOW + 12 * MS..=sent + ahead + 380 * MS).step_by(P as usize) {
+            for (i, entry) in log.iter().enumerate().skip(applied) {
+                for c in &mut engines {
+                    let i = i as u64 + 1;
+                    c.apply(id(i), Some(&entry.encode().unwrap())).unwrap();
+                }
+            }
+            applied = log.len();
+            let since = (now as i64 - sent as i64) / MS as i64;
+            for (c, engine) in cs.iter_mut().zip(&engines) {
+                let port = engine.observed().connections.get(&name);
+                let active = port.and_then(|p| p.active_at(now - s.lag * MS));
+                let route = active.map_or(0, |a| a.0);
+                let open = now < sent - s.closed * MS || s.opens && route == at;
+                let (flow, history) = match route != at && since >= s.changes {
+                    true => (11, 20),
+                    false => (10, 200),
+                };
+                c.set_inputs(&[InputRecord {
+                    input: 0,
+                    history_ns: history * MS,
+                    flow,
+                    route,
+                }]);
+                c.set_readable(open.into());
+                c.set_processed(Some(now / (20 * MS) * (20 * MS)), None);
+            }
+            crate::contact::departures::exchange(&mut cs, now, &[]);
+            // The reducer takes a tick's commands w + 2g before it, and
+            // records them once it reduced them.
+            for (i, (c, up)) in engines.iter_mut().zip(&mut up).enumerate() {
+                if now % (20 * MS) == 0 {
+                    c.take(now + ahead, |_| s.held && i == led);
+                } else if now % (20 * MS) == 2 * P {
+                    c.record(vec![].into());
+                    let tick = now - 2 * P + ahead;
+                    let o = c.observed();
+                    let flow = o.flow_at(0, tick).map(|f| f.digest);
+                    let history = o.history_at(0, tick).map(|h| h / MS);
+                    up.insert(tick, (o.live_at(0, tick), flow, history));
+                }
+            }
+            let mut entries = Vec::new();
+            if now == sent {
+                let mut e = envelope(2, None, now, 0);
+                let args =
+                    serde_json::json!({"params": {}, "activation": {"mode": s.mode}, "input": 0});
+                (e.name, e.args) = (name.clone(), args.to_string().into());
+                if s.mode == "activate_scheduled_absolute" {
+                    e.requested = When::Absolute(now + 60 * S);
+                }
+                l.receive(e).unwrap();
+                let admission = engines[led].admission();
+                let turn = l.turn(&Harness, &mut cs[led], admission, &[&known], 1, 2, now);
+                let [
+                    Entry {
+                        body: Body::Commands(c),
+                        ..
+                    },
+                ] = &turn.entries[..]
+                else {
+                    panic!("{:?}", turn.refused);
+                };
+                at = c[0].1.apply_at;
+                entries = turn.entries;
+            } else if s.moved && now == sent + 2 * P {
+                (l, led) = (leader(), 1);
+                l.resume(&engines[led]);
+            }
+            if now % (100 * MS) == s.phase * MS {
+                let commands = &engines[led];
+                let mut observed = commands.observed().clone();
+                let followed: &[u16] = if s.followed { &[0] } else { &[] };
+                if s.followed {
+                    let flow = crate::observe::Flow {
+                        digest: 10,
+                        definition: Some("{}".into()),
+                    };
+                    observed.built = Some(crate::observe::Built {
+                        at: 1,
+                        flows: vec![flow],
+                    });
+                }
+                let turn = l.inputs(
+                    &Harness,
+                    &mut cs[led],
+                    &observed,
+                    (1, 20 * MS, followed, &|_, _, _| true),
+                    |_, d| s.followed.then(|| format!("{{\"id\":\"{d}\"}}")),
+                    |_, at| commands.route(&name, at),
+                    1 + led as u64,
+                    now,
+                );
+                // Once the switch is in the log, the flow it leaves is not
+                // entered for the route after it.
+                for e in turn.iter().filter(|_| now > sent) {
+                    if let Body::InputFlow {
+                        digest: 11,
+                        apply_ns,
+                        ..
+                    } = e.body
+                    {
+                        assert!(apply_ns < at, "{apply_ns} past {at}: {s:?}");
+                    }
+                }
+                entries.extend(turn);
+            }
+            log.extend(entries);
+        }
+        (at, up)
+    }
+
+    // An input whose flow ended is switched to one that is there: what the
+    // engines reported of the old flow never takes it down on the new
+    // route, whenever the leader's turns fall, however far ahead of the
+    // clock it stamps and whichever engine leads, and every engine holds
+    // the same state.
+    #[test]
+    fn an_input_closed_as_it_is_switched_is_up_on_its_new_route() {
+        let mut down = Vec::new();
+        for (phase, closed) in (0..25).flat_map(|p| (0..=12).map(move |c| (4 * p, 20 * c))) {
+            for (moved, ahead) in [(false, 20), (true, 20), (false, 200)] {
+                let s = Switch {
+                    phase,
+                    closed,
+                    moved,
+                    ahead,
+                    ..SWITCH
+                };
+                let (at, up) = switched(s);
+                if up[0].range(at..).any(|(_, i)| !i.0) {
+                    down.push((phase, closed, moved, ahead));
+                }
+                assert!(up[1] == up[0] && up[2] == up[0], "{up:?}");
+            }
+        }
+        assert!(down.is_empty(), "{} down: {down:?}", down.len());
+    }
+
+    // A switch holds back no more than that: an input closed on its new
+    // route goes down after the hold, also while the leader holds the
+    // switch unresolved, and one whose switch is a minute ahead goes down
+    // on the route it has.
+    #[test]
+    fn a_closed_input_goes_down_beside_its_switch() {
+        for phase in (0..100).step_by(10) {
+            let s = Switch {
+                phase,
+                opens: false,
+                ..SWITCH
+            };
+            for held in [false, true] {
+                let (at, up) = switched(Switch { held, ..s });
+                assert!(!up[1][&(at + 280 * MS)].0, "{phase} {held}");
+            }
+            let mode = "activate_scheduled_absolute";
+            let (at, up) = switched(Switch { mode, ..s });
+            assert!(at > NOW + 60 * S);
+            assert!(!up[0][&(NOW + 700 * MS)].0, "{phase}");
+        }
+    }
+
+    // The flow an input leaves changes its format and its history shortly
+    // before the switch, to a flow of the format and history it had: what
+    // the engines read under the old route is not entered for the new one,
+    // however late they read the new one.
+    #[test]
+    fn a_flow_that_changes_as_it_is_left_is_not_entered_for_the_next() {
+        // By lag: the switches, and those with a wrong flow or history.
+        let mut seen = BTreeMap::<u64, [u32; 3]>::new();
+        for (phase, changes) in (0..13).flat_map(|p| (-15..=4).map(move |c| (8 * p, 20 * c))) {
+            for lag in [2, 15, 40] {
+                let s = Switch {
+                    phase,
+                    changes,
+                    lag,
+                    ..SWITCH
+                };
+                let (at, up) = switched(s);
+                assert!(up[1] == up[0] && up[2] == up[0], "{up:?}");
+                // Entered before the switch, the change is the state of the
+                // old route.
+                if up[0][&(at - 20 * MS)] != (true, Some(10), Some(200)) {
+                    continue;
+                }
+                let wrong = |f: fn(&Input) -> bool| u32::from(up[0].range(at..).any(|(_, i)| f(i)));
+                let [cases, flows, histories] = seen.entry(lag).or_default();
+                *cases += 1;
+                *flows += wrong(|i| i.1 != Some(10));
+                *histories += wrong(|i| i.2 != Some(200));
+            }
+        }
+        assert!(
+            seen.len() == 3 && seen.values().all(|n| n[0] > 40 && n[1..] == [0, 0]),
+            "{seen:?}"
+        );
+    }
+
+    // The flow of an input an output follows applies a build past the floor,
+    // so a switch can fall between the two. `switched` asserts that no turn
+    // after the switch enters the old flow there. The new flow's format is in
+    // force soon after, also where the old one's was entered before.
+    #[test]
+    fn a_followed_flow_is_not_entered_past_the_switch_that_leaves_it() {
+        for (phase, changes) in (0..13).flat_map(|p| (-15..=4).map(move |c| (8 * p, 20 * c))) {
+            for lag in [2, 15, 40] {
+                let s = Switch {
+                    phase,
+                    changes,
+                    lag,
+                    followed: true,
+                    ..SWITCH
+                };
+                let (at, up) = switched(s);
+                assert_eq!(up[0][&(at + 280 * MS)].1, Some(10), "{s:?}");
+            }
+        }
+    }
+
+    // A switch holds back no more than that: a change is entered on the
+    // route it is read under, with a switch a minute ahead as well, and the
+    // new flow's format and history soon after the switch.
+    #[test]
+    fn a_flow_is_entered_on_the_route_it_is_read_under() {
+        for phase in (0..100).step_by(4) {
+            let s = Switch {
+                phase,
+                changes: -250,
+                lag: 15,
+                ..SWITCH
+            };
+            let (at, up) = switched(s);
+            assert_eq!(up[0][&(at - 20 * MS)], (true, Some(11), Some(20)));
+            assert_eq!(up[0][&(at + 160 * MS)], (true, Some(10), Some(200)));
+            let mode = "activate_scheduled_absolute";
+            let (_, up) = switched(Switch { mode, ..s });
+            assert_eq!(up[0][&(NOW + 300 * MS)], (true, Some(11), Some(20)));
+        }
     }
 
     // A followed input's flow builds the lane where it applies: the leader
@@ -3684,6 +4079,7 @@ mod tests {
                     input: 0,
                     history_ns: 40 * MS,
                     flow: 99,
+                    route: 0,
                 }]);
             }
             let mut l = leader();
@@ -3734,6 +4130,7 @@ mod tests {
                     &observed,
                     (1, 20 * MS, &[0], &|_, _, _| true),
                     own,
+                    |_, _| 0,
                     1,
                     now,
                 ) {
@@ -3778,6 +4175,7 @@ mod tests {
                 input: 0,
                 history_ns: 40 * MS,
                 flow: 99,
+                route: 0,
             }]);
         }
         let mut l = leader();
@@ -3801,6 +4199,7 @@ mod tests {
                 &observed,
                 (1, 20 * MS, &[0], &|_, _, _| true),
                 own,
+                |_, _| 0,
                 1,
                 now,
             ) {

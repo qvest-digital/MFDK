@@ -76,6 +76,7 @@ use mfdk_describe::codec;
 use mfdk_describe::declare::{Commands as _, Vocabulary};
 use mfdk_describe::describe::{Component, Domain};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply, derive};
+use mfdk_describe::timing::SINGLETON_LEAD_NS;
 use mfdk_describe::vocab::Type;
 use mfdk_obs::log::{self, events};
 use mfdk_replica::decide::Stage;
@@ -86,7 +87,7 @@ use mfdk_rt::fault::{self, APPLIED, Armed, Id, Recorded};
 use mfdk_rt::handoff::Giver;
 use mfdk_rt::params::{Feeder, Margin, Refused, Slot, W_ARM_NS};
 use mfdk_rt::ring::Producer;
-use mfdk_rt::schedule::Schedule;
+use mfdk_rt::schedule::{Schedule, Times};
 use mfdk_time::{IndexMath, Rate};
 use serde_json::json;
 
@@ -913,10 +914,14 @@ where
     Ok(())
 }
 
-/// A singleton's tick loop from tick `first` until `stop`: once tick `k`
-/// is within [`W_ARM_NS`] of its start by `clock`, the log of one takes
-/// what `seen` holds of the inputs and the commands that arrived, the
-/// state is reduced through `k` and its params and input changes pushed.
+/// A singleton's tick loop from tick `first` until `stop`: when tick `k`
+/// starts by `clock`, or [`SINGLETON_LEAD_NS`] before it is due where that is
+/// earlier, the log of one takes what `seen` holds of the inputs and the
+/// commands that arrived, the state is reduced through `k` and its params
+/// and input changes pushed. An immediate command applies after the tick
+/// being reduced, so each instant earlier is one more it waits. The lead
+/// is what `reduce` and `derive` may take: past it the
+/// lane fills the tick, and computes it once its params are there.
 /// The lane's margin in force is `margin`; the floors of the committed
 /// flows raise it, up to the starting one and the raise allowance as the
 /// ceiling allows, and nothing lowers it.
@@ -944,10 +949,10 @@ where
         reducer.restart(log.commands.timeline(), fault, |_| false, Some(&mut armed))?;
     }
     for k in first.. {
-        let Some(start) = schedule.times(k).map(|t| t.start) else {
+        let Some(Times { start, due, .. }) = schedule.times(k) else {
             return Ok(());
         };
-        let at = start.saturating_sub(W_ARM_NS);
+        let at = start.min(due.saturating_sub(SINGLETON_LEAD_NS));
         loop {
             if stop.load(Ordering::Acquire) {
                 return Ok(());

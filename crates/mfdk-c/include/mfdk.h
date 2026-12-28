@@ -221,10 +221,10 @@ typedef struct mfdk_input_desc {
     /* From minor 8. NULL selects the member name and the kind's role. */
     const char* group;
     const char* role;
-    /* Zero leaves the limit unset. Set both dimensions for video. */
+    /* The largest frame; zero takes any. Set both dimensions for video. */
     uint32_t max_width;
     uint32_t max_height;
-    uint32_t channels; /* exact audio channel count */
+    uint32_t channels; /* the exact audio channel count; zero takes any */
     const char* const* cap_formats; /* subset of formats, NULL for all */
     uint32_t ncap_formats;
 } mfdk_input_desc;

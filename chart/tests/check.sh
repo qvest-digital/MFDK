@@ -48,6 +48,18 @@ fi
 grep -qF "$want" <<<"$got" || { echo "$got" >&2; exit 1; }
 echo "contract mismatch refused"
 
+# Settings past what a pod's annotations hold are refused at the render.
+mkdir "$work/large"
+cp -r "$chart/fixtures/timecode/." "$work/large"
+helm package "$chart/mfdk-chart" -d "$work/large/charts" >/dev/null
+printf 'mfdk: {io: [{direction: Output, type: MxlFlow, port: timecode, id: "%0250000d"}]}\n' 0 >"$work/large.yaml"
+if got=$(helm template r "$work/large" -n ns1 -f "$tests/modes/cluster.yaml" -f "$work/large.yaml" 2>&1); then
+	echo "rendered settings larger than a pod's annotations" >&2
+	exit 1
+fi
+grep -qF "as pod annotations, more than 245760" <<<"$got" || { echo "$got" >&2; exit 1; }
+echo "oversized settings refused"
+
 # The peer CA is ECDSA P-256 and valid for five years.
 mkdir "$work/ca"
 cp -r "$chart/fixtures/timecode/." "$work/ca"

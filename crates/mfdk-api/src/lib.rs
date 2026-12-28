@@ -1064,11 +1064,9 @@ fn json_response(status: u16, body: &Value) -> Response<Full<Bytes>> {
 pub(crate) fn problem(p: &Problem) -> Response<Full<Bytes>> {
     let mut response = respond(p.status(), "application/problem+json", &p.body());
     if p.retryable() {
-        // A replica not serving yet may serve on the next attempt.
-        let after = if p.code() == "not_serving" { "0" } else { "1" };
         response
             .headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from_static(after));
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     }
     response
 }

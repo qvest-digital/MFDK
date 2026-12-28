@@ -102,12 +102,15 @@ step reaches at the default values
 config hash of the defaults in the default mode differs, `key` when the
 key components or the `key` values of the defaults differ, else `roll`.
 An instance's own values and the extension pins of the lock are not
-compared.
+compared. [Known limits](../concepts/limits.md#which-updates-keep-the-output)
+says which running instances have to be installed anew for a class.
 
 A changed or dropped command needs a major version: a higher major
 version, or below 1.0.0 a higher minor version. Without one
 `mfdk-compare` exits 1 and the release stops before anything is pushed.
-A new command needs none. [`mfdk check`](check.md) holds a branch to
+A new command needs none, but a set that completed the update
+[cannot go back](../concepts/limits.md#which-updates-keep-the-output).
+[`mfdk check`](check.md) holds a branch to
 the same rule against its package version, or with `--breaking`, which a
 scaffold's CI passes for a `!` in the pull request's title or in a
 commit subject since the last `v*` tag, accepts the change. Without a previous release,

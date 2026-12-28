@@ -150,7 +150,8 @@ impl Component for TcGen {
         d.domain(TICK)
             .rate(Rate::param(Config::GRAIN_RATE))
             .execution(Exec::SoftRtPull)
-            .compute_us(1_000);
+            .compute_us(1_000)
+            .ahead_ms(40);
         d.output(TC)
             .domain(TICK)
             .format("video/smpte291")
@@ -475,7 +476,8 @@ each only where it differs from its baseline: `raiseMs` 1, `aheadMs` 0,
 each offset 0. The declared `ahead.maxMs` only bounds `aheadMs`, so a
 domain that newly declares `ahead`, configured at 0, keeps its hash.
 Changing only `floorMs` rolls the instance and preserves its config
-hash. A breaking timing change requires a fresh instance. The runtime
+hash. A breaking timing change requires a fresh instance, which
+[loses the commands](../concepts/limits.md#which-updates-keep-the-output). The runtime
 reads each input's offset and floor from these keys.
 
 ### Digests and keys
@@ -603,10 +605,16 @@ and for each kind of mode the profile offers, `replicated` covering
 lockstep and 2 + W. A domain without outputs has none. The figure is
 `L + tau + K + C`, with the terms of the
 [admission checks](#admission). L is the least lead a command is
-stamped with, `c + w + 2g + M`: c is 4 ms, g
-the declared clock guard, 6 ms by default, and M the input margin. A
-singleton has no w and no g. Aligning to the tick grid adds up to one
-tick, and a command with a build lead adds that lead.
+stamped with, `c + w + 2g + M`: c is 4 ms, g the declared clock guard,
+6 ms by default, and M the input margin. Aligning to the tick grid adds
+up to one tick, and a command with a build lead adds that lead.
+
+A singleton has no w and no g, and
+[reduces a tick](../concepts/reducer.md#when-a-tick-is-reduced) at least
+20 ms before it is due. Its figure is `c + max(tau + M - X, 20 ms) + K + C`,
+X being its [write-ahead](../concepts/scheduler.md#writing-ahead), which the
+printed line takes as 0. Its leader accepts a command only once it is
+[on disk](../concepts/reducer.md#a-singletons-journal).
 
 The descriptor does not say what an input will read, so M is the
 [margin floor](../concepts/verification.md#margin-floor) for one assumed

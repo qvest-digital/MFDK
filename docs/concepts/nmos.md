@@ -33,7 +33,10 @@ receiver/mxl/cam-a           45971d3a-bd84-5754-8e3f-18b445360dce
 The format part tells two formats of one port apart:
 `video:<w>x<h>{p|i}@<n>/<d>`, `audio:<rate>Hz/<channels>ch` or
 `data:@<n>/<d>`. A Flow uses its own id and the output's MXL definition.
-Its write lateness excludes the member flow's raise allowance. At a
+That id is not the MXL flow id: a controller takes `mxl_flow_id` from
+`transport_params` in the sender's `/active`. A PATCH with an id no flow
+has is accepted, and the input reads its fill.
+The Flow's write lateness excludes the member flow's raise allowance. At a
 committed timing change, the margin change moves both write lateness
 and earliest commit. Changes in D and w move only write lateness.
 A proposal changes neither. Write-ahead and input offsets stay fixed
@@ -65,8 +68,14 @@ answers GET on `/x-nmos/node/v1.3/` with `self`, `devices`, `sources`,
 `flows`, `senders` and `receivers`, each collection and each resource by
 id. OPTIONS answers 200, as a browser's preflight needs, and every answer
 allows any origin. A PUT of an existing Receiver's deprecated `target`
-answers 501; any other method 405. An error carries the NMOS body
-`{"code", "error", "debug"}`.
+answers 501, any other PUT 404, and any other method 405. An error
+carries the NMOS body `{"code", "error", "debug"}`.
+
+At a first start with an input whose flow is absent, neither this
+listener nor the command API is up until the wait for inputs ends, up to
+120 s; `/status` shows `startHold` meanwhile. Where an output's geometry
+follows the input, this listener stays down until its flow is there, so
+that input cannot get its first flow over IS-05.
 
 ## Connection API
 
@@ -87,9 +96,15 @@ receiver, with the MXL transport parameters `mxl_flow_id` and
 
 **It takes no credentials.** Whoever reaches the NMOS port can switch
 outputs off and route inputs elsewhere, a page of any web origin included,
-also where the command API asks for a sign-in. Declare `nmos.is05`
-false, or limit who reaches the port with the chart's
-`networkPolicy.enabled` and `networkPolicy.nmosFrom`.
+also where the command API asks for a sign-in. To close it, limit who
+reaches the port with the chart's `networkPolicy.enabled` and
+`networkPolicy.nmosFrom`, or declare `nmos.is05` false before the first
+install. A set that ran with IS-05 refuses an update that turns it off:
+the update removes the commands `mfdk.is05.*` its log has enabled, so the
+new engine exits 78. Turning it off then takes a
+[new installation](limits.md#which-updates-keep-the-output), which
+interrupts the output and loses the connections made over IS-05, the
+commands and the state.
 
 Every PATCH that changed something, or still can, leaves one
 [audit record](../reference/http-api.md#audit) per port. A refused one
@@ -101,7 +116,8 @@ apart at the same rate, so an engine takes 40 writes a second over both,
 and each engine of a set counts its own.
 
 After a 503 or a 500 read `/staged` before sending again: a leader lost
-after it took the command may have committed it.
+after it took the command may have committed it. On a singleton only the
+500 [leaves that open](reducer.md#what-a-singletons-answer-promises).
 
 A PATCH is merged with what is staged when it is received, and the log
 takes the whole result. Of two PATCHes of one port at the same time, the
@@ -154,6 +170,18 @@ refused with the margin needed and the write lateness the set's outputs
 publish. A flow that publishes none is admitted. So is one whose
 definition is not in the domain on the replica that took the PATCH: the
 lateness its IS-04 Flow carries is not looked up at a registry.
+
+An input without a flow at the first start leaves room for a later
+connection: with the defaults to a singleton without inputs and to a set
+without inputs whose output is audio or merged by first arrival
+([Margin floor](verification.md#margin-floor)). A source that waits for
+inputs of its own publishes a later lateness and can need more. For it
+install with a larger `floorMs` on the input; an instance keeps the
+margin it started with. The reserve delays the outputs and every command,
+by up to 53.2 ms with audio and 80 ms with 25p video, for the instance's
+life, also if no flow ever comes or one that needs less. For an input that
+stays off set `floorMs: 0` before the first install; a flow that names a
+lateness and needs more than the raise allowance is then refused later.
 
 Each PATCH is a command `mfdk.is05.<sender|receiver>.<port>` in the log.
 It is taken only here: the command API neither lists nor accepts it. A

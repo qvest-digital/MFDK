@@ -203,7 +203,7 @@ judges alike:
 flowchart TD
     C[committed digest D] --> H{definition of D held?<br/>the entry's, or its own flow's}
     H -- no --> U[unjudged: no read of the input is the set's]
-    H -- "yes: its media" --> F{frame above the cap?}
+    H -- "yes: its media" --> F{"media type not declared, frame above the cap,<br/>or not the declared channel count?"}
     F -- yes --> A[Absent]
     F -- no --> G{changes the geometry of<br/>an output that follows it?}
     G -- "yes: shape_change_breaking" --> A
@@ -439,8 +439,8 @@ Flow name the frame rate, 25/1 or 30000/1001, as `grain_rate`. libmxl does
 not say which field a grain is, so a function sees fields, not frames.
 
 An input opens only a flow its caps take, the ones its NMOS receiver
-announces: one of the media types, the channel count, and a width and
-height within a static frame cap. Any other flow is refused as
+announces: one of the media types, exactly the channel count, and a width
+and height within a static frame cap. Any other flow is refused as
 `media_type`, `channel_count`, `frame_width` or `frame_height`, and a followed geometry does not
 resolve from such a flow, so a following output's ring, sized at the
 cap, always holds the followed frame. A frame cap on an input that is

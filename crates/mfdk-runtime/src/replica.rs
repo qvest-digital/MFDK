@@ -588,6 +588,8 @@ pub struct Replica {
     leader: Mutex<Option<(u64, Leader)>>,
     /// The commands queued for the leader's turn.
     intake: api::Intake,
+    /// The IS-05 command of each input, in the lane's order.
+    receivers: Vec<String>,
     /// Where the command API listens, with `MFDK_API_LISTEN` set.
     pub api: Option<std::net::SocketAddr>,
     /// The command API's backend, with `MFDK_API_LISTEN` set.
@@ -688,6 +690,7 @@ impl Replica {
             keys.insert(name.clone(), vec![name.clone()]);
             known.insert(name.clone(), mfdk_replica::entry::is05_digest(name));
         }
+        let receivers = crate::routes::receivers(&s.fixed.inputs);
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
@@ -1035,6 +1038,7 @@ impl Replica {
             runtime,
             leader: Mutex::new(None),
             intake,
+            receivers,
             api: api_addr,
         })
     }
@@ -1137,7 +1141,11 @@ impl Replica {
                 entries.extend(self.exchange.with(|c, now| {
                     let commands = self.commands.get();
                     let inputs = (inputs, tau, followed, passes);
-                    leader.inputs(math, c, commands.observed(), inputs, own, term, now)
+                    let route = |input: u16, at| {
+                        let command = self.receivers.get(usize::from(input));
+                        command.map_or(0, |c| commands.route(c, at))
+                    };
+                    leader.inputs(math, c, commands.observed(), inputs, own, route, term, now)
                 }));
                 let (unresolved, faulted) = self.exchange.with(|c, now| {
                     (
@@ -3328,6 +3336,7 @@ mod tests {
                 input: 0,
                 history_ns: 0,
                 flow: digest(&own),
+                route: 0,
             };
             let entries = |o: &Observed, at| {
                 let own = |_, d| (d == digest(&own)).then(|| own.clone());

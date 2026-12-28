@@ -1318,6 +1318,18 @@ impl Commands {
         self.pending.iter().chain(taken.map(|(s, e)| (s, e)))
     }
 
+    /// The apply point of the activation of the IS-05 command `command` in
+    /// force at `at`, recorded or still to be, 0 before any.
+    pub fn route(&self, command: &str, at: u64) -> u64 {
+        let due = self.unrecorded().filter(|(slot, e)| {
+            slot.0 <= at && e.name == command && crate::observe::activates(&e.args)
+        });
+        let port = self.observed.connections.get(command);
+        let active = port.and_then(|c| c.active_at(at));
+        let points = due.map(|(slot, _)| slot.0).chain(active.map(|(at, _)| at));
+        points.max().unwrap_or(0)
+    }
+
     /// The pending commands of the entry at log index `index`, by position.
     pub fn pending_of(&self, index: u64) -> impl Iterator<Item = (&Slot, &Envelope)> {
         self.pending.iter().filter(move |(s, _)| s.1 == index)
@@ -2134,7 +2146,17 @@ pub(crate) mod tests {
         ));
         let port = &c.observed().connections[&name];
         assert_eq!(port.staged.as_deref(), Some(r#"{"master_enable":true}"#));
+        // The route is the activation's from its apply point on, also while
+        // it is not recorded: before a take and held unresolved past it.
+        let route = |c: &Commands| [3 * S - 1, 3 * S, 5 * S].map(|t| c.route(&name, t));
+        assert_eq!(route(&c), [0, 3 * S, 3 * S]);
+        let mut held = Commands::new(c.known.clone(), [0; 32], Decls::new());
+        held.decode(&c.encode()).unwrap();
+        held.take(5 * S, |i| i == 2);
+        assert_eq!(route(&held), [0, 3 * S, 3 * S]);
+        assert!(held.observed().connections[&name].active.is_empty());
         assert_eq!(c.advance(3 * S, |_| false, |_| vec![]).len(), 2);
+        assert_eq!(route(&c), [0, 3 * S, 3 * S]);
         let port = &c.observed().connections[&name];
         let (at3, (params, activation)) = port.active_at(3 * S).unwrap();
         assert_eq!((at3, params.as_str()), (3 * S, r#"{"master_enable":true}"#));

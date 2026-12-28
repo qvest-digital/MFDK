@@ -33,13 +33,13 @@ request body not received within 30 s is `malformed`.
 | Method and path | Answer |
 | --- | --- |
 | `POST /api/v1/commands/{name}` | the command's record: 202 scheduled, 200 applied or unchanged |
-| `GET /api/v1/commands/{id}` | the record of command `id` |
+| `GET /api/v1/commands/{id}` | the record of command `id`; `not_found` for an id that is none |
 | `POST /api/v1/commands/{id}:cancel` | the cancelled command's record |
-| `GET /api/v1/commands?status=&key=` | the records with that status, of commands setting that key |
+| `GET /api/v1/commands?status=&key=` | the [records](#records) with that status, of commands that set the key, a JSON Pointer such as `/mode`, one below it or one above it; one that no command sets answers `[]`. A record holds no arguments; those of a pending command are in the stream's [`pending`](#the-view-stream) topic |
 | `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
 | `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
-| `GET /api/v1/time` | the clock, the fence point, the stamping floor and the lead |
-| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied` |
+| `GET /api/v1/time` | `tai`, the replica's clock, and `floor`, the highest [stamping floor](../concepts/commands.md#stamping) its log recorded: it moves only with a log entry, so on a set without commands it can lie far behind `tai`. Both are instants |
+| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`, or null before the first, 0 on a singleton |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema, and the `telemetry` topics with their type and `maxHz` |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
@@ -56,7 +56,10 @@ lists.
 
 `GET /api/v1/state` answers with the view the replica's reducer last
 recorded, the cursor that names it, and as `asOf` the tick boundary it
-was recorded at, an instant as a command's activation time is written:
+was recorded at, an instant as a command's activation time is written.
+The reducer can run ahead of the clock, so `asOf` can lie some
+milliseconds past the `tai` of `/time`
+([when a tick is reduced](../concepts/reducer.md#when-a-tick-is-reduced)):
 
 ```json
 {
@@ -75,7 +78,7 @@ was recorded at, an instant as a command's activation time is written:
 
 | Member | Holds |
 | --- | --- |
-| `state` | the component's state with every field, defaulted ones too, but those declared `view = skip`; null before the first tick |
+| `state` | the component's state with every field, defaulted ones too, but those declared `view = skip`; null until a command first changes the state, while the function runs on its defaults |
 | `config` | the instance's values of its key- and breaking-class parameters |
 | `io.inputs` | per input port, `live` or `lost` by the set's liveness observations, and the fill it declares or null |
 | `io.outputs` | per output port, `enabled`: false while an [IS-05 activation](../concepts/nmos.md#connection-api) has the sender disabled or without a flow |
@@ -332,7 +335,7 @@ client                               replica
                                   <-  delta {cursor, applyAt, ops, entries}  each change
                                   <-  commands {log, name, enabled}          an enable
                                   <-  pending {log, add | change | remove}   topic pending
-                                  <-  command {cursor, id, status, record}   topic pending
+                                  <-  command {cursor?, id, status, record}  topic pending
   command {id, name, args,        ->
            activation?, late?}
   cancel {id, target}             ->
@@ -391,6 +394,9 @@ client                               replica
   `refused`, after the `delta` of its change and at its cursor; one
   cancelled, expired or voided leaves with `remove` `{id, reason}`.
   Each `pending` event carries `log` as `commands` does.
+- A stream without the `view` topic gets no `snapshot`, `resume`, `delta`
+  or `commands`, and its `command` events and acks hold no `cursor`. On
+  the `pending` topic it gets each command already pending as an `add`.
 - Pending events are the replica's own reads of its admission, taken as
   it admits commands, as its view steps and every second. A command
   admitted and gone between two reads may never be sent, and `log` is
@@ -405,9 +411,10 @@ client                               replica
   needs the same role as its REST request. The answer is an `ack`
   with the record or a `problem`. The `ack` of a command that applied comes
   after the `delta` of its change and carries the view's `cursor`; that
-  of a scheduled one comes after its `pending` `add`. A stream holds at
-  most 64 calls unanswered, and the next is answered
-  `too_many_in_flight`.
+  of a scheduled one comes after its `pending` `add`. A stream that fell
+  behind takes a `snapshot` in place of the deltas and gets no `ack` of a
+  command whose change that already holds. A stream holds at most 64
+  calls unanswered, and the next is answered `too_many_in_flight`.
 - A [telemetry topic](../concepts/telemetry.md) named in `topics` is
   sent only against credit: `credit` names the `topic` as `topics` does
   and lets `n` more of its messages come, at least 1. A stream holds at
@@ -430,7 +437,7 @@ The extra space covers the stream fields.
 
 | Close code | Why |
 | --- | --- |
-| 1001 | the replica stopped or departs |
+| 1001 | the replica departs. A singleton that stops ends the connection without a close code |
 | 1009 | a client message longer than 65 KiB: a command body's 64 KiB and 1 KiB for the stream's members |
 | 1013 | the replica serves its most streams, 192; try again after a pause |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
@@ -468,9 +475,9 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 
 | `activation.mode` | `requested_time` | Apply point |
 | --- | --- | --- |
-| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it |
+| absent, or `activate_immediate` | none | the earliest the set can make, after the immediate commands before it ([on a singleton](../concepts/reducer.md#a-singletons-journal)) |
 | `activate_scheduled_absolute` | an instant | that instant |
-| `activate_scheduled_relative` | a duration | that long after the receiving replica got it |
+| `activate_scheduled_relative` | a duration | that long after the receiving replica got it; the record names the instant, as `activate_scheduled_absolute` |
 
 `late` is `earliest` or `reject`, by default what the command declares,
 and only `reject` for a command declared `late: reject`; [Commands in
@@ -494,9 +501,11 @@ time after it. The shared 384 KiB limit can evict the oldest records of
 ended commands sooner. A retry after expiry or eviction can run the
 command again. The [Rust client](#rust-client) never resends an attempted write.
 
-Without `Prefer: respond-async`, an immediate command is answered once
-it is final. One still not final 2 s after its apply point, moved by
-each restamp, is answered 202 with its record as it stands, `scheduled`.
+A command answered 200 or 202 has its record's path,
+`/api/v1/commands/{id}`, in `Location`. Without `Prefer: respond-async`,
+an immediate command is answered once it is final. One still not final
+2 s after its apply point, moved by each restamp, is answered 202 with
+its record as it stands, `scheduled`.
 
 ```text
 request -> Idempotency-Key                400 malformed
@@ -531,17 +540,17 @@ An error is an RFC 9457 problem, `application/problem+json`:
 }
 ```
 
-A retryable problem carries `Retry-After`: `0` for `not_serving`, `1`
-for the others.
+`detail` says what is wrong in this request, where there is more to say
+than the title. A retryable problem carries `Retry-After: 1`.
 
 | Code | Status | Retryable | Fields |
 | --- | --- | --- | --- |
 | `malformed` | 400 | no | |
 | `unauthenticated` | 401 | no | |
 | `forbidden` | 403 | no | |
-| `not_found` | 404 | no | |
+| `not_found` | 404 | no | `id`, when the first copy of a resend has no record here |
 | `method_not_allowed` | 405 | no | `Allow` header |
-| `too_late` | 409 | no | |
+| `too_late` | 409 | no | `record` of the command to cancel, null for an id this replica does not know |
 | `command_unavailable` | 409 | yes | |
 | `too_large` | 413 | no | |
 | `schema` | 422 | no | `errors`: `pointer` and `message` each |
@@ -556,7 +565,6 @@ for the others.
 | `too_many_in_flight` | 429 | yes | |
 | `internal` | 500 | no | the code the server failed to find |
 | `not_applied` | 503 | yes | |
-| `not_serving` | 503 | yes | |
 | `issuer_unreachable` | 503 | yes | sign-in only |
 
 ## OpenAPI
@@ -672,7 +680,7 @@ keys, so every replica holding the keys serves every step.
 | --- | --- |
 | `GET /auth/login?return=<path>` | `__Host-mfdk_login` (10 min) with state, nonce, PKCE verifier and the path, else `/`; 302 to the issuer |
 | `GET /auth/callback` | state checked, code exchanged, ID token checked for the nonce; `__Host-mfdk_session`; 302 to the path |
-| `GET /auth/session` | `{sub, name, role, ends, renewBy}`; 401 signed out |
+| `GET /auth/session` | `{sub, name, role, ends, renewBy}`, `ends` and `renewBy` in Unix seconds; 401 signed out |
 | `POST /auth/logout` | own origin only, else 403; the session revoked on this replica; 302 to the issuer's end of session |
 
 The return path is taken only when it starts with one `/`, has at most
@@ -680,9 +688,10 @@ The return path is taken only when it starts with one `/`, has at most
 `._~!$&'()*+,;=:@/%?#-`, decoded.
 
 The role comes from the access token. A session serves requests until
-its ID token expires. `renewBy` lies 60 s before that, when the session
-holds a refresh token; from then `GET /auth/session` renews it with the
-refresh token and the role the issuer holds now. While the issuer cannot
+its ID token expires. `renewBy` lies 60 s before that when the session
+holds a refresh token, else at the expiry; with one, from then
+`GET /auth/session` renews it with the refresh token and the role the
+issuer holds now. While the issuer cannot
 be reached, or every token is refused for want of its keys, it answers
 200 and the session serves requests for 15 minutes past the expiry. A
 renewal the issuer refuses, as when another tab already used the refresh
@@ -696,7 +705,8 @@ stops a signed-out session once its renewal fails and its ID token
 expired.
 
 A request by cookie that changes state needs an `Origin` equal to the
-public origin, or `Sec-Fetch-Site: same-origin`.
+public origin, or `Sec-Fetch-Site: same-origin`. Without either it is
+answered 401.
 
 ### Audit
 
@@ -707,7 +717,8 @@ limit:
 `issuer`, `subject`, `client` and `roles`. The outcome is what the
 client was answered: the record's status or the problem's code, or
 `abandoned` when the request ended before its answer, as when the
-client went away. A command answered `not_applied` can still commit.
+client went away. A command answered `not_applied` can still commit
+([on a singleton](../concepts/reducer.md#what-a-singletons-answer-promises)).
 `mfdk_audit_records_dropped_total` counts records stdout refused. A
 request refused 401 or 403 is an `auth.refused` record instead, under
 the event rate limit: its `method`, `target` and `status`, and the
@@ -733,7 +744,7 @@ refused write or PATCH is an `nmos.write_refused` event instead.
 | --- | --- |
 | `id`, `name`, `status` | the command, and where it stands |
 | `activation` | the requested activation and `activation_time`, the apply point |
-| `late_by`, `restamps` | how late it was stamped, how often it was restamped |
+| `late_by`, `restamps` | how late it was stamped, in ns, how often it was restamped |
 | `reason` | why it failed or was voided |
 | `idem` | the idempotency key it was sent under |
 | `revision` | the log index of the entry that admitted it; in a record [made from a snapshot](../concepts/commands.md), of the one that moved it last, if any did |

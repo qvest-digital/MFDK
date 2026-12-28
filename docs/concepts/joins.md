@@ -435,9 +435,9 @@ up to the member cap. openraft moves through a joint configuration, and
 the contact core counts both halves meanwhile, and each earlier
 configuration a little longer ([The fence](contact.md#the-fence)). An
 engine that joins commits its first tick about w + 2g
-([Timing](verification.md#timing)) after the new configuration committed, one that leaves its last when its log stores
-the joint one: until then, and from then on, not every voter asks it what
-it did with a tick.
+([Timing](verification.md#timing)) after the new configuration committed, one
+that leaves its last when its log stores the joint one: until then, and
+from then on, not every voter asks it what it did with a tick.
 `membership::next` names the next set.
 
 ```text

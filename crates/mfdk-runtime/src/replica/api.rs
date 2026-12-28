@@ -17,7 +17,7 @@
 //! A record is kept by the replica that received its command, for the
 //! last [`RECORDS`] commands it received.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -372,6 +372,8 @@ pub trait Route: Send + Sync + 'static {
     fn replicas(&self) -> Value;
     /// The fields of a stream's `status` but `halted`.
     fn status(&self) -> Value;
+    /// The index through which what this log applied outlives a crash.
+    fn durable(&self) -> u64;
 }
 
 /// The route of a replica in a set: its raft group.
@@ -451,13 +453,18 @@ impl Route for Group {
         }
         status
     }
+
+    // An entry applies once a quorum holds it.
+    fn durable(&self) -> u64 {
+        u64::MAX
+    }
 }
 
 /// The route of a singleton: its own leader, in a log of one.
 pub struct Alone {
     pub me: NodeId,
     pub own: mpsc::Sender<CommandCall>,
-    /// The index of the journal's last entry.
+    /// The index of the journal's last entry on disk.
     pub applied: std::sync::Arc<AtomicU64>,
 }
 
@@ -470,7 +477,7 @@ impl Route for Alone {
         let (answer, rx) = oneshot::channel();
         let call = CommandCall { envelope, answer };
         self.own.send(call).await.map_err(|_| Forward::NotLeading)?;
-        rx.await.unwrap_or(Err(Forward::NotLeading))
+        rx.await.unwrap_or(Err(Forward::Unknown))
     }
 
     fn epoch(&self) -> u64 {
@@ -498,6 +505,10 @@ impl Route for Alone {
             "leaving": false,
         })
     }
+
+    fn durable(&self) -> u64 {
+        self.applied.load(Ordering::Relaxed)
+    }
 }
 
 /// The backend the API of this replica serves from.
@@ -518,6 +529,9 @@ pub struct Served<R> {
     /// Counts the drains that saw admission take a command or one settle.
     admitted: watch::Sender<u64>,
     tracked: Mutex<(BTreeMap<CommandId, Tracked>, VecDeque<CommandId>)>,
+    /// What admission and the reducer made of commands whose entry is past
+    /// [`Route::durable`].
+    held: Mutex<Ended>,
     /// The tick boundary the reducer last recorded the state at, as the
     /// last drain saw it.
     through: AtomicU64,
@@ -530,6 +544,12 @@ pub struct Served<R> {
     /// Those applied whose tick the lane has not settled yet.
     unseen: Mutex<VecDeque<Unseen>>,
 }
+
+/// What admission made of a command, with the log index of its entry.
+type Outcome = (u64, CommandId, Admitted);
+
+/// Commands with an outcome, and those the reducer settled.
+type Ended = (Vec<Outcome>, Vec<(CommandId, Settled)>);
 
 /// A command this replica received.
 struct Own {
@@ -677,6 +697,7 @@ impl<R: Route> Served<R> {
             steps: watch::channel(0).0,
             admitted: watch::channel(0).0,
             tracked: Mutex::default(),
+            held: Mutex::default(),
             through: AtomicU64::new(0),
             version: watch::channel(0).0,
             series: Default::default(),
@@ -839,6 +860,24 @@ impl<R: Route> Served<R> {
         }
     }
 
+    /// What is known of commands whose entry is durable, with `outcomes`
+    /// and `settled` added; the rest waits. So nothing here answers or
+    /// counts a singleton's command that a crash could still move.
+    fn release(&self, outcomes: Vec<Outcome>, settled: Vec<(CommandId, Settled)>) -> Ended {
+        let mut held = lock(&self.held);
+        held.0.extend(outcomes);
+        held.1.extend(settled);
+        let through = self.route.durable();
+        let (outcomes, waits) =
+            (std::mem::take(&mut held.0).into_iter()).partition(|o| o.0 <= through);
+        held.0 = waits;
+        let waiting: BTreeSet<CommandId> = held.0.iter().map(|o| o.1).collect();
+        let (settled, waits) =
+            (std::mem::take(&mut held.1).into_iter()).partition(|(id, _)| !waiting.contains(id));
+        held.1 = waits;
+        (outcomes, settled)
+    }
+
     fn take(&self) {
         // A state that does not decode answers each read of the view with
         // the problem.
@@ -846,6 +885,9 @@ impl<R: Route> Served<R> {
         let mut c = self.commands.get();
         let (outcomes, settled, through) = (c.take_outcomes(), c.take_settled(), c.product().0);
         let moved = self.through.swap(through, Ordering::Relaxed) != through;
+        let arrived = !outcomes.is_empty() || !settled.is_empty();
+        let (outcomes, settled) = self.release(outcomes, settled);
+        let news = arrived || !outcomes.is_empty() || !settled.is_empty();
         let mut tracked = lock(&self.tracked);
         for (_, id, admitted) in &outcomes {
             let Some(t) = tracked.0.get_mut(id) else {
@@ -863,10 +905,10 @@ impl<R: Route> Served<R> {
         // After `tracked`, which says to [`Served::admit`] what counts here.
         self.count(&c, &outcomes, &settled);
         drop(c);
-        if !outcomes.is_empty() || !settled.is_empty() {
+        if news {
             self.admitted.send_modify(|v| *v += 1);
         }
-        if moved || !outcomes.is_empty() || !settled.is_empty() {
+        if moved || news {
             self.version.send_modify(|v| *v += 1);
         }
     }
@@ -1173,6 +1215,7 @@ async fn admission(
         Ok(Ok(_)) => {}
         Ok(Err(Forward::Refused(r))) => return Err(refused(r)),
         Ok(Err(Forward::NotLeading)) => return Err(not_applied(NO_LEADER)),
+        Ok(Err(Forward::Unknown)) => return Err(not_applied("not known to be applied")),
         // The leader has it and may still commit it.
         Err(_) => return Err(not_applied("not stamped in time")),
     }
@@ -1595,7 +1638,7 @@ mod tests {
         let route = Alone {
             me: 1,
             own,
-            applied: Arc::new(AtomicU64::new(0)),
+            applied: Arc::new(AtomicU64::new(u64::MAX)),
         };
         let mut served = Served::new(
             route,
@@ -2122,10 +2165,11 @@ mod tests {
         let name = format!("{IS05}receiver.in");
         let known = [(name.clone(), [1; 32])];
         let c = Commands::new(known.clone().into(), [0; 32], Decls::new());
+        let disk = Arc::new(AtomicU64::new(1));
         let route = Alone {
             me: 1,
             own: mpsc::channel(1).0,
-            applied: Arc::new(AtomicU64::new(0)),
+            applied: disk.clone(),
         };
         let mut served = Served::new(
             route,
@@ -2169,6 +2213,13 @@ mod tests {
             enter(Body::Commands(vec![(e, stamp)]))
         };
         let page = activate(1, When::Absolute(4 * S), S / 2);
+        assert!(
+            page.contains(&format!("{late}NaN\n")),
+            "not on disk: {page}"
+        );
+        disk.store(u64::MAX, Ordering::Relaxed);
+        served.take();
+        let page = r.render();
         assert!(page.contains(&format!("{late}0.5\n")), "{page}");
         let page = activate(2, When::Immediate, 0);
         assert!(page.contains(&format!("{late}0.5\n")), "{page}");

@@ -50,6 +50,43 @@ fn rate() -> Rate {
     Rate::new(50, 1).unwrap()
 }
 
+/// The ticks a singleton runs.
+#[derive(Clone, Copy)]
+struct Ticks {
+    rate: Rate,
+    block: u64,
+    ahead: u64,
+    margin: u64,
+}
+
+impl Ticks {
+    fn schedule(self) -> Schedule<Harness> {
+        let timing = Timing {
+            margin: self.margin,
+            hold: 0,
+            window: 0,
+            compute: 0,
+            jitter: 0,
+        };
+        let (rate, block) = (self.rate, self.block);
+        let continuous = block > 1;
+        let profile = Profile::Singleton;
+        let mut schedule =
+            Schedule::new(Harness, rate, block, 1, continuous, profile, timing).unwrap();
+        schedule.write_ahead(self.ahead).unwrap();
+        schedule
+    }
+}
+
+fn ticks() -> Ticks {
+    Ticks {
+        rate: rate(),
+        block: 1,
+        ahead: 0,
+        margin: 0,
+    }
+}
+
 fn http(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, Value) {
     request(addr, "POST", path, body, "")
 }
@@ -76,13 +113,17 @@ fn request(
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+/// The params of each tick a lane ran, `None` for one halted.
+type Ran = BTreeMap<u64, Option<u64>>;
+
 /// A singleton on `dir` serving its API, with its tick loop running from
 /// now, until `stop`, and a lane that runs `process` under the singleton's
 /// catch and reports each tick it did not halt committed.
 struct Running {
     api: std::net::SocketAddr,
-    /// The params of each tick the lane ran, `None` for one halted.
-    ran: Arc<Mutex<BTreeMap<u64, Option<u64>>>>,
+    ran: Arc<Mutex<Ran>>,
+    /// The ticks whose params did not cover them when they were due.
+    late: Arc<Mutex<Vec<u64>>>,
     stop: &'static AtomicBool,
     thread: Option<std::thread::JoinHandle<()>>,
     lane: Option<std::thread::JoinHandle<()>>,
@@ -112,6 +153,74 @@ fn memory() -> tempfile::TempDir {
     tempfile::tempdir_in("/dev/shm").unwrap()
 }
 
+/// How the disk under a directory behaves, by the directory's path.
+static DISKS: Mutex<BTreeMap<std::path::PathBuf, Arc<Disk>>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct Disk {
+    /// How long a sync takes, in ms.
+    slow: AtomicU64,
+    /// A sync fails with ENOSPC.
+    full: AtomicBool,
+    /// How much of the journal the last sync brought to the disk, in bytes.
+    synced: AtomicU64,
+}
+
+/// A directory whose syncs the returned disk governs.
+fn disk() -> (tempfile::TempDir, Arc<Disk>) {
+    let dir = memory();
+    let disk = Arc::new(Disk::default());
+    let path = dir.path().to_owned();
+    DISKS.lock().unwrap().insert(path, disk.clone());
+    (dir, disk)
+}
+
+/// Stands in for the C library's in this test binary, which the standard
+/// library's `File::sync_data` calls.
+// SAFETY: the signature is the one of the C library, whose contract the
+// system call keeps; no other object of this binary defines the symbol.
+#[unsafe(no_mangle)]
+extern "C" fn fdatasync(fd: libc::c_int) -> libc::c_int {
+    let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_default();
+    let disks = DISKS.lock().unwrap_or_else(|e| e.into_inner());
+    let disk = path.parent().and_then(|dir| disks.get(dir)).cloned();
+    drop(disks);
+    let Some(disk) = disk else {
+        // SAFETY: the caller's descriptor, passed on.
+        return unsafe { libc::syscall(libc::SYS_fdatasync, fd) as libc::c_int };
+    };
+    let written = std::fs::metadata(&path).map_or(0, |m| m.len());
+    std::thread::sleep(Duration::from_millis(disk.slow.load(Ordering::Acquire)));
+    if disk.full.load(Ordering::Acquire) {
+        // SAFETY: errno is the calling thread's own.
+        unsafe { *libc::__errno_location() = libc::ENOSPC };
+        return -1;
+    }
+    disk.synced.store(written, Ordering::Release);
+    0
+}
+
+/// Copies the files of `dir` to `to`: what a kill now leaves.
+fn copy(dir: &Path, to: &Path) {
+    for file in std::fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+    }
+}
+
+/// What a power loss now leaves of `dir`: its files, the journal cut to
+/// what is synced.
+fn after_power_loss(dir: &Path, disk: &Disk) -> tempfile::TempDir {
+    let left = memory();
+    let synced = disk.synced.load(Ordering::Acquire);
+    copy(dir, left.path());
+    let journal = std::fs::File::options()
+        .write(true)
+        .open(left.path().join("journal"));
+    journal.unwrap().set_len(synced).unwrap();
+    left
+}
+
 fn run(dir: &std::path::Path) -> Running {
     start(dir, [1; 32], |_| {}).unwrap_or_else(|e| panic!("{}", e.message))
 }
@@ -123,15 +232,15 @@ fn start(
     hash: [u8; 32],
     held: impl FnOnce(std::net::SocketAddr),
 ) -> Result<Running, mfdk_runtime::exit::Exit> {
-    start_serving(dir, hash, held, false)
+    start_serving(dir, hash, held, (ticks(), false))
 }
 
-/// As [`start`], with IS-12 on when `is12`.
+/// As [`start`], on `ticks`, with IS-12 on when `is12`.
 fn start_serving(
     dir: &std::path::Path,
     hash: [u8; 32],
     held: impl FnOnce(std::net::SocketAddr),
-    is12: bool,
+    (ticks, is12): (Ticks, bool),
 ) -> Result<Running, mfdk_runtime::exit::Exit> {
     let mut descriptor = descriptor("stateless");
     if is12 {
@@ -147,14 +256,9 @@ fn start_serving(
     };
     let start = Start {
         descriptor,
-        timing: mfdk_replica::contact::Timing {
-            w: 0,
-            g: 0,
-            d: 0,
-            ..TIMING
-        },
-        tick_rate: rate(),
-        tau: 20_000_000,
+        timing: TIMING,
+        tick_rate: ticks.rate,
+        tau: ticks.schedule().tick_ns(),
         config_hash: hash,
         followed: Vec::new(),
         is05: vec![SENDER.into(), RECEIVER.into()],
@@ -182,20 +286,13 @@ fn start_serving(
     let path = single.path.clone();
     let first_start = single.first_start;
     let is12 = single.is12.clone();
-    let timing = Timing {
-        margin: 0,
-        hold: 0,
-        window: 0,
-        compute: 0,
-        jitter: 0,
-    };
-    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
-    let first = Harness.first_index_from(rate(), tai_now() + 200_000_000);
+    let schedule = ticks.schedule();
+    let first = schedule.tick_from(tai_now() + 200_000_000 + ticks.ahead);
     let (feeder, taker) = feed();
     let (margins, out) = (taker.margins(), taker.outputs(1).next().unwrap());
     let (told, applied) = mfdk_rt::ring::ring(64);
     let (catch, committed) = single.catch(applied);
-    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let at = (1 << 20, Domain::new("tick"), ticks.rate, ticks.block);
     let mut reducer = Reducer::<Counter>::new(
         &single.commands.timeline().lock().unwrap(),
         &CONFIG,
@@ -222,15 +319,25 @@ fn start_serving(
         run.unwrap();
     });
     let ran = Arc::new(Mutex::new(BTreeMap::new()));
+    let late = Arc::new(Mutex::new(Vec::new()));
     let lane = {
-        let ran = ran.clone();
-        let times =
-            Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
-        std::thread::spawn(move || lane(taker, (catch, committed), &times, first, &ran, stop))
+        let (ran, late) = (ran.clone(), late.clone());
+        let times = ticks.schedule();
+        std::thread::spawn(move || {
+            lane(
+                taker,
+                (catch, committed),
+                &times,
+                first,
+                (&ran, &late),
+                stop,
+            )
+        })
     };
     Ok(Running {
         api,
         ran,
+        late,
         stop,
         thread: Some(thread),
         lane: Some(lane),
@@ -245,22 +352,31 @@ fn start_serving(
     })
 }
 
-/// The lane's part from tick `first` on: at each tick's start, `process`
+/// The lane's part from tick `first` on: once each tick is due, `process`
 /// runs under `catch` on the tick's params, aborts the process on
 /// [`FATAL`] and panics on [`PANICS`]; each tick neither the reducer nor
-/// the catch halted goes to `committed`. The reducer runs a turn
-/// `mfdk_rt::params::W_ARM_NS` ahead of each tick, so the turns of later
-/// ticks have run by then.
+/// the catch halted goes to `committed`. A tick not covered when it is due
+/// goes to `late` and runs once it is.
 fn lane(
     mut taker: Taker<u64>,
     (mut catch, mut committed): (Catch, Producer<u64>),
     times: &Schedule<Harness>,
     first: u64,
-    ran: &Mutex<BTreeMap<u64, Option<u64>>>,
+    (ran, late): (&Mutex<Ran>, &Mutex<Vec<u64>>),
     stop: &AtomicBool,
 ) {
     let mut armed = catch.arm().unwrap();
     for k in first.. {
+        let tick = times.times(k).unwrap();
+        while let Some(wait) = tick.due.checked_sub(tai_now()) {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_nanos(wait.min(1_000_000)));
+        }
+        if taker.take(k) == Take::Uncovered {
+            late.lock().unwrap().push(k);
+        }
         let params = loop {
             if stop.load(Ordering::Acquire) {
                 return;
@@ -271,13 +387,7 @@ fn lane(
                 Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
             }
         };
-        let start = times.times(k).unwrap().start;
-        while tai_now() < start {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let start = tick.start;
         let done = params.filter(|&p| {
             let outcome = catch.call(&mut armed, start, || {
                 if p == FATAL {
@@ -312,11 +422,16 @@ impl Running {
 
     /// The activation tick returned by the command API.
     fn set(&self, to: u64) -> u64 {
+        Harness.index_at(rate(), self.set_at(to))
+    }
+
+    /// The apply point of an immediate command.
+    fn set_at(&self, to: u64) -> u64 {
         let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
         let (status, record) = post(self.api, "set", &body);
         assert_eq!(status, 200, "{record}");
         let at = record["activation"]["activation_time"].as_str().unwrap();
-        Harness.index_at(rate(), mfdk_api::activation::parse_time(at).unwrap())
+        mfdk_api::activation::parse_time(at).unwrap()
     }
 
     /// The params of tick `k`, once the lane ran it.
@@ -328,6 +443,15 @@ impl Running {
             }
             assert!(Instant::now() < deadline, "tick {k} not covered");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Waits until the lane's last tick ran with the params `to`.
+    fn on_air(&self, to: u64) {
+        let deadline = Instant::now() + STUCK;
+        while self.ran.lock().unwrap().values().next_back() != Some(&Some(to)) {
+            assert!(Instant::now() < deadline, "not on air");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -504,7 +628,13 @@ fn a_scheduled_connection_outlives_a_restart() {
     assert_eq!(doc.0, 202, "{}", doc.1);
     first.end();
 
-    let again = run(dir.path());
+    // Written half a second ahead, so the reducer runs that far ahead too.
+    let ahead = Ticks {
+        ahead: 500_000_000,
+        ..ticks()
+    };
+    let again = start_serving(dir.path(), [1; 32], |_| {}, (ahead, false))
+        .unwrap_or_else(|e| panic!("{}", e.message));
     let (c, port) = connect(again.path.clone(), domain.path());
     let state = c.state(&port);
     let at = state.pending.expect("pending").1;
@@ -524,7 +654,7 @@ fn a_scheduled_connection_outlives_a_restart() {
     let tick = Harness.first_index_from(rate(), at);
     assert_eq!([tick - 1, tick].map(|k| again.out.at(k)), [true, false]);
 
-    // The reducer is past the next activation a second before the clock is:
+    // The reducer is past the next activation before the clock is:
     // until then the one in force is the active one, and the next one is
     // pending and can no longer be cancelled.
     let later = json!({"mode": "activate_scheduled_relative", "requested_time": "2:0"});
@@ -562,9 +692,9 @@ fn receiver() -> Port {
     }
 }
 
-// An input switched off and on again. The reducer runs a second ahead of the
-// clock, so until the second activation applies the observer still sees the
-// input closed: that says nothing of the flow it reads from there, which
+// An input switched off and on again. The observer asks for the routes now
+// and then, so for some ticks from the second activation on it still sees
+// the input closed: that says nothing of the flow it reads from there, which
 // stays live. The floor of a flow it committed raises the margin,
 // at most to its ceiling.
 #[test]
@@ -624,7 +754,6 @@ fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
             assert!(Instant::now() < deadline, "not activated");
             std::thread::sleep(Duration::from_millis(1));
         };
-        assert!(tai_now() < on, "the reducer runs ahead of the clock");
         let down = |until: u64| {
             while tai_now() < until {
                 let live = run.live.timeline().lock().unwrap();
@@ -637,7 +766,7 @@ fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
-        down(on);
+        down(on + 200_000_000);
         see(on, true);
         down(on + 1_500_000_000);
         assert_eq!(sent.join().unwrap(), on);
@@ -646,6 +775,52 @@ fn an_input_switched_on_again_is_not_judged_by_what_was_seen_before() {
     let (status, listed) = request(run.api, "GET", "/api/v1/commands", "", "");
     assert_eq!(status, 200, "{listed}");
     assert!(!listed.to_string().contains("mfdk.is05"), "{listed}");
+    run.end();
+}
+
+// The input closed goes down in the very tick an activation applies at: what
+// was seen of it closed is not entered for the flow it reads from there. The
+// hold of 60 ms runs from the tick that first saw it closed, so it ends in
+// that tick or one beside it, as the reducer wakes.
+#[test]
+fn an_input_judged_in_the_tick_it_is_switched_on_in_stays_up() {
+    let dir = memory();
+    let domain = tempfile::tempdir().unwrap();
+    let run = run(dir.path());
+    let (c, _) = connect(run.path.clone(), domain.path());
+    let port = receiver();
+    let see = |route, readable: bool| {
+        *run.seen.lock().unwrap() = vec![Seen {
+            readable,
+            route,
+            ..Seen::default()
+        }];
+    };
+    let sleep_to = |at: u64| std::thread::sleep(Duration::from_nanos(at.saturating_sub(tai_now())));
+    let switch = |on: bool, status: u16, activation: Value| {
+        let body = json!({"master_enable": on, "activation": activation});
+        let answer = run.patched(&c, &port, body);
+        assert_eq!(answer.0, status, "{}", answer.1);
+    };
+    for early in [70, 90].repeat(6) {
+        switch(false, 200, json!({"mode": "activate_immediate"}));
+        let off = c.state(&port).active.expect("active").2;
+        see(off, true);
+        let later = json!({"mode": "activate_scheduled_relative", "requested_time": "0:500000000"});
+        switch(true, 202, later);
+        let on = c.state(&port).pending.expect("pending").1;
+        sleep_to(on - early * 1_000_000);
+        see(off, false);
+        sleep_to(on + 10_000_000);
+        see(on, true);
+        // Before the vote for it held, which would bring it up again.
+        sleep_to(on + 40_000_000);
+        let up = (run.live.timeline().lock().unwrap().observed()).live_at(0, on);
+        assert!(
+            up,
+            "down from its activation on, {early} ms after it closed"
+        );
+    }
     run.end();
 }
 
@@ -707,7 +882,7 @@ fn a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart() {
             .get(&(vec!["root".into()], 1, 6))
             .cloned()
     };
-    let first = start_serving(dir.path(), [1; 32], |_| {}, true).unwrap();
+    let first = start_serving(dir.path(), [1; 32], |_| {}, (ticks(), true)).unwrap();
     let submit = first.is12.clone().unwrap();
     let deadline = Instant::now() + STUCK;
     loop {
@@ -731,7 +906,7 @@ fn a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart() {
     };
     assert_eq!(submit(large), Err("too_large".into()));
     first.end();
-    let again = start_serving(dir.path(), [1; 32], |_| {}, true).unwrap();
+    let again = start_serving(dir.path(), [1; 32], |_| {}, (ticks(), true)).unwrap();
     assert_eq!(held(&again).as_deref(), Some(r#""studio""#));
     again.end();
 }
@@ -778,7 +953,8 @@ fn an_applied_is12_write_leaves_an_audit_record() {
 // A command posted in the start hold of a later start, the journal having
 // enabled its digest, waits for a turn that no thread runs yet. The API
 // answers it `not_applied` once its wait passed, so the first turn after
-// the hold drops it rather than committing it.
+// the hold drops it rather than committing it, and a process killed in the
+// hold leaves nothing of it to the next start.
 #[test]
 fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
     let dir = memory();
@@ -788,14 +964,19 @@ fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
     assert_eq!(http(first.api, "/", "").0, 405);
     first.end();
 
+    let killed = memory();
     let held = |api| {
         let (status, body) = http(api, "/api/v1/commands/set", r#"{"args": {"to": 7}}"#);
         assert_eq!(status, 503, "{body}");
         assert_eq!(body["code"], "not_applied", "{body}");
+        copy(dir.path(), killed.path());
     };
     let mut again = start(dir.path(), [1; 32], held).unwrap_or_else(|e| panic!("{}", e.message));
     assert_eq!(again.params(again.first + 100), 5, "the command committed");
     again.end();
+    let mut next = run(killed.path());
+    assert_eq!(next.params(next.first + 100), 5, "the next start took it");
+    next.end();
 }
 
 /// Posts `body` to the command `name` under one idempotency key while the
@@ -852,10 +1033,11 @@ fn a_fault_in_reduce_is_voided_in_the_journal_and_a_restart_does_not_repeat_it()
 #[test]
 fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
     use mfdk_replica::entry::{Body, Entry};
+    use mfdk_replica::journal::Record;
     let dir = memory();
     // Three entries short of a compaction: the first turn's entry that
-    // enables the commands, then set, then park, whose write compacts
-    // before it applies.
+    // enables the commands, then set, then park, after which the next turn
+    // compacts before it decides on the fault.
     let (mut journal, _) = mfdk_replica::journal::Journal::open(dir.path()).unwrap();
     let body = Body::Commands(Vec::new());
     let empty = (Entry {
@@ -865,8 +1047,9 @@ fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
     })
     .encode()
     .unwrap();
-    for _ in 0..mfdk_replica::store::SNAPSHOT_ENTRIES - 3 {
-        journal.append(&empty).unwrap();
+    for index in 1..=mfdk_replica::store::SNAPSHOT_ENTRIES - 3 {
+        let body = empty.clone();
+        journal.write(&[Record::Entry { index, body }]).unwrap();
     }
     drop(journal);
     let mut first = run(dir.path());
@@ -914,7 +1097,7 @@ fn a_journal_of_another_format_is_refused() {
         std::fs::read_to_string(&format).unwrap(),
         mfdk_replica::journal::FORMAT
     );
-    std::fs::write(&format, "mfdk-singleton-journal 2\n").unwrap();
+    std::fs::write(&format, "mfdk-singleton-journal 1\n").unwrap();
     let refused = start(dir.path(), [1; 32], |_| {}).err().expect("refused");
     assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
     assert!(
@@ -1098,7 +1281,7 @@ fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
 }
 
 // A tick whose `process` panics runs after the reducer's turns for the
-// ticks after it, which run W_ARM_NS ahead. The state kept from before
+// ticks after it, which run ahead. The state kept from before
 // the tick goes only once the lane committed the tick, so it is still
 // there when the fault arrives: the singleton voids the command as its
 // own leader, and the ticks run on with the state from before it.
@@ -1149,4 +1332,474 @@ fn a_journal_with_records_makes_a_later_start() {
         "a journal with records is a later start"
     );
     again.end();
+}
+
+// An immediate command applies within a few ticks of its receipt, at every
+// rate and block, and later by the write-ahead alone where the lane writes
+// ahead of the clock. The first tick at its apply point runs with it, and
+// no tick is left out.
+#[test]
+fn an_immediate_command_applies_soon_after_its_receipt() {
+    let video = |n| (Rate::new(n, 1).unwrap(), 1);
+    let audio = (Rate::new(48000, 1).unwrap(), 48);
+    let mut slow = Vec::new();
+    for (name, (rate, block), margin, ahead) in [
+        ("50p", video(50), 0, 0),
+        ("50p, 40 ms margin", video(50), 40, 0),
+        ("25p", video(25), 0, 0),
+        ("1 ms audio", audio, 0, 0),
+        ("50p, 40 ms ahead", video(50), 0, 40),
+        ("25p, 40 ms ahead", video(25), 0, 40),
+        ("1 ms audio, 40 ms ahead", audio, 0, 40),
+    ] {
+        let dir = memory();
+        let (margin, ahead) = (margin * 1_000_000, ahead * 1_000_000);
+        let ticks = Ticks {
+            rate,
+            block,
+            ahead,
+            margin,
+        };
+        let mut s = start_serving(dir.path(), [1; 32], |_| {}, (ticks, false))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        s.params(s.first);
+        let mut took = Vec::new();
+        for to in 1..=40 {
+            // Spread over the tick.
+            std::thread::sleep(Duration::from_micros(to * 7919 % 40_000));
+            let received = tai_now();
+            let at = s.set_at(to);
+            took.push(at.saturating_sub(received));
+            assert_eq!(s.params(ticks.schedule().tick_from(at)), to, "{name}");
+        }
+        took.sort_unstable();
+        let ms = |i: usize| took[i] as f64 / 1e6;
+        let ran: Vec<u64> = s.ran.lock().unwrap().keys().copied().collect();
+        println!(
+            "{name}: median {:.1} p95 {:.1} highest {:.1} ms; {} of {} ticks late",
+            ms(20),
+            ms(38),
+            ms(39),
+            s.late.lock().unwrap().len(),
+            ran.len()
+        );
+        assert!(ran.windows(2).all(|w| w[1] == w[0] + 1), "{name}: a gap");
+        // The reducer leads a block by 20 ms, or a short stall of it would
+        // leave blocks without params. A late turn stamps closer, so some
+        // commands can take less.
+        if block > 1 {
+            assert!(took[20] >= 20_000_000 + ahead, "{name}: no lead");
+        }
+        // Load delays some commands, a longer lead every one.
+        if took[4] >= 90_000_000 + ahead {
+            slow.push(name);
+        }
+        s.end();
+    }
+    assert!(slow.is_empty(), "{slow:?}");
+}
+
+// A command scheduled half a second ahead applies at the instant it asks
+// for, not later, and one cancelled before then never does.
+#[test]
+fn a_command_scheduled_half_a_second_ahead_applies_then_or_is_cancelled() {
+    let dir = memory();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    // Enables the command.
+    s.set(1);
+    let api = s.api;
+    let schedule = |to: u32| {
+        let at = tai_now() + 500_000_000;
+        let body = json!({
+            "args": {"to": to},
+            "activation": {
+                "mode": "activate_scheduled_absolute",
+                "requested_time": format!("{}:{}", at / 1_000_000_000, at % 1_000_000_000),
+            },
+        });
+        let (status, record) = post(api, "set", &body.to_string());
+        assert_eq!(status, 202, "{record}");
+        (Harness.first_index_from(rate(), at), record)
+    };
+    let (tick, _) = schedule(2);
+    assert_eq!([tick - 1, tick].map(|k| s.params(k)), [1, 2]);
+    let (tick, record) = schedule(3);
+    let cancel = format!("/api/v1/commands/{}:cancel", record["id"].as_str().unwrap());
+    let (status, record) = request(s.api, "POST", &cancel, "", "");
+    assert_eq!((status, &record["status"]), (200, &json!("cancelled")));
+    assert_eq!(s.params(tick + 10), 2);
+    s.end();
+}
+
+// An input that appears, changes its format and goes is each entered for a
+// tick soon after it was seen so, one after the other.
+#[test]
+fn an_input_that_appears_changes_and_goes_is_entered_soon_after() {
+    let dir = memory();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    let see = |def: Option<&str>| {
+        *s.seen.lock().unwrap() = vec![Seen {
+            def: def.map(str::to_owned),
+            history_ns: 1_000_000_000,
+            readable: def.is_some(),
+            route: 0,
+            mismatch: None,
+        }];
+        tai_now()
+    };
+    let entered =
+        |what: &str, seen: u64, at: &dyn Fn(&mfdk_replica::observe::Observed) -> Option<u64>| {
+            let deadline = Instant::now() + STUCK;
+            loop {
+                if let Some(at) = at(s.live.timeline().lock().unwrap().observed()) {
+                    let after = at.saturating_sub(seen);
+                    assert!(after < 700_000_000, "{what}: {after} ns after it was seen");
+                    return at;
+                }
+                assert!(Instant::now() < deadline, "{what}: not entered");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+    let flow = |def: &'static str| {
+        move |o: &mfdk_replica::observe::Observed| {
+            let (at, flow) = o.flow.get(&0)?.last()?;
+            (flow.definition.as_deref() == Some(def)).then_some(*at)
+        }
+    };
+    let (a, b) = (
+        r#"{"id": "a", "format": "b"}"#,
+        r#"{"id": "a", "format": "c"}"#,
+    );
+    let one = entered("the flow", see(Some(a)), &flow(a));
+    let two = entered("its new format", see(Some(b)), &flow(b));
+    assert!(one < two, "{one} {two}");
+    entered("its loss", see(None), &|o| {
+        let &(at, live) = o.live.get(&0)?.last()?;
+        (!live).then_some(at)
+    });
+    s.end();
+}
+
+// A reducer held up past the lead leaves the ticks due meanwhile uncovered.
+// Each still gets its params, in order, once it goes on, a command posted
+// meanwhile applies, and later ticks are covered in time again.
+#[test]
+fn ticks_a_late_reducer_missed_still_get_their_params() {
+    let dir = memory();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    let held = s.seen.lock().unwrap();
+    let from = Harness.first_index_from(rate(), tai_now());
+    let at = std::thread::scope(|scope| {
+        let sent = scope.spawn(|| s.set(2));
+        std::thread::sleep(Duration::from_millis(500));
+        drop(held);
+        sent.join().unwrap()
+    });
+    let missed = s
+        .late
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|k| **k >= from)
+        .count();
+    assert!(missed > 0, "no tick was due while the reducer was held up");
+    for k in from..at {
+        assert_eq!(s.params(k), 1, "tick {k}");
+    }
+    assert_eq!(s.params(at), 2);
+    // Any stall of the runner can leave one late: a second without one.
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let last = s.late.lock().unwrap().last().copied().unwrap();
+        if s.ran.lock().unwrap().contains_key(&(last + 50)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still late at tick {last}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.end();
+}
+
+// While each sync of the journal takes 300 ms, no tick waits for it. A
+// command applies only once it is on disk, commands apply in the order they
+// were sent, and one sent again is answered with the first one's record.
+#[test]
+fn a_slow_journal_delays_a_command_and_no_tick() {
+    const SLOW: u64 = 300;
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    let before = s.late.lock().unwrap().len();
+    disk.slow.store(SLOW, Ordering::Release);
+    let api = s.api;
+    let send = |to: u64| {
+        let key = format!("idempotency-key: {to}\r\n");
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        let sent = tai_now();
+        let (status, record) = request(api, "POST", "/api/v1/commands/set", &body, &key);
+        assert_eq!(status, 200, "{record}");
+        let at = record["activation"]["activation_time"].as_str().unwrap();
+        let at = mfdk_api::activation::parse_time(at).unwrap();
+        assert!(at >= sent + SLOW * 1_000_000, "applied before its sync");
+        (at, record["id"].clone())
+    };
+    let sent = std::thread::scope(|scope| {
+        let sent = [2, 3, 4, 5].map(|to| {
+            let sent = scope.spawn(move || send(to));
+            std::thread::sleep(Duration::from_millis(40));
+            sent
+        });
+        sent.map(|s| s.join().unwrap())
+    });
+    assert!(sent.is_sorted_by_key(|(at, _)| *at), "{sent:?}");
+    let last = Harness.first_index_from(rate(), sent[3].0);
+    assert_eq!(s.params(last), 5);
+    let (_, again) = request(
+        api,
+        "POST",
+        "/api/v1/commands/set",
+        r#"{"args": {"to": 2}}"#,
+        "idempotency-key: 2\r\n",
+    );
+    assert_eq!(again["id"], sent[0].1, "{again}");
+    assert_eq!(s.params(last + 60), 5, "the repeat applied nothing");
+    let applied: Vec<u64> = s.ran.lock().unwrap().values().flatten().copied().collect();
+    assert!(applied.is_sorted(), "{applied:?}");
+    // A loaded runner can leave a tick late; one sync waited for leaves 15.
+    let late = s.late.lock().unwrap().len() - before;
+    assert!(late < 5, "{late} ticks late");
+    s.end();
+}
+
+// A command on air whose stamp a power loss took is not answered yet. The
+// restart finds it as received, stamps it anew and keeps it, and so does
+// every restart after that. One answered keeps the apply point it was
+// answered with.
+#[test]
+fn a_power_loss_between_a_commands_sync_and_its_stamps_loses_no_command() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(300, Ordering::Release);
+    let api = s.api;
+    let sent = std::thread::spawn(move || post(api, "set", r#"{"args": {"to": 7}}"#));
+    s.on_air(7);
+    let unstamped = after_power_loss(dir.path(), &disk);
+    assert!(!sent.is_finished(), "answered before its stamp is on disk");
+    let (status, answered) = sent.join().unwrap();
+    assert_eq!(status, 200, "{answered}");
+    let stamped = after_power_loss(dir.path(), &disk);
+    s.end();
+
+    let id = answered["id"].as_str().unwrap();
+    let point = |s: &Running| {
+        let (status, record) = request(s.api, "GET", &format!("/api/v1/commands/{id}"), "", "");
+        assert_eq!(status, 200, "{record}");
+        record["activation"]["activation_time"].clone()
+    };
+    let mut again = run(unstamped.path());
+    assert_eq!(again.params(again.first), 1, "without its stamp");
+    assert_eq!(again.params(again.first + 60), 7, "stamped anew");
+    let anew = point(&again);
+    again.end();
+    let mut third = run(unstamped.path());
+    assert_eq!(third.params(third.first), 7);
+    assert_eq!(point(&third), anew, "stamped once");
+    third.end();
+
+    let mut kept = run(stamped.path());
+    assert_eq!(kept.params(kept.first), 7);
+    let was = &answered["activation"]["activation_time"];
+    assert_eq!(&point(&kept), was, "the answered apply point");
+    kept.end();
+}
+
+// A command that killed the process before its stamp reached the disk is
+// not stamped again, or each restart would die of it once more. The log of
+// the restart names it once.
+#[test]
+fn a_crash_on_a_command_without_its_stamp_does_not_repeat() {
+    if child() {
+        return;
+    }
+    let name = "a_crash_on_a_command_without_its_stamp_does_not_repeat";
+    let dir = memory();
+    let crashed = spawn(name, dir.path(), "crash", 5).0;
+    assert_eq!(crashed, Some(libc::SIGABRT));
+    // Cuts off the last frame, a length and that many bytes: the stamp.
+    let path = dir.path().join("journal");
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut at, mut last) = (0, 0);
+    while at < bytes.len() {
+        last = at;
+        at += 4 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    }
+    std::fs::write(&path, &bytes[..last]).unwrap();
+    let dropped = r#""event":"fault.command_dropped""#;
+    let (died, log) = spawn(name, dir.path(), "restart", 5);
+    assert_eq!(died, None, "died again");
+    let mut lines = log.lines().filter(|l| l.contains(dropped));
+    let line: Value = serde_json::from_str(lines.next().expect("no line names it")).unwrap();
+    assert_eq!(
+        (&line["name"], &line["level"]),
+        (&json!("park"), &json!("warn"))
+    );
+    assert_eq!(line["id"].as_str().unwrap().len(), 32);
+    assert_eq!(lines.next(), None);
+}
+
+// A sync that fails ends the singleton with the journal's error, and the
+// command it was for is neither applied nor answered as applied.
+#[test]
+fn a_full_disk_ends_the_singleton() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.full.store(true, Ordering::Release);
+    let (status, answer) = http(s.api, "/api/v1/commands/set", r#"{"args": {"to": 2}}"#);
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["code"], "not_applied", "{answer}");
+    let died = s.thread.take().unwrap().join().unwrap_err();
+    let why = died.downcast_ref::<String>().unwrap();
+    assert!(why.contains("journal append"), "{why}");
+    s.stop.store(true, Ordering::Release);
+    s.lane.take().unwrap().join().unwrap();
+    assert!(!s.ran.lock().unwrap().values().any(|p| *p == Some(2)));
+    disk.full.store(false, Ordering::Release);
+    let mut again = run(dir.path());
+    assert_eq!(again.params(again.first + 100), 1, "the restart took it");
+    again.end();
+}
+
+// An activation whose stamp fails to reach the disk is in force already, and
+// the restart stamps it again. So IS-05 answers 500, not the 503 on which a
+// controller may send it once more and activate twice.
+#[test]
+fn an_activation_whose_stamp_fails_to_sync_is_not_answered_as_untaken() {
+    let (dir, disk) = disk();
+    let domain = tempfile::tempdir().unwrap();
+    let mut s = run(dir.path());
+    let (c, port) = connect(s.path.clone(), domain.path());
+    let (status, doc) = s.patched(&c, &port, json!({"master_enable": false}));
+    assert_eq!(status, 200, "{doc}");
+    disk.slow.store(300, Ordering::Release);
+    let now = json!({"activation": {"mode": "activate_immediate"}});
+    let answer = std::thread::scope(|scope| {
+        let sent = scope.spawn(|| patch(&port, &c, &now, tai_now(), &mut false));
+        let deadline = Instant::now() + STUCK;
+        while c.state(&port).active.is_none() {
+            assert!(Instant::now() < deadline, "not in force");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        disk.full.store(true, Ordering::Release);
+        sent.join().unwrap()
+    });
+    assert_eq!(answer.unwrap_err().0, 500);
+    s.thread.take().unwrap().join().unwrap_err();
+    s.stop.store(true, Ordering::Release);
+    s.lane.take().unwrap().join().unwrap();
+    disk.full.store(false, Ordering::Release);
+    disk.slow.store(0, Ordering::Release);
+    let mut again = run(dir.path());
+    again.params(again.first + 100);
+    let (c, port) = connect(again.path.clone(), domain.path());
+    assert!(c.state(&port).active.is_some(), "not stamped again");
+    again.end();
+}
+
+// Each sync takes 1.2 s, so the stamp of a command on air is not on disk
+// when its 2 s are over. It is not answered as accepted then, as a power
+// loss could still move it. Sent again under its key it is answered with
+// the first copy's apply point, which a power loss keeps.
+#[test]
+fn a_command_is_answered_as_accepted_only_once_its_stamp_is_on_disk() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(1200, Ordering::Release);
+    let send = |api| {
+        let path = "/api/v1/commands/set";
+        request(
+            api,
+            "POST",
+            path,
+            r#"{"args": {"to": 7}}"#,
+            "idempotency-key: k\r\n",
+        )
+    };
+    let (status, answer) = send(s.api);
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(
+        (&answer["code"], &answer["retryable"]),
+        (&json!("not_applied"), &json!(true))
+    );
+    s.on_air(7);
+    disk.slow.store(0, Ordering::Release);
+    let (status, answer) = send(s.api);
+    assert_eq!(status, 200, "{answer}");
+    let left = after_power_loss(dir.path(), &disk);
+    s.end();
+    let again = run(left.path());
+    let path = format!("/api/v1/commands/{}", answer["id"].as_str().unwrap());
+    let (status, kept) = request(again.api, "GET", &path, "", "");
+    assert_eq!(status, 200, "{kept}");
+    let point = |r: &Value| r["activation"]["activation_time"].clone();
+    assert_eq!(point(&kept), point(&answer));
+    again.end();
+}
+
+// A clean stop leaves no command without a stamp to the next start, which
+// could be hours away.
+#[test]
+fn a_stop_drops_a_command_without_a_stamp() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(400, Ordering::Release);
+    let api = s.api;
+    let sent =
+        std::thread::spawn(move || http(api, "/api/v1/commands/set", r#"{"args": {"to": 7}}"#));
+    std::thread::sleep(Duration::from_millis(150));
+    s.end();
+    // The connection can close without an answer, on which `http` panics.
+    if let Ok((status, answer)) = sent.join() {
+        assert_eq!(status, 503, "{answer}");
+    }
+    disk.slow.store(0, Ordering::Release);
+    let mut again = run(dir.path());
+    assert_eq!(again.params(again.first + 100), 1);
+    again.end();
+}
+
+// So does a stop in the start hold, of a command a crash left without a
+// stamp.
+#[test]
+fn a_stop_in_the_hold_drops_a_command_a_crash_left_without_a_stamp() {
+    let (dir, disk) = disk();
+    let mut s = run(dir.path());
+    s.params(s.first);
+    s.set(1);
+    disk.slow.store(300, Ordering::Release);
+    let api = s.api;
+    let sent = std::thread::spawn(move || post(api, "set", r#"{"args": {"to": 7}}"#));
+    s.on_air(7);
+    let left = after_power_loss(dir.path(), &disk);
+    sent.join().unwrap();
+    s.end();
+    let stopped = std::panic::catch_unwind(|| {
+        let _ = start(left.path(), [1; 32], |_| panic!("stopped in the hold"));
+    });
+    assert!(stopped.is_err());
+    let mut later = run(left.path());
+    assert_eq!(later.params(later.first + 100), 1);
+    later.end();
 }

@@ -809,8 +809,8 @@ impl Connect {
             // A slow answer can find it applied already.
             Applied | Unchanged if !immediate && !stage_only => Ok((202, record.apply_at)),
             Applied | Unchanged => {
-                // The reducer runs ahead of the clock, a singleton's by a
-                // second: the answer says that the connection is in use.
+                // The reducer runs ahead of the clock: the answer says that
+                // the connection is in use.
                 let left = |at: u64| at.saturating_sub(tai_now());
                 if immediate && let Some(left) = record.apply_at.map(left) {
                     thread::sleep(Duration::from_nanos(left));

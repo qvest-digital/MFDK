@@ -47,8 +47,9 @@ queue, or over the wire to the leader it knows, on the control
 connection.
 The command prompts a leader turn within 100 ms. If the leader can
 [stamp commands](commit-and-withhold.md#the-leaders-turn), it stamps or refuses the
-command and answers before writing the entry. A replica that does
-not lead answers that it took nothing. A leader drops queued commands
+command and answers before writing the entry; a singleton answers once
+the entry [is on disk](reducer.md#what-a-singletons-answer-promises). A replica
+that does not lead answers that it took nothing. A leader drops queued commands
 on losing leadership and discards unstamped commands near their deadline.
 
 The receiving replica allows 2 s from receipt for both the stamp and

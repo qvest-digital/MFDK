@@ -118,7 +118,8 @@ The `domain-runtime` job runs on amd64 and arm64:
 3. builds the `bindings` target and fails if either
    bindings file differs;
 4. sets the runner kernel's TAI offset to 37 ([Time](time.md));
-5. runs the tests of `mxl-sys` and `mfdk-time` in a Debian trixie
+5. runs the tests of `mxl-sys`, `mfdk-time`, `mfdk-mxl`, `mfdk-rt` and
+   `mfdk-runtime`, the ignored ones included, in a Debian trixie
    container, the distribution libmxl was built on, with
    `MFDK_DOMAIN_RUNTIME` naming the runtime. `mxl-sys`'s ignored test
    loads libmxl, checks that it reports the BOM's tag and commit, and

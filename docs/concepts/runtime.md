@@ -101,11 +101,11 @@ The engine's; the witness has [its own](witness.md#the-binary).
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
+| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store, a singleton's [journal](reducer.md#a-singletons-journal) is damaged or could not be written |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
-| 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+| 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, a replica's store, its config hash or a peer's wire version while joining was refused, or a singleton's [journal](reducer.md#a-singletons-journal) is of another format or config hash |
 
 On a pull domain, `PullTick::run` catches a panic and returns
 `Err(Stop::Fault { tick })`. The [timecode loop](../../examples/timecode/src/main.rs)
@@ -278,9 +278,10 @@ A singleton's margin M is the largest of its inputs' floors, each less
 the input's content offset in input periods, a period being one index
 at the input's rate: `floorMs` where declared, else under `auto` two
 input periods and at least 12 ms. Without inputs M is 0. M at start
-counts an audio input at the rate of its flow there then, and one whose
-flow is absent not at all. Each open of an audio input computes the
-input's floor at its flow's rate off the tick thread, and the lane
+counts an audio input at the rate of its flow there then, and an input
+whose flow is absent at the [absent floor](verification.md#margin-floor).
+Each open of an audio input computes the input's floor at its flow's
+rate off the tick thread, and the lane
 raises M to it, never lowers it, from the tick after the open on,
 logged as the `input.margin` event. The
 outputs' W stays at the M of the first start, which a later start
@@ -554,10 +555,9 @@ two need more than the starting w leaves them: 2 ms at 120 a second,
 At the set's first start slot 0 reads
 every input's flow first, waiting up to 120 s for one not there yet, its
 start held `inputs_pending` meanwhile: M is the largest floor of the
-inputs ([Margin floor](verification.md#margin-floor)), a followed input
-still absent then taking none and any other absent input its configured
-or default floor. Slot 0 creates the bootstrap marker carrying that
-timing, enters it as the first timing entry and adds no learner before
+inputs, an input still absent counting at its absent floor ([Margin
+floor](verification.md#margin-floor)). Slot 0 creates the bootstrap
+marker carrying that timing, enters it as the first timing entry and adds no learner before
 it is in the log. Every start takes the starting timing from the log,
 and waits for it, before its schedule and member flows exist: its member
 flows publish W and E from it, its lane starts at the margin in force,
@@ -640,7 +640,7 @@ outlives the process. A failed request for the marker at first start
 ends the start with exit 1.
 
 The marker belongs to one instance of the function. It records the UID
-of the release's config ConfigMap, `MFDK_CONFIG_MAP`, which every
+of the release's empty ConfigMap, `MFDK_CONFIG_MAP`, which every
 install creates anew and an upgrade keeps, and that ConfigMap owns it,
 so the garbage collector deletes it with the release. A marker of
 another UID, left by an earlier install under the same name before the

@@ -1,4 +1,9 @@
-{{/* The parameter set and the instance's io, as the runtime reads them at start. */}}
+{{/*
+The parameter set and the instance's io, by file name, as the runtime reads
+them at start. They stand in the engine pod template as annotations, which a
+downwardAPI volume shows as files: a pod keeps the settings it was made with,
+also when its container restarts beside a refused upgrade.
+*/}}
 {{- define "mfdk.configData" -}}
 {{- $parameters := deepCopy .Values.config -}}
 {{- with .Values.redundancy }}{{ $_ := set $parameters "redundancy" . }}{{ end -}}
@@ -9,6 +14,20 @@ io.json: {{ toJson .Values.mfdk.io | quote }}
 {{- with include "mfdk.domainDef" . }}
 domain_def.json: {{ . | quote }}
 {{- end }}
+{{- end -}}
+
+{{/*
+mfdk.configData as pod annotations. Kubernetes takes 256 KiB of annotations on
+a pod, keys and values; 16 KiB of them stay free for what a cluster adds.
+*/}}
+{{- define "mfdk.configAnnotations" -}}
+{{- $bytes := 0 -}}
+{{- range $file, $text := include "mfdk.configData" . | fromYaml }}
+{{- $key := printf "mfdk.qvest-digital.com/%s" $file }}
+{{- $bytes = add $bytes (len $key) (len $text) }}
+{{ $key }}: {{ $text | quote }}
+{{- end }}
+{{- if gt $bytes 245760 }}{{ fail (printf "mfdk: config and mfdk.io take %d bytes as pod annotations, more than 245760; shorten them" $bytes) }}{{ end }}
 {{- end -}}
 
 {{/* .Values.mfdk.outputs entry a configured output port belongs to: its name, else the first matching family. */}}
@@ -58,6 +77,7 @@ spec:
 {{- $parked := eq (int .Values.replicaCount) 0 -}}
 {{- $engines := int (include "mfdk.engines" .) }}
 {{- $name := include "mfdk.name" . }}
+{{- /* Empty: its UID, new at each install and kept by an upgrade, is the instance's identity. */}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -65,8 +85,6 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
-data:
-  {{- include "mfdk.configData" . | nindent 2 }}
 ---
 {{ include "mfdk.statefulSet" (dict "root" . "name" $name "pod" (include "mfdk.enginePod" .) "replicas" (include "mfdk.engineReplicas" .) "readyMin" (include "mfdk.readyMin" .) "selector" (include "mfdk.engineSelector" .) "parallel" $replicated "minReady" (ternary (int (include "mfdk.engineMinReady" .)) 0 $replicated) "serviceName" (ternary (include "mfdk.peersName" .) .Release.Name $replicated)) }}
 ---

@@ -48,7 +48,14 @@ before it on the contact core's timing, or once `T(k)` lies within the
 1 s arming window of the params ring, whichever is later. Its params
 then go on the ring at once.
 
-At that deadline the entries that apply at or before `T(k)` are final
+A singleton waits for no peer's evidence. It reduces tick k at `T(k)`, or
+20 ms before the tick is [due](scheduler.md#a-ticks-instants) where that is
+earlier, as with short ticks and no inputs, or when it
+[writes ahead](scheduler.md#writing-ahead). The 20 ms are for `reduce` and
+`derive`: a tick whose params come after its last instant is written as
+each output's fill.
+
+At a set's deadline the entries that apply at or before `T(k)` are final
 on this engine. The contact core records for each entry whether its
 commit was known before the entry's apply deadline. The reducer holds
 back the commands of two kinds of entry:
@@ -200,35 +207,62 @@ past its `expires` leaves without applying, recorded `expired`.
 
 ## A singleton's journal
 
-A singleton is its own leader in a log of one. Commands take the replicated
-path with no quorum: the leader stamps each against a contact core of one
-engine, and the entry is appended to a file before it applies.
+A singleton is its own leader in a log of one. The leader stamps each
+command against a contact core of one engine, with no quorum. The journal
+is written by a thread of its own, the only one that waits for the disk, so
+a slow disk delays commands and no tick:
 
 ```text
-command -> leader stamps -> append + fdatasync -> apply to the timeline
-input observation -----------^                        |
-                                          reducer reduces through the tick
+journal thread                        reducer thread, once per tick
+  command: write + fdatasync ------->   stamp, apply to the timeline,
+                                        reduce through the tick
+  its entry: write + fdatasync <-----   the entry, with the stamp
+  answer the command
+                             <-----   input observation, fault Void:
+  write + fdatasync                     applied already, nobody waits
 ```
 
-- The journal, `MFDK_STORE/journal`, holds one frame per entry: its index,
-  the entry and a check. An append returns once `fdatasync` returned, and
-  a command is answered after that.
+- An immediate command waits for its own sync, then for the next tick the
+  reducer takes. It applies at the first tick that starts at least
+  `c`, 4 ms, after the start of the tick the reducer took. Without a
+  write-ahead that is 20 to 40 ms after the sync at 50p, 40 to 80 ms at
+  25p, and about 24 ms at 1 ms audio blocks without inputs. What arrives
+  during a sync shares the next one.
+- A command can be on air before its answer. If the process or the power
+  fails in between, the restart finds the command but perhaps not its
+  stamp. It then stamps it anew, in the order received and however old it
+  is, so the command can apply at another point. One the
+  [fault record](faults.md#the-fault-record) names as applied when the
+  process died is dropped instead: it has no record, and
+  `fault.command_dropped` in the log names it. [What an answer
+  promises](#what-a-singletons-answer-promises) says what the client knows.
+- A clean stop, also one in the start hold, drops the commands without a
+  stamp, so none applies at a start that can be hours away.
+- An observation or a Void that was not on disk is observed or decided
+  again after the restart.
+- A write that fails, as on a full disk, ends the process with exit 1 and
+  `journal append: ...` or `journal compact: ...`. What the failed append
+  wrote is cut off again, since the kernel can drop pages it failed to write.
+- The journal, `MFDK_STORE/journal`, holds one frame per write, with a
+  check: commands as received, entries with their index, and up to which
+  command all are stamped or refused.
 - The directory carries its format in `format`,
-  `mfdk-singleton-journal 1`, written when the first start finds no
+  `mfdk-singleton-journal 2`, written when the first start finds no
   journal. A start that finds another format, or a journal without one,
   exits 78: a build reads only its own.
 - A start replays the snapshot, `journal.snapshot`, then the entries above
-  it. A frame cut short or failing its check at the end is a torn write
-  and is cut off; one before the end is damage to entries already
-  answered, and the start fails. The journal carries the instance's
-  config hash in `MFDK_STORE/config`; a journal of another hash is
-  refused, exit 78.
+  it, then the commands without a stamp. A frame cut short or failing its
+  check at the end is a torn write and is cut off; one before the end is
+  damage to entries already answered, and the start fails. The journal
+  carries the instance's config hash in `MFDK_STORE/config`; a journal of
+  another hash is refused, exit 78.
 - At 4096 entries or 6 MiB above the snapshot, the state is written to a
   new snapshot, synced and renamed over the old one. Only then is the
-  journal cut back to the entries from the oldest command whose tick is
-  not processed (`Commands::unprocessed`), written to `journal.tmp`,
-  synced and renamed over it, or emptied when there is none: a fault Void
-  on such a command still finds its entry. Replay skips entries at or
+  journal cut back to the commands without a stamp and the entries from
+  the oldest command whose tick is not processed
+  (`Commands::unprocessed`), written to `journal.tmp`, synced and renamed
+  over it, or emptied when there is none: a fault Void on such a command
+  still finds its entry. Replay skips entries at or
   below the snapshot, so a crash between the two renames replays each
   entry once.
 - A fault in `reduce` or `derive` falls on a command. The singleton decides
@@ -240,14 +274,36 @@ input observation -----------^                        |
   `MFDK_STORE/fault`, before the process dies. A restart halts on it
   before the first tick, and the singleton journals the Void as above
   ([Common-mode faults](faults.md#on-a-singletons-reducer-thread)).
-- The stamp lead is the contact core's `c + M`, with no window, skew or
-  hold, since no peer is waited for.
+- The stamp lead is `c`, counted from the start of the tick being reduced.
+  It has no window, skew or hold, since no peer is waited for, and no M,
+  which in a set makes up for a processed end that lies M behind the clock.
 - The leader takes its first turn once the lane is built. A command
-  posted in the start hold waits for it, and the API answers it
-  `not_applied` 2 s after receipt. A turn drops each command received
-  more than 2 s less 62 ms before, as a replica's leader does, so a
-  command answered `not_applied` does not commit.
+  posted in the start hold waits for it in memory, not in the journal. A
+  turn drops each command received more than 2 s less 62 ms before, as a
+  replica's leader does.
 
 The directory is the pod's `emptyDir` on disk, or the claim of a
 `persistent` profile. An `emptyDir` lives as long as the pod: a container
 restart replays the journal, a pod replacement starts empty.
+
+### What a singleton's answer promises
+
+The API answers a command within 2 s of its receipt, or once an accepted
+one applied. The promise holds over a stop, a kill, a loss of power and a
+write that fails, as long as the directory is kept:
+
+| answer | the command |
+|---|---|
+| accepted, 200 or 202 | its stamp is on disk: it keeps the apply point the answer names, unless it is cancelled or [a fault](faults.md#on-a-singletons-reducer-thread) voids it |
+| refused, any other problem than `not_applied` | it never applies |
+| 503 `not_applied` with the detail `no leader stamped it` | it never applies; a repeat is safe without a key too, unless an earlier copy is open |
+| any other 503 `not_applied`, or no answer | open: it can have applied, apply later, also after a restart, or never apply |
+
+Each answer is about the copy it answers. An open command stays open, whatever
+a repeat is refused with, until a copy of it is answered as accepted. Send it
+again with the same payload and `Idempotency-Key`: the answer is then the
+first copy's, or the repeat applies in its place. Without a key it can apply
+twice. `GET /api/v1/commands/{id}` and the view can show an open command as
+applied. The
+[Connection API](nmos.md#connection-api) answers an open activation 500, and
+503 only one that never applies.

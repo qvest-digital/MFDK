@@ -205,9 +205,10 @@ builder: the `docker` driver, which the `builder` CI job names as
 
 The `images` CI job runs on each arch. It tests `images/closure.sh`,
 builds the runtime and witness images, the accelerator flavour on a
-plain OS image as a stand-in base, and the function images on both the
-runtime image and the flavour, checks that the flavour's build fails on
-a base named by tag and on one too old for libmxl, and runs
+plain OS image as a stand-in base, and the function images on the
+runtime image and, but for `smoke-count`, on the flavour, checks that
+the flavour's build fails on a base named by tag and on one too old for
+libmxl, and runs
 `images/smoke.sh`, which starts each with `--mfdk-selfcheck`,
 checks that the runtime image starts no shell and that it holds no
 file outside the paths listed above.
@@ -229,10 +230,10 @@ scaffold's rows for both triples, `mfdk check` on that scaffold, which
 builds both triples, `mfdk bless --dry-run --arch all` on
 the timecode example, whose other-arch rows run under qemu-user, and
 the C timecode generator built for both triples, whose descriptors
-must be the same bytes. It then scaffolds a function with the builder's
-`mfdk`, pinned by git at the commit, builds the scaffold's `Dockerfile`
-in that builder on the runtime image of the commit, and runs
-`images/smoke.sh` on it. It checks first that `images/build.sh` refuses
+must be the same bytes. It then builds the `builder-host` builder,
+scaffolds a function with its `mfdk`, pinned by git at the commit,
+builds the scaffold's `Dockerfile` in that builder on the runtime image
+of the commit, and runs `images/smoke.sh` on it. It checks first that `images/build.sh` refuses
 the builder from a tree with a change.
 
 The images are built and checked, not published.
