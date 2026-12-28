@@ -2818,7 +2818,7 @@ pub fn run(case: &Case) -> Outcome {
             }
         }
         sim.stop();
-        if case.hands_over() {
+        if case.hands_over() || sim.voters[sim.leader].gone {
             sim.succeed();
         }
         if let Some(roll) = case.roll {

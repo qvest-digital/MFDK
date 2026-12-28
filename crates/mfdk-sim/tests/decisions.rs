@@ -571,6 +571,18 @@ fn a_voter_halted_on_a_voided_command_splits_no_tick() {
     }
 }
 
+/// The voter the update replaces won the election just before it left. The
+/// others elect another, whose verdict ends the halt of the one that stayed.
+#[test]
+fn a_voter_halted_after_the_leader_was_replaced_comes_back() {
+    let mut case = random(932_006);
+    update(&mut case);
+    one_halts(&mut case);
+    let o = safe(&case);
+    assert!(o.departed_ms[1].is_some() && o.leader != 1, "{o:?}");
+    assert!(o.gap_ms <= LONGEST, "{o:?}");
+}
+
 #[test]
 #[ignore = "takes minutes"]
 fn many_random_faults_beside_a_halted_voter_never_split_a_tick() {
