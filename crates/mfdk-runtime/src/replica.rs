@@ -2350,6 +2350,8 @@ async fn within<F: std::future::Future>(
 pub struct ContactFence {
     /// Each tick, and whether the tick thread's [`Catch`] skipped it.
     asks: Producer<(Held, bool)>,
+    /// The ticks the reducer halted, for the decider to report withheld.
+    halted: Producer<Held>,
     answers: Consumer<(u64, Answer)>,
     /// An answer for a tick after the one asked about last, kept until
     /// the lane asks about that tick.
@@ -2419,6 +2421,8 @@ pub struct Decider {
     /// The samples of an audio tick.
     block: u64,
     asks: Consumer<(Held, bool)>,
+    /// The ticks the reducer halted, which the lane withholds itself.
+    halted: Consumer<Held>,
     answers: Producer<(u64, Answer)>,
     /// The units the fence hashed of ticks withheld in shadow.
     units: Consumer<UnitRecord>,
@@ -2489,6 +2493,7 @@ pub fn fence(
     shadow: Shadow,
 ) -> (ContactFence, Decider, Catch) {
     let (ask, asks) = ring(IN_FLIGHT);
+    let (halt, halted) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
     let (unit, units) = ring(IN_FLIGHT);
     let (fault, faults) = ring(4);
@@ -2501,6 +2506,7 @@ pub fn fence(
     let (rate, unrecorded) = (shadow.rate(), Arc::new(AtomicU64::new(0)));
     let fence = ContactFence {
         asks: ask,
+        halted: halt,
         answers,
         ahead: None,
         asked: None,
@@ -2527,6 +2533,7 @@ pub fn fence(
         senders: Vec::new(),
         block,
         asks,
+        halted,
         answers: answer,
         units,
         rate,
@@ -2595,6 +2602,11 @@ impl Fence for ContactFence {
             }
         }
         pushed
+    }
+
+    fn halted(&mut self, held: &Held) {
+        // Full, it leaves the tick unreported: a peer then waits it out.
+        let _ = self.halted.push(*held);
     }
 
     fn clock(&self) -> Option<Arc<ClockSteps>> {
@@ -2687,6 +2699,21 @@ impl Decider {
                 c.record_shadow_unit(first);
                 while let Some(u) = units.pop() {
                     c.record_shadow_unit(u);
+                }
+            });
+        }
+        while let Some(held) = self.halted.pop() {
+            let t = held.times;
+            self.exchange.with(|c, _| {
+                for output in 0..self.decided.len() {
+                    let tick = Tick {
+                        output: output as u16,
+                        index: held.tick,
+                        start: t.start,
+                        end: t.end,
+                        due: t.due,
+                    };
+                    withhold::halted(c, &tick, held.allowance);
                 }
             });
         }
@@ -2808,17 +2835,22 @@ impl Decider {
             // be ahead ends none of theirs, so this engine halted alone.
             let soon = now + 2 * c.timing(now).g;
             let behind = c.last_committed().is_some_and(|l| l.index > applied);
-            if open.is_some() || fault.is_none() || behind || c.diverged() {
+            // One not built has diverged before its fault, and leaves for it
+            // on the same terms.
+            let told = c.diverged() && c.built();
+            if open.is_some() || fault.is_none() || behind || told {
                 return false;
             }
             if diverged {
                 c.contradict();
+                c.set_halted_alone();
             } else if leaves
                 && halts.halts(soon)
                 && ends.is_none_or(|a| a > soon)
                 && c.faulted_alone(now)
             {
                 c.diverge();
+                c.set_halted_alone();
                 alone = true;
             }
             c.diverged()
@@ -3996,6 +4028,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: Some(4),
@@ -4041,6 +4074,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::new(OnceLock::from(thread::current())),
             asks: ring(1).0,
+            halted: ring(1).0,
             answers: ring(1).1,
             ahead: None,
             asked: None,
@@ -4086,6 +4120,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: None,
@@ -4158,6 +4193,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: None,
@@ -4391,6 +4427,7 @@ mod tests {
         let mut fence = ContactFence {
             decider: Arc::default(),
             asks: ask,
+            halted: ring(1).0,
             answers,
             ahead: None,
             asked: None,

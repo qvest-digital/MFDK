@@ -537,6 +537,18 @@ fn update(case: &mut Case) {
     case.replace_ms = Some(100);
 }
 
+/// One voter halts amid the faults, until a command applies.
+fn one_halts(case: &mut Case) {
+    let mut r = Rng::new(case.seed ^ 0x4a17);
+    case.halts_ms = Some(r.range(200, 900));
+    case.halts_alone = Some(r.range(0, 2) as usize);
+}
+
+#[test]
+fn random_faults_beside_a_halted_voter_never_split_a_tick() {
+    randoms(0..60, one_halts);
+}
+
 #[test]
 fn random_faults_never_split_a_tick() {
     randoms(0..60, |_| ());
@@ -560,7 +572,13 @@ fn random_faults_during_an_update_never_split_a_tick() {
 #[test]
 #[ignore = "takes minutes"]
 fn many_random_faults_never_split_a_tick() {
-    for also in [|_: &mut Case| (), snapshots, signal_state, update] {
+    for also in [
+        |_: &mut Case| (),
+        snapshots,
+        signal_state,
+        update,
+        one_halts,
+    ] {
         randoms(1_000..4_000, also);
     }
 }

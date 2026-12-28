@@ -451,6 +451,9 @@ pub struct Case {
     /// `process` faults at every voter on the first tick from this time on,
     /// in ms after the start, whatever command it applies.
     pub halts_ms: Option<u64>,
+    /// Only this voter faults at [`Case::halts_ms`], and stays halted until a
+    /// command applies: it does not leave for a resync.
+    pub halts_alone: Option<usize>,
     /// The entry of an explicit stamp holds a second command, which applies
     /// at this time, in ms after the start.
     pub second_ms: Option<u64>,
@@ -529,6 +532,7 @@ impl Case {
             margin_shows: false,
             faults: None,
             halts_ms: None,
+            halts_alone: None,
             second_ms: None,
             refuse_late: false,
             diverge: vec![],
@@ -2327,16 +2331,26 @@ impl Sim<'_> {
                 return;
             };
             let faults = |ms| start >= ORIGIN + ms * MS;
-            if !voter.faulted && case.halts_ms.is_some_and(faults) {
+            let here = case.halts_alone.is_none_or(|alone| alone == v);
+            if !voter.faulted && here && case.halts_ms.is_some_and(faults) {
                 voter.faulted = true;
                 voter
                     .commands
                     .halt(mfdk_replica::decide::Stage::Process, start, None);
             }
             voter.contact.set_fault(voter.commands.fault());
-            // The runtime's lane hands over no tick the commands halt.
+            // The runtime's lane hands over no tick the commands halt, and
+            // tells that it withholds it.
             if case.halts_ms.is_some() && voter.commands.halts(start) {
                 voter.contact.set_halted();
+                let tick = Tick {
+                    output: 0,
+                    index: i,
+                    start,
+                    end,
+                    due,
+                };
+                withhold::halted(&mut voter.contact, &tick, case.compute);
                 voter.reads.remove(&i);
                 voter.next_tick += 1;
                 self.out.withheld += 1;

@@ -169,6 +169,53 @@ fn a_diverged_engine_resyncs_at_2_plus_w() {
     assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
 }
 
+// An engine with a state it has yet to take from a donor diverges on the
+// ticks it processes until it did, and joins without leaving. Halted it
+// processes none to take that state at, so it leaves.
+#[test]
+fn a_diverged_engine_that_is_not_built_resyncs_only_halted_alone() {
+    for (halted, alone) in [(false, false), (true, false), (true, true)] {
+        let mut cs = mesh(None);
+        built(&mut cs);
+        cs[1].set_built(false, true);
+        cs[1].diverge();
+        if halted {
+            cs[1].set_halted();
+        }
+        if alone {
+            cs[1].set_halted_alone();
+        }
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert_eq!(cs[1].ask_resync(20 * MS), alone);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        let grants = alone.then_some((2, Class::Resync));
+        assert_eq!(cs[0].grant(40 * MS, &[]), Vec::from_iter(grants));
+    }
+}
+
+// An engine not built asked to leave for the fault it halted on. A later
+// command ends the halt and it takes a donor's state after all: it has nothing
+// to leave for, and the leader grants it nothing.
+#[test]
+fn an_engine_that_took_a_state_after_all_no_longer_asks_to_leave() {
+    for takes in [false, true] {
+        let mut cs = mesh(None);
+        built(&mut cs);
+        cs[1].set_built(false, true);
+        cs[1].diverge();
+        cs[1].set_halted_alone();
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[1].ask_resync(20 * MS));
+        if takes {
+            cs[1].set_processed(Some(20 * MS), None);
+            cs[1].took_state();
+        }
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        let grants = (!takes).then_some((2, Class::Resync));
+        assert_eq!(cs[0].grant(40 * MS, &[]), Vec::from_iter(grants));
+    }
+}
+
 // At N = 3 with engine 2 diverged and engine 1 departing for a roll, the
 // roll's Departure commits first, on every voter's view alike, since engine
 // 3 keeps a sound state. The resync waits until that slot's new incarnation

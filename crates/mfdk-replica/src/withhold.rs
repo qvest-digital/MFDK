@@ -347,6 +347,22 @@ pub fn passed_over(contact: &mut Contact, c: &Computed, over: u64, from: u64, no
     contact.judge_withheld(now);
 }
 
+/// Reports `t`, of compute allowance `k`, withheld: the reducer halted it, so
+/// no decision follows and nothing commits it. An engine that is withdrawn
+/// commits only on what every other did with a tick, so it would wait for as
+/// long as this one is halted.
+pub fn halted(contact: &mut Contact, t: &Tick, k: u64) {
+    let until = hold_cap(&contact.timing(t.start), t.due, k);
+    contact.set_status(
+        t,
+        Kind::Withheld,
+        contact.apart(),
+        contact.rank(t.start),
+        Ids::new(),
+        until,
+    );
+}
+
 /// Decides `c` at `now`, or `None` while it waits. A decided tick's status
 /// goes to the reports, and the entries held in time up to its start,
 /// applied by then, leave the contact core.
@@ -1787,6 +1803,76 @@ mod tests {
             }
             let case = format!("{withheld} {second}");
             assert_eq!(step(&mut cs[0], &c, c.tick.due), decision, "{case}");
+        }
+    }
+
+    // Engine 2 is halted and computes no tick. Engine 1 was late with one and
+    // withdrew, so it commits only on what every other engine did with a
+    // tick. Told that 2 withheld each, it comes back beside engine 3, which
+    // commits, with a state and without. Beside a witness nobody else
+    // commits: it writes every tick from then on. Untold, it is out for as
+    // long as 2 is halted.
+    #[test]
+    fn an_engine_late_once_comes_back_beside_a_halted_one() {
+        const LATE: u64 = 3;
+        for (third, stateless, tells) in [
+            (Role::Engine, true, true),
+            (Role::Engine, false, true),
+            (Role::Witness, true, true),
+            (Role::Witness, false, true),
+            (Role::Engine, false, false),
+            (Role::Witness, false, false),
+        ] {
+            let mut cs = mesh_of([Role::Engine, Role::Engine, third]);
+            cs.iter_mut().for_each(|c| c.set_stateless(stateless));
+            let mut next = [0u64; 3];
+            let mut written = 0;
+            for now in (0..600 * MS).step_by(PERIOD as usize) {
+                for v in 0..3 {
+                    let c = at_tick(next[v]);
+                    if v == 2 && third == Role::Witness || now < c.tick.due {
+                        continue;
+                    }
+                    if v == 1 {
+                        cs[1].set_halted();
+                        if tells {
+                            halted(&mut cs[1], &c.tick, c.k);
+                        }
+                        next[1] += 1;
+                        continue;
+                    }
+                    if v == 0 && next[0] == LATE && now < c.tick.due + T.d {
+                        continue;
+                    }
+                    cs[v].set_processed(Some(c.tick.end), None);
+                    let unit = Unit::at(c.tick.index, c.tick.start);
+                    let c = Computed {
+                        unit: Some(unit),
+                        ..c
+                    };
+                    let Some(decision) = step(&mut cs[v], &c, now) else {
+                        continue;
+                    };
+                    if decision != Decision::Withheld {
+                        written += u64::from(v == 0 && next[0] > LATE);
+                        cs[v].record_unit(crate::report::UnitRecord {
+                            output: 0,
+                            unit: c.tick.index,
+                            hash: 5,
+                            fingerprint: 1,
+                            whole: true,
+                        });
+                    }
+                    next[v] += 1;
+                }
+                round(&mut cs, now, &[]);
+            }
+            let case = format!("{third:?} {stateless} {tells}");
+            let after = next[0] - LATE - 1;
+            assert!(after > 20, "{case}");
+            assert_eq!(written, if tells { after } else { 0 }, "{case}");
+            let back = tells && third == Role::Engine;
+            assert_eq!(cs[0].withdrawn().is_none(), back, "{case}");
         }
     }
 

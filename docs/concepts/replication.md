@@ -401,8 +401,12 @@ on a pod that rejoins more than twice in 30 min.
 
 ### An engine that diverged
 
-A built engine that diverged takes the set's state again as a fresh
-incarnation. While an engine peer of its config hash commits, of any
+An engine that diverged takes the set's state again as a fresh
+incarnation, once it is built. One not built yet takes a donor's state at a
+tick it processes, and leaves only where it
+[halted on a fault of its own](faults.md#an-engine-that-faults-alone), since
+it then processes none.
+While an engine peer of its config hash commits, of any
 compatibility key, and has no `Departure` in the log, it asks for a
 resync `Departure`. The leader commits one through the departure gate
 ([departures](departures.md)) while the voters it hears other than that

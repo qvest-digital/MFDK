@@ -299,7 +299,7 @@ of every configuration [in force](contact.md#the-fence) for it gave
 evidence: also one that left and may have committed the tick before. A
 voter gives evidence when it:
 
-- withheld the tick;
+- withheld the tick, also as one its reducer halted;
 - holds the tick at a lower rank, or, for an engine whose state is
   [in doubt](#bad-ticks-and-carried-state), at the same rank under a
   higher id;

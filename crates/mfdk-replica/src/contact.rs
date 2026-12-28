@@ -503,6 +503,8 @@ pub struct Contact {
     /// A decision contradicted the command timeline, as the last tick
     /// decided found it: only a resync replaces that state.
     contradicted: bool,
+    /// [`Contact::set_halted_alone`].
+    halted_alone: bool,
     /// As [`Peer::settling`], of this voter.
     settling: Option<u64>,
     /// The unit and the log index of the committed verdict that diverged
@@ -690,6 +692,7 @@ impl Contact {
             diverged: false,
             diverged_from: None,
             contradicted: false,
+            halted_alone: false,
             settling: None,
             diverged_by: None,
             verified: Ids::new(),
@@ -1333,12 +1336,19 @@ impl Contact {
         self.own.build_ns = build_ns;
         self.own.replaying = false;
         self.own.halted = false;
+        self.halted_alone = false;
     }
 
     /// This engine is halted and processes no tick, until
     /// [`Contact::set_processed`].
     pub fn set_halted(&mut self) {
         self.own.halted = true;
+    }
+
+    /// The fault this engine halted on is its own alone, and it leaves for it:
+    /// also while not built ([`Contact::resync`]), until it processes a tick.
+    pub fn set_halted_alone(&mut self) {
+        self.halted_alone = true;
     }
 
     /// Whether a counted engine is halted and none processes: each other
@@ -2871,6 +2881,10 @@ impl Contact {
     /// [`Contact::set_joined`]: a unit begun before the hand-off holds
     /// samples computed without the state.
     pub fn took_state(&mut self) {
+        // It has the state it asked to leave for.
+        if self.departure().is_none() {
+            (self.departing).take_if(|d| d.class == Some(Class::Resync));
+        }
         self.memory_sound(u64::MAX);
         self.set_built(true, false);
         self.contradicted = false;
@@ -4505,13 +4519,16 @@ impl Contact {
             && others().any(|(o, _)| o.role == Role::Engine && o.built)
     }
 
-    /// Whether this diverged, built engine asks to leave and join again as
+    /// Whether this diverged engine asks to leave and join again as
     /// a fresh incarnation, which takes the set's state: a donor commits
-    /// ([`Contact::committing_donor`]). It leaves at the
+    /// ([`Contact::committing_donor`]), and this one is built, or halted
+    /// alone ([`Contact::set_halted_alone`]): an unbuilt one takes a donor's
+    /// state at a tick it processes, and a halted one processes none. It
+    /// leaves at the
     /// apply of its resync `Departure` ([`Contact::resynced`]), which the
     /// leader commits through the departure gate ([`Contact::grant`]).
     pub fn resync(&self, now: u64) -> bool {
-        self.diverged && self.own.built && self.committing_donor(now)
+        self.diverged && (self.own.built || self.halted_alone) && self.committing_donor(now)
     }
 
     /// Whether the leader commits a resync `Departure` of `voter` at `now`:
@@ -4601,8 +4618,6 @@ impl Contact {
             && self.departure().is_none()
             && !self.committing_donor(now);
         if rebuilds {
-            // The donor whose state it asked to leave for is gone.
-            (self.departing).take_if(|d| d.class == Some(Class::Resync));
             self.judge_bad_reads(now, true);
             let misread = self.misread_end;
             self.took_state();
