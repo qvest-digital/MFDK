@@ -544,6 +544,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         contact.ask_resync(now);
         let (leads, successor, caught_up) = led(raft, &contact, now);
+        silence.follow(raft.metrics().borrow().current_leader, now, hand_over);
         let diverged = contact.diverged() && contact.committing_donor(now);
         drop(contact);
         shared.periods.fetch_add(1, Ordering::Relaxed);

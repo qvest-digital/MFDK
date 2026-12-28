@@ -412,27 +412,35 @@ and not filling, and be committing, withdrawn, withholding for its key
 alone, or diverged and waiting for its own resync. A withdrawn engine
 keeps its store and its vote too, and resumes once the fresh incarnation
 commits beside the others, on the first unit equal to every committing
-peer's. An engine down, unbuilt, filling or still
-[replaying its log](reducer.md#replaying-the-log-at-a-start) holds the
-resync. The committing engine's key does not matter: the fresh
-incarnation joins on the leader's snapshot, which all keys share, as the
-first replica of a new key does.
+peer's. An engine down, unbuilt, filling or still [replaying its
+log](reducer.md#replaying-the-log-at-a-start) holds the resync. The
+committing engine's key does not matter: the fresh incarnation joins on
+the leader's snapshot, which all keys share, as the first replica of a
+new key does.
 
 One that departs for another cause goes first, except the last engine
 whose state is sound: its departure waits for the resync that takes this
 state, up to the bound of its gate. Without that a roll would replace it
-and leave only engines that cannot commit.
-The gate holds every other gated `Departure`, a roll's included, until
-the configuration swaps that slot's new incarnation in or removes the
-slot, so voters leave one at a time on every view. At the apply of its own
-resync `Departure`, diverged or not by then, the engine empties its
-store in place and leaves with the cause `diverged`, and its next start
-joins through a snapshot or, for an unbounded state, a core. A diverged
-leader hands the lead over by silence first, as a departing leader
-does, to an engine voter that is not diverged, and leaves once it
-follows. A diverged engine with no such peer rebuilds in place instead,
-unless the log holds its `Departure`: it takes its own state as the set's,
-withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
+and leave only engines that cannot commit. The gate holds every other
+gated `Departure`, a roll's included, until the configuration swaps that
+slot's new incarnation in or removes the slot, so voters leave one at a
+time on every view. An engine that has not come back 120 s (`T_GATE`)
+after its resync `Departure` applied no longer holds the next resync.
+That one passes if the voters heard without it are still a majority: two
+of five can be away, but in a set of three the other diverged engine
+stays, since the engine that commits would lose its quorum. At the apply
+of its own resync `Departure`, diverged or not by then, the engine
+empties its store in place and leaves with the cause `diverged`, and its
+next start joins through a snapshot or, for an unbounded state, a core.
+A diverged leader hands the lead over by silence first, as a departing
+leader does, to an engine voter that is not diverged, and leaves once it
+follows. Another diverged engine can win that election and hands over in
+turn; each keeps its own election off for a while meanwhile, so an
+engine that commits gets the lead ([the hand-over by
+silence](departures.md#the-hand-over-by-silence)). A diverged engine
+with no such peer rebuilds in place instead, unless the log holds its
+`Departure`: it takes its own state as the set's, withdrawn from tick 0,
+and a naming may pick it (`replica.rebuilt`).
 
 That state must be one the log leads to. An engine whose
 [command timeline](commands.md) a decision contradicted has applied a

@@ -86,14 +86,16 @@ each request `Contact::grant` passes:
 ```text
 ungated request ----------------------------------------> Departure
 gated request --(none outstanding, for a resync no
-                 gated one; a roll or unknown:
+                 gated one but an overdue resync;
+                 a roll or unknown:
                  every voter of the newest configuration
                  in contact; a resync: the voters heard
                  without it a majority of every set, a
                  donor commits, every other engine heard,
                  built, not filling, and committing,
-                 withdrawn, diverged or withholding for
-                 its key alone)-------------------------> one Departure:
+                 withdrawn, diverged, withholding for its
+                 key alone, or away for its own resync
+                 for over 120 s)-------------------------> one Departure:
                                                           witness first,
                                                           then lowest id
 the leader's own, gated or not, while another voter
@@ -150,7 +152,7 @@ the leadership over.
 
 | bound | value | applies to |
 |---|---|---|
-| `T_GATE` | 120 s | a gated wait |
+| `T_GATE` | 120 s | a gated wait, and how long a resync waits for the return of one that left for its own before it |
 | grace less `DRAIN` and 10 s | 660 s at a 736 s grace | a roll at 2 + W: the witness's gated wait, and an engine's whose wait finds the witness out of contact at `T_gate` |
 | drain (`depart::DRAIN`) | 66 s: up to 60 s from one [switch point](commit-and-withhold.md#where-a-key-can-switch) of the outputs to the next, and 6 s for the hand-over | everything after the gate, or after SIGTERM without one |
 
@@ -193,6 +195,16 @@ caught up, and so does a diverged engine leader beside an engine that
 commits ([replication](replication.md#restart-empty)). Its successor may
 be an engine that departs, while the log holds no `Departure` of it: an
 engine that resyncs takes the leader's state, so a sound one has to lead.
+
+openraft draws a voter's election timeout once, as its process starts, so
+the same voter campaigns first each time. Were the first two both
+diverged, or one diverged and one the witness, they would hand the lead to
+each other for good, and no leader would stay to stamp a `Departure`. So a
+diverged engine beside an engine that commits keeps its election off for
+3.6 s, the bound of a silence below, from each new leader it learns of. The
+election goes on again past that: a sound engine whose log is behind
+cannot win.
+
 Without a successor a departing leader leads on, appending
 and stamping, and its quorum gate keeps running.
 
@@ -237,6 +249,7 @@ leads, a successor caught up --> silent: heartbeats and election off
 silent, another leads        --> heartbeats on, election stays off
 leads, no successor left     --> heartbeats on, election on
 silent for a hand-over       --> heartbeats and election on, leads on
+diverged, a new leader       --> election off for a hand-over
 ```
 
 ## In the runtime

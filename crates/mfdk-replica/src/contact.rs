@@ -1095,7 +1095,8 @@ impl Contact {
     /// is not gated. A gated one waits at the departure gate: it passes
     /// only while no `Departure`, for a resync no gated one, is outstanding,
     /// one the log holds, `granted` or this call names, or a voter reports
-    /// committed, for a voter the configuration still names, and, for a
+    /// committed, for a voter the configuration still names, but for a
+    /// resync one of a resync overdue (`Contact::overdue`), and, for a
     /// roll or an unknown one, every voter of the newest
     /// configuration is in contact, for a resync the voters it leaves keep
     /// a quorum beside a donor (`Contact::resync_passes`) and no voter
@@ -1153,7 +1154,10 @@ impl Contact {
             (self.departures.iter().map(|(_, d, _)| (d.voter, d.class)))
                 .chain(granted.iter().chain(out).copied())
                 .chain(voters.iter().filter_map(|&v| reported(v)))
-                .any(|(v, c)| (c.gated() || class != Class::Resync) && voters.contains(&v))
+                .any(|(v, c)| match class {
+                    Class::Resync => c.gated() && voters.contains(&v) && !self.overdue(v, now),
+                    _ => voters.contains(&v),
+                })
         };
         if (asking.iter()).any(|a| a.0 != self.me || outstanding(a.1, &[])) {
             asking.retain(|a| a.0 != self.me);
@@ -4463,8 +4467,8 @@ impl Contact {
     /// withholds for its key alone. A withdrawn engine keeps
     /// its store and its vote too, and resumes once the fresh incarnation
     /// commits beside the others. An engine down, unbuilt or filling holds
-    /// the resync, so a resync never takes a second engine out of a set
-    /// already short of one.
+    /// the resync, but for one that left for its own and is overdue
+    /// ([`Contact::overdue`]): the majority alone bounds how many are out.
     fn resync_passes(&self, voter: NodeId, now: u64) -> bool {
         let heard = |v: NodeId| v != voter && self.in_contact(v, now);
         let own = |v: NodeId| match v == self.me {
@@ -4477,6 +4481,7 @@ impl Contact {
         let runs = |v: NodeId| {
             own(v).is_some_and(|o| {
                 o.role == Role::Witness
+                    || self.overdue(v, now)
                     || (heard(v)
                         && o.built
                         && !o.filling
@@ -4492,6 +4497,18 @@ impl Contact {
             && !self.config.sets.is_empty()
             && (self.config.sets.iter())
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
+    }
+
+    /// Whether `voter` left for a resync and its slot was not swapped within
+    /// the gate's bound ([`depart::T_GATE`](crate::depart::T_GATE)): the
+    /// next diverged engine no longer waits for it.
+    fn overdue(&self, voter: NodeId, now: u64) -> bool {
+        self.departures.iter().any(|(_, d, committed)| {
+            *committed
+                && d.voter == voter
+                && d.class == Class::Resync
+                && now >= d.apply_ns.saturating_add(crate::depart::T_GATE)
+        })
     }
 
     /// Asks for a resync `Departure` at `now` while [`Contact::resync`]

@@ -137,6 +137,45 @@ fn a_resync_needs_a_quorum_without_the_engine_and_a_donor() {
     assert!(!cs[3].resync(140 * MS), "an unbuilt one joins as it does");
 }
 
+// 1, 2 and 3 of five, or 1 and 2 of three, diverge, and 1 leaves for its
+// resync and never comes back. The next waits for it up to the gate's bound
+// and then goes, where the voters left without it are a majority. In a set
+// of three they are not: the sound engine would lose its quorum.
+#[test]
+fn a_resync_goes_on_past_one_that_never_comes_back() {
+    let bound = 70 * MS + crate::depart::T_GATE;
+    for (n, passes) in [(5, vec![(2, Class::Resync)]), (3, vec![])] {
+        let mut cs = mesh(n);
+        super::departures::built(&mut cs);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        let diverged = n as usize / 2 + 1;
+        for c in &mut cs[..diverged] {
+            c.diverge();
+        }
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        for c in &mut cs[..diverged] {
+            assert!(c.ask_resync(40 * MS));
+        }
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        let last = n as usize - 1;
+        assert_eq!(cs[last].grant(60 * MS, &[]), [(1, Class::Resync)]);
+        let departure = crate::depart::Departure {
+            voter: 1,
+            class: Class::Resync,
+            apply_ns: 70 * MS,
+        };
+        for c in &mut cs {
+            c.note_departure(id(1, 9), departure, true);
+        }
+        let gone: std::vec::Vec<_> = (2..=n).map(|v| (1, v)).collect();
+        rounds(&mut cs, bound - 40 * MS, bound - PERIOD, &gone);
+        let granted = [(1, Class::Resync)];
+        assert_eq!(cs[last].grant(bound - 1, &granted), [], "{n}: in its turn");
+        rounds(&mut cs, bound, bound, &gone);
+        assert_eq!(cs[last].grant(bound, &granted), passes, "{n}");
+    }
+}
+
 // At N = 3, 2 is diverged and 3 withdrawn by a late tick, so only 1
 // commits: 3's mismatch with 1 alone diverges nobody. 2 resyncs beside
 // 1 and 3, which keep their stores and votes, and once its fresh

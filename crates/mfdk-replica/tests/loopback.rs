@@ -2632,6 +2632,72 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     assert_ne!(state, ServerState::Leader);
 }
 
+// Engines 1 and 2 diverged while 3 commits, and 3 waits longest for a
+// leader: openraft draws that timeout once per process, so the same voter
+// wins each race. A diverged leader hands over by silence and stamps no
+// `Departure`. If the two only handed the lead to each other, neither
+// would ever leave to take 3's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_diverged_engines_hand_the_lead_to_the_one_that_commits() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let mut v = Vec::new();
+    for (id, dir) in (1..).zip(&dirs) {
+        let start = match id {
+            1 => Start::Member,
+            _ => Start::Joining,
+        };
+        let (min, max) = if id == 3 { (600, 610) } else { (300, 310) };
+        let config = openraft::Config {
+            election_timeout_min: min,
+            election_timeout_max: max,
+            ..mfdk_replica::config()
+        };
+        let (dir, l) = (dir.path(), listener().await);
+        v.push(Voter::start_timed(&ca, id, dir, WIRE, start, l, Log::default(), config).await);
+    }
+    form(&v).await;
+    let contacts = Contacts::start(&v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    for x in &v {
+        contacts.of(x.id).with(|c, now| {
+            c.set_identity([0; 32], Default::default(), [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(now), None);
+        });
+    }
+    until("every engine hears one that commits", || {
+        (1..=3).all(|i| contacts.of(i).with(|c, now| c.committing_donor(now)))
+    })
+    .await;
+    for id in [1, 2] {
+        contacts.of(id).with(|c, _| c.diverge());
+    }
+    let (mut led, mut asked) = (Vec::new(), Vec::new());
+    let deadline = std::time::Instant::now() + WAIT.unwrap();
+    while asked.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no resync granted, (term, leader): {led:?}"
+        );
+        for x in &v {
+            let m = x.raft.metrics().borrow().clone();
+            let term = (m.current_term, x.id);
+            if m.state == ServerState::Leader && led.last() != Some(&term) {
+                led.push(term);
+            }
+            if m.state == ServerState::Leader && contacts.of(x.id).may_lead() {
+                asked = contacts.of(x.id).with(|c, now| c.grant(now, &[]));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(led.last().map(|l| l.1), Some(3), "{led:?}");
+    assert_eq!(asked, [(1, Class::Resync)]);
+}
+
 // Voters 1 and 2 depart, 1 leading, and 3 is the sole successor. 2's
 // election is off, as after it led and handed over in turn. Once 1 is
 // silent, 3 goes away; 1 holds it silent and appends with 2. 3 comes back
