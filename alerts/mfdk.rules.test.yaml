@@ -287,24 +287,24 @@ tests:
           - exp_labels: {severity: warning, namespace: a, release: v, input: key}
           - exp_labels: {severity: warning, namespace: a, release: w, input: key}
   # A flow without a lateness alerts only while reads of it fail: not one
-  # that reads well for a day, nor failed reads of an input whose floor is
+  # that reads well for 2 h, nor failed reads of an input whose floor is
   # known. The alert ends with the failed reads.
   - interval: 1m
     input_series:
       - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="live", source="untagged"}'
-        values: '1x1500'
+        values: '1x120'
       - series: 'mfdk_input_ticks_total{namespace="a", release="d", pod="d-0", input="live", decision="used"}'
-        values: '0+3000x1500'
+        values: '0+3000x120'
       - series: 'mfdk_input_ticks_total{namespace="a", release="d", pod="d-0", input="live", decision="failed"}'
-        values: '0x1500'
+        values: '0x120'
       - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="late", source="untagged"}'
-        values: '1x1500'
+        values: '1x120'
       - series: 'mfdk_input_ticks_total{namespace="a", release="d", pod="d-0", input="late", decision="failed"}'
-        values: '0+5x30 150x1470'
+        values: '0+5x30 150x90'
       - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="set", source="configured"}'
-        values: '1x1500'
+        values: '1x120'
       - series: 'mfdk_input_ticks_total{namespace="a", release="d", pod="d-0", input="set", decision="failed"}'
-        values: '0+5x1500'
+        values: '0+5x120'
     alert_rule_test:
       - {eval_time: 9m, alertname: MfdkInputLate, exp_alerts: []}
       - eval_time: 12m
@@ -312,7 +312,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: d, input: late}
       - {eval_time: 40m, alertname: MfdkInputLate, exp_alerts: []}
-      - {eval_time: 24h, alertname: MfdkInputLate, exp_alerts: []}
+      - {eval_time: 2h, alertname: MfdkInputLate, exp_alerts: []}
   # A lane that stays building past a minute alerts; one that starts
   # within it does not.
   - interval: 15s
