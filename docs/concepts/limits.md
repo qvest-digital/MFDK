@@ -36,9 +36,9 @@ flowchart TD
 
 | update of a singleton | output | commands |
 |---|---|---|
-| without the `persistent` profile | interrupted while the pod is replaced | lost |
+| without the [`persistent`](../reference/descriptor.md#profile-and-mode-keys) profile | interrupted while the pod is replaced | lost |
 | `persistent`, same config hash and [journal format](reducer.md#a-singletons-journal), and every command it ran unchanged | interrupted while the pod is replaced | kept |
-| `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is reverted or installed anew | kept by a revert, lost with a new installation |
+| `persistent`, new config hash or journal format, or a command removed or changed | stays off, exit 78, until the update is [reverted](../reference/chart.md#after-a-refused-or-stuck-upgrade) or installed anew | kept by a revert, lost with a new installation |
 
 [Change classes](change-classes.md) says which change is which. Start an
 update only while every engine is ready.

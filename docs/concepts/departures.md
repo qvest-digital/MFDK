@@ -296,9 +296,9 @@ the outputs switched to the key named last
 
 When a failed upgrade is reverted, the StatefulSet's current and update
 revisions are equal again, and a pod still on the failed revision that
-never turned ready can stay. Kubernetes 1.37 replaces it by itself. At 2 + W the
-engine that leads within its quorum removes it (`kube::Remedy`, every
-5 s):
+never turned ready can stay in a set. Kubernetes 1.37 replaces it by
+itself; a singleton's is replaced on 1.36 too. At 2 + W the engine that
+leads within its quorum removes it (`kube::Remedy`, every 5 s):
 
 ```text
 each StatefulSet, engines' and witness's, currentRevision == updateRevision

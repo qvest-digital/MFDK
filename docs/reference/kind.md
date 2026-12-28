@@ -245,7 +245,9 @@ before and after a restart. The new container must log a nonempty replay.
 | `profile.persistent: true` | Delete the pod | The volume bound to the persistent volume claim |
 
 The second case changes the storage setting in a temporary copy of the
-chart fixture. Both cases run the same image.
+chart fixture. It then upgrades to another frame rate, which the engine
+refuses with exit 78, and checks that `helm rollback` alone brings the pod
+back with the value. Both cases run the same image.
 
 ### Media by index
 

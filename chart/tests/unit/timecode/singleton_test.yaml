@@ -8,11 +8,11 @@ tests:
     asserts:
       - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {sizeLimit: 24Mi}}}
       - equal: {path: 'spec.template.spec.containers[0].resources.requests["ephemeral-storage"]', value: 24Mi}
-  - it: renders one engine that starts in order and needs one ready pod
+  - it: renders one engine that a revert replaces and that needs one ready pod
     documentSelector: *engine
     asserts:
       - equal: {path: spec.replicas, value: 1}
-      - equal: {path: spec.podManagementPolicy, value: OrderedReady}
+      - equal: {path: spec.podManagementPolicy, value: Parallel}
       - equal: {path: spec.minReadySeconds, value: 0}
       - notExists: {path: spec.updateStrategy.rollingUpdate}
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "1"}

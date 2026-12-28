@@ -39,7 +39,7 @@ a pod, keys and values; 16 KiB of them stay free for what a cluster adds.
 {{- $found -}}
 {{- end -}}
 
-{{/* A StatefulSet. .pod: its pod template; .name, .replicas, .readyMin, .selector, .parallel, .minReady. */}}
+{{/* A StatefulSet. .pod: its pod template; .name, .replicas, .readyMin, .selector, .replicated, .minReady. */}}
 {{- define "mfdk.statefulSet" -}}
 {{- $root := .root -}}
 apiVersion: apps/v1
@@ -55,11 +55,11 @@ metadata:
 spec:
   replicas: {{ .replicas }}
   serviceName: {{ .serviceName }}
-  podManagementPolicy: {{ ternary "Parallel" "OrderedReady" .parallel }}
+  podManagementPolicy: Parallel
   minReadySeconds: {{ .minReady }}
   updateStrategy:
     type: RollingUpdate
-    {{- if .parallel }}
+    {{- if .replicated }}
     rollingUpdate: {maxUnavailable: 1}
     {{- end }}
   selector:
@@ -86,7 +86,7 @@ metadata:
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 ---
-{{ include "mfdk.statefulSet" (dict "root" . "name" $name "pod" (include "mfdk.enginePod" .) "replicas" (include "mfdk.engineReplicas" .) "readyMin" (include "mfdk.readyMin" .) "selector" (include "mfdk.engineSelector" .) "parallel" $replicated "minReady" (ternary (int (include "mfdk.engineMinReady" .)) 0 $replicated) "serviceName" (ternary (include "mfdk.peersName" .) .Release.Name $replicated)) }}
+{{ include "mfdk.statefulSet" (dict "root" . "name" $name "pod" (include "mfdk.enginePod" .) "replicas" (include "mfdk.engineReplicas" .) "readyMin" (include "mfdk.readyMin" .) "selector" (include "mfdk.engineSelector" .) "replicated" $replicated "minReady" (ternary (int (include "mfdk.engineMinReady" .)) 0 $replicated) "serviceName" (ternary (include "mfdk.peersName" .) .Release.Name $replicated)) }}
 ---
 apiVersion: v1
 kind: Service
@@ -253,7 +253,7 @@ spec:
 {{- include "mfdk.authObjects" . }}
 {{- if eq $mode "2w" }}
 ---
-{{ include "mfdk.statefulSet" (dict "root" . "name" (include "mfdk.witnessName" .) "pod" (include "mfdk.witnessPod" .) "replicas" (ternary 0 1 $parked) "readyMin" 0 "selector" (include "mfdk.witnessSelector" .) "parallel" true "minReady" 0 "serviceName" (include "mfdk.peersName" .)) }}
+{{ include "mfdk.statefulSet" (dict "root" . "name" (include "mfdk.witnessName" .) "pod" (include "mfdk.witnessPod" .) "replicas" (ternary 0 1 $parked) "readyMin" 0 "selector" (include "mfdk.witnessSelector" .) "replicated" true "minReady" 0 "serviceName" (include "mfdk.peersName" .)) }}
 ---
 apiVersion: v1
 kind: Service

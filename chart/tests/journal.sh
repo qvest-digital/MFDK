@@ -68,5 +68,20 @@ for release in ephemeral persistent; do
     fi
     kubectl logs "$pod" | grep -E 'journal replayed: [1-9][0-9]* entries'
     state
+    if [ "$release" = persistent ]; then
+        # The new config hash is refused, and the rollback alone brings the
+        # pod back.
+        helm upgrade "$release" "$work/chart" --reuse-values --set config.grain_rate.numerator=25
+        for _ in {1..90}; do
+            code=$(kubectl get pod "$pod" --ignore-not-found -o json |
+                jq -r '.status.containerStatuses[0] | (.state.terminated // .lastState.terminated).exitCode')
+            [ "$code" != 78 ] || break
+            sleep 2
+        done
+        test "$code" = 78
+        helm rollback "$release" 1
+        kubectl rollout status "statefulset/$release-tcgen" --timeout=180s
+        state
+    fi
     helm uninstall "$release" --wait
 done

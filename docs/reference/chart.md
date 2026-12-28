@@ -184,7 +184,7 @@ flowchart TB
 | | 1 | n | 2w |
 |---|---|---|---|
 | engine `spec.replicas` | 1 | `mfdk.component.replicas` | 2 |
-| `podManagementPolicy` | OrderedReady | Parallel | Parallel |
+| `podManagementPolicy` | Parallel | Parallel | Parallel |
 | `maxUnavailable`, `minReadySeconds` | -, 0 | 1, 10 | 1, 10 |
 | engine `ready-min` | 1 | floor(N/2) + 1 | 1 |
 | witness `spec.replicas`, `ready-min` | - | - | 1, 0 |
@@ -519,11 +519,12 @@ version given there, within the same 11 minutes.
    `helm uninstall NAME`, then
    `kubectl wait --for=delete --timeout=300s pod -l app.kubernetes.io/instance=NAME`,
    then `helm install`.
-3. After a rollback of N engines, delete the pod of the failed version if it
-   [stays](../concepts/departures.md#the-pod-a-revert-left-behind), with a plain
-   `kubectl delete pod`, never with `--force`. Kubernetes 1.37 replaces it by
-   itself; while it stays, the set runs one engine short. With a witness the leader
-   deletes it.
+3. A rolled back singleton comes back by itself, a `persistent` one with its
+   commands. After a rollback of N engines, delete the pod of the failed
+   version if it [stays](../concepts/departures.md#the-pod-a-revert-left-behind),
+   with a plain `kubectl delete pod`, never with `--force`. Kubernetes 1.37
+   replaces it by itself; while it stays, the set runs one engine short. With
+   a witness the leader deletes it.
 
 ### A late witness
 
