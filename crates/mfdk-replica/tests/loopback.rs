@@ -2698,6 +2698,29 @@ async fn two_diverged_engines_hand_the_lead_to_the_one_that_commits() {
     assert_eq!(asked, [(1, Class::Resync)]);
 }
 
+// Engine 3 goes quiet at once after it learned the class of its departure.
+// Its last report still tells it: the others would otherwise wait at the gate
+// for a class it never sends again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_goes_quiet_tells_what_it_learned_last() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = three(&ca, &dirs).await;
+    let contacts = Contacts::start(&v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    for id in [1, 2] {
+        let unknown = Some(Class::Unknown);
+        contacts.of(id).with(|c, _| c.depart(unknown, true));
+    }
+    let all = |by| contacts.of(by).with(|c, _| c.all_departing(true));
+    assert!(!all(1) && !all(2));
+    (contacts.of(3)).with(|c, _| c.depart(Some(Class::AllDeparting), false));
+    contacts.of(3).quiet();
+    until("the others know its class", || all(1) && all(2)).await;
+}
+
 // Engine 3 left: it decides no tick any more, but its process and its log run
 // on for a while. The others hold it silent at once, so a tick they hold does
 // not wait for its process to end, and it still hears them and follows the log.

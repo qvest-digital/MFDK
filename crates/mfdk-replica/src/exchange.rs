@@ -201,7 +201,7 @@ struct Shared {
     /// The w in force, in ns.
     w: AtomicU64,
     stop: AtomicBool,
-    /// [`Exchange::quiet`]: no report goes out any more.
+    /// [`Exchange::quiet`]: one more report goes out to each peer.
     quiet: AtomicBool,
     /// The TAI clock the contact thread reads: [`tai_now`].
     tai: fn() -> u64,
@@ -348,9 +348,10 @@ impl Exchange {
         })
     }
 
-    /// Sends no report from now on, for an engine that decides no tick any
-    /// more while its process still ends: its reports would keep the others
-    /// from counting it silent, and say nothing of the ticks they hold.
+    /// Sends each peer one more report, of what this engine knows by now,
+    /// and none after it, for an engine that decides no tick any more while
+    /// its process still ends: further reports would keep the others from
+    /// counting it silent, and tell them nothing new.
     pub fn quiet(&self) {
         self.shared.quiet.store(true, Ordering::Relaxed);
     }
@@ -507,6 +508,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let mut silence = Silence::new(witness);
     let hand_over = crate::depart::hand_over(raft.config().election_timeout_max);
     let mut last = Ids::new();
+    let mut told_last = false;
     let started = std::time::Instant::now();
     let mut next = (shared.tai)().next_multiple_of(PERIOD);
     while !shared.stop.load(Ordering::Relaxed) {
@@ -524,13 +526,13 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         receive_reports(shared, &mut contact, inboxes, &mut frame[..], now);
         let epoch = shared.epochs.header();
+        let quiet = shared.quiet.load(Ordering::Relaxed);
         contact.exchange_period(now, epoch == crate::wire::NO_EPOCH, |to, report| {
-            if !shared.quiet.load(Ordering::Relaxed)
-                && let Some(slot) = outboxes.iter().find(|s| s.peer() == to)
-            {
+            if !told_last && let Some(slot) = outboxes.iter().find(|s| s.peer() == to) {
                 slot.encode(report, epoch);
             }
         });
+        told_last = quiet;
         let refused = shared.epochs.take_refused();
         for (&node, &e) in &refused {
             if e != epoch

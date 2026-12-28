@@ -35,8 +35,8 @@ commit if that was later, for the skew budget, so the merge reads it as
 skipped from there.
 
 Once its writers are released, however it came to leave, an engine sends
-no more contact reports: it decides no tick, while its process still joins
-its other threads. The others then hold it silent, so a tick that needs
+one last contact report and then none: it decides no tick, while its
+process still joins its other threads. The others then hold it silent, so a tick that needs
 [evidence](commit-and-withhold.md#evidence) does not wait for that.
 
 ## Classes
