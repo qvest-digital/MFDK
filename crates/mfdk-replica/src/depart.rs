@@ -168,7 +168,7 @@ pub struct Api {
 /// | class | API, or contact |
 /// |---|---|
 /// | stop | `spec.replicas` 0, or StatefulSet deleting |
-/// | roll | revision not the update revision |
+/// | roll | revision not the update revision, ordinal below `spec.replicas` |
 /// | all departing | every other engine voter reports departing, none for a roll or a resync |
 /// | scale-in | ordinal at or above `spec.replicas` |
 /// | eviction | any other answer |
@@ -184,7 +184,7 @@ pub struct Api {
 pub fn classify(api: Option<&Api>, all_departing: bool) -> Class {
     match api {
         Some(a) if a.replicas == 0 || a.deleting => Class::Stop,
-        Some(a) if !a.current => Class::Roll,
+        Some(a) if !a.current && a.ordinal < a.replicas => Class::Roll,
         _ if all_departing => Class::AllDeparting,
         Some(a) if a.ordinal >= a.replicas => Class::ScaleIn,
         Some(_) => Class::Eviction,
@@ -760,6 +760,8 @@ mod tests {
             (Some(api(false, 3, 1, false)), true, Class::Roll),
             (Some(api(true, 3, 1, false)), true, Class::AllDeparting),
             (Some(api(true, 1, 1, false)), false, Class::ScaleIn),
+            // An upgrade to fewer engines that also changes the pod template.
+            (Some(api(false, 3, 3, false)), false, Class::ScaleIn),
             (Some(api(true, 3, 1, false)), false, Class::Eviction),
             (None, true, Class::AllDeparting),
             (None, false, Class::Unknown),
