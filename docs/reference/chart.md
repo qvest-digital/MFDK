@@ -112,7 +112,7 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
 | `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
-| `nmos.registry`, `nmos.clusterSeed` | `""` | IS-04 requires the seed. An empty registry list enables [DNS-SD](../concepts/nmos.md#finding-a-registry) |
+| `nmos.registry`, `nmos.clusterSeed` | `""` | IS-04 requires the seed. `nmos.registry` is a string of comma-separated URLs, each comma written `\,` with `--set`; empty enables [DNS-SD](../concepts/nmos.md#finding-a-registry) |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no [roll gate](#roll-gate) Job, so none of its checks protects the output and the commands |
 | `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |

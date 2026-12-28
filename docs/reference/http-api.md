@@ -505,7 +505,10 @@ A command answered 200 or 202 has its record's path,
 `/api/v1/commands/{id}`, in `Location`. Without `Prefer: respond-async`,
 an immediate command is answered once it is final. One still not final
 2 s after its apply point, moved by each restamp, is answered 202 with
-its record as it stands, `scheduled`.
+its record as it stands, `scheduled`. One case takes an answer
+`applied` back: a command that most engines fault on is
+[voided](../concepts/faults.md#the-leaders-verdict). Its record then says
+`voided`, and the state no longer holds it.
 
 ```text
 request -> Idempotency-Key                400 malformed

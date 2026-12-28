@@ -18,10 +18,17 @@ stateDiagram-v2
     Committed --> Duplicate: same key, same payload
     Committed --> Pending: admitted
     Pending --> Applied: the apply deadline passes the apply point
+    Pending --> Failed: reduce rejects it
+    Pending --> Cancelled: a cancel stands
+    Pending --> Voided: too late, superseded, or a fault
+    Applied --> Voided: most engines fault on it
     Duplicate --> [*]: answers with the first record
     Rejected --> [*]
     Refused --> [*]
     Applied --> [*]
+    Failed --> [*]
+    Cancelled --> [*]
+    Voided --> [*]
 ```
 
 ## Receipt
@@ -267,7 +274,9 @@ stateDiagram-v2
 ```
 
 Once E passes the cancel, a replacement can apply before the target's
-time. No decision restores a released lock.
+time. Until then a command on the target's keys is refused `locked`,
+though the cancel was answered 200: send it again. No decision restores a
+released lock.
 
 If the floor has passed a late scheduled command with a lock and
 no voter applied it, the leader voids it with `activation_late`.
