@@ -67,7 +67,10 @@ The listener binds `MFDK_NMOS_LISTEN`, `0.0.0.0:8081` when unset, and
 answers GET on `/x-nmos/node/v1.3/` with `self`, `devices`, `sources`,
 `flows`, `senders` and `receivers`, each collection and each resource by
 id. OPTIONS answers 200, as a browser's preflight needs, and every answer
-allows any origin. A PUT of an existing Receiver's deprecated `target`
+allows any origin. The port takes 16 connections at once, beside the
+IS-12 sessions, and closes another without an answer and without reading
+its request, which so has no effect. A bulk request changes many ports
+over one connection. A PUT of an existing Receiver's deprecated `target`
 answers 501, any other PUT 404, and any other method 405. An error
 carries the NMOS body `{"code", "error", "debug"}`.
 
@@ -126,9 +129,10 @@ it activates, it can undo the activation of the other, though that was
 answered 200; if it only stages, the next activation can. A controller that
 shares a port with another reads `/staged` and `/active` afterwards.
 
-An activation is taken up to a second before its instant. It stays
-pending in `/staged` until then, but a cancel in that time answers 500,
-stages nothing, and the activation applies.
+A cancel is a command and applies about one
+[stamp lead](commands.md#stamping) after it is sent. An activation due
+before that stays pending in `/staged` until its instant, but the cancel
+answers 500, stages nothing, and the activation applies.
 
 A port starts with the flow configured for it, enabled when it has one.
 A release that configures another flow for an output, or another domain,
