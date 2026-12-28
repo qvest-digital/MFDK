@@ -85,10 +85,11 @@ update only while every engine is ready.
   commands, a witness or an engine whose round trip is longer than 4 ms plus the
   margin makes the output lose ticks when a replacement joins. No update is
   refused for it. Move it nearer to the engines.
-- **Every engine holds its start or crashes for over 60 s.** The
-  [roll gate](../reference/chart.md#roll-gate) then takes the set for down, and
-  an update deletes the commands and state it holds in memory. Bring the engines
-  up first.
+- **Every engine holds its start, crashes or waits in the kubelet's restart
+  back-off for over 60 s.** The [roll gate](../reference/chart.md#roll-gate)
+  then takes the set for down and lets an update go. The update deletes the
+  stores in memory, also one that still holds the commands and the state. The
+  back-off alone lasts up to 5 minutes. Bring the engines up first.
 - **Interlaced outputs.** The content can change between the two fields of
   one frame.
 - **Readers of the merged output.** The merged output goes on without being
@@ -332,10 +333,18 @@ A set withholds a tick rather than write it differently. These cases remain.
   wait as it writes a log line. Its `/livez` then answers 503, and the kubelet
   restarts the container though the function did not fail.
 - **Host stalls.** An engine that falls further behind than its
-  [catch-up budget](scheduler.md#a-ticks-instants), 10 ms at 1 ms ticks, exits
-  and joins again. While one of three voters is away, a stall of another one
-  leaves no majority: the output can miss ticks for about as long, or, if the
-  stalled engine exits, until it is back.
+  [catch-up budget](scheduler.md#a-ticks-instants) exits 1 and joins again. The
+  budget is one tick for video and data and two for audio, and at least as many
+  as cover 10 ms. A standstill of the budget and one tick more is enough: two
+  ticks of video at up to 100 ticks a second, 11 ms at 1 ms ticks. The engine
+  is then away for the kubelet's restart back-off: about 1 s at first, up to
+  5 minutes when it exits again and again. While one of three voters is away, a
+  stall of another one leaves no majority: the output can miss ticks for about
+  as long, or, if the stalled engine exits, until it is back. If every engine
+  that has the memory exits, the memory
+  [begins anew](commit-and-withhold.md#no-engine-with-a-memory); the commands
+  stay. Engines on one machine can stall at once: run them on separate nodes,
+  with their CPU reserved.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,

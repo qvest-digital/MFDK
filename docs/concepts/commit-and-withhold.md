@@ -286,9 +286,11 @@ leader names its key ([Handing the output back](#handing-the-output-back)). A
 `Restart` still to apply gives a whole new
 [group](replication.md#restart-empty) its memory instead.
 
-An engine that stands still or is cut off for less than 1 s keeps its memory.
-After longer its memory may be replaced: it hears another commit, stays out and
-takes that one's state.
+An engine that is cut off for less than 1 s keeps its memory, and so does one
+that stands still within its [catch-up budget](scheduler.md#a-ticks-instants).
+Beyond the budget it exits and starts again without one. Cut off for longer, its
+memory may be replaced: it hears another commit, stays out and takes that one's
+state.
 
 ## Evidence
 
