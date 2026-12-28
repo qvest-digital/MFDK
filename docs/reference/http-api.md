@@ -206,7 +206,7 @@ function update() {
     button.disabled = !available || button.hasAttribute("aria-busy");
 }
 client.addEventListener("status", ({ detail }) => {
-    available = detail.commands === "available" && !detail.leaving;
+    available = detail.contact === "ok" && detail.commands === "available" && !detail.leaving;
     update();
 });
 client.addEventListener("view", ({ detail }) => {
@@ -361,7 +361,9 @@ client                               replica
   `contact` is `ok` while the replica hears a majority of the set and
   `lost` otherwise; `leader` says whether it leads and `halted` whether
   it is halted. `commands` is `available` while a leader is known, and
-  `unavailable` with `reason` `no_leader` otherwise. `leaving` turns
+  `unavailable` with `reason` `no_leader` otherwise. A leader cut off
+  from its majority still counts itself, so read `contact` too: while it
+  is `lost`, commands are refused `not_applied`. `leaving` turns
   `true` once the replica departs; within 1 s it closes every stream
   1001.
 - A `snapshot` is the answer of `GET /api/v1/state`. A `delta` carries
