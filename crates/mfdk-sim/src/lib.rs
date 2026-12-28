@@ -448,6 +448,9 @@ pub struct Case {
     pub margin_shows: bool,
     /// The function faults at this voter on the first explicit stamp.
     pub faults: Option<usize>,
+    /// `process` faults at every voter on the first tick from this time on,
+    /// in ms after the start, whatever command it applies.
+    pub halts_ms: Option<u64>,
     /// The entry of an explicit stamp holds a second command, which applies
     /// at this time, in ms after the start.
     pub second_ms: Option<u64>,
@@ -525,6 +528,7 @@ impl Case {
             flows: vec![],
             margin_shows: false,
             faults: None,
+            halts_ms: None,
             second_ms: None,
             refuse_late: false,
             diverge: vec![],
@@ -758,6 +762,8 @@ struct Voter {
     state: u64,
     /// The boundary the state installed last was reduced through.
     loaded_at: u64,
+    /// The fault of [`Case::halts_ms`] was raised here.
+    faulted: bool,
     /// The state each tick was read with, until it is decided.
     reads: BTreeMap<u64, u64>,
     /// Every entry it held unresolved.
@@ -1342,9 +1348,13 @@ impl Sim<'_> {
     }
 
     /// The leader's floor now: its lead past its clock, never lower than
-    /// before.
+    /// before. Where a fault halts every voter, its clock is what it
+    /// estimates, as the runtime's leader stamps.
     fn raise_floor(&mut self) -> u64 {
-        let now = self.voters[self.leader].local(self.t);
+        let now = match self.case.halts_ms {
+            Some(_) => ORIGIN.max(self.e_ns() + self.case.timing.m),
+            None => self.voters[self.leader].local(self.t),
+        };
         let floor = self.case.grid(now, self.case.lead_ticks);
         self.floor = self.floor.max(floor);
         self.floor
@@ -2206,7 +2216,7 @@ impl Sim<'_> {
             self.flow(f.apply_ms);
         }
         if self.t.is_multiple_of(MS) {
-            if case.faults.is_some() {
+            if case.faults.is_some() || case.halts_ms.is_some() {
                 self.faults();
             }
             self.decide();
@@ -2316,8 +2326,23 @@ impl Sim<'_> {
             let Some(&state) = voter.reads.get(&i) else {
                 return;
             };
-            voter.contact.set_processed(Some(end), None);
+            let faults = |ms| start >= ORIGIN + ms * MS;
+            if !voter.faulted && case.halts_ms.is_some_and(faults) {
+                voter.faulted = true;
+                voter
+                    .commands
+                    .halt(mfdk_replica::decide::Stage::Process, start, None);
+            }
             voter.contact.set_fault(voter.commands.fault());
+            // The runtime's lane hands over no tick the commands halt.
+            if case.halts_ms.is_some() && voter.commands.halts(start) {
+                voter.contact.set_halted();
+                voter.reads.remove(&i);
+                voter.next_tick += 1;
+                self.out.withheld += 1;
+                continue;
+            }
+            voter.contact.set_processed(Some(end), None);
             let state = match start < ORIGIN + case.hidden_ms * MS {
                 true => 0,
                 false => state,
@@ -2633,6 +2658,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         diverged_at: None,
         installing: 0,
         loaded_at: 0,
+        faulted: false,
         unit: 0,
         grain: None,
         signal: 0,

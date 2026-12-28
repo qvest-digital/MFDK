@@ -7,6 +7,7 @@ mod decisions;
 mod departures;
 mod faults;
 mod fence;
+mod halts;
 mod install;
 mod last_sound;
 mod latency;
