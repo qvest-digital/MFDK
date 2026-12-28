@@ -39,7 +39,7 @@ request body not received within 30 s is `malformed`.
 | `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
 | `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
 | `GET /api/v1/time` | `tai`, the replica's clock, and `floor`, the highest [stamping floor](../concepts/commands.md#stamping) its log recorded: it moves only with a log entry, so on a set without commands it can lie far behind `tai`. Both are instants |
-| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`, or null before the first, 0 on a singleton |
+| `GET /api/v1/replicas` | the set and its leader as the answering replica knows them: its own node id `replica`, the `leader` or null, the `term`, the `voters` and `learners`, and the log index `applied`; before the first it is null, on a singleton 0 |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema, and the `telemetry` topics with their type and `maxHz` |
 | `GET /api/v1/openapi.json` | the [OpenAPI 3.1 document](#openapi) |
 | `GET /api/v1/asyncapi.json` | the [AsyncAPI 3.0 document](#asyncapi) of the view stream |
@@ -632,7 +632,8 @@ The runtime builds the authenticator from the environment:
 | `MFDK_OIDC_CLIENT_SECRET`, `MFDK_OIDC_SCOPES` | sign-in: the client secret, the scopes (`openid`) |
 | `MFDK_SESSION_KEYS` | sign-in: a directory of session keys, one file each, read every 10 s |
 
-`off` makes every request the admin's. It logs `auth.off` at start,
+`off` makes every request the admin's, who does not hold `preempt`: a
+request with `preempt: true` is refused 403. It logs `auth.off` at start,
 sets `mfdk_auth_mode{mode="off"}`, which `MfdkAuthOff` alerts on, and
 every answer carries `MFDK-Auth: off`. `/status` names the mode under
 `auth.mode`, `none` when it is unset. A mode missing a variable it needs
