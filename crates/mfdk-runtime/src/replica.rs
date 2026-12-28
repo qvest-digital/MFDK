@@ -1849,7 +1849,8 @@ impl<M: Marker + Send + Sync> Form<M> {
             )
         };
         if self.built.load(Ordering::Acquire) {
-            self.exchange.with(|c, _| reset(c));
+            let start = restarted.map_or(0, |(_, _, start)| start);
+            self.exchange.with(|c, _| reset(c, start));
         }
         let caught_up = self.exchange.with(|c, now| {
             let caught_up = c.known_commit().is_some_and(|k| m.last_applied >= Some(k));
@@ -2948,7 +2949,7 @@ impl Decider {
             if over > 0 {
                 for output in 0..decided.len() {
                     let c = computed(contact, &held, (halted, read), output);
-                    withhold::passed_over(contact, &c, over, self.stepped, now);
+                    withhold::passed_over(contact, &c, over, self.stepped, now, |t| halts.halts(t));
                 }
             }
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
@@ -3173,10 +3174,10 @@ fn admits(
 /// since every engine resets to the start values there, so the replica
 /// takes it as a joiner takes the set's state: built, no longer diverged
 /// for the ticks it decided without a state, and withdrawn in shadow
-/// until it resumes ([`Contact::took_state`]).
-fn reset(contact: &mut Contact) {
+/// until it resumes ([`Contact::took_state`]). `start` is the start tick's.
+fn reset(contact: &mut Contact, start: u64) {
     if !contact.built() {
-        contact.took_state();
+        contact.took_state(start);
     }
 }
 
@@ -3583,7 +3584,7 @@ mod tests {
         let mut c = Contact::new(1, mfdk_replica::report::Role::Engine, timing);
         c.set_built(false, false);
         c.diverge();
-        reset(&mut c);
+        reset(&mut c, 0);
         assert!(c.built());
         assert!(!c.diverged(), "the ticks decided without a state");
         assert_eq!(c.withdrawn(), Some(0));

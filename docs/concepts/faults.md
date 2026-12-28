@@ -580,7 +580,9 @@ joins again with the state of the set. An engine with memory that has yet to
 take the set's state has diverged before the fault, and leaves on the same
 conditions. The exit waits while another engine is down, joins or replays
 its log, and at 2 + W also while the witness is down. Until then the engine
-stays halted and unready, and a later command that applies ends the halt.
+stays halted and unready, and a later command that applies ends the halt. An
+engine with memory then lacks the ticks of the halt, so its state is [in
+doubt](commit-and-withhold.md#bad-ticks-and-carried-state).
 
 The tick decides whether a fault is shared: engines that fault for one
 cause at different ticks each count as alone until the others fault too.

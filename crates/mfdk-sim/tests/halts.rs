@@ -3,7 +3,7 @@
 //! voter, the leader stamps that command from an estimate no processed tick
 //! feeds.
 
-use mfdk_sim::{Case, MS, Part, Stall, run};
+use mfdk_sim::{Case, Class3, MS, Part, Stall, run};
 
 /// When the fault halts every voter, in ms after the start.
 const HALTS: u64 = 300;
@@ -57,7 +57,13 @@ fn a_voter_late_once_beside_a_halted_one_writes_again() {
                     at_ms: 1_000 + seed % 40,
                     len: 60 * MS,
                 }],
-                input: carries.then(Default::default),
+                class3: carries.then_some(Class3 {
+                    core: true,
+                    prepared: 30 * MS,
+                    speed: (3, 1),
+                    history: 1_000 * MS,
+                    snapshots: None,
+                }),
                 ..Case::new(seed)
             };
             let out = run(&case);

@@ -450,7 +450,8 @@ where
         }
         let failed = match attempted {
             Ok(Attempted::Handed(at)) => {
-                j.replica.exchange.with(|c, _| c.took_state());
+                let start = j.schedule.times(at).map_or(0, |t| t.start);
+                j.replica.exchange.with(|c, _| c.took_state(start));
                 log::log(
                     events::REPLICA_JOINED,
                     &format!("joined, the replayed state taken at tick {at}"),

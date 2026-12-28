@@ -750,6 +750,9 @@ struct Voter {
     commits: Vec<Entry>,
     committed: u64,
     next_tick: u64,
+    /// The ticks a halt passed over since the last one decided, and the start
+    /// of the first.
+    over: (u64, u64),
     /// The ticks before it are decided: an install takes the voter back to
     /// its donor's next tick, but a lane hands no tick over twice.
     decided: u64,
@@ -1138,7 +1141,7 @@ impl Sim<'_> {
         // A turn of the replica finds the state a reset built.
         let voter = &mut self.voters[v];
         if voter.join.is_none() && !voter.contact.built() && self.t.is_multiple_of(TURN) {
-            voter.contact.took_state();
+            voter.contact.took_state(0);
         }
         let Some(j) = self.voters[v].join.as_ref().filter(|j| self.t >= j.at) else {
             return;
@@ -1165,8 +1168,10 @@ impl Sim<'_> {
             }
             return;
         };
-        // The hand-off waits until the voter asks for a tick past the core's.
-        if self.t < from || self.voters[v].next_tick <= k0 {
+        // The hand-off waits until the voter asks for a tick past the core's,
+        // which it does for one it processes: none before the state installed.
+        let next = self.case.start(self.voters[v].next_tick);
+        if self.t < from || self.voters[v].next_tick <= k0 || next < self.voters[v].loaded_at {
             return;
         }
         let voter = &mut self.voters[v];
@@ -1182,7 +1187,7 @@ impl Sim<'_> {
                 .fold(core, |s, (_, &x)| mix(s, x));
             voter.states.clear();
             voter.join = None;
-            voter.contact.took_state();
+            voter.contact.took_state(next);
             self.out.handoffs += 1;
             self.out.handoff_ms = Some((self.t - ORIGIN) / MS);
             return;
@@ -2351,6 +2356,10 @@ impl Sim<'_> {
                     due,
                 };
                 withhold::halted(&mut voter.contact, &tick, case.compute);
+                if voter.over.0 == 0 {
+                    voter.over.1 = start;
+                }
+                voter.over.0 += 1;
                 voter.reads.remove(&i);
                 voter.next_tick += 1;
                 self.out.withheld += 1;
@@ -2438,6 +2447,12 @@ impl Sim<'_> {
                     .map(|(u, first)| withhold::Unit::at(u, Harness.time_of(case.rate, first))),
                 boundary,
             };
+            // As the runtime's decider does with the ticks it was not handed.
+            let (over, from) = std::mem::take(&mut voter.over);
+            if over > 0 {
+                let halts = |t| voter.commands.halts(t);
+                withhold::passed_over(&mut voter.contact, &computed, over, from, now, halts);
+            }
             // As the runtime's decider does where no output is hashed.
             if case.unhashed && !joining {
                 let contact = &mut voter.contact;
@@ -2661,6 +2676,7 @@ fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
         commits: vec![],
         committed: 0,
         next_tick: 0,
+        over: (0, 0),
         decided: 0,
         commands: commands(),
         snapshot: None,

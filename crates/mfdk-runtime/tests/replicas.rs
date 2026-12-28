@@ -1887,7 +1887,7 @@ fn a_turn_straddling_the_hand_off_leaves_the_joiner_undiverged() {
     let replicas = start_set(&set);
     let mut fences = fences(&replicas);
     replicas[2].built.store(false, Ordering::Release);
-    replicas[2].exchange.with(|c, _| c.took_state());
+    replicas[2].exchange.with(|c, _| c.took_state(0));
     leading(&replicas, || decide(&mut fences, 0, [0; 3]));
     assert!(!replicas[2].exchange.with(|c, _| c.diverged()));
     drop(fences);
@@ -3703,7 +3703,7 @@ fn an_engine_told_of_a_suspect_tick_withdraws_until_it_takes_the_sets_state() {
     }
     tick += 1;
     assert_eq!(decide(&mut lanes, tick, [0; 3]).0, [true, true, false]);
-    lanes[2].2.with(|c, _| c.took_state());
+    lanes[2].2.with(|c, _| c.took_state(0));
     loop {
         assert!(Instant::now() < deadline, "engine 2 never committed again");
         tick += 1;
@@ -4149,7 +4149,7 @@ fn audio_recovery(skip: bool) {
     let handed = if skip {
         times(page).end
     } else {
-        lanes[s].2.with(|c, _| c.took_state());
+        lanes[s].2.with(|c, _| c.took_state(0));
         tai_now()
     };
     let deadline = Instant::now() + STUCK;

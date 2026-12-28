@@ -544,9 +544,16 @@ fn one_halts(case: &mut Case) {
     case.halts_alone = Some(r.range(0, 2) as usize);
 }
 
+/// The halted voter carries a state, so it lacks the ticks of its halt.
+fn one_halts_with_state(case: &mut Case) {
+    signal_state(case);
+    one_halts(case);
+}
+
 #[test]
 fn random_faults_beside_a_halted_voter_never_split_a_tick() {
     randoms(0..60, one_halts);
+    randoms(0..60, one_halts_with_state);
 }
 
 #[test]
@@ -578,6 +585,7 @@ fn many_random_faults_never_split_a_tick() {
         signal_state,
         update,
         one_halts,
+        one_halts_with_state,
     ] {
         randoms(1_000..4_000, also);
     }

@@ -208,7 +208,7 @@ fn an_engine_that_took_a_state_after_all_no_longer_asks_to_leave() {
         assert!(cs[1].ask_resync(20 * MS));
         if takes {
             cs[1].set_processed(Some(20 * MS), None);
-            cs[1].took_state();
+            cs[1].took_state(0);
         }
         rounds(&mut cs, 22 * MS, 40 * MS, &[]);
         let grants = (!takes).then_some((2, Class::Resync));

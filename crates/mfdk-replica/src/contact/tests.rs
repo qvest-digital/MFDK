@@ -443,7 +443,7 @@ fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
     assert!(cs[2].rebuild(40 * MS));
     // The set's state replaces the one a decision contradicted.
     cs[2].set_contradicted(true);
-    cs[2].took_state();
+    cs[2].took_state(0);
     cs[2].diverge();
     assert!(cs[2].rebuild(40 * MS));
 }
@@ -474,7 +474,7 @@ fn an_engine_that_diverged_before_an_entry_applied_does_not_count() {
         for c in &cs[..2] {
             assert_eq!(c.applied_by_some(9, a, 120 * MS), counts, "{}", c.me);
         }
-        cs[1].took_state();
+        cs[1].took_state(0);
         assert!(cs[1].applied_by_some(9, a, 120 * MS));
     }
 }
@@ -2102,7 +2102,7 @@ fn a_committed_unit_verdict_naming_this_voter_diverges_it() {
     assert_eq!(c.diverged_by(), Some((41, 6)));
     c.follow(Change::Committed(&verdict(42, 7, vec![1])), MS);
     assert_eq!(c.diverged_by(), Some((41, 6)));
-    c.took_state();
+    c.took_state(0);
     assert!(!c.diverged() && c.diverged_by().is_none());
 }
 
@@ -2791,7 +2791,7 @@ fn an_unverified_voter_leaves_shadow_on_no_unit_begun_before_a_hand_off() {
                 "joined missing its state"
             );
         }
-        c.took_state();
+        c.took_state(0);
         c.set_joined(first.start + 2 * MS);
         assert!(
             !c.leave_shadow_unverified(0, at(first.start + MS)),
@@ -2822,7 +2822,7 @@ fn an_unverified_joiner_leaves_shadow_at_its_first_whole_unit_once_joined() {
     c.set_built(false, false);
     c.diverge();
     c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
-    c.took_state();
+    c.took_state(0);
     assert!(c.shadow(), "a hand-off puts it in shadow");
     c.set_joined(TICK.end + MS);
     assert!(
@@ -2862,7 +2862,7 @@ fn an_unverified_voter_told_of_a_bad_tick_takes_the_state_of_a_committer() {
         c.set_shadow(true);
         c.missed(TICK.end);
         if taken {
-            c.took_state();
+            c.took_state(0);
         }
         c.set_joined(0);
         c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
@@ -3649,7 +3649,7 @@ fn taking_a_replayed_state_ends_a_divergence() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.set_built(false, false);
     c.diverge();
-    c.took_state();
+    c.took_state(0);
     assert!(!c.diverged());
     assert!(c.built() && !c.own.diverged);
     assert_eq!(c.withdrawn(), Some(0));
@@ -3657,7 +3657,7 @@ fn taking_a_replayed_state_ends_a_divergence() {
     assert_eq!(c.withdrawn(), None);
     let mut c = Contact::new(1, Role::Engine, T);
     c.set_built(false, false);
-    c.took_state();
+    c.took_state(0);
     assert_eq!(c.withdrawn(), Some(0));
 }
 
@@ -3667,7 +3667,7 @@ fn taking_a_replayed_state_ends_a_divergence() {
 fn a_divergence_after_taking_the_state_is_kept() {
     let mut c = Contact::new(1, Role::Engine, T);
     c.set_built(false, false);
-    c.took_state();
+    c.took_state(0);
     c.diverge();
     c.resume();
     assert!(c.diverged());
@@ -4443,7 +4443,7 @@ fn a_long_stand_keeps_few_statuses() {
     };
     let mut e = Contact::alone(1, T);
     e.set_stateless(false);
-    crate::withhold::passed_over(&mut e, &c, 10_000, MS, tick.due);
+    crate::withhold::passed_over(&mut e, &c, 10_000, MS, tick.due, |_| false);
     assert_eq!(e.withdrawn(), Some(MS));
     // Three holds of 30 ms; the doubt is of the newest tick left out, and
     // tells of no bad read.
@@ -4452,7 +4452,7 @@ fn a_long_stand_keeps_few_statuses() {
     // So late that no status is kept.
     let mut e = Contact::alone(1, T);
     e.set_stateless(false);
-    crate::withhold::passed_over(&mut e, &c, 1, 10_000 * MS, tick.due + 1_000 * MS);
+    crate::withhold::passed_over(&mut e, &c, 1, 10_000 * MS, tick.due + 1_000 * MS, |_| false);
     assert_eq!(e.ticks.len(), 0);
     assert_eq!(e.missed_end, tick.start);
 }

@@ -905,7 +905,7 @@ mod tests {
         assert_eq!(quorum(&a), (false, false));
         b.set_config(config(&[1, 2, 3]), &[]);
         b.set_standing(standing(Some(7)));
-        b.took_state();
+        b.took_state(0);
         assert!(b.shadow());
         b.period(95 * MS, |to, r| {
             if to == 1 {
@@ -1108,7 +1108,7 @@ mod tests {
             c.set_booking(&[1]);
             assert_eq!(receive(&mut c, &old, group, 101).standing, old.standing);
             c.note_commit(id(23));
-            c.took_state();
+            c.took_state(0);
             assert!(!c.in_doubt(200, 200));
         }
     }
