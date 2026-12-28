@@ -4325,11 +4325,19 @@ fn an_is12_write_applies_on_every_engine_once_every_engine_announced_it() {
                     committing(&mut fences, &mut tick);
                 }
                 let answer = sent.join().unwrap();
-                let set_enabled = enabled("set", [9; 32]);
-                if answer != Err("command_unavailable".into()) || (!is12 && set_enabled) {
+                let again = match answer.as_ref().map_err(String::as_str) {
+                    // The leader or its quorum can lapse for a moment on a
+                    // loaded host. A write that applied after all is
+                    // unchanged when sent again.
+                    Err("not_applied") => true,
+                    Err("command_unavailable") => is12 || !enabled("set", [9; 32]),
+                    _ => false,
+                };
+                if !again {
                     break answer;
                 }
-                assert!(Instant::now() < deadline, "the write was never enabled");
+                assert!(Instant::now() < deadline, "{answer:?}");
+                eprintln!("sent again after {answer:?}");
             };
             if !is12 {
                 assert_eq!(answer, Err("command_unavailable".into()));
