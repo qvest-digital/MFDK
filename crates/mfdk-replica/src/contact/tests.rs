@@ -2456,7 +2456,8 @@ fn e_is_no_older_than_the_margin() {
 
 // Engines a fault halted process no tick to estimate from. While all of
 // them are halted E follows the clock, also where they restarted on the
-// fault and processed none. One that processes, or hangs, holds it to the
+// fault and processed none, and that of the others where the leader's own
+// does not count. One that processes, or hangs, holds it to the
 // ends.
 #[test]
 fn e_follows_the_clock_while_every_engine_is_halted() {
@@ -2484,7 +2485,9 @@ fn e_follows_the_clock_while_every_engine_is_halted() {
     assert_eq!(e(joins, 0), Some(now - m));
     assert_eq!(e([(old, true), (old, true), (old, false)], 0), capped);
     assert_eq!(e([(None, false); 3], 0), None);
-    assert_eq!(e([(old, true); 3], OFF), None, "no clock to follow");
+    let theirs = Some(now - m - 100_000);
+    assert_eq!(e([(old, true); 3], OFF), theirs, "sent the delay before");
+    assert_eq!(e([(None, true); 3], OFF), theirs);
 }
 
 // A tick is due first on the most advanced clock: E is where that tick

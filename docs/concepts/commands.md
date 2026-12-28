@@ -104,7 +104,7 @@ E  most advanced processed end of the counted engines, the leader included,
    while none of them has;
    while the leader's own counts, at least the most advanced clock of
    those engines less M, but at most one lead cap past that processed end;
-   without that cap while a fault halts all of them
+   while a fault halts all of them, their clocks less M stand for the ends
 P  = max(E + lead, on the grid, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
      or the requested instant, on the grid, when it is not earlier;
@@ -121,8 +121,9 @@ A  = P + build time of the slowest engine, on the grid
 - Engines a fault [halted](faults.md#halting-on-a-fault) process no tick,
   and one that restarted on it has no processed end. While every counted
   engine that processed a tick or restarted on a fault is halted, E follows
-  the clock alone, so the command that ends the halt is stamped ahead
-  however long it lasted. Their reducers still take out what E passes.
+  their clocks alone, also where the leader's own does not count, so the
+  command that ends the halt is stamped ahead however long it lasted. Their
+  reducers still take out what E passes.
 - P only grows, across leaders too: a new leader whose E is behind
   stamps at the highest floor it knows.
 - A leader whose clock is ahead by more than the lead allows gets the

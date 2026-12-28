@@ -3299,6 +3299,54 @@ mod tests {
         assert_eq!(entries.len(), 1, "decided once E is known");
     }
 
+    // A fault on a command halts every engine, and the leader's own clock
+    // does not count. The Void is stamped at once by the clock of an engine
+    // whose does, ahead of it, however long they are halted.
+    #[test]
+    fn a_leader_whose_clock_does_not_count_voids_what_halted_every_engine() {
+        for after in [5 * MS, 60 * S] {
+            let mut c = contact();
+            c.set_built(true, false);
+            let slot = (NOW, 2, 0);
+            let fault = Some(crate::report::Fault {
+                stage: crate::decide::Stage::Process,
+                at: NOW,
+                commands: Some((slot, slot)),
+            });
+            c.set_fault(fault);
+            c.set_halted();
+            // The leader's clock is 1 s behind.
+            let (theirs, now) = (NOW + after, NOW + after - S);
+            let mut r = crate::report::Report {
+                from: 2,
+                seq: 1,
+                sent_at: theirs,
+                fault,
+                ..Default::default()
+            };
+            (r.own.processed, r.own.halted) = (Some(NOW), true);
+            (r.own.built, r.own.clock_verified) = (true, true);
+            c.fold(&r, now, now);
+            assert!(!c.clock_verified(now));
+            let mut batch = Batch::new(NOW, NOW);
+            let stamp = crate::entry::Stamp {
+                apply_at: NOW,
+                floor: NOW,
+                lead: 0,
+                late_by: 0,
+                term: 1,
+            };
+            batch.push(envelope(1, None, NOW, 0), stamp).unwrap();
+            let log = [(2, batch.finish())];
+            let (entries, _) = leader().faults(&Harness, &mut c, &log, |_, _| true, 1, now);
+            let bodies: Vec<_> = entries.iter().map(|e| &e.body).collect();
+            assert!(
+                matches!(bodies[..], [Body::FaultVerdict { void: Some((_, a_v)), .. }] if *a_v > theirs),
+                "{bodies:?}"
+            );
+        }
+    }
+
     // At 48000/1024 a tick is no whole number of ns, and the index math
     // rounds each instant to the nearest one: a stamp the lead past an
     // estimate on the grid can lie 1 ns short of the estimate plus the

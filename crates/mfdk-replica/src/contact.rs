@@ -1393,42 +1393,41 @@ impl Contact {
     /// stand still, E runs one lead cap past them, no further, for a
     /// timeline holds what E passed.
     ///
-    /// While every counted engine is halted by a fault, E is `t - M` with
-    /// no cap, also where none processed a tick since it started: their
-    /// reducers go on and take out what E passes, and a command stamped in
-    /// their past would never end the halt.
+    /// While every counted engine is halted by a fault, `t - M` on the clock
+    /// of each stands for its processed end, also where it processed no tick
+    /// since it started: their reducers go on and take out what E passes,
+    /// and a command stamped in their past would never end the halt. So a
+    /// leader whose own clock does not count stamps by its peers'.
     ///
     /// [`largest_from`]: Contact::largest_from
     pub fn estimate(&self, now: u64) -> Option<u64> {
         let halted = self.all_halted(now);
-        // The end of an engine that processed no tick counts for nothing.
-        let end = |own: &Own| own.processed.or(halted.then_some(0));
+        let m = self.timing(now).m;
+        // An engine's end, and where it is halted, its clock `t` less M.
+        let end = |own: &Own, t: u64| own.processed.max(halted.then(|| t.saturating_sub(m)));
         let peers = self
             .peers
             .iter()
             .filter(|p| !self.clock_out.contains(&p.id))
             .filter(|p| !self.silent(p.id, now))
-            .filter_map(|p| Some((p.id, p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
-            .filter(|(_, own, _)| own.role == Role::Engine && own.clock_verified)
-            .filter_map(|(id, own, age)| Some((id, end(&own)?.saturating_add(age), own.built)));
+            .filter_map(|p| Some((p.id, p.last.as_ref()?, now.saturating_sub(p.rx_at))))
+            .filter(|(_, r, _)| r.own.role == Role::Engine && r.own.clock_verified)
+            .filter_map(|(id, r, age)| {
+                let end = end(&r.own, r.sent_at)?;
+                Some((id, end.saturating_add(age), r.own.built))
+            });
         let alone = peers.clone().all(|(.., built)| self.own.built && !built);
         let counted = !self.clock_out.contains(&self.me) && self.clock_verified(now);
-        let own = end(&self.own).filter(|_| counted || alone);
+        let own = end(&self.own, now).filter(|_| counted || alone);
         let e = peers.clone().map(|(_, end, _)| end).max().max(own)?;
         if !counted && !alone {
-            // No clock to follow, and the ends of a halted set lie behind.
-            return (!halted).then_some(e);
+            return Some(e);
         }
         let offsets = peers.filter_map(|(id, ..)| self.clock_offset(id));
         let ahead = offsets.map(|(o, _)| o).max().unwrap_or(0).max(0) as u64;
         let now = now + ahead.min(2 * self.timing(now).g);
         let t = self.timing(now);
-        let most = if halted {
-            u64::MAX
-        } else {
-            e.saturating_add(t.cap)
-        };
-        Some(e.max(now.saturating_sub(t.m).min(most)))
+        Some(e.max(now.saturating_sub(t.m).min(e.saturating_add(t.cap))))
     }
 
     /// Whether every counted engine, this voter included, processed past
