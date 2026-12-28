@@ -310,9 +310,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   engine is back, the set survives one fault less. Of two engines the one left
   is compared with nothing.
 - **An engine that leaves and joins again.** A late command, a command taken
-  back or a bad read can leave one engine with another state; it exits 75 and
-  takes the set's. If it repeats, `MfdkReplicaRejoining` fires: look for a slow
-  or overloaded node.
+  back or a bad read can leave one engine with another state, and a fault can
+  [halt one alone](faults.md#an-engine-that-faults-alone); it exits 75 and
+  takes the set's state. If it repeats, `MfdkReplicaRejoining` fires. Where
+  `replica.diverged` in its log has a `fault_stage`, the function's own code
+  faults there; else look for a slow or overloaded node.
 - **A cut link between two engines with a witness.** Where state is kept, one of
   them writes and the other waits until the link is back.
 - **A voter stopped again right after its container restarted.** If it restarted

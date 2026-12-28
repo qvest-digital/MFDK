@@ -202,7 +202,7 @@ no call, or of a call a replay thread entered, halts nothing. `Record::clear` em
 | Condition | What happens |
 |---|---|
 | Processing halted | The replica withholds ticks but continues reducing commands. |
-| One engine halted while the others go on | It [leaves for a resync](#an-engine-that-faults-alone), with no command needed, unless it faulted again before it committed a tick: then it waits for a command. |
+| One engine halted while the others go on | It [leaves for a resync](#an-engine-that-faults-alone), with no command needed, unless a panic halts it before it committed a tick since its start: then it waits for a command. |
 | A later tick applies a command | Processing retries from that tick. A corrective command can let it resume. Past a fault in `reduce` the ticks lack its command, and [commit only on evidence](#retrying-past-an-undecided-fault) until the verdict. |
 | Startup finds an unsupported [fault record](#the-fault-record) format | The process exits 78. |
 
