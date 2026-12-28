@@ -168,6 +168,10 @@ pub struct Commands {
     kept: Vec<Kept>,
     /// The fault that awaits the leader's verdict.
     fault: Option<Halt>,
+    /// The commands this replica's faults fell on that stand, until
+    /// another replica's state replaces this one
+    /// ([`Commands::faulted_again`]).
+    stood: BTreeSet<Slot>,
     /// The pending entries decided to stand: none is held back again, also
     /// while the contact core has yet to hear of the decision.
     stands: BTreeSet<u64>,
@@ -676,6 +680,7 @@ impl Commands {
             kept: Vec::new(),
             fault: None,
             held: BTreeSet::new(),
+            stood: BTreeSet::new(),
             stands: BTreeSet::new(),
             taken_over: BTreeSet::new(),
             halt: None,
@@ -721,6 +726,7 @@ impl Commands {
         (self.keep, self.keeping) = (old.keep, old.keeping);
         (self.processed, self.reversals) = (old.processed, old.reversals);
         self.retaken = old.processed;
+        self.stood = old.stood;
         self.reload_records();
     }
 
@@ -1521,6 +1527,7 @@ impl Commands {
         if let Some((i, f)) = own {
             f.awaited.remove(i);
             let Some((_, apply_ns)) = void else {
+                self.stood.insert(slot);
                 self.diverge(true);
                 return;
             };
@@ -1545,6 +1552,21 @@ impl Commands {
             }
             (None, None) => {}
         }
+    }
+
+    /// Takes the verdict of a fault that fell again on a command that
+    /// stands: computed again from the store, this replica faulted on it a
+    /// second time, and the leader decides no command twice. It diverged,
+    /// as at the first verdict. The caller asks beside a donor alone:
+    /// without one, no other state is there to take.
+    pub fn faulted_again(&mut self) {
+        let Some(f) = &mut self.fault else {
+            return;
+        };
+        let awaited = f.awaited.len();
+        f.awaited.retain(|s| !self.stood.contains(s));
+        let again = f.awaited.len() < awaited;
+        self.diverge(again);
     }
 
     /// Ends the fault every command of which was voided: a `reduce` fault's
@@ -2026,6 +2048,7 @@ impl State for Commands {
             voids: Vec::new(),
         });
         self.held = held;
+        self.stood.clear();
         self.stands.clear();
         self.taken_over = self.observed.held_back.keys().copied().collect();
         self.halt = None;
@@ -3207,6 +3230,57 @@ pub(crate) mod tests {
             page.contains("mfdk_command_late_seconds_count 2\n"),
             "{page}"
         );
+    }
+
+    // `reduce` faults on command 1, command 2 lets processing retry, and
+    // command 1 stands. Computed again from the log, which holds that
+    // verdict already, this state faults on command 1 again: it diverges
+    // once more, and the state of another replica ends that.
+    #[test]
+    fn a_second_fault_on_a_command_that_stands_diverges_again() {
+        let mut c = enabled();
+        let snapshot = c.encode();
+        let two = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+        ]));
+        let slot = (S, 2, 0);
+        let faults = |c: &mut Commands| {
+            let fault = Reduced {
+                fault: Some(0),
+                ..Reduced::default()
+            };
+            c.advance(S, |_| false, |_| fault);
+            c.advance(2 * S, |_| false, ids);
+            assert_eq!(c.fault().unwrap().commands, Some((slot, slot)));
+        };
+        c.apply(at(2), Some(&two)).unwrap();
+        faults(&mut c);
+        c.faulted_again();
+        assert!(!c.diverged(), "no verdict yet");
+        fault_verdict(&mut c, 3, slot, None);
+        c.processed(2 * S);
+        assert_eq!((c.diverged(), c.fault()), (true, None));
+
+        let mut copy = c.emptied();
+        copy.decode(&snapshot).unwrap();
+        copy.apply(at(2), Some(&two)).unwrap();
+        fault_verdict(&mut copy, 3, slot, None);
+        c.retake(copy);
+        c.faulted_again();
+        assert!(!c.diverged(), "computed again, no fault yet");
+        faults(&mut c);
+        assert!(!c.diverged());
+        c.faulted_again();
+        assert!(c.diverged());
+
+        let mut donor = enabled();
+        donor.apply(at(2), Some(&two)).unwrap();
+        donor.advance(2 * S, |_| false, ids);
+        c.install(&donor.encode(), Some(at(3))).unwrap();
+        c.faulted_again();
+        assert_eq!((c.diverged(), c.fault()), (false, None));
+        assert!(c.stood.is_empty());
     }
 
     // What the leader found of a unit counts once, for its output, and not

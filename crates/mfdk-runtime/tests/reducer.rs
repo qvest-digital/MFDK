@@ -1468,7 +1468,10 @@ fn back_on_air(replicas: &[Replica], out: Option<usize>, params: u64) {
                 assert_eq!(hashes[e], params, "engine {e} commits tick {k}");
                 assert_ne!(Some(e), out, "tick {k}");
             }
-            let back = |(e, c): (usize, &bool)| *c || Some(e) == out;
+            let back = |(e, c): (usize, &bool)| match Some(e) == out {
+                true => replicas[e].commands.timeline().lock().unwrap().diverged(),
+                false => *c,
+            };
             if committed.iter().enumerate().all(back) {
                 break;
             }
@@ -1574,6 +1577,40 @@ fn an_engine_a_command_faulted_on_alone_does_not_recompute() {
     );
     contradicted(&replicas[out]);
     back_on_air(&replicas, Some(out), 9);
+    stop_all(replicas);
+}
+
+// As above, but a later command let the engine retry before the verdict, so
+// its fault was over and it computed its timeline again while no engine
+// committed. The command faults there again, and its verdict is in the log
+// already. Beside the others, which commit, the engine diverges again, so it
+// asks for the state of one.
+#[test]
+fn an_engine_that_faults_again_on_a_command_that_stands_diverges_again() {
+    let (_set, replicas, leads, _) = set();
+    let out = &replicas[(leads + 1) % 3];
+    let slot = applied(&replicas);
+    let timeline = out.commands.timeline();
+    timeline.lock().unwrap().halt(Stage::Derive, slot.0, None);
+    let stands = Body::FaultVerdict { slot, void: None };
+    write(
+        &current_thread(),
+        leader(&replicas),
+        &entry(tai_now(), stands),
+    );
+    contradicted(out);
+    timeline.lock().unwrap().processed(slot.0);
+    assert!(mfdk_replica::join::recompute(&out.store, timeline).unwrap());
+    let mut c = timeline.lock().unwrap();
+    let faults = Reduced {
+        fault: Some(1),
+        ..Reduced::default()
+    };
+    c.advance(slot.0, |_| false, |_| faults);
+    assert_eq!(c.fault().unwrap().commands, Some((slot, slot)));
+    assert!(!c.diverged());
+    drop(c);
+    back_on_air(&replicas, Some((leads + 1) % 3), 9);
     stop_all(replicas);
 }
 

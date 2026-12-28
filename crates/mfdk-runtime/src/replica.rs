@@ -1418,16 +1418,22 @@ impl Replica {
     /// contradicted it ([`mfdk_replica::join::recompute`]) and no donor
     /// commits: beside one the replica leaves for a resync. Nor while the
     /// timeline halts on a fault: a command that faulted here alone and
-    /// stands would fault again, its verdict given, and leave the replica
-    /// halted but not diverged, so it would never ask for a resync. The
+    /// stands would fault again. Once a later command let processing retry
+    /// that fault is over, and the replica computes again all the same.
+    /// Where the command then faults again, the replica diverges again as
+    /// soon as a donor commits ([`Commands::faulted_again`]). The
     /// contact core then rebuilds in place on what the log decided. A
     /// store that led to no sound timeline, by the last entry of its
     /// snapshot in `tried`, is tried again only with another snapshot.
     /// Only the reducer's thread calls it, between two steps.
     pub(crate) fn recompute(&self, tried: &mut Option<Option<u64>>) -> Result<(), Exit> {
         let snapshot = self.store.snapshot_index();
+        let donor = self.exchange.with(|c, now| c.committing_donor(now));
         let (diverged, faulted) = {
-            let commands = self.commands.get();
+            let mut commands = self.commands.get();
+            if donor {
+                commands.faulted_again();
+            }
             (commands.diverged(), commands.fault().is_some())
         };
         if !diverged || faulted || *tried == Some(snapshot) {

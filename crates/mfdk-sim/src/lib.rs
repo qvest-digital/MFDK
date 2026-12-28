@@ -1615,6 +1615,9 @@ impl Sim<'_> {
     fn recompute(&mut self, v: usize) {
         let voter = &mut self.voters[v];
         let now = voter.local(self.t);
+        if voter.contact.committing_donor(now) {
+            voter.commands.faulted_again();
+        }
         if self.case.no_recompute
             || !voter.commands.diverged()
             || voter.commands.fault().is_some()

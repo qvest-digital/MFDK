@@ -257,7 +257,8 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **No majority.** Without a majority of voters that hear each other nothing is
   written. It resumes once they do.
 - **Every engine diverged and none can recover.** This takes a fault that
-  halted all of them, or snapshots that all hold a command dropped later
+  halted all of them, or snapshots that all hold a command dropped later, or one
+  engine halted on a command that stands while all others hold such snapshots
   ([how](replication.md#an-engine-that-diverged)); `MfdkReplicaDiverged` fires.
   Delete every pod of the set: it starts on its default state, without the
   commands.
