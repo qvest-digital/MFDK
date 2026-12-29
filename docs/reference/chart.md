@@ -537,7 +537,7 @@ already run, that upgrade takes the new engines away again.
    names the wire version or the snapshot format, or the new engine exits 78
    for the config hash, a command or the stored state, or it finds no memory to
    copy, where the function keeps state and the compatibility key is new. If
-   pods were replaced, go back with `helm rollback NAME REVISION`, which warns
+   pods were replaced, go back with `helm rollback NAME REVISION`, which can warn
    `resource exists on cluster but not in original release` for the peer CA's
    Secret, as expected, and keeps
    the commands, with a new witness that does not start within the 11 minutes. Install the

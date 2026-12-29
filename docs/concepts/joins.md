@@ -515,10 +515,13 @@ or a function with L2 outputs alone lets it commit unnoticed. The replica
 decides each tick in shadow as it comes due, before the peers that
 commit it have reported it, so the contact thread compares the unit
 again as each of their reports arrives (`Contact::await_unit`); it
-commits from the next tick it decides. It keeps the oldest units it
-awaits, as many as a report carries, until a report reaches them or
-none can any more: a committer's report carries its newest units, and
-those can lag the replica's own by more than that many. A report that
+commits from the next tick it decides. With an audio output that tick can
+lie in the middle of a page, and the
+[merged output](limits.md#the-output-stops-or-pauses) can then lack the
+rest of the page. It keeps the oldest units it awaits, as many as a
+report carries, until a report reaches them or none can any more: a
+committer's report carries its newest units, and those can lag the
+replica's own by more than that many. A report that
 arrives late can carry several such units at once: one whose hash
 differs from the committed one diverges the replica, even beside an
 older one that is equal.

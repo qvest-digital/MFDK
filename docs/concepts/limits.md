@@ -186,7 +186,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   write until a unit is compared.
 - **State kept, and a read missed at the wrong moment.** The engine on air
   misses a read just as another returns on a unit from before it. The other
-  writes beside it until a report tells it of that tick.
+  writes beside it until a report tells it of that tick, a few ms in simulation
+  with hashed outputs.
 - **State kept, and only L2 outputs.** Nothing compares the memories of the
   engines. One whose memory went another way can go on air with it, for example
   after a read missed or a [memory
@@ -322,6 +323,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   while every engine still runs. A time daemon that lengthens its poll interval,
   some up to half an hour, can let two nodes drift several ms apart: set a
   fixed short interval.
+- **Merged audio as another engine takes over.** The merge takes a page of
+  1024 samples from one engine that wrote it from its first sample on. Where
+  an engine takes over in the middle of a page and the other one stops at
+  once, the merged output can lack the rest of that page, up to about 21 ms at
+  48 kHz, although an engine wrote every tick.
 - **A tick no engine wrote.** A reader of an output merged in order can also
   miss the next grain.
 

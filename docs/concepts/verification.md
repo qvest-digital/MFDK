@@ -280,25 +280,25 @@ then yields no verdict.
 Each tick a withdrawn replica decides that completes a unit started
 after its last withheld tick ended, it compares its hash of that unit
 with those of the peers that committed the tick. Equal to every one on a
-whole unit, it commits the tick and resumes from the next unit's
-boundary. Different from one, it diverges only when the peers it
-compared with agree with each other and are a strict majority of the
-configured engines, or, in a set of two engines, when the one is the
-baseline in force at that unit and a committed verdict agreed with it.
-In shadow, an engine of a function that carries state diverges from one
-peer alone too, if that one is not withdrawn: what is on air is the set's.
-Short of that it stays withdrawn, and no equal unit resumes it in the
-same comparison: a single peer that is itself wrong, while the others
-are withdrawn, diverges nobody. An engine without a state that differs
-from one not withdrawn then counts as if a verdict had [named
-it](#verdicts), since no verdict names a withdrawn engine. One such
-engine is enough, also where several withdrawn ones agree against it.
-A sampled video hash never decides. The verifier hashes a unit only
-after its tick is committed, so the replica keeps the unit with the
-peers it saw committing the tick, and compares it each time it records
-a hash or folds a report, against the records of those peers and of
-any seen committing it since, until it decides. A peer's status of the
-tick may have left its reports by then. A unit the replica recorded
+whole unit, it resumes: it commits from the next tick it decides, also
+in the middle of an audio page. Different from one, it diverges only
+when the peers it compared with agree with each other and are a strict
+majority of the configured engines, or, in a set of two engines, when
+the one is the baseline in force at that unit and a committed verdict
+agreed with it. In shadow, an engine of a function that carries state
+diverges from one peer alone too, if that one is not withdrawn: what is
+on air is the set's. Short of that it stays withdrawn, and no equal unit
+resumes it in the same comparison: a single peer that is itself wrong,
+while the others are withdrawn, diverges nobody. An engine without a
+state that differs from one not withdrawn then counts as if a verdict
+had [named it](#verdicts), since no verdict names a withdrawn engine.
+One such engine is enough, also where several withdrawn ones agree
+against it. A sampled video hash never decides. The verifier hashes a
+unit only after its tick is committed, so the replica keeps the unit
+with the peers it saw committing the tick, and compares it each time it
+records a hash or folds a report, against the records of those peers and
+of any seen committing it since, until it decides. A peer's status of
+the tick may have left its reports by then. A unit the replica recorded
 sampled is dropped. A withdrawn replica commits a tick only through on
 evidence, which is what it then hashes.
 
