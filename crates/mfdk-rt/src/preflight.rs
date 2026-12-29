@@ -1,9 +1,14 @@
 //! The CPU baseline check that runs before any code built for the
 //! baseline: `mfdk-preflight <program> [args...]` reads the CPU's
-//! features as the kernel shows them in `/proc/cpuinfo`, and execs the
+//! features as the kernel shows them in `/proc/cpuinfo`, and starts the
 //! program when every feature of the BOM's baseline for this arch is
 //! there. A missing one exits 78 with `cpu_baseline` and the features'
 //! names, never an illegal instruction mid-tick.
+//!
+//! It stays the program's parent and ends as the program ends, but starts
+//! an engine that left to rejoin its set again itself, up to [`REJOINS`]
+//! times in [`WINDOW`]: the kubelet would hold the engine back for up to
+//! five minutes, and the set runs short of it for as long.
 //!
 //! The preflight itself is built for its arch's generic baseline. The set
 //! follows the architecture's definition of the baseline: the x86-64
@@ -20,6 +25,7 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::time::{Duration, Instant};
 
 /// The BOM's baseline the set below is for.
 #[cfg(target_arch = "x86_64")]
@@ -84,6 +90,29 @@ pub const REQUIRED: &[(&str, Option<&str>)] = &[
 /// The exit code for a CPU below the baseline, and a missing program.
 pub const EXIT_CONFIG: i32 = 78;
 
+/// The exit code of an engine that left to rejoin its set, which others
+/// share: its termination message then starts with [`REJOIN`].
+pub const EXIT_REJOIN: i32 = 75;
+/// How the termination message of an engine that left to rejoin starts.
+pub const REJOIN: &str = "rejoin: ";
+
+/// The most times `mfdk-preflight` starts an engine again within
+/// [`WINDOW`]; the next rejoin ends the container.
+pub const REJOINS: usize = 10;
+/// The kubelet forgets a container's back-off once it ran this long.
+pub const WINDOW: Duration = Duration::from_secs(600);
+
+/// Whether an engine that left to rejoin at `now` is started again, after
+/// the `starts` before it; notes the start if so.
+pub fn start_again(starts: &mut Vec<Instant>, now: Instant) -> bool {
+    starts.retain(|s| now.duration_since(*s) < WINDOW);
+    let may = starts.len() < REJOINS;
+    if may {
+        starts.push(now);
+    }
+    may
+}
+
 /// The compiler names of the required features `cpuinfo` lacks. Every CPU
 /// of a host shows the same features, so the first one's line is read.
 pub fn missing(cpuinfo: &str) -> Vec<&'static str> {
@@ -114,7 +143,7 @@ pub fn read() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 /// What `mfdk-preflight` does, given its arguments after its own name and
-/// the CPU's `/proc/cpuinfo`: exec the program with its arguments, or exit
+/// the CPU's `/proc/cpuinfo`: run the program with its arguments, or exit
 /// [`EXIT_CONFIG`] with the message.
 pub fn decide(
     mut args: impl Iterator<Item = OsString>,
@@ -173,6 +202,27 @@ mod tests {
         let all: Vec<String> = read().map(|(_, k)| format!("{k}x")).collect();
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
         assert_eq!(missing(&line(&all)).len(), read().count());
+    }
+
+    // A loop of rejoins uses the bound up, and rejoins farther apart than
+    // the window spread over it never do.
+    #[test]
+    fn rejoins_are_bounded_within_the_window() {
+        let t0 = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut starts = Vec::new();
+        for k in 0..REJOINS as u32 {
+            assert!(start_again(&mut starts, t0 + k * second));
+        }
+        let last = t0 + WINDOW - second;
+        assert!(!start_again(&mut starts, last));
+        // The first start has left the window, the second has not.
+        assert!(start_again(&mut starts, t0 + WINDOW));
+        assert!(!start_again(&mut starts, t0 + WINDOW));
+
+        let mut starts = Vec::new();
+        let apart = WINDOW / REJOINS as u32;
+        assert!((0..100).all(|k| start_again(&mut starts, t0 + k * apart)));
     }
 
     // The set is the one for the BOM's baseline: a baseline change in the

@@ -380,7 +380,10 @@ witness. A fresh proposer forms in place: it takes the epoch and
 initialises its log with every slot. Every other act stops the voter
 on its emptied store with exit 75, apart from a full store's 70. It
 logs `replica.rejoin` with the rule and writes `rejoin: <cause>` as the
-termination message, and the next start joins fresh:
+termination message, and the next start joins fresh. The
+[preflight](rt-setup.md#preflight) makes an engine's next start at once, up
+to 10 times in 10 minutes; past that, and for the witness, the kubelet
+restarts the container:
 
 ```
 rule 6, newer epoch          -> leave: empty the log, keep the record -> exit 75
@@ -396,7 +399,7 @@ rule 4 or `diverged` for a resync. Slot 0 at first start keeps its store
 and counts `group` for a group epoch, `vote` for a ballot or `marker`
 for a lost race to create the marker. The record outlives the exit, so
 `mfdk_replica_rejoins_total{cause}`, which each start exports from it,
-rises across the container's restarts, and `MfdkReplicaRejoining` fires
+rises across the engine's starts, and `MfdkReplicaRejoining` fires
 on a pod that rejoins more than twice in 30 min.
 
 ### An engine that diverged

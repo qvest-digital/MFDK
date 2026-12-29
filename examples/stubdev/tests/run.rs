@@ -3,7 +3,8 @@
 //! with exit 75 or 78 before any tick.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -49,6 +50,8 @@ impl Instance {
             .env("MFDK_CONFIG", self.0.join("config"))
             .env("MFDK_MXL_DOMAIN", self.0.join("mxl"))
             .env("MFDK_STORE", self.0.join("store"))
+            // The tests run side by side.
+            .env("MFDK_OPS_LISTEN", "127.0.0.1:0")
             .env("STUBDEV", stubdev);
         c
     }
@@ -67,6 +70,7 @@ impl Drop for Instance {
 // A device that may still appear exits 75 and one the node cannot have
 // exits 78, each after configure and provision and before any tick.
 #[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_absent_device_exits_75_or_78() {
     let b = Instance::new("absent");
     for (stubdev, code, why) in [
@@ -103,6 +107,7 @@ fn an_absent_device_exits_75_or_78() {
 // The device provisions, then the link it needs is missing: the start
 // ends with exit 78 and stops the device, so a restart finds it free.
 #[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_missing_link_stops_the_provisioned_device() {
     let b = Instance::new("link");
     let out = b
@@ -128,6 +133,39 @@ fn a_missing_link_stops_the_provisioned_device() {
         ["stubdev: configure", "stubdev: provision", "stubdev: stop"],
         "{stderr}"
     );
+}
+
+// While a device takes its time to provision, the process is alive but
+// neither started nor ready, and gives no metrics yet: an engine that
+// rejoins in its container has no startup probe to wait for it.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn it_is_alive_while_a_device_provisions() {
+    let b = Instance::new("slow");
+    let mut child = b.command("slow").stdout(Stdio::piped()).spawn().unwrap();
+    // Ends with the process, at the hook's deadline, without a listener.
+    let addr = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .find_map(|l| {
+            let l = l.unwrap();
+            let (_, addr) = l.split_once("ops listener on ")?;
+            Some(addr.split('"').next().unwrap().to_owned())
+        });
+    let status = |path: &str| {
+        let mut s = TcpStream::connect(addr.as_ref()?).ok()?;
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+        )
+        .ok()?;
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).ok()?;
+        answer.split(' ').nth(1)?.parse::<u16>().ok()
+    };
+    let got = ["/livez", "/startupz", "/readyz", "/metrics"].map(status);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(got, [Some(200), Some(503), Some(503), Some(503)]);
 }
 
 // With the device present, the hooks run in order around the ticks: the

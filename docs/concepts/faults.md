@@ -599,8 +599,9 @@ halted, unready, until a later command applies, and can then leave once
 more to resync. The time it may sit
 in the set is not bounded. Two faults do repeat: one that comes back after
 some committed ticks, and a crash.
-Each round ends in an exit, and only the kubelet's restart back-off slows
-them. A halted engine keeps its vote, while one that repeats a round is
-away for each back-off, up to five minutes: in a set of three voters the
+Each round ends in an exit. The kubelet's restart back-off slows a crash
+from the first, and a rejoin once an engine made 10 in 10 minutes. A halted
+engine keeps its vote, while one that repeats a round is away for each join
+and each back-off, up to five minutes: in a set of three voters the
 loss of one more then stops the output, and a roll waits, since its gate
 wants every voter in contact.

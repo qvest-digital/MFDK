@@ -369,6 +369,18 @@ A set withholds a tick rather than write it differently. These cases remain.
   takes the set's state. If it repeats, `MfdkReplicaRejoining` fires. Where
   `replica.diverged` in its log has a `fault_stage`, the function's own code
   faults there; else look for a slow or overloaded node.
+- **An input that comes late on one node.** An engine that keeps state and
+  missed a read its peers made leaves and joins again, which takes a start of
+  the process and the join. After more than 10 times in 10 minutes the
+  kubelet's restart back-off, up to 5 minutes, comes on top. Keep the node's
+  load down, or install anew with a larger `timing.raiseMs`, up to which the
+  set can wait longer for its inputs.
+- **An engine that hangs in its start after a rejoin.** The startup probe does
+  not run again where an engine rejoins in its container, and `/livez` answers
+  200 until the engine's supervisor runs. A hook of an extension ends the start
+  at its [deadline](extensions.md#hooks); another call that never returns does
+  not. The engine then serves no metrics and `MfdkDown` fires. Delete its pod
+  while [every other voter is ready](runtime.md#an-unready-pod).
 - **A cut link between two engines with a witness.** Where state is kept, one of
   them writes and the other waits until the link is back.
 - **A voter stopped again right after its container restarted.** If it restarted

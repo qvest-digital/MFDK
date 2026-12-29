@@ -9,7 +9,7 @@ blocking calls off the RT paths and keep content equal across nodes.
 
 ```mermaid
 flowchart LR
-  PF["mfdk-preflight: CPU baseline"] -- exec --> P["setup::process on the main thread"]
+  PF["mfdk-preflight: CPU baseline"] -- starts --> P["setup::process on the main thread"]
   P --> B["Lane::build, Lane::prefault"]
   B --> L["setup::lock"]
   L --> O["Lane::open_inputs"]
@@ -22,7 +22,7 @@ flowchart LR
 ## Preflight
 
 `mfdk-preflight <program> [args...]` is built for its arch's generic
-baseline. It reads the CPU's features from `/proc/cpuinfo` and execs the
+baseline. It reads the CPU's features from `/proc/cpuinfo` and starts the
 program when every feature of the BOM's baseline for the arch is there:
 `x86-64-v3` on amd64, `armv8.5-a` on arm64. A missing feature exits 78
 and names the features:
@@ -36,6 +36,28 @@ definition of the baseline, the x86-64 psABI level or the features Arm
 makes mandatory up to the version, so it holds whatever a compiler emits
 for it; the check reads those user space can detect. A missing program, and a `/proc/cpuinfo` that cannot be
 read, also exit 78.
+
+The preflight stays the program's parent. It is process 1 of the container,
+asleep but for signals, and sets no priority, CPU or memory lock, so the
+program starts with what the container grants.
+
+```mermaid
+flowchart TD
+  S["start the program"] --> W["wait"]
+  W -- "SIGTERM, SIGINT, SIGHUP" --> F["send it to the program"] --> W
+  W -- "the program ended" --> Q{"exit 75, the message starts with rejoin:,<br/>no signal was sent on, no process left behind,<br/>under 10 starts again in 10 min?"}
+  Q -- yes --> C["clear the termination message"] --> S
+  Q -- no --> E["exit as the program did,<br/>128 + the signal's number for a signal"]
+```
+
+So an engine that left to [rejoin its set](replication.md#restart-empty) is
+back after the join alone, without the kubelet's restart back-off of up to
+5 minutes. Its container does not restart: the preflight writes `starts the
+engine again to rejoin, N of at most 10 in 10 min` to stderr, and
+[`MfdkReplicaRejoining`](../reference/observability.md#dashboards-and-alerts) counts the
+rejoin. The eleventh within 10 minutes ends the container, and the kubelet
+backs off as for any other exit. Without a termination log, as outside
+Kubernetes, every end is passed on.
 
 ## Steps
 

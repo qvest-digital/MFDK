@@ -67,13 +67,8 @@ fn engines_that_join_by_replay_commit_the_same_count() {
     run.end();
 }
 
-// A fault in a joiner's replay that the set does not share fails that
-// attempt alone and is logged with its stage. A later attempt succeeds, and
-// the joiner commits the grains the set commits.
-#[test]
-#[ignore = "needs the domain runtime at /opt/mxl"]
-fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
-    let mut set = Set::new("replay-fault", 3, false);
+/// Has every engine of `set` run the fixture.
+fn run_fixture(set: &mut Set) {
     let fixture = env!("CARGO_BIN_EXE_count-replay-fault");
     let lock = set.dir.join("lock.json");
     // The fixture's own descriptor and lock, as blessing writes them.
@@ -89,6 +84,16 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
         b.set("MFDK_LOCK", lock.to_str().unwrap());
         b.set("MFDK_DESCRIPTOR_DIGEST", digest.trim());
     }
+}
+
+// A fault in a joiner's replay that the set does not share fails that
+// attempt alone and is logged with its stage. A later attempt succeeds, and
+// the joiner commits the grains the set commits.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
+    let mut set = Set::new("replay-fault", 3, false);
+    run_fixture(&mut set);
     let mut run = Restarting::new(&set).resyncs();
     run.join_and_commit_alike(&[], 0);
     run.tend();
@@ -129,6 +134,72 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
     // the others do.
     assert!(count(&run.said[0]) < starts(0), "{}", run.said[0]);
     run.end();
+}
+
+// An engine with memory that missed a read lacks it for good, so it leaves
+// to take the set's state. Under the image's entrypoint it is back at
+// once, three times in a row, without an end of its container, which the
+// kubelet would answer with a longer wait each time. The restart record
+// counts each rejoin, and no two engines commit another content for a tick.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_that_misses_reads_is_back_without_a_container_restart() {
+    let mut set = Set::new("miss", 3, false);
+    run_fixture(&mut set);
+    let preflight = preflight();
+    let miss = set.dir.join("miss");
+    for (k, b) in set.engines.iter_mut().enumerate() {
+        let log = b.dir.join("termination-log");
+        fs::write(&log, "").unwrap();
+        b.set("MFDK_TERMINATION_LOG", log.to_str().unwrap());
+        b.args = vec![std::mem::replace(&mut b.bin, preflight.clone())];
+        if k == 2 {
+            b.set("MISS", miss.to_str().unwrap());
+        }
+    }
+    let mut run = Restarting::new(&set).resyncs();
+    run.join_and_commit_alike(&[], 0);
+    const LEFT: &str = "mfdk: exit 75: rejoin: diverged: ";
+    for n in 1..=3 {
+        let from = Instant::now();
+        fs::write(&miss, "").unwrap();
+        while run.said[2].matches(LEFT).count() < n {
+            assert!(
+                from.elapsed() < Duration::from_secs(60),
+                "engine 2 did not leave: {}",
+                run.said[2]
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            run.tend();
+        }
+        let left = Instant::now();
+        run.join_and_commit_alike(&[2], 0);
+        eprintln!("back {:?} after exit {n}", left.elapsed());
+        // The bound is far below the kubelet's third wait, 20 s.
+        assert!(left.elapsed() < Duration::from_secs(10), "exit {n}");
+        assert!(
+            run.exits.iter().all(|e| *e != (2, Some(75))),
+            "a container ended: {:?}",
+            run.exits
+        );
+    }
+    let mut ops = (run.said[2].lines()).filter_map(|l| l.strip_prefix("mfdk: ops listener on "));
+    let rejoins = "mfdk_replica_rejoins_total{cause=\"diverged\"}";
+    assert_eq!(process::series(ops.next_back().unwrap(), rejoins), 3.0);
+    run.end();
+}
+
+/// `mfdk-preflight`, which cargo builds for its own crate's tests alone,
+/// built beside this crate's binaries.
+fn preflight() -> String {
+    let target = std::path::Path::new(bin()).parent().unwrap();
+    let mut cargo = std::process::Command::new(env!("CARGO"));
+    cargo.args(["build", "-q", "--locked", "-p", "mfdk-rt"]);
+    cargo.args(["--bin", "mfdk-preflight", "--target-dir"]);
+    let status = cargo.arg(target.parent().unwrap()).status().unwrap();
+    assert!(status.success());
+    let bin = target.parent().unwrap().join("debug/mfdk-preflight");
+    bin.to_str().unwrap().into()
 }
 
 // Two of three engines lose their stores at once: killed, they start

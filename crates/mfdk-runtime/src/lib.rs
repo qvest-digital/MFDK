@@ -1001,9 +1001,6 @@ where
         (compute_us, block_max),
     )?;
     redundant_hold(&booking.descriptor, booking.replica.as_ref(), &clock)?;
-    // The extensions provision before any real-time set-up, so the memory
-    // lock holds what they allocate.
-    let mut extensions = ext::start(&start::extensions::<F>(), &ext::DEADLINES)?;
     let hard_rt = execution == "hard-rt";
     let capabilities = component["rt"]["mode"] == "capabilities";
     let memory_fs = memory_fs(env::var("MFDK_MEMORY_FS").ok().as_deref())?;
@@ -1026,6 +1023,10 @@ where
     let monitoring = monitor::needed(&booking.descriptor, var, LIBMXL_MONITORING_PATH)?;
     let key = key.iter().map(|b| format!("{b:02x}")).collect();
     let obs = start_obs(&booking, profile, key, tick_ns(rate, block))?;
+    // The extensions provision before any real-time set-up, so the memory
+    // lock holds what they allocate, and with the listener open, so that a
+    // slow one does not fail the liveness probe.
+    let mut extensions = ext::start(&start::extensions::<F>(), &ext::DEADLINES)?;
     let secrets_dir = read_secrets(obs)?;
     // Built before RT set-up, so that the memory lock holds what it
     // allocates.

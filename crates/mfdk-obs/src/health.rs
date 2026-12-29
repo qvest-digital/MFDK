@@ -4,7 +4,7 @@
 //! | path | 200 when |
 //! |---|---|
 //! | `/livez`, `/healthz` | each heartbeat advanced within its window |
-//! | `/startupz` | the process said it started |
+//! | `/startupz`, `/metrics` | the process said it started |
 //! | `/readyz` | the process said it is ready, and it does not drain |
 //! | `/status`, `/replicas`, `/delivering` | the process published the page |
 
@@ -163,8 +163,13 @@ impl Health {
             };
             match path {
                 "/livez" | "/healthz" => Some(flag(self.alive(), "a heartbeat stands still")),
-                "/startupz" => Some(flag(self.started.load(Ordering::Acquire), "starting")),
                 "/readyz" => Some(flag(self.ready(), "not ready")),
+                // A counter kept across starts reads 0 until then, which a
+                // scrape would take for a reset.
+                "/startupz" | "/metrics" if !self.started.load(Ordering::Acquire) => {
+                    Some(flag(false, "starting"))
+                }
+                "/startupz" => Some(flag(true, "")),
                 "/metrics" => {
                     self.age_at(self.now());
                     if let Some((tai, g)) = &self.clock {
@@ -223,6 +228,7 @@ mod tests {
         static NOW: AtomicU64 = AtomicU64::new(1_790_000_037_000_001_000);
         let r = Arc::new(Registry::new());
         let h = Arc::new(Health::exported(&r, || NOW.load(Ordering::Relaxed)));
+        h.start(0);
         let routes = h.routes(r);
         let scraped = || String::from_utf8(routes("/metrics").unwrap().body).unwrap();
         assert!(scraped().contains("\nmfdk_clock_tai_seconds 1790000037.000001\n"));
@@ -236,6 +242,7 @@ mod tests {
     fn the_status_page_ages_until_it_is_published_again() {
         let r = Arc::new(Registry::new());
         let h = Arc::new(Health::exported(&r, || 0));
+        h.start(0);
         let routes = h.clone().routes(r);
         let scraped = || {
             let text = String::from_utf8(routes("/metrics").unwrap().body).unwrap();
@@ -261,7 +268,9 @@ mod tests {
         let h = Arc::new(Health::default());
         let routes = h.clone().routes(Arc::new(Registry::new()));
         let status = |p: &str| routes(p).map(|r| r.status);
+        assert_eq!(status("/livez"), Some(200));
         assert_eq!(status("/startupz"), Some(503));
+        assert_eq!(status("/metrics"), Some(503));
         assert_eq!(status("/readyz"), Some(503));
         assert_eq!(status("/status"), None);
         h.start(0);

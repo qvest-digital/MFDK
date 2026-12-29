@@ -11,7 +11,8 @@ A function image is the runtime image with one function binary added. The
 runtime image is built `FROM scratch`: no shell and no package manager,
 only the loader, the shared libraries the binary needs and libmxl under
 `/opt/mxl`. Its entrypoint runs the binary through `mfdk-preflight`, which
-checks the CPU first. [Images](../reference/images.md) lists the content.
+checks the CPU first and starts an engine again that left to rejoin its set.
+[Images](../reference/images.md) lists the content.
 
 ```mermaid
 flowchart LR

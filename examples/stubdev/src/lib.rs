@@ -5,8 +5,8 @@
 //! tick `Suspect`.
 //!
 //! `STUBDEV` sets what `stubdev`'s `provision` finds: unset or `present`,
-//! `later` (exit 75) or `never` (exit 78). `STUBDEV_LINK` does the same
-//! for `link`.
+//! `later` (exit 75), `never` (exit 78) or `slow`, which outlasts the
+//! hook's deadline (exit 78). `STUBDEV_LINK` does the same for `link`.
 //!
 //! `mfdk.descriptor.json` beside this crate is what it declares.
 
@@ -87,6 +87,10 @@ fn found(var: &str, what: &str) -> Result<(), Absent> {
     match std::env::var(var).as_deref() {
         Ok("later") => Err(Absent::MayAppear(format!("the {what} is not up yet"))),
         Ok("never") => Err(Absent::Unmet(format!("no {what} on this node"))),
+        Ok("slow") => {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

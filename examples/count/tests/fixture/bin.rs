@@ -1,7 +1,9 @@
 //! The tick counter, whose first `process` on a join's replay thread
 //! panics: a fault the engines that run the tick live do not share. Its
 //! state takes five ticks to construct there, after the donor's copy is
-//! taken, so that a join has ticks to replay. With
+//! taken, so that a join has ticks to replay. Once `MISS` names a file
+//! that exists, it removes the file and leaves the tick out of its count,
+//! as a count of the reads its input gave lacks one that came late. With
 //! `--lock <path>` it writes its lock there and prints its descriptor
 //! digest, for the test that spawns it.
 
@@ -56,6 +58,10 @@ impl Component for Faulty {
             !replays() || FAULTED.swap(true, Ordering::Relaxed),
             "a fault"
         );
+        let missed = std::env::var_os("MISS").filter(|_| !replays());
+        if missed.is_some_and(|file| std::fs::remove_file(file).is_ok()) {
+            self.ticks -= 1;
+        }
         let mut count = Count { ticks: self.ticks };
         let outcome = count.process(t, p);
         self.ticks = count.ticks;

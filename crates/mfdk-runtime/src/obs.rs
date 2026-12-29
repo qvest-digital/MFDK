@@ -1624,6 +1624,7 @@ pub(crate) mod tests {
     #[test]
     fn a_slow_joiner_holds_its_start_series() {
         let o = obs("lockstep");
+        o.health.start(0);
         let held = |o: &Obs| {
             let page = (o.health.clone().routes(o.registry.clone()))("/metrics").unwrap();
             let metrics = String::from_utf8(page.body).unwrap();
@@ -2585,6 +2586,7 @@ pub(crate) mod tests {
                 tick_ns: 20_000_000,
             };
             let o = Obs::new(&b, Default::default());
+            o.health.start(0);
             o.setup(&setup::Report {
                 steps: vec![("fifo", setup::Step::Degraded("EPERM".into()))],
             });
