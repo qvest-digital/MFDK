@@ -397,7 +397,9 @@ The restart record counts each rejoin before exit 75. A store emptied
 for a rejoin counts `fresh` for rule 5, `leave` for rule 6, `form` for
 rule 4 or `diverged` for a resync. Slot 0 at first start keeps its store
 and counts `group` for a group epoch, `vote` for a ballot or `marker`
-for a lost race to create the marker. The record outlives the exit, so
+for a lost race to create the marker. An engine that stood still past its
+[catch-up budget](scheduler.md#a-ticks-instants) keeps its store too
+and counts `stalled`. The record outlives the exit, so
 `mfdk_replica_rejoins_total{cause}`, which each start exports from it,
 rises across the engine's starts, and `MfdkReplicaRejoining` fires
 on a pod that rejoins more than twice in 30 min.

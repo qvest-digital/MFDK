@@ -6,7 +6,7 @@
 //! | 1 | unexpected |
 //! | 70 | an invariant broken, such as a second writer of a flow in the process |
 //! | 73 | `foreign_writer`: another process writes the replica's own member flow |
-//! | 75 | to start again: the MXL domain or an extension's dependency was unreachable at start, or the replica rejoins its set |
+//! | 75 | to start again: the MXL domain or an extension's dependency was unreachable at start, or the replica rejoins its set, also after a stall past its catch-up budget |
 //! | 78 | configuration refused: the restart loop is the intended signal |
 //!
 //! The message goes out as the `exit` log event and to the container's

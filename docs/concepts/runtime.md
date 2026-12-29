@@ -104,10 +104,10 @@ The engine's; the witness has [its own](witness.md#the-binary).
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store, a singleton's [journal](reducer.md#a-singletons-journal) is damaged or could not be written |
+| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store, a singleton's [journal](reducer.md#a-singletons-journal) is damaged or could not be written |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
-| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
+| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)); also `rejoin` where a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), its store kept and the message naming the tick |
 | 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, a replica's store, its config hash or a peer's wire version while joining was refused, or a singleton's [journal](reducer.md#a-singletons-journal) is of another format or config hash |
 
 On a pull domain, `PullTick::run` catches a panic and returns
@@ -226,7 +226,7 @@ Check `startHold` in `/status` even if the engine is [ready](#readiness).
 | Condition | What happens |
 |---|---|
 | `inputs_pending` | The lane waits for inputs. Check the listed flows. |
-| `voters_pending` | The set's log gives no timing yet. `heard` lists the voters this engine hears, `needed` a majority. With too few, check the other pods, the peer Service's DNS names and the peer ports. |
+| `voters_pending` | The set's log gives no timing yet. `heard` lists the voters this engine hears, `needed` a majority. An engine back on an empty store is left out while another slot holds the set's log: it is no voter until a majority of the voters takes it in. With too few, bring back the voters not listed: check their pods, the peer Service's DNS names and the peer ports. |
 | `lane_building` | Start stays held through the first writes. Check `/delivering`. |
 | `opening` | The engine retries a [failed build](#build-errors) while its peers run. |
 | [Permanent core refusal](joins.md#in-the-runtime) | The joiner stays up with its state unbuilt. Retries stop. |

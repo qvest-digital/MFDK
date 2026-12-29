@@ -321,7 +321,7 @@ pub fn lines(child: &mut Child) -> Receiver<String> {
             said = said + &msg + "\n";
             let _ = tx.send(msg);
         }
-        if past_budget(Some(1), &said, false, false) {
+        if past_budget(Some(75), &said, false, false) {
             PAST_BUDGET.lock().unwrap().insert(pid);
             shown(&format!("engine {pod} ({pid}) exited past its budget"));
         }
@@ -395,7 +395,7 @@ fn absence(failed: &str) -> bool {
                 .trim_start_matches("Io(");
             gone.iter().any(|g| e.starts_with(g))
                 || e.ends_with("exited past its catch-up budget\"")
-                || e.starts_with("\"mfdk: exit 1: tick ")
+                || e.starts_with("\"mfdk: exit 75: rejoin: tick ")
                     && e.contains("beyond the catch-up budget")
         })
         || line.starts_with("no \"mfdk: ") && line.contains("sending half is closed")
@@ -966,12 +966,12 @@ pub fn past_budget(code: Option<i32>, said: &str, rejoins: bool, resyncs: bool) 
     // The API's thread can log the command it answers after the exit.
     let last = said.lines().rfind(|l| *l != "mfdk: command");
     let last = last.unwrap_or_default();
-    let budget =
-        last.starts_with("mfdk: exit 1: tick ") && last.contains("beyond the catch-up budget");
+    let budget = last.starts_with("mfdk: exit 75: rejoin: tick ")
+        && last.contains("beyond the catch-up budget");
     let rejoin = |cause: &str| {
         code == Some(75) && last.starts_with(&format!("mfdk: exit 75: rejoin: {cause}"))
     };
-    code == Some(1) && budget || rejoins && rejoin("rule ") || resyncs && rejoin("diverged: ")
+    code == Some(75) && budget || rejoins && rejoin("rule ") || resyncs && rejoin("diverged: ")
 }
 
 // A set that loses no majority restarts nothing: an exit for the restart
@@ -984,13 +984,13 @@ fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
     let resync = "mfdk: exit 75: rejoin: diverged: a donor commits\n";
     assert!(!past_budget(Some(75), resync, true, false));
     assert!(past_budget(Some(75), resync, false, true));
-    let budget = "mfdk: exit 1: tick 9 beyond the catch-up budget\n";
-    assert!(past_budget(Some(1), budget, false, false));
-    let answered = |then: &str| past_budget(Some(1), &format!("{budget}{then}\n"), false, false);
+    let budget = "mfdk: exit 75: rejoin: tick 9 beyond the catch-up budget\n";
+    assert!(past_budget(Some(75), budget, false, false));
+    let answered = |then: &str| past_budget(Some(75), &format!("{budget}{then}\n"), false, false);
     assert!(answered("mfdk: command"));
     assert!(!answered("mfdk: ready"));
     // The line alone excuses no other end, a signal's included.
-    for code in [None, Some(0), Some(75)] {
+    for code in [None, Some(0), Some(1)] {
         assert!(!past_budget(code, budget, true, true), "{code:?}");
     }
 }
@@ -1007,8 +1007,11 @@ pub fn stand_in(msgs: &[&str], end: &str) -> (Child, Receiver<String>) {
     (child, lines)
 }
 
+/// What a diverged engine says as it exits to resync.
+pub const RESYNC: &str = "mfdk: exit 75: rejoin: diverged: ";
+
 /// What an engine says as it exits past its catch-up budget.
-pub const BUDGET: &str = "exit 1: tick 9 is beyond the catch-up budget";
+pub const BUDGET: &str = "exit 75: rejoin: tick 9 is beyond the catch-up budget";
 
 // A failure is tried again only where a missing engine explains it and
 // every engine that ended did so past its catch-up budget. Different grains
@@ -1027,7 +1030,7 @@ fn only_a_budget_exit_spoils_an_attempt() {
         assert!(failed.is_err());
         made.get()
     };
-    let (budget, runs) = ((&[BUDGET][..], "exit 1"), (&[][..], "exec sleep 9"));
+    let (budget, runs) = ((&[BUDGET][..], "exit 75"), (&[][..], "exec sleep 9"));
     let gone = "called `Result::unwrap()` on an `Err` value: NotFound";
     assert_eq!(attempts(&[budget, runs], gone), 3);
     assert_eq!(attempts(&[runs], gone), 1);
@@ -1215,8 +1218,8 @@ fn a_budget_exit_discards_the_join_and_partial_commit_window() {
         alike: (5..14).collect(),
     };
     assert!(current(&said).contains("mfdk: joined"));
-    said.push_str("mfdk: exit 1: tick 14 beyond the catch-up budget\n");
-    assert!(past_budget(Some(1), &said, false, false));
+    said.push_str("mfdk: exit 75: rejoin: tick 14 beyond the catch-up budget\n");
+    assert!(past_budget(Some(75), &said, false, false));
     window.restarted(0, 1);
     said.push_str("mfdk: starting\n");
     assert_eq!(current(&said), "mfdk: starting\n");
@@ -1335,7 +1338,7 @@ impl<'s> Restarting<'s> {
         set.written(|| {
             // Any other exit is for the test's first turn, by its own rules.
             let past = |(c, _): &mut (Child, _)| {
-                c.try_wait().unwrap().is_some_and(|s| s.code() == Some(1))
+                c.try_wait().unwrap().is_some() && PAST_BUDGET.lock().unwrap().contains(&c.id())
             };
             if run.engines.0.iter_mut().any(past) {
                 run.tend();
@@ -1368,6 +1371,11 @@ impl<'s> Restarting<'s> {
     pub fn resyncs(mut self) -> Restarting<'s> {
         self.resyncs = true;
         self
+    }
+
+    /// How often engine `k` left to resync, as far as it was tended.
+    pub fn resynced(&self, k: usize) -> usize {
+        self.said[k].matches(RESYNC).count()
     }
 
     /// Takes what each engine said, and starts again each that exited.
@@ -1718,7 +1726,7 @@ impl Drop for Engines {
                     // At its end the engine is noted, if it is to be.
                     let last = said.iter().collect::<Vec<_>>().join("\n");
                     let noted = PAST_BUDGET.lock().unwrap().contains(&child.id());
-                    let stalled = status.code() == Some(1) && noted;
+                    let stalled = status.code() == Some(75) && noted;
                     if !stalled {
                         eprintln!("an engine ended, {status}; it said last:\n{last}");
                     }

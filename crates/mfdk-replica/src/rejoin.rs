@@ -353,12 +353,14 @@ impl Rejoin {
     }
 
     /// Writes the rules' record to the store, and the bar and floor the
-    /// voter's channels admit by.
+    /// voter's channels admit by. The rejoins stay as the store counts
+    /// them: the lane adds one as it ends, while the rules still run.
     fn keep(&self) -> Result<(), Error> {
-        let record = self.restart.record();
-        if self.store.record().as_ref() != Some(record) {
-            self.store.update(|r| *r = record.clone())?;
-        }
+        self.store.update(|r| {
+            let rejoins = std::mem::take(&mut r.rejoins);
+            *r = self.restart.record().clone();
+            r.rejoins = rejoins;
+        })?;
         self.epochs.raise(self.restart.bar(), self.restart.floor());
         Ok(())
     }
@@ -389,9 +391,10 @@ fn read(group: Option<u64>, logged: bool) -> (Option<u64>, bool) {
 
 /// The causes the restart record counts a rejoin by exit 75 under: rule
 /// 5's fresh incarnation, rule 6's newer group epoch, rule 4's formed
-/// proposal, a diverged engine's resync and first-start decisions.
-pub const CAUSES: [&str; 7] = [
-    "fresh", "leave", "form", "diverged", "group", "vote", "marker",
+/// proposal, a diverged engine's resync, first-start decisions and an engine
+/// that stood still past its catch-up budget.
+pub const CAUSES: [&str; 8] = [
+    "fresh", "leave", "form", "diverged", "group", "vote", "marker", "stalled",
 ];
 
 /// A designed rejoin: logged with its rule before the voter exits 75 and

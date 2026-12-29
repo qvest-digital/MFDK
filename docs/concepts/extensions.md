@@ -17,7 +17,7 @@ tick `Suspect`, and an extension whose hooks print their order.
 `mfdk::ext::Hooks` has six hooks, each a no-op by default. The runtime
 calls them off the tick threads, after the start checks and before RT
 set-up. The ops listener is open by then: `/livez` answers 200,
-`/startupz` and `/readyz` 503.
+`/startupz`, `/readyz` and `/metrics` 503.
 
 ```text
 each phase for every extension, in registration order:

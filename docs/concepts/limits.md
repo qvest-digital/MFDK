@@ -319,7 +319,9 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **One engine down and the clocks of the rest apart.** No majority of clocks
   agrees, and nothing is written until they do or the engine is back.
   `MfdkClockSpareLost` fires [before that](verification.md#two-voters-apart),
-  while every engine still runs.
+  while every engine still runs. A time daemon that lengthens its poll interval,
+  some up to half an hour, can let two nodes drift several ms apart: set a
+  fixed short interval.
 - **A tick no engine wrote.** A reader of an output merged in order can also
   miss the next grain.
 
@@ -398,21 +400,24 @@ A set withholds a tick rather than write it differently. These cases remain.
   wait as it writes a log line. Its `/livez` then answers 503, and the kubelet
   restarts the container though the function did not fail.
 - **Host stalls.** An engine that falls further behind than its
-  [catch-up budget](scheduler.md#a-ticks-instants) exits 1 and joins again. The
+  [catch-up budget](scheduler.md#a-ticks-instants) exits 75 and joins again. The
   budget is one tick for video and data and two for audio, and at least as many
   as cover 10 ms. A standstill of the budget and one tick more is enough: two
   ticks of video at up to 100 ticks a second, 11 ms at 1 ms ticks. The engine
-  is then away for the kubelet's restart back-off: about 1 s at first, up to
-  5 minutes when it exits again and again. While one of three voters is away, a
-  stall of another one leaves no majority: the output can miss ticks for about
-  as long, or, if the stalled engine exits, until it is back. If every engine
-  that has the memory exits, the memory
-  [begins anew](commit-and-withhold.md#no-engine-with-a-memory); the commands
-  stay. Engines on one machine can stall at once: run them on separate nodes,
-  with their CPU reserved. On a virtual machine its host can also stop a CPU,
-  which neither a reserved CPU nor real-time priority prevents. Measured on one
-  type of machine: about 30 ms once a minute, longer than the budget at 1 ms
-  ticks. The node's steal time shows it.
+  is then away for a start of the process and the join. After more than 10
+  times in 10 minutes, rejoins for any other cause included, the kubelet's
+  restart back-off, up to 5 minutes, comes on top. A stall once a minute is at
+  the edge of that. While one of three voters is
+  away, a stall of another one leaves no majority: the output can miss ticks for
+  about as long, or, if the stalled engine exits, until it is back. If every
+  engine that has the memory exits, the memory
+  [begins anew](commit-and-withhold.md#no-engine-with-a-memory); the commands stay.
+  Engines on one machine can stall at once: run them on separate nodes, with
+  their CPU reserved. On a virtual machine its host can also stop a CPU, which
+  neither a reserved CPU nor real-time priority prevents. Measured on one type
+  of machine: about 30 ms once a minute, longer than the budget at 1 ms ticks.
+  The node's steal time shows it. A function too slow for its tick leaves the
+  same way, with `mfdk_tick_load_ratio` near 1.
 - **Lateness past the allowance.** Inputs and contact get at most
   `timing.raiseMs` more time than at the start. Past it an input that comes
   later is replaced by its fill, a tick whose contact comes later is withheld,
