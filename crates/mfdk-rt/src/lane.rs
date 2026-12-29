@@ -227,7 +227,7 @@ pub enum Found {
 pub enum Stop {
     /// Asked to.
     Stopped,
-    /// A replica beyond its catch-up budget: its process exits 1.
+    /// A replica beyond its catch-up budget: its process exits 75 to rejoin.
     Beyond { tick: u64, newest: u64 },
     /// `process` panicked.
     Fault { tick: u64 },

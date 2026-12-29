@@ -278,7 +278,7 @@ fn a_wrong_grain_beside_a_budget_exit_fails_at_once() {
         process::unstalled(|attempt| {
             made.set(attempt + 1);
             let set = Set::new(&format!("wrong-{attempt}"), 3, false);
-            let _engines = process::Engines(vec![process::stand_in(&[process::BUDGET], "exit 1")]);
+            let _engines = process::Engines(vec![process::stand_in(&[process::BUDGET], "exit 75")]);
             let dir = set.dir.join("mxl");
             // SAFETY: the path holds the domain runtime's libmxl.
             let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
@@ -350,7 +350,7 @@ fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
             drop(merging);
             // An engine whose reduction differs diverges as well, but at every
             // attempt, so one with a resync proves nothing.
-            if run.exits.iter().any(|(_, code)| *code == Some(75)) {
+            if (0..3).any(|k| run.resynced(k) > 0) {
                 return Err(format!("engines exited {:?}", run.exits));
             }
             agree(&dir, before + 1, true);

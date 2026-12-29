@@ -108,7 +108,7 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
     // start from the initial state, one commits, and the others resync.
     // Without that no engine diverges.
     assert!(
-        run.said.iter().any(|s| reset(s)) || run.exits.iter().all(|(_, c)| *c != Some(75)),
+        run.said.iter().any(|s| reset(s)) || (0..3).all(|k| run.resynced(k) == 0),
         "exits {:?}, said: {:#?}",
         run.exits,
         run.said
@@ -116,7 +116,7 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
     // Engine 0 holds the set's memory from the start: no engine resets
     // before it ended.
     assert!(
-        !run.said.iter().any(|s| reset(s)) || run.exits.contains(&(0, Some(1))),
+        !run.said.iter().any(|s| reset(s)) || run.exits.contains(&(0, Some(75))),
         "exits {:?}, said: {:#?}",
         run.exits,
         run.said
@@ -137,14 +137,40 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
 }
 
 // An engine with memory that missed a read lacks it for good, so it leaves
-// to take the set's state. Under the image's entrypoint it is back at
-// once, three times in a row, without an end of its container, which the
-// kubelet would answer with a longer wait each time. The restart record
-// counts each rejoin, and no two engines commit another content for a tick.
+// to take the set's state.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_that_misses_reads_is_back_without_a_container_restart() {
-    let mut set = Set::new("miss", 3, false);
+    back_in_its_container("diverged", process::RESYNC, |set, _| {
+        fs::write(set.dir.join("miss"), "").unwrap();
+    });
+}
+
+// An engine that stood still past its catch-up budget, as where its host
+// stopped its CPU, joins again on its store.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_that_stood_still_is_back_without_a_container_restart() {
+    back_in_its_container("stalled", "mfdk: exit 75: rejoin: tick ", |_, preflight| {
+        let children = format!("/proc/{preflight}/task/{preflight}/children");
+        let engine = fs::read_to_string(children).unwrap();
+        let engine: i32 = engine.trim().parse().unwrap();
+        for signal in [libc::SIGSTOP, libc::SIGCONT] {
+            // SAFETY: kill reads its two integer arguments.
+            assert_eq!(unsafe { libc::kill(engine, signal) }, 0);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// Has engine 2 of three leave to rejoin by `leave`, given the set and the
+/// process id of the engine's preflight, and say `left`. Under the image's
+/// entrypoint it is back at once, three times in a row, without an end of
+/// its container, which the kubelet would answer with a longer wait each
+/// time. The restart record counts each rejoin under `cause`, and no two
+/// engines commit another content for a tick.
+fn back_in_its_container(cause: &str, left: &str, leave: impl Fn(&Set, u32)) {
+    let mut set = Set::new(cause, 3, false);
     run_fixture(&mut set);
     let preflight = preflight();
     let miss = set.dir.join("miss");
@@ -159,11 +185,10 @@ fn an_engine_that_misses_reads_is_back_without_a_container_restart() {
     }
     let mut run = Restarting::new(&set).resyncs();
     run.join_and_commit_alike(&[], 0);
-    const LEFT: &str = "mfdk: exit 75: rejoin: diverged: ";
     for n in 1..=3 {
         let from = Instant::now();
-        fs::write(&miss, "").unwrap();
-        while run.said[2].matches(LEFT).count() < n {
+        leave(&set, run.engines.0[2].0.id());
+        while run.said[2].matches(left).count() < n {
             assert!(
                 from.elapsed() < Duration::from_secs(60),
                 "engine 2 did not leave: {}",
@@ -172,20 +197,21 @@ fn an_engine_that_misses_reads_is_back_without_a_container_restart() {
             std::thread::sleep(Duration::from_millis(5));
             run.tend();
         }
-        let left = Instant::now();
+        let since = Instant::now();
         run.join_and_commit_alike(&[2], 0);
-        eprintln!("back {:?} after exit {n}", left.elapsed());
+        eprintln!("back {:?} after exit {n}", since.elapsed());
         // The bound is far below the kubelet's third wait, 20 s.
-        assert!(left.elapsed() < Duration::from_secs(10), "exit {n}");
+        assert!(since.elapsed() < Duration::from_secs(10), "exit {n}");
         assert!(
-            run.exits.iter().all(|e| *e != (2, Some(75))),
+            run.exits.iter().all(|(k, _)| *k != 2),
             "a container ended: {:?}",
             run.exits
         );
     }
     let mut ops = (run.said[2].lines()).filter_map(|l| l.strip_prefix("mfdk: ops listener on "));
-    let rejoins = "mfdk_replica_rejoins_total{cause=\"diverged\"}";
-    assert_eq!(process::series(ops.next_back().unwrap(), rejoins), 3.0);
+    let rejoins = format!("mfdk_replica_rejoins_total{{cause=\"{cause}\"}}");
+    // A stall of the host adds to them.
+    assert!(process::series(ops.next_back().unwrap(), &rejoins) >= 3.0);
     run.end();
 }
 

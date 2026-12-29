@@ -632,13 +632,15 @@ fn deactivated_at_one_tick(attempt: usize) -> bool {
     run.engines.0[1].0.kill().unwrap();
     run.engines.0[1].0.wait().unwrap();
     let before = run.exits.len();
+    let resyncs = [0, 2].map(|k| run.resynced(k));
     // Whether a survivor ended since engine 1 was killed, which only its
     // catch-up budget may do: none diverges.
     let spoiled = |run: &Restarting<'_>| {
         let mut survivors = run.exits[before..].iter().filter(|&&(k, _)| k != 1);
-        let ended = survivors.clone().next().is_some();
-        assert!(
-            survivors.all(|&(_, code)| code == Some(1)),
+        let ended = survivors.next().is_some();
+        assert_eq!(
+            [0, 2].map(|k| run.resynced(k)),
+            resyncs,
             "a survivor left to resync: {:?}",
             run.exits
         );

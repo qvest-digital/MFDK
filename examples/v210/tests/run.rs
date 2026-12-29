@@ -1869,14 +1869,11 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
         // so that incarnation, which computes from its join on, reads no
         // grain that differs.
         let mut grains = BTreeMap::new();
-        let left = |run: &Restarting<'_>| {
-            let mut exits = run.exits[exits..].iter();
-            exits.find(|&&(k, _)| k == 2).map(|&(_, code)| code)
-        };
+        let left = |run: &Restarting<'_>| run.exits[exits..].iter().any(|&(k, _)| k == 2);
         // Whether a stall showed, read once: when engine 2 diverged, or
         // when it did not within twice the bound.
         let mut stalled = None;
-        while left(&run).is_none() {
+        while !left(&run) {
             assert!(Instant::now() < deadline, "engine 2 never left");
             member_grains(&set.dir, 2, from..=now_index() + 1, &mut grains);
             thread::sleep(Duration::from_millis(20));
@@ -1904,7 +1901,7 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
         watching.store(false, Ordering::Relaxed);
         let gap = gap.join().unwrap();
         // Engine 2 ended by a stall before it left to resync.
-        let ended = left(&run).is_some_and(|code| code != Some(75));
+        let ended = left(&run) && !run.said[2][marks[2]..].contains(process::RESYNC);
         let stalled = ended || stalled.unwrap_or(false) || gap > bound();
         let Some(diverged) = withholds(&run.said[2][marks[2]..]).filter(|_| !ended) else {
             assert!(stalled, "engine 2 did not diverge from {from} on");
@@ -1923,7 +1920,7 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
             valid.is_empty(),
             "engine 2 wrote {valid:?} from {diverged} on"
         );
-        let resync = "mfdk: exit 75: rejoin: diverged: ";
+        let resync = process::RESYNC;
         let rejoined = |said: &str| {
             let after = &said[said.rfind(resync)?..];
             (after.lines().any(|l| l == "mfdk: ready") && settled(after)).then_some(())

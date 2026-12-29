@@ -1549,6 +1549,21 @@ impl Replica {
         None
     }
 
+    /// Counts and logs that the lane left to rejoin, `ended`, past its
+    /// catch-up budget. The store stays: the next start joins on it.
+    pub fn stalled(&self, ended: Exit) -> Exit {
+        const CAUSE: &str = "stalled";
+        if let Err(e) = (self.store).update(|r| *r.rejoins.entry(CAUSE.into()).or_default() += 1) {
+            return exit(e);
+        }
+        log::log(
+            events::REPLICA_REJOIN,
+            &ended.message,
+            json!({"cause": CAUSE}),
+        );
+        ended
+    }
+
     /// Stops the log; the exchange stops when dropped.
     pub fn stop(self) {
         let _ = self.runtime.block_on(self.raft.shutdown());

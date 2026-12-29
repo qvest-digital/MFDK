@@ -87,6 +87,7 @@ use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, Report, Reports, Stop,
 };
 use mfdk_rt::params::Taker;
+use mfdk_rt::preflight::REJOIN;
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
@@ -652,9 +653,12 @@ fn exit(
         (Ok(Stop::Stopped), _) => Exit::clean(),
         (Ok(Stop::Fault { tick }), _) => Exit::error(format!("process panicked at tick {tick}")),
         (Ok(Stop::Timeline), _) => Exit::error("the next tick has no instants on the timeline"),
-        (Ok(Stop::Beyond { tick, newest }), _) => Exit::error(format!(
-            "tick {tick} is beyond the catch-up budget, the newest due being {newest}"
-        )),
+        (Ok(Stop::Beyond { tick, newest }), _) => Exit::new(
+            UNREACHABLE,
+            format!(
+                "{REJOIN}tick {tick} is beyond the catch-up budget, the newest due being {newest}"
+            ),
+        ),
         (Err(e), _) => e,
     }
 }
@@ -1353,6 +1357,9 @@ where
             drop(lane);
             if let Some((r, _)) = &replica {
                 r.exchange.quiet();
+                if ended.message.starts_with(REJOIN) {
+                    return r.stalled(ended);
+                }
             }
             ended
         });
@@ -4073,6 +4080,19 @@ mod tests {
         assert_eq!(exit(Err(Exit::refused("x")), found, foreign).code, 73);
         assert_eq!(exit(Ok(Stop::Stopped), None, foreign), Exit::clean());
         assert_eq!(exit(Ok(Stop::Fault { tick: 3 }), None, foreign).code, 1);
+    }
+
+    // An engine that stood still has only to join again: its exit is the
+    // one the preflight starts it again after.
+    #[test]
+    fn an_engine_beyond_its_budget_leaves_to_rejoin() {
+        let foreign = |output| DomainError::ForeignWriter {
+            flow: format!("flow-{output}"),
+        };
+        let beyond = Stop::Beyond { tick: 3, newest: 9 };
+        let e = exit(Ok(beyond), None, foreign);
+        assert_eq!(i32::from(e.code), mfdk_rt::preflight::EXIT_REJOIN);
+        assert!(e.message.starts_with(REJOIN), "{}", e.message);
     }
 }
 
