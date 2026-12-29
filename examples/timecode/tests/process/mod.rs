@@ -61,6 +61,7 @@ pub struct Booking {
     pub dir: PathBuf,
     /// The binary it runs, the example's unless a test names another.
     pub bin: String,
+    pub args: Vec<String>,
     pub env: Vec<(&'static str, String)>,
 }
 
@@ -95,6 +96,7 @@ impl Booking {
             ],
             dir,
             bin: bin().to_string(),
+            args: Vec::new(),
         };
         instance.write(
             "parameters.json",
@@ -117,7 +119,8 @@ impl Booking {
 
     pub fn command(&self) -> Command {
         let mut c = Command::new(&self.bin);
-        c.env_clear().envs(self.env.iter().map(|(n, v)| (n, v)));
+        c.args(&self.args).env_clear();
+        c.envs(self.env.iter().map(|(n, v)| (n, v)));
         c
     }
 

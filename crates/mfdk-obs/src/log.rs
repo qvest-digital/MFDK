@@ -426,13 +426,15 @@ pub fn log_counted(event: Event, msg: &str, fields: Value, held: &AtomicU64) {
 }
 
 /// Leaves `message` where Kubernetes reads a container's termination
-/// message. Outside Kubernetes the file does not exist and none is made;
-/// the log has the message.
+/// message, `MFDK_TERMINATION_LOG` or its default, where `mfdk-preflight`
+/// reads it too. Outside Kubernetes the file does not exist and none is
+/// made; the log has the message.
 pub fn terminated(message: &str) {
+    let path = std::env::var_os("MFDK_TERMINATION_LOG");
     let file = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
-        .open("/dev/termination-log");
+        .open(path.unwrap_or_else(|| "/dev/termination-log".into()));
     let _ = file.and_then(|mut f| f.write_all(message.as_bytes()));
 }
 
