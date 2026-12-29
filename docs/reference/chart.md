@@ -372,6 +372,13 @@ witness:
   nodeSelector: {media: witness}
 ```
 
+Keep busy pods off the witness's node, for example with a taint that
+`witness.tolerations` admits. The witness requests 50m CPU and has no
+real-time priority, so where other pods take every CPU its reports come
+[late](#a-late-witness). While one engine is away the other then withholds
+ticks. The chart keeps only this release's engines off that node, not
+those of another.
+
 `affinity` binds the witness too, and it never shares a node with an
 engine: an `affinity` that admits just the two engines' nodes leaves it
 Pending, and the set without its third vote.
