@@ -227,6 +227,7 @@ impl Drop for Started {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::logged::logged;
     use mfdk_describe::ext::{Staging, StagingAlloc};
     use std::sync::Mutex;
 
@@ -449,6 +450,13 @@ mod tests {
     // then every extension stops, the hung one included.
     #[test]
     fn stop_follows_a_drain_past_its_budget() {
+        if let Some(log) = logged("ext::tests::stop_follows_a_drain_past_its_budget") {
+            let reason = "ran past its budget";
+            let msg = format!("extension a: drain {reason}");
+            let failed = json!({"msg": msg, "extension": "a", "reason": reason});
+            assert_eq!(log.of("extension_hook.drain_failed"), [failed]);
+            return;
+        }
         static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
         static A: Rec = Rec {
             tag: "a",
@@ -498,6 +506,12 @@ mod tests {
     // other extension has stopped too.
     #[test]
     fn every_extension_stops_after_a_stop_fails() {
+        if let Some(log) = logged("ext::tests::every_extension_stops_after_a_stop_fails") {
+            let reason = "extension b: stop ran past its deadline of 500 ms";
+            let failed = json!({"msg": reason, "extension": "b", "reason": reason});
+            assert_eq!(log.of("extension_hook.stop_failed"), [failed]);
+            return;
+        }
         static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
         static A: Rec = Rec {
             tag: "a",

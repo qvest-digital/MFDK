@@ -812,8 +812,41 @@ fn receive_reports(
 mod tests {
     use super::*;
     use crate::contact::Timing;
+    use crate::logged::Logged;
     use crate::report::{Config, Listed};
     use openraft::CommittedLeaderId;
+    use std::os::unix::process::ExitStatusExt;
+
+    // A contact thread that ends by itself says which before the abort. Run
+    // in a process of its own, which dies of it.
+    #[test]
+    fn a_contact_thread_that_ends_is_told_before_the_abort() {
+        const CHILD: &str = "MFDK_THREAD_ENDED_CHILD";
+        let name = "exchange::tests::a_contact_thread_that_ends_is_told_before_the_abort";
+        if std::env::var_os(CHILD).is_some() {
+            // No core file: the child dies on purpose.
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `none` is a valid rlimit.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) }, 0);
+            drop(Watch(&AtomicBool::new(false)));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+        let log = Logged::read(&String::from_utf8_lossy(&out.stdout));
+        let ended = log.of("contact.thread_ended").swap_remove(0);
+        let thread = ended["thread"].as_str();
+        assert!(thread.is_some(), "{ended}");
+        let msg = format!("thread {thread:?} of the contact exchange ended");
+        assert_eq!(ended, serde_json::json!({"msg": msg, "thread": thread}));
+    }
 
     const MS: u64 = 1_000_000;
     const TIMING: Timing = Timing {

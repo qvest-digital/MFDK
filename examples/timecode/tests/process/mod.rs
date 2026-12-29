@@ -1493,6 +1493,12 @@ impl<'s> Restarting<'s> {
             Some((k, empty)),
             Instant::now() + STUCK,
         );
+        if empty && k == 0 {
+            let waits = "mfdk: slot 0 started on an empty store after the set started: \
+                         waiting for restart empty or to be added, \
+                         every tick withheld meanwhile\n";
+            assert!(self.said[k].contains(waits), "{}", self.said[k]);
+        }
     }
 
     fn start_slot(&mut self, k: usize) {

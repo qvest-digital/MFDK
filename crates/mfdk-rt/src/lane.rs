@@ -2139,6 +2139,19 @@ impl Commits {
     }
 }
 
+/// What a lane counts beside its reports.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    /// Reports dropped because the ring was full.
+    pub dropped: u64,
+    /// Held slots and silences of inputs opened after the memory lock
+    /// whose own lock was refused.
+    pub unlocked: u64,
+    /// Readers and grain slots the lane leaked, never to be released or
+    /// freed, because the ring back to the opener was full.
+    pub leaked: u64,
+}
+
 /// The control side's end of a lane's reports.
 pub struct Reports {
     ring: Consumer<Report>,
@@ -2162,21 +2175,13 @@ impl Reports {
         self.refused.pop()
     }
 
-    /// Held slots and silences of inputs opened after the memory lock
-    /// whose own lock was refused.
-    pub fn unlocked(&self) -> u64 {
-        self.unlocked.load(Ordering::Relaxed)
-    }
-
-    /// Reports dropped because the ring was full.
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
-    }
-
-    /// Readers and grain slots the lane leaked, never to be released or
-    /// freed, because the ring back to the opener was full.
-    pub fn leaked(&self) -> u64 {
-        self.leaked.load(Ordering::Relaxed)
+    /// What the lane counted so far.
+    pub fn counts(&self) -> Counts {
+        Counts {
+            dropped: self.dropped.load(Ordering::Relaxed),
+            unlocked: self.unlocked.load(Ordering::Relaxed),
+            leaked: self.leaked.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -3309,6 +3314,26 @@ mod tests {
     use mfdk_time::Harness;
 
     use super::*;
+
+    // An operator reads each count under a name of its own.
+    #[test]
+    fn a_lanes_counts_keep_their_names() {
+        let count = |n| Arc::new(AtomicU64::new(n));
+        let reports = Reports {
+            ring: ring(1).1,
+            clock: ring(1).1,
+            refused: ring(1).1,
+            dropped: count(1),
+            leaked: count(2),
+            unlocked: count(3),
+        };
+        let counts = Counts {
+            dropped: 1,
+            leaked: 2,
+            unlocked: 3,
+        };
+        assert_eq!(reports.counts(), counts);
+    }
 
     /// What the ticks of an audio input at 48 kHz and `tick` a second find
     /// when each is due and the head stands at `head` of the tick's number

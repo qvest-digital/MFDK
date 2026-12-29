@@ -4381,7 +4381,7 @@ fn the_opener_opens_a_late_flow_once() {
         );
     });
     assert_eq!(reopened.load(Ordering::Relaxed), 1);
-    assert_eq!(reports.dropped(), 0);
+    assert_eq!(reports.counts().dropped, 0);
 }
 
 /// An audio input on the 50/1 domain, filled with silence.
@@ -6406,7 +6406,7 @@ fn the_reports_of_each_input_leave_room_for_as_many_ticks() {
         settled += u64::from(matches!(report, Report::Tick { .. }));
     }
     assert!(settled >= ticks - 1, "{settled} of {ticks}");
-    assert_eq!(reports.dropped(), 0);
+    assert_eq!(reports.counts().dropped, 0);
 }
 
 // A tick reports how late its wake read the clock and how long the step

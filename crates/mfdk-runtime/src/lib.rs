@@ -2293,6 +2293,7 @@ impl ClockDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::logged::logged;
     use mfdk_mxl::flow::Mismatch;
     use mfdk_replica::stamp::start_tick;
     use mfdk_rt::params::feed;
@@ -2560,6 +2561,14 @@ mod tests {
     // flood stderr every 10 ms loop.
     #[test]
     fn a_tick_the_verifier_has_no_room_for_is_counted_and_told_once_a_second() {
+        if let Some(log) =
+            logged("tests::a_tick_the_verifier_has_no_room_for_is_counted_and_told_once_a_second")
+        {
+            let msg = "the libmxl hash or the domain runtime key is unknown";
+            let unknown = json!({"msg": msg, "libmxl_sha256": "", "domain_runtime": ""});
+            assert_eq!(log.of("build_info.incomplete"), [unknown]);
+            return;
+        }
         let descriptor = json!({"function": {"name": "f", "computeVersion": 1}});
         let instance = obs::Booking {
             descriptor: &descriptor,

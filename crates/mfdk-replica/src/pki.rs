@@ -584,6 +584,7 @@ pub fn admit(ours: &Hello, cert: &CertificateDer<'_>, theirs: &Hello) -> io::Res
 
 #[cfg(test)]
 mod tests {
+    use crate::logged::logged;
     use rcgen::{BasicConstraints, IsCa};
     use tokio_rustls::rustls::crypto::ring;
     use tokio_rustls::rustls::pki_types::{PrivateSec1KeyDer, ServerName};
@@ -869,6 +870,12 @@ mod tests {
     // counts, logging once; the next issue that works replaces it.
     #[test]
     fn a_failing_reissue_keeps_the_leaf_and_counts() {
+        if let Some(log) = logged("pki::tests::a_failing_reissue_keeps_the_leaf_and_counts") {
+            let msg = "the peer leaf of slot 0 fails to issue: refused";
+            let unissued = serde_json::json!({"msg": msg, "slot": "0", "error": "refused"});
+            assert_eq!(log.of("replica.peer_leaf_unissued"), [unissued]);
+            return;
+        }
         let kept = Kept::new();
         let watch = Watch::default();
         let peer = kept.peer(&seat("ns/set", "0", 3), Duration::ZERO, watch.clone());

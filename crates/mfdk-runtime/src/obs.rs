@@ -27,7 +27,7 @@ use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::series::{Peers, Timeline, Transport, Voter};
-use mfdk_rt::lane::{Fate, Found, Reason, Reopened, Report};
+use mfdk_rt::lane::{Counts, Fate, Found, Reason, Reopened, Report};
 use mfdk_rt::latest::{Reader, Writer, latest};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
@@ -993,9 +993,10 @@ impl Obs {
         self.steps.raise(s.steps);
         let dropped = self.topics.iter().map(Topic::turn).sum();
         let before = self.topics_dropped.fetch_add(dropped, Ordering::Relaxed);
-        self.telemetry_dropped.raise(s.dropped + before + dropped);
-        self.unlocked.raise(s.unlocked);
-        self.leaked.raise(s.leaked);
+        self.telemetry_dropped
+            .raise(s.lane.dropped + before + dropped);
+        self.unlocked.raise(s.lane.unlocked);
+        self.leaked.raise(s.lane.leaked);
         if let Some(tai) = s.kernel_tai {
             self.kernel_tai.set(f64::from(tai));
         }
@@ -1251,9 +1252,7 @@ impl Obs {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Sample {
     pub steps: u64,
-    pub dropped: u64,
-    pub unlocked: u64,
-    pub leaked: u64,
+    pub lane: Counts,
     pub kernel_tai: Option<i32>,
 }
 
@@ -1601,6 +1600,7 @@ impl Replica {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::common::logged::logged;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -2236,6 +2236,14 @@ pub(crate) mod tests {
     // A set-up step keeps its worst outcome over the threads that ran it.
     #[test]
     fn a_setup_step_keeps_its_worst_outcome() {
+        if let Some(log) = logged("obs::tests::a_setup_step_keeps_its_worst_outcome") {
+            let degraded =
+                json!({"msg": "fifo: degraded: EPERM", "steps": {"fifo": "degraded: EPERM"}});
+            assert_eq!(log.of("rt.degraded"), [degraded]);
+            let set_up = json!({"msg": "fifo: active: 99", "steps": {"fifo": "ok: 99"}});
+            assert_eq!(log.of("rt.setup"), [set_up]);
+            return;
+        }
         let o = obs("singleton");
         let report = |step| setup::Report {
             steps: vec![("fifo", step)],
@@ -2254,9 +2262,11 @@ pub(crate) mod tests {
         let o = obs("singleton");
         let sample = Sample {
             steps: 2,
-            dropped: 5,
-            unlocked: 1,
-            leaked: 3,
+            lane: Counts {
+                dropped: 5,
+                unlocked: 1,
+                leaked: 3,
+            },
             kernel_tai: Some(37),
         };
         o.sample(sample);
@@ -2778,6 +2788,13 @@ pub(crate) mod tests {
     // or a write of another kind, is dropped and counted.
     #[test]
     fn the_functions_records_reach_its_series_and_the_ring() {
+        if let Some(log) = logged("obs::tests::the_functions_records_reach_its_series_and_the_ring")
+        {
+            let msg = "a metric write, telemetry value or log record of the function names nothing it \
+                       declared; mfdk_function_records_dropped_total counts each";
+            assert_eq!(log.of("function.records_dropped"), [json!({"msg": msg})]);
+            return;
+        }
         let o = obs("singleton");
         let r = o.records(&descriptor()).unwrap();
         r.add("frames_total", 2);
@@ -2795,6 +2812,8 @@ pub(crate) mod tests {
             (0, 25, 5, [1, 2, 3, 4, 5])
         );
         assert!(ring.as_mut().unwrap().pop().is_none());
+        drop(ring);
+        (0..2).for_each(|_| o.sample(Sample::default()));
     }
 
     // Each count of lost records reaches the series of its name: those the
@@ -2802,6 +2821,14 @@ pub(crate) mod tests {
     // for. The tests here share the logger, so a count may grow beside.
     #[test]
     fn lost_log_records_reach_their_series() {
+        if let Some(log) = logged("obs::tests::lost_log_records_reach_their_series") {
+            let msg = "3 log records of the tick thread dropped: the ring was full";
+            assert_eq!(
+                log.of("rt.records_dropped"),
+                [json!({"msg": msg, "dropped": 3})]
+            );
+            return;
+        }
         let o = obs("lockstep");
         let logger = log::logger();
         let counts = [
@@ -2823,6 +2850,7 @@ pub(crate) mod tests {
         (0..RECORDS as u64 + 3).for_each(|k| r.log("wrapped", k, &[]));
         let rt = "mfdk_log_records_dropped_total{thread_class=\"rt\"}";
         assert_eq!(value(&o.registry.render(), rt), 3.0);
+        (0..2).for_each(|_| o.sample(Sample::default()));
     }
 
     // A turn hands the newest value of a topic to the streams and counts
@@ -2844,10 +2872,8 @@ pub(crate) mod tests {
         o.sample(Sample::default());
         assert!(!level.has_changed().unwrap(), "handed on once");
         (1..=VALUES as u64 + 3).for_each(at);
-        let sample = Sample {
-            dropped: 5,
-            ..Sample::default()
-        };
+        let mut sample = Sample::default();
+        sample.lane.dropped = 5;
         o.sample(sample);
         o.sample(sample);
         let newest = 2 * VALUES as u64 + 7;

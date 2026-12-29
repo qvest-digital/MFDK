@@ -1045,6 +1045,7 @@ fn held((kind, id, version): &(String, String, String)) -> Option<Held> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::logged::{Logged, logged};
     use mfdk_mxl::flow::{Essence, FlowDef};
 
     /// What a write asks of the command path.
@@ -1100,6 +1101,20 @@ mod tests {
             revision: None,
             cancellable_until: None,
         }
+    }
+
+    // A domain without its definition is told once, not at each read.
+    #[test]
+    fn an_unread_domain_is_told_once() {
+        use mfdk_nmos::connection::Backend as _;
+        if let Some(log) = logged("nmos::tests::an_unread_domain_is_told_once") {
+            let msg = "the domain's domain_def.json cannot be read or gives no id: \
+                       not ready until it does";
+            assert_eq!(log.of("nmos.domain_unread"), [json!({"msg": msg})]);
+            return;
+        }
+        let (c, ..) = connect(|| Ok(scheduled()));
+        assert_eq!([c.domain(), c.domain()], [None, None]);
     }
 
     // A receiver's command names its input by the lane's order, by which an
@@ -1211,39 +1226,30 @@ mod tests {
 
     // A PATCH that wrote leaves one audit record with its outcome. A
     // refused one is an event that names the port, and however many come,
-    // few are written. Run in a process of its own, whose standard output
-    // holds the records.
+    // few are written.
     #[test]
     fn a_write_is_audited_and_refusals_leave_few_records() {
         use mfdk_nmos::connection::Backend as _;
-        const CHILD: &str = "MFDK_IS05_REFUSED_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let (c, port, _) = connect(|| Ok(scheduled()));
-            c.answered(&port, 200, true);
-            c.answered(&port, 202, true);
-            c.answered(&port, 503, true);
-            c.answered(&port, 200, false);
-            (0..1000).for_each(|_| c.answered(&port, 423, false));
+        let name = "nmos::tests::a_write_is_audited_and_refusals_leave_few_records";
+        if let Some(Logged(records)) = logged(name) {
+            let (audits, events): (Vec<_>, Vec<_>) =
+                records.into_iter().partition(|r| r["kind"] == "audit");
+            let outcomes: Vec<_> = audits.iter().map(|r| r["outcome"].clone()).collect();
+            assert_eq!(outcomes, ["accepted", "scheduled", "not_applied"]);
+            assert!((1..100).contains(&events.len()), "{events:?}");
+            for r in &events {
+                assert_eq!(r["event"], "nmos.write_refused");
+                assert_eq!(r["object"], "mfdk.is05.receiver.cam-b");
+                assert_eq!(r["status"], 423);
+            }
             return;
         }
-        let name = "nmos::tests::a_write_is_audited_and_refusals_leave_few_records";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let out = String::from_utf8(out.stdout).unwrap();
-        let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
-        let records = records.filter_map(|l| serde_json::from_str::<Value>(l).ok());
-        let (audits, events): (Vec<_>, Vec<_>) = records.partition(|r| r["kind"] == "audit");
-        let outcomes: Vec<_> = audits.iter().map(|r| r["outcome"].clone()).collect();
-        assert_eq!(outcomes, ["accepted", "scheduled", "not_applied"], "{out}");
-        assert!((1..100).contains(&events.len()), "{out}");
-        for r in &events {
-            assert_eq!(r["event"], "nmos.write_refused");
-            assert_eq!(r["object"], "mfdk.is05.receiver.cam-b");
-            assert_eq!(r["status"], 423);
-        }
+        let (c, port, _) = connect(|| Ok(scheduled()));
+        c.answered(&port, 200, true);
+        c.answered(&port, 202, true);
+        c.answered(&port, 503, true);
+        c.answered(&port, 200, false);
+        (0..1000).for_each(|_| c.answered(&port, 423, false));
     }
 
     fn env(unset: &str) -> impl Fn(&str) -> Option<String> {
@@ -1519,6 +1525,17 @@ mod tests {
     // registration.
     #[test]
     fn the_series_follow_the_registration() {
+        if let Some(log) = logged("nmos::tests::the_series_follow_the_registration") {
+            let registered = log.of("nmos.registered").swap_remove(0);
+            let at = registered["registry"].as_str().unwrap();
+            assert!(at.starts_with("127.0.0.1:"), "{at}");
+            let msg = format!("registered 2 resources at {at}");
+            assert_eq!(registered, json!({"msg": msg, "registry": at}));
+            let msg = format!("NMOS registry {at}: HTTP 500");
+            let failed = json!({"msg": msg, "registry": at});
+            assert_eq!(log.of("nmos.registry_failed")[0], failed);
+            return;
+        }
         let down = Arc::new(AtomicBool::new(true));
         let (addr, _) = registry_down(down.clone());
         let at = format!("http://{addr}");
@@ -1886,6 +1903,11 @@ mod tests {
     // its Flow's tags, versioned from when it served the raise.
     #[test]
     fn a_singleton_follows_its_margin_in_force() {
+        if let Some(log) = logged("nmos::tests::a_singleton_follows_its_margin_in_force") {
+            let msg = "No compatible registry found. The Node API stays available while discovery retries.";
+            assert_eq!(log.of("nmos.unregistered"), [json!({"msg": msg})]);
+            return;
+        }
         let on = json!({"nmos": {"is04": true}});
         let var = |n: &str| match n {
             "MFDK_NMOS_REGISTRY" => None,
@@ -1973,6 +1995,13 @@ mod tests {
     // Ids derived from a part left empty would collide across instances.
     #[test]
     fn a_missing_seed_namespace_or_address_refuses_the_start() {
+        if let Some(log) =
+            logged("nmos::tests::a_missing_seed_namespace_or_address_refuses_the_start")
+        {
+            let msg = "NMOS is on and MFDK_NMOS_INSTANCE is empty: no Node API, nothing registers";
+            assert_eq!(log.of("nmos.unregistered"), [json!({"msg": msg})]);
+            return;
+        }
         let on = json!({"nmos": {"is04": true}});
         for unset in ["MFDK_NMOS_SEED", "MFDK_NAMESPACE", "MFDK_POD_IP"] {
             let err = Nmos::from_env(&on, env(unset), 7).err().unwrap();

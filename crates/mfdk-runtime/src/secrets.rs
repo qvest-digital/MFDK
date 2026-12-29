@@ -145,6 +145,7 @@ impl Secrets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::logged::logged;
 
     fn secrets(r: &Registry) -> Secrets {
         let d = json!({"secrets": [{"name": "license", "keys": ["key", "id"]}]});
@@ -160,6 +161,16 @@ mod tests {
     // keeps the value in use, counts, and leaves its time alone.
     #[test]
     fn a_reload_takes_a_rotated_value_and_a_failed_one_keeps_it() {
+        if let Some(log) =
+            logged("secrets::tests::a_reload_takes_a_rotated_value_and_a_failed_one_keeps_it")
+        {
+            let unread = ["key", "id"].map(|key| {
+                let msg = format!("key {key} of secret license fails to read: entity not found");
+                json!({"msg": msg, "secret": "license", "key": key, "error": "entity not found"})
+            });
+            assert_eq!(log.of("function.secret_unread"), unread);
+            return;
+        }
         let r = Registry::new();
         let s = secrets(&r);
         let dir = tempfile::tempdir().unwrap();

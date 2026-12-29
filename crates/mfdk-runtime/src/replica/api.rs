@@ -1459,6 +1459,7 @@ impl<R: Route> Backend for Served<R> {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::logged::logged;
     use mfdk_replica::stamp::Lead;
     use mfdk_replica::wire::{Hello, WIRE};
     use mfdk_time::{Harness, Rate};
@@ -2231,6 +2232,14 @@ mod tests {
     // not leading, and its old leader stamps nothing it queued.
     #[test]
     fn a_gated_turn_answers_every_command_not_leading() {
+        if let Some(log) =
+            logged("replica::api::tests::a_gated_turn_answers_every_command_not_leading")
+        {
+            let msg = "2 commands answered not leading: not_leader";
+            let answered = json!({"msg": msg, "cause": "not_leader", "commands": 2});
+            assert_eq!(log.of("replica.not_leading"), [answered]);
+            return;
+        }
         let (intake, mut leader) = (intake(), leader());
         let mut parked = arrive(&intake, 1, S);
         intake.queue(Some(&mut leader));

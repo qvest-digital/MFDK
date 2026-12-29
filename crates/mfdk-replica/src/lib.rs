@@ -22,6 +22,9 @@ pub mod join;
 pub mod journal;
 pub mod kube;
 pub mod leader;
+#[cfg(test)]
+#[path = "../../mfdk-obs/tests/common/logged.rs"]
+mod logged;
 pub mod membership;
 pub mod net;
 pub mod observe;

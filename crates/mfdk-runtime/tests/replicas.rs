@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use common::logged::logged;
 use common::{
     DATA_BYTES, KEY, Lane, MAX_STATE, MS, RECEIVER, SENDER, STUCK, Set, Stop, TIMING, TOLERANCE,
     again, all_commit, check_taken, connect, decide, decide_after, decide_apart, decide_apart_at,
@@ -970,6 +971,12 @@ fn a_restart_that_finds_no_marker_reads_the_inputs_and_creates_it() {
 // starting timing the log holds.
 #[test]
 fn a_restamp_enters_the_starting_timing_its_restart_entered() {
+    if let Some(log) = logged("a_restamp_enters_the_starting_timing_its_restart_entered") {
+        let msg = "restamped the restart: restamp 1, lead 10000 ms";
+        let restamped = json!({"msg": msg, "restamps": 1, "lead_ns": 10_000 * MS});
+        assert_eq!(log.of("replica.restamped")[0], restamped);
+        return;
+    }
     let mut set = Set::of("unbounded", 3, false);
     let own = |set: &Set, k| again_with(set, k, Memory::default());
     let replicas: Vec<Replica> = (0..3).map(|k| own(&set, k)).collect();
@@ -1030,6 +1037,15 @@ fn slot_0_restarted_before_its_first_timing_enters_the_marker_s() {
 // again 2 s on, and then the marker's.
 #[test]
 fn slot_0_restarted_before_its_first_timing_waits_for_the_marker() {
+    if let Some(log) = logged("slot_0_restarted_before_its_first_timing_waits_for_the_marker") {
+        let unread = [
+            "bootstrap marker unread: timed out",
+            "no first timing entry formed: bootstrap marker: timed out",
+        ];
+        let unread = unread.map(|msg| json!({"msg": msg}));
+        assert_eq!(log.of("replica.marker_unread"), unread);
+        return;
+    }
     /// Refuses the start's read, then reads `0`.
     #[derive(Clone)]
     struct Unread(mfdk_replica::kube::Memory, std::sync::Arc<AtomicU64>);
@@ -1320,6 +1336,12 @@ fn slot_0_rejoins_when_a_call_takes_the_epoch_during_marker_creation() {
 // be added, as for a present marker, and joins the set's group.
 #[test]
 fn slot_0_hearing_a_group_at_a_first_start_joins_it() {
+    if let Some(log) = logged("slot_0_hearing_a_group_at_a_first_start_joins_it") {
+        let msg = "rejoin: slot 0 heard a group epoch at its first start";
+        let rejoin = json!({"msg": msg, "cause": "group"});
+        assert_eq!(log.of("replica.rejoin")[0], rejoin);
+        return;
+    }
     let mut set = Set::new(3, false);
     let mut replicas = start_set(&set);
     let deadline = Instant::now() + STUCK;
@@ -2403,7 +2425,9 @@ fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -
         skew: 1000 * MS,
         ..r.departure
     };
-    let mut drain = r.depart(|_| None, set);
+    // An API that cannot be read, as good as none.
+    let api = |n: &str| (n == "KUBERNETES_SERVICE_HOST").then(|| "10.0.0.1".to_owned());
+    let mut drain = r.depart(api, set);
     let mut steps: Vec<Step> = Vec::new();
     // The Drain bounds the departure: it leaves by T_gate and its drain,
     // together 185 s, longer than STUCK. The deadline, about twice that,
@@ -2451,6 +2475,11 @@ fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -
 // and leaves; from A its fence withholds while the set commits on.
 #[test]
 fn a_follower_departs_through_the_gate_and_the_set_commits_on() {
+    if let Some(log) = logged("a_follower_departs_through_the_gate_and_the_set_commits_on") {
+        let msg = "departure: the API: KUBERNETES_SERVICE_PORT is not set";
+        assert_eq!(log.of("departure.api"), [json!({"msg": msg})]);
+        return;
+    }
     let set = Set::new(3, false);
     let replicas = start_set(&set);
     let mut fences = fences(&replicas);
@@ -3086,6 +3115,14 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
 // with a T_DEL of 1 s.
 #[test]
 fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
+    if let Some(log) = logged("the_leader_deletes_a_witness_pod_a_revert_left_behind") {
+        let msg = "remedy: deleted pod tc-w-0, left behind by a revert";
+        let deleted = json!({"msg": msg, "pod": "tc-w-0"});
+        assert_eq!(log.of("remedy.deleted"), [deleted]);
+        let msg = "remedy: the API: KUBERNETES_SERVICE_PORT is not set";
+        assert_eq!(log.of("remedy.api")[0], json!({"msg": msg}));
+        return;
+    }
     let set = Set::new(2, true);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (replicas, witness) = with_witness(&set, &runtime);
@@ -3124,6 +3161,9 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
     let dir = set.path("");
     let (var, requests) = common::api(&dir, &runtime, answer);
     let turn = Duration::from_millis(100);
+    // An engine that cannot reach the API runs no remedy, and says so.
+    let portless = |n: &str| var(n).filter(|_| n != "KUBERNETES_SERVICE_PORT");
+    replicas[l].remedy(portless, (turn, Duration::from_secs(1)));
     // Each engine with a token of its own, which names it to the API.
     for (k, r) in replicas.iter().enumerate() {
         let sa = dir.join(format!("sa-{k}"));

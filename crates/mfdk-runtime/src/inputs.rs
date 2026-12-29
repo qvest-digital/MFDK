@@ -453,6 +453,7 @@ pub fn pending(
 
 #[cfg(test)]
 mod tests {
+    use crate::common::logged::logged;
     use mfdk_describe::describe::Fill;
     use mfdk_mxl::flow::{Format, digest};
 
@@ -466,6 +467,19 @@ mod tests {
     // one not opened, with both rates.
     #[test]
     fn a_pending_followed_input_says_why_it_holds_the_lane() {
+        if let Some(log) =
+            logged("inputs::tests::a_pending_followed_input_says_why_it_holds_the_lane")
+        {
+            let refused = |input, name, reason| {
+                let msg =
+                    format!("input {name} holds the lane unbuilt: its flow is refused: {reason}");
+                json!({"msg": msg, "input": input, "reason": reason})
+            };
+            let slow = "grain_rate is 50/1, expected 25/1";
+            let told = [refused(1, "wide", "width"), refused(4, "slow", slow)];
+            assert_eq!(log.of("input.refused"), told);
+            return;
+        }
         use mfdk_replica::observe::Flow as Entered;
         const RATES: &str = "grain_rate is 50/1, expected 25/1";
         let inputs = ["in", "wide", "gone", "unread", "slow"].map(spec);
@@ -754,6 +768,14 @@ mod tests {
     // taken unjudged.
     #[test]
     fn a_committed_flow_is_judged_and_a_refused_one_leaves_the_input_absent() {
+        if let Some(log) = logged(
+            "inputs::tests::a_committed_flow_is_judged_and_a_refused_one_leaves_the_input_absent",
+        ) {
+            let msg = "input 1 does not take its committed flow: odd_frame_width";
+            let refused = json!({"msg": msg, "input": 1, "reason": "odd_frame_width"});
+            assert_eq!(log.of("input.refused"), [refused]);
+            return;
+        }
         let d = def(48);
         let mut observed = Observed::default();
         for (input, definition) in [(0, Some(d.clone())), (1, Some(d.clone())), (2, None)] {
@@ -782,6 +804,7 @@ mod tests {
         });
         let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
         assert_eq!(refusals, [(1, refused)]);
+        log_refusals(refusals);
         let change = |input, state, flow| Change {
             from: 2,
             input,

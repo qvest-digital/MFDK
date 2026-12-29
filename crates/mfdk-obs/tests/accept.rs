@@ -1,18 +1,28 @@
 //! The ops listener outlives a failed accept. A binary of its own, since
 //! it lowers the process's file descriptor limit.
 
+#[path = "common/logged.rs"]
+mod logged;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
+use logged::logged;
 use mfdk_obs::ops::{self, Response};
 
 // With no descriptor left, the listener's accept fails at once. Once
 // descriptors are free again, it answers the next request.
 #[test]
 fn the_listener_keeps_accepting_after_a_failed_accept() {
+    if let Some(log) = logged("the_listener_keeps_accepting_after_a_failed_accept") {
+        let full = std::io::Error::from_raw_os_error(libc::EMFILE);
+        let failed = serde_json::json!({"msg": format!("ops listener: accept: {full}")});
+        assert_eq!(log.of("ops.accept_failed")[0], failed);
+        return;
+    }
     let listener = ops::bind(Some("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
     // SAFETY: getrlimit writes the limit into `limit`, a valid rlimit.

@@ -15,6 +15,7 @@ use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, REORDER, RETAKE, commands, commit, defaults, derives,
     enable, entry, timeline,
 };
+use common::logged::logged;
 use common::{
     Lane, MS, STUCK, Set, TIMING, again, all_commit, decide_after, decide_from, fences, formed,
     keyed, start_set, with_witness,
@@ -2588,6 +2589,17 @@ fn an_engine_hands_its_lane_the_margin_in_force_at_each_tick() {
 // same raise committed in time reaches the lanes from its apply point.
 #[test]
 fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
+    if let Some(log) = logged("a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin") {
+        let refused = log.of("input.refused").swap_remove(0);
+        let ns = |name: &str| refused[name].as_u64().unwrap();
+        let (history, need) = (ns("history_ns"), ns("need_ns"));
+        assert!(history < need);
+        let reason = "history_short";
+        let msg = format!("input 0 does not take its committed flow: {reason}");
+        let short = serde_json::json!({"msg": msg, "input": 0, "reason": reason, "history_ns": history, "need_ns": need});
+        assert_eq!(refused, short);
+        return;
+    }
     // At no margin the old timing clears the build lead at a known tick.
     let mut set = Set::new(3, false);
     set.local = |_| mfdk_replica::contact::Timing { m: 0, ..TIMING };
