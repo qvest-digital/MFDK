@@ -61,7 +61,7 @@ use mfdk_replica::contact::{Contact, LEAST_WINDOW, Tick, Timing};
 use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
-use mfdk_replica::exchange::{Exchange, tai_now};
+use mfdk_replica::exchange::{Exchange, Latest, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
 use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy, Starting};
 use mfdk_replica::leader::{Forward, Leader, Passes};
@@ -596,28 +596,40 @@ pub struct Replica {
     pub path: Option<api::Path>,
 }
 
+/// The slots of the voters among `own` and the `peers` heard. The
+/// configuration of the own log, `named`, names them: an engine back on an
+/// empty store is none until the group takes it in, also once a peer's vote
+/// request or entries reached it. Without a log, a peer counts that its own
+/// log names, or every slot while no peer holds a log.
+fn heard_voters(
+    named: &[NodeId],
+    own: (String, NodeId),
+    peers: BTreeMap<String, Latest>,
+) -> Vec<String> {
+    let grouped = |l: &Latest| l.standing.group_epoch.is_some();
+    let first = named.is_empty() && !peers.values().any(grouped);
+    let counts = |node, voter| match named.is_empty() {
+        true => voter || first,
+        false => named.contains(&node),
+    };
+    let mut heard: Vec<String> = peers
+        .into_iter()
+        .filter(|(_, l)| counts(l.node, l.voter))
+        .map(|(slot, _)| slot)
+        .chain(counts(own.1, false).then_some(own.0))
+        .collect();
+    heard.sort();
+    heard
+}
+
 impl Replica {
-    /// The slots of the voters it hears, its own included, and how many a
-    /// majority of the set needs. The log's configuration names the voters:
-    /// an engine back on an empty store is none until the group takes it
-    /// in, also once a peer's vote request or entries reached it. Without a
-    /// log, a slot that holds the group's counts, or each where none does.
+    /// The slots of the [voters it hears](heard_voters), and how many a
+    /// majority of the set needs.
     pub(crate) fn voters_heard(&self) -> (Vec<String>, usize) {
         let m = self.raft.metrics().borrow().clone();
         let named: Vec<NodeId> = m.membership_config.membership().voter_ids().collect();
-        let voter = |node, grouped: bool| match named.is_empty() {
-            true => grouped,
-            false => named.contains(&node),
-        };
-        let latest = self.exchange.latest().into_iter();
-        let slots: Vec<(String, bool)> = latest
-            .map(|(slot, l)| (slot, voter(l.node, l.standing.group_epoch.is_some())))
-            .chain([(self.slot.to_string(), voter(self.id, false))])
-            .collect();
-        let grouped = !named.is_empty() || slots.iter().any(|(_, voter)| *voter);
-        let voters = slots.into_iter().filter(|(_, voter)| *voter || !grouped);
-        let mut heard: Vec<String> = voters.map(|(slot, _)| slot).collect();
-        heard.sort();
+        let own = (self.slot.to_string(), self.id);
+        let heard = heard_voters(&named, own, self.exchange.latest());
         (heard, self.peers.len().div_ceil(2) + 1)
     }
 
@@ -3260,6 +3272,7 @@ mod tests {
     use crate::obs::tests::{obs, value};
     use crate::verifier::Hashed;
     use mfdk_describe::tick::Outcome;
+    use mfdk_replica::report::{Names, Standing};
     use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
     use serde_json::json;
@@ -4367,6 +4380,55 @@ mod tests {
         assert_eq!(f.at(2), None);
         assert_eq!(f.at(3), Some(0));
         assert_eq!(f.at(4), Some(2));
+    }
+
+    // Slot k runs as node 10 + k, or 20 + k once back on an empty store. A
+    // witness is a voter like any other, a learner a holder of a copy.
+    #[test]
+    fn only_voters_of_the_sets_log_are_heard_as_voters() {
+        let peer = |node: NodeId, grouped: bool, voter| Latest {
+            node,
+            standing: Standing {
+                group_epoch: grouped.then_some(1),
+                ..Standing::default()
+            },
+            echoes: None,
+            names: Names::default(),
+            config: None,
+            voter,
+            at: 0,
+        };
+        let voter = |node| peer(node, true, true);
+        let copy = |node| peer(node, true, false);
+        let empty = |node| peer(node, false, false);
+        let heard = |named: &[NodeId], own: NodeId, peers: Vec<Latest>| {
+            let slots = peers.into_iter().map(|l| ((l.node % 10).to_string(), l));
+            let peers = slots.collect();
+            heard_voters(named, ((own % 10).to_string(), own), peers).join(" ")
+        };
+        // A first start, before slot 0 formed the set and after.
+        assert_eq!(heard(&[], 10, vec![]), "0");
+        assert_eq!(heard(&[], 11, vec![empty(10)]), "0 1");
+        assert_eq!(heard(&[10], 10, vec![empty(11)]), "0");
+        assert_eq!(heard(&[], 11, vec![voter(10), empty(12)]), "0");
+        // A voter, alone, beside another and beside a slot back empty.
+        let three = [10, 11, 12];
+        assert_eq!(heard(&three, 10, vec![]), "0");
+        assert_eq!(heard(&three, 10, vec![voter(11)]), "0 1");
+        assert_eq!(heard(&three, 10, vec![empty(22)]), "0");
+        assert_eq!(heard(&three, 10, vec![copy(22)]), "0");
+        // Back empty beside a voter, without a log and with a copy of it.
+        assert_eq!(heard(&[], 22, vec![voter(10)]), "0");
+        assert_eq!(heard(&three, 22, vec![voter(10)]), "0");
+        // Without a log beside a copy, with voters heard and with none.
+        assert_eq!(heard(&[], 21, vec![voter(10), copy(22)]), "0");
+        let two_of_five = vec![voter(10), voter(11), copy(22)];
+        assert_eq!(heard(&[], 23, two_of_five), "0 1");
+        assert_eq!(heard(&[], 21, vec![copy(22)]), "");
+        assert_eq!(heard(&[], 23, vec![copy(22), empty(24)]), "");
+        // A joint configuration names the voters of both halves.
+        let joint = [10, 11, 12, 22];
+        assert_eq!(heard(&joint, 10, vec![voter(22)]), "0 2");
     }
 
     // A set scaled from 5 to 3 grows back to 5 by two new slots. The two

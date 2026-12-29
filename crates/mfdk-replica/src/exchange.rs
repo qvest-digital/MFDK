@@ -226,6 +226,8 @@ pub struct Latest {
     pub names: Names,
     /// The log id of the newest configuration it holds.
     pub config: Option<LogId<NodeId>>,
+    /// Whether that configuration names it a voter.
+    pub voter: bool,
     /// When it arrived, on the TAI clock.
     pub at: u64,
 }
@@ -767,6 +769,7 @@ fn take_report(
         echoes: contact.echoed(&report),
         names: report.names,
         config: report.config.id,
+        voter: report.config.contains(node),
         at,
     })
 }
@@ -963,7 +966,8 @@ mod tests {
             }
             b.period(94 * MS, |to, r| {
                 if to == 1 {
-                    receive(&mut a, r, Some(7), 95 * MS);
+                    let heard = receive(&mut a, r, Some(7), 95 * MS);
+                    assert_eq!(heard.voter, ids.contains(&2));
                 }
             });
             assert_eq!(quorum(&a), (false, false), "{group:?} {ids:?}");
