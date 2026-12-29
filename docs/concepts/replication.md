@@ -234,6 +234,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 
 Then write the Secret `<release>-<component>-peer-ca` three times, here for
 the release `timecode` and its component `tcgen`, with `jq` installed and
+the release's namespace as the default of `kubectl`:
 
 ```sh
 put() {
