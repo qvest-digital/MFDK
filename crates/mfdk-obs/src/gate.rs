@@ -107,9 +107,17 @@ pub struct Page {
     pub measuring: bool,
     /// Its own id.
     pub id: String,
-    /// Each voter of its configuration, whether it hears that one directly,
-    /// and whether it verifies that one's clock.
-    pub voters: Vec<(String, bool, bool)>,
+    pub voters: Vec<Voter>,
+}
+
+/// A voter of a page's configuration, as the page's voter sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Voter {
+    pub id: String,
+    /// It is heard directly.
+    pub direct: bool,
+    /// Its clock is verified.
+    pub clock_within: bool,
 }
 
 impl Page {
@@ -129,11 +137,15 @@ impl Page {
         let mut id = None;
         let mut voters = Vec::new();
         for voter in field(v, "voters")?.as_array().ok_or("voters")? {
-            let vid = field(voter, "id")?.as_str().ok_or("id")?.to_owned();
+            let voter_id = field(voter, "id")?.as_str().ok_or("id")?.to_owned();
             if flag(voter, "self")? {
-                id = Some(vid.clone());
+                id = Some(voter_id.clone());
             }
-            voters.push((vid, flag(voter, "direct")?, flag(voter, "clockWithin")?));
+            voters.push(Voter {
+                id: voter_id,
+                direct: flag(voter, "direct")?,
+                clock_within: flag(voter, "clockWithin")?,
+            });
         }
         let (ready, measuring) = (flag(v, "ready")?, witness && flag(v, "measuring")?);
         Ok(id.map(|id| Page {
@@ -145,11 +157,11 @@ impl Page {
     }
 
     fn hears(&self, id: &str) -> bool {
-        self.voters.iter().any(|(v, direct, _)| v == id && *direct)
+        self.voters.iter().any(|v| v.id == id && v.direct)
     }
 
     fn verifies(&self, id: &str) -> bool {
-        self.voters.iter().any(|(v, _, within)| v == id && *within)
+        self.voters.iter().any(|v| v.id == id && v.clock_within)
     }
 }
 
@@ -450,9 +462,11 @@ mod tests {
     /// The page of voter `id` whose configuration is the voters `config`,
     /// hearing `hears` directly.
     fn page(id: char, config: &str, hears: &str) -> Option<Page> {
-        let voters = config
-            .chars()
-            .map(|v| (v.to_string(), v == id || hears.contains(v), true));
+        let voters = config.chars().map(|v| Voter {
+            id: v.to_string(),
+            direct: v == id || hears.contains(v),
+            clock_within: true,
+        });
         Some(Page {
             ready: true,
             measuring: false,
@@ -936,7 +950,7 @@ mod tests {
             .unwrap();
             let mut pages: Vec<_> = config.chars().map(|v| page(v, config, config)).collect();
             assert_eq!(decide(&args, &pages, None), Ok(()));
-            pages[0].as_mut().unwrap().voters[2].2 = false;
+            pages[0].as_mut().unwrap().voters[2].clock_within = false;
             let refused = decide(&args, &pages, None).unwrap_err();
             assert_eq!(refused, "A:1 and C:1 do not verify each other's clocks");
         }
@@ -949,9 +963,9 @@ mod tests {
         .unwrap();
         let mut engines = [page('A', "ABW", "ABW"), page('B', "ABW", "ABW")];
         let witness = page('W', "ABW", "ABW");
-        engines[0].as_mut().unwrap().voters[2].2 = false;
+        engines[0].as_mut().unwrap().voters[2].clock_within = false;
         assert_eq!(decide(&args, &engines, witness.as_ref()), Ok(()));
-        engines[0].as_mut().unwrap().voters[1].2 = false;
+        engines[0].as_mut().unwrap().voters[1].clock_within = false;
         assert!(decide(&args, &engines, witness.as_ref()).is_err());
     }
 }

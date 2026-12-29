@@ -1,7 +1,8 @@
 //! What a voter measures of its peers, as series of its registry: its own
 //! send jitter, and per peer slot the age of the last report heard
 //! directly, the round trip of its own reports, the offset of the peer's
-//! clock and whether it lies within the guard, the reports sent to it and the handshakes that failed.
+//! clock and whether it lies within the guard, the reports sent to it and
+//! the handshakes that failed.
 
 use std::io;
 
