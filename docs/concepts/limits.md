@@ -424,6 +424,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   ([admission](../reference/descriptor.md#admission)), also where it is installed as a
   singleton. Audio is not affected. Offer only the singleton, or keep no state,
   and declare depth 2.
+- **A process killed while it creates a flow.** The folder `.mxl-tmp-...` it was
+  building stays in the MXL domain with the memory taken so far, up to that of
+  the whole flow, and each such kill adds one. Neither the MFDK nor libmxl's
+  garbage collection removes it. Delete the folder once no process creates a
+  flow there.
 - **NMOS takes no credentials.** Whoever reaches the port
   [can switch ports](nmos.md#connection-api).
 - **Crashes outside MFDK's threads.** A crash on a thread the function or a
