@@ -242,6 +242,18 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **A changed default of a state field.** Stored states leave out fields at their
   default, so an updated engine reads the new default where the others hold the
   old one. Keep the default, or add a new field.
+- **Inputs or ticks slower than about 1.5 a second.** Two engines can both write
+  a tick with different content where an input without a
+  [write-lateness tag](verification.md#margin-floor) runs at about 1.5 grains a
+  second or slower at depth 2, or about one at depth 1, and its MXL domain's
+  history is raised to about five of its grains, 5 s at one a second. An engine
+  keeps the record of what a tick was read with for 2 s. Where the margin, one
+  tick more at depth 2, and `D + w + 2g` (28 ms by default) reach 2 s, a tick is
+  decided after its record is gone. The margin of such an input is two of its
+  periods, or its `floorMs`, which can reach 2 s at any rate. MXL's default
+  history of 200 ms holds no grain of a flow below five a second, so such an
+  input is not read. A first start on a history too short for the margin exits
+  78, `history_short`. With one long enough nothing refuses the rate.
 - **A small clock jump.** A jump of up to half the clock guard, 3 ms by default,
   or of up to one tick where that is shorter, goes unnoticed. The rules need two
   verified clocks to lie within twice the guard of each other; clocks already at
