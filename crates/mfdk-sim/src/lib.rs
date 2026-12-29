@@ -246,6 +246,10 @@ pub struct Input {
     /// The samples per tick of an audio output; a grain without. Its units
     /// are pages of 1024 samples.
     pub block: Option<u64>,
+    /// A tick's content is made from its own read alone, as that of a
+    /// stateless function. Without, and without [`Case::class3`], an engine
+    /// folds in every read: a function wrongly declared stateless.
+    pub stateless: bool,
     /// The reads that failed, by voter and tick. A voter computes such a
     /// tick from a fill, degraded, and alike on every voter.
     pub missed: Vec<(usize, u64)>,
@@ -2428,6 +2432,7 @@ impl Sim<'_> {
             let signal = mix(before, taken);
             let content = match case.input {
                 _ if case.class3.is_some() => signal,
+                Some(ref o) if o.stateless => taken,
                 Some(_) => mix(state, fed),
                 None => taken,
             };
@@ -2549,7 +2554,10 @@ impl Sim<'_> {
                 }
                 if let Some((u, first)) = completed {
                     let of = |i| voter.hashed.get(&i).filter(|h| h.1 == commits);
-                    let hash = (first..=absolute).try_fold(0, |h, i| Some(mix(h, of(i)?.0)));
+                    // Contents are chained by `mix` too, so mixed in bare they
+                    // would cancel the memory out of a page of two ticks.
+                    let drawn = |i| Some(Rng::new(of(i)?.0).draw());
+                    let hash = (first..=absolute).try_fold(0, |h, i| Some(mix(h, drawn(i)?)));
                     match hash {
                         Some(h) if commits => contact.record_unit(unit(u, h)),
                         Some(h) => contact.record_shadow_unit(unit(u, h)),

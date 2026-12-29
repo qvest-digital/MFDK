@@ -483,6 +483,26 @@ fn a_gap_every_engine_filled_alike_resets_no_memory() {
     }
 }
 
+// Engine 2 misses reads just before an audio page, at each place of a page in
+// ticks of 960 samples. No page, not even one of only two ticks, shows its
+// memory equal to the others', so it is back only with their state.
+#[test]
+fn a_page_of_two_ticks_shows_a_wrong_memory() {
+    for seed in 0..3 {
+        for at in 100..116 {
+            let mut case = case(seed, Some(960), 3, |input, _, _| {
+                input.missed = (at..at + 3).map(|t| (2, t)).collect();
+            });
+            case.rate = Rate::new(50, 1).unwrap();
+            case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+            let o = run(&case);
+            let first = o.conflicts.first();
+            assert!(first.is_none(), "seed {seed}, from {at}: {first:?}");
+            assert!(measure(&case, &o, 3).1, "seed {seed}, from {at}: stays out");
+        }
+    }
+}
+
 // Every state took a misread at one tick and every engine resets at one tick.
 // From there they compute alike: none diverges, also where an audio page
 // began before the reset, and none takes another's state.

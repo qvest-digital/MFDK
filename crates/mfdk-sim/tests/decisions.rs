@@ -6,8 +6,8 @@ use mfdk_replica::baseline::INFLIGHT;
 use mfdk_replica::contact::{Held, Timing};
 use mfdk_replica::depart::Class;
 use mfdk_sim::{
-    Cancel, Case, Class3, Cut, Depart, Elect, Install, MS, Name, Outage, Outcome, Part, Raise, Rng,
-    Stall, run,
+    Cancel, Case, Class3, Cut, Depart, Elect, Input, Install, MS, Name, Outage, Outcome, Part,
+    Raise, Rng, Stall, run,
 };
 use mfdk_time::Rate;
 
@@ -699,4 +699,151 @@ fn many_random_late_reads_never_split_a_tick() {
     for seed in 1_000..4_000 {
         safe(&late_reads(seed));
     }
+}
+
+/// A run with hashed audio pages of 48 to 960 samples a tick, or video, on
+/// two engines and a witness or on three engines. Reads are missed on any
+/// engine, and in part a grain goes bad under one, an engine stops, parts
+/// stall and links are cut. A quarter of the functions are stateless.
+fn misreads(seed: u64) -> Case {
+    const BLOCKS: [(Option<u64>, i64); 7] = [
+        (None, 50),
+        (Some(48), 1_000),
+        (Some(48), 1_000),
+        (Some(128), 375),
+        (Some(240), 200),
+        (Some(441), 100),
+        (Some(960), 50),
+    ];
+    let mut r = Rng::new(seed ^ 0x5eed);
+    let mut case = quiet(seed, (1, 1));
+    let engines = if r.range(0, 2) == 0 { 2 } else { 3 };
+    case.witness = engines == 2;
+    let g = case.timing.g;
+    case.offsets = (0..3)
+        .map(|_| r.range(0, g) as i64 - g as i64 / 2)
+        .collect();
+    let (block, hz) = BLOCKS[r.range(0, 6) as usize];
+    case.rate = Rate::new(hz, 1).unwrap();
+    case.lead_ticks = case.timing.lead_min().div_ceil(case.tau()) + 1;
+    case.run_ms = 3_500;
+    let mut input = Input {
+        block,
+        stateless: r.range(0, 3) == 0,
+        ..Input::default()
+    };
+    if !input.stateless {
+        signal_state(&mut case);
+        case.outage = None;
+    }
+    let tau = case.tau();
+    let place = |r: &mut Rng| {
+        let engine = r.range(0, engines - 1) as usize;
+        (engine, r.range(600, 2_200) * MS / tau)
+    };
+    for _ in 0..r.range(1, 5) {
+        let (v, t) = place(&mut r);
+        let ticks = r.range(1, 3);
+        input.missed.extend((t..t + ticks).map(|t| (v, t)));
+    }
+    if r.range(0, 3) == 0 {
+        input.suspect.push(place(&mut r));
+    }
+    if r.range(0, 7) == 0 {
+        let (v, _) = place(&mut r);
+        input.crashes.push((v, r.range(700, 2_300)));
+    }
+    case.input = Some(input);
+    let parts = [Part::Process, Part::Decide, Part::Contact, Part::Clock];
+    for _ in 0..r.range(0, 3) {
+        let part = parts[r.range(0, 3) as usize];
+        let (at, len) = (r.range(600, 2_200), r.range(5, 90));
+        case.stalls
+            .push(stall(r.range(0, 2) as usize, part, at, len));
+    }
+    if r.range(0, 3) == 0 {
+        let from = r.range(0, 2) as usize;
+        let to = (from + r.range(1, 2) as usize) % 3;
+        case.cuts
+            .push(cut(from, to, r.range(600, 2_200), r.range(5, 60)));
+    }
+    case
+}
+
+/// The first tick at which another engine is back beside the only one on air,
+/// after 700 ms, and that one.
+fn back_beside(case: &Case, o: &Outcome) -> Option<(usize, u64)> {
+    let mut ticks = o.committers.range(700 * MS / case.tau()..);
+    let mut last = ticks.next()?.1;
+    ticks.find_map(|(&t, by)| match std::mem::replace(&mut last, by)[..] {
+        [alone] if by.len() > 1 && by.contains(&alone) => Some((alone, t)),
+        _ => None,
+    })
+}
+
+/// Whether every tick `o` holds two contents for is the one case that
+/// docs/concepts/limits.md names for a hashed output here, "State kept, and a
+/// read missed at the wrong moment": the engine alone on air missed a read
+/// up to 10 ms before another came back, and both wrote for 10 ms at most.
+fn documented(case: &Case, o: &Outcome) -> bool {
+    let input = case.input.as_ref().unwrap();
+    let ticks = 10 * MS / case.tau();
+    let alone = |v, t| o.committers.get(&t).is_some_and(|by| by[..] == [v]);
+    let since = |&(v, m): &(usize, u64), t| alone(v, m) && (m + 1..=m + ticks).contains(&t);
+    !input.stateless
+        && o.conflicts.iter().all(|&(t, a, b)| {
+            // The ticks in a row with two contents that this one is among.
+            let split = |t| o.conflicts.iter().any(|c| c.0 == t);
+            let first = (0..=t).rev().take_while(|&t| split(t)).last().unwrap();
+            let read = |m: &&(usize, u64)| (m.0 == a || m.0 == b) && since(m, first);
+            t - first < ticks && input.missed.iter().any(|m| read(&m))
+        })
+}
+
+/// Each run of [`misreads`], and it once more with a read missed up to 7 ms
+/// before an engine comes back, on the one alone on air until then. Returns
+/// how many split a tick as [`documented`]; none splits one otherwise, nor
+/// before that read was added.
+fn random_misreads(seeds: std::ops::Range<u64>) -> u64 {
+    let (mut split, mut known, mut aimed, mut stateless) = (vec![], 0, 0, 0);
+    for seed in seeds {
+        let mut case = misreads(seed);
+        let mut o = run(&case);
+        let again = back_beside(&case, &o);
+        let clean = o.conflicts.is_empty();
+        stateless += u64::from(case.input.as_ref().unwrap().stateless);
+        for again in [again, None] {
+            if !o.conflicts.is_empty() {
+                if clean && documented(&case, &o) {
+                    known += 1;
+                } else {
+                    println!("seed {seed}: {:?} in {case:?}", o.conflicts);
+                    split.push(seed);
+                }
+            }
+            let Some((v, back)) = again else { break };
+            let before = Rng::new(seed).range(1, (7 * MS / case.tau()).max(1));
+            case.input.as_mut().unwrap().missed.push((v, back - before));
+            aimed += 1;
+            o = run(&case);
+        }
+    }
+    println!(
+        "{} split; {known} as documented, {aimed} aimed, {stateless} stateless",
+        split.len()
+    );
+    assert!(split.is_empty(), "seeds {split:?} split");
+    assert!(aimed > 0 && stateless > 0);
+    known
+}
+
+#[test]
+fn random_faults_with_misreads_split_a_tick_only_as_documented() {
+    random_misreads(0..60);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_random_faults_with_misreads_split_a_tick_only_as_documented() {
+    assert!(random_misreads(1_000..2_000) > 0, "the limit is gone");
 }

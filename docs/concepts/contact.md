@@ -397,7 +397,10 @@ different content.
 Tests draw random faults and random late reads by seed: every change runs
 60 seeds of each, and the workflow `sim-nightly` runs 3000 of each on main
 each night or when started by hand, with the failing seeds of the random
-faults in its summary.
+faults in its summary. Of the faults that include missed reads, with audio
+pages or video, it runs 1000 seeds, most of them twice. Those may split a
+tick only as [Limits](limits.md#two-contents-for-one-tick) says of a read
+missed at the wrong moment.
 
 Further cases change the number of voters through a joint configuration
 in the log, with one of them stopping at any step of it, and lower w.
