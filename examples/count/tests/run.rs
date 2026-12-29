@@ -67,6 +67,9 @@ fn engines_that_join_by_replay_commit_the_same_count() {
     run.end();
 }
 
+/// What an engine says as it exits past its catch-up budget.
+const STALLED: &str = "mfdk: exit 75: rejoin: tick ";
+
 /// Has every engine of `set` run the fixture.
 fn run_fixture(set: &mut Set) {
     let fixture = env!("CARGO_BIN_EXE_count-replay-fault");
@@ -116,7 +119,7 @@ fn a_joiner_whose_replay_faults_logs_it_and_joins_past_it() {
     // Engine 0 holds the set's memory from the start: no engine resets
     // before it ended.
     assert!(
-        !run.said.iter().any(|s| reset(s)) || run.exits.contains(&(0, Some(75))),
+        !run.said.iter().any(|s| reset(s)) || run.said[0].contains(STALLED),
         "exits {:?}, said: {:#?}",
         run.exits,
         run.said
@@ -151,7 +154,7 @@ fn an_engine_that_misses_reads_is_back_without_a_container_restart() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_that_stood_still_is_back_without_a_container_restart() {
-    back_in_its_container("stalled", "mfdk: exit 75: rejoin: tick ", |_, preflight| {
+    back_in_its_container("stalled", STALLED, |_, preflight| {
         let children = format!("/proc/{preflight}/task/{preflight}/children");
         let engine = fs::read_to_string(children).unwrap();
         let engine: i32 = engine.trim().parse().unwrap();
