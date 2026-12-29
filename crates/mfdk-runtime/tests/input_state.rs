@@ -29,6 +29,7 @@ fn an_input_switched_off_is_disabled_and_not_filled() {
         tick_ns: 20_000_000,
     };
     let o = obs::start(&instance, Some("127.0.0.1:0")).unwrap();
+    o.health.start(0);
     let rate = Rate::new(50, 1).unwrap();
     let spec = InputSpec {
         name: "in".into(),

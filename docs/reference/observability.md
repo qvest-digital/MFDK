@@ -41,7 +41,7 @@ else may reach the port.
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
 | `/delivering` | JSON: per output, the newest tick written, null while disabled, whether the process writes at the clock, which a ready replica that withholds for its key does not, and whether an NMOS connection `disabled` it, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
 | `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, whether that voter's clock lies [within the guard](../concepts/verification.md#two-voters-apart) of its own, `clockWithin`, whether a [clock verdict](../concepts/verification.md#clock-verdicts) judges it out, `clockOut`, and what it last heard from it; a replica only, and 404 on an engine whose start is still held; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty; an engine's also its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry. The witness's also says whether it still measures w, `measuring` |
-| `/metrics` | the registry in the Prometheus text format 0.0.4 |
+| `/metrics` | the registry in the Prometheus text format 0.0.4; 503 until `/startupz` answers 200, as a counter kept across starts is not read yet |
 
 The chart's startup, readiness and liveness probes read `/startupz`,
 `/readyz` and `/livez`. The supervisor publishes the JSON pages every

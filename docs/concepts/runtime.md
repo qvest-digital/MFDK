@@ -27,6 +27,8 @@ main thread                         other threads
   --mfdk-selfcheck: the image checks, exit 0 or 78
   block SIGTERM, SIGINT, SIGHUP
   start checks             exit 78
+  load libmxl              exit 1
+  open the ops listener    exit 78
   extensions: configure ... start      exit 75 or 78
   RT process set-up
   rt.strict: a degraded step exit 78
