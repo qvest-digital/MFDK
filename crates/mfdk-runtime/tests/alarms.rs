@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use common::function::{Cmd, commands, enable};
+use common::logged::logged;
 use common::{MS, STUCK, Set, decide, decide_from, decide_hashed, fences, leading, start_set};
 use mfdk_describe::tick::Outcome;
 use mfdk_replica::decide::Stage;
@@ -58,6 +59,13 @@ fn counted(name: &str, mut turn: impl FnMut()) {
 // Three engines that computed three contents of one unit.
 #[test]
 fn a_unit_without_a_majority_hash_counts_for_its_output() {
+    if let Some(log) = logged("a_unit_without_a_majority_hash_counts_for_its_output") {
+        let alarm = log.of("replica.no_majority_hash").swap_remove(0);
+        let unit = alarm["unit"].as_u64().unwrap();
+        let msg = format!("output 0 unit {unit}: no strict majority hash");
+        assert_eq!(alarm, json!({"msg": msg, "output": 0, "unit": unit}));
+        return;
+    }
     let name = "mfdk_replica_no_majority_hash_total{output=\"out\"}";
     assert_eq!(series(name), 0.0);
     let replicas = start_set(&Set::new(3, false));
@@ -86,6 +94,13 @@ fn a_unit_without_a_majority_hash_counts_for_its_output() {
 // Two of three engines fault in `process` where no command applied.
 #[test]
 fn a_majority_halted_without_a_command_raises_the_flag() {
+    if let Some(log) = logged("a_majority_halted_without_a_command_raises_the_flag") {
+        let alarm = log.of("fault.unattributed").swap_remove(0);
+        let tick = alarm["tick"].as_u64().unwrap();
+        let msg = format!("alarm process_fault_unattributed: a majority halted at tick {tick}");
+        assert_eq!(alarm, json!({"msg": msg, "tick": tick}));
+        return;
+    }
     let name = "mfdk_replica_process_fault_unattributed";
     assert_eq!(series(name), 0.0);
     let replicas = start_set(&Set::new(3, false));
@@ -151,6 +166,14 @@ fn write(replicas: &[Replica], entry: &Entry) -> u64 {
 // A command voided for a fault once the engines ran a tick with it.
 #[test]
 fn a_command_voided_after_its_tick_ran_counts_as_reversed() {
+    if let Some(log) = logged("a_command_voided_after_its_tick_ran_counts_as_reversed") {
+        let msg = "1 commands voided for a fault after their ticks were on air";
+        assert_eq!(
+            log.of("fault.reversal")[0],
+            json!({"msg": msg, "voided": 1})
+        );
+        return;
+    }
     let name = "mfdk_replica_void_reversal_total";
     assert_eq!(series(name), 0.0);
     let replicas = start_set(&Set::new(3, false));

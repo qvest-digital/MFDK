@@ -3,6 +3,8 @@
 //! again on its store, as its pod does.
 
 mod common;
+#[path = "../../mfdk-obs/tests/common/logged.rs"]
+mod logged;
 #[path = "common/port.rs"]
 mod port;
 #[path = "common/tls.rs"]
@@ -29,6 +31,7 @@ use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
 use common::Log;
+use logged::logged;
 use tls::Ca;
 
 const MS: u64 = 1_000_000;
@@ -407,6 +410,19 @@ async fn an_instance_of_empty_stores_forms_one_group_of_every_slot() {
 // fresh.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_majority_lost_at_once_restarts_empty_at_2_plus_w() {
+    if let Some(log) = logged("a_majority_lost_at_once_restarts_empty_at_2_plus_w") {
+        let formed = log.of("replica.restarted_empty").pop().unwrap();
+        let epoch = log.of("test.formed").swap_remove(0)["epoch"].clone();
+        let msg = "restart empty: formed a new group from the configured slots";
+        let expected = serde_json::json!({"msg": msg, "epoch": epoch, "cause": "majority_lost"});
+        assert_eq!(formed, expected);
+        let rejoin = log.of("replica.rejoin").swap_remove(0);
+        let cause = rejoin["cause"].as_str().unwrap();
+        assert!(cause.starts_with("rule "), "{cause}");
+        let msg = format!("rejoin: {cause}");
+        assert_eq!(rejoin, serde_json::json!({"msg": msg, "cause": cause}));
+        return;
+    }
     majority_lost(&["0", "1", "w"], &[1, 2]).await;
 }
 
@@ -446,6 +462,9 @@ async fn majority_lost(slots: &[&'static str], lost: &[usize]) {
     for k in left {
         assert!(set.stopped[k] > before[k], "slot {k} joined fresh");
     }
+    // For the test that compares the records: the epoch the voters hold.
+    let formed = serde_json::json!({"event": "test.formed", "epoch": set.formed()});
+    println!("{formed}");
     late_append(&set, first).await;
     set.stop_all().await;
 }

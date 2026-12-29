@@ -92,6 +92,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::common::logged::{Logged, logged};
 
     // The model reads the values the log holds and writes through the
     // command path: a value comes back as the JSON it was written as, on
@@ -199,61 +200,49 @@ mod tests {
     // A refused change leaves an event that names the object by its role
     // path, or by the oid no object has, and what was answered; so does
     // one the command API is not there to take. However many come, few
-    // records are written and none is an audit record. Run in a process
-    // of its own, whose standard output holds the records.
+    // records are written and none is an audit record.
     #[test]
     fn refused_changes_leave_few_records_and_no_audit() {
         use mfdk_nmos::device::{Link as _, Write};
-        const CHILD: &str = "MFDK_IS12_REFUSED_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let ids = mfdk_nmos::Ids {
-                seed: "s".into(),
-                namespace: "n".into(),
-                instance: "i".into(),
-            };
-            let device = Device::new(&ids, "i n", ("f", "1"), (&[], &[]), &[]);
-            let c = mfdk_replica::timeline::Commands::new([].into(), [0; 32], [].into());
-            let link = Link {
-                device: Arc::new(device),
-                commands: crate::replica::Live::new(c),
-                submit: None,
-                monitors: Arc::default(),
-            };
-            link.refused(4, Some((1, 5)), 405);
-            link.refused(99, None, 404);
-            link.submit(Write::Reset { oid: 1 }).unwrap_err();
-            (0..1000).for_each(|_| link.refused(4, Some((1, 5)), 405));
+        let name = "is12::tests::refused_changes_leave_few_records_and_no_audit";
+        if let Some(Logged(records)) = logged(name) {
+            assert!((4..100).contains(&records.len()), "{records:?}");
+            for r in &records {
+                assert_eq!(
+                    (&r["kind"], &r["event"]),
+                    (&json!("event"), &json!("nmos.write_refused"))
+                );
+            }
+            let first = records.iter().take(3);
+            let first: Vec<_> = first
+                .map(|r| json!([r["object"], r["property"], r["status"], r["count"]]))
+                .collect();
+            assert_eq!(
+                first,
+                [
+                    json!([["root", "receiver-monitors"], "1p5", 405, 1]),
+                    json!([99, null, 404, 1]),
+                    json!([["root"], null, 500, 1]),
+                ]
+            );
             return;
         }
-        let name = "is12::tests::refused_changes_leave_few_records_and_no_audit";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let out = String::from_utf8(out.stdout).unwrap();
-        let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
-        let records = records.filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
-        let records: Vec<_> = records.collect();
-        assert!((4..100).contains(&records.len()), "{out}");
-        for r in &records {
-            assert_eq!(
-                (&r["kind"], &r["event"]),
-                (&json!("event"), &json!("nmos.write_refused"))
-            );
-        }
-        let first = records.iter().take(3);
-        let first: Vec<_> = first
-            .map(|r| json!([r["object"], r["property"], r["status"], r["count"]]))
-            .collect();
-        assert_eq!(
-            first,
-            [
-                json!([["root", "receiver-monitors"], "1p5", 405, 1]),
-                json!([99, null, 404, 1]),
-                json!([["root"], null, 500, 1]),
-            ],
-            "{out}"
-        );
+        let ids = mfdk_nmos::Ids {
+            seed: "s".into(),
+            namespace: "n".into(),
+            instance: "i".into(),
+        };
+        let device = Device::new(&ids, "i n", ("f", "1"), (&[], &[]), &[]);
+        let c = mfdk_replica::timeline::Commands::new([].into(), [0; 32], [].into());
+        let link = Link {
+            device: Arc::new(device),
+            commands: crate::replica::Live::new(c),
+            submit: None,
+            monitors: Arc::default(),
+        };
+        link.refused(4, Some((1, 5)), 405);
+        link.refused(99, None, 404);
+        link.submit(Write::Reset { oid: 1 }).unwrap_err();
+        (0..1000).for_each(|_| link.refused(4, Some((1, 5)), 405));
     }
 }

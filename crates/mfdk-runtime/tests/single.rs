@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{Config, Counter};
+use common::logged::{Logged, logged};
 use common::{RECEIVER, SENDER, STUCK, TIMING, check_taken, connect, descriptor};
 use mfdk_describe::describe::Domain;
 use mfdk_describe::tick::Outcome;
@@ -913,27 +914,17 @@ fn a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart() {
 
 // An applied IS-12 write leaves one audit record that names the client's
 // route, the object, the property and the answer; one refused before the
-// log leaves an event instead. Run in a process of its own, whose
-// standard output holds the records.
+// log leaves an event instead.
 #[test]
 fn an_applied_is12_write_leaves_an_audit_record() {
     let test = "a_singleton_applies_an_is12_write_and_keeps_it_across_a_restart";
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let out = String::from_utf8(out.stdout).unwrap();
-    let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
-    let records: Vec<Value> = records
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
+    let Logged(records) = logged(test).unwrap();
     let of = |kind: &str, field: &str, value: &str| {
         let of = |r: &&Value| r["kind"] == kind && r[field] == value;
         records.iter().filter(of).collect::<Vec<_>>()
     };
     let audited = of("audit", "target", "mfdk.is12");
-    assert_eq!(audited.len(), 1, "{out}");
+    assert_eq!(audited.len(), 1, "{records:?}");
     let r = audited[0];
     assert_eq!(
         json!([
@@ -947,7 +938,7 @@ fn an_applied_is12_write_leaves_an_audit_record() {
     );
     assert!(r["id"].is_string(), "{r}");
     let refused = of("event", "event", "nmos.write_refused");
-    assert!(!refused.is_empty(), "{out}");
+    assert!(!refused.is_empty(), "{records:?}");
 }
 
 // A command posted in the start hold of a later start, the journal having

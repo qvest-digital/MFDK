@@ -764,6 +764,7 @@ fn ended(end: End<Failed>) -> Result<Attempted, Failed> {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::logged::logged;
     use std::time::Instant;
 
     use mfdk_replica::join::CoreRequest;
@@ -956,6 +957,13 @@ mod tests {
     // not end the process.
     #[test]
     fn a_join_that_gives_up_exits_only_on_a_timeline_error() {
+        if let Some(log) =
+            logged("class3::tests::a_join_that_gives_up_exits_only_on_a_timeline_error")
+        {
+            let refused = json!({"msg": "core refused for good (Refused): not built"});
+            assert_eq!(log.of("replica.core_refused"), [refused]);
+            return;
+        }
         let digest = mfdk_replica::Error::UnknownDigest {
             command: "set".into(),
         };

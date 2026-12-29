@@ -7,6 +7,8 @@
 )]
 
 pub mod function;
+#[path = "../../../mfdk-obs/tests/common/logged.rs"]
+pub mod logged;
 #[path = "../../../mfdk-replica/tests/common/port.rs"]
 mod port;
 

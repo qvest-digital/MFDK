@@ -408,6 +408,7 @@ fn rejoin(why: &'static str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logged::logged;
     use crate::restart::Named;
 
     // A leader asks for a change each 100 ms: the same reason is logged
@@ -415,6 +416,19 @@ mod tests {
     // has its own.
     #[test]
     fn a_failed_change_is_logged_once_per_reason() {
+        if let Some(log) = logged("rejoin::tests::a_failed_change_is_logged_once_per_reason") {
+            let failed = [
+                ("add_learner", "not the leader"),
+                ("change_membership", "not the leader"),
+                ("add_learner", "in progress"),
+                ("add_learner", "in progress"),
+            ];
+            let failed = failed.map(
+                |(step, why)| serde_json::json!({"msg": format!("{step}: {why}"), "step": step}),
+            );
+            assert_eq!(log.of("replica.change_failed"), failed);
+            return;
+        }
         let changes = Changes::default();
         let failed = |why| Err::<(), _>(why);
         assert!(changes.note("add_learner", &failed("not the leader")));

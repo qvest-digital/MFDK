@@ -3226,6 +3226,7 @@ fn store_identity(
 mod tests {
     use super::*;
     use crate::catch::HALTED;
+    use crate::common::logged::logged;
     use crate::obs::tests::{obs, value};
     use crate::verifier::Hashed;
     use mfdk_describe::tick::Outcome;
@@ -4484,39 +4485,26 @@ mod tests {
         assert_eq!(digest(&format!("sha256:{}", "+a".repeat(32))), None);
     }
 
-    // An entry the log does not take leaves a line. Run in a process of its
-    // own, whose standard output holds the records.
+    // An entry the log does not take leaves a line.
     #[test]
     fn an_entry_past_its_bound_leaves_a_line() {
-        const CHILD: &str = "MFDK_ENTRY_REFUSED_CHILD";
         let max = mfdk_replica::entry::MAX_ENTRY;
-        if std::env::var_os(CHILD).is_some() {
-            let entry = |bytes| Entry {
-                e_ns: 0,
-                floor_ns: 0,
-                body: Body::Registered {
-                    registrar_at: 0,
-                    held: vec![("x".repeat(bytes), String::new(), String::new())],
-                },
-            };
-            assert!(entry(1).encoded().is_some());
-            assert_eq!(entry(max).encoded(), None);
+        if let Some(log) = logged("replica::tests::an_entry_past_its_bound_leaves_a_line") {
+            let refused = log.of("replica.entry_refused");
+            let max_of: Vec<_> = refused.iter().map(|r| &r["max"]).collect();
+            assert_eq!(max_of, [&json!(max)], "{refused:?}");
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture"])
-            .arg("replica::tests::an_entry_past_its_bound_leaves_a_line")
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let out = String::from_utf8(out.stdout).unwrap();
-        let records = out.lines().filter_map(|l| l.find('{').map(|at| &l[at..]));
-        let records = records.filter_map(|l| serde_json::from_str::<Value>(l).ok());
-        let refused: Vec<_> = records
-            .filter(|r| r["event"] == "replica.entry_refused")
-            .map(|r| r["max"].clone())
-            .collect();
-        assert_eq!(refused, [json!(max)], "{out}");
+        let entry = |bytes| Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Registered {
+                registrar_at: 0,
+                held: vec![("x".repeat(bytes), String::new(), String::new())],
+            },
+        };
+        assert!(entry(1).encoded().is_some());
+        assert_eq!(entry(max).encoded(), None);
     }
 
     // A target of an earlier roll would hand the output back: one that is

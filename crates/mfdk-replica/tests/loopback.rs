@@ -2,6 +2,8 @@
 //! on loopback, and certificates from one instance CA.
 
 mod common;
+#[path = "../../mfdk-obs/tests/common/logged.rs"]
+mod logged;
 #[path = "common/port.rs"]
 mod port;
 #[path = "common/tls.rs"]
@@ -37,6 +39,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use common::{Log, Shared};
+use logged::logged;
 use tls::Ca;
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(30));
@@ -3373,6 +3376,21 @@ mod two_plus_w {
     // clock is back: its own turn enters both verdicts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_leading_witness_judges_a_clock_out_and_clears_it() {
+        if let Some(log) = logged("two_plus_w::a_leading_witness_judges_a_clock_out_and_clears_it")
+        {
+            let verdict = log.of("clock.verdict").swap_remove(0);
+            let ns = |name: &str| verdict[name].as_i64().unwrap();
+            let (voter, off, bound) = (engine(2), ns("offset_ns"), ns("bound_ns"));
+            assert!(off > bound, "{verdict}");
+            let msg = format!(
+                "voter {voter}: clock judged out, {off} ns off the median, bound {bound} ns"
+            );
+            let out = serde_json::json!({
+                "msg": msg, "voter": voter.to_string(), "out": true, "offset_ns": off, "bound_ns": bound,
+            });
+            assert_eq!(verdict, out);
+            return;
+        }
         use mfdk_replica::entry::{Body, Entry};
         use std::sync::atomic::{AtomicU64, Ordering};
 

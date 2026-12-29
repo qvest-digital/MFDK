@@ -1229,7 +1229,12 @@ fn signatures_match_the_header() {
 }
 
 #[cfg(test)]
+#[path = "../../mfdk-obs/tests/common/logged.rs"]
+mod logged;
+
+#[cfg(test)]
 mod tests {
+    use super::logged::logged;
     use super::*;
 
     use std::sync::Mutex;
@@ -1459,6 +1464,15 @@ mod tests {
     // mfdk_runtime_run refuses a soft-rt-pull one.
     #[test]
     fn run_pull_refuses_a_hard_rt_domain() {
+        if let Some(log) = logged("tests::run_pull_refuses_a_hard_rt_domain") {
+            let reason =
+                "domain d is hard-rt, which mfdk_runtime_run runs, not mfdk_runtime_run_pull";
+            let refused = serde_json::json!({
+                "msg": reason, "call": "mfdk_runtime_run_pull", "reason": reason,
+            });
+            assert_eq!(log.of("c_abi.refused"), [refused]);
+            return;
+        }
         unsafe extern "C" fn body(_: *mut std::ffi::c_void, _: *mut mfdk_pull) -> mfdk_status {
             panic!("the body of a refused run");
         }

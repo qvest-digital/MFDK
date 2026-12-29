@@ -731,6 +731,7 @@ fn follow_record(
 mod tests {
     use super::*;
     use crate::common::Set;
+    use crate::common::logged::logged;
     use crate::obs::tests::{obs, value};
     use mfdk_replica::depart::T_GATE;
     use mfdk_replica::exchange::tai_now;
@@ -747,6 +748,15 @@ mod tests {
     // and asks for them.
     #[test]
     fn the_exchange_is_never_asked_for_while_the_commands_are_held() {
+        if let Some(log) =
+            logged("supervisor::tests::the_exchange_is_never_asked_for_while_the_commands_are_held")
+        {
+            let msg = "the record moved after the lane started, to a start tick too soon \
+                       to start at, or onto other definitions: diverged";
+            let moved = json!({"msg": msg, "at": 1, "moved_to": null});
+            assert_eq!(log.of("replica.start_moved"), [moved]);
+            return;
+        }
         let (_set, r) = engine();
         let free = || r.commands.timeline().try_lock().is_ok();
         // Its log records no build yet.
