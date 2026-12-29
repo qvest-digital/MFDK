@@ -642,9 +642,9 @@ fn random_faults_beside_signal_state_never_split_a_tick() {
 }
 
 // 1 holds a command back past another. It stands, so 1 diverges and joins
-// again with 0's state. Its clock is apart from 0's, so the ticks it read or
-// decided before end elsewhere than 0's, and none of them may enter the state
-// it takes. No output is hashed, so nothing would compare that state. The
+// again with 0's state. Its clock is apart from 0's, so the ticks it read
+// before end elsewhere than 0's, and none of them may enter the state it
+// takes. No output is hashed, so nothing would compare that state. The
 // random faults above run hashed alone: without a hash a read missed or a
 // memory reset during a join can split a tick, as docs/concepts/limits.md says.
 #[test]
