@@ -43,7 +43,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: {{ include "mfdk.gateName" . }}
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
     mfdk.qvest-digital.com/gate: {{ .Release.Name | quote }}

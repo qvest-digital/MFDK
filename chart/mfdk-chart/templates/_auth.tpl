@@ -79,7 +79,7 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: {{ .name }}
-  namespace: {{ .root.Release.Namespace }}
+  namespace: {{ .root.Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" .root | nindent 4 }}
   annotations:
@@ -107,7 +107,7 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: {{ include "mfdk.authName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 type: Opaque

@@ -27,13 +27,17 @@ for fixture in "$chart"/fixtures/*/; do
 
 	for mode in "$tests/modes/$name"/*.yaml; do
 		echo "kubeconform $name $(basename "$mode" .yaml)"
-		# A bare true is a bool in YAML: the release's name has to be quoted.
-		helm template true "$work/$name" -n ns1 -f "$tests/modes/cluster.yaml" -f "$mode" |
-			kubeconform -strict -summary \
-				-kubernetes-version "$KUBERNETES_VERSION" \
-				-schema-location "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/$KUBERNETES_SCHEMA_REF/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" \
-				-schema-location "https://raw.githubusercontent.com/datreeio/CRDs-catalog/$CRDS_CATALOG_REF/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
-				-schema-location "$schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+		# A bare true is a bool in YAML and a bare 2024 an integer: the names of
+		# the release and its namespace have to be quoted. The schemas of custom
+		# resources do not type the metadata, so the namespace is searched for.
+		helm template true "$work/$name" -n 2024 -f "$tests/modes/cluster.yaml" -f "$mode" >"$work/objects.yaml"
+		! grep -n "namespace: 2024" "$work/objects.yaml" || { echo "namespace not quoted" >&2; exit 1; }
+		kubeconform -strict -summary \
+			-kubernetes-version "$KUBERNETES_VERSION" \
+			-schema-location "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/$KUBERNETES_SCHEMA_REF/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json" \
+			-schema-location "https://raw.githubusercontent.com/datreeio/CRDs-catalog/$CRDS_CATALOG_REF/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+			-schema-location "$schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+			"$work/objects.yaml"
 	done
 done
 
