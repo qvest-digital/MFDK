@@ -106,7 +106,8 @@ pub fn donate(
             Err(TryRecvError::Disconnected) => return,
         };
         // A donor halted at a fault copies only once a tick settles
-        // unhalted, which may take until a command applies.
+        // unhalted, which may take until a command applies, and never comes
+        // where its state lacks a command that stands.
         if !built.load(Ordering::Acquire) || halted.load(Ordering::Acquire) {
             let _ = call.answer.send(Err(CoreRefused::NotBuilt));
             continue;
