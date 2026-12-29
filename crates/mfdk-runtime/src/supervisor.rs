@@ -305,9 +305,7 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
         let clock = ClockStatus::read(math).ok();
         obs.sample(obs::Sample {
             steps: stepped,
-            dropped: self.reports.dropped(),
-            unlocked: self.reports.unlocked(),
-            leaked: self.reports.leaked(),
+            lane: self.reports.counts(),
             kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
         });
         let standing = self.stand(now, &set);

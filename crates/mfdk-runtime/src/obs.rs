@@ -27,7 +27,7 @@ use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::series::{Peers, Timeline, Transport, Voter};
-use mfdk_rt::lane::{Fate, Found, Reason, Reopened, Report};
+use mfdk_rt::lane::{Counts, Fate, Found, Reason, Reopened, Report};
 use mfdk_rt::latest::{Reader, Writer, latest};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
@@ -993,9 +993,10 @@ impl Obs {
         self.steps.raise(s.steps);
         let dropped = self.topics.iter().map(Topic::turn).sum();
         let before = self.topics_dropped.fetch_add(dropped, Ordering::Relaxed);
-        self.telemetry_dropped.raise(s.dropped + before + dropped);
-        self.unlocked.raise(s.unlocked);
-        self.leaked.raise(s.leaked);
+        self.telemetry_dropped
+            .raise(s.lane.dropped + before + dropped);
+        self.unlocked.raise(s.lane.unlocked);
+        self.leaked.raise(s.lane.leaked);
         if let Some(tai) = s.kernel_tai {
             self.kernel_tai.set(f64::from(tai));
         }
@@ -1251,9 +1252,7 @@ impl Obs {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Sample {
     pub steps: u64,
-    pub dropped: u64,
-    pub unlocked: u64,
-    pub leaked: u64,
+    pub lane: Counts,
     pub kernel_tai: Option<i32>,
 }
 
@@ -2254,9 +2253,11 @@ pub(crate) mod tests {
         let o = obs("singleton");
         let sample = Sample {
             steps: 2,
-            dropped: 5,
-            unlocked: 1,
-            leaked: 3,
+            lane: Counts {
+                dropped: 5,
+                unlocked: 1,
+                leaked: 3,
+            },
             kernel_tai: Some(37),
         };
         o.sample(sample);
@@ -2844,10 +2845,8 @@ pub(crate) mod tests {
         o.sample(Sample::default());
         assert!(!level.has_changed().unwrap(), "handed on once");
         (1..=VALUES as u64 + 3).for_each(at);
-        let sample = Sample {
-            dropped: 5,
-            ..Sample::default()
-        };
+        let mut sample = Sample::default();
+        sample.lane.dropped = 5;
         o.sample(sample);
         o.sample(sample);
         let newest = 2 * VALUES as u64 + 7;
