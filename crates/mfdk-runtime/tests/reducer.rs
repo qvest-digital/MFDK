@@ -1935,9 +1935,10 @@ fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Durat
             let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
             let mut deadline = Instant::now() + halted + STUCK;
             let mut last = first;
-            // From when `process` panics on 0, since when every engine is
-            // halted, and the request.
+            // From when `process` panics on 0, whether the fault fell, since
+            // when every engine is halted by it, and the request.
             let mut faults_from = u64::MAX;
+            let mut fell = matches!(fault, Shared::Crash | Shared::CrashOn13);
             let mut since = None;
             let mut asked = false;
             let mut sent: Option<std::thread::ScopedJoinHandle<'_, (u16, serde_json::Value)>> =
@@ -1966,20 +1967,27 @@ fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Durat
                     let Some(p) = taken else { continue };
                     let (catch, armed) = &mut catches[e];
                     catch.call(armed, t(k), || {
-                        assert!(p != 13 && (p != 0 || k < faults_from), "the function's own");
+                        let faults = p == 13 || (p == 0 && k >= faults_from);
+                        fell |= faults;
+                        assert!(!faults, "the function's own");
                         Outcome::Write
                     });
                     computed.push((e, p));
                 }
                 let (committed, hashes) = hand_over(&mut lanes, &computed, k);
                 if computed.is_empty() {
-                    let all = *since.get_or_insert_with(Instant::now);
+                    // Before the fault fell, a slow host kept the params from
+                    // every engine.
+                    if fell {
+                        since.get_or_insert_with(Instant::now);
+                    }
+                    let long = since.is_some_and(|s| s.elapsed() >= halted);
                     // A tick jumped over on a slow host can be the one 13
                     // applied on. The fault then falls on a later one, on no
                     // command, and waits for the next command as any other.
                     let faults = replicas[0].exchange.with(|c, now| c.faults(now));
                     let on_none = faults.iter().any(|(_, f)| f.commands.is_none());
-                    if !asked && (!fault.on_command() || on_none) && all.elapsed() >= halted {
+                    if !asked && (!fault.on_command() || on_none) && long {
                         eprintln!("{fault:?}: 9 follows, faults {faults:?}");
                         asked = true;
                         deadline = Instant::now() + STUCK;
