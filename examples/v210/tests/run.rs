@@ -558,13 +558,14 @@ fn a_pending_followed_input_holds_the_lane() {
         let metrics = ops_get(&ops[0], "/metrics");
         assert!(metrics.contains(&format!("{START_HELD} 1\n")), "{metrics}");
         for addr in &ops {
+            // `/metrics` answers 503 until then.
+            page_code(addr, "/startupz", 200);
             let delivering = page(addr, "/delivering", |d| d["outputs"][0]["pending"] == true);
             assert_eq!(delivering["outputs"][0]["name"], PORT, "{delivering:#}");
             let metrics = ops_get(addr, "/metrics");
             let pending =
                 format!(r#"mfdk_output_member_state{{output="{PORT}",state="pending"}} 1"#);
             assert!(metrics.contains(&pending), "{metrics}");
-            page_code(addr, "/startupz", 200);
             assert_eq!(ops_code(addr, "/readyz"), Some(503));
         }
         // Not before the wait has passed.
