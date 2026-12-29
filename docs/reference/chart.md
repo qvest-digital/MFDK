@@ -104,7 +104,7 @@ descriptor's parameters.
 | `resources.memoryBaseMiB` | `256` | the engine's memory beside its rings, heap, signal state and a replica's store; the files of a UI directory are part of it |
 | `startup.maxSeconds` | `60` | how long the startup probe waits |
 | `identity.uid`, `identity.gid` | `65532` | the pods' user and group |
-| `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source; with NMOS an `emptyDir` gets a `domain_def.json` with an id from the release's name and namespace, and any other source holds its own |
+| `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source; with NMOS an `emptyDir` gets a `domain_def.json` with an id from the release's name and namespace, and any other source holds its own, `{"id": "<UUID>"}`: without it a function with NMOS is [not ready](../concepts/nmos.md#connection-api) |
 | `mxl.memoryFsTypes` | `[]` | further file system types, as decimal `statfs` numbers, taken as memory for the MXL domain ([runtime](../concepts/runtime.md)) |
 | `ingress.httproute.enabled`, `ingress.httproute.parentRefs` | `false`, `[]` | an HTTPRoute to the api port |
 | `ingress.hostname`, `ingress.hostnameSuffix`, `ingress.clusterDomain` | `""` | the route host |
