@@ -598,10 +598,25 @@ pub struct Replica {
 
 impl Replica {
     /// The slots of the voters it hears, its own included, and how many a
-    /// majority of the set needs.
+    /// majority of the set needs. The log's configuration names the voters:
+    /// an engine back on an empty store is none until the group takes it
+    /// in, also once a peer's vote request or entries reached it. Without a
+    /// log, a slot that holds the group's counts, or each where none does.
     pub(crate) fn voters_heard(&self) -> (Vec<String>, usize) {
-        let mut heard: Vec<String> = self.exchange.latest().into_keys().collect();
-        heard.push(self.slot.to_string());
+        let m = self.raft.metrics().borrow().clone();
+        let named: Vec<NodeId> = m.membership_config.membership().voter_ids().collect();
+        let voter = |node, grouped: bool| match named.is_empty() {
+            true => grouped,
+            false => named.contains(&node),
+        };
+        let latest = self.exchange.latest().into_iter();
+        let slots: Vec<(String, bool)> = latest
+            .map(|(slot, l)| (slot, voter(l.node, l.standing.group_epoch.is_some())))
+            .chain([(self.slot.to_string(), voter(self.id, false))])
+            .collect();
+        let grouped = !named.is_empty() || slots.iter().any(|(_, voter)| *voter);
+        let voters = slots.into_iter().filter(|(_, voter)| *voter || !grouped);
+        let mut heard: Vec<String> = voters.map(|(slot, _)| slot).collect();
         heard.sort();
         (heard, self.peers.len().div_ceil(2) + 1)
     }

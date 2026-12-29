@@ -226,7 +226,7 @@ Check `startHold` in `/status` even if the engine is [ready](#readiness).
 | Condition | What happens |
 |---|---|
 | `inputs_pending` | The lane waits for inputs. Check the listed flows. |
-| `voters_pending` | The set's log gives no timing yet. `heard` lists the voters this engine hears, `needed` a majority. With too few, check the other pods, the peer Service's DNS names and the peer ports. |
+| `voters_pending` | The set's log gives no timing yet. `heard` lists the voters this engine hears, `needed` a majority. An engine back on an empty store is left out while another slot holds the set's log: it is no voter until a majority of the voters takes it in. With too few, bring back the voters not listed: check their pods, the peer Service's DNS names and the peer ports. |
 | `lane_building` | Start stays held through the first writes. Check `/delivering`. |
 | `opening` | The engine retries a [failed build](#build-errors) while its peers run. |
 | [Permanent core refusal](joins.md#in-the-runtime) | The joiner stays up with its state unbuilt. Retries stop. |
