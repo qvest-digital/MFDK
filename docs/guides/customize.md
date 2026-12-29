@@ -227,20 +227,22 @@ Only a 200 response with `"name":"jam"` and `"status":"applied"` passes
 the check. Any other final response or 60 attempts without confirmation
 exits 1. See [Command HTTP API](../reference/http-api.md).
 
-If the set stays unready, check the restart counts and the previous
-log of a restarted pod (here slot 0):
+If the set stays unready, check the restart counts, and the log of each
+pod, or the previous one of a restarted pod (here slot 0):
 
 ```sh
 kubectl get pods -l app.kubernetes.io/instance=timecode
+kubectl logs timecode-tcgen-0
 kubectl logs --previous timecode-tcgen-0
 ```
 
 A lockstep engine that falls [beyond its catch-up budget](../concepts/scheduler.md#a-ticks-instants),
-here one tick of 20 ms, logs `beyond the catch-up budget` and exits 1.
+here one tick of 20 ms, logs `beyond the catch-up budget` and exits 75.
 At ticks of 1 ms that budget is 10 ms.
-Kubernetes restarts the container, and the engine joins again. A loaded
-or virtual machine that pauses for longer causes such a restart now and
-then; restarts that go on mean that the node cannot schedule the engine
+The engine starts again [in its container](../concepts/rt-setup.md#preflight),
+which the restart count does not show, and joins again. A loaded
+or virtual machine that pauses for longer causes that now and
+then; if it goes on, it means that the node cannot schedule the engine
 in time.
 
 If jam fails, inspect the logs above. To stop here after any result,

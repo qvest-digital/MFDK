@@ -50,7 +50,8 @@ flowchart TD
   Q -- no --> E["exit as the program did,<br/>128 + the signal's number for a signal"]
 ```
 
-So an engine that left to [rejoin its set](replication.md#restart-empty) is
+So an engine that left to [rejoin its set](replication.md#restart-empty), also
+one that stood still past its [catch-up budget](scheduler.md#a-ticks-instants), is
 back after the join alone, without the kubelet's restart back-off of up to
 5 minutes. Its container does not restart: the preflight writes `starts the
 engine again to rejoin, N of at most 10 in 10 min` to stderr, and
