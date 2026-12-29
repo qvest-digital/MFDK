@@ -7,25 +7,28 @@ use mfdk_obs::log::events;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-// Every event of the list has a row in the reference's table, and
-// every row names an event of the list.
+// Every event of the list has a row in the reference's table with its
+// level, and every row names an event of the list.
 #[test]
 fn the_reference_documents_each_event() {
     let doc =
         std::fs::read_to_string(Path::new(ROOT).join("docs/reference/observability.md")).unwrap();
     let table = doc.split("| event | level | when |").nth(1).unwrap();
-    let documented: Vec<&str> = table
-        .lines()
-        .skip(2)
-        .take_while(|l| l.starts_with('|'))
-        .flat_map(|l| l.split('|').nth(1).unwrap().split('`').skip(1).step_by(2))
-        .collect();
-    let listed: Vec<&str> = events::ALL.iter().map(|e| e.id).collect();
-    for id in &listed {
-        assert!(documented.contains(id), "{id} is not documented");
+    let mut documented = Vec::new();
+    for row in table.lines().skip(2).take_while(|l| l.starts_with('|')) {
+        let cells: Vec<&str> = row.split('|').collect();
+        let ids = cells[1].split('`').skip(1).step_by(2);
+        let levels = cells[2].trim().split(", ").cycle();
+        documented.extend(ids.zip(levels));
     }
-    for id in &documented {
-        assert!(listed.contains(id), "{id} is not in events::ALL");
+    let listed: Vec<_> = (events::ALL.iter())
+        .map(|e| (e.id, e.level.name()))
+        .collect();
+    for event in &listed {
+        assert!(documented.contains(event), "{event:?} is not documented");
+    }
+    for event in &documented {
+        assert!(listed.contains(event), "{event:?} is not in events::ALL");
     }
 }
 
