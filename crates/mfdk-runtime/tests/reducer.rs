@@ -2296,15 +2296,17 @@ fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Durat
                 if all && hashes[0] == 9 {
                     break;
                 }
+                // Voided: every engine resumed on the state before it, whether or
+                // not a tick without params was seen here.
+                if all && fell && fault.on_command() {
+                    break;
+                }
                 if all && since.is_none() && sent.is_none() && faults_from == u64::MAX {
                     match fault {
                         Shared::PanicOn13 => sent = Some(s.spawn(|| send(13))),
                         Shared::CrashOn13 => {}
                         _ => faults_from = k + 1,
                     }
-                } else if all && since.is_some() && fault.on_command() {
-                    // Voided: every engine resumed on the state before it.
-                    break;
                 }
             }
         });
