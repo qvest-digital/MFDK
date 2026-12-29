@@ -330,8 +330,8 @@ groups:
           ) < 3600
         labels: {severity: warning}
       # A slot rejoining by exit 75 again and again, every cause together.
-      # The count persists in the restart record, so it rises across the
-      # container's restarts.
+      # The count persists in the restart record, so it rises across starts,
+      # also those the container's restart count does not show.
       - alert: MfdkReplicaRejoining
         expr: sum by (namespace, release, pod) (increase(mfdk_replica_rejoins_total[30m])) > 2
         labels: {severity: warning}

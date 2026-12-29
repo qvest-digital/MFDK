@@ -157,8 +157,11 @@ input off for all: set every node an engine can run on. A longer history
 takes more [memory](../reference/chart.md#pods).
 
 The message of every exit but a clean one is logged as `exit.failed`
-and written to `/dev/termination-log`, which Kubernetes shows as the
-container's last termination reason. The log, the metrics and the ops
+and written to `/dev/termination-log`, or the file `MFDK_TERMINATION_LOG`
+names, which Kubernetes shows as the container's last termination reason.
+After a `rejoin` the [preflight](rt-setup.md#preflight) starts the engine
+again in its container, up to 10 times in 10 minutes, so Kubernetes shows
+neither a restart nor the message, and the log goes on. The log, the metrics and the ops
 listener are in [Observability](../reference/observability.md).
 
 ### An unready pod
@@ -169,7 +172,8 @@ after a restart. Replace `POD` with the pod name.
 
 | symptom | check |
 |---|---|
-| exit 75 | Domain access, device availability or the `rejoin` termination message above |
+| exit 75 | Domain access, device availability or the `rejoin` termination message above, which is there after more than 10 rejoins in 10 minutes |
+| unready now and then, no restart | `replica.rejoin` in the log: the engine rejoins, see [`MfdkReplicaRejoining`](../reference/observability.md#dashboards-and-alerts) |
 | exit 1, 70 or 73 | The [exit codes](#exit-codes) above; the termination message names the cause |
 | exit 78 | [Start checks](#start-checks) and the input history requirements above for `history_short` |
 | `unable to retrieve container logs` | The container is gone; its termination message in `kubectl describe pod POD` names the cause |

@@ -116,9 +116,9 @@ The state on air is the set's. The engines in doubt come back with it:
   the bad tick. Equal, it commits again. Different, it diverges, also where
   that peer is the only one that commits, and takes that peer's state as a
   [joiner](joins.md#a-class-3-join) does, one engine at a time. For that it
-  [exits 75](replication.md#restart-empty) and its container starts again,
-  so a repair takes a start of the process and the join. The kubelet backs
-  off a container that restarts often.
+  [exits 75](replication.md#restart-empty) and is started again, so a repair
+  takes a start of the process and the join. The kubelet's back-off comes
+  on top only after 10 repairs in 10 minutes.
 - With every state in doubt, one engine commits by its rank, at equal ranks
   the lowest id. The content can jump there. It keeps its state unless
   every engine it hears missed a read; then it

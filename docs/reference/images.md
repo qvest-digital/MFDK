@@ -15,7 +15,8 @@ A function image is `FROM mfdk-runtime` with one binary. A Rust
 function links the runtime crates statically and loads libmxl from
 `/opt/mxl/lib/libmxl.so.1`; a C function links `libmfdk.so.<major>`,
 which sits in the loader's directory for the arch. The image's entrypoint runs the binary
-through the CPU baseline check:
+through the [preflight](../concepts/rt-setup.md#preflight), which checks the
+CPU baseline and starts an engine that left to rejoin its set again:
 
 ```text
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/<function>"]
