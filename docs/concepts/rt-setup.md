@@ -105,7 +105,8 @@ open, the unread half of each channel ring of an audio input, and each
 slot of an output's member flow on its first lap, still fault on the
 tick thread.
 
-`setup::thread` runs on each thread before its loop:
+`setup::thread` runs first on the threads that run `process`, `reduce` or
+`derive` and on the pull clock:
 
 | step | what | for |
 |---|---|---|
@@ -116,8 +117,8 @@ tick thread.
 | `fifo` | SCHED_FIFO at the thread's priority (see the scheduler's priorities) | hard-rt tick threads in every mode, pull clock only with `rt.mode: capabilities` |
 | `signals` | every signal blocked but SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, which a fault raises: the kernel forces a blocked hardware fault to its default action, past the fault record's handler | every thread |
 
-The setup helper can set a contact priority. The runtime leaves
-[contact threads](runtime.md#threads) at SCHED_OTHER.
+The runtime's [other threads](runtime.md#threads), the contact threads among
+them, run at SCHED_OTHER without it.
 
 A refused SCHED_FIFO tells its cause apart: no CAP_SYS_NICE and an RT
 priority limit below the priority, or the permission held and the kernel
