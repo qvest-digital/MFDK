@@ -286,6 +286,15 @@ A set withholds a tick rather than write it differently. These cases remain.
   answers 503.
 - **The only engine with a memory hangs.** The others wait for it while its
   reports go on. Restart it; its `/livez` answers 503.
+- **The only engine with a memory halts on a command its state lacks.** Its
+  `reduce` failed on a command that already stood, and no other engine has a
+  memory any more. New ones wait for it, and the output is dark. [Delete the
+  halted engine's pod too](faults.md#an-engine-that-faults-alone), once a new
+  one votes. If the halted one had to write a snapshot before, the output stays
+  dark, also for a function without a signal state: delete every pod of the
+  set, which loses the commands. Replacing the halted engine while another one
+  commits avoids both. A halted engine without a memory, as after a restart whose join
+  did not complete, is not waited for: the next case holds.
 - **The last engine with a memory is lost.** After 1 s without one the set
   starts from the [initial signal
   state](commit-and-withhold.md#no-engine-with-a-memory). The pause is 1 to

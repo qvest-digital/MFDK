@@ -350,7 +350,9 @@ flowchart LR
   tick settled that no fault or command halted, while a core request
   waits whose horizon the tick's boundary reaches, and the donor thread
   answers the request with it. While its last tick halted, the donor
-  refuses a request as not built, and the joiner asks again later. A
+  refuses a request as not built, and the joiner asks again later. A donor
+  halted on [a command that already
+  stood](faults.md#an-engine-that-faults-alone) refuses every one. A
   joiner starts unbuilt. Its tick thread takes each tick's params but
   runs no `process`, and withholds the tick as suspect (`no state
   before the hand-off`) until it takes the replay's offer; from that

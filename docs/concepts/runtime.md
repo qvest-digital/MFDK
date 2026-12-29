@@ -183,7 +183,9 @@ after a restart. Replace `POD` with the pod name.
 To replace one engine or the witness, delete its pod only while every
 other voter, the witness included, is ready. The set writes only with a
 majority of its voters, and a pod deleted beside one that is down can
-take it: the output stops, and commands held in memory can be lost.
+take it: the output stops, and commands held in memory can be lost. One case
+needs it with no engine ready: [a halted one is the only one with a
+memory](faults.md#an-engine-that-faults-alone).
 
 To drain a node, run
 `kubectl drain NODE --ignore-daemonsets --delete-emptydir-data`, one node at

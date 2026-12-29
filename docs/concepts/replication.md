@@ -493,13 +493,17 @@ kept, and counts as one that may differ ([joins](joins.md#shadow)).
 A snapshot taken between a command's apply point and its decision already
 holds the wrong state, and no log above it corrects that. So a voter puts
 its own snapshot off while a decision contradicted its state or it holds a
-command back, until the log used up its share of the store bound. An
-engine that applied the command in time does not know that a decision will
-drop it, and can still take such a snapshot. It then stays diverged
+command back, until the log used up its share of the store bound. It does
+so too while a command that a fault verdict let stand is still pending, and a
+snapshot it has to take then counts as diverged. An engine that applied the
+command in time does not know that a decision will drop it, and can still
+take such a snapshot. It then stays diverged
 (`replica.recomputed` with `recomputed` false) until it takes a peer's
 state. A set whose engines are all in that case stays dark. So does one where
 one engine is halted on a command that stands and all others are in that
-case, until a later command applies and ends the halt. Each logs
+case, until a later command applies and ends the halt. None ends that of
+an engine whose `reduce` faulted on a command that [already
+stood](faults.md#an-engine-that-faults-alone). Each diverged engine logs
 `replica.diverged` with a null `unit`, and `MfdkReplicaDiverged` fires.
 Then only deleting every pod of the set is left, which starts it on the
 default state.
