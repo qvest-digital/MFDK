@@ -342,6 +342,42 @@ fn a_singleton_keeps_the_margin_its_inputs_raised_at_the_start() {
     engines.end();
 }
 
+// A flow of another format in the place of an input's is not opened, and the
+// function says so.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_input_flow_of_another_format_is_told() {
+    let mut b = Booking::new("other-format");
+    configure(&mut b, r#"{"enabled":false,"witness":false}"#);
+    let dir = b.dir.join("mxl");
+    let sources = Sources::start(&dir);
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let rest = lines(&mut child);
+    wait_for(&rest, "mfdk: ready");
+    let engines = Engines(vec![(child, rest)]);
+    drop(sources);
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let def = FlowDef {
+        id: MEMBERS[0].1.into(),
+        label: "data".into(),
+        group_hint: "source:data".into(),
+        lateness: None,
+        its_shift: Vec::new(),
+        ordered_merge: false,
+        rate: Rate::new(50, 1).unwrap(),
+        essence: Essence::Data { max_bytes: 64 },
+    };
+    let _data = domain.grain_writer(&def).unwrap();
+    let deadline = Instant::now() + STUCK;
+    let told = "mfdk: input audio-in-02: its flow is not opened: ";
+    while {
+        let left = deadline.saturating_duration_since(Instant::now());
+        !engines.0[0].1.recv_timeout(left).unwrap().starts_with(told)
+    } {}
+}
+
 /// The flows sources started late write, in the order of the members'
 /// names: a singleton's, a replicated generator's, which is merged in
 /// order, and one that names no lateness.

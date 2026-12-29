@@ -113,18 +113,25 @@ fn oidc(var: &dyn Fn(&str) -> Option<String>, series: &Auth) -> Result<Authentic
         .spawn(move || {
             loop {
                 std::thread::sleep(RELOAD);
-                match keyring(&dir) {
-                    Ok(keys) => reload.set_keys(keys),
-                    Err(e) => log::log(
-                        events::AUTH_SESSION_KEYS_FAILED,
-                        "the session keys could not be read; the keys held stay",
-                        json!({ "error": e }),
-                    ),
+                if let Some(keys) = read_again(&dir) {
+                    reload.set_keys(keys);
                 }
             }
         })
         .map_err(|e| format!("session key thread: {e}"))?;
     Ok(signin)
+}
+
+/// The keyring of `dir`, or a log line that it could not be read.
+fn read_again(dir: &str) -> Option<Keyring> {
+    let failed = |e: &String| {
+        log::log(
+            events::AUTH_SESSION_KEYS_FAILED,
+            "the session keys could not be read; the keys held stay",
+            json!({ "error": e }),
+        )
+    };
+    keyring(dir).inspect_err(failed).ok()
 }
 
 /// The keyring of directory `dir`: each file a key, named by its file
@@ -149,6 +156,7 @@ pub fn keyring(dir: &str) -> Result<Keyring, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::logged::logged;
     use mfdk_api::{Method, header};
 
     fn authenticator(var: impl Fn(&str) -> Option<String>) -> Result<Authenticate, String> {
@@ -244,6 +252,21 @@ mod tests {
         assert!(authenticator(env(&[oidc, issuer, client])).is_ok());
         let origin = ("MFDK_PUBLIC_ORIGIN", "https://fn.test");
         assert!(refused(&[oidc, issuer, client, origin]).contains("MFDK_SESSION_KEYS"));
+    }
+
+    // A reload that cannot read the session keys says so.
+    #[test]
+    fn a_reload_without_session_keys_is_logged() {
+        if let Some(log) = logged("auth::tests::a_reload_without_session_keys_is_logged") {
+            let records = log.of("auth.session_keys_failed");
+            let error = records[0]["error"].as_str().unwrap();
+            assert!(error.ends_with(": no session key"), "{error}");
+            let msg = "the session keys could not be read; the keys held stay";
+            assert_eq!(records[0], json!({"msg": msg, "error": error}));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_again(dir.path().to_str().unwrap()).is_none());
     }
 
     // The session keys are the files of a mounted Secret; its hidden

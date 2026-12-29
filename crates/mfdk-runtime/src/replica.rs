@@ -4599,6 +4599,39 @@ mod tests {
         assert_eq!(entry(max).encoded(), None);
     }
 
+    // The units a full ring had no room for are told once, and a fault
+    // record that cannot be emptied is told: a device cannot be truncated.
+    #[test]
+    fn the_decider_tells_units_not_recorded_and_a_record_not_cleared() {
+        if let Some(log) =
+            logged("replica::tests::the_decider_tells_units_not_recorded_and_a_record_not_cleared")
+        {
+            let msg = "2 units withheld in shadow not recorded: ring full";
+            let units = json!({"msg": msg, "units": 2});
+            assert_eq!(log.of("replica.shadow_unrecorded"), [units]);
+            let msg = "fault record not cleared: Invalid argument (os error 22)";
+            assert_eq!(log.of("fault.record_not_cleared"), [json!({"msg": msg})]);
+            return;
+        }
+        let set = crate::common::Set::new(3, false);
+        let r = set.engine(0, [7; 32]).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
+        let splice = Splice::new(0, rate, 1, false);
+        let shadow = crate::common::shadow();
+        let (mut fence, mut decider, _) =
+            super::fence(&r, vec![splice], vec![true], 1, ring(1).1, shadow);
+        fence.shadowed = Some((1, false, 0));
+        for _ in 0..IN_FLIGHT + 2 {
+            fence.withheld(1, 0, Content::Grain(&[7; 8]));
+        }
+        decider.turn(&Harness);
+        decider.turn(&Harness);
+        let (device, _) = Record::open(std::path::Path::new("/dev/null")).unwrap();
+        decider.record = Box::leak(Box::new(device));
+        decider.clear_record();
+        r.stop();
+    }
+
     // A target of an earlier roll would hand the output back: one that is
     // not read again is forgotten.
     #[test]

@@ -655,22 +655,27 @@ fn a_lockstep_set_of_three_runs() {
     Set::new("n3", 3, false).run();
 }
 
-/// Makes `instances` take 500 ms for the memory lock, which runs once the
-/// lane is built: a library `name` that the dynamic linker puts before
-/// libc's `mlockall`. Built in cargo's directory, as an instance's can be
+/// Has the dynamic linker put the C `source` before libc in `instances`, as
+/// a library `name`. Built in cargo's directory, as an instance's can be
 /// mounted `noexec`.
-fn lock_slowly(name: &str, instances: &mut [Booking]) {
-    let source = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.c"));
-    let library = source.with_extension("so");
-    let slow = "#include <sys/syscall.h>\n#include <unistd.h>\n\
-                int mlockall(int flags) { usleep(500000); return syscall(SYS_mlockall, flags); }\n";
-    fs::write(&source, slow).unwrap();
+fn preload(name: &str, source: &str, instances: &mut [Booking]) {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.c"));
+    let library = file.with_extension("so");
+    fs::write(&file, source).unwrap();
     let mut cc = Command::new("cc");
     cc.args(["-D_GNU_SOURCE", "-shared", "-fPIC", "-o"]);
-    assert!(cc.args([&library, &source]).status().unwrap().success());
+    assert!(cc.args([&library, &file]).status().unwrap().success());
     for b in instances {
         b.set("LD_PRELOAD", library.to_str().unwrap());
     }
+}
+
+/// Makes `instances` take 500 ms for the memory lock, which runs once the
+/// lane is built.
+fn lock_slowly(name: &str, instances: &mut [Booking]) {
+    let slow = "#include <sys/syscall.h>\n#include <unistd.h>\n\
+                int mlockall(int flags) { usleep(500000); return syscall(SYS_mlockall, flags); }\n";
+    preload(name, slow, instances);
 }
 
 // A set-up that takes many ticks between the lane's build and its loop
@@ -682,6 +687,41 @@ fn a_set_whose_set_up_takes_many_ticks_runs() {
     let mut set = Set::new("slow-n3", 3, false);
     lock_slowly("slow-n3", &mut set.engines);
     set.run();
+}
+
+// A step of the clock an engine reads reaches its series and its log. The
+// clock steps back, as a step ahead can end the engine past its catch-up
+// budget.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_clock_step_is_counted_and_logged() {
+    let mut set = Set::new("clock-step", 3, false);
+    let stepped = set.dir.join("stepped");
+    let source = format!(
+        "#include <errno.h>\n#include <sys/syscall.h>\n#include <time.h>\n#include <unistd.h>\n\
+         int clock_gettime(clockid_t id, struct timespec *t) {{\n\
+           int r = syscall(SYS_clock_gettime, id, t), e = errno;\n\
+           if (r == 0 && id == CLOCK_TAI && access(\"{}\", F_OK) == 0) t->tv_sec -= 1;\n\
+           errno = e;\n\
+           return r;\n\
+         }}\n",
+        stepped.display()
+    );
+    preload("clock-step", &source, &mut set.engines[2..]);
+    let (engines, said) = set.start();
+    let ops = said[2]
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap();
+    let steps = || process::series(ops, "mfdk_clock_steps_total");
+    assert_eq!(steps(), 0.0);
+    fs::write(&stepped, "").unwrap();
+    wait_for(&engines.0[2].1, "mfdk: the clock stepped, 1 steps so far");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while steps() < 1.0 {
+        assert!(Instant::now() < deadline, "the step is not in the series");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 // Nor does a singleton skip the ticks of that time: it starts after them.
