@@ -432,27 +432,58 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
     engines.end();
 }
 
-// The sources say that they write long before their samples' time, so the
-// start asks for no margin. An audio input takes 12 ms at least, so each one
-// opened raises the margin as far as the raise allowance of 1 ms lets it. That
-// is before the first tick is chosen, and the choice leaves it so. The flow's
-// definition counts the allowance in from the start, and the Node API gives
-// the margin in force: the two agree only where the raise is kept.
-#[test]
-#[ignore = "needs the domain runtime at /opt/mxl"]
-fn a_singleton_keeps_the_margin_its_inputs_raised_at_the_start() {
-    let mut b = Booking::new("margin");
+/// A singleton that reads the members from sources that say they write
+/// 50 ms ahead, so its start asks for no margin, with a raise allowance of
+/// 1 ms: its configuration, Node API, sources, operations API and process.
+fn early_singleton(name: &str) -> (Booking, String, Sources, String, Engines) {
+    let mut b = Booking::new(name);
     configure(&mut b, r#"{"enabled":false,"witness":false}"#);
     let nmos = process::free();
     b.set("MFDK_NMOS_LISTEN", &nmos);
     b.set("MFDK_API_LISTEN", "127.0.0.1:0");
     b.set("MFDK_AUTH_MODE", "off");
-    let early = MEMBERS.map(|(_, id, value)| (id, value, Some(-50_000_000), false));
-    let _sources = Sources::of(&b.dir.join("mxl"), early);
+    let sources = Sources::of(&b.dir.join("mxl"), written(-50_000_000));
     let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let rest = lines(&mut child);
-    wait_for(&rest, "mfdk: ready");
-    let mut engines = Engines(vec![(child, rest)]);
+    let said = wait_for(&rest, "mfdk: ready");
+    let mut said = said.lines();
+    let ops = said.find_map(|l| l.strip_prefix("mfdk: ops listener on "));
+    let ops = ops.unwrap().to_owned();
+    (b, nmos, sources, ops, Engines(vec![(child, rest)]))
+}
+
+/// The members' flows, tagged with the write lateness `w`.
+fn written(w: i64) -> [(&'static str, f32, Option<i64>, bool); 3] {
+    MEMBERS.map(|(_, id, value)| (id, value, Some(w), false))
+}
+
+/// The metrics page at `ops` once `line` holds for one of its lines.
+fn page_with(ops: &str, line: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let page = process::ops_get(ops, "/metrics");
+        if page.lines().any(&line) {
+            return page;
+        }
+        assert!(Instant::now() < deadline, "not in:\n{page}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const CAPPED: &str = "mfdk_replica_raise_capped{field=\"margin_ceiling\"}";
+
+// Opening flows whose tag needs no margin asks for none: the default floor
+// of 12 ms, far past the raise allowance, is for a flow without the tag. The
+// flow's definition counts the allowance in from the start, and the Node API
+// gives the margin in force, that much less.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_opens_tagged_inputs_at_the_margin_of_its_start() {
+    let (b, nmos, _sources, ops, mut engines) = early_singleton("margin");
+    // An input's tick is reported after its open.
+    let ticked = |l: &str| l.starts_with("mfdk_input_ticks_total{") && !l.ends_with(" 0");
+    let page = page_with(&ops, ticked);
+    assert!(page.contains(&format!("\n{CAPPED} 0\n")), "{page}");
     let lateness = |flow: &serde_json::Value| -> i64 {
         let tag = &flow["tags"]["urn:x-mfdk:write-lateness-ns"][0];
         tag.as_str().unwrap().parse().unwrap()
@@ -460,18 +491,31 @@ fn a_singleton_keeps_the_margin_its_inputs_raised_at_the_start() {
     let def = b.dir.join(format!("mxl/{FLOW}.mxl-flow/flow_def.json"));
     let def = std::fs::read_to_string(def).unwrap();
     let published = lateness(&serde_json::from_str(&def).unwrap());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let path = "/x-nmos/node/v1.3/flows/";
-        let (_, flows) = process::request("GET", &nmos, path, "").unwrap();
-        let flows: serde_json::Value = serde_json::from_str(&flows).unwrap();
-        let short = published - lateness(&flows[0]);
-        if short == 0 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{short} ns short of the raise");
-        thread::sleep(Duration::from_millis(50));
+    let path = "/x-nmos/node/v1.3/flows/";
+    let (_, flows) = process::request("GET", &nmos, path, "").unwrap();
+    let flows: serde_json::Value = serde_json::from_str(&flows).unwrap();
+    assert_eq!(published - lateness(&flows[0]), 1_000_000);
+    engines.end();
+}
+
+// Sources created again under the same ids now say that they write 40 ms
+// late. The margin that takes is far past the raise allowance of 1 ms, so
+// the instance cannot read them in time for good, and says so.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_reports_a_tagged_input_past_its_allowance() {
+    let (b, _, sources, ops, mut engines) = early_singleton("past");
+    let page = process::ops_get(&ops, "/metrics");
+    assert!(page.contains(&format!("\n{CAPPED} 0\n")), "{page}");
+    drop(sources);
+    let dir = b.dir.join("mxl");
+    for (_, id, _) in MEMBERS {
+        let _ = std::fs::remove_dir_all(dir.join(format!("{id}.mxl-flow")));
     }
+    let _sources = Sources::of(&dir, written(40_000_000));
+    let page = page_with(&ops, |l| l == format!("{CAPPED} 1"));
+    let refused = "mfdk_replica_raise_refused_total{field=\"margin_ceiling\"} 1";
+    assert!(page.lines().any(|l| l == refused), "{page}");
     engines.end();
 }
 

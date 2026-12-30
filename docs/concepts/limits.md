@@ -115,10 +115,11 @@ update only while every engine is ready.
   nodes with mxl-k8s 1.1.0-rc.76, not guaranteed: up to 45 ms of audio at 1 ms
   ticks missing at each upgrade, and of a data flow at 50 ticks a second at most one
   tick, once five. The engines missed no tick.
-- **The start of a merged audio flow.** Wherever a node builds the merged flow
-  anew, also as its first reader there opens it, the first tick can start with
-  silence. A reader that looks back past that tick finds silence too, although
-  the engines wrote content then.
+- **The start of a merged flow.** Wherever a node builds the merged flow
+  anew, also as its first reader there opens it, the first tick of audio can
+  start with silence. A reader that looks back past that tick finds silence
+  too, although the engines wrote content then. A video or data flow starts at
+  the newest grain, and a read of an earlier one fails.
 
 ### A refused update
 
@@ -147,7 +148,8 @@ update only while every engine is ready.
   keeps its commands. An upgrade to the old version instead can be refused by the
   [roll gate](../reference/chart.md#roll-gate), which counts the failed engine
   as down. Without a witness, delete a pod of the failed version that
-  [stays](departures.md#the-pod-a-revert-left-behind). The
+  [stays](departures.md#the-pod-a-revert-left-behind), but only while
+  [every other voter is ready](runtime.md#an-unready-pod). The
   [steps](../reference/chart.md#after-a-refused-or-stuck-upgrade) are in the
   chart's reference.
 - **A chart rendered without the cluster.** Applied to a running instance it
@@ -302,7 +304,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   state](commit-and-withhold.md#no-engine-with-a-memory). The pause is 1 to
   2.5 s in the simulation, and longer where an engine first finishes the replay
   of a copy.
-- **A bad read on every engine that keeps state.** The set
+- **A bad read, a `Suspect` result or a panic of `process` on every engine that
+  keeps state.** The set
   [resets its memory](commit-and-withhold.md#a-reset-of-the-memory): a short
   pause and a jump, at 1 ms ticks one jump per engine. An engine does so at
   most once in 60 s; in between, or once such a tick was written, a wrong

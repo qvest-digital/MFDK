@@ -4677,7 +4677,7 @@ pub(crate) mod tests {
         assert!(c.diverged(), "faulted, stands");
         let mut c = setup(false);
         fault_verdict(&mut c, 3, slot, None);
-        assert!(!c.diverged(), "applied, stands");
+        assert!(!c.diverged() && c.sound(), "applied, stands");
         fault_verdict(&mut c, 4, slot, Some((Stage::Derive, 9 * S)));
         assert!(c.diverged(), "applied, voided");
         assert_eq!(c.reversals(), 0, "no tick from it processed");

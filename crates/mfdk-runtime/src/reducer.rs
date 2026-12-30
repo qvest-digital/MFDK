@@ -948,6 +948,7 @@ where
     if let Some(fault) = &log.recorded {
         reducer.restart(log.commands.timeline(), fault, |_| false, Some(&mut armed))?;
     }
+    let mut capped = false;
     for k in first.. {
         let Some(Times { start, due, .. }) = schedule.times(k) else {
             return Ok(());
@@ -972,6 +973,16 @@ where
         let config = reducer.reduction.config;
         let observed = log.observed();
         let floors = observed.floors(start, floor);
+        // The lane reports an untagged floor past the ceiling as it opens
+        // the flow.
+        let past = floors.tagged > most;
+        if past
+            && !capped
+            && let Some(o) = crate::obs::get()
+        {
+            o.margin_ceiling();
+        }
+        capped = past;
         let held = margin.load(Ordering::Acquire);
         let m = floors.tagged.max(floors.untagged).min(most).max(held);
         if m > held {

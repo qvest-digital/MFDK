@@ -249,6 +249,11 @@ jq -cjS --argjson ext "$ext" \
 does not hold the version. The start compares the lock's bytes, so keep
 it as `jq` writes it: keys sorted, no white space, no newline at the end.
 
+With `rt.mode` `capabilities`, the self-check also exits 78 until
+`setcap cap_ipc_lock,cap_sys_nice=p` ran on the binary, last in a build stage
+as in the scaffold's
+[`Dockerfile`](../../crates/mfdk-cli/templates/rust/Dockerfile).
+
 ## Compatibility
 
 - `MFDK_ABI_MAJOR` is the library's SONAME suffix. `mfdk_runtime_create`

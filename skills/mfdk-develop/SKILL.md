@@ -142,7 +142,8 @@ docker run --rm -v "$PWD:/w" -w /w -u "$(id -u):$(id -g)" -e HOME=/tmp \
 The self-check prints nothing and exits 0. The chart in `target/chart`
 takes its values as
 [Rendering a chart](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/chart.md#rendering-a-chart)
-shows.
+shows. To update a running instance, give each new image a tag of its own in
+place of `local`: under the old name `helm upgrade` replaces no pod.
 
 ## Never
 

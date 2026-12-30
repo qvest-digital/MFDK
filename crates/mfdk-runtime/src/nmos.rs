@@ -1169,7 +1169,8 @@ mod tests {
             thread::spawn(move || done.send(c.check(&port, "../held")));
         }
         for _ in 0..LOOKUPS {
-            assert_eq!(checked.recv_timeout(4 * LOOKUP), Ok(Ok(())));
+            let within = Duration::from_secs(4);
+            assert_eq!(checked.recv_timeout(within), Ok(Ok(())));
         }
         let asked = Instant::now();
         assert_eq!(c.check(&port, "../held"), Ok(()));

@@ -4403,7 +4403,7 @@ fn audio_flow(rate: Rate) -> FlowDef {
     }
 }
 
-// An audio input on a 50/1 domain whose flow is absent at start opens at
+// An audio input on a 50/1 domain whose untagged flow is absent at start opens at
 // the flow's own 48 kHz once it appears, and reads 960 samples a tick.
 // The margin it needs there, 12 ms, is raised above the lane's 10 ms
 // before its first read, and held in the margin in force. Read at the
@@ -4412,7 +4412,7 @@ fn audio_flow(rate: Rate) -> FlowDef {
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn an_absent_audio_input_opens_at_its_flows_rate() {
-    let (seen, margin) = open_absent_audio("rate", None);
+    let (seen, margin) = open_absent_audio("rate", None, None, None);
     assert_eq!(
         seen,
         [
@@ -4438,7 +4438,7 @@ fn an_absent_audio_input_opens_at_its_flows_rate() {
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_singleton_margin_rises_no_further_than_its_allowance() {
-    let (seen, margin) = open_absent_audio("ceiling", Some(MS));
+    let (seen, margin) = open_absent_audio("ceiling", Some(MS), None, None);
     assert_eq!(
         seen,
         [
@@ -4459,10 +4459,38 @@ fn a_singleton_margin_rises_no_further_than_its_allowance() {
     assert_eq!(margin, 11 * MS);
 }
 
-/// Opens an audio input whose 48 kHz flow appears after the build, on a
-/// 50/1 singleton domain with raise allowance `raise`, and gives the
-/// margin and reopen reports and the margin in force.
-fn open_absent_audio(name: &str, raise: Option<u64>) -> (Vec<Report>, u64) {
+// The floor of a flow that names its write lateness comes from that tag,
+// which the start and the flow's commit count. Its open asks for neither the
+// configured floor nor the default one: no raise, and no `margin_ceiling`,
+// whose alert would fire on an instance that reads the flow in time.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_tagged_flow_opens_without_the_untagged_floor() {
+    let tag = Some((-50 * MS as i64, -50 * MS as i64));
+    for (name, floor) in [("tagged", None), ("tagged-floor", Some(50 * MS))] {
+        let (seen, margin) = open_absent_audio(name, Some(MS), floor, tag);
+        assert_eq!(
+            seen,
+            [Report::Reopen {
+                input: 0,
+                reason: Reopened::Absent
+            }],
+            "{name}"
+        );
+        assert_eq!(margin, 10 * MS, "{name}");
+    }
+}
+
+/// Opens an audio input of the configured `floor` whose 48 kHz flow, with
+/// the tags `lateness`, appears after the build, on a 50/1 singleton domain
+/// with raise allowance `raise`, and gives the margin and reopen reports and
+/// the margin in force.
+fn open_absent_audio(
+    name: &str,
+    raise: Option<u64>,
+    floor: Option<u64>,
+    lateness: Option<(i64, i64)>,
+) -> (Vec<Report>, u64) {
     const MIC: In<Audio> = In::new("in");
     let libmxl = libmxl();
     let dir = domain_dir(&libmxl, name);
@@ -4487,7 +4515,10 @@ fn open_absent_audio(name: &str, raise: Option<u64>) -> (Vec<Report>, u64) {
         1,
         first,
         taker,
-        vec![audio_input()],
+        vec![InputSpec {
+            floor,
+            ..audio_input()
+        }],
         vec![output(Fill::None)],
         None,
     )
@@ -4496,7 +4527,10 @@ fn open_absent_audio(name: &str, raise: Option<u64>) -> (Vec<Report>, u64) {
     // The flow appears after the build, with nine ticks written ahead,
     // within the half of its ring a reader reaches.
     let mut w = upstream
-        .sample_writer(&audio_flow(Rate::new(48000, 1).unwrap()))
+        .sample_writer(&FlowDef {
+            lateness,
+            ..audio_flow(Rate::new(48000, 1).unwrap())
+        })
         .unwrap();
     let last = first + 9;
     for k in first..last {

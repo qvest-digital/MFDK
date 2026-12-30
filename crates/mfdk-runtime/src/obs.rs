@@ -923,10 +923,7 @@ impl Obs {
                     i.found(found);
                 }
             }
-            Report::MarginCeiling { .. } => {
-                self.raise_refused.inc();
-                self.raise_capped.set(1.0);
-            }
+            Report::MarginCeiling { .. } => self.margin_ceiling(),
             Report::Gap { .. } | Report::Margin { .. } => {}
         }
     }
@@ -1120,6 +1117,12 @@ impl Obs {
     pub fn raise(&self, total: u64, capped: bool) {
         self.raise_refused.raise(total);
         self.raise_capped.set(f64::from(u8::from(capped)));
+    }
+
+    /// A singleton's input needs a margin past the raise allowance.
+    pub fn margin_ceiling(&self) {
+        self.raise_refused.inc();
+        self.raise_capped.set(1.0);
     }
 
     /// A tick ending at `end`, T(i+1), committed `lateness` ns after it on

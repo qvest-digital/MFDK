@@ -67,7 +67,8 @@ margin rises at most Y past its floor. The rest is refused and counted
 in `mfdk_replica_raise_refused_total{field="margin_ceiling"}`;
 `mfdk_replica_raise_capped` is 1 while the requirement exceeds the
 allowance or fails a [compute or guard
-check](runtime.md#compute-and-guard-checks). The set runs on at the
+check](runtime.md#compute-and-guard-checks). A singleton's stays 1 until it
+restarts. The set runs on at the
 values in force, and an input that arrives later than they allow fills. The tags are not compared when a
 writer finds its flow exists.
 
