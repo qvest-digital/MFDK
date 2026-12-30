@@ -374,11 +374,11 @@ groups:
           ) == 1
         for: 1m
         labels: {severity: warning}
-      # A flow whose definition does not say how late it is written, on an
-      # input with no floor configured, reads well where the margin covers it.
+      # A flow whose definition does not say how late it is written reads well
+      # where the margin covers it, also one a configured floor gives.
       - alert: MfdkInputLate
         expr: |
-          max by (namespace, release, input) (mfdk_input_floor_source{source="untagged"}) == 1
+          max by (namespace, release, input) (mfdk_input_floor_source{source=~"untagged|configured"}) == 1
           and on (namespace, release, input)
           sum by (namespace, release, input) (rate(mfdk_input_ticks_total{decision="failed"}[5m])) > 0
         for: 10m
