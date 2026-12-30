@@ -1171,7 +1171,8 @@ pub(crate) struct Opened<'d, 'l> {
     own: u64,
     /// The rate the input reads it at.
     rate: Rate,
-    /// The margin the input needs at that rate.
+    /// The margin the input needs at that rate; 0 for a flow with a lateness
+    /// tag, whose floor the start and the flow's commit count.
     margin: u64,
     /// The earliest commit it publishes, 0 without one.
     earliest: i64,
@@ -1247,14 +1248,15 @@ pub(crate) fn open<'d, 'l>(
             std::hint::black_box(bytes[i]);
         }
     });
+    let late = lateness(&def);
     Ok(Opened {
         reader,
         inode,
         held,
         own: digest(&def),
         rate: at,
-        margin: spec.margin(at),
-        earliest: lateness(&def).map_or(0, |(_, earliest)| earliest),
+        margin: late.map_or_else(|| spec.margin(at), |_| 0),
+        earliest: late.map_or(0, |(_, earliest)| earliest),
         trust,
     })
 }
@@ -2479,10 +2481,11 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     }
 
     /// Takes the flow input `i` opened at `now` and hands back what it
-    /// replaces. A continuous input raises a singleton's margin to the one
-    /// it needs at the flow's rate, up to the schedule's ceiling, which the
-    /// ticks from the next on are due by; a discrete input's rate, the
-    /// domain's, was known when the schedule was made.
+    /// replaces. A continuous input whose flow has no lateness tag raises a
+    /// singleton's margin to the one it needs at the flow's rate, up to the
+    /// schedule's ceiling, which the ticks from the next on are due by; a
+    /// discrete input's rate, the domain's, was known when the schedule was
+    /// made.
     fn attach(&mut self, i: usize, opened: Opened<'d, 'l>, now: u64) {
         let need = opened.margin;
         let continuous = !self.inputs[i].spec.format.discrete();
@@ -2532,8 +2535,9 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// cover it, so that tick and every later one is due at it: a
     /// replicated set's M, from the tick its timing entry applies to. An M
     /// the timeline cannot hold (`Overflow`) leaves the lane at the M
-    /// before. Each open of an audio input raises a singleton's beside the
-    /// params, which then lower it no further than there.
+    /// before. An open of an audio input on a flow without a lateness tag
+    /// raises a singleton's beside the params, which then lower it no
+    /// further than there.
     pub(crate) fn follow_margin(&mut self) {
         if let Some(m) = self.params.margin(self.next) {
             self.set_margin(m.max(self.raised.load(Ordering::Acquire)));

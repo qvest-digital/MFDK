@@ -294,10 +294,9 @@ at the input's rate: the floor its flow's lateness tag gives
 input periods and at least 12 ms. Without inputs M is 0. M at start
 counts an audio input at the rate of its flow there then, and an input
 whose flow is absent at the [absent floor](verification.md#margin-floor).
-Each open of an audio input computes the floor it has without a tag, at its
-flow's rate, off the tick thread, and the lane raises M to it by at most the
-raise allowance, never lowers it, from the tick after the open on,
-logged as the `input.margin` event. The
+An audio input that opens a flow without the tag raises M to its floor at
+the flow's rate, by at most the raise allowance, from the tick after the
+open on, logged as the `input.margin` event. Nothing lowers M. The
 outputs' W stays at the M of the first start, which a later start
 takes from the bootstrap marker. A flow committed for an input later, as
 after an [IS-05 activation](nmos.md#connection-api), raises M to its
