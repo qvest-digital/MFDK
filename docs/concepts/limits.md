@@ -115,10 +115,11 @@ update only while every engine is ready.
   nodes with mxl-k8s 1.1.0-rc.76, not guaranteed: up to 45 ms of audio at 1 ms
   ticks missing at each upgrade, and of a data flow at 50 ticks a second at most one
   tick, once five. The engines missed no tick.
-- **The start of a merged audio flow.** Wherever a node builds the merged flow
-  anew, also as its first reader there opens it, the first tick can start with
-  silence. A reader that looks back past that tick finds silence too, although
-  the engines wrote content then.
+- **The start of a merged flow.** Wherever a node builds the merged flow
+  anew, also as its first reader there opens it, the first tick of audio can
+  start with silence. A reader that looks back past that tick finds silence
+  too, although the engines wrote content then. A video or data flow starts at
+  the newest grain, and a read of an earlier one fails.
 
 ### A refused update
 

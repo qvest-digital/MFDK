@@ -244,7 +244,8 @@ for an absent one [by name](scheduler.md#the-tick-loop), so one
 created again meanwhile is opened anew and read as it is then. A flow
 created again while an input reads it is read again after the stall time,
 2 s or 50 ticks if that is longer, and once every input that read it let
-go of the old one. A flow of another kind or rate than the input reads, which the PATCH could not see
+go of the old one. One whose source comes back without creating it again is
+read again shortly after its head moves on. A flow of another kind or rate than the input reads, which the PATCH could not see
 yet, opens no reader: its reads fail and the reason is logged.
 
 `/delivering` says `disabled` of an output that is switched off, which
