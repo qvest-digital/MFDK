@@ -115,7 +115,7 @@ descriptor's parameters.
 | `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
 | `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | IS-04 requires the seed. `nmos.registry` is a string of comma-separated URLs, each comma written `\,` with `--set`; empty enables [DNS-SD](../concepts/nmos.md#finding-a-registry) |
-| `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no [roll gate](#roll-gate) Job, so none of its checks protects the output and the commands |
+| `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no [roll gate](#roll-gate) Job, so none of its checks protects the output and the commands; clear it after that upgrade, as a later one at the same chart version skips the gate too |
 | `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
 | `oidc.issuer`, `clientId`, `clientSecret` | `""` | the issuer and this function's client; the secret for browser sign-in |

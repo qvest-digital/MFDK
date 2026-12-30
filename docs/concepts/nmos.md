@@ -83,11 +83,12 @@ that input cannot get its first flow over IS-05.
 ## Connection API
 
 With IS-05 declared (`nmos.is05`, on by default) and the command API
-listening (`MFDK_API_LISTEN`), the same listener serves the IS-05 v1.2
-Connection API at `/x-nmos/connection/v1.2/` for every sender and
-receiver, with the MXL transport parameters `mxl_flow_id` and
-`mxl_domain_id`. The Device lists it as an
-`urn:x-nmos:control:sr-ctrl/v1.2` control at the registrar's address.
+listening (`MFDK_API_LISTEN`), the Node API's listener, port 8081 in the
+chart, serves the IS-05 v1.2 Connection API at
+`/x-nmos/connection/v1.2/` for every sender and receiver, with the MXL
+transport parameters `mxl_flow_id` and `mxl_domain_id`. The Device lists
+it as an `urn:x-nmos:control:sr-ctrl/v1.2` control at the registrar's
+address.
 
 | endpoint | answer |
 | --- | --- |

@@ -651,8 +651,11 @@ wants every voter in contact.
 
 ### What ends a halt
 
-An IS-05 activation counts as a command. Update means one to a version that
-mends the function, where it [keeps the
+A halted engine is unready, so the release's Service and its route reach no
+engine while all are halted. The engines still take commands: send yours to
+any engine's pod, through `kubectl port-forward pod/POD 8080`. An IS-05
+activation counts as a command; its port is 8081. Update means one to a
+version that mends the function, where it [keeps the
 output](limits.md#which-updates-keep-the-output).
 
 | halted | what ends it |
