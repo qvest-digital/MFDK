@@ -177,6 +177,13 @@ publish. A flow that publishes none is admitted. So is one whose
 definition is not in the domain on the replica that took the PATCH: the
 lateness its IS-04 Flow carries is not looked up at a registry.
 
+The replica looks the flow up by name before it answers, also for a PATCH
+that only stages. A domain whose lookup of a missing flow waits holds the
+answer for up to 1 s, and an immediate activation applies that much later.
+A flow such a domain brings only after that passes as an absent one does.
+While 16 of these lookups are under way, a flow the domain does not list
+passes so at once.
+
 An input without a flow at the first start leaves room for a later
 connection: with the defaults to a singleton without inputs and to a set
 without inputs whose output is audio or merged by first arrival
