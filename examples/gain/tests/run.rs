@@ -434,7 +434,7 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
 
 /// A singleton that reads the members from sources that say they write
 /// 50 ms ahead, so its start asks for no margin, with a raise allowance of
-/// 1 ms: its booking, Node API, sources, operations API and process.
+/// 1 ms: its configuration, Node API, sources, operations API and process.
 fn early_singleton(name: &str) -> (Booking, String, Sources, String, Engines) {
     let mut b = Booking::new(name);
     configure(&mut b, r#"{"enabled":false,"witness":false}"#);
