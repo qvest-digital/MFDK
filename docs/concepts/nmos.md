@@ -175,10 +175,14 @@ margin to that only within its raise allowance, so a flow that needs more
 is refused with the margin needed and the write lateness the outputs
 publish. In a set the contact window takes the same allowance first, so
 with the default of 1 ms even a small raise can be refused. To take such a
-flow, install anew with it configured for the input, or with a `timing.raiseMs`
-of at least the margin needed less the one the instance starts with, in a set a
-few ms more. A larger `floorMs` helps only where the input has
-no flow at the first start. A flow that
+flow, install anew with it configured for the input, or with a larger
+`timing.raiseMs`. Where the configured flow sets the starting margin and both
+flows are merged alike, that is at least the difference between their write
+latenesses, the tag `urn:x-mfdk:write-lateness-ns` in their definitions. A set
+needs as much more as its contact window has to grow past 6 ms
+([Engines far apart](limits.md#operation)), and a few ms of reserve, as the
+round trip and the lateness of a report change with the load. A larger
+`floorMs` helps only where the input has no flow at the first start. A flow that
 publishes none is admitted. So is one whose definition is not in the domain
 on the replica that took the PATCH: the lateness its IS-04 Flow carries is
 not looked up at a registry.

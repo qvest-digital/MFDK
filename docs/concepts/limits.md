@@ -272,6 +272,9 @@ A set withholds a tick rather than write it differently. These cases remain.
 
 ## The output stops or pauses
 
+- **A first start with an absent input and a large margin.** The output of a
+  set can go dark once, right after it is ready: for 1.86 s in a run with a
+  `floorMs` of 1000, not at all in one with the default. It recovers by itself.
 - **No majority.** Without a majority of voters that hear each other nothing is
   written. It resumes once they do.
 - **Every engine diverged and none can recover.** This takes a fault that
@@ -289,8 +292,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   late at the only engine that writes, the output stays dark until the hang of
   the other ends: the set's leader waits until that engine has processed the
   tick. The kubelet restarts the hung engine's container once its
-  [`/livez`](../reference/observability.md#health) answered 503 three times,
-  10 s apart. Delete no pod for it.
+  [`/livez`](../reference/observability.md#health) failed three times, 10 s
+  apart: about 40 s after a hang in the function's `process`. A process that is
+  stopped as a whole does not serve the stop signal either and is killed only
+  after its grace period: about 4 min in a set of N, 13 min with a witness.
+  Delete no pod for it.
 - **The only engine with a memory hangs.** The others wait for it while its
   reports go on. The kubelet restarts it as above, and the set then starts from
   the initial signal state.
@@ -465,10 +471,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   Long before that the contact window is too short: an engine needs 4 ms plus
   the round trip and the lateness of a report, the largest
   `mfdk_peer_rtt_seconds` to an engine and `mfdk_contact_send_jitter_seconds`
-  on it. The window starts at 6 ms and
-  rises by `timing.raiseMs`, 1 ms by default, and at 100 video ticks a second it
-  is never above 7.75 ms. With the defaults keep the round trip between engines
-  below about 3 ms.
+  on it. The window starts at 6 ms and rises by `timing.raiseMs`, 1 ms by
+  default, and at 100 video ticks a second it is never above 7.75 ms. With the
+  defaults keep the round trip between engines below about 3 ms.
 - **A refused start while names do not resolve.** An engine of a set that finds
   a cause to refuse its start while it looks up a peer's name exits only once
   the lookup ends, 10 s where the name server does not answer. Until then it
