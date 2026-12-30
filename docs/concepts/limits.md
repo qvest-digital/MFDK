@@ -147,7 +147,8 @@ update only while every engine is ready.
   keeps its commands. An upgrade to the old version instead can be refused by the
   [roll gate](../reference/chart.md#roll-gate), which counts the failed engine
   as down. Without a witness, delete a pod of the failed version that
-  [stays](departures.md#the-pod-a-revert-left-behind). The
+  [stays](departures.md#the-pod-a-revert-left-behind), but only while
+  [every other voter is ready](runtime.md#an-unready-pod). The
   [steps](../reference/chart.md#after-a-refused-or-stuck-upgrade) are in the
   chart's reference.
 - **A chart rendered without the cluster.** Applied to a running instance it

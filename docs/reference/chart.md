@@ -550,7 +550,8 @@ already run, that upgrade takes the new engines away again.
 3. A rolled back singleton comes back by itself, a `persistent` one with its
    commands. After a rollback of N engines, delete the pod of the failed
    version if it [stays](../concepts/departures.md#the-pod-a-revert-left-behind),
-   with a plain `kubectl delete pod`, never with `--force`. Kubernetes 1.37
+   with a plain `kubectl delete pod`, never with `--force`, and only while
+   [every other voter is ready](../concepts/runtime.md#an-unready-pod). Kubernetes 1.37
    replaces it by itself; while it stays, the set runs one engine short. With
    a witness the leader deletes it.
 
