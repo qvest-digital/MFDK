@@ -39,6 +39,7 @@ fn a_late_tick_beside_an_engine_that_starts_ends_in_a_naming() {
             suspect: vec![],
             wrong: vec![],
             crashes: if witness { vec![] } else { vec![(2, 300)] },
+            ..Input::default()
         });
         let stall = |voter, part, at_ms, ms| Stall {
             voter,

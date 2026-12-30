@@ -1433,24 +1433,39 @@ fn the_leader_ranks_a_ready_engine_before_one_that_is_not() {
     }
 }
 
-// Two engines of two keys, as amid a roll, and a witness. While the StatefulSet's update
-// revision is none of theirs the leader keeps the key it named first, and
-// the engine of the other key withholds, each tick for the key alone.
+// Two engines of two keys, as amid a roll, and a witness. While the
+// StatefulSet's update revision cannot be read, which the leader says, or
+// is none of theirs, the leader keeps the key it named first, and the
+// engine of the other key withholds, each tick for the key alone.
 // Once the update revision is the other key's, read through the API, the
 // leader names that key and its engine commits. When the one engine that
 // commits a key departs, the leader names the other key before it leaves,
 // not once the key was gone for 3 s.
 #[test]
 fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine() {
+    if let Some(log) =
+        logged("the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine")
+    {
+        let unread = log.of("replica.target_unread");
+        assert!(!unread.is_empty());
+        for r in unread {
+            let msg = "roll: the API: tc has no status.updateRevision";
+            assert_eq!(r, json!({"msg": msg}));
+        }
+        return;
+    }
     let mut set = Set::new(2, true);
     set.key = |k| [k as u8 + 1; 32];
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let update = std::sync::Arc::new(std::sync::Mutex::new("tc-0".to_owned()));
+    let update = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let read = update.clone();
     let answer = move |line: &str| match line {
         "GET /apis/apps/v1/namespaces/ns/statefulsets/tc" => {
             let r = read.lock().unwrap();
-            let status = format!(r#""currentRevision":"tc-1","updateRevision":"{r}""#);
+            let status = match r.as_str() {
+                "" => r#""currentRevision":"tc-1""#.to_owned(),
+                r => format!(r#""currentRevision":"tc-1","updateRevision":"{r}""#),
+            };
             (
                 200,
                 format!(r#"{{"spec":{{"replicas":2}},"status":{{{status}}}}}"#),
@@ -1459,7 +1474,7 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
         _ => (404, String::new()),
     };
     let dir = set.path("");
-    let (var, _requests) = common::api(&dir, &runtime, answer);
+    let (var, requests) = common::api(&dir, &runtime, answer);
     let revision = |k: usize| ["tc-1", "tc-2"][k];
     let (replicas, _witness) = with_witness_of(&set, &runtime, |k| {
         let more = |n: &str| match n {
@@ -1507,6 +1522,14 @@ fn the_leader_hands_over_to_the_update_revisions_key_and_from_a_departing_engine
         let split = |key: [u8; 32], committed: &[bool], alone: &[bool]| {
             of(key).eq(committed.iter().copied()) && of(key).eq(alone.iter().map(|a| !a))
         };
+        // A second read starts once the first failed and was told.
+        let sts = "GET /apis/apps/v1/namespaces/ns/statefulsets/tc ";
+        let reads = || {
+            let requests = requests.lock().unwrap();
+            requests.iter().filter(|r| r.starts_with(sts)).count()
+        };
+        until("no read of the update revision", &|_, _| reads() >= 2);
+        *update.lock().unwrap() = "tc-0".to_owned();
         for _ in 0..20 {
             until("the engines never split by key", &|c, a| split(first, c, a));
             assert_eq!(named(), Some(first), "handed over without a target");

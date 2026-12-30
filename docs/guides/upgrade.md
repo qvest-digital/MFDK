@@ -545,7 +545,11 @@ it. Where the two have no wire version in common, the witness then exits with
 a release, check that commit out again, build its domain runtime as in
 [step 2](#2-build-the-images-and-the-command-line) and then the witness, and
 put the image on every node under the chart's name before the install, as
-[Customize](customize.md#run-2--w) does.
+[Customize](customize.md#run-2--w) does. An upgrade between two such commits
+that changes no setting of the witness leaves its pod running on the old
+image. Once both engines are ready, replace it with
+`kubectl delete pod NAME-COMPONENT-w-0`, for the timecode example
+`timecode-tcgen-w-0`, and wait until it is ready.
 
 The function name `nmos` is reserved. Set `nmos.clusterSeed` whenever
 the Node API runs, even without a registry. See [Deploy](deploy.md).

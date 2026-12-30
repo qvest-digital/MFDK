@@ -222,7 +222,8 @@ A C function with a descriptor of its own needs a
 [lock](../concepts/runtime.md#start-checks) of its own: without it the
 start and the [self-check](images.md#self-check) exit 78. `mfdk new`,
 `mfdk bless` and `mfdk check` take a Rust function only, so for a C
-function `jq` writes the lock from the descriptor:
+function `jq` writes the lock from the descriptor. The image holds it at
+`/opt/mfdk/share/mfdk/lock.json`.
 
 ```sh
 ext='{}'

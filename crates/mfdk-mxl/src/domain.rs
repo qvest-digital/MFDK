@@ -13,6 +13,7 @@ use mxl_sys::{
     mxlStatus,
 };
 
+use crate::ask::Asker;
 use crate::flow::{Essence, FlowDef, Format, Mismatch, check_input, differing_fields, grain_size};
 use crate::read::Reader;
 use crate::write::{GrainWriter, SampleWriter};
@@ -139,6 +140,7 @@ pub struct Domain<'l> {
     path: PathBuf,
     /// The data file and the count of the live readers of each flow.
     readers: Mutex<BTreeMap<String, (u64, usize)>>,
+    asker: Mutex<Asker>,
 }
 
 // SAFETY: a libmxl instance guards its reader and writer maps with its own
@@ -167,6 +169,7 @@ impl<'l> Domain<'l> {
             instance,
             path,
             readers: Mutex::default(),
+            asker: Mutex::default(),
         })
     }
 
@@ -280,8 +283,21 @@ impl<'l> Domain<'l> {
         Ok((raw, config))
     }
 
-    /// The definition the flow `id` was created from.
+    /// The definition the flow `id` was created from. A flow no directory
+    /// listing names is not found at once, and is asked for by name on a
+    /// thread of its own, since a mount may hold such a lookup for seconds
+    /// and bring the flow only then: a later call finds it.
     pub fn flow_def(&self, id: &str) -> Result<String, Error> {
+        if self.data_inode(id) == 0 {
+            if !id.is_empty() {
+                let mut asker = self.asker.lock().unwrap_or_else(PoisonError::into_inner);
+                asker.ask(self.flow_path(id));
+            }
+            return Err(Error::Mxl {
+                call: "mxlGetFlowDef",
+                status: MXL_ERR_FLOW_NOT_FOUND,
+            });
+        }
         self.get_flow_def(id).map_err(|status| Error::Mxl {
             call: "mxlGetFlowDef",
             status,
@@ -349,7 +365,7 @@ impl<'l> Domain<'l> {
     /// deleted and created again has another. Each name is taken from a
     /// directory listing, never looked up, so an absent flow costs no lookup
     /// a mount may hold until the name appears. A mount that brings a flow
-    /// only once it is looked up is asked by [`Asker`](crate::ask::Asker).
+    /// only once it is looked up is asked by [`Asker`].
     pub fn data_inode(&self, id: &str) -> u64 {
         use std::os::unix::fs::DirEntryExt;
         let listed = |dir: &Path, name: &OsStr| {

@@ -186,7 +186,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   write until a unit is compared.
 - **State kept, and a read missed at the wrong moment.** The engine on air
   misses a read just as another returns on a unit from before it. The other
-  writes beside it until a report tells it of that tick.
+  writes beside it until a report tells it of that tick, a few ms in simulation
+  with hashed outputs.
 - **State kept, and only L2 outputs.** Nothing compares the memories of the
   engines. One whose memory went another way can go on air with it, for example
   after a read missed or a [memory
@@ -253,7 +254,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   periods, or its `floorMs`, which can reach 2 s at any rate. MXL's default
   history of 200 ms holds no grain of a flow below five a second, so such an
   input is not read. A first start on a history too short for the margin exits
-  78, `history_short`. With one long enough nothing refuses the rate.
+  78, `history_short`. The kubelet starts the container again, and a set then
+  turns ready with the input refused. With one long enough nothing refuses the
+  rate.
 - **A small clock jump.** A jump of up to half the clock guard, 3 ms by default,
   or of up to one tick where that is shorter, goes unnoticed. The rules need two
   verified clocks to lie within twice the guard of each other; clocks already at
@@ -285,6 +288,15 @@ A set withholds a tick rather than write it differently. These cases remain.
   answers 503.
 - **The only engine with a memory hangs.** The others wait for it while its
   reports go on. Restart it; its `/livez` answers 503.
+- **The only engine with a memory halts on a command its state lacks.** Its
+  `reduce` failed on a command that already stood, and no other engine has a
+  memory any more. New ones wait for it, and the output is dark. [Delete the
+  halted engine's pod too](faults.md#an-engine-that-faults-alone), once a new
+  one votes. If the halted one had to write a snapshot before, the output stays
+  dark, also for a function without a signal state: delete every pod of the
+  set, which loses the commands. Replacing the halted engine while another one
+  commits avoids both. A halted engine without a memory, as after a restart whose join
+  did not complete, is not waited for: the next case holds.
 - **The last engine with a memory is lost.** After 1 s without one the set
   starts from the [initial signal
   state](commit-and-withhold.md#no-engine-with-a-memory). The pause is 1 to
@@ -322,6 +334,11 @@ A set withholds a tick rather than write it differently. These cases remain.
   while every engine still runs. A time daemon that lengthens its poll interval,
   some up to half an hour, can let two nodes drift several ms apart: set a
   fixed short interval.
+- **Merged audio as another engine takes over.** The merge takes a page of
+  1024 samples from one engine that wrote it from its first sample on. Where
+  an engine takes over in the middle of a page and the other one stops at
+  once, the merged output can lack the rest of that page, up to about 21 ms at
+  48 kHz, although an engine wrote every tick.
 - **A tick no engine wrote.** A reader of an output merged in order can also
   miss the next grain.
 

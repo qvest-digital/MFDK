@@ -107,10 +107,13 @@ flowchart LR
 ```
 
 A black fill renders the black grain of the flow the set committed for
-the input, and never of a flow only this replica opened. Before the set
-commits one there is nothing to render: the read fails with an empty
-grain, on every replica alike, and the tick is degraded. `source` names the flow id and content offset the input reads,
-never which member or node served the bytes.
+the input, and never of a flow only this replica opened. Before the
+set commits one there is nothing to render: the read fails with an
+empty grain, on every replica alike, and the tick is degraded. The
+grain has the size of the input's flow, which can differ from the
+output's, as after a switch to a flow of another geometry: check its
+length before copying it. `source` names the flow id and content
+offset the input reads, never which member or node served the bytes.
 
 | fill | failed read | content of a down or refused input |
 |---|---|---|

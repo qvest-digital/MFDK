@@ -148,13 +148,15 @@ The input reads again once its flow's history covers the need: a
 source whose upstream writes further ahead, a smaller margin or
 compute, or an MXL domain configured with a longer history, in ns, as
 `urn:x-mxl:option:history_duration/v1.0` in the `options.json` at the
-domain's root. libmxl fixes a flow's history when the flow is created:
-a flow created before the domain changed keeps its history. A process
-reads the option once, so restart every process that writes flows in the
-domain, those that copy flows between nodes included. A set goes by the
-least history over its engines, so one node with a short history turns the
-input off for all: set every node an engine can run on. A longer history
-takes more [memory](../reference/chart.md#pods).
+domain's root, which mxl-k8s writes from its chart value
+`domains[].historyDuration`. libmxl fixes a flow's history when the
+flow is created: a flow created before the domain changed keeps its
+history. A process reads the option once, so restart every process
+that writes flows in the domain, those that copy flows between nodes
+included. A set goes by the least history over its engines, so one
+node with a short history turns the input off for all: set every node
+an engine can run on. A longer history takes more
+[memory](../reference/chart.md#pods).
 
 The message of every exit but a clean one is logged as `exit.failed`
 and written to `/dev/termination-log`, or the file `MFDK_TERMINATION_LOG`
@@ -183,7 +185,9 @@ after a restart. Replace `POD` with the pod name.
 To replace one engine or the witness, delete its pod only while every
 other voter, the witness included, is ready. The set writes only with a
 majority of its voters, and a pod deleted beside one that is down can
-take it: the output stops, and commands held in memory can be lost.
+take it: the output stops, and commands held in memory can be lost. One case
+needs it with no engine ready: [a halted one is the only one with a
+memory](faults.md#an-engine-that-faults-alone).
 
 To drain a node, run
 `kubectl drain NODE --ignore-daemonsets --delete-emptydir-data`, one node at

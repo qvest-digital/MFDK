@@ -46,7 +46,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: {{ .name }}
-  namespace: {{ $root.Release.Namespace }}
+  namespace: {{ $root.Release.Namespace | quote }}
   labels:
     {{- merge (include "mfdk.labels" $root | fromYaml) (.selector | fromYaml) | toYaml | nindent 4 }}
   annotations:
@@ -82,7 +82,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ include "mfdk.configName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 ---
@@ -92,7 +92,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name | quote }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
     mfdk.qvest-digital.com/service: client
@@ -108,7 +108,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 ---
@@ -116,7 +116,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 rules:
@@ -146,19 +146,19 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace | quote }}}
 {{- if and (not $replicated) .Values.mfdk.profile.persistent }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ $name }}-store
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 spec:
@@ -172,7 +172,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "mfdk.peersName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
     mfdk.qvest-digital.com/service: peers
@@ -190,7 +190,7 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 spec:
@@ -211,7 +211,7 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: {{ include "mfdk.caName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
   annotations:
@@ -259,7 +259,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "mfdk.witnessName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
     mfdk.qvest-digital.com/service: witness
@@ -275,7 +275,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "mfdk.witnessName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 ---
@@ -283,7 +283,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "mfdk.witnessName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 rules:
@@ -296,12 +296,12 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "mfdk.witnessName" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ include "mfdk.witnessName" . }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ include "mfdk.witnessName" . }}, namespace: {{ .Release.Namespace }}}
+  - {kind: ServiceAccount, name: {{ include "mfdk.witnessName" . }}, namespace: {{ .Release.Namespace | quote }}}
 {{- end }}
 {{- include "mfdk.optional" . }}
 {{- include "mfdk.rollGate" . }}

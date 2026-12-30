@@ -51,6 +51,15 @@ tests:
         documentSelector: {path: metadata.name, value: r-tcgen-session-key}
       - exists: {path: data.k1}
         documentSelector: {path: metadata.name, value: r-tcgen-session-key}
+  # A bare 2024 is an integer in YAML.
+  - it: names a namespace of digits as a string
+    release: {name: r, namespace: "2024"}
+    set:
+      auth: {mode: oidc}
+      oidc: {issuer: "https://issuer.test", clientId: fn, clientSecret: s}
+    documentSelector: {path: kind, value: Secret, matchMany: true}
+    asserts:
+      - equal: {path: metadata.namespace, value: "2024"}
   - it: mounts a trust bundle for an issuer under a private CA
     set:
       <<: *oidc

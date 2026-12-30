@@ -240,3 +240,29 @@ impl Write {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::logged::logged;
+    use serde_json::json;
+
+    // A fault record that cannot be emptied, as a device cannot, is told,
+    // and the journal goes on.
+    #[test]
+    fn a_fault_record_not_cleared_is_told() {
+        if let Some(log) = logged("writer::tests::a_fault_record_not_cleared_is_told") {
+            let msg = "fault record not cleared: Invalid argument (os error 22)";
+            assert_eq!(log.of("fault.record_not_cleared"), [json!({"msg": msg})]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = Journal::open(dir.path()).unwrap();
+        let (device, _) = fault::Record::open(std::path::Path::new("/dev/null")).unwrap();
+        let (_calls, calls) = mpsc::channel(1);
+        let record = Box::leak(Box::new(device));
+        let writer = Writer::start(journal, vec![], calls, Arc::default(), record).unwrap();
+        writer.clear_fault();
+        drop(writer);
+    }
+}

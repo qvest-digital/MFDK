@@ -74,6 +74,30 @@ tests:
             - --min-ready=10
             - --wire=5-5
             - --snapshot=14
+  # A bare 2024 is an integer in YAML.
+  - it: names a namespace of digits as a string
+    release: {name: r, namespace: "2024", upgrade: true}
+    kubernetesProvider:
+      scheme:
+        "apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}
+        "apps/v1/ControllerRevision": {gvr: {group: apps, version: v1, resource: controllerrevisions}, namespaced: true}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: r-tcgen
+            namespace: "2024"
+            labels: {mfdk.qvest-digital.com/mode: n}
+            annotations: {mfdk.qvest-digital.com/template: old}
+          spec: {replicas: "3"}
+          status: {currentRevision: r-tcgen-6d4f}
+        - apiVersion: apps/v1
+          kind: ControllerRevision
+          metadata: {name: r-tcgen-6d4f, namespace: "2024"}
+          data: {spec: {template: {spec: {containers: [{name: tcgen}]}}}}
+    documentSelector: *job
+    asserts:
+      - equal: {path: metadata.namespace, value: "2024"}
   # The live voter count is the live set's spec.replicas, read before the
   # upgrade changes it.
   - it: selects the gate pod by the NetworkPolicy's own selector

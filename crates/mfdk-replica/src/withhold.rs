@@ -427,8 +427,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     let apart = contact.held_apart(t).unwrap_or(contact.apart());
     let digest = held.unwrap_or_else(|| degraded(contact, c, now) ^ apart);
     // Withdrawn or in shadow, the voter compares the unit this tick
-    // completes with the peers that committed it: equal, it resumes from
-    // the next unit's boundary; different, its content is not the set's.
+    // completes with the peers that committed it: equal, it commits from
+    // the next tick it decides; different, its content is not the set's.
     let shadow = contact.shadow();
     let mismatch = contact.version_mismatch(c.boundary);
     let unit = match c.unit {

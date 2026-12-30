@@ -225,7 +225,7 @@ pub fn majority(records: &[(NodeId, UnitRecord)], engines: usize) -> Option<Verd
 /// with the peers that committed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resume {
-    /// Commits again from the next unit's boundary.
+    /// Commits again from the next tick it decides.
     Resume,
     /// Its content differs: it withholds until a resync.
     Diverged,

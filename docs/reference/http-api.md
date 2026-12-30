@@ -289,7 +289,9 @@ without an `index.html` in it, the function does not compile. `Ui::dir`
 reads a directory of the image once, as the function starts, and keeps
 its files in the engine's memory: a changed file is served after a
 restart. The function refuses to start without its `index.html`, or
-where the files hold more than 32 MiB together. C declares a directory
+where the files hold more than 32 MiB together. The pod's user, 65532 by
+default, must be able to read them: run `chmod -R a+rX` on the directory
+before the image build. C declares a directory
 with [`mfdk_d_ui`](c-abi.md). The [tally](../../examples/tally/) example
 serves a page.
 

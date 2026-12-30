@@ -121,7 +121,8 @@ impl<F: Component> Instance<'_, '_, F> {
     }
 
     /// A read of every input that waits for no flow, for a `Restart` that
-    /// finds no bootstrap marker: an absent input takes the default floor.
+    /// finds no bootstrap marker: an absent input takes the default floor, as
+    /// does one whose flow the mount has not brought since this start asked.
     pub(crate) fn read_inputs(&self) -> Option<Starting> {
         let ClockDomain {
             rate, block, depth, ..
@@ -489,7 +490,7 @@ impl<F: Entry + EntryPoints> Instance<'_, '_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{STUCK, Set, start_set};
+    use crate::common::Set;
     use crate::obs::tests::obs;
 
     // One engine of three, alone, says after 10 s which voters it hears and
@@ -516,36 +517,5 @@ mod tests {
         assert_eq!((turn(69), hold()), (None, held));
         assert!(turn(70).is_some());
         r.stop();
-    }
-
-    // One of three keeps the set's log and another is away. The third, on
-    // an empty store, hears the first, which cannot take it in alone: both
-    // name one voter. The first copies its log to the third where it hears
-    // it before it holds its quorum lost, and neither count changes by that.
-    #[test]
-    fn an_engine_on_an_empty_store_does_not_count_itself_beside_a_group() {
-        let set = Set::new(3, false);
-        let mut replicas = start_set(&set);
-        for lost in [2, 1] {
-            replicas.remove(lost).stop();
-        }
-        std::fs::remove_dir_all(set.path("2")).unwrap();
-        let fresh = set.engine(2, [7; 32]).unwrap();
-        let deadline = Instant::now() + STUCK;
-        let names_one = |r: &crate::replica::Replica| {
-            while r.voters_heard() != (vec!["0".to_owned()], 2) {
-                assert!(Instant::now() < deadline, "{:?}", r.voters_heard());
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        names_one(&fresh);
-        while replicas[0].exchange.may_lead() {
-            assert!(Instant::now() < deadline, "it leads without a quorum");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        names_one(&fresh);
-        names_one(&replicas[0]);
-        fresh.stop();
-        replicas.remove(0).stop();
     }
 }

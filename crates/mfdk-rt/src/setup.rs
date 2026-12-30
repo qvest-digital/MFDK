@@ -5,14 +5,16 @@
 //! [`process`] runs on the main thread before any other thread exists.
 //! [`lock`] runs there once the lane is built and [`prefault`] wrote its
 //! buffers, so the memory lock holds what the build mapped. [`thread`]
-//! runs first on each thread the MFDK starts:
+//! runs first on each of these threads:
 //!
 //! | thread | denormal mode | CPU | policy |
 //! |---|---|---|---|
 //! | hard-rt tick | yes | its own | SCHED_FIFO at its rank's priority |
-//! | soft-rt clock | no | non-RT set | SCHED_FIFO at the band's lowest |
-//! | contact | no | non-RT set | SCHED_FIFO at the band's highest |
+//! | soft-rt clock | no | non-RT set | SCHED_FIFO at the band's lowest with `rt.mode: capabilities`, else SCHED_OTHER |
 //! | pull function, reducer, replay | yes | non-RT set | SCHED_OTHER |
+//!
+//! The other threads, the contact exchange's among them, run at
+//! SCHED_OTHER on the non-RT set without it.
 
 // Set-up runs at start, before any RT thread, and formats its report.
 #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]

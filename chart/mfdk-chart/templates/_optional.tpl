@@ -7,7 +7,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: {{ .Release.Name | quote }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 spec:
@@ -28,7 +28,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "mfdk.name" . }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" . | nindent 4 }}
 spec:
@@ -77,7 +77,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   name: {{ ternary $.Release.Name (include "mfdk.witnessName" $) (eq $role "client") | quote }}
-  namespace: {{ $.Release.Namespace }}
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" $ | nindent 4 }}
     {{- with $.Values.monitoring.serviceMonitor.labels }}
@@ -103,7 +103,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: {{ $.Release.Name }}-mfdk
-  namespace: {{ $.Release.Namespace }}
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" $ | nindent 4 }}
     {{- with $.Values.monitoring.prometheusRule.labels }}
@@ -118,7 +118,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $.Release.Name }}-mfdk-dashboard
-  namespace: {{ $.Release.Namespace }}
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "mfdk.labels" $ | nindent 4 }}
     {{- with $.Values.monitoring.dashboard.labels }}

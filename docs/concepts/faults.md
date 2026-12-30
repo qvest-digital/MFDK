@@ -38,7 +38,8 @@ too: the run ends with `Error::Fault`, naming the command's index
 ([Golden rows](goldens.md#golden-mode)). The replay thread of a join
 catches a fault in `reduce`, `derive` or `process` of its copy, and
 fails the join attempt at that tick: the set may not share the fault,
-so the next attempt takes a core past it
+so the next attempt takes a core past it. A fault in `reduce` comes back
+on each attempt while the log holds its command
 ([Joins](joins.md#the-replay-thread-and-the-hand-off)).
 
 ## The fault record
@@ -540,7 +541,7 @@ apply point included. Each replica applies it in log order:
 | on this replica the command | voided | stands |
 |---|---|---|
 | is one its own fault falls on | once each of them is voided: restored, halted until A_v, past it while a Void is held unresolved, and resumed there | diverged: resyncs from a donor |
-| is pending | leaves the timeline | diverged if held back past its apply point |
+| is pending | leaves the timeline | diverged if held back past its apply point; else a later fault of `reduce` on it [halts for good](#an-engine-that-faults-alone) |
 | lies between two commands of its own fault, or past its state | nothing | nothing |
 | was applied | diverged; an on-air reversal counted once a tick from its apply point was processed (`Commands::reversals`) | nothing |
 
@@ -575,14 +576,14 @@ fault is its own. Each turn of its decider without a tick at hand checks:
 | falls on no command, so no verdict comes | no later command is due within 2g, every other engine in contact processed past the faulted tick or reports a fault too, at most half of the engines halt on one, another engine commits, and this process committed a tick before the fault or started with a [fault record](#the-fault-record) |
 
 It then logs `replica.diverged` and resyncs as any [diverged
-engine](replication.md#an-engine-that-diverged) does: it exits 75 and
-joins again with the state of the set. An engine with memory that has yet to
-take the set's state has diverged before the fault, and leaves on the same
-conditions. The exit waits while another engine is down, joins or replays
-its log, and at 2 + W also while the witness is down. Until then the engine
-stays halted and unready, and a later command that applies ends the halt. An
-engine with memory then lacks the ticks of the halt, so its state is [in
-doubt](commit-and-withhold.md#bad-ticks-and-carried-state).
+engine](replication.md#an-engine-that-diverged) does: it exits 75 and joins
+again with the state of the set. An engine with memory that has yet to take the
+set's state has diverged before the fault, and leaves on the same conditions.
+The exit waits while another engine is down, joins, replays its log or is
+halted without having diverged, and at 2 + W also while the witness is down.
+Until then the engine stays halted and unready, and a later command that
+applies ends the halt. An engine with memory then lacks the ticks of the halt,
+so its state is [in doubt](commit-and-withhold.md#bad-ticks-and-carried-state).
 
 The tick decides whether a fault is shared: engines that fault for one
 cause at different ticks each count as alone until the others fault too.
@@ -595,10 +596,48 @@ A panic does not restart an engine without end. A command that faults
 again on the fresh engine has its verdict in the log and gets no second
 one, and an engine that panics on no command before it committed a tick
 does not leave, unless it started with a fault record. Either stays
-halted, unready, until a later command applies, and can then leave once
-more to resync. The time it may sit
-in the set is not bounded. Two faults do repeat: one that comes back after
-some committed ticks, and a crash.
+halted and unready:
+
+| the fresh engine panics | halted until |
+|---|---|
+| in `reduce`, on a command that stands | it takes the state of another engine: its own lacks the command, so no later command ends the halt. It diverges, and leaves once more, if an earlier fault of it is voided meanwhile or another command on which its `reduce` failed is let stand |
+| in `derive` or `process`, or on no command | a later command applies |
+
+An engine halted on a command that stands does not leave by itself. Its pod is
+the one whose `mfdk_replica_withheld_ticks_total` rises with the reason
+`halted`. While another engine commits, the output is on air without it.
+Replace it then, once the cause is gone: delete its pod. The set keeps its
+signal state and every command. The new engine fails in the same way while the
+set's log holds the command and `reduce` still fails on it.
+
+Do not replace the other engines first. A halted engine can lead the set, and
+once its log used up its share of the store bound it has to write [the snapshot
+it put off](replication.md#an-engine-that-diverged). A new engine that takes
+that snapshot is diverged, since the state lacks the command.
+
+Until it is replaced, the halted engine counts as one that has yet to decide.
+In a set of three, a command that fails on one of the other two alone is then
+voided after the hold cap instead of standing, and the engine that applied it
+is diverged.
+
+Such an engine hands no signal state on. Where the function keeps one and no
+other engine has a [memory](commit-and-withhold.md#no-engine-with-a-memory)
+any more, what follows depends on the halted one:
+
+| the halted engine | the output |
+|---|---|
+| has no memory: its process started again and no join completed since, as where `reduce` fails in the join's copy too | an engine on which `reduce` does not fail starts from the initial signal state after 1 s; no pod is to be deleted for it |
+| has a memory: its process had one when `reduce` failed on the command, which already stood | dark: the other engines wait for its memory |
+
+Where the halted engine is the only one left and the output is dark, wait until
+a new engine votes (`mfdk_replica_role` `follower` or `leader`), then delete the
+halted engine's pod. Where `reduce` no longer fails, the output comes back with
+every command of the log, from the initial signal state. If it stays dark, the
+new engine took the diverged snapshot: delete every pod of the set. It then
+starts on its default state, without the commands.
+
+The time it may sit in the set is not bounded. Two faults do repeat: one that
+comes back after some committed ticks, and a crash.
 Each round ends in an exit. The kubelet's restart back-off slows a crash
 from the first, and a rejoin once an engine made 10 in 10 minutes. A halted
 engine keeps its vote, while one that repeats a round is away for each join

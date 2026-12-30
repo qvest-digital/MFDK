@@ -310,8 +310,11 @@ stop bringing the data of a flow and leave its files, until a process
 opens the flow's ring again. So the lookup opens the ring of a flow it
 finds, and the opener asks for one also when an input's head stands still
 over the data file the input reads. The input keeps its reader and reads
-on once the head moves. No other thread waits for a lookup, except at the
-start, where the main thread opens each input by name before the lane runs.
+on once the head moves. The start does the same before the lane runs: it
+lists, and has an absent flow looked up by name on such a thread. Apart from
+a flow deleted between the listing and its open, no thread with a heartbeat
+or a deadline waits for a lookup. A PATCH of the Connection API has a lookup
+of its own and waits [up to 1 s](nmos.md#connection-api) for it.
 
 The pull host's step claims every output's token for a tick before it
 runs it and releases them at its commit. The clock thread claims the

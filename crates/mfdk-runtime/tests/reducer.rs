@@ -1362,6 +1362,285 @@ fn an_engine_that_retries_past_its_own_fault_commits_no_tick_its_peers_commit() 
     assert_eq!(committed, peers);
 }
 
+// An engine started again faults in `reduce` on a command its log already lets
+// stand, and later commands apply. Its state lacks that command for good, so it
+// commits no tick, also not one every peer withheld.
+#[test]
+fn an_engine_that_lacks_a_command_that_stands_commits_no_tick_its_peers_withhold() {
+    let (_set, replicas, leader, term) = form(Set::unled());
+    let runtime = current_thread();
+    let faulted = (leader + 1) % 3;
+    let mut lanes = fences(&replicas);
+    all_commit(&mut lanes, 0);
+    write(&runtime, &replicas[leader], &enable());
+    let now = tai_now();
+    let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
+    let points = [(Cmd::Set { to: 9 }, t(k - 1)), (Cmd::Add { by: 1 }, t(k))];
+    let index = write(&runtime, &replicas[leader], &commands(now, term, &points));
+    let slot = (t(k - 1), index, 0);
+    let stands = entry(now, Body::FaultVerdict { slot, void: None });
+    let index = write(&runtime, &replicas[leader], &stands);
+    for (e, r) in replicas.iter().enumerate() {
+        wait("the engine holds the verdict", || {
+            r.exchange
+                .with(|c, _| c.last_committed().is_some_and(|l| l.index >= index))
+        });
+        let mut c = r.commands.timeline().lock().unwrap();
+        for tick in [k - 1, k] {
+            c.advance(
+                t(tick),
+                |_| false,
+                |due| Reduced {
+                    state: Some(vec![due.len() as u8]),
+                    fault: (e == faulted && tick < k).then_some(0),
+                    ..Reduced::default()
+                },
+            );
+        }
+        if e != faulted {
+            c.halt(Stage::Process, t(k), None);
+        }
+    }
+    let (committed, _) = decide_from(&mut lanes, k, t(k), [0; 3], [9; 3]);
+    assert_eq!(committed, [false; 3]);
+    stop_all(replicas);
+}
+
+/// Two engines of state class `class` and a witness. Both hold a command that
+/// stands, setting 9, and one after it that adds 1. `reduce` faulted on the
+/// first at engine 0 alone, so its state lacks it. Engine 0 is the one of the
+/// set's first start, or one started again on its own store, which has no
+/// signal state.
+fn beside_one_that_lacks(
+    class: &'static str,
+    restarted: bool,
+    runtime: &tokio::runtime::Runtime,
+) -> (Set, Vec<Replica>, mfdk_replica::witness::Witness) {
+    let set = Set::of(class, 2, true);
+    let (mut replicas, witness) = with_witness(&set, runtime);
+    let term = leader(&replicas).raft.metrics().borrow().current_term;
+    let write = |e: &Entry| write(&current_thread(), leader(&replicas), e);
+    write(&enable());
+    let now = tai_now();
+    let k = Harness.first_index_from(rate(), now + TIMING.guard() + 1500 * MS);
+    let points = [(Cmd::Set { to: 9 }, t(k - 1)), (Cmd::Add { by: 1 }, t(k))];
+    let slot = (t(k - 1), write(&commands(now, term, &points)), 0);
+    let index = write(&entry(now, Body::FaultVerdict { slot, void: None }));
+    let holds = |r: &Replica| {
+        wait("the engine holds the verdict", || {
+            r.commands.timeline().lock().unwrap().applied() >= index
+        })
+    };
+    holds(&replicas[0]);
+    if restarted {
+        replicas.remove(0).stop();
+        replicas.insert(0, again(&set, 0));
+        holds(&replicas[0]);
+    }
+    let built = replicas[0].built.load(Ordering::Acquire);
+    assert_eq!(built, class == "stateless" || !restarted);
+    let mut c = replicas[0].commands.timeline().lock().unwrap();
+    for tick in [k - 1, k] {
+        let faults = Reduced {
+            fault: (tick < k).then_some(0),
+            ..Reduced::default()
+        };
+        c.advance(t(tick), |_| false, |_| faults);
+    }
+    assert!(c.halts(t(k)) && !c.diverged());
+    drop(c);
+    (set, replicas, witness)
+}
+
+/// Runs the engines `running` of `replicas` with their live reducers, the
+/// others halted, until one commits a tick or, from the first tick one
+/// computed with both commands, `limit` passed. Whether one committed, and
+/// whether one took the initial signal state.
+fn on_air(replicas: &[Replica], running: &[usize], limit: Duration) -> (bool, bool) {
+    let mut lanes = fences(replicas);
+    let mut initial = false;
+    let committed = common::leading(replicas, || {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            let (deadline, mut computes) = (Instant::now() + STUCK, None);
+            let mut next = Harness.first_index_from(rate(), tai_now());
+            let mut engines: Vec<_> = (running.iter())
+                .map(|&e| {
+                    let taker = start_class3(s, &replicas[e], next, &stop);
+                    (e, taker, Box::new(Counter::default()))
+                })
+                .collect();
+            loop {
+                assert!(Instant::now() < deadline, "stuck");
+                let k = Harness.first_index_from(rate(), tai_now() + 20 * MS);
+                let mut computed = Vec::new();
+                for (e, (rx, plans), state) in &mut engines {
+                    let mut last = None;
+                    for tick in next..=k {
+                        last = params(rx, tick);
+                        // As the tick thread does once it swapped the state.
+                        if plans.take(tick, state) {
+                            initial = true;
+                            replicas[*e].built.store(true, Ordering::Release);
+                        }
+                    }
+                    computed.extend(last.map(|p| (*e, p)));
+                }
+                next = k + 1;
+                let (committed, _) = hand_over(&mut lanes, &computed, k);
+                if let Some(c) = committed.iter().position(|c| *c) {
+                    assert_eq!(computed[c].1, 10, "with both commands");
+                    break true;
+                }
+                if computed.iter().any(|c| c.1 == 10) {
+                    computes.get_or_insert_with(Instant::now);
+                }
+                if computes.is_some_and(|at| at.elapsed() > limit) {
+                    break false;
+                }
+            }
+        })
+    });
+    (committed, initial)
+}
+
+/// Has `witness` take its turns as its process does: while it leads, it is they
+/// that admit an engine started again. The call returned stops it.
+fn turns(
+    runtime: &tokio::runtime::Runtime,
+    mut witness: mfdk_replica::witness::Witness,
+) -> impl FnOnce() + '_ {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let task = runtime.spawn(async move {
+        while !stopped.load(Ordering::Acquire) {
+            assert!(witness.turn(tai_now()).await.is_ok(), "the witness exits");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        witness.stop().await;
+    });
+    move || {
+        stop.store(true, Ordering::Release);
+        runtime.block_on(task).unwrap();
+    }
+}
+
+// One engine's state lacks a command that stands, and the other one's pod was
+// replaced. The fresh engine writes the output where the function keeps no
+// signal state, and from the initial one where the halted engine has none
+// either, as it was started again. A halted engine that has one is waited for,
+// and the output is dark. It is back, from the initial signal state and with
+// both commands, once the halted engine's pod is replaced too.
+#[test]
+fn a_set_with_an_engine_that_lacks_a_command_is_back_once_both_are_replaced() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (class, restarted, witness_restarts) in [
+        ("stateless", false, false),
+        ("stateless", false, true),
+        ("unbounded", false, false),
+        ("unbounded", false, true),
+        ("unbounded", true, false),
+    ] {
+        let case = format!("{class}, restarted: {restarted}, the witness: {witness_restarts}");
+        let signal = class == "unbounded";
+        let dark = signal && !restarted;
+        let (set, mut replicas, witness) = beside_one_that_lacks(class, restarted, &runtime);
+        let mut stop_witness = turns(&runtime, witness);
+        let replace = |replicas: &mut Vec<Replica>, e: usize| {
+            replicas.remove(e).stop();
+            std::fs::remove_dir_all(set.path(&e.to_string())).unwrap();
+            replicas.insert(e, again(&set, e as u32));
+        };
+        replace(&mut replicas, 1);
+        let limit = if dark { Duration::from_secs(5) } else { STUCK };
+        let (committed, initial) = on_air(&replicas, &[1], limit);
+        assert_eq!((committed, initial), (!dark, restarted), "{case}");
+        if restarted {
+            stop_all(replicas);
+            stop_witness();
+            continue;
+        }
+        // The order the docs give. The test does not show what comes without it.
+        wait("the fresh engine votes", || votes(&replicas[1]));
+        if witness_restarts {
+            stop_witness();
+            stop_witness = turns(&runtime, set.witness(&runtime));
+        }
+        let replaced = Instant::now();
+        replace(&mut replicas, 0);
+        assert_eq!(on_air(&replicas, &[0, 1], STUCK), (true, signal), "{case}");
+        eprintln!("{case}: back after {:?}", replaced.elapsed());
+        stop_all(replicas);
+        stop_witness();
+    }
+}
+
+// The halted engine's pod is replaced while the other engine commits: the set
+// goes on with its signal state, and the new engine has every command, also
+// where the halted one had to write the snapshot it put off. Replaced last, that
+// one hands its snapshot to the new engine, which is diverged by it.
+#[test]
+fn a_halted_engine_replaced_beside_one_that_commits_costs_no_command() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (class, forced, first) in [
+        ("stateless", false, 0),
+        ("stateless", true, 0),
+        ("unbounded", false, 0),
+        ("unbounded", true, 0),
+        ("stateless", true, 1),
+    ] {
+        let case = format!("{class}, snapshot forced: {forced}, engine {first} first");
+        let (set, mut replicas, witness) = beside_one_that_lacks(class, false, &runtime);
+        let stop_witness = turns(&runtime, witness);
+        let through = replicas[0].commands.timeline().lock().unwrap().product().0;
+        wait("both commands are due", || tai_now() > through);
+        // No join runs here: engine 1 has the set's signal state as after one.
+        if class == "unbounded" {
+            replicas[1].exchange.with(|c, _| c.took_state(0));
+            replicas[1].built.store(true, Ordering::Release);
+        }
+        assert_eq!(on_air(&replicas, &[1], STUCK), (true, false), "{case}");
+        if forced {
+            for r in &replicas {
+                r.store.snapshot_every(1);
+            }
+            for _ in 0..30 {
+                write(&current_thread(), leader(&replicas), &enable());
+            }
+            wait("the halted engine cut its log", || {
+                replicas[0].store.purged().is_some_and(|p| p.index > 12)
+            });
+        }
+        replicas.remove(first).stop();
+        std::fs::remove_dir_all(set.path(&first.to_string())).unwrap();
+        replicas.insert(first, again(&set, first as u32));
+        if first == 1 {
+            wait("the new engine takes the diverged snapshot", || {
+                replicas[1].commands.timeline().lock().unwrap().diverged()
+            });
+        } else {
+            assert_eq!(on_air(&replicas, &[0, 1], STUCK), (true, false), "{case}");
+            wait("the new engine votes", || votes(&replicas[0]));
+            let c = replicas[0].commands.timeline().lock().unwrap();
+            assert!(!c.diverged() && !c.halts(tai_now()), "{case}");
+            drop(c);
+            if class == "stateless" {
+                assert_eq!(on_air(&replicas, &[0], STUCK), (true, false), "{case}");
+            }
+        }
+        stop_all(replicas);
+        stop_witness();
+    }
+}
+
+/// Whether `replica` is a voter of the configuration it knows.
+fn votes(replica: &Replica) -> bool {
+    let m = replica.raft.metrics().borrow().clone();
+    let config = m.membership_config.membership();
+    config.voter_ids().any(|id| id == replica.id)
+}
+
 fn leader(replicas: &[Replica]) -> &Replica {
     let leads = |r: &&Replica| r.raft.metrics().borrow().current_leader == Some(r.id);
     replicas.iter().find(leads).unwrap()
@@ -1935,9 +2214,10 @@ fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Durat
             let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
             let mut deadline = Instant::now() + halted + STUCK;
             let mut last = first;
-            // From when `process` panics on 0, since when every engine is
-            // halted, and the request.
+            // From when `process` panics on 0, whether the fault fell, since
+            // when every engine is halted by it, and the request.
             let mut faults_from = u64::MAX;
+            let mut fell = matches!(fault, Shared::Crash | Shared::CrashOn13);
             let mut since = None;
             let mut asked = false;
             let mut sent: Option<std::thread::ScopedJoinHandle<'_, (u16, serde_json::Value)>> =
@@ -1966,20 +2246,27 @@ fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Durat
                     let Some(p) = taken else { continue };
                     let (catch, armed) = &mut catches[e];
                     catch.call(armed, t(k), || {
-                        assert!(p != 13 && (p != 0 || k < faults_from), "the function's own");
+                        let faults = p == 13 || (p == 0 && k >= faults_from);
+                        fell |= faults;
+                        assert!(!faults, "the function's own");
                         Outcome::Write
                     });
                     computed.push((e, p));
                 }
                 let (committed, hashes) = hand_over(&mut lanes, &computed, k);
                 if computed.is_empty() {
-                    let all = *since.get_or_insert_with(Instant::now);
+                    // Before the fault fell, a slow host kept the params from
+                    // every engine.
+                    if fell {
+                        since.get_or_insert_with(Instant::now);
+                    }
+                    let long = since.is_some_and(|s| s.elapsed() >= halted);
                     // A tick jumped over on a slow host can be the one 13
                     // applied on. The fault then falls on a later one, on no
                     // command, and waits for the next command as any other.
                     let faults = replicas[0].exchange.with(|c, now| c.faults(now));
                     let on_none = faults.iter().any(|(_, f)| f.commands.is_none());
-                    if !asked && (!fault.on_command() || on_none) && all.elapsed() >= halted {
+                    if !asked && (!fault.on_command() || on_none) && long {
                         eprintln!("{fault:?}: 9 follows, faults {faults:?}");
                         asked = true;
                         deadline = Instant::now() + STUCK;
@@ -2009,15 +2296,17 @@ fn a_command_ends_the_halt_of(replicas: &[Replica], fault: Shared, halted: Durat
                 if all && hashes[0] == 9 {
                     break;
                 }
+                // Voided: every engine resumed on the state before it, whether or
+                // not a tick without params was seen here.
+                if all && fell && fault.on_command() {
+                    break;
+                }
                 if all && since.is_none() && sent.is_none() && faults_from == u64::MAX {
                     match fault {
                         Shared::PanicOn13 => sent = Some(s.spawn(|| send(13))),
                         Shared::CrashOn13 => {}
                         _ => faults_from = k + 1,
                     }
-                } else if all && since.is_some() && fault.on_command() {
-                    // Voided: every engine resumed on the state before it.
-                    break;
                 }
             }
         });
