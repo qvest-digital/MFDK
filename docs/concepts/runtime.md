@@ -176,6 +176,7 @@ after a restart. Replace `POD` with the pod name.
 |---|---|
 | exit 75 | Domain access, device availability or the `rejoin` termination message above, which is there after more than 10 rejoins in 10 minutes |
 | unready now and then, no restart | `replica.rejoin` in the log: the engine rejoins, see [`MfdkReplicaRejoining`](../reference/observability.md#dashboards-and-alerts) |
+| unready all the time, no restart | `mfdk_replica_withheld_ticks_total{reason="halted"}` rises: [an engine that faults alone](faults.md#an-engine-that-faults-alone) |
 | exit 1, 70 or 73 | The [exit codes](#exit-codes) above; the termination message names the cause |
 | exit 78 | [Start checks](#start-checks) and the input history requirements above for `history_short` |
 | `unable to retrieve container logs` | The container is gone; its termination message in `kubectl describe pod POD` names the cause |
@@ -185,9 +186,10 @@ after a restart. Replace `POD` with the pod name.
 To replace one engine or the witness, delete its pod only while every
 other voter, the witness included, is ready. The set writes only with a
 majority of its voters, and a pod deleted beside one that is down can
-take it: the output stops, and commands held in memory can be lost. One case
-needs it with no engine ready: [a halted one is the only one with a
-memory](faults.md#an-engine-that-faults-alone).
+take it: the output stops, and commands held in memory can be lost. Two cases
+need it with another voter unready: a halted engine that a diverged one waits
+for, and one that is the only one with a memory
+([an engine that faults alone](faults.md#an-engine-that-faults-alone)).
 
 To drain a node, run
 `kubectl drain NODE --ignore-daemonsets --delete-emptydir-data`, one node at
@@ -287,13 +289,14 @@ writer refuses every event as full.
 
 A singleton's margin M is the largest of its inputs' floors, each less
 the input's content offset in input periods, a period being one index
-at the input's rate: `floorMs` where declared, else under `auto` two
+at the input's rate: the floor its flow's lateness tag gives
+([Margin floor](verification.md#margin-floor)), else `floorMs`, else two
 input periods and at least 12 ms. Without inputs M is 0. M at start
 counts an audio input at the rate of its flow there then, and an input
 whose flow is absent at the [absent floor](verification.md#margin-floor).
-Each open of an audio input computes the input's floor at its flow's
-rate off the tick thread, and the lane
-raises M to it, never lowers it, from the tick after the open on,
+Each open of an audio input computes the floor it has without a tag, at its
+flow's rate, off the tick thread, and the lane raises M to it by at most the
+raise allowance, never lowers it, from the tick after the open on,
 logged as the `input.margin` event. The
 outputs' W stays at the M of the first start, which a later start
 takes from the bootstrap marker. A flow committed for an input later, as

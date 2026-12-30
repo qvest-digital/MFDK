@@ -121,7 +121,7 @@ The state on air is the set's. The engines in doubt come back with it:
   on top only after 10 repairs in 10 minutes.
 - With every state in doubt, one engine commits by its rank, at equal ranks
   the lowest id. The content can jump there. It keeps its state unless
-  every engine it hears missed a read; then it
+  the state of every engine it hears holds a misread; then it
   [resets it](#a-reset-of-the-memory) first.
   The next naming puts that engine first, which ends its doubt, and the
   others then take its state.
@@ -214,8 +214,8 @@ than the set did:
 | The tick was computed from | A misread |
 |---|---|
 | a grain that went bad while it was read | always |
-| anything, and `process` returned `Suspect`, such as for a device error | always |
-| a read that failed or repeated a grain, in a tick the [runtime withheld itself](#bad-ticks-and-carried-state) | always |
+| anything, and `process` returned `Suspect`, such as for a device error, or panicked | always |
+| a read that failed or repeated a grain, or anything while `process` ran without the denormal mode, in a tick the [runtime withheld itself](#bad-ticks-and-carried-state) | always |
 | a read that failed or repeated a grain, and a peer committed the tick on another digest | yes |
 | the same, and a peer committed it on the same digest | no: both filled the gap alike |
 | the same, and every other engine withheld it, or a majority held it silent since before the fence | no: the tick was never on air |
@@ -265,11 +265,11 @@ at most, at 1 ms ticks in the simulator, with M 10 ms and the w and g of 6 ms a
 set starts with. With w raised to 8 ms it is 52 and 56 ms.
 
 An engine resets at most once in 60 s. In between it goes on air with the
-state it has, as if a peer had one without a misread. So where reads are
-missed all the time the output does not pause again and again: an operator
+state it has, as if a peer had one without a misread. So where misreads go
+on the output does not pause again and again: an operator
 sees one `replica.memory_reset` and one step of
 `mfdk_replica_memory_resets_total` a minute per engine at most, and between
-them content that holds the fills of the missed reads.
+them content that holds what they left.
 
 ### No engine with a memory
 

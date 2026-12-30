@@ -291,8 +291,8 @@ its files in the engine's memory: a changed file is served after a
 restart. The function refuses to start without its `index.html`, or
 where the files hold more than 32 MiB together. The pod's user, 65532 by
 default, must be able to read them: run `chmod -R a+rX` on the directory
-before the image build. C declares a directory
-with [`mfdk_d_ui`](c-abi.md). The [tally](../../examples/tally/) example
+before the image build. The self-check does not read them. C declares a
+directory with [`mfdk_d_ui`](c-abi.md). The [tally](../../examples/tally/) example
 serves a page.
 
 - A path that names no file answers `index.html`, so a page's own

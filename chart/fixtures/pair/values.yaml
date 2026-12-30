@@ -189,7 +189,7 @@ timing:
   inputs:
     # The declared input or family source.
     source:
-      # The margin floor in ms; none takes it from the input's flow.
+      # The margin floor in ms for a flow without a lateness tag; none: the default.
       floorMs: null
       # The content offset in input grains, at least 0.
       offset: 0

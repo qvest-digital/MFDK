@@ -51,7 +51,8 @@ mfdk-kind --descriptor FILE --library DIR --node-image REF \
 
 A run needs Docker, kind, kubectl, helm, cargo, curl and yq; the `kind`
 job installs kind at the `KIND_VERSION` it names and helm at the workflow's
-`HELM_VERSION`.
+`HELM_VERSION`. An older kind can fail in `kubeadm init` on the job's node
+image.
 `MFDK-KND-001` needs only the descriptor and the node image. From the
 checkout's root, with the node image the job pins:
 

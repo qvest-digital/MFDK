@@ -47,7 +47,9 @@ kind load docker-image demo:local --name mfdk-demo
 helm install demo target/demo-chart -f target/demo-values.yaml --kube-context kind-mfdk-demo
 kubectl --context kind-mfdk-demo wait --for=create --for=condition=Ready --timeout=180s pod/demo-demo-0
 ```
-Expect `condition met`. After inspection, remove the cluster.
+Expect `condition met`. An image built later needs
+[a tag of its own](../guides/upgrade.md#a-running-set) to replace the pod.
+After inspection, remove the cluster.
 
 ```sh
 kind delete cluster --name mfdk-demo
@@ -104,11 +106,11 @@ descriptor's parameters.
 | `resources.memoryBaseMiB` | `256` | the engine's memory beside its rings, heap, signal state and a replica's store; the files of a UI directory are part of it |
 | `startup.maxSeconds` | `60` | how long the startup probe waits |
 | `identity.uid`, `identity.gid` | `65532` | the pods' user and group |
-| `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source; with NMOS an `emptyDir` gets a `domain_def.json` with an id from the release's name and namespace, and any other source holds its own, `{"id": "<UUID>"}`: without it a function with NMOS is [not ready](../concepts/nmos.md#connection-api) |
+| `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source; with NMOS an `emptyDir` gets a `domain_def.json` with an id from the release's name and namespace, and any other source holds its own, `{"id": "<UUID>"}`: without it a function with NMOS is [not ready](../concepts/nmos.md#connection-api). `identity.uid` or `identity.gid` must be able to write to a `hostPath` |
 | `mxl.memoryFsTypes` | `[]` | further file system types, as decimal `statfs` numbers, taken as memory for the MXL domain ([runtime](../concepts/runtime.md)) |
 | `ingress.httproute.enabled`, `ingress.httproute.parentRefs` | `false`, `[]` | an HTTPRoute to the api port |
 | `ingress.hostname`, `ingress.hostnameSuffix`, `ingress.clusterDomain` | `""` | the route host |
-| `networkPolicy.enabled`, `apiFrom`, `opsFrom`, `nmosFrom` | `false`, `[]` | a NetworkPolicy and the namespaces each port admits; `nmosFrom` only with NMOS, whose Connection API takes no credentials: without it whoever reaches the port can switch outputs and inputs |
+| `networkPolicy.enabled`, `apiFrom`, `opsFrom`, `nmosFrom` | `false`, `[]` | a NetworkPolicy and the namespaces each port admits, one of digits alone quoted in a values file; `nmosFrom` only with NMOS, whose Connection API takes no credentials: without it whoever reaches the port can switch outputs and inputs |
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
 | `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
@@ -428,7 +430,7 @@ Job --mfdk-gate --rolling=<sets> --engines=<ops addresses>
 ```
 
 A gate that refuses with exit 1 ends at 120 s, whatever it still waits for,
-with the last cause as its message. `helm upgrade` returns some 20 s later.
+with the last cause as its message. `helm upgrade` returns shortly after.
 
 A set rolls when its live `mfdk.qvest-digital.com/template` differs from
 the rendered one. The live voter count is 3 at 2w and the live engine

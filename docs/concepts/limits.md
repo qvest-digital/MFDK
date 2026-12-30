@@ -302,7 +302,8 @@ A set withholds a tick rather than write it differently. These cases remain.
   state](commit-and-withhold.md#no-engine-with-a-memory). The pause is 1 to
   2.5 s in the simulation, and longer where an engine first finishes the replay
   of a copy.
-- **A bad read on every engine that keeps state.** The set
+- **A bad read, a `Suspect` result or a panic of `process` on every engine that
+  keeps state.** The set
   [resets its memory](commit-and-withhold.md#a-reset-of-the-memory): a short
   pause and a jump, at 1 ms ticks one jump per engine. An engine does so at
   most once in 60 s; in between, or once such a tick was written, a wrong

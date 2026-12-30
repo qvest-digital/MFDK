@@ -470,7 +470,7 @@ declares `ahead: {maxMs}` with `.ahead_ms(ms)`, in C
 | `raiseMs` | a component with an output | `breaking` | 1: the raise allowance in ms an output's member flows publish beside its starting write lateness; 0 allows no raise |
 | `aheadMs` | a domain declaring `ahead` | `breaking` | 0: how far ahead of the clock the domain writes, at most `ahead.maxMs`; a singleton only ([writing ahead](../concepts/scheduler.md#writing-ahead)) |
 | `inputs.<entry>.offset` | every input | `breaking` | the declared `offset.initial`, in input grains, at least 0 |
-| `inputs.<entry>.floorMs` | every input | `roll` | the declared `margin.floorMs`, else none |
+| `inputs.<entry>.floorMs` | every input | `roll` | the declared `margin.floorMs`, else none: the floor for a flow without a [lateness tag](../concepts/verification.md#margin-floor) or an absent one |
 
 `<entry>` is an input's name, or a family's name for every member of the
 family; no key names one member. `aheadMs` above the declared

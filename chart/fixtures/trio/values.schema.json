@@ -632,7 +632,7 @@
                     }
                   ],
                   "default": null,
-                  "description": "The margin floor in ms; none takes it from the input's flow."
+                  "description": "The margin floor in ms for a flow without a lateness tag; none: the default."
                 },
                 "offset": {
                   "default": 0,

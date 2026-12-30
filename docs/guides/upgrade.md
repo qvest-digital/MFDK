@@ -529,6 +529,22 @@ compatibility key there. A digest under `commands` in `mfdk.lock.json`
 that differs after step 5 counts there as a changed command, also where
 the function's own code did not change it.
 
+**The new image needs a tag of its own.** Under the old name the pod template
+stays the same: `helm upgrade` prints `STATUS: deployed` and replaces no pod,
+and a node that holds the old image does not pull the new one. Tag the image
+of step 7, `NEWTAG` being a tag no image of the function had:
+
+```sh
+docker tag demo:local demo:NEWTAG
+```
+
+Put it where the nodes pull it from, on kind with
+`kind load docker-image demo:NEWTAG --name CLUSTER`. Check `$new` out again (`git switch --detach "$new"`) in
+the MFDK checkout, [render the chart](../reference/chart.md#rendering-a-chart)
+there with `--image demo:NEWTAG`, and run `helm upgrade` with the instance's
+values; an `image` among them has to name the new tag too. Keep the old image
+for a rollback.
+
 **A new installation interrupts the output and loses state.** Where the
 table asks for one, uninstall the release first, so that every old
 engine and the witness are gone before the new set starts. The chart

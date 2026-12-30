@@ -352,7 +352,10 @@ the commands applied since are pending again; a command `reduce`
 faulted on just leaves. Either way processing halts until the tick at
 A_v, the latest apply point of those Voids, also on a replica that a
 retry had resumed, so every replica that faulted alike resumes at that
-tick on equal state. A later fault, such as one in `reduce` on a command
+tick on equal state. That is the state the commands set: where `process`
+panicked on every engine, the set also
+[resets the signal state](commit-and-withhold.md#a-reset-of-the-memory).
+A later fault, such as one in `reduce` on a command
 pending again, halts from its own tick. While that hold still halts
 processing, the later fault's Voids extend it: processing resumes only
 at the latest A_v of every Void in force, and past it while any of them
@@ -608,7 +611,9 @@ the one whose `mfdk_replica_withheld_ticks_total` rises with the reason
 `halted`. While another engine commits, the output is on air without it.
 Replace it then, once the cause is gone: delete its pod. The set keeps its
 signal state and every command. The new engine fails in the same way while the
-set's log holds the command and `reduce` still fails on it.
+set's log holds the command and `reduce` still fails on it. Every other voter
+has to be [ready](runtime.md#an-unready-pod) or diverged: a diverged engine
+stays unready until the halted one is replaced, since its resync waits for that.
 
 Do not replace the other engines first. A halted engine can lead the set, and
 once its log used up its share of the store bound it has to write [the snapshot

@@ -118,7 +118,7 @@ fn input(entry: &Value) -> Field {
             },
         )
         .with_default(floor)
-        .with_doc("The margin floor in ms; none takes it from the input's flow."),
+        .with_doc("The margin floor in ms for a flow without a lateness tag; none: the default."),
     ];
     let name = entry["name"].as_str().unwrap_or_default();
     struct_field(name, fields, "")
