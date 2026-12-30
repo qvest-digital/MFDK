@@ -490,6 +490,16 @@ survivor of two engines decides alone. The vote holds 50 ms in whole
 ticks, at least two, before the leader enters `InputLiveness`. From its
 apply point the input's fill is state.
 
+A set's first start whose wait for an input's flow ended without one takes
+no vote on it: slot 0 enters the input down before the first timing entry,
+so every engine reads its fill as state from the first tick on.
+
+An input goes up for the whole set at one tick, but each engine reads its
+first grain once the flow is readable on its own node. An engine with a
+memory that reads later than the one on air misses those reads: it
+withholds, takes that engine's state and rejoins with exit 75. The output
+goes on from the engine on air meanwhile.
+
 Each activation of the input, also one to the flow it already reads,
 makes the vote hold anew. From where the leader's entries would apply at
 or after the activation until the clock reaches it, no vote counts: the
