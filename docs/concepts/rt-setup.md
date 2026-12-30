@@ -78,7 +78,7 @@ decides what each costs.
 | `cpus` | the CPU plan below | an RT CPU shares its core, the non-RT threads share the RT cores' siblings or the RT CPUs, or there are fewer CPUs than domains |
 | `isolation` | the main thread, and every thread it spawns later, on the non-RT set | the plan pinned nothing (`Off`), or `sched_setaffinity` fails |
 | `swap` | swap off for the cgroup or the node | swap is on |
-| `domain` | the MXL domain on tmpfs, ramfs, hugetlbfs or a file system whose type `Process::memory_fs` lists | it is on another file system |
+| `domain` | the MXL domain on tmpfs, ramfs, hugetlbfs or a file system whose type `Process::memory_fs` lists | it is on another file system; the chart's `mxl.memoryFsTypes` adds a type |
 
 `setup::lock` runs on the main thread once the lane is built and
 `Lane::prefault` wrote each page of its own slots and fills, so the lock

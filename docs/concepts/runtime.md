@@ -145,8 +145,8 @@ input's readable history and the upstream's earliest commit, and
 a first start.
 
 The input reads again once its flow's history covers the need: a
-source whose upstream writes further ahead, a smaller margin or
-compute, or an MXL domain configured with a longer history, in ns, as
+source whose upstream writes further ahead, a smaller margin, which
+takes a new installation, or compute, or an MXL domain configured with a longer history, in ns, as
 `urn:x-mxl:option:history_duration/v1.0` in the `options.json` at the
 domain's root, which mxl-k8s writes from its chart value
 `domains[].historyDuration`. libmxl fixes a flow's history when the

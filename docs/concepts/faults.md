@@ -260,7 +260,8 @@ joiner logs it, roll the function back to a version that joins, unless the
 update completed and [added a
 command](limits.md#which-updates-keep-the-output). With one
 joiner, move the engine
-once to a free node that holds none of the set: a fault there too is the
+once to a free node that holds none of the set, while [every other voter is
+ready](runtime.md#an-unready-pod): a fault there too is the
 function's, else it is the first node's.
 
 `helm rollback` runs no roll gate. An upgrade to the older version does:
@@ -609,7 +610,9 @@ halted and unready:
 An engine halted on a command that stands does not leave by itself. Its pod is
 the one whose `mfdk_replica_withheld_ticks_total` rises with the reason
 `halted`. While another engine commits, the output is on air without it.
-Replace it then, once the cause is gone: delete its pod. The set keeps its
+Replace it then, once the cause is gone: delete its pod, or, where the cause is
+the function's code, [update](limits.md#which-updates-keep-the-output) to a
+mended version. The set keeps its
 signal state and every command. The new engine fails in the same way while the
 set's log holds the command and `reduce` still fails on it. Every other voter
 has to be [ready](runtime.md#an-unready-pod) or diverged: a diverged engine

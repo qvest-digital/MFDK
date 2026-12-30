@@ -49,7 +49,10 @@ RELEASE-COMPONENT --cascade=orphan` and then the same `helm upgrade`; a
 `persistent` one is installed anew.
 
 [Change classes](change-classes.md) says which change is which. Start an
-update only while every engine is ready.
+update only while every engine is ready. One exception: in a set, a single
+engine [halted on a fault of its own](faults.md#an-engine-that-faults-alone) by
+the function's code, with every other voter ready, is repaired by the update to
+the mended version.
 
 - **A set between the two upgrades that grow it.** It runs with the old count
   of engines and settings for the larger one. The output bears the loss of as
@@ -281,15 +284,21 @@ A set withholds a tick rather than write it differently. These cases remain.
   commands.
 - **Every engine faults at one tick without a command.** The output stays off
   until a command [applies](faults.md#halting-on-a-fault);
-  `MfdkProcessFaultUnattributed` fires. After a crash a restart of the
-  containers does not help: each engine halts on its fault record again.
+  `MfdkProcessFaultUnattributed` fires in a set. After a crash a restart of the
+  containers does not help: each engine halts on its fault record again. An
+  IS-05 activation counts as a command. A function that has neither takes the
+  deletion of every pod of the instance: it starts on its default state. Update
+  to a mended version once the engines are ready again: the
+  [roll gate](../reference/chart.md#roll-gate) refuses it before.
 - **A late command beside an engine that hangs.** Where a command commits too
   late at the only engine that writes, the output stays dark until the hang of
   the other ends: the set's leader waits until that engine has processed the
-  tick. Restart the engine whose [`/livez`](../reference/observability.md#health)
-  answers 503.
+  tick. The kubelet restarts the hung engine's container once its
+  [`/livez`](../reference/observability.md#health) answered 503 three times,
+  10 s apart. Delete no pod for it.
 - **The only engine with a memory hangs.** The others wait for it while its
-  reports go on. Restart it; its `/livez` answers 503.
+  reports go on. The kubelet restarts it as above, and the set then starts from
+  the initial signal state.
 - **The only engine with a memory halts on a command its state lacks.** Its
   `reduce` failed on a command that already stood, and no other engine has a
   memory any more. New ones wait for it, and the output is dark. [Delete the
@@ -459,7 +468,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   than that do not connect. A new engine hears nobody while DNS still gives the
   address of the one it replaced.
   Long before that the contact window is too short: an engine needs 4 ms plus
-  the round trip and the lateness of a report. The window starts at 6 ms and
+  the round trip and the lateness of a report, the largest
+  `mfdk_peer_rtt_seconds` to an engine and `mfdk_contact_send_jitter_seconds`
+  on it. The window starts at 6 ms and
   rises by `timing.raiseMs`, 1 ms by default, and at 100 video ticks a second it
   is never above 7.75 ms. With the defaults keep the round trip between engines
   below about 3 ms.

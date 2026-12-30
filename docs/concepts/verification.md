@@ -459,7 +459,7 @@ after it, up to the raise allowance. A flow another replaced counts no
 more from the replacement's apply point.
 The rest is refused, and counted in
 `mfdk_replica_raise_refused_total{field="margin_ceiling"}` and
-`mfdk_replica_raise_capped` only for a floor from the tag. A lowering
+`mfdk_replica_raise_capped`, in a set only for a floor from the tag. A lowering
 of M after 300 s below the requirement stops at these floors, and a
 floor at the M in force cancels it.
 
