@@ -921,6 +921,15 @@ mod tests {
     // last CA read in place.
     #[test]
     fn a_ca_bundle_rotates_without_a_restart() {
+        if let Some(log) = logged("pki::tests::a_ca_bundle_rotates_without_a_restart") {
+            let unread = log.of("replica.peer_ca_unread");
+            let dir = unread[0]["dir"].as_str().unwrap();
+            let error = "no CA certificate is of the CA key";
+            let msg = format!("the peer CA in {dir} fails to read: {error}");
+            let once = serde_json::json!({"msg": msg, "dir": dir, "error": error});
+            assert_eq!(unread, [once]);
+            return;
+        }
         let (old, new) = (Kept::new(), Kept::new());
         let watch = Watch::default();
         let peer = old.peer(&seat("ns/set", "0", 3), REISSUE_EVERY, watch.clone());
@@ -940,6 +949,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&leaf(&peer), &both));
 
         old.mount(&[&old], &new);
+        peer.renew(issue);
         peer.renew(issue);
         assert!(peer.now().unread);
         assert_eq!(peer.now().ca.cert, new.cert);

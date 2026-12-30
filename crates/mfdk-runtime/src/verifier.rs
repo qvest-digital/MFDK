@@ -373,6 +373,7 @@ fn page_hash(reader: &Reader<'_, '_>, page: u64) -> Option<u64> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::common::logged::logged;
     use crate::test_support::{Dir, libmxl};
     use mfdk_mxl::flow::FlowDef;
     use mfdk_mxl::member_flow_id;
@@ -774,6 +775,32 @@ pub(crate) mod tests {
         assert_eq!(shadowed, [want]);
         // Page 1 starts in tick 2 and ends in tick 4; tick 3 was withheld.
         assert_eq!(records(&mut v, first + 4), []);
+    }
+
+    // A member flow that is not there is named, and the verifier opens
+    // without it.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_member_flow_that_is_gone_is_told() {
+        const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
+        if let Some(log) = logged("verifier::tests::a_member_flow_that_is_gone_is_told") {
+            let msg = "member flow 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b does not read back, \
+                       not hashed: its flow is gone";
+            let gone = json!({"msg": msg, "flow": FLOW});
+            assert_eq!(log.of("verifier.unopened"), [gone]);
+            return;
+        }
+        let (dir, libmxl) = (Dir::new("verifier", "gone"), libmxl());
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let outputs = [Output {
+            flow: FLOW.into(),
+            hashed: Some(Hashed::Audio),
+            foreign: AtomicBool::new(false),
+        }];
+        let tick = (Rate::new(48_000, 1).unwrap(), 480);
+        let (v, absent) = Verifier::open(&domain, &outputs, Mxl::new(&libmxl), tick, SEED);
+        assert!(v.outputs.is_empty());
+        crate::control::unhashed_flows(&absent);
     }
 
     // A tick completes each page whose last sample it holds, a page

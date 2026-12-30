@@ -282,14 +282,14 @@ runtime leaves it as the environment gives it.
 | `signal` | info | a signal starts the drain |
 | `exit`, `exit.failed` | info, error | the process ends with a message; `code` and `reason` |
 | `replica.roll_passed`, `replica.roll_refused` | info, error | the roll gate lets the upgrade roll, or refuses it; `code` |
-| `input.margin` | info | a singleton raised its margin for an input |
+| `input.margin` | info | a singleton raised its margin for an input; `input`, `margin_ns` |
 | `input.unopened` | warn | an input's flow was not opened |
 | `input.refused` | warn | the input does not take its committed flow, or a followed input's flow is refused while it holds the lane unbuilt, once per flow; or its committed history became short of its reader's need, reason `history_short` with `history_ns` and `need_ns`; `input` and `reason` |
 | `output.write_failed` | warn | the first failed write of a run |
 | `tick.gap` | warn | ticks not computed |
 | `clock.stepped` | warn | the clock stepped |
 | `clock.verdict` | warn | a [clock verdict](../concepts/verification.md#clock-verdicts) the leader entered committed: `voter`, whether it is judged `out` or cleared, its offset from the median, `offset_ns`, and the bound it was judged by, `bound_ns`, both null for a voter not measured |
-| `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back |
+| `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back, `flow` |
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
 | `output.built` | info | `tick` is the recorded start tick and `first` the start selected at build or handoff. The start is chosen again once the lane is set up, so it can be later than `first`; a takeover or a later handoff can move it too. |
 | `output.build_failed` | warn | such a lane's build was refused for the definitions its followed inputs give, and runs again: `tick`, the start tick it was built for, and `error` |
@@ -305,7 +305,7 @@ runtime leaves it as the environment gives it.
 | `replica.replay_too_slow` | warn | a class-3 join's `replay_too_slow` flag changed; `too_slow` |
 | `replica.replay_fault` | warn | a fault a class-3 join's replay caught failed the attempt; `stage` (`reduce`, `derive` or `process`), `tick` |
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
-| `replica.committed_late` | warn | ticks committed after the lane withheld them |
+| `replica.committed_late` | warn | ticks committed after the lane withheld them; `ticks` |
 | `replica.restart_wait` | warn | slot 0 waits for the set to add it or restart empty to form a new group |
 | `replica.marker_unread` | warn | an engine other than an initialising slot 0 could not read the bootstrap marker at its start, or a `Restart` it leads, or slot 0's first timing entry, did not form because the marker gives no starting timing or its create failed, with the reason; the marker is read again 2 s after each read, which ends at the 10 s request timeout where the API does not answer, so up to 12 s apart |
 | `replica.rejoin` | warn | the replica exits 75 to rejoin, and the [preflight](../concepts/rt-setup.md#preflight) starts an engine again without a container restart, up to 10 times in 10 min. The record's `cause` is `stalled`, or `group`, `vote` or `marker` where slot 0 rejoins at its first start; any other rejoin gives the reason as a sentence, which starts with `rule 4:`, `rule 5:`, `rule 6:` or `diverged:`. The restart record counts these as `form` (rule 4), `fresh` (rule 5), `leave` (rule 6) and `diverged` (a resync). Slot 0 at first start keeps its store and counts `group` (group epoch), `vote` (ballot) or `marker` (another start created the marker). `stalled` is an engine past its [catch-up budget](../concepts/scheduler.md#a-ticks-instants), which keeps its store too. The next start exports the counts as `mfdk_replica_rejoins_total{cause}` |

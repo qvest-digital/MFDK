@@ -8,21 +8,24 @@ use serde_json::Value;
 pub struct Logged(pub Vec<Value>);
 
 /// Called first in the test `name`, its full path: runs that test alone in
-/// a process of its own and returns what it logged, once it passed. `None`
-/// in that process, where the test goes on.
+/// a process of its own, an ignored one too, and returns what it logged,
+/// once it ran and passed. `None` in that process, where the test goes on.
 pub fn logged(name: &str) -> Option<Logged> {
     const CHILD: &str = "MFDK_LOGGED_CHILD";
     if std::env::var_os(CHILD).is_some_and(|of| of == name) {
         return None;
     }
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", name, "--nocapture", "--include-ignored"])
         .env(CHILD, name)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     let errors = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{text}{errors}");
+    // One write of the harness: a record of a thread left behind can split
+    // the line before it.
+    let passed = text.contains(". 1 passed; 0 failed;");
+    assert!(out.status.success() && passed, "{text}{errors}");
     Some(Logged::read(&text))
 }
 

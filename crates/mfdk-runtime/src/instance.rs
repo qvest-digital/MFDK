@@ -404,11 +404,7 @@ impl<F: Component> Instance<'_, '_, F> {
             report,
         );
         if let Err(e) = observed {
-            log(
-                events::ARRIVALS_FAILED,
-                &format!("the arrival observer's MXL domain: {e}"),
-                Value::Null,
-            );
+            arrivals::failed(&e);
         }
     }
 }

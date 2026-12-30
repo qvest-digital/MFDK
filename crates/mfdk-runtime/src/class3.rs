@@ -484,15 +484,7 @@ where
         // An input whose flow opened since the join began bounds it now.
         attempts.set_history(history(j, clock.now()));
         let retry = attempts.failed(&failed, requested, clock.now());
-        if attempts.too_slow() != too_slow {
-            too_slow = attempts.too_slow();
-            j.obs.replay_too_slow(too_slow);
-            log::log(
-                events::REPLICA_REPLAY_TOO_SLOW,
-                &format!("replay_too_slow {too_slow}"),
-                json!({"too_slow": too_slow}),
-            );
-        }
+        tell_too_slow(&attempts, &mut too_slow, j.obs);
         match retry {
             Retry::Saved => {}
             Retry::After(after) => wait = after,
@@ -506,6 +498,22 @@ where
             }
         }
     }
+}
+
+/// Exports and logs whether the join's replay is too slow, when that is no
+/// longer what `told` holds.
+fn tell_too_slow(attempts: &Attempts, told: &mut bool, obs: &crate::obs::Obs) {
+    let too_slow = attempts.too_slow();
+    if too_slow == *told {
+        return;
+    }
+    *told = too_slow;
+    obs.replay_too_slow(too_slow);
+    log::log(
+        events::REPLICA_REPLAY_TOO_SLOW,
+        &format!("replay_too_slow {too_slow}"),
+        json!({"too_slow": too_slow}),
+    );
 }
 
 /// What a join attempt waits on before it tries again.
@@ -766,6 +774,7 @@ fn ended(end: End<Failed>) -> Result<Attempted, Failed> {
 #[cfg(test)]
 mod tests {
     use crate::common::logged::logged;
+    use crate::obs::tests::{obs, value};
     use std::time::Instant;
 
     use mfdk_replica::join::CoreRequest;
@@ -974,6 +983,38 @@ mod tests {
         let exit = given_up(Failed::Exit(admission)).unwrap_err();
         assert_eq!(exit.code, 70);
         assert!(given_up(Failed::Refused).is_ok());
+    }
+
+    // A replay is told too slow once, and told again when an attempt that
+    // kept pace then failed.
+    #[test]
+    fn a_replay_is_told_too_slow_as_that_changes() {
+        if let Some(log) = logged("class3::tests::a_replay_is_told_too_slow_as_that_changes") {
+            let told = [
+                json!({"msg": "replay_too_slow true", "too_slow": true}),
+                json!({"msg": "replay_too_slow false", "too_slow": false}),
+            ];
+            assert_eq!(log.of("replica.replay_too_slow"), told);
+            return;
+        }
+        let o = obs("lockstep");
+        let mut attempts = Attempts::new(u64::MAX);
+        let mut told = false;
+        let mut after = |failed, kept| {
+            if kept {
+                attempts.kept();
+            }
+            attempts.failed(&failed, 0, 1);
+            tell_too_slow(&attempts, &mut told, &o);
+            value(
+                &o.registry.render(),
+                "mfdk_replica_start_held{reason=\"replay_too_slow\"}",
+            )
+        };
+        assert_eq!(after(Failed::NoCore, false), 0.0);
+        assert_eq!(after(Failed::TooSlow, false), 1.0);
+        assert_eq!(after(Failed::TooSlow, false), 1.0);
+        assert_eq!(after(Failed::NoCore, true), 0.0);
     }
 
     // A resync counts once it is over: neither a wait for the seed nor the
