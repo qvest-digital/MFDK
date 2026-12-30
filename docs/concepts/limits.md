@@ -49,10 +49,8 @@ RELEASE-COMPONENT --cascade=orphan` and then the same `helm upgrade`; a
 `persistent` one is installed anew.
 
 [Change classes](change-classes.md) says which change is which. Start an
-update only while every engine is ready. One exception: in a set, a single
-engine [halted on a fault of its own](faults.md#an-engine-that-faults-alone) by
-the function's code, with every other voter ready, is repaired by the update to
-the mended version.
+update only while every engine is ready, but for one
+[halted by the function's code](faults.md#what-ends-a-halt).
 
 - **A set between the two upgrades that grow it.** It runs with the old count
   of engines and settings for the larger one. The output bears the loss of as
@@ -283,13 +281,10 @@ A set withholds a tick rather than write it differently. These cases remain.
   Delete every pod of the set: it starts on its default state, without the
   commands.
 - **Every engine faults at one tick without a command.** The output stays off
-  until a command [applies](faults.md#halting-on-a-fault);
+  until a command applies or, for a function that takes none, every pod is
+  deleted: [what ends a halt](faults.md#what-ends-a-halt).
   `MfdkProcessFaultUnattributed` fires in a set. After a crash a restart of the
-  containers does not help: each engine halts on its fault record again. An
-  IS-05 activation counts as a command. A function that has neither takes the
-  deletion of every pod of the instance: it starts on its default state. Update
-  to a mended version once the engines are ready again: the
-  [roll gate](../reference/chart.md#roll-gate) refuses it before.
+  containers does not help: each engine halts on its fault record again.
 - **A late command beside an engine that hangs.** Where a command commits too
   late at the only engine that writes, the output stays dark until the hang of
   the other ends: the set's leader waits until that engine has processed the

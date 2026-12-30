@@ -177,8 +177,8 @@ publish. In a set the contact window takes the same allowance first, so
 with the default of 1 ms even a small raise can be refused. To take such a
 flow, install anew with it configured for the input, or with a `timing.raiseMs`
 of at least the margin needed less the one the instance starts with, in a set a
-few ms more. A larger `floorMs` does not count for a flow that publishes a
-write lateness. A flow that
+few ms more. A larger `floorMs` helps only where the input has
+no flow at the first start. A flow that
 publishes none is admitted. So is one whose definition is not in the domain
 on the replica that took the PATCH: the lateness its IS-04 Flow carries is
 not looked up at a registry.

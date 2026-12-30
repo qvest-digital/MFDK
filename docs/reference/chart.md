@@ -534,9 +534,9 @@ already run, that upgrade takes the new engines away again.
 1. Where the new witness does not start, for example because its image cannot
    be pulled, run `helm rollback NAME REVISION` within those 11 minutes, then
    repair the cause. Where the gate refused because the set was not healthy, a voter down
-   or the witness not ready, repair it and upgrade again. Engines that all
-   [halted on a fault](../concepts/limits.md#the-output-stops-or-pauses) take a
-   command first.
+   or the witness not ready, repair it and upgrade again. Where every
+   engine halted on a fault, [end the halt](../concepts/faults.md#what-ends-a-halt)
+   first.
 2. Where the version cannot join, the same upgrade fails each time. The gate
    names the wire version or the snapshot format, or the new engine exits 78
    for the config hash, a command or the stored state, or it finds no memory to

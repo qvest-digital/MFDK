@@ -113,7 +113,11 @@ sequenceDiagram
   `state.signalMaxBytes`, which is at most `CORE_MAX` (256 MiB), or of
   another `COMPUTE_VERSION`, or one that does not decode, is refused
   for good. The joiner logs `replica.core_refused`, stops retrying
-  and stays running with its state unbuilt.
+  and stays running with its state unbuilt, while the others go on. Delete its
+  pod while [every other voter is ready](runtime.md#an-unready-pod): the new
+  engine asks again. Refused again with `TooLarge` in the log, the state exceeds
+  `signalMaxBytes`, and a version that declares more takes a new installation;
+  with `Refused`, report it to the function's authors.
 - **Replay.** The replay's copy of the command log takes the seed's
   state and every committed entry above it, tick by tick in apply order
   with the log's restamps and voids, as the live reducer does. It never
