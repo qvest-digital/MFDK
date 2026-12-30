@@ -254,7 +254,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   periods, or its `floorMs`, which can reach 2 s at any rate. MXL's default
   history of 200 ms holds no grain of a flow below five a second, so such an
   input is not read. A first start on a history too short for the margin exits
-  78, `history_short`. With one long enough nothing refuses the rate.
+  78, `history_short`. The kubelet starts the container again, and a set then
+  turns ready with the input refused. With one long enough nothing refuses the
+  rate.
 - **A small clock jump.** A jump of up to half the clock guard, 3 ms by default,
   or of up to one tick where that is shorter, goes unnoticed. The rules need two
   verified clocks to lie within twice the guard of each other; clocks already at
