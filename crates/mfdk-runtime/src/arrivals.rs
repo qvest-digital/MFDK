@@ -43,12 +43,14 @@ use mfdk_mxl::ask::Asker;
 use mfdk_mxl::domain::{Absent, Domain, Error};
 use mfdk_mxl::flow::digest;
 use mfdk_mxl::read::{Failure, Reader};
+use mfdk_obs::log::{events, log};
 use mfdk_replica::observe::LIVENESS_HOLD_NS;
 use mfdk_replica::report::InputRecord;
 use mfdk_rt::lane::{InputSpec, data_inode, reader};
 use mfdk_rt::params::Route;
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::Libmxl;
+use serde_json::Value;
 
 /// How long an input waits for the next listing of its flow, in ns: one
 /// whose flow is not open, or whose head stayed still since the last.
@@ -95,6 +97,15 @@ pub fn observe(
         thread::sleep(POLL);
     }
     Ok(())
+}
+
+/// Logs why [`observe`] did not open the domain.
+pub(crate) fn failed(e: &Error) {
+    log(
+        events::ARRIVALS_FAILED,
+        &format!("the arrival observer's MXL domain: {e}"),
+        Value::Null,
+    );
 }
 
 struct Watched<'d, 'l> {
@@ -462,6 +473,7 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
+    use crate::common::logged::logged;
     use crate::test_support::{Dir, libmxl};
     /// Sets the stop when dropped, so that a failed check ends the
     /// observer and its scope joins it.
@@ -1139,5 +1151,23 @@ mod tests {
         opened(&mut arrivals, true);
         let file = here.join("flow_def.json");
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [file.clone(), file]);
+    }
+
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_domain_that_does_not_open_is_told() {
+        if let Some(log) = logged("arrivals::tests::a_domain_that_does_not_open_is_told") {
+            let msg = "the arrival observer's MXL domain: no MXL instance on /dev/shm/mfdk-none";
+            let failed = serde_json::json!({"msg": msg});
+            assert_eq!(log.of("arrivals.failed"), [failed]);
+            return;
+        }
+        let path = Path::new("/dev/shm/mfdk-none");
+        let tick = (Rate::new(50, 1).unwrap(), 1);
+        // Set, so that a domain that opens all the same ends the observer.
+        let stop = AtomicBool::new(true);
+        let none = (&[][..], |_: u64| Vec::new());
+        let observed = observe(&libmxl(), path, none, tick, &stop, |_, _, _| {}, |_| {});
+        failed(&observed.unwrap_err());
     }
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use mfdk_describe::describe::Component;
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::Entry;
+use mfdk_mxl::domain::Absent;
 use mfdk_mxl::flow::FlowDef;
 use mfdk_obs::log::{events, log};
 use mfdk_replica::baseline::Splice;
@@ -274,14 +275,7 @@ where
         let tick = (instance.clock.rate, instance.clock.block);
         let opened = Verifier::open(instance.domain, self.verified, instance.math, tick, seed);
         let (mut verifier, absent) = opened;
-        for (flow, absent) in absent {
-            let why = not_opened(&absent);
-            log(
-                events::VERIFIER_UNOPENED,
-                &format!("member flow {flow} does not read back, not hashed: {why}"),
-                json!({"flow": flow}),
-            );
-        }
+        unhashed_flows(&absent);
         while !stop.load(Ordering::Acquire) {
             if let Ok(tick) = ticks.recv_timeout(POLL)
                 && !r.commands.verify(tick, &mut verifier, |u| {
@@ -393,5 +387,17 @@ where
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// Logs the member flows the verifier did not open.
+pub(crate) fn unhashed_flows(absent: &[(&str, Absent)]) {
+    for (flow, absent) in absent {
+        let why = not_opened(absent);
+        log(
+            events::VERIFIER_UNOPENED,
+            &format!("member flow {flow} does not read back, not hashed: {why}"),
+            json!({"flow": flow}),
+        );
     }
 }

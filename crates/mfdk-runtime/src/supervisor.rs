@@ -64,6 +64,18 @@ pub(crate) struct Supervisor<'a, 'i, 'l, F: Component> {
     pub state: State,
 }
 
+/// Logs that a singleton raised its margin to `margin` ns for input `name`.
+fn margin_raised(name: &str, margin: u64) {
+    log(
+        events::INPUT_MARGIN,
+        &format!(
+            "input {name}: margin {} us at its flow's rate",
+            margin / 1000
+        ),
+        json!({"input": name, "margin_ns": margin}),
+    );
+}
+
 /// What the supervisor did and told so far.
 #[derive(Default)]
 pub(crate) struct State {
@@ -88,6 +100,20 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Logs the ticks `r` committed after the lane withheld them, when
+    /// their count rose.
+    fn tell_late(&mut self, r: &replica::Replica) {
+        let n = r.committed_late.load(Ordering::Relaxed);
+        if n > self.told_late {
+            log(
+                events::REPLICA_COMMITTED_LATE,
+                &format!("{n} ticks committed on the contact core after the lane withheld them"),
+                json!({"ticks": n}),
+            );
+            self.told_late = n;
+        }
+    }
+
     /// The step of the departure of `r` now, counted and logged, and when
     /// its signal came; `None` while none is under way.
     fn step(
@@ -360,15 +386,7 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
                 run.verified[output].foreign.store(true, Ordering::Release);
             }
             if let Report::Margin { input, margin } = report {
-                let name = &booking.inputs[input].name;
-                log(
-                    events::INPUT_MARGIN,
-                    &format!(
-                        "input {name}: margin {} us at its flow's rate",
-                        margin / 1000
-                    ),
-                    json!({"input": name, "margin_ns": margin}),
-                );
+                margin_raised(&booking.inputs[input].name, margin);
             }
             obs.report(&report);
             if let Some(m) = monitors {
@@ -390,22 +408,9 @@ impl<F: Component> Supervisor<'_, '_, '_, F> {
     /// last turn, and returns the clock's steps so far.
     fn tell_counts(&mut self) -> u64 {
         let booking = self.run.plane.instance.booking;
-        if let Some(line) = self.state.unhashed.line(Instant::now()) {
-            log(events::VERIFIER_BEHIND, &line, Value::Null);
-        }
-        if let Some(n) = self
-            .run
-            .plane
-            .replica()
-            .map(|r| r.committed_late.load(Ordering::Relaxed))
-            && n > self.state.told_late
-        {
-            log(
-                events::REPLICA_COMMITTED_LATE,
-                &format!("{n} ticks committed on the contact core after the lane withheld them"),
-                json!({"ticks": n}),
-            );
-            self.state.told_late = n;
+        self.state.unhashed.tell(Instant::now());
+        if let Some(r) = self.run.plane.replica() {
+            self.state.tell_late(r);
         }
         let stepped = self.steps.count();
         if stepped > self.state.told_steps {
@@ -831,6 +836,39 @@ mod tests {
         r.raise_refused.fetch_add(1, Ordering::Relaxed);
         assert_eq!(export(), [1.0, 7.0, 3.0, 1.0]);
         r.stop();
+    }
+
+    // A count of late commits is told when it rose, not each turn.
+    #[test]
+    fn late_commits_are_told_when_their_count_rises() {
+        if let Some(log) = logged("supervisor::tests::late_commits_are_told_when_their_count_rises")
+        {
+            let told = [2, 5].map(|n| {
+                let msg =
+                    format!("{n} ticks committed on the contact core after the lane withheld them");
+                json!({"msg": msg, "ticks": n})
+            });
+            assert_eq!(log.of("replica.committed_late"), told);
+            return;
+        }
+        let (_set, r) = engine();
+        let mut state = State::default();
+        for n in [0, 2, 2, 5, 5] {
+            r.committed_late.store(n, Ordering::Relaxed);
+            state.tell_late(&r);
+        }
+        r.stop();
+    }
+
+    #[test]
+    fn a_raised_margin_is_told_with_its_input() {
+        if let Some(log) = logged("supervisor::tests::a_raised_margin_is_told_with_its_input") {
+            let msg = "input cam: margin 1500 us at its flow's rate";
+            let raised = json!({"msg": msg, "input": "cam", "margin_ns": 1_500_900});
+            assert_eq!(log.of("input.margin"), [raised]);
+            return;
+        }
+        margin_raised("cam", 1_500_900);
     }
 
     // A gate that ends at its bound counts once, at the step that ends it.

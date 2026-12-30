@@ -170,12 +170,14 @@ PATCH staged
 ```
 
 `margin_ceiling`: the write lateness a flow publishes in its MXL
-definition sets the margin its reader needs. A set raises its margin to
-that only within its raise allowance, so a flow that needs more is
-refused with the margin needed and the write lateness the set's outputs
-publish. A flow that publishes none is admitted. So is one whose
-definition is not in the domain on the replica that took the PATCH: the
-lateness its IS-04 Flow carries is not looked up at a registry.
+definition sets the margin its reader needs. An instance raises its
+margin to that only within its raise allowance, so a flow that needs more
+is refused with the margin needed and the write lateness the outputs
+publish. In a set the contact window takes the same allowance first, so
+with the default of 1 ms even a small raise can be refused. A flow that
+publishes none is admitted. So is one whose definition is not in the domain
+on the replica that took the PATCH: the lateness its IS-04 Flow carries is
+not looked up at a registry.
 
 The replica looks the flow up by name before it answers, also for a PATCH
 that only stages. A domain whose lookup of a missing flow waits holds the

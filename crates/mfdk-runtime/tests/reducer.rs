@@ -15,7 +15,7 @@ use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, REORDER, RETAKE, commands, commit, defaults, derives,
     enable, entry, timeline,
 };
-use common::logged::logged;
+use common::logged::{Logged, logged};
 use common::{
     Lane, MS, STUCK, Set, TIMING, again, all_commit, decide_after, decide_from, fences, formed,
     keyed, start_set, with_witness,
@@ -50,6 +50,7 @@ use mfdk_runtime::reducer::{self, Reducer, Reduction};
 use mfdk_runtime::replica::Replica;
 use mfdk_time::{Harness, IndexMath, Rate};
 use openraft::{CommittedLeaderId, LogId};
+use serde_json::{Value, json};
 
 const CONFIG: Config = Config { level: 0 };
 
@@ -1778,6 +1779,29 @@ fn snapshot(r: &Replica) {
     wait("the snapshot is built", || {
         r.raft.metrics().borrow().snapshot >= applied
     });
+    println!(
+        "{}",
+        json!({"event": "taken", "snapshot": r.store.snapshot_index()})
+    );
+}
+
+/// The `snapshot` of each record of `event`, in order of size.
+fn snapshots(log: &Logged, event: &str) -> Vec<u64> {
+    let mut at: Vec<_> = (log.of(event).iter())
+        .filter_map(|r| r["snapshot"].as_u64())
+        .collect();
+    at.sort_unstable();
+    at
+}
+
+/// The record of an engine that computed its timeline again from its store,
+/// `sound` when that led to one the log agrees with.
+fn recomputed(sound: bool, snapshot: &Value) -> Value {
+    let msg = match sound {
+        true => "a decision contradicted the timeline: computed again from the store",
+        false => "a decision contradicted the timeline, and the store leads to no other",
+    };
+    json!({"msg": msg, "recomputed": sound, "snapshot": snapshot})
 }
 
 // A decision contradicts what every engine applied, so none has a state to
@@ -1786,6 +1810,21 @@ fn snapshot(r: &Replica) {
 // A tick it read before counts as outdated, so none commits late.
 #[test]
 fn a_set_contradicted_on_every_engine_comes_back_from_its_own_stores() {
+    if let Some(log) = logged("a_set_contradicted_on_every_engine_comes_back_from_its_own_stores") {
+        let told = log.of("replica.recomputed");
+        assert_eq!(told.len(), 6);
+        let (bare, above) = told.split_at(3);
+        assert_eq!(bare, vec![recomputed(true, &Value::Null); 3]);
+        for r in above {
+            assert!(r["snapshot"].is_u64(), "{r}");
+            assert_eq!(*r, recomputed(true, &r["snapshot"]));
+        }
+        assert_eq!(
+            snapshots(&log, "replica.recomputed"),
+            snapshots(&log, "taken")
+        );
+        return;
+    }
     for snapshots in [false, true] {
         let (_set, replicas, ..) = set();
         if snapshots {
@@ -1807,6 +1846,20 @@ fn a_set_contradicted_on_every_engine_comes_back_from_its_own_stores() {
 // come back.
 #[test]
 fn an_engine_with_a_snapshot_of_the_voided_command_stays_out() {
+    if let Some(log) = logged("an_engine_with_a_snapshot_of_the_voided_command_stays_out") {
+        let told = log.of("replica.recomputed");
+        let (back, out): (Vec<_>, Vec<_>) = told.iter().partition(|r| r["recomputed"] == true);
+        let sound = recomputed(true, &Value::Null);
+        assert_eq!(back, [&sound, &sound]);
+        assert_eq!(out.len(), 1, "told once: {out:?}");
+        assert!(out[0]["snapshot"].is_u64(), "{out:?}");
+        assert_eq!(*out[0], recomputed(false, &out[0]["snapshot"]));
+        assert_eq!(
+            snapshots(&log, "replica.recomputed"),
+            snapshots(&log, "taken")
+        );
+        return;
+    }
     let (_set, replicas, leader, _) = set();
     let out = (leader + 1) % 3;
     let slot = applied(&replicas);

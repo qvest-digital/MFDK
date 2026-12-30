@@ -424,20 +424,22 @@ impl Unhashed {
         }
     }
 
-    /// The line due on stderr at `now`, at most one a second, with the
-    /// ticks not queued since the last.
-    fn line(&mut self, now: Instant) -> Option<String> {
+    /// Logs the ticks not queued since the last line, at most one a second
+    /// by `now`.
+    fn tell(&mut self, now: Instant) {
         let quiet = self
             .told
             .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
         if self.count == 0 || quiet {
-            return None;
+            return;
         }
         self.told = Some(now);
         let n = mem::take(&mut self.count);
-        Some(format!(
-            "{n} committed ticks not hashed: the verifier fell behind"
-        ))
+        log(
+            events::VERIFIER_BEHIND,
+            &format!("{n} committed ticks not hashed: the verifier fell behind"),
+            Value::Null,
+        );
     }
 }
 
@@ -2566,7 +2568,7 @@ mod tests {
     // The supervisor never waits on the verifier: a committed tick that
     // finds the queue full is dropped and counted, and the count is
     // logged at most once a second, so an overloaded verifier cannot
-    // flood stderr every 10 ms loop.
+    // flood the log every 10 ms loop.
     #[test]
     fn a_tick_the_verifier_has_no_room_for_is_counted_and_told_once_a_second() {
         if let Some(log) =
@@ -2575,6 +2577,10 @@ mod tests {
             let msg = "the libmxl hash or the domain runtime key is unknown";
             let unknown = json!({"msg": msg, "libmxl_sha256": "", "domain_runtime": ""});
             assert_eq!(log.of("build_info.incomplete"), [unknown]);
+            let behind = [3, 2].map(|n| {
+                json!({"msg": format!("{n} committed ticks not hashed: the verifier fell behind")})
+            });
+            assert_eq!(log.of("verifier.behind"), behind);
             return;
         }
         let descriptor = json!({"function": {"name": "f", "computeVersion": 1}});
@@ -2598,24 +2604,19 @@ mod tests {
         }
         assert_eq!(ticks.try_iter().collect::<Vec<_>>(), [0, 1]);
         let at = Instant::now();
-        let line = |n: u64| {
-            Some(format!(
-                "{n} committed ticks not hashed: the verifier fell behind"
-            ))
-        };
-        assert_eq!(unhashed.line(at), line(3));
+        unhashed.tell(at);
         let counted = "\nmfdk_replica_unhashed_ticks_total 3\n";
         assert!(obs.registry.render().contains(counted));
         for tick in 5..8 {
             unhashed.queue(&committed, tick);
         }
         assert_eq!(ticks.try_iter().collect::<Vec<_>>(), [5, 6]);
-        assert_eq!(unhashed.line(at + Duration::from_millis(990)), None);
+        unhashed.tell(at + Duration::from_millis(990));
         unhashed.queue(&committed, 8);
         unhashed.queue(&committed, 9);
         unhashed.queue(&committed, 10);
-        assert_eq!(unhashed.line(at + Duration::from_secs(1)), line(2));
-        assert_eq!(unhashed.line(at + Duration::from_secs(3)), None);
+        unhashed.tell(at + Duration::from_secs(1));
+        unhashed.tell(at + Duration::from_secs(3));
     }
 
     // A tick counts once every output wrote it: a failed write leaves the

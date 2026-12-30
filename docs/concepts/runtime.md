@@ -176,7 +176,7 @@ after a restart. Replace `POD` with the pod name.
 |---|---|
 | exit 75 | Domain access, device availability or the `rejoin` termination message above, which is there after more than 10 rejoins in 10 minutes |
 | unready now and then, no restart | `replica.rejoin` in the log: the engine rejoins, see [`MfdkReplicaRejoining`](../reference/observability.md#dashboards-and-alerts) |
-| unready all the time, no restart | `mfdk_replica_withheld_ticks_total{reason="halted"}` rises: [an engine that faults alone](faults.md#an-engine-that-faults-alone) |
+| unready all the time, no restart | `mfdk_replica_withheld_ticks_total{reason="halted"}` rises: [an engine that faults alone](faults.md#an-engine-that-faults-alone); on every engine at once, none of them diverged (`mfdk_replica_diverged` 0), [send a command](limits.md#the-output-stops-or-pauses) and delete no pod |
 | exit 1, 70 or 73 | The [exit codes](#exit-codes) above; the termination message names the cause |
 | exit 78 | [Start checks](#start-checks) and the input history requirements above for `history_short` |
 | `unable to retrieve container logs` | The container is gone; its termination message in `kubectl describe pod POD` names the cause |
@@ -296,7 +296,8 @@ counts an audio input at the rate of its flow there then, and an input
 whose flow is absent at the [absent floor](verification.md#margin-floor).
 An audio input that opens a flow without the tag raises M to its floor at
 the flow's rate, by at most the raise allowance, from the tick after the
-open on, logged as the `input.margin` event. Nothing lowers M. The
+open on. The `input.margin` event names the raise only where the open comes
+before the flow's commit. Nothing lowers M. The
 outputs' W stays at the M of the first start, which a later start
 takes from the bootstrap marker. A flow committed for an input later, as
 after an [IS-05 activation](nmos.md#connection-api), raises M to its
