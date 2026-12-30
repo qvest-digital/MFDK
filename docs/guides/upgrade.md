@@ -539,8 +539,9 @@ docker tag demo:local demo:NEWTAG
 ```
 
 Put it where the nodes pull it from, on kind with
-`kind load docker-image demo:NEWTAG --name CLUSTER`. Check `$new` out again (`git switch --detach "$new"`) in
-the MFDK checkout, [render the chart](../reference/chart.md#rendering-a-chart)
+`kind load docker-image demo:NEWTAG --name CLUSTER`. In the MFDK checkout,
+check out the commit the function pins, after the steps above with
+`git switch --detach "$new"`. [Render the chart](../reference/chart.md#rendering-a-chart)
 there with `--image demo:NEWTAG`, and run `helm upgrade` with the instance's
 values; an `image` among them has to name the new tag too. Keep the old image
 for a rollback.

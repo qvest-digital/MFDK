@@ -127,7 +127,11 @@ and a witness, the update of a halted one can interrupt the output.
 
 - **An old engine that stops before the way back.** Its pod keeps its
   settings, so on Kubernetes 1.36 an engine whose container restarts joins
-  again. Secrets are not part of it: where the refused update also turns
+  again. Where all old engines start again at once, as after a stall of a host
+  they share, none has a memory, and a new version that only finds no signal
+  state to copy can take the output over from the
+  [initial state](commit-and-withhold.md#no-engine-with-a-memory).
+  Secrets are not part of it: where the refused update also turns
   sign-in off, Helm has deleted the client secret, and such an engine does not
   start again. On 1.37 the StatefulSet controller replaces the pod as soon as
   its container stops, with one of the new version, as on any version a pod

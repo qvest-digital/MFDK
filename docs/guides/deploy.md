@@ -152,6 +152,10 @@ file and skip deletion. Otherwise remove the cluster.
 kind delete cluster --name mfdk
 ```
 
+To remove only the instance, run `helm uninstall timecode`. This one has no
+Secret. Of a set the [peer CA](customize.md#run-2--w) stays, and of any
+instance its [API token and session key](../reference/chart.md#refusals).
+
 ## Limits
 
 - `chart/fixtures` holds the timecode example's chart; the others there
