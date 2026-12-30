@@ -459,7 +459,7 @@ after it, up to the raise allowance. A flow another replaced counts no
 more from the replacement's apply point.
 The rest is refused, and counted in
 `mfdk_replica_raise_refused_total{field="margin_ceiling"}` and
-`mfdk_replica_raise_capped` only for a floor from the tag. A lowering
+`mfdk_replica_raise_capped`, in a set only for a floor from the tag. A lowering
 of M after 300 s below the requirement stops at these floors, and a
 floor at the M in force cancels it.
 
@@ -489,6 +489,16 @@ report it readable; an engine not heard counts neither way, so the
 survivor of two engines decides alone. The vote holds 50 ms in whole
 ticks, at least two, before the leader enters `InputLiveness`. From its
 apply point the input's fill is state.
+
+A set's first start whose wait for an input's flow ended without one takes
+no vote on it: slot 0 enters the input down before the first timing entry,
+so every engine reads its fill as state from the first tick on.
+
+An input goes up for the whole set at one tick, but each engine reads its
+first grain once the flow is readable on its own node. An engine with a
+memory that reads later than the one on air misses those reads: it
+withholds, takes that engine's state and rejoins with exit 75. The output
+goes on from the engine on air meanwhile.
 
 Each activation of the input, also one to the flow it already reads,
 makes the vote hold anew. From where the leader's entries would apply at

@@ -260,7 +260,8 @@ joiner logs it, roll the function back to a version that joins, unless the
 update completed and [added a
 command](limits.md#which-updates-keep-the-output). With one
 joiner, move the engine
-once to a free node that holds none of the set: a fault there too is the
+once to a free node that holds none of the set, while [every other voter is
+ready](runtime.md#an-unready-pod): a fault there too is the
 function's, else it is the first node's.
 
 `helm rollback` runs no roll gate. An upgrade to the older version does:
@@ -609,11 +610,9 @@ halted and unready:
 An engine halted on a command that stands does not leave by itself. Its pod is
 the one whose `mfdk_replica_withheld_ticks_total` rises with the reason
 `halted`. While another engine commits, the output is on air without it.
-Replace it then, once the cause is gone: delete its pod. The set keeps its
+Replace it then, as [below](#what-ends-a-halt). The set keeps its
 signal state and every command. The new engine fails in the same way while the
-set's log holds the command and `reduce` still fails on it. Every other voter
-has to be [ready](runtime.md#an-unready-pod) or diverged: a diverged engine
-stays unready until the halted one is replaced, since its resync waits for that.
+set's log holds the command and `reduce` still fails on it.
 
 Do not replace the other engines first. A halted engine can lead the set, and
 once its log used up its share of the store bound it has to write [the snapshot
@@ -649,3 +648,24 @@ engine keeps its vote, while one that repeats a round is away for each join
 and each back-off, up to five minutes: in a set of three voters the
 loss of one more then stops the output, and a roll waits, since its gate
 wants every voter in contact.
+
+### What ends a halt
+
+An IS-05 activation counts as a command. Update means one to a version that
+mends the function, where it [keeps the
+output](limits.md#which-updates-keep-the-output).
+
+| halted | what ends it |
+|---|---|
+| one engine, another commits | its own resync, or, unless `reduce` failed on a command that stands, a later command. If it stays halted: once the cause is gone, delete its pod while every other voter is [ready](runtime.md#an-unready-pod) or diverged, as a diverged engine's resync waits for that. Where the cause is the function's code, update |
+| every engine of a set, a later command can end it | send one and delete no pod, then update once the engines are ready. A function that takes no command: delete every pod, and it starts on its default state |
+| every engine of a set, halted or diverged, and no command ends it | [delete every pod](limits.md#the-output-stops-or-pauses), which loses the commands |
+| a singleton | send a command, or update. A function that takes none: update, or delete the pod. A `persistent` one keeps its fault record after a crash, so there only a command or a new installation ends it |
+
+The [roll gate](../reference/chart.md#roll-gate) refuses the update with
+`go at once` while the unready engines leave no majority: all are halted, one of
+three is halted and another diverged, or at 2 + W the update changes the witness
+too. Where the rows above do not get the engines ready, update with
+`mfdk.rollGate.skipOnce` set to the chart version it installs. The pods still
+[leave one at a time](departures.md#the-gate), but a replacement that takes
+longer to join than the gate waits can cost the set its commands.

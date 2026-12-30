@@ -718,6 +718,12 @@ impl Replica {
             known.insert(name.clone(), mfdk_replica::entry::is05_digest(name));
         }
         let receivers = crate::routes::receivers(&s.fixed.inputs);
+        let inputs = s
+            .fixed
+            .inputs
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
@@ -977,6 +983,7 @@ impl Replica {
             timing,
             marker,
             marked: marked.clone(),
+            inputs,
             asked: asked.clone(),
             unformed: String::new(),
             ahead: s.ahead_ns,
@@ -1747,6 +1754,8 @@ struct Form<M> {
     /// The set's starting values as the bootstrap marker carries them:
     /// what a `Restart` it leads enters.
     marked: Marked,
+    /// The inputs' names, in the lane's order.
+    inputs: Vec<String>,
     asked: Asked,
     /// The last reason logged for an entry not formed.
     unformed: String,
@@ -1999,12 +2008,19 @@ impl<M: Marker + Send + Sync> Form<M> {
                     },
                 },
             };
-            if let Some(bytes) = entry.encoded() {
-                let raft = self.raft.clone();
-                self.writing = Some(tokio::spawn(async move {
-                    let _ = raft.client_write(bytes).await;
-                }));
-            }
+            let mut entries = match entry.body {
+                Body::Timing { .. } => self.absent(now),
+                _ => Vec::new(),
+            };
+            entries.push(entry);
+            let raft = self.raft.clone();
+            self.writing = Some(tokio::spawn(async move {
+                for bytes in entries.iter().filter_map(Entry::encoded) {
+                    if raft.client_write(bytes).await.is_err() {
+                        return;
+                    }
+                }
+            }));
             return;
         }
         self.raise(deadline).await;
@@ -2127,6 +2143,32 @@ impl<M: Marker + Send + Sync> Form<M> {
         drop(marked);
         self.unformed(what, why);
         None
+    }
+
+    /// The inputs the first read found no flow of, down from the start of
+    /// the timeline: the first ticks start up to the margin before `now`.
+    /// The entries lie in the log before the first timing entry, which
+    /// every lane waits for. Else the first reads would fail until the vote
+    /// took the input down, and an engine with a memory resets it after
+    /// failed reads, each at a tick of its own. Every voter learns them
+    /// after their apply point and holds them unresolved until the leader
+    /// lets them stand.
+    fn absent(&self, now: u64) -> Vec<Entry> {
+        let marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+        let absent = marked.as_ref().map_or(&[][..], |s| &s.default_floor);
+        (0..)
+            .zip(&self.inputs)
+            .filter(|(_, name)| absent.contains(name))
+            .map(|(input, _)| Entry {
+                e_ns: now,
+                floor_ns: now,
+                body: Body::InputLiveness {
+                    input,
+                    live: false,
+                    apply_ns: 0,
+                },
+            })
+            .collect()
     }
 
     /// Logs why no entry `what` names formed, once for each new reason.

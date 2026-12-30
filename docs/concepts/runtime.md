@@ -145,8 +145,8 @@ input's readable history and the upstream's earliest commit, and
 a first start.
 
 The input reads again once its flow's history covers the need: a
-source whose upstream writes further ahead, a smaller margin or
-compute, or an MXL domain configured with a longer history, in ns, as
+source whose upstream writes further ahead, a smaller margin, which
+takes a new installation, or compute, or an MXL domain configured with a longer history, in ns, as
 `urn:x-mxl:option:history_duration/v1.0` in the `options.json` at the
 domain's root, which mxl-k8s writes from its chart value
 `domains[].historyDuration`. libmxl fixes a flow's history when the
@@ -176,8 +176,8 @@ after a restart. Replace `POD` with the pod name.
 |---|---|
 | exit 75 | Domain access, device availability or the `rejoin` termination message above, which is there after more than 10 rejoins in 10 minutes |
 | unready now and then, no restart | `replica.rejoin` in the log: the engine rejoins, see [`MfdkReplicaRejoining`](../reference/observability.md#dashboards-and-alerts) |
-| unready all the time, no restart | `mfdk_replica_withheld_ticks_total{reason="halted"}` rises: [an engine that faults alone](faults.md#an-engine-that-faults-alone); on every engine at once, none of them diverged (`mfdk_replica_diverged` 0), [send a command](limits.md#the-output-stops-or-pauses) and delete no pod |
-| exit 1, 70 or 73 | The [exit codes](#exit-codes) above; the termination message names the cause |
+| unready all the time, no restart | `mfdk_replica_withheld_ticks_total{reason="halted"}` rises: [an engine that faults alone](faults.md#an-engine-that-faults-alone); on every engine at once, none of them diverged (`mfdk_replica_diverged` 0), [what ends a halt](faults.md#what-ends-a-halt) |
+| exit 1, 70 or 73 | The [exit codes](#exit-codes) above; the termination message names the cause. A damaged journal: delete the singleton's pod, a `persistent` one is installed anew; both lose the commands |
 | exit 78 | [Start checks](#start-checks) and the input history requirements above for `history_short` |
 | `unable to retrieve container logs` | The container is gone; its termination message in `kubectl describe pod POD` names the cause |
 | no `exit.failed` in the previous log | The process was killed or crashed: `OOMKilled` as its last state is the [memory limit](../reference/chart.md#pods), the event `Killing` names the probe, liveness or startup, that ended it |
@@ -235,7 +235,7 @@ Check `startHold` in `/status` even if the engine is [ready](#readiness).
 | `voters_pending` | The set's log gives no timing yet. `heard` lists the voters this engine hears, `needed` a majority. An engine back on an empty store is left out while another slot holds the set's log: it is no voter until a majority of the voters takes it in. With too few, bring back the voters not listed: check their pods, the peer Service's DNS names and the peer ports. |
 | `lane_building` | Start stays held through the first writes. Check `/delivering`. |
 | `opening` | The engine retries a [failed build](#build-errors) while its peers run. |
-| [Permanent core refusal](joins.md#in-the-runtime) | The joiner stays up with its state unbuilt. Retries stop. |
+| [Permanent core refusal](joins.md#in-the-runtime) | The joiner stays up with its state unbuilt. Retries stop. [What to do](joins.md#a-class-3-join) |
 | Build failure with no followed input | The process [exits](#exit-codes) with the error's code. |
 
 ### Rate and timing

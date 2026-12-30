@@ -716,7 +716,9 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
 // `Restart` enters again. The slots it adds take it from the log, so
 // every member publishes one write lateness, and the inputs on the
 // default floor from the marker, read again by a slot that started
-// before slot 0 created it, so every replica names the same.
+// before slot 0 created it, so every replica names the same. Those inputs
+// are down from the start: an engine with a memory whose first reads fail
+// resets it at a tick of its own, and then leaves to take another's.
 #[test]
 fn a_first_start_enters_its_first_read_and_every_slot_takes_it_from_the_log() {
     let mut set = Set::new(3, false);
@@ -747,6 +749,13 @@ fn a_first_start_enters_its_first_read_and_every_slot_takes_it_from_the_log() {
     {
         assert!(Instant::now() < deadline, "a slot took no starting values");
         std::thread::sleep(Duration::from_millis(10));
+    }
+    // In the log before the timing every lane waits for, and down from the
+    // start of the timeline: a lane's first ticks start up to the margin
+    // before the entry was made, and none may read the input live.
+    for r in &replicas {
+        let commands = r.commands.timeline().lock().unwrap();
+        assert!(!commands.observed().live_at(0, 0), "it reads live");
     }
     for r in replicas {
         r.stop();
