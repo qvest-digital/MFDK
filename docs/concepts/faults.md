@@ -676,3 +676,19 @@ too. Where the rows above do not get the engines ready, update with
 `mfdk.rollGate.skipOnce` set to the chart version it installs. The pods still
 [leave one at a time](departures.md#the-gate), but a replacement that takes
 longer to join than the gate waits can cost the set its commands.
+
+At 2 + W the update of a halted engine can interrupt the output. Where the
+feature gate `MaxUnavailableStatefulSet` is off, as by default on Kubernetes
+1.36, slot 1 is replaced first. With slot 0 halted that is the engine that
+commits. Where a later command can end the halt, send it first, and update
+once both engines are ready. Where `reduce` failed on a command that stands,
+no order is known that avoids the interruption: the output stopped for 3.6 s
+in a run, and a function that keeps state started from its initial signal
+state. The commands were kept. If the output stays off, the new engine waits
+for the memory of the halted one: go on as
+[above](#an-engine-that-faults-alone), where the halted engine is the only
+one left.
+
+On Kubernetes 1.35 and 1.36 with that feature gate on, a set of any size
+replaces no engine while one is halted. Delete the halted engine's pod after
+the update; it comes back at the new version, and the roll goes on.
