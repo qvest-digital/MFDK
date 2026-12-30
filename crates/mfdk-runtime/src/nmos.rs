@@ -564,6 +564,12 @@ pub fn is05_decl(name: &str) -> Decl {
     }
 }
 
+/// How long a PATCH waits for the definition of the flow it names.
+const LOOKUP: Duration = Duration::from_secs(1);
+
+/// The most such lookups at once, as each can outlast its PATCH.
+const LOOKUPS: usize = 16;
+
 /// How long a domain definition that could not be read is not read again.
 const DOMAIN_RETRY: Duration = Duration::from_secs(10);
 
@@ -672,6 +678,8 @@ pub struct Connect {
     pub ports: Vec<Port>,
     /// The domain's id once read, or when a read last failed.
     read: Mutex<Result<String, Option<Instant>>>,
+    /// Held once by each lookup of a flow under way.
+    lookups: Arc<()>,
     /// The commands it may still send the log now.
     writes: mfdk_nmos::Writes,
     pub series: Series,
@@ -707,6 +715,7 @@ impl Connect {
             ceiling,
             ports,
             read,
+            lookups: Default::default(),
             writes: Default::default(),
             series: Default::default(),
         }
@@ -718,6 +727,31 @@ impl Connect {
             via: mfdk_replica::entry::Via::NmosIs05,
             ..Default::default()
         }
+    }
+
+    /// The definition of `flow`, `None` when the domain does not give it
+    /// within [`LOOKUP`]. A listing would miss a flow the mount brings only
+    /// once it is looked up by name, and an absent one can hold that lookup
+    /// for seconds, so it runs on a thread of its own. With [`LOOKUPS`] of
+    /// them under way, only a listed flow is read, which holds nothing.
+    fn definition(&self, flow: &str) -> Option<String> {
+        let dir = self.domain.join(format!("{flow}.mxl-flow"));
+        let file = dir.join("flow_def.json");
+        let one = self.lookups.clone();
+        // Counts this lookup, those under way and `self`.
+        if Arc::strong_count(&one) > LOOKUPS + 1 {
+            let mut listed = std::fs::read_dir(&self.domain).ok()?.flatten();
+            listed.find(|e| e.path() == dir)?;
+            return std::fs::read_to_string(file).ok();
+        }
+        let (found, def) = mpsc::channel();
+        let lookup = move || {
+            let _ = found.send(std::fs::read_to_string(file));
+            drop(one);
+        };
+        let thread = thread::Builder::new().name("flow-lookup".into());
+        thread.spawn(lookup).ok()?;
+        def.recv_timeout(LOOKUP).ok()?.ok()
     }
 
     /// The activation on `port` among `commands`: its command, as
@@ -853,11 +887,7 @@ impl mfdk_nmos::connection::Backend for Connect {
     }
 
     fn check(&self, port: &Port, flow: &str) -> Result<(), Refusal> {
-        let def = self
-            .domain
-            .join(format!("{flow}.mxl-flow"))
-            .join("flow_def.json");
-        let Ok(def) = std::fs::read_to_string(def) else {
+        let Some(def) = self.definition(flow) else {
             return Ok(());
         };
         let Ok(parsed) = serde_json::from_str(&def) else {
@@ -1101,6 +1131,51 @@ mod tests {
             revision: None,
             cancellable_until: None,
         }
+    }
+
+    // A lookup the domain holds holds no PATCH, and past the most at once an
+    // unlisted flow has none, so none outlives its PATCH without bound. A
+    // listed flow is judged all the same, and one that only a lookup by name
+    // finds is while there is room. A pipe in place of the definition holds a
+    // read of it until something writes there; a path out of the domain names
+    // a flow that no listing does.
+    #[test]
+    fn held_lookups_hold_no_connection_and_are_bounded() {
+        use mfdk_nmos::connection::Backend as _;
+        let (mut c, port, _) = connect(|| Ok(scheduled()));
+        let root = std::env::temp_dir().join(format!("mfdk-held-{}", std::process::id()));
+        c.domain = root.join("domain");
+        let dir = |at: &str| {
+            let flow = root.join(at);
+            std::fs::create_dir_all(&flow).unwrap();
+            flow.join("flow_def.json")
+        };
+        let other =
+            r#"{"format":"urn:x-nmos:format:video","grain_rate":{"numerator":25,"denominator":1}}"#;
+        for at in ["domain/listed.mxl-flow", "brought.mxl-flow"] {
+            std::fs::write(dir(at), other).unwrap();
+        }
+        let pipe = std::ffi::CString::new(dir("held.mxl-flow").to_str().unwrap()).unwrap();
+        // SAFETY: `pipe` is a string that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let (c, port) = (Arc::new(c), Arc::new(port));
+        assert_eq!(c.check(&port, "../brought").unwrap_err().0, 400);
+        while Arc::strong_count(&c.lookups) > 1 {
+            thread::yield_now();
+        }
+        let (done, checked) = mpsc::channel();
+        for _ in 0..LOOKUPS {
+            let (c, port, done) = (c.clone(), port.clone(), done.clone());
+            thread::spawn(move || done.send(c.check(&port, "../held")));
+        }
+        for _ in 0..LOOKUPS {
+            assert_eq!(checked.recv_timeout(4 * LOOKUP), Ok(Ok(())));
+        }
+        let asked = Instant::now();
+        assert_eq!(c.check(&port, "../held"), Ok(()));
+        assert!(asked.elapsed() < LOOKUP, "a lookup past the most at once");
+        assert_eq!(c.check(&port, "listed").unwrap_err().0, 400);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // A domain without its definition is told once, not at each read.

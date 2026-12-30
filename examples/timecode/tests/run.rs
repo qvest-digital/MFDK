@@ -33,8 +33,8 @@ const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
 use process::{
-    Booking, Restarting, Set, copied, lines, ops_code, ops_get, ops_read, past_budget, refused,
-    wait, wait_for,
+    Booking, Restarting, Set, copied, lines, ops_code, ops_get, ops_read, past_budget, preload,
+    refused, wait, wait_for,
 };
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
@@ -653,21 +653,6 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_lockstep_set_of_three_runs() {
     Set::new("n3", 3, false).run();
-}
-
-/// Has the dynamic linker put the C `source` before libc in `instances`, as
-/// a library `name`. Built in cargo's directory, as an instance's can be
-/// mounted `noexec`.
-fn preload(name: &str, source: &str, instances: &mut [Booking]) {
-    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.c"));
-    let library = file.with_extension("so");
-    fs::write(&file, source).unwrap();
-    let mut cc = Command::new("cc");
-    cc.args(["-D_GNU_SOURCE", "-shared", "-fPIC", "-o"]);
-    assert!(cc.args([&library, &file]).status().unwrap().success());
-    for b in instances {
-        b.set("LD_PRELOAD", library.to_str().unwrap());
-    }
 }
 
 /// Makes `instances` take 500 ms for the memory lock, which runs once the

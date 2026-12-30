@@ -433,6 +433,21 @@ pub fn resumed(lines: &Receiver<String>, said: &str) {
     }
 }
 
+/// Has the dynamic linker put the C `source` before libc in `instances`, as
+/// a library `name`. Built in cargo's directory, as an instance's can be
+/// mounted `noexec`.
+pub fn preload(name: &str, source: &str, instances: &mut [Booking]) {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.c"));
+    let library = file.with_extension("so");
+    fs::write(&file, source).unwrap();
+    let mut cc = Command::new("cc");
+    cc.args(["-D_GNU_SOURCE", "-shared", "-fPIC", "-o"]);
+    assert!(cc.args([&library, &file]).status().unwrap().success());
+    for b in instances {
+        b.set("LD_PRELOAD", library.to_str().unwrap());
+    }
+}
+
 /// Waits up to 10 s for `lines` to say `line`, and returns what they said.
 pub fn wait_for(lines: &Receiver<String>, line: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);

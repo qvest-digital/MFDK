@@ -121,7 +121,8 @@ impl<F: Component> Instance<'_, '_, F> {
     }
 
     /// A read of every input that waits for no flow, for a `Restart` that
-    /// finds no bootstrap marker: an absent input takes the default floor.
+    /// finds no bootstrap marker: an absent input takes the default floor, as
+    /// does one whose flow the mount has not brought since this start asked.
     pub(crate) fn read_inputs(&self) -> Option<Starting> {
         let ClockDomain {
             rate, block, depth, ..

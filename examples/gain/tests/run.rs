@@ -6,6 +6,7 @@
 #[path = "../../timecode/tests/process/mod.rs"]
 mod process;
 
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -22,7 +23,7 @@ use mfdk_mxl::flow::{Essence, FlowDef, Format};
 use mfdk_mxl::member_flow_id;
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
-use process::{Booking, Engines, Restarting, Set, lines, ops_read, wait_for};
+use process::{Booking, Engines, Restarting, Set, lines, ops_read, preload, wait_for};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_mfdk-example-gain")
@@ -194,6 +195,148 @@ fn members_on_their_channels(dir: &Path, flows: &[String], tend: &mut dyn FnMut(
     }
 }
 
+/// Connects the receiver of `port` to `flow` at once, on the Node at `nmos`.
+fn connect(nmos: &str, port: &str, flow: &str) -> (u16, String) {
+    let (_, receivers) = process::request("GET", nmos, "/x-nmos/node/v1.3/receivers/", "").unwrap();
+    let receivers: serde_json::Value = serde_json::from_str(&receivers).unwrap();
+    let of_port = |r: &&serde_json::Value| r["label"].as_str().unwrap().ends_with(port);
+    let receiver = receivers.as_array().unwrap().iter().find(of_port);
+    let id = receiver.unwrap()["id"].as_str().unwrap();
+    let staged = format!("/x-nmos/connection/v1.2/single/receivers/{id}/staged");
+    let body = format!(
+        r#"{{"master_enable":true,"transport_params":[{{"mxl_flow_id":"{flow}"}}],"activation":{{"mode":"activate_immediate"}}}}"#
+    );
+    process::request("PATCH", nmos, &staged, &body).unwrap()
+}
+
+/// Holds each lookup by name of a flow that is not there for up to 5 s, as a
+/// mount may, and appends the path to the file HELD.
+const SLOW: &str = r#"
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int there(const char *flow) {
+  return syscall(SYS_faccessat, AT_FDCWD, flow, F_OK) == 0;
+}
+static void hold(const char *path) {
+  const char *end = path ? strstr(path, ".mxl-flow") : 0;
+  if (!end) return;
+  char flow[4096];
+  size_t n = end - path + strlen(".mxl-flow");
+  if (n >= sizeof flow) return;
+  memcpy(flow, path, n);
+  flow[n] = 0;
+  int before = errno;
+  if (!there(flow)) {
+    int fd = syscall(SYS_openat, AT_FDCWD, "HELD", O_WRONLY | O_CREAT | O_APPEND, 0600);
+    dprintf(fd, "%s\n", flow);
+    close(fd);
+    for (int i = 0; i < 500 && !there(flow); i++) usleep(10000);
+  }
+  errno = before;
+}
+#define REAL(name) __typeof__(&name) real = (__typeof__(&name))dlsym(RTLD_NEXT, #name)
+FILE *fopen(const char *p, const char *m) { REAL(fopen); hold(p); return real(p, m); }
+FILE *fopen64(const char *p, const char *m) { REAL(fopen64); hold(p); return real(p, m); }
+int stat(const char *restrict p, struct stat *restrict s) { REAL(stat); hold(p); return real(p, s); }
+int stat64(const char *restrict p, struct stat64 *restrict s) { REAL(stat64); hold(p); return real(p, s); }
+int statx(int d, const char *restrict p, int f, unsigned m, struct statx *restrict s) {
+  REAL(statx); hold(p); return real(d, p, f, m, s);
+}
+#define MODE va_list a; va_start(a, f); mode_t m = va_arg(a, mode_t); va_end(a)
+int open(const char *p, int f, ...) { MODE; REAL(open); hold(p); return real(p, f, m); }
+int open64(const char *p, int f, ...) { MODE; REAL(open64); hold(p); return real(p, f, m); }
+"#;
+
+// A mount can hold the lookup of an absent flow for longer than the
+// supervisor's heartbeat may stand still. The first start waits its 120 s
+// for the inputs all the same, live throughout, and has each flow looked up
+// by name meanwhile, as the mount may bring it only then. A connection to
+// an absent flow is answered without waiting for such a lookup to end, and
+// the sources are read once they come.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_first_start_stays_live_while_lookups_of_absent_flows_are_held() {
+    thread::scope(|s| {
+        for absent in [1, 3] {
+            s.spawn(move || waits_live(absent));
+        }
+    });
+}
+
+/// Starts a singleton with `absent` inputs, none of whose flows is there.
+fn waits_live(absent: usize) {
+    let name = format!("absent-{absent}");
+    let mut b = Booking::new(&name);
+    configure(&mut b, r#"{"enabled":false,"witness":false}"#);
+    let io = fs::read_to_string(b.dir.join("config/io.json")).unwrap();
+    let mut io: Vec<serde_json::Value> = serde_json::from_str(&io).unwrap();
+    io.drain(absent..MEMBERS.len());
+    b.write("io.json", &serde_json::to_string(&io).unwrap());
+    let nmos = process::free();
+    b.set("MFDK_NMOS_LISTEN", &nmos);
+    b.set("MFDK_API_LISTEN", "127.0.0.1:0");
+    b.set("MFDK_AUTH_MODE", "off");
+    let held = b.dir.join("held");
+    let slow = SLOW.replace("HELD", held.to_str().unwrap());
+    preload(&name, &slow, std::slice::from_mut(&mut b));
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let started = Instant::now();
+    let rest = lines(&mut child);
+    let mut engines = Engines(vec![(child, rest)]);
+    let said = &engines.0[0].1;
+    let ops = loop {
+        let line = said.recv_timeout(STUCK).unwrap();
+        if let Some(ops) = line.strip_prefix("mfdk: ops listener on ") {
+            break ops.to_owned();
+        }
+    };
+    let (mut dead, mut asked) = (Vec::new(), None);
+    while process::ops_code(&ops, "/readyz") != Some(200) {
+        let at = started.elapsed();
+        assert!(at < STUCK + Duration::from_secs(30), "not ready");
+        if process::ops_code(&ops, "/livez") != Some(200) {
+            dead.push(at.as_secs());
+        }
+        if at > Duration::from_secs(60) && asked.is_none() {
+            asked = Some(fs::read_to_string(&held).unwrap_or_default());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let ready = started.elapsed();
+    dead.dedup();
+    assert!(
+        dead.is_empty(),
+        "{absent} absent: not live at s {dead:?}, ready after {ready:?}"
+    );
+    assert!(ready >= Duration::from_secs(119), "ready after {ready:?}");
+    let asked = asked.unwrap_or_default();
+    for (_, id, _) in &MEMBERS[..absent] {
+        assert!(asked.contains(id), "{id} was not looked up:\n{asked}");
+    }
+
+    let gone = "00000000-0000-4000-8000-000000000001";
+    let sent = Instant::now();
+    let (status, answer) = connect(&nmos, MEMBERS[0].0, gone);
+    let took = sent.elapsed();
+    assert_eq!(status, 200, "{answer}");
+    assert!(took < Duration::from_secs(4), "answered after {took:?}");
+    let (status, answer) = connect(&nmos, MEMBERS[0].0, MEMBERS[0].1);
+    assert_eq!(status, 200, "{answer}");
+    eprintln!("{absent} absent: ready after {ready:?}, connected after {took:?}");
+    if absent == MEMBERS.len() {
+        let _sources = Sources::start(&b.dir.join("mxl"));
+        members_on_their_channels(&b.dir.join("mxl"), &[FLOW.to_string()], &mut || {});
+    }
+    engines.end();
+}
+
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
@@ -273,17 +416,7 @@ fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
 
     // An input connected to another flow names that one alone.
     let ((port, was, _), (_, now, _)) = (MEMBERS[1], MEMBERS[0]);
-    let (_, receivers) =
-        process::request("GET", &nmos, "/x-nmos/node/v1.3/receivers/", "").unwrap();
-    let receivers: serde_json::Value = serde_json::from_str(&receivers).unwrap();
-    let of_port = |r: &&serde_json::Value| r["label"].as_str().unwrap().ends_with(port);
-    let receiver = receivers.as_array().unwrap().iter().find(of_port);
-    let id = receiver.unwrap()["id"].as_str().unwrap();
-    let staged = format!("/x-nmos/connection/v1.2/single/receivers/{id}/staged");
-    let body = format!(
-        r#"{{"master_enable":true,"transport_params":[{{"mxl_flow_id":"{now}"}}],"activation":{{"mode":"activate_immediate"}}}}"#
-    );
-    let (status, answer) = process::request("PATCH", &nmos, &staged, &body).unwrap();
+    let (status, answer) = connect(&nmos, port, now);
     assert_eq!(status, 200, "{answer}");
     let info = |flow: &str| format!("mfdk_input_info{{input=\"{port}\",flow_id=\"{flow}\"");
     let deadline = Instant::now() + Duration::from_secs(10);
