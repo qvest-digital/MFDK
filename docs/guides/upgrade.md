@@ -545,6 +545,18 @@ there with `--image demo:NEWTAG`, and run `helm upgrade` with the instance's
 values; an `image` among them has to name the new tag too. Keep the old image
 for a rollback.
 
+`helm upgrade` prints `STATUS: deployed` also where the first new engine then
+stays unready. The update is done once every engine's pod is ready and names
+the new tag:
+
+```sh
+kubectl get pods -l app.kubernetes.io/instance=NAME,mfdk.qvest-digital.com/role=engine -o \
+  custom-columns=POD:.metadata.name,READY:.status.containerStatuses[0].ready,IMAGE:.spec.containers[0].image
+```
+
+If it stops, go back as in
+[After a refused or stuck upgrade](../reference/chart.md#after-a-refused-or-stuck-upgrade).
+
 **A new installation interrupts the output and loses state.** Where the
 table asks for one, uninstall the release first, so that every old
 engine and the witness are gone before the new set starts. The chart
