@@ -144,7 +144,8 @@ pub struct Domain<'l> {
 }
 
 // SAFETY: a libmxl instance guards its reader and writer maps with its own
-// mutex, so it may be used from any thread; the rest is immutable.
+// mutex, so it may be used from any thread; the rest is immutable or behind
+// a mutex, and `Send`.
 unsafe impl Send for Domain<'_> {}
 // SAFETY: as for Send.
 unsafe impl Sync for Domain<'_> {}

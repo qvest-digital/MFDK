@@ -280,6 +280,12 @@ A set withholds a tick rather than write it differently. These cases remain.
 - **A first start with an absent input and a large margin.** The output of a
   set can go dark once, right after it is ready: for 1.86 s in a run with a
   `floorMs` of 1000, not at all in one with the default. It recovers by itself.
+- **A restart on empty stores with an absent input.** Where a majority of the
+  voters, or all of them, start again with empty stores, the set begins with
+  the input up, unlike at a first start. Its reads fail until the engines' vote
+  takes it down, and a function that keeps state can [reset its
+  memory](commit-and-withhold.md#a-reset-of-the-memory) meanwhile: a short
+  pause.
 - **No majority.** Without a majority of voters that hear each other nothing is
   written. It resumes once they do.
 - **Every engine diverged and none can recover.** This takes a fault that
