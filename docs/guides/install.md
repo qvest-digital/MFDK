@@ -59,7 +59,7 @@ cd MFDK
 <!-- x-release-please-start-version -->
 
 ```sh
-git switch -c release v0.1.0-rc.1
+git switch -c release v0.1.0-rc.2
 ```
 
 <!-- x-release-please-end -->
