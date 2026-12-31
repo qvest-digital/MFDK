@@ -158,7 +158,18 @@ echo "$old -> $new"
 Stop if verification fails, the target ships no skills, or either ID is
 missing. If the IDs match,
 the function already pins the target. Stop here, still on the branch.
-Otherwise check out the verified commit.
+Otherwise check that the target holds the commit the function pins:
+
+```sh
+git merge-base --is-ancestor "$old" "$new"; echo "exit $?"
+```
+
+`exit 0` means that it does. `exit 1` means that the move goes back, as for a
+pin that is newer than the last release or on a branch the target does not
+hold. `git log --oneline "$new..$old"` lists the commits it leaves out. Stop
+there, unless you mean to leave them out.
+
+Check out the verified commit.
 
 ```sh
 git checkout --detach "$new"
@@ -177,11 +188,6 @@ The examples below use an earlier upgrade from `5f465a85` to
 
 `git show -s <commit>` prints a commit's message, which says what it
 changed. Step 5 shows whether the function still builds.
-
-`git merge-base --is-ancestor "$old" "$new"` exits 0 when the new commit
-holds the old one. Where it exits 1, as for a pin that is newer than the
-last release or on a branch the new commit does not hold, the move goes back: `git log --oneline "$new..$old"` lists the
-commits the move leaves out.
 
 ## 2. Build the images and the command line
 

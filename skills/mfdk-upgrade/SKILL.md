@@ -16,7 +16,8 @@ with `ghcr.io/qvest-digital/mfdk-builder:<version>` as the image. A commit
 that is no release has no published images: follow the
 [upgrade guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/upgrade.md),
 which builds them. Links show `main`: read the page at the MFDK in use, the
-commit `<new>` below in place of `main`.
+commit `<new>` below in place of `main`. A page that is not there yet, read at
+`main`.
 
 1. Find both releases, in a clone of the MFDK outside the function,
    `<mfdk>` below:

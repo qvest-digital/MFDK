@@ -15,8 +15,8 @@ origin first, then its mark.
 | origin | needs |
 |---|---|
 | deliberate | evidence that gives the intent: documentation, a comment, a commit message, an issue, a test written for this behaviour, or the user's word |
-| incidental | evidence that nobody chose it: the same sources call it temporary, a workaround or a leftover, or its reason is gone |
-| defect | evidence that it is wrong: a report, a failing case, or a contradiction with the documentation or a standard |
+| incidental | evidence that nobody chose it: the same sources call it temporary, a workaround or a leftover, or it quotes the reason and shows that it is gone |
+| defect | evidence that it is wrong: a report, a failing case, or a contradiction with a standard |
 | unknown | everything else |
 
 Evidence quotes the words that give the intent and names their source: a
@@ -28,7 +28,9 @@ Code shows what happens, not that it was meant. A comment that restates the
 code, a test that only pins today's output, a tidy implementation and long
 use are no evidence of intent. Where two sources of intent disagree, such as
 the documentation and a commit message, the origin is unknown and both are
-quoted. Code that contradicts the only source of intent is a defect.
+quoted. Code that
+contradicts its only source of intent is unknown too, unless a report, a
+failing case or a standard shows that the code is wrong.
 
 ### Mark
 

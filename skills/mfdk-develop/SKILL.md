@@ -10,7 +10,7 @@ To move a function that is not on the MFDK yet, follow the
 skill first; `mfdk skills sync --user` writes it to `~/.agents/skills`.
 
 Links show `main`: read the page at the MFDK in use, the `rev` of `mfdk` in
-`Cargo.toml` in place of `main`.
+`Cargo.toml` in place of `main`. A page that is not there yet, read at `main`.
 
 ## Where things go
 

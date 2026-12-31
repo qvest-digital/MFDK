@@ -22,7 +22,8 @@ audit, with the
 and the [declarations](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/declarations.md).
 Where pages cannot be fetched, clone `https://github.com/qvest-digital/MFDK`
 outside the function and read them there. Links show `main`: read the page at
-the MFDK in use, its release tag in place of `main`.
+the MFDK in use, its release tag in place of `main`. A page that is
+not there yet, read at `main`.
 
 ## 1. Audit
 
@@ -35,9 +36,10 @@ look for.
   reachable, such as an issue tracker or a shallow history, goes into the
   coverage table, never unsaid.
 - Change nothing in the old function, its repository or its tracker. Build
-  and run it on this machine only; anywhere else needs the user's OK.
+  and run it on this machine only; anywhere else needs the user's OK. So does
+  a run here that connects to a running system, as one with the old
+  configuration can: read what it connects to first.
 - Write down no secret value, only where it is read from.
-
 - Settle each behaviour's origin before its mark, by the template's
   definitions. Never turn "probably" into deliberate: a guess there ports a
   mistake, and one the other way loses something people rely on.
@@ -50,7 +52,8 @@ and each `change` or `drop` that someone can notice. For each, one line on
 what happens today, the evidence, the choices and the one you advise.
 
 Write every answer into the audit with its date; it is evidence from then on.
-Once settled, the audit goes into the new function's repository.
+Once settled, the audit goes into the new function's repository, without what
+may not be read there; ask the user if in doubt.
 Go on only when no `ask` is left and each noticeable change is agreed. Without
 an answer stop here: the audit is the result. Something found later that the
 audit lacks comes back to this step.
@@ -59,7 +62,8 @@ audit lacks comes back to this step.
 
 [Record](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/port.md#3-record-the-old-function)
 its inputs, commands and outputs before anything replaces it, enough to check
-every `keep`. Name in the audit which recording or test proves which item.
+every `keep`. Recording from a running system needs the user's OK. Name in the
+audit which recording or test proves which item.
 
 ## 4. Scaffold and move
 

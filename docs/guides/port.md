@@ -88,6 +88,9 @@ or samples with their indices, and each command with the index it took effect
 at. The MFDK has no recorder. Write the buffers out from a build of the old
 function, or read its flows with a small MXL reader.
 
+Recording from a running system, or starting the old function with a
+configuration that connects to one, needs the OK of whoever runs that system.
+
 Cover what the `keep` items say: the start, each command, a missing input and
 the extremes of the content. A few ticks of each are enough. The recordings
 are committed, so use media you may publish there.
@@ -175,7 +178,8 @@ It passes with the scaffold's `count` and fails, naming the tick, once
 Then record the golden rows. Where the scaffold's scenario keeps its name, its
 committed row differs and `mfdk bless` refuses:
 [raise the compute version](first-function.md#4-raise-the-compute-version), or
-rename the scenario and prune the old row. Then run [`mfdk check`](../reference/check.md). A scenario's inputs come from a
+rename the scenario and prune the old row. Then run
+[`mfdk check`](../reference/check.md). A scenario's inputs come from a
 generator, not from a recording, so its rows guard the new function against
 later changes and do not compare it with the old one.
 

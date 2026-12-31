@@ -23,7 +23,7 @@ git -c versionsort.suffix=- ls-remote --refs --sort=-v:refname \
 ```
 
 Links show `main`: read the page at the MFDK in use, its release tag in place
-of `main`.
+of `main`. A page that is not there yet, read at `main`.
 
 `--arch host`
 blesses this machine's arch; without it `mfdk new <name>` blesses the
