@@ -60,6 +60,9 @@ is an output, and the configuration, and writes the content with
 | data output | `max_bytes` bytes, 4096 where that is 0 |
 | input | the bytes `process` reads |
 
+A data output's `max_bytes` is the length every grain commits, not only a
+bound ([Length of a data grain](descriptor.md#length-of-a-data-grain)).
+
 The callback is pure and gives the same bytes on every replica. The
 runtime calls it on the main thread before the first tick, after the
 extensions started, so other threads may exist. It calls it again for an

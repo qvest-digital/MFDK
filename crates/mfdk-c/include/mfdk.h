@@ -251,7 +251,9 @@ typedef struct mfdk_output_desc {
     const char* domain;
     const char* format;
     mfdk_identity identity;
-    uint32_t max_bytes; /* data: the bytes written; 0: the grain */
+    /* data: the length every grain commits, zeros after a shorter payload;
+     * 0: 4096 */
+    uint32_t max_bytes;
     const mfdk_anc* anc; /* data: the packets written */
     uint32_t nanc;
     mfdk_fill fill;
