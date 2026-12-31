@@ -1,15 +1,16 @@
 # Skills and `mfdk skills sync`
 
-The MFDK ships four skills for the agents that work on a function, each
+The MFDK ships five skills for the agents that work on a function, each
 a `SKILL.md` with `name` and `description` frontmatter, in `skills/`,
 embedded in the `mfdk` binary:
 
 | skill | scope | job |
 |---|---|---|
 | `mfdk-new` | user | create a function with `mfdk new`, list its provisional decisions |
-| `mfdk-develop` | project | change or port a function, bless its golden rows; `references/port.md` for a port |
+| `mfdk-port` | user | audit an existing function, in any language, move it to the MFDK and compare the two, by the guide [Port a function](../guides/port.md) |
+| `mfdk-develop` | project | change a function, bless its golden rows |
 | `mfdk-check` | project | run `mfdk check`, read the report, fix what fails |
-| `mfdk-upgrade` | project | take a bump of the `mfdk` dependency |
+| `mfdk-upgrade` | user and project | move a function to another MFDK release or commit |
 
 ```
 mfdk skills sync [--user]
@@ -17,14 +18,19 @@ mfdk skills sync [--user]
 
 ```
 project, in the current directory      --user
-.agents/skills/<skill>/...              $HOME/.agents/skills/mfdk-new/...
+.agents/skills/<skill>/...              $HOME/.agents/skills/<skill>/...
 .claude/skills -> ../.agents/skills     (no link)
 .mfdk-skills.json                       $HOME/.agents/skills/.mfdk-skills.json
 ```
 
 `mfdk new` writes the project skills into the repository it scaffolds;
-`mfdk skills sync` writes the ones of the `mfdk` that runs it. The
-manifest, `mfdk-skills/v1`, holds the sha256 of each file written, by
+`mfdk skills sync` writes the ones of the `mfdk` that runs it. The user
+skills are for work that starts without a function on the MFDK, or with
+one at an older release. They are the machine's own copy: run
+`mfdk skills sync --user` again with a newer `mfdk` to renew them. Where an
+agent harness reads its personal skills from another directory, link each
+skill's folder into that one.
+The manifest, `mfdk-skills/v1`, holds the sha256 of each file written, by
 path below the skills directory:
 
 ```json
@@ -71,7 +77,8 @@ the build.
 If [`mfdk check`](check.md#exit-codes) reports skills drift (exit 3),
 first compare the `rev` of `mfdk` in the function's `Cargo.toml` with the
 commit the `mfdk` command is built from. The message names that commit for
-the `mfdk` of a builder image; one put in `~/.cargo/bin` by [the install
+the `mfdk` of a builder image and any other built with
+`MFDK_SOURCE_REV` set; one put in `~/.cargo/bin` by [the install
 guide](../guides/install.md#2-install-the-command-line) is built from the
 commit the MFDK checkout was at then. If they differ, run the `mfdk` or
 the builder image of the pinned commit: a sync would write the skills of

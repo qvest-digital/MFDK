@@ -72,10 +72,13 @@ directory.
 ## 2. Install the command line
 
 ```sh
-cargo install --locked --path crates/mfdk-cli
+MFDK_SOURCE_REV="$(git rev-parse HEAD)" \
+  cargo install --locked --path crates/mfdk-cli
 ```
 
-This builds `mfdk` and puts it in `~/.cargo/bin`. If that directory
+This builds `mfdk` and puts it in `~/.cargo/bin`. The variable tells it
+which commit it is built from: without it `mfdk new` refuses and `mfdk check`
+does not compare a function's pin with it. If that directory
 is outside `PATH`, run `~/.cargo/bin/mfdk` instead. Run it with no arguments.
 
 ```sh
@@ -89,7 +92,8 @@ golden rows, [Golden rows](../concepts/goldens.md), `check` runs a
 function's checks in one run, [`mfdk check`](../reference/check.md),
 `new` writes a new function's repository, [`mfdk
 new`](../reference/new.md), and `skills sync` writes the MFDK's agent
-skills, [Skills](../reference/skills.md). `bless` and `new` load libmxl,
+skills, [Skills](../reference/skills.md): with `--user`, the ones a coding
+agent starts, ports or upgrades a function with, into `~/.agents/skills`. `bless` and `new` load libmxl,
 as does the golden step of `check`, so the later steps run both in a
 container without installing libmxl on the host.
 

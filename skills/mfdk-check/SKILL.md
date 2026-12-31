@@ -5,8 +5,13 @@ description: Run an MFDK function's checks with `mfdk check`, read the report an
 
 # mfdk-check
 
-Run at the repository root, in the builder image the CI names
-(`.github/workflows/ci.yml`; a pin between releases has a local one), by
+Links show `main`: read the page at the MFDK in use, the `rev` of `mfdk` in
+`Cargo.toml` in place of `main`. A page that is not there yet, read at `main`.
+
+Run at the repository root, directly where `mfdk` is on `PATH`, is the
+pinned MFDK's and finds libmxl at `/opt/mxl`; else in the builder image the
+CI names (`.github/workflows/ci.yml`; a pin between releases has a local
+one), by
 [this `docker run`](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#in-the-builder-image):
 
 ```

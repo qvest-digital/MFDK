@@ -222,6 +222,34 @@ is renamed, change `src/main.rs`, `tests/no_alloc.rs` and the scenario in
 old `count.json` and run `mfdk_bless --base HEAD --prune`, which removes its
 rows.
 
+### Write audio or video
+
+An audio or video output also declares a geometry, and an audio domain a
+block. Start from the example of the kind:
+[gain](../../examples/gain/src/lib.rs) writes audio,
+[v210](../../examples/v210/src/lib.rs) video in the geometry of its input.
+
+In `tests/no_alloc.rs` the output is what `Outputs` hands out. For video,
+`grain` returns a buffer of the grain's size. For audio, `samples` returns a
+type of your own, built for each block outside `rt`:
+
+```rust
+/// One block of an audio output, 4 bytes a sample, a buffer per channel.
+struct Block(Vec<Vec<u8>>);
+
+impl SamplesMut for Block {
+    fn channels(&self) -> usize {
+        self.0.len()
+    }
+    fn channel(&mut self, channel: usize) -> [&mut [u8]; 2] {
+        // The flow's ring can wrap inside a block, hence two parts.
+        let bytes = &mut self.0[channel];
+        let half = bytes.len() / 8 * 4;
+        bytes.split_at_mut(half).into()
+    }
+}
+```
+
 ### Add an input
 
 A running set or `persistent` singleton cannot take a new input by an

@@ -78,8 +78,9 @@ impl<F: Component> Harness<F> {
         self
     }
 
-    /// Applies `cmd` at `index`: before the tick whose range holds it.
-    /// Commands at one index apply in the order given.
+    /// Applies `cmd` at `index`, or, where that lies inside a block, at the
+    /// start of the next tick, as a running function does. Commands
+    /// that move to the same tick apply in the order given.
     pub fn command_at(&mut self, index: u64, cmd: F::Command) -> &mut Self {
         self.0.commands.push((index, cmd));
         self

@@ -85,6 +85,48 @@ fn a_set_gain_beyond_the_channels_the_gains_or_the_longest_ramp_is_refused() {
     assert_eq!(refused(0, 6_145, 0), Some("gain_out_of_range"));
 }
 
+// The leader stamps on the grid of ticks, so a running function never applies
+// a command inside a block: the harness moves it to the next tick, and of two
+// moved to one tick the one given last holds, whatever their indices.
+#[test]
+fn a_command_inside_a_block_applies_at_the_next_tick() {
+    let run = |commands: &[(u64, i32)]| {
+        let mut h = Harness::<Gain>::with_config(config(1))
+            .members(AUDIO_IN, ["audio-in-00"])
+            .input(AUDIO_IN.at(0), Synth::IndexStamp);
+        for &(at, db_q8) in commands {
+            h.command_at(
+                at,
+                Cmd::SetGain {
+                    ch: 0,
+                    db_q8,
+                    ramp_ms: 0,
+                },
+            );
+        }
+        let run = h.run(0..192);
+        [48, 96].map(|tick| run.audio(AUDIO_OUT, tick).to_vec())
+    };
+    let at_the_tick = run(&[(96, -1536)]);
+    assert_eq!(run(&[(49, -1536)]), at_the_tick);
+    assert_eq!(run(&[(95, -1536)]), at_the_tick);
+    assert_eq!(run(&[(90, -256), (60, -1536)]), at_the_tick);
+    assert_ne!(run(&[(48, -1536)]), at_the_tick);
+}
+
+#[test]
+#[should_panic(expected = "a command at 145, after the start of the range's last tick")]
+fn a_command_inside_the_last_block_is_refused() {
+    let mut h = Harness::<Gain>::with_config(config(1)).members(AUDIO_IN, ["audio-in-00"]);
+    let cmd = Cmd::SetGain {
+        ch: 0,
+        db_q8: 0,
+        ramp_ms: 0,
+    };
+    h.command_at(145, cmd);
+    h.run(0..192);
+}
+
 // A ramp's samples depend on the sample index alone, not on the block an
 // instance gives: the same ramp at 48 and at 960 samples a tick writes
 // the same channel.

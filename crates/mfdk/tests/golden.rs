@@ -406,7 +406,7 @@ fn a_scenario_names_only_known_keys_commands_and_synths() {
         ),
         (
             r#"{"range": [0, 2], "commands": [{"at": 2, "set": {"add": 1}}]}"#,
-            "a command at 2, at or after the range's end",
+            "a command at 2, after the start of the range's last tick",
         ),
     ] {
         let err = row!(Copy, scenario).unwrap_err();

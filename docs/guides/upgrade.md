@@ -131,17 +131,22 @@ checkout=$PWD
 original=$(git branch --show-current)
 old=$(sed -n 's/^mfdk = .*rev = "\([0-9a-f]*\)".*/\1/p' ../functions/demo/Cargo.toml)
 new=
-git fetch origin refs/heads/main:refs/remotes/origin/main &&
-  new=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+git fetch origin 'refs/tags/v*:refs/tags/v*' &&
+  release=$(git -c versionsort.suffix=- tag -l 'v[0-9]*' --sort=-v:refname | head -n 1) &&
+  new=$(git rev-parse --verify "$release^{commit}")
+echo "$release"
 ```
 
-Stop if the fetch or lookup fails. A failed fetch can leave a stale
-`origin/main`. If HTTPS turns into SSH, retry with
+The target is the newest [release](../reference/images.md#release), which can
+be a candidate, `-rc.N`. To stay on final releases, set `release` to the
+newest tag without one and run the `new=$(...)` command again.
+
+Stop if the fetch or lookup fails. If HTTPS turns into SSH, retry with
 [Install's per-command workaround](install.md#1-get-the-source).
 Keep the normal Git configuration for commits.
 
-For a fixed target, replace only the `new=$(...)` line with `new=`
-and the full commit ID. Verify that the target ships the skills for
+For a commit that is no release, run `git fetch origin main` and set `new=`
+to the full commit ID. Verify that the target ships the skills for
 step 3.
 
 ```sh
@@ -153,7 +158,18 @@ echo "$old -> $new"
 Stop if verification fails, the target ships no skills, or either ID is
 missing. If the IDs match,
 the function already pins the target. Stop here, still on the branch.
-Otherwise check out the verified commit.
+Otherwise check that the target holds the commit the function pins:
+
+```sh
+git merge-base --is-ancestor "$old" "$new"; echo "exit $?"
+```
+
+`exit 0` means that it does. `exit 1` means that the move goes back, as for a
+pin that is newer than the last release or on a branch the target does not
+hold. `git log --oneline "$new..$old"` lists the commits it leaves out. Stop
+there, unless you mean to leave them out.
+
+Check out the verified commit.
 
 ```sh
 git checkout --detach "$new"
@@ -172,11 +188,6 @@ The examples below use an earlier upgrade from `5f465a85` to
 
 `git show -s <commit>` prints a commit's message, which says what it
 changed. Step 5 shows whether the function still builds.
-
-`git merge-base --is-ancestor "$old" "$new"` exits 0 when the new commit
-holds the old one. Where it exits 1, as for a pin on a branch the new
-commit does not hold, `git log --oneline "$new..$old"` lists the
-commits the move leaves out.
 
 ## 2. Build the images and the command line
 
@@ -211,7 +222,10 @@ save_images || { echo "Backup failed. Stop before building." >&2; false; }
 ```
 
 Stop on any failure. Step 7 can also clean up a partial backup.
-From the clean checkout, build the new images as in
+Where `$new` is the commit of a [release](../reference/images.md#release),
+take its published images with the commands of
+[Start a function](install.md#5-start-a-function) and skip the build below.
+Else, from the clean checkout, build the new images as in
 [Install](install.md#3-build-the-domain-runtime).
 
 ```sh
@@ -234,7 +248,8 @@ put in `~/.cargo/bin` is built from the old commit. Install it from the
 new one the same way:
 
 ```sh
-cargo install --locked --path crates/mfdk-cli
+MFDK_SOURCE_REV="$(git rev-parse HEAD)" \
+  cargo install --locked --path crates/mfdk-cli
 ```
 
 cargo builds what changed since the old commit and replaces the one in
@@ -459,8 +474,18 @@ writes it beside the merged one. A row that differs at the same key is
 an unintended change, which bless refuses there; a raised compute
 version takes the new result:
 [Raise the compute version](first-function.md#4-raise-the-compute-version).
+
 Both versions enter the compatibility key: see
 [A running set](#a-running-set) before installing the result.
+
+A scenario of a domain with a block above 1 can differ without a change of
+yours: a command `at` an index inside a block, which the harness once applied
+in that block, now applies at the next tick, as a running function always did.
+What the function computes on air is the same, so keep the compute version:
+rename the scenario, delete the old `.json` and run
+`mfdk_bless --base HEAD --prune`. A command inside the range's last block is
+refused: extend the range by a block, under the new name too. A test of your own that expects the
+change inside the block needs the next tick's index.
 
 A hard-rt function scaffolded before `tests/no_alloc.rs` existed prints
 `skip  rt x86_64-unknown-linux-gnu: no_harness`; step 3 carries the
