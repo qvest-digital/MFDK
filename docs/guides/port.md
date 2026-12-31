@@ -51,7 +51,7 @@ evidence for one, and the [marks](../../skills/mfdk-port/references/audit.md#mar
 | its web page | files the function [serves](../reference/http-api.md#a-functions-own-ui), calling the new routes |
 | its metrics | [declared metrics](../reference/observability.md#a-functions-metrics), named `<function>_<name>`, without labels |
 | its log | JSON records of [declared events](../reference/observability.md#a-functions-log-records) |
-| its NMOS resources | [resources](../concepts/nmos.md#resources) for the MXL transport, with ids derived from the instance, so the old ids are gone |
+| its NMOS resources | [resources](../concepts/nmos.md#resources) for the MXL transport, with ids derived from the instance, so the old ids are gone. The declaration turns them on for every instance; no chart value turns them off |
 | a standby or a second instance | the [modes](../reference/chart.md#modes) lockstep and 2 + W |
 | its deployment | an image on the runtime image and a chart rendered from the declarations ([Chart](../reference/chart.md)) |
 
@@ -113,8 +113,26 @@ Recording from a running system, or starting the old function with a
 configuration that connects to one, needs the OK of whoever runs that system.
 
 Cover what the `keep` items say: the start, each command, a missing input and
-the extremes of the content. A few ticks of each are enough. The recordings
-go into the new repository, so use media that may be published there, and
+the extremes of the content. A few ticks of each are enough where the content
+depends on the input and the settings alone.
+
+Content that follows the time or the index needs more: a rounding fault can
+hit a few hundred of the millions of grains of a day, and a port without it
+then looks like the wrong side. Record both sides of every wrap, such as the
+second, the minute, midnight and a dropped label, at each rate, and compare one
+long run, a full day per rate, without committing it. Nobody waits for that
+day:
+
+- call the computation by index, as [below](#a-source-without-inputs), or
+- run the unchanged old program on a clock of your own. A dynamically linked
+  one that takes its time from libmxl can be started with a preloaded library
+  that replaces `mxlGetTime`, `mxlSleepUntil` and the other calls of
+  `mxl/time.h` it uses: the time jumps to where the program would sleep to,
+  and each committed grain is copied out. That also covers how the program
+  picks its indices, but not its real timing.
+
+Where the two sides differ, find out which one is wrong before the audit
+says so. The recordings go into the new repository, so use media that may be published there, and
 commit them only with the user's OK.
 
 ### A source without inputs
@@ -207,13 +225,23 @@ which one stays.
    ticks and is `unbounded`: declare what your function
    [needs](../reference/declarations.md#state-class). For audio or video, start
    from [an example](first-function.md#write-audio-or-video).
-3. The scaffold's counter goes, and `src/main.rs`, `tests/no_alloc.rs` and
+3. The scaffold runs on a hard real-time domain. A step that needs no
+   guaranteed CPU, such as one small data grain per tick of 10 ms or more, can
+   run on a pull domain. Two places change, and the image's Dockerfile does
+   not:
+   - `describe` takes `.execution(Exec::SoftRtPull)`. Such a domain has no
+     `unbounded` component, so the [state class](../reference/declarations.md#state-class)
+     is another one.
+   - `src/main.rs` calls `mfdk::run_pull` with the loop of
+     [the timecode example](../../examples/timecode/src/main.rs). The start
+     refuses the entry point of the other kind.
+4. The scaffold's counter goes, and `src/main.rs`, `tests/no_alloc.rs` and
    the scenario change with it, as in
    [Write another function](first-function.md#write-another-function).
-4. The scaffold's [profile](../reference/new.md#the-scaffold) offers every mode
+5. The scaffold's [profile](../reference/new.md#the-scaffold) offers every mode
    as a guess. Choose the [modes](../reference/chart.md#modes) this function
    offers and delete `.provisional()`; until then `mfdk check` lists it as open.
-5. The changed declarations make the test `mfdk_descriptor_is_current` fail.
+6. The changed declarations make the test `mfdk_descriptor_is_current` fail.
    This writes `mfdk.descriptor.json` and `mfdk.lock.json` anew; read their
    diff:
 
@@ -369,11 +397,12 @@ local cluster. The runtime image holds no shell and few libraries: link a C
 library statically or add it to the image. To publish both, see
 [Function release](../reference/release.md).
 
-The MXL domain needs a history long enough for the new outputs, often more
-than libmxl's default of 200 ms at about 30 grains a second or fewer. The step
-`budget` of `mfdk check` names it ([History](../reference/check.md#history)).
-A flow keeps the history it was created with, so set it before the function
-starts.
+The history of the MXL domain, 200 ms unless set, decides two things. A
+function that writes ahead of the clock does not start where it is too short.
+A reader of the outputs has less than its full margin, at about 30 grains a
+second or fewer on the default. The step `budget` of `mfdk check` gives both
+durations ([History](../reference/check.md#history)). A flow keeps the history
+it was created with, so set it before the function starts.
 
 For the running system set the values for a
 [shared MXL domain](../reference/chart.md#share-a-flow-between-two-functions) and

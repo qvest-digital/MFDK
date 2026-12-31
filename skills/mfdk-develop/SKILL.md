@@ -82,6 +82,10 @@ cargo test --locked
 mfdk check
 ```
 
+Cargo can print two `error:` lines about the MFDK's own unfilled templates,
+`missing key for inline table element` and `invalid character` in a package
+name. They fail nothing; go by the exit code.
+
 Both `mfdk check` and `mfdk bless` load libmxl. Run them directly where
 `mfdk` is on `PATH`, is the pinned MFDK's and finds libmxl; else in the
 builder image the CI names, or at a pin between releases in a local one, by
