@@ -131,17 +131,22 @@ checkout=$PWD
 original=$(git branch --show-current)
 old=$(sed -n 's/^mfdk = .*rev = "\([0-9a-f]*\)".*/\1/p' ../functions/demo/Cargo.toml)
 new=
-git fetch origin refs/heads/main:refs/remotes/origin/main &&
-  new=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+git fetch origin 'refs/tags/v*:refs/tags/v*' &&
+  release=$(git -c versionsort.suffix=- tag -l 'v[0-9]*' --sort=-v:refname | head -n 1) &&
+  new=$(git rev-parse --verify "$release^{commit}")
+echo "$release"
 ```
 
-Stop if the fetch or lookup fails. A failed fetch can leave a stale
-`origin/main`. If HTTPS turns into SSH, retry with
+The target is the newest [release](../reference/images.md#release), which can
+be a candidate, `-rc.N`. To stay on final releases, set `release` to the
+newest tag without one and run the `new=$(...)` command again.
+
+Stop if the fetch or lookup fails. If HTTPS turns into SSH, retry with
 [Install's per-command workaround](install.md#1-get-the-source).
 Keep the normal Git configuration for commits.
 
-For a fixed target, replace only the `new=$(...)` line with `new=`
-and the full commit ID. Verify that the target ships the skills for
+For a commit that is no release, run `git fetch origin main` and set `new=`
+to the full commit ID. Verify that the target ships the skills for
 step 3.
 
 ```sh
@@ -174,8 +179,8 @@ The examples below use an earlier upgrade from `5f465a85` to
 changed. Step 5 shows whether the function still builds.
 
 `git merge-base --is-ancestor "$old" "$new"` exits 0 when the new commit
-holds the old one. Where it exits 1, as for a pin on a branch the new
-commit does not hold, `git log --oneline "$new..$old"` lists the
+holds the old one. Where it exits 1, as for a pin that is newer than the
+last release or on a branch the new commit does not hold, the move goes back: `git log --oneline "$new..$old"` lists the
 commits the move leaves out.
 
 ## 2. Build the images and the command line
@@ -237,7 +242,8 @@ put in `~/.cargo/bin` is built from the old commit. Install it from the
 new one the same way:
 
 ```sh
-cargo install --locked --path crates/mfdk-cli
+MFDK_SOURCE_REV="$(git rev-parse HEAD)" \
+  cargo install --locked --path crates/mfdk-cli
 ```
 
 cargo builds what changed since the old commit and replaces the one in

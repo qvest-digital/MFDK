@@ -7,7 +7,10 @@ description: Change an MFDK media function - its commands, parameters, state, ou
 
 To move a function that is not on the MFDK yet, follow the
 [`mfdk-port`](https://github.com/qvest-digital/MFDK/blob/main/skills/mfdk-port/SKILL.md)
-skill first; `mfdk skills sync --user` installs it.
+skill first; `mfdk skills sync --user` writes it to `~/.agents/skills`.
+
+Links show `main`: read the page at the MFDK in use, the `rev` of `mfdk` in
+`Cargo.toml` in place of `main`.
 
 ## Where things go
 

@@ -1,8 +1,46 @@
 # Audit of <function>
 
-<!-- The template of a port's audit. Copy it, fill in every section and
-delete these comments. An empty section says "none found" and where that was
-looked for. `path:line`, a commit or an issue names each source. -->
+<!-- The template of a port's audit. Copy it, fill in every section, and
+delete these comments and "How to fill it in". An empty section says "none
+found" and where that was looked for. -->
+
+## How to fill it in
+
+One row under [Items](#items) per behaviour that someone could rely on or be
+hurt by; a default, a limit and an error path are behaviours too. Settle its
+origin first, then its mark.
+
+### Origin
+
+| origin | needs |
+|---|---|
+| deliberate | evidence that gives the intent: documentation, a comment, a commit message, an issue, a test written for this behaviour, or the user's word |
+| incidental | evidence that nobody chose it: the same sources call it temporary, a workaround or a leftover, or its reason is gone |
+| defect | evidence that it is wrong: a report, a failing case, or a contradiction with the documentation or a standard |
+| unknown | everything else |
+
+Evidence quotes the words that give the intent and names their source: a
+document, `path:line`, a commit, an issue, or who said it and when. A bare
+`path:line` shows that the behaviour exists, not why, and leaves it unknown.
+For a failing case it is the command and its result.
+
+Code shows what happens, not that it was meant. A comment that restates the
+code, a test that only pins today's output, a tidy implementation and long
+use are no evidence of intent. Where two sources of intent disagree, such as
+the documentation and a commit message, the origin is unknown and both are
+quoted. Code that contradicts the only source of intent is a defect.
+
+### Mark
+
+| mark | when |
+|---|---|
+| keep | it is deliberate, and the MFDK can carry it unchanged |
+| change | the port behaves differently, by a fix or because the MFDK does it another way; say who notices |
+| drop | it is not ported; say who loses it |
+| ask | the user has to decide: every unknown that anyone outside the process can notice, and any other item in doubt |
+
+An unknown that nobody outside the process can notice is changed or dropped
+without asking; its row says "not noticeable, because ...".
 
 | | |
 |---|---|
@@ -21,15 +59,9 @@ someone can notice. The answer names who gave it and when. -->
 
 ## Items
 
-<!-- One row per behaviour that someone could rely on or be hurt by, from all
-sections below; a default, a limit and an error path are behaviours too.
-
-origin    deliberate, incidental, defect or unknown
-evidence  the source that gives the intent; empty makes the origin unknown
-on the MFDK  the declaration, command, route or page that carries it, or
-          "nothing maps"
-mark      keep, change, drop or ask
-proof     for keep: the recording or test, filled in as the port goes -->
+<!-- on the MFDK  the declaration, command, route or page that carries it, or
+             "nothing maps"
+proof        for keep: the recording or test, filled in as the port goes -->
 
 | id | behaviour today, with its source | origin | evidence | on the MFDK | mark | proof |
 |---|---|---|---|---|---|---|
@@ -103,10 +135,11 @@ tracker, `git log`, `git blame` of odd lines, the changelog. -->
 ## Coverage
 
 <!-- One row per source of knowledge: each source directory, history, tracker,
-documentation, tests, a run, people. "no" is a valid answer, a missing row
-is not. -->
+documentation, tests, a run, people. What was looked at names the files read,
+the commit range, the query or the command with its result; "yes" does not
+count. "not looked at" with the reason is a valid row, a missing one is not. -->
 
-| source | looked at | what is left out, and why |
+| source | what was looked at, and how | what is left out, and why |
 |---|---|---|
 
 ## Deliberate differences

@@ -5,6 +5,9 @@ description: Run an MFDK function's checks with `mfdk check`, read the report an
 
 # mfdk-check
 
+Links show `main`: read the page at the MFDK in use, the `rev` of `mfdk` in
+`Cargo.toml` in place of `main`.
+
 Run at the repository root, directly where `mfdk` is on `PATH`, is the
 pinned MFDK's and finds libmxl at `/opt/mxl`; else in the builder image the
 CI names (`.github/workflows/ci.yml`; a pin between releases has a local

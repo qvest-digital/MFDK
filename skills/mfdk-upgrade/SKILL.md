@@ -1,6 +1,6 @@
 ---
 name: mfdk-upgrade
-description: Move a media function built on the MFDK to a newer MFDK release - find the releases, read the breaking changes, move the pin, the images and the template files, and make `mfdk check` pass. Use when asked to update, upgrade or bump the MFDK of a function, to take a new MFDK release or release candidate, or when a pull request moves its `mfdk` dependency to another commit or release.
+description: Move a media function built on the MFDK to a newer MFDK release - find the releases, read the breaking changes, move the pin, the images and the template files, and make `mfdk check` pass. Use when asked to update, upgrade, bump or bring up to date a media function whose `Cargo.toml` depends on `mfdk`, also when the MFDK is not named, to take a new MFDK release or release candidate, or when a pull request moves the `mfdk` dependency.
 ---
 
 # mfdk-upgrade
@@ -15,14 +15,15 @@ else by
 with `ghcr.io/qvest-digital/mfdk-builder:<version>` as the image. A commit
 that is no release has no published images: follow the
 [upgrade guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/upgrade.md),
-which builds them.
+which builds them. Links show `main`: read the page at the MFDK in use, the
+commit `<new>` below in place of `main`.
 
 1. Find both releases, in a clone of the MFDK outside the function,
    `<mfdk>` below:
 
    ```
    git clone https://github.com/qvest-digital/MFDK <mfdk>
-   git -C <mfdk> tag --points-at <rev>
+   git -C <mfdk> tag --points-at <old>
    git -C <mfdk> -c versionsort.suffix=- tag -l 'v*' --sort=-v:refname
    ```
 
@@ -30,8 +31,17 @@ which builds them.
    between releases. The third lists the releases, newest first, a
    candidate `-rc.N` after its final one. Take the release the request or
    the pull request names, else the newest; from a final release to a
-   candidate only if the user says so. Below, `<old>` is the pinned `rev`,
-   `<new>` the commit `git -C <mfdk> rev-parse 'v<version>^{commit}'` prints.
+   candidate only if the user says so.
+
+   Below, `<old>` is the pinned `rev`; on a branch that already moved the
+   pin, the one in `Cargo.toml` at the merge base with the default branch.
+   `<new>` is the commit `git -C <mfdk> rev-parse 'v<version>^{commit}'`
+   prints. Stop and ask the user unless this exits 0, as the move would
+   otherwise leave out commits the function has:
+
+   ```
+   git -C <mfdk> merge-base --is-ancestor <old> <new>
+   ```
 
    A tag can be there before its images. Both of these must answer:
 

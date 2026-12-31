@@ -28,13 +28,10 @@ becomes of it.
 Copy the [audit template](../../skills/mfdk-port/references/audit.md) and
 fill it in. It lists what to look at: features, data flow, timing, state,
 interfaces, dependencies, deployment, tests and known defects. Each behaviour
-is one row:
-
-| column | holds |
-|---|---|
-| origin | `deliberate`, `incidental` or `defect`, each with evidence such as a document, a commit message, an issue or somebody's word; without evidence `unknown` |
-| on the MFDK | what carries it, from the tables below, or that nothing maps |
-| mark | `keep`, `change`, `drop` or `ask` |
+is one row with its origin, what carries it on the MFDK, from the tables
+below, and a mark that says what becomes of it. The template defines the
+[origins](../../skills/mfdk-port/references/audit.md#origin), what counts as
+evidence for one, and the [marks](../../skills/mfdk-port/references/audit.md#mark).
 
 ### What maps to what
 
@@ -80,7 +77,9 @@ each `ask` and agrees to each `change` and `drop` that somebody can notice.
 Write the answers into the audit. Do not port the function where the MFDK
 does not carry what it is for.
 
-The port starts when no `ask` is left.
+The port starts when no `ask` is left. Keep the settled audit in the new
+function's repository, since its tests cite the item ids; leave out what may
+not be read there.
 
 ## 3. Record the old function
 
@@ -110,6 +109,13 @@ which one stays.
 3. The scaffold's counter goes, and `src/main.rs`, `tests/no_alloc.rs` and
    the scenario change with it, as in
    [Write another function](first-function.md#write-another-function).
+4. The changed declarations make the test `mfdk_descriptor_is_current` fail.
+   This writes `mfdk.descriptor.json` and `mfdk.lock.json` anew; read their
+   diff:
+
+   ```sh
+   MFDK_BLESS=1 cargo test --locked
+   ```
 
 ## 6. Prove it equal
 
@@ -166,8 +172,10 @@ It passes with the scaffold's `count` and fails, naming the tick, once
 - Every other difference is a fault in the port, or something the audit
   missed: add it there and [settle it](#2-settle-the-audit).
 
-Then record the [golden rows](first-function.md#3-check-the-golden-rows) and
-run [`mfdk check`](../reference/check.md). A scenario's inputs come from a
+Then record the golden rows. Where the scaffold's scenario keeps its name, its
+committed row differs and `mfdk bless` refuses:
+[raise the compute version](first-function.md#4-raise-the-compute-version), or
+rename the scenario and prune the old row. Then run [`mfdk check`](../reference/check.md). A scenario's inputs come from a
 generator, not from a recording, so its rows guard the new function against
 later changes and do not compare it with the old one.
 

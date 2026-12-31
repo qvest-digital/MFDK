@@ -72,10 +72,13 @@ directory.
 ## 2. Install the command line
 
 ```sh
-cargo install --locked --path crates/mfdk-cli
+MFDK_SOURCE_REV="$(git rev-parse HEAD)" \
+  cargo install --locked --path crates/mfdk-cli
 ```
 
-This builds `mfdk` and puts it in `~/.cargo/bin`. If that directory
+This builds `mfdk` and puts it in `~/.cargo/bin`. The variable tells it
+which commit it is built from: without it `mfdk new` refuses and `mfdk check`
+does not compare a function's pin with it. If that directory
 is outside `PATH`, run `~/.cargo/bin/mfdk` instead. Run it with no arguments.
 
 ```sh

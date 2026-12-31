@@ -1,24 +1,29 @@
 ---
 name: mfdk-new
-description: Create a media function repository with the MFDK's `mfdk new` and list the decisions it leaves to the user. Use when asked to start, scaffold, write or create a new media function, such as a video, audio or data processor, generator or analyser on MXL flows.
+description: Create a media function repository with the MFDK's `mfdk new` and list the decisions it leaves to the user. Use when asked to start, scaffold, write or create a new media function, such as a video, audio or data processor, generator or analyser, also when no framework is named.
 ---
 
 # mfdk-new
 
 To move an existing function to the MFDK, start with the `mfdk-port` skill.
 
-Run `mfdk` directly where it is on `PATH`. Where it is not, or it says that
-it was built without `MFDK_SOURCE_REV` or cannot open libmxl, run it in the
+Run `mfdk` directly where it is on `PATH` and `/opt/mxl/lib/libmxl.so.1`
+exists. Else, or where it says that it was built without `MFDK_SOURCE_REV`,
+run it in the
 builder image of a release, `ghcr.io/qvest-digital/mfdk-builder:<version>`,
 by the `docker run` in step 5 of the
 [install guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/install.md#5-start-a-function),
-with that image in place of `mfdk-builder:host`. The newest release, its
-`v` not part of `<version>`:
+with that image in place of `mfdk-builder:host`. The releases,
+newest first; take the first without `-rc.`, else the first, and leave the
+`v` out of `<version>`:
 
 ```
 git -c versionsort.suffix=- ls-remote --refs --sort=-v:refname \
-  https://github.com/qvest-digital/MFDK 'refs/tags/v*' | head -n 1
+  https://github.com/qvest-digital/MFDK 'refs/tags/v*'
 ```
+
+Links show `main`: read the page at the MFDK in use, its release tag in place
+of `main`.
 
 `--arch host`
 blesses this machine's arch; without it `mfdk new <name>` blesses the

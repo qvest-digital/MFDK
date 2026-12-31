@@ -1,6 +1,6 @@
 ---
 name: mfdk-port
-description: Move an existing media function to the MFDK, whatever it is written in - C, C++, Go, Python, a GStreamer or FFmpeg pipeline, another Rust framework. Starts with a written audit of the old function that the user settles, then ports it and proves what was to stay equal. Use when asked to port, migrate, convert, rewrite or move a self-written media function, plugin or pipeline to the MFDK, to audit one for that, or to say whether the MFDK can carry it.
+description: Move an existing media function to the MFDK, whatever it is written in - C, C++, Go, Python, a GStreamer or FFmpeg pipeline, another Rust framework. Starts with a written audit of the old function that the user settles, then ports it and proves what was to stay equal. Use when asked to port, migrate, convert, rewrite, modernise or audit a self-written video, audio or data processing function, plugin or pipeline, such as 'port this C++ media function', also when no target and no framework is named, and when asked whether the MFDK can carry one.
 ---
 
 # mfdk-port
@@ -21,13 +21,15 @@ audit, with the
 [known limits](https://github.com/qvest-digital/MFDK/blob/main/docs/concepts/limits.md)
 and the [declarations](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/declarations.md).
 Where pages cannot be fetched, clone `https://github.com/qvest-digital/MFDK`
-outside the function and read them there.
+outside the function and read them there. Links show `main`: read the page at
+the MFDK in use, its release tag in place of `main`.
 
 ## 1. Audit
 
 Copy [references/audit.md](references/audit.md) to a file the user can open,
 outside the old function's checkout, and fill it in. Work through every
-section; it says what to look for and what each column takes.
+section; it defines the origins, the evidence and the marks, and says what to
+look for.
 
 - Read all of the source, not a sample. What was not read, not run or not
   reachable, such as an issue tracker or a shallow history, goes into the
@@ -36,30 +38,9 @@ section; it says what to look for and what each column takes.
   and run it on this machine only; anywhere else needs the user's OK.
 - Write down no secret value, only where it is read from.
 
-For each behaviour settle where it comes from before deciding what becomes
-of it:
-
-| origin | needs |
-|---|---|
-| deliberate | evidence that gives the intent: documentation, a comment, a commit message, an issue, a test written for this behaviour, or the user's word |
-| incidental | evidence that nobody chose it: the same sources call it temporary, a workaround or a leftover, or its reason is gone |
-| defect | evidence that it is wrong: a report, a failing case, or a contradiction with the documentation or a standard |
-| unknown | everything else |
-
-Code shows what happens, not that it was meant. A comment that restates the
-code, a test that only pins today's output, a tidy implementation and long
-use are no evidence of intent. Sources that disagree make it unknown; cite
-both. Never turn "probably" into deliberate: a guess there ports a mistake,
-and one the other way loses something people rely on.
-
-Then mark each item:
-
-- **keep**: deliberate, and the MFDK can carry it unchanged.
-- **change**: the port behaves differently, by a fix or because the MFDK does
-  it another way. Say who notices.
-- **drop**: it is not ported. Say who loses it.
-- **ask**: the user has to decide. Every unknown that anyone outside the
-  process can notice is an ask.
+- Settle each behaviour's origin before its mark, by the template's
+  definitions. Never turn "probably" into deliberate: a guess there ports a
+  mistake, and one the other way loses something people rely on.
 
 ## 2. Settle it with the user
 
@@ -69,6 +50,7 @@ and each `change` or `drop` that someone can notice. For each, one line on
 what happens today, the evidence, the choices and the one you advise.
 
 Write every answer into the audit with its date; it is evidence from then on.
+Once settled, the audit goes into the new function's repository.
 Go on only when no `ask` is left and each noticeable change is agreed. Without
 an answer stop here: the audit is the result. Something found later that the
 audit lacks comes back to this step.
