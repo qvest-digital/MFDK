@@ -113,20 +113,20 @@ impl Run {
     }
 
     /// The bytes a data output's grain held after the tick at `index`, up to
-    /// its `maxBytes`. Panics where `process` did not write it.
+    /// its `maxBytes`. Panics where `process` did not take it.
     pub fn data(&self, port: Out<Data>, index: u64) -> &[u8] {
         self.written(port.port().0, index)
     }
 
     /// The samples an audio output held after the tick at `index`, each
     /// channel's 32-bit floats one channel after the other. Panics where
-    /// `process` did not write it.
+    /// `process` did not take it.
     pub fn audio(&self, port: Out<Audio>, index: u64) -> &[u8] {
         self.written(port.port().0, index)
     }
 
     /// The v210 grain a video output held after the tick at `index`.
-    /// Panics where `process` did not write it.
+    /// Panics where `process` did not take it.
     pub fn video(&self, port: Out<Video>, index: u64) -> &[u8] {
         self.written(port.port().0, index)
     }

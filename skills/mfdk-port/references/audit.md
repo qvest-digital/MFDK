@@ -123,7 +123,10 @@ from run to run, whether both architectures have it. -->
 ### Deployment
 
 <!-- Image, chart or unit files, resources, privileges, placement, number of
-instances, how it is updated and what an update interrupts. -->
+instances, how it is updated and what an update interrupts. What the MFDK
+asks for instead belongs to the open decisions: 1 CPU unless the chart value
+`resources.cpu` says less, and at 30 grains a second and fewer an MXL history
+above libmxl's default 200 ms for a reader's full margin. -->
 
 ### Tests
 

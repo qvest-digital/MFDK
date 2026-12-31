@@ -264,8 +264,8 @@ error: invalid character `{` in package name: `{{name}}-compute`, the first char
 Investigate any other error or nonzero exit.
 
 `mfdk new` leaves the build it blessed with in
-`demo/target`, about 2 GB, which git ignores and `rm -rf demo/target`
-removes. [`mfdk new`](../reference/new.md) lists what it writes.
+`demo/target`, about 2 GB and up to 5 GB after `mfdk check`, which git
+ignores and `rm -rf demo/target` removes. [`mfdk new`](../reference/new.md) lists what it writes.
 
 ## Next
 
