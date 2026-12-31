@@ -415,7 +415,7 @@ fn a_compute_that_admission_refuses_fails_the_budget() {
         [&json!({
             "step": "budget",
             "fix": "review",
-            "message": "at rate 48000/1 and block 48 the outputs need an MXL history (urn:x-mxl:option:history_duration/v1.0) of 95 ms",
+            "message": "at rate 48000/1 and block 48 a reader of the outputs has its full margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 95 ms",
         })]
     );
 }

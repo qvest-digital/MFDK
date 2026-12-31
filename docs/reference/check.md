@@ -109,15 +109,22 @@ in `, above it`. The budget step reads only the declared figures.
 A flow's readable history is fixed when it is created, from the history
 duration of its MXL domain, which the check cannot see. For a component
 with outputs, the budget step writes a `review` finding per rate at the
-smallest and the largest block: the least duration, rounded up to 1 ms,
-that leaves the reference reader of
-[writing ahead](../concepts/scheduler.md#writing-ahead) its history. Where
-the domain declares `ahead`, the finding also gives the duration its
-`maxMs` needs and how far ahead libmxl's default of 200 ms allows, rounded
-down to 0.1 ms. For the timecode example at 25p:
+smallest and the largest block. It holds two statements:
+
+- the least duration, rounded up to 1 ms, that leaves the reference reader of
+  [writing ahead](../concepts/scheduler.md#writing-ahead) its full margin. No
+  start asks for it: with `timing.aheadMs` 0 the function starts on a shorter
+  history, and a reader that lags is the sooner behind it.
+- where the domain declares `ahead`, the least duration with which the
+  function starts at `maxMs` ahead, and the most `timing.aheadMs` it starts
+  with on libmxl's default of 200 ms, rounded down to 0.1 ms. Above that it
+  [holds its start](../concepts/scheduler.md#writing-ahead) and writes
+  nothing.
+
+For the timecode example at 25p:
 
 ```
-at rate 25/1 and block 1 the outputs need an MXL history (urn:x-mxl:option:history_duration/v1.0) of 240 ms, 280 ms to write the declared 40 ms ahead; libmxl's default of 200 ms allows 0.0 ms ahead
+at rate 25/1 and block 1 a reader of the outputs has its full margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 240 ms; the function starts with timing.aheadMs 40 from 280 ms, and on libmxl's default of 200 ms with at most 0.0
 ```
 
 A domain needs the longest duration of the rates it runs. It is set in

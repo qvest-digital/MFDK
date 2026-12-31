@@ -34,7 +34,8 @@ EOF
 ```
 
 - `options.json` holds how long the domain's flows stay readable, here 300 ms
-  in ns. libmxl's default of 200 ms is too short for outputs of about 30
+  in ns. With libmxl's default of 200 ms a function starts too, unless it
+  writes ahead, but a reader has less than its full margin at about 30
   grains a second or fewer: 25 a second need 240 ms. `mfdk check` names what
   a function's outputs need ([History](../reference/check.md#history)).
 - `parameters.json` holds the parameters that differ from their defaults,
@@ -59,6 +60,8 @@ curl -fsS --retry 30 --retry-delay 1 --retry-all-errors 127.0.0.1:9090/readyz
 It prints the container's id, then `ok` once the function is ready; until
 then `curl` reports why it tries again. After a change build the image anew:
 the digest is the one of the binary in the image, or the start is refused.
+A function on a pull domain starts the same way.
+
 Where nothing turns ready, `docker logs mfdk-local` says why: a refused start
 ends in an `exit.failed` record ([Start checks](../concepts/runtime.md#start-checks)).
 

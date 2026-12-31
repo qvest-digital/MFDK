@@ -211,10 +211,11 @@ fn refusals(d: &Domain) -> Vec<String> {
     out
 }
 
-/// Per rate at the smallest and the largest block, the history duration an
-/// MXL domain must keep for a reader of the domain's flows, and for one
-/// that declares `ahead` how far libmxl's default lets it write ahead.
-/// Durations round up and the bound down.
+/// Per rate at the smallest and the largest block, the history duration of
+/// the MXL domain that leaves a reader of the domain's flows its full
+/// margin, which no start asks for, and for one that declares `ahead` the
+/// duration the function starts with that far ahead of the clock, and how
+/// far libmxl's default lets it. Durations round up and the bound down.
 fn history_findings(d: &Domain) -> Vec<String> {
     let mut out = Vec::new();
     if !d.outputs {
@@ -227,22 +228,25 @@ fn history_findings(d: &Domain) -> Vec<String> {
                 continue;
             };
             let mut line = format!(
-                "at rate {}/{} and block {block} the outputs need an MXL history \
-                 (urn:x-mxl:option:history_duration/v1.0) of {} ms",
+                "at rate {}/{} and block {block} a reader of the outputs has its full \
+                 margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of {} ms",
                 rate.numerator,
                 rate.denominator,
                 ms(h.duration(0))
             );
             if let Some(ahead) = d.ahead_ms {
                 line += &format!(
-                    ", {} ms to write the declared {ahead} ms ahead; libmxl's default of {} ms \
-                     allows {:.1} ms ahead",
+                    "; the function starts with timing.aheadMs {ahead} from {} ms, and on \
+                     libmxl's default of {} ms with at most {:.1}",
                     ms(h.duration(ahead.saturating_mul(1_000_000))),
                     ms(DEFAULT_HISTORY_NS),
                     (h.ahead(DEFAULT_HISTORY_NS) / 100_000) as f64 / 10.0
                 );
             } else if h.duration(0) > DEFAULT_HISTORY_NS {
-                line += &format!(", above libmxl's default of {} ms", ms(DEFAULT_HISTORY_NS));
+                line += &format!(
+                    "; on libmxl's default of {} ms the function starts and the reader has less",
+                    ms(DEFAULT_HISTORY_NS)
+                );
             }
             out.push(line);
         }
@@ -821,29 +825,32 @@ mod tests {
         assert_eq!(
             history_findings(&d),
             [
-                "at rate 25/1 and block 1 the outputs need an MXL history \
-                 (urn:x-mxl:option:history_duration/v1.0) of 240 ms, above \
-                 libmxl's default of 200 ms",
-                "at rate 30000/1001 and block 1 the outputs need an MXL history \
-                 (urn:x-mxl:option:history_duration/v1.0) of 234 ms, above \
-                 libmxl's default of 200 ms",
-                "at rate 50/1 and block 1 the outputs need an MXL history \
-                 (urn:x-mxl:option:history_duration/v1.0) of 160 ms",
+                "at rate 25/1 and block 1 a reader of the outputs has its full \
+                 margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 240 ms; \
+                 on libmxl's default of 200 ms the function starts and the reader has less",
+                "at rate 30000/1001 and block 1 a reader of the outputs has its full \
+                 margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 234 ms; \
+                 on libmxl's default of 200 ms the function starts and the reader has less",
+                "at rate 50/1 and block 1 a reader of the outputs has its full \
+                 margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 160 ms",
             ]
         );
         d.ahead_ms = Some(40);
         assert_eq!(
             history_findings(&d),
             [
-                "at rate 25/1 and block 1 the outputs need an MXL history \
-                 (urn:x-mxl:option:history_duration/v1.0) of 240 ms, 280 ms to \
-                 write the declared 40 ms ahead; libmxl's default of 200 ms allows 0.0 ms ahead",
-                "at rate 30000/1001 and block 1 the outputs need an MXL history \
-                 (urn:x-mxl:option:history_duration/v1.0) of 234 ms, 267 ms \
-                 to write the declared 40 ms ahead; libmxl's default of 200 ms allows 0.0 ms ahead",
-                "at rate 50/1 and block 1 the outputs need an MXL history \
-                 (urn:x-mxl:option:history_duration/v1.0) of 160 ms, 200 ms to \
-                 write the declared 40 ms ahead; libmxl's default of 200 ms allows 47.8 ms ahead",
+                "at rate 25/1 and block 1 a reader of the outputs has its full \
+                 margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 240 ms; \
+                 the function starts with timing.aheadMs 40 from 280 ms, and on \
+                 libmxl's default of 200 ms with at most 0.0",
+                "at rate 30000/1001 and block 1 a reader of the outputs has its full \
+                 margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 234 ms; \
+                 the function starts with timing.aheadMs 40 from 267 ms, and on \
+                 libmxl's default of 200 ms with at most 0.0",
+                "at rate 50/1 and block 1 a reader of the outputs has its full \
+                 margin from an MXL history (urn:x-mxl:option:history_duration/v1.0) of 160 ms; \
+                 the function starts with timing.aheadMs 40 from 200 ms, and on \
+                 libmxl's default of 200 ms with at most 47.8",
             ]
         );
         d.outputs = false;
