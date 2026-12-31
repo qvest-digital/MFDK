@@ -14,23 +14,19 @@ pub const FLAG: &str = "--mfdk-selfcheck";
 /// A step that failed: its name and why.
 pub type Failed = (&'static str, String);
 
-/// `resolver`: `localhost` and the host name resolve through the C
-/// library's resolver. A container's `/etc/hosts` holds both, so they
-/// resolve without DNS where the resolver reads that file first.
+/// `resolver`: `localhost` resolves through the C library's resolver, from
+/// the container's `/etc/hosts`. The host name is not asked for: a container
+/// without a network has no entry for it there.
 pub fn resolver() -> Result<(), Failed> {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map_err(|e| ("resolver", format!("the host name: {e}")))?;
-    resolve(&["localhost", host.trim()])
+    resolve("localhost")
 }
 
-fn resolve(names: &[&str]) -> Result<(), Failed> {
-    for name in names {
-        let found = (*name, 0)
-            .to_socket_addrs()
-            .map_err(|e| ("resolver", format!("{name}: {e}")))?;
-        if found.count() == 0 {
-            return Err(("resolver", format!("{name} resolves to no address")));
-        }
+fn resolve(name: &str) -> Result<(), Failed> {
+    let found = (name, 0)
+        .to_socket_addrs()
+        .map_err(|e| ("resolver", format!("{name}: {e}")))?;
+    if found.count() == 0 {
+        return Err(("resolver", format!("{name} resolves to no address")));
     }
     Ok(())
 }
@@ -66,8 +62,8 @@ mod tests {
     // localhost resolves wherever the C library's resolver runs.
     #[test]
     fn the_resolver_step_names_what_does_not_resolve() {
-        assert_eq!(resolve(&["localhost"]), Ok(()));
-        let (step, why) = resolve(&["localhost", "mfdk-selfcheck.invalid"]).unwrap_err();
+        assert_eq!(resolver(), Ok(()));
+        let (step, why) = resolve("mfdk-selfcheck.invalid").unwrap_err();
         assert_eq!(step, "resolver");
         assert!(why.starts_with("mfdk-selfcheck.invalid"), "{why}");
     }

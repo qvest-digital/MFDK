@@ -9,7 +9,7 @@
 //! | `mfdkVersion` | the binary's MFDK version is the in-image BOM's |
 //! | `lock` | the image's lock is the lock of the descriptor the binary builds |
 //! | `capabilities` | the binary's permitted file capabilities are those its `rt.mode` needs |
-//! | `resolver` | `localhost` and the host name resolve |
+//! | `resolver` | `localhost` resolves |
 //! | `livez` | the ops listener answers `/livez` with 200 |
 //!
 //! It exits 0, or 78 with `<step>: <why>`.
