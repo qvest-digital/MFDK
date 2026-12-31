@@ -32,7 +32,7 @@ A name the runtime's own series or log events take, such as `mxl-gain`,
 [the names the descriptor refuses](descriptor.md#names-and-limits-across-the-document-including-metrics-and-logevents).
 `--arch` is `bless`'s: `all`, the default, writes rows for both
 triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
-The builder of [Install](../guides/install.md#5-start-a-function) holds
+A builder [Install](../guides/install.md#5-start-a-function) builds holds
 one arch and needs `--arch host`; without it `mfdk new` fails after the
 build.
 
@@ -82,7 +82,8 @@ Renovate they stay as generated.
 
 ### A builder for CI
 
-Local builds and tests end before publication. This optional CI setup
+A scaffold pinned at a [release](images.md#release) commit runs its CI in
+the published builder and skips this. For another pin, this optional setup
 requires native builds on both architectures, registry credentials to
 push tags and create the index, and permission to set Actions variables
 in the function's repository.

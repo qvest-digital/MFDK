@@ -24,8 +24,8 @@ flowchart LR
 ## In the builder image
 
 The builder image holds `mfdk`, libmxl and the toolchains the steps need.
-No release has published one yet, so this uses the image that step 5 of
-[Install](../guides/install.md#5-start-a-function) builds. Run it in the
+This uses the image under the name step 5 of
+[Install](../guides/install.md#5-start-a-function) gives it. Run it in the
 function's checkout; other `mfdk` commands take the place of
 `mfdk check --format json`.
 

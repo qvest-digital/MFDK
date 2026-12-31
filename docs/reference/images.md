@@ -238,14 +238,15 @@ builds the scaffold's `Dockerfile` in that builder on the runtime image
 of the commit, and runs `images/smoke.sh` on it. It checks first that `images/build.sh` refuses
 the builder from a tree with a change.
 
-The images are built and checked, not published.
+These jobs publish no image; a [release](#release) does.
 
 ## Release
 
-A tag `vX.Y.Z`, which release-please creates when its release pull
-request merges, starts `.github/workflows/release.yml`. It publishes to
-GitHub's container registry, at the version `X.Y.Z` that `Cargo.toml`
-holds at the tag:
+A tag `vX.Y.Z`, or `vX.Y.Z-rc.N` for a candidate, which release-please
+creates when its release pull request merges, starts
+`.github/workflows/release.yml`. It publishes to GitHub's container
+registry, at the version that `Cargo.toml` holds at the tag, `X.Y.Z`
+below:
 
 | artifact | reference |
 |---|---|

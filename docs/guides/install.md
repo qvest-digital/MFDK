@@ -1,8 +1,8 @@
 # Install
 
 This guide sets up a machine to build and test MFDK functions: the source,
-the `mfdk` command line and the domain runtime. MFDK has no release yet,
-so everything is built from source.
+the `mfdk` command line, the domain runtime and the builder and runtime
+images of a [release](../reference/images.md#release).
 
 ## What the machine needs
 
@@ -56,7 +56,18 @@ git clone https://github.com/qvest-digital/MFDK.git
 cd MFDK
 ```
 
-Every later command runs from this directory.
+<!-- x-release-please-start-version -->
+
+```sh
+git switch -c release v0.1.0-rc.1
+```
+
+<!-- x-release-please-end -->
+
+The branch `release` starts at the release's commit, which the published
+images are built from. Without it the checkout is `main`, whose images
+[step 5](#5-start-a-function) builds. Every later command runs from this
+directory.
 
 ## 2. Install the command line
 
@@ -145,10 +156,23 @@ without the container.
 its golden rows, so it needs libmxl like `mfdk bless`. It runs in the
 builder image, which carries `mfdk` built from this checkout's commit
 and libmxl at `/opt/mxl`, and the new function depends on the MFDK by
-git at that commit on GitHub, so its own `Dockerfile` builds it. Build
-the builder for this machine's arch, and the runtime image a function's
-image builds on, from the domain runtime of step 3. The builder is
-built only from a checkout with no change, at a commit GitHub holds:
+git at that commit on GitHub, so its own `Dockerfile` builds it.
+
+Take the builder, and the runtime image a function's image builds on,
+from the release checked out in step 1. The guides call them
+`mfdk-builder:host` and `mfdk-runtime:host`:
+
+```sh
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+for image in mfdk-builder mfdk-runtime; do
+  docker pull "ghcr.io/qvest-digital/$image:$version" &&
+    docker tag "ghcr.io/qvest-digital/$image:$version" "$image:host"
+done
+```
+
+At any other commit build both instead, for this machine's arch, from
+the domain runtime of step 3. The builder is built only from a checkout
+with no change, at a commit GitHub holds:
 
 ```sh
 images/build.sh builder-host target/domain-runtime/opt/mxl \
@@ -199,9 +223,10 @@ wrote: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1)
 ```
 
 `../functions/demo` holds one commit. `--arch host` blesses rows for
-this machine's arch only; the builder for one arch holds that arch's
-sysroot (the target's headers and libraries) alone. For `--arch all`,
-use the builder with both sysroots that CI builds: [The bless flow](../concepts/goldens.md#the-bless-flow).
+this machine's arch only. `--arch all` needs a builder with the sysroot
+(the target's headers and libraries) of both arches, which the published
+one has and `builder-host` has not, and emulation of the other arch on
+the host: [The bless flow](../concepts/goldens.md#the-bless-flow).
 
 If you set the identity for the MFDK checkout only, set it for the new
 repository too:

@@ -77,8 +77,8 @@ cargo test --locked
 mfdk check
 ```
 
-`mfdk check` and `mfdk bless` run in the builder image the CI names or,
-while none is published, in a local one by
+`mfdk check` and `mfdk bless` run in the builder image the CI names,
+or at a pin between releases in a local one, by
 [this `docker run`](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#in-the-builder-image).
 The other arch's tests and goldens skip with reason `ci` on a host;
 its CI cell runs them natively. A `ci` skip is no pass.

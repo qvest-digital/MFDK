@@ -47,7 +47,7 @@ pin() {
 git -C "$fn" fetch origin refs/heads/main:refs/remotes/origin/main &&
   base=$(git -C "$fn" merge-base HEAD refs/remotes/origin/main) &&
   old=$(pin "$base") && new=$(pin HEAD)
-version=$(sed -n 's/^mfdk = .* # v\([0-9.]*\)$/\1/p' "$fn/Cargo.toml")
+version=$(sed -n 's/^mfdk = .* # v\([0-9a-z.-]*\)$/\1/p' "$fn/Cargo.toml")
 ```
 
 Stop on any error, empty value or unchanged pin. Fetch the proposed

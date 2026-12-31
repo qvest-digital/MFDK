@@ -17,7 +17,7 @@ defaults its descriptor declares. The timecode example has `drop_frame`,
 `grain_rate`, `tai_utc_s` and `utc_offset_s`:
 
 ```sh
-helm upgrade timecode chart/fixtures/timecode -f target/timecode-values.yaml --set config.utc_offset_s=3600
+helm upgrade timecode target/timecode-chart -f target/timecode-values.yaml --set config.utc_offset_s=3600
 kubectl rollout status statefulset/timecode-tcgen --timeout=180s
 ```
 
@@ -29,7 +29,7 @@ commands](../concepts/limits.md#which-updates-keep-the-output). The
 chart's schema checks each value before anything changes:
 
 ```sh
-helm upgrade timecode chart/fixtures/timecode -f target/timecode-values.yaml --set config.drop_frame=maybe
+helm upgrade timecode target/timecode-chart -f target/timecode-values.yaml --set config.drop_frame=maybe
 ```
 
 Helm refuses it, `at '/config/drop_frame': got string, want boolean`, and
@@ -49,7 +49,7 @@ which a [release](../reference/images.md#release) publishes and
 not change:
 
 ```sh
-helm upgrade timecode chart/fixtures/timecode -f target/timecode-values.yaml --set redundancy.enabled=true
+helm upgrade timecode target/timecode-chart -f target/timecode-values.yaml --set redundancy.enabled=true
 ```
 
 Helm refuses it:
@@ -73,7 +73,7 @@ with the mode's keys. The output stops meanwhile, and the
 
 ```sh
 helm uninstall timecode --kube-context kind-mfdk
-helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+helm install timecode target/timecode-chart -f target/timecode-values.yaml \
   --set redundancy.enabled=true
 ```
 
@@ -94,7 +94,7 @@ cluster that holds a set.
 descriptor declares, 3 to 7 for timecode. The schema refuses an even one:
 
 ```sh
-helm template timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+helm template timecode target/timecode-chart -f target/timecode-values.yaml \
   --set redundancy.enabled=true --set mfdk.component.replicas=5 | grep '^  replicas:'
 ```
 
@@ -149,7 +149,7 @@ has a control plane and three workers. The chart's
 the `kind` job pins. `auth.mode=token` gives the command API a token,
 which the chart keeps in the Secret `timecode-tcgen-api`. From the
 checkout, with the image of [Build](build.md#1-build-it) and the
-library chart and `target/timecode-values.yaml` of [Deploy](deploy.md)
+chart and `target/timecode-values.yaml` of [Deploy](deploy.md)
 steps 3 and 4:
 
 ```sh
@@ -159,7 +159,7 @@ kind create cluster --name mfdk-lockstep --config target/kind-lockstep.yaml --wa
 kind load docker-image mfdk-example-timecode:local --name mfdk-lockstep
 ref=$(yq -r '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
 kubectl --context kind-mfdk-lockstep apply -f "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
-helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+helm install timecode target/timecode-chart -f target/timecode-values.yaml \
   --set redundancy.enabled=true --set auth.mode=token
 kubectl wait statefulset/timecode-tcgen --timeout=300s \
   --for=jsonpath='{.status.availableReplicas}'=3
@@ -262,7 +262,7 @@ instance has its own [bootstrap marker](../concepts/runtime.md#replicas).
 Slot 0 treats a marker from the previous install as absent.
 
 ```sh
-version=$(yq -r '.mfdk.chartContract' chart/fixtures/timecode/values.yaml)
+version=$(yq -r '.mfdk.chartContract' target/timecode-chart/values.yaml)
 images/build.sh witness target/domain-runtime/opt/mxl --load -t mfdk-witness:local
 kind load docker-image mfdk-witness:local --name mfdk-lockstep
 for node in $(kind get nodes --name mfdk-lockstep); do
@@ -278,7 +278,7 @@ after an upgrade it lists only the second, and both stay. Stop if the
 wait fails. Once the old pods are gone, install the new set.
 
 ```sh
-helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+helm install timecode target/timecode-chart -f target/timecode-values.yaml \
   --set redundancy.enabled=true --set redundancy.witness=true
 ```
 

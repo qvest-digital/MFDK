@@ -16,8 +16,12 @@ output.
 
 ## Status
 
-MFDK has no release or published crates, images or charts. Its API,
-C ABI and file formats can change. CI tests amd64 and arm64.
+[Releases](https://github.com/qvest-digital/MFDK/releases) are candidates
+for 0.1.0. Each publishes signed [images and the library
+chart](docs/reference/images.md#release) for amd64 and arm64; a function
+takes the crates by git at the release's commit. Below 1.0.0 the API, the
+C ABI and the file formats can change between releases, and the release
+notes mark each breaking change.
 [Known limits](docs/concepts/limits.md) says which updates keep the output
 of a running set and which faults interrupt it.
 
@@ -33,7 +37,7 @@ a set needs its CRD to install, and for that output its controller with
 
 ## Where to start
 
-1. [Install](docs/guides/install.md): get the source and create `demo`.
+1. [Install](docs/guides/install.md): get a release and create `demo`.
 2. Read [Terms](#terms), then optionally run the [examples](examples/README.md) in `MFDK/`.
 3. [Your first function](docs/guides/first-function.md): change the
    counter in `functions/demo/` and test it.

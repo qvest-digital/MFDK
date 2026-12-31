@@ -131,8 +131,9 @@ release-please reads one changelog entry per squash, from that subject:
 Merging a change is not a release. The release-please workflow opens or
 updates a release pull request, and merging that one cuts the tag `vX.Y.Z`
 and the GitHub release. Versions stay below 1.0.0 until the C ABI is
-frozen: the first release is 0.1.0, and a breaking change bumps the minor
-version.
+frozen. Releases are candidates, `0.1.0-rc.N`, which GitHub marks as
+pre-releases; each release pull request raises N, for a breaking change
+too. After 0.1.0 a breaking change bumps the minor version.
 
 release-please writes `CHANGELOG.md` and the version, in
 `[workspace.package]` of `Cargo.toml` and in every local package of

@@ -9,7 +9,7 @@ Helm 4.2.
 ```mermaid
 flowchart LR
   image["image mfdk-example-timecode:local"] -- "kind load" --> node["kind node"]
-  chart["chart/fixtures/timecode + mfdk-chart"] -- "helm install" --> sts["StatefulSet timecode-tcgen"]
+  chart["target/timecode-chart"] -- "helm install" --> sts["StatefulSet timecode-tcgen"]
   values["values: image, MXL domain, configured flow"] --> sts
   sts --> pod["pod timecode-tcgen-0"]
   node --> pod
@@ -17,8 +17,7 @@ flowchart LR
 
 A function's Helm chart is generated from its descriptor and holds no
 templates of its own: it includes the library chart `mfdk-chart`, which
-renders every object. `chart/fixtures/timecode` is the timecode example's
-generated chart. [Chart](../reference/chart.md) lists its values and
+renders every object. [Chart](../reference/chart.md) lists its values and
 objects.
 
 ## 1. Create a cluster
@@ -43,15 +42,17 @@ copy it onto the node:
 kind load docker-image mfdk-example-timecode:local --name mfdk
 ```
 
-## 3. Add the library chart
+## 3. Render the chart
 
 ```sh
-helm package chart/mfdk-chart -d chart/fixtures/timecode/charts
+cargo run --locked -p mfdk-chart --bin mfdk-render -- \
+  --descriptor examples/timecode/mfdk.descriptor.json \
+  --image mfdk-example-timecode:local --version 0.1.0 \
+  --out target/timecode-chart --library chart/mfdk-chart
 ```
 
-It prints `Successfully packaged chart and saved it to:
-chart/fixtures/timecode/charts/mfdk-chart-0.0.0.tgz`. No MFDK chart is
-published yet, so the dependency is packaged from the source.
+It writes the timecode example's chart to `target/timecode-chart`, with
+the checkout's library chart in `charts/`.
 
 ## 4. Configure it
 
@@ -86,7 +87,7 @@ with `NMOS is on and MFDK_NMOS_SEED is empty`.
 ## 5. Install it
 
 ```sh
-helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml
+helm install timecode target/timecode-chart -f target/timecode-values.yaml
 kubectl wait --for=create --for=condition=Ready pod/timecode-tcgen-0 --timeout=180s
 ```
 
@@ -156,11 +157,9 @@ To remove only the instance, run `helm uninstall timecode`. This one has no
 Secret. Of a set the [peer CA](customize.md#run-2--w) stays, and of any
 instance its [API token and session key](../reference/chart.md#refusals).
 
-## Limits
+## Next
 
-- `chart/fixtures` holds the timecode example's chart; the others there
-  are test charts without a function.
-  [`mfdk-render`](../reference/chart.md#rendering-a-chart) renders the
-  chart of any other function, another example included.
+- [`mfdk-render`](../reference/chart.md#rendering-a-chart) renders the
+  chart of any other function too, another example included.
 - [Customize](customize.md) changes the instance: parameters, mode and
   replicas, and the image base.
