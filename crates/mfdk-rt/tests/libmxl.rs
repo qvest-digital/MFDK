@@ -6490,57 +6490,74 @@ fn a_tick_reports_its_load_and_how_late_it_woke() {
 }
 
 // A tick tells the frame of its output's flow and of the flow the set
-// committed for its input, from the tick that takes it: `process` cannot
-// work it out from the grain's bytes, whose lines are padded.
+// committed for its input, also a refused one, from the tick that takes it:
+// `process` cannot work it out from the grain's bytes, whose lines are
+// padded. The input's fill is `Ready`, and empty where the input repeats a
+// grain and has read none.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_tick_tells_the_frame_of_its_video_ports() {
     let libmxl = libmxl();
-    let dir = domain_dir(&libmxl, "frame");
-    let domain = Domain::open(&libmxl, &dir.0).unwrap();
-    let math = Mxl::new(&libmxl);
-    let schedule = schedule(math);
-    let start = math.now();
-    let first = schedule.first_tick(start, 20 * MS).unwrap();
-    let (mut feeder, taker) = params(&schedule, first, first, start);
-    let change = |from, flow| Change {
-        from,
-        input: 0,
-        state: InputState::Filled(Fill::Black),
-        flow: Some(flow),
-        route: None,
-    };
-    let judged = Flow::Judged {
-        digest: 1,
-        rate: None,
-        frame: Some((1280, 720)),
-        fill: vec![0; 16],
-    };
-    assert!(feeder.change(change(first + 1, judged)).is_ok());
-    assert!(feeder.change(change(first + 2, Flow::Unjudged)).is_ok());
-    feeder.cover(u64::MAX);
-    let (inputs, outputs) = (vec![input(Fill::Black)], vec![output(Fill::None)]);
-    let (mut lane, _reports, _end) =
-        Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None).unwrap();
-    let stop = AtomicBool::new(false);
-    let until = schedule.times(first + 3).unwrap().due;
-    let clock = Virtual::new(start, |now| stop.store(now >= until, Ordering::Release));
-    let mut frames = Vec::new();
-    hard::run(
-        &mut lane,
-        |_, t, _| {
-            let (ins, mut outs) = t.split();
-            let size = |f: Frame| (f.width, f.height);
-            frames.push((ins.frame(IN).map(size), outs.frame(OUT).map(size)));
-            outs.get_mut(OUT).fill(1);
-            Outcome::Write
-        },
-        &clock,
-        &stop,
-    );
-    let out = Some((64, 4));
-    let want = [(None, out), (Some((1280, 720)), out), (None, out)];
-    assert_eq!(frames.get(..3), Some(&want[..]));
+    for (fill, len) in [(Fill::Black, 16), (Fill::Repeat, 0)] {
+        let dir = domain_dir(&libmxl, &format!("frame-{len}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (mut feeder, taker) = params(&schedule, first, first, start);
+        let change = |from, state, flow| Change {
+            from,
+            input: 0,
+            state,
+            flow: Some(flow),
+            route: None,
+        };
+        let judged = Flow::Judged {
+            digest: 1,
+            rate: None,
+            frame: Some((1280, 720)),
+            fill: vec![0; len],
+        };
+        let down = InputState::Filled(fill);
+        for (k, state, flow) in [
+            (1, InputState::Absent, judged.clone()),
+            (2, down, judged),
+            (3, down, Flow::Unjudged),
+        ] {
+            assert!(feeder.change(change(first + k, state, flow)).is_ok());
+        }
+        feeder.cover(u64::MAX);
+        let (inputs, outputs) = (vec![input(fill)], vec![output(Fill::None)]);
+        let (mut lane, _reports, _end) =
+            Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None).unwrap();
+        let stop = AtomicBool::new(false);
+        let until = schedule.times(first + 4).unwrap().due;
+        let clock = Virtual::new(start, |now| stop.store(now >= until, Ordering::Release));
+        let mut frames = Vec::new();
+        hard::run(
+            &mut lane,
+            |_, t, _| {
+                let (ins, mut outs) = t.split();
+                let size = |f: Frame| (f.width, f.height);
+                let read = match ins.get(IN) {
+                    Read::Ready(grain) => Some(grain.len()),
+                    _ => None,
+                };
+                frames.push((ins.frame(IN).map(size), read, outs.frame(OUT).map(size)));
+                outs.get_mut(OUT).fill(1);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        let out = Some((64, 4));
+        let taken = (Some((1280, 720)), Some(len), out);
+        assert_eq!(frames.get(1..3), Some(&[taken; 2][..]), "{fill:?}");
+        for k in [0, 3] {
+            assert_eq!((frames[k].0, frames[k].2), (None, out), "{fill:?} {k}");
+        }
+    }
 }
 
 // The silence of the first committed flow has the samples of its rate at

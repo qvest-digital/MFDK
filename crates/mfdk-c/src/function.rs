@@ -220,12 +220,13 @@ impl Function for CFn {
     }
 }
 
-/// A fault of the C code: unwinds to the core's catch of reduce and
-/// derive, which records it as a fault and applies nothing.
+/// The width and height C is told of `frame`: 0 without one.
 fn size(frame: Option<Frame>) -> (u32, u32) {
     frame.map_or((0, 0), |f| (f.width, f.height))
 }
 
+/// A fault of the C code: unwinds to the core's catch of reduce and
+/// derive, which records it as a fault and applies nothing.
 fn fault(what: &'static str) -> ! {
     resume_unwind(Box::new(what))
 }

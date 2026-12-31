@@ -242,6 +242,17 @@ before the grain is borrowed and hand it to the compute crate as numbers:
         draw(outs.get_mut(OUT), width, height);
 ```
 
+An input's fill can be empty or of another size, so check the grain's length
+before indexing by the frame of an input. In `tests/no_alloc.rs`, implement
+`frame` in `Outputs`, and in `Inputs` for a video input: without it both
+return `None`, and the test sees `Outcome::Invalid`:
+
+```rust
+    fn frame(&self, _: &str) -> Option<Frame> {
+        Some(Frame { width: 1920, height: 1080 })
+    }
+```
+
 A function that works at one frame size, or allocates for it, declares that
 size instead: width and height as `breaking` parameters, the output's
 geometry over them, and an `accept` that refuses a flow of another frame.

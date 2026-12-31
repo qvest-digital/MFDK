@@ -527,9 +527,11 @@ typedef struct mfdk_tick_info {
 } mfdk_tick_info;
 
 /* An input's bytes, valid until process returns. From minor 13 a video
- * input's width and height, in pixels, of the flow it takes, else 0. A
- * grain of an interlaced flow holds one field, half the lines. A repeated
- * grain can still be of the flow before: check len of MFDK_FILLED. */
+ * input's width and height, in pixels, of the flow committed for the input,
+ * also a refused one, else 0. A grain of an interlaced flow holds one field,
+ * half the lines. A fill can be empty, data NULL and len 0, or of another
+ * size, and is returned as MFDK_OK for an input that is down or refused:
+ * check len, whatever the status, before indexing by width and height. */
 typedef struct mfdk_view {
     uint32_t struct_size;
     const uint8_t* data;

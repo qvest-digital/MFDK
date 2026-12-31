@@ -533,10 +533,11 @@ impl<'t> Ins<'t> {
         self.0.source(port.name(self.1)?)
     }
 
-    /// The frame of the flow a video input takes; `None` before the input
-    /// takes one and for a member the instance does not have. A repeated
-    /// grain can still be of the flow before, so check the length of
-    /// [`Read::Filled`] against it.
+    /// The frame of the flow committed for a video input, also a refused
+    /// one; `None` before one is committed and for a member the instance
+    /// does not have. A fill can be empty or of another size, and is
+    /// [`Read::Ready`] for an input that is down or refused: check the
+    /// grain's length, however it is read, before indexing by the frame.
     pub fn frame(&self, port: impl InputRef<Video>) -> Option<Frame> {
         self.0.frame(port.name(self.1)?)
     }

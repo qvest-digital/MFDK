@@ -329,6 +329,19 @@ mod tests {
         assert_eq!(shape.reason(), "shape_change_breaking");
     }
 
+    // The frame a tick reports is that of a refused flow too.
+    #[test]
+    fn a_refused_flow_keeps_its_frame() {
+        let d = def(96);
+        let spec = spec(Fill::None, Some((48, 2)));
+        let judged = judge(&spec, tick(), digest(&d), Some(&d), None, &[], takes);
+        assert!(judged.refused.is_some());
+        let Flow::Judged { frame, .. } = judged.flow else {
+            panic!("not judged");
+        };
+        assert_eq!(frame, Some((96, 2)));
+    }
+
     // Two copies of one flow differ in the label and the lateness tags of
     // the output that wrote each. Replicas that each judge their own copy
     // judge one media: one digest, one black and one verdict, also from an
