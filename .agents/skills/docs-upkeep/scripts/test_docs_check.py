@@ -109,6 +109,13 @@ class Ascii(unittest.TestCase):
             ["a.rs:2: not ASCII"],
         )
 
+    def test_only_the_generated_changelog_may_hold_non_ascii(self):
+        line = "### \u26a0 BREAKING CHANGES\n"
+        self.assertEqual(
+            messages({"CHANGELOG.md": line, "docs/README.md": line}),
+            ["docs/README.md:1: not ASCII"],
+        )
+
     def test_a_symlink_is_skipped(self):
         root, listed = repo({".agents/skills/x/notes.txt": "x\n"})
         (root / ".claude").mkdir()

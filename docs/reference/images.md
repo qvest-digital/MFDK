@@ -196,8 +196,8 @@ runtime` exports for that arch. It holds that arch's sysroot only, so
 it builds and blesses for that arch, and a build for the other arch
 fails at its linker, `<triple>-clang`, which says why; `mfdk bless
 --arch all` there refuses before it compiles.
-[Start a function](../guides/install.md#5-start-a-function) builds it
-and scaffolds a function in it, and
+[Start a function](../guides/install.md#5-start-a-function) builds it at
+a commit without a release and scaffolds a function in it, and
 [Your first function](../guides/first-function.md#5-build-its-image)
 builds that function's image on it with `docker build`, Docker's own
 builder: the `docker` driver, which the `builder` CI job names as

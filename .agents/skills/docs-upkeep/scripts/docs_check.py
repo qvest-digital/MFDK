@@ -7,7 +7,8 @@ right, clear or short. It fails when
   from examples/README.md;
 - a relative link in a Markdown file names no file or directory of the
   tree, or its #fragment no heading of the Markdown file it names;
-- a text file is not ASCII; a file holding a NUL byte is binary;
+- a text file is not ASCII; a file holding a NUL byte is binary, and
+  release-please writes CHANGELOG.md with a warning sign;
 - a skill under .agents/skills/ has no frontmatter, its name is not its
   directory's, 1 to 64 lowercase letters, digits and single hyphens, or
   takes the reserved prefix mfdk-, or its description
@@ -140,7 +141,7 @@ def problems(root: Path, files: list[PurePosixPath]) -> list[tuple[PurePosixPath
         if b"\0" in data:
             continue
         for number, line in enumerate(data.split(b"\n"), 1):
-            if any(b > 0x7F for b in line):
+            if any(b > 0x7F for b in line) and str(f) != "CHANGELOG.md":
                 out.append((f, number, "not ASCII"))
                 break
         if f.suffix == ".md":

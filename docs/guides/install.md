@@ -163,12 +163,14 @@ from the release checked out in step 1. The guides call them
 `mfdk-builder:host` and `mfdk-runtime:host`:
 
 ```sh
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-for image in mfdk-builder mfdk-runtime; do
-  docker pull "ghcr.io/qvest-digital/$image:$version" &&
-    docker tag "ghcr.io/qvest-digital/$image:$version" "$image:host"
-done
+tag=$(git describe --tags --exact-match) &&
+  for image in mfdk-builder mfdk-runtime; do
+    docker pull "ghcr.io/qvest-digital/$image:${tag#v}" &&
+      docker tag "ghcr.io/qvest-digital/$image:${tag#v}" "$image:host"
+  done
 ```
+
+`fatal: no tag exactly matches` means that the checkout is not at a release.
 
 At any other commit build both instead, for this machine's arch, from
 the domain runtime of step 3. The builder is built only from a checkout

@@ -75,8 +75,8 @@ and adds it to the runtime image of that version; the build arguments
 `BUILDER` and `RUNTIME` name other images.
 
 A [release](../reference/images.md#release) publishes both images.
-[Start a function](install.md#5-start-a-function) builds both from a
-clone, the builder for the machine's arch alone, and
+[Start a function](install.md#5-start-a-function) takes both from a
+release, or builds them at another commit, and
 [Your first function](first-function.md#5-build-its-image) a scaffold's
 image on them. The
 `builder` job of [CI](../../.github/workflows/ci.yml) builds the builder

@@ -84,8 +84,9 @@ witness=ghcr.io/qvest-digital/mfdk-witness:$version
 docker image inspect "$witness" --format '{{.Id}}'
 ```
 
-If Docker prints an image ID, the tag holds an earlier build, perhaps of
-another commit: the version stays the same between releases. The build
+If Docker prints an image ID, the tag holds the published image or an
+earlier build, perhaps of another commit: the version stays the same
+between releases. The build
 below moves the tag to this checkout, so stop if somebody else on this
 machine uses it. `docker tag "$witness" mfdk-witness:before` keeps the
 earlier image. Go on in the same shell.
