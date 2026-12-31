@@ -651,8 +651,15 @@ wants every voter in contact.
 
 ### What ends a halt
 
-An IS-05 activation counts as a command. Update means one to a version that
-mends the function, where it [keeps the
+A halted engine of a set is unready, so the release's Service and its route
+reach no engine while all are halted. The engines still take commands: send
+yours to any engine's pod, through `kubectl port-forward pod/POD 8080`. A
+halted singleton is ready and takes commands through the Service. It writes
+each output's fill, for `repeat` the last picture: the output's `member` in
+`/status` is `withheld`, and `MfdkOutputWithholding` fires after 1 min. An
+IS-05 activation counts as a command; it goes to port 8081 of the pod, which
+the Service does not have. Update means one to a version that mends the
+function, where it [keeps the
 output](limits.md#which-updates-keep-the-output).
 
 | halted | what ends it |
@@ -669,3 +676,19 @@ too. Where the rows above do not get the engines ready, update with
 `mfdk.rollGate.skipOnce` set to the chart version it installs. The pods still
 [leave one at a time](departures.md#the-gate), but a replacement that takes
 longer to join than the gate waits can cost the set its commands.
+
+At 2 + W the update of a halted engine can interrupt the output. Where the
+feature gate `MaxUnavailableStatefulSet` is off, as by default on Kubernetes
+1.36, slot 1 is replaced first. With slot 0 halted that is the engine that
+commits. Where a later command can end the halt, send it first, and update
+once both engines are ready. Where `reduce` failed on a command that stands,
+no order is known that avoids the interruption: the output stopped for 3.6 s
+in a run, and a function that keeps state started from its initial signal
+state. The commands were kept. If the output stays off, the new engine waits
+for the memory of the halted one: go on as
+[above](#an-engine-that-faults-alone), where the halted engine is the only
+one left.
+
+On Kubernetes 1.35 and 1.36 with that feature gate on, a set of any size
+replaces no engine while one is halted. Delete the halted engine's pod after
+the update; it comes back at the new version, and the roll goes on.

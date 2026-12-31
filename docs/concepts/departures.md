@@ -144,18 +144,23 @@ majority stays. It does not cover a pod deleted directly, a node
 shutdown or an eviction by the kubelet, and the disruption controller
 learns of a delete a moment after it.
 
-Phase 1 of a Parallel StatefulSet roll deletes every old-revision pod
-that is not available; the gate keeps those deletes from taking two
-voters at once. The chart's roll gate holds an upgrade until the engines
-not yet available, ready for less than their `minReadySeconds`, leave a
-majority of the voters up when they go at once, with the witness when it
-rolls too. The gate sees an engine ready only from its own first poll,
-so every upgrade that rolls engines waits at least `minReadySeconds` and
-one poll, and one begun right after an install or a whole-set restart
-waits for the set to settle. When every voter rolls, the leader has no
-successor: it leads on, passes the others' rolls first and keeps the log
-going for their replacements, and the first replacement to join takes
-the leadership over.
+Which old-revision pods a Parallel StatefulSet roll deletes first
+depends on Kubernetes. From 1.37, with the feature gate
+`MaxUnavailableStatefulSet` on, its phase 1 deletes every one that is
+not available. With the feature gate off the roll goes from the highest
+slot down, one pod at a time. On 1.35 and 1.36 with it on, the roll
+deletes none while a pod of the set is unavailable. The departures' gate
+keeps the deletes of phase 1 from taking two voters at once. The chart's
+roll gate holds an upgrade until the engines not yet available, ready
+for less than their `minReadySeconds`, leave a majority of the voters up
+when they go at once, with the witness when it rolls too. The gate sees
+an engine ready only from its own first poll, so every upgrade that
+rolls engines waits at least `minReadySeconds` and one poll, and one
+begun right after an install or a whole-set restart waits for the set to
+settle. When every voter rolls, the leader has no successor: it leads
+on, passes the others' rolls first and keeps the log going for their
+replacements, and the first replacement to join takes the leadership
+over.
 
 | bound | value | applies to |
 |---|---|---|

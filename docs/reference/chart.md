@@ -115,7 +115,7 @@ descriptor's parameters.
 | `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
 | `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | IS-04 requires the seed. `nmos.registry` is a string of comma-separated URLs, each comma written `\,` with `--set`; empty enables [DNS-SD](../concepts/nmos.md#finding-a-registry) |
-| `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no [roll gate](#roll-gate) Job, so none of its checks protects the output and the commands |
+| `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no [roll gate](#roll-gate) Job, so none of its checks protects the output and the commands; clear it after that upgrade, as a later one at the same chart version skips the gate too |
 | `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
 | `oidc.issuer`, `clientId`, `clientSecret` | `""` | the issuer and this function's client; the secret for browser sign-in |
@@ -397,10 +397,12 @@ built for one platform pins `kubernetes.io/arch` on the engines.
 The chart sets no lowest version. CI runs it on Kubernetes 1.37, the
 [deployment guide](../guides/deploy.md) on 1.36.
 
-- A set does not depend on the feature gate `MaxUnavailableStatefulSet`, off by
-  default before 1.35 and from 1.35.4 to 1.36. With it off the API server drops
-  `maxUnavailable: 1`, and the controller still replaces one pod at a time and
-  waits until each is available.
+- A set whose engines are all available does not depend on the feature gate
+  `MaxUnavailableStatefulSet`, off by default before 1.35 and from 1.35.4 to
+  1.36. With it off the API server drops `maxUnavailable: 1`, and the
+  controller still replaces one pod at a time and waits until each is
+  available. With an engine halted it decides
+  [which one goes first](../concepts/faults.md#what-ends-a-halt).
 - `supplementalGroupsPolicy: Strict` takes a container runtime that supports it,
   such as containerd 2.0 or CRI-O 1.31. From 1.33 the kubelet rejects the pod on
   a node without one.
@@ -472,25 +474,25 @@ configuration names where that is more. An engine is up when it answers
 as a voter of its own configuration, the witness when it also is ready
 and not measuring. A witness that restarted measures for 10 000 of its
 reports, 10 s, and an upgrade that rolls engines waits for it. A voter
-that is not up, such as one that gives no
-answer or a learner still joining, counts as down, and taking it costs
-nothing while a majority stays up. With no engine up, one that gives no
-answer may be starting again in its pod, on a store that holds the set's
-state, which the roll would delete. The Job therefore passes only once
-it got no answer from it at every poll for 60 s. An engine that still
-starts, or holds its start for its inputs, has no `/replicas` page yet
-and counts as one that gives no answer. A set whose engines
-keep crashing and starting again sooner than that upgrades with
-`mfdk.rollGate.skipOnce`, which can lose the state. An engine is
-available once it has answered ready at every poll for `--min-ready`,
-the engines' `minReadySeconds` of 10, and one poll more: a Parallel roll
-deletes every engine that is not available at once, and the witness, one
-replica with no `minReadySeconds`, rolls at once too. The Job sees an
-engine ready only from its own first poll, so every upgrade that rolls
-engines waits at least `minReadySeconds` and one poll, 12 s, a settled
-set included; one begun right after an install or a whole-set restart
-waits until the engines are available. Its arguments are `--name=value`
-tokens only, and a binary skips a name it does not know.
+that is not up, such as one that gives no answer or a learner still
+joining, counts as down, and taking it costs nothing while a majority
+stays up. With no engine up, one that gives no answer may be starting
+again in its pod, on a store that holds the set's state, which the roll
+would delete. The Job therefore passes only once it got no answer from
+it at every poll for 60 s. An engine that still starts, or holds its
+start for its inputs, has no `/replicas` page yet and counts as one that
+gives no answer. A set whose engines keep crashing and starting again
+sooner than that upgrades with `mfdk.rollGate.skipOnce`, which can lose
+the state. An engine is available once it has answered ready at every
+poll for `--min-ready`, the engines' `minReadySeconds` of 10, and one
+poll more: a Parallel roll on Kubernetes 1.37 deletes every engine that
+is not available at once, and the witness, one replica with no
+`minReadySeconds`, rolls at once too. The Job sees an engine ready only
+from its own first poll, so every upgrade that rolls engines waits at
+least `minReadySeconds` and one poll, 12 s, a settled set included; one
+begun right after an install or a whole-set restart waits until the
+engines are available. Its arguments are `--name=value` tokens only, and
+a binary skips a name it does not know.
 
 ### After a refused or stuck upgrade
 

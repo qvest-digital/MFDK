@@ -370,7 +370,7 @@ rewriting it.
 | when | what |
 |---|---|
 | start | stale flows are collected: every flow no process writes that the pod's uid may open |
-| create | the flow is created; one that exists after collection has a live writer in another process, and is taken over, or with another definition is an error naming the differing fields, exit 78 |
+| create | the flow is created; one that exists after collection has a live writer in another process, and is taken over, or with another definition is an error naming the differing fields, exit 78; a lane that follows its inputs builds again instead, and audio against video or data exits 1 ([exit codes](runtime.md#exit-codes)) |
 | a second writer for one flow id in the process, through any `Domain` on the directory | refused, exit 70 |
 | another process commits to an output's flow after the process's first commit on it | the lane stops, exit 73 `foreign_writer` ([Scheduler](scheduler.md)) |
 | exit | releasing the last writer of a flow deletes it |

@@ -104,7 +104,7 @@ The engine's; the witness has [its own](witness.md#the-binary).
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store, a singleton's [journal](reducer.md#a-singletons-journal) is damaged or could not be written |
+| 1 | unexpected: the pull loop propagated `Stop::Fault` from `PullTick::run`, libmxl did not load, a libmxl call failed while the lane was built, the timeline ended, a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store, a singleton's [journal](reducer.md#a-singletons-journal) is damaged or could not be written |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)); also `rejoin` where a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), its store kept and the message naming the tick |
@@ -125,7 +125,11 @@ another definition, a member flow included, a flow whose files do not
 hold what a write reaches, a fill it cannot render, or a frame cap on an
 input that is not video. It logs `output.build_failed` and builds again,
 as [the lane](#the-lane) shows. Any other build failure exits with its
-code.
+code. An audio flow under the id of a video or data output, or a video
+or data flow under that of an audio output, is one: exit 1 with
+`mxlCreateFlowWriter failed`, again at each restart until that flow's
+writer is stopped. The previous container's log then says `it is of a
+different format`.
 
 At the set's first start, slot 0's on an empty store that created the
 bootstrap marker, an input whose flow holds less readable
@@ -232,8 +236,9 @@ Check `startHold` in `/status` even if the engine is [ready](#readiness).
 | Condition | What happens |
 |---|---|
 | `inputs_pending` | The lane waits for inputs. Check the listed flows. |
-| `voters_pending` | The set's log gives no timing yet. `heard` lists the voters this engine hears, `needed` a majority. An engine back on an empty store is left out while another slot holds the set's log: it is no voter until a majority of the voters takes it in. With too few, bring back the voters not listed: check their pods, the peer Service's DNS names and the peer ports. |
-| `lane_building` | Start stays held through the first writes. Check `/delivering`. |
+| `voters_pending` | The set's log gives no timing yet. `heard` lists the voters this engine hears, `needed` a majority. An engine back on an empty store is left out while another slot holds the set's log: it is no voter until a majority of the voters takes it in. With too few, bring back the voters not listed: check their pods, the peer Service's DNS names and the peer ports. At a first start the others show it while slot 0 waits for its inputs: read slot 0's `startHold`. |
+| `lane_building` | Start stays held through the first writes. Check `/delivering`. On one engine alone look at its `mfdk_input_state`: with `waiting` its node lacks the flow. |
+| `ring_short` | An output's history is too short to write ahead. `startHold` does not show it, and says `lane_building` where the lane follows its inputs: see `replica.start_held` in the log and [`MfdkStartHeld`](../reference/observability.md#dashboards-and-alerts). |
 | `opening` | The engine retries a [failed build](#build-errors) while its peers run. |
 | [Permanent core refusal](joins.md#in-the-runtime) | The joiner stays up with its state unbuilt. Retries stop. [What to do](joins.md#a-class-3-join) |
 | Build failure with no followed input | The process [exits](#exit-codes) with the error's code. |
@@ -510,14 +515,15 @@ building entry recorded
 
 ### Build errors
 
-Every error in building a lane that follows its inputs is a failed
-build, a member flow that exists with another definition included,
-held by a live writer or not. An engine whose
-build failed after the lane started on the others is a joiner held
-`opening`: `startHold` names `opening` and the error, the engine stays
-unready, no `mfdk_replica_start_held` series counts it, and once its
-build succeeds it joins as any joiner does. A lane that follows no
-input ends the process with the error's own code.
+In building a lane that follows its inputs, the refusals listed under
+[exit codes](#exit-codes) are failed builds, a member flow that exists
+with another definition included, held by a live writer or not. Any
+other error ends the process with its own code. An engine whose build
+failed after the lane started on the others is a joiner held `opening`:
+`startHold` names `opening` and the error, the engine stays unready, no
+`mfdk_replica_start_held` series counts it, and once its build succeeds
+it joins as any joiner does. A lane that follows no input ends the
+process with the error's own code.
 
 A decision that moves the record after a replica handed its lane over
 moves the lane's first tick with it while the lane has not started, the
