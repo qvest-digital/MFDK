@@ -1,0 +1,14 @@
+name: probe
+on: pull_request
+permissions:
+  contents: read
+  packages: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: images/unpublished.sh ghcr.io/qvest-digital 0.1.0-rc.1 mfdk-runtime mfdk-witness mfdk-builder charts/mfdk-chart
