@@ -7,7 +7,7 @@ embedded in the `mfdk` binary:
 | skill | scope | job |
 |---|---|---|
 | `mfdk-new` | user | create a function with `mfdk new`, list its provisional decisions |
-| `mfdk-port` | user | move an existing function, in any language, to the MFDK and compare the two |
+| `mfdk-port` | user | audit an existing function, in any language, move it to the MFDK and compare the two, by the guide [Port a function](../guides/port.md) |
 | `mfdk-develop` | project | change a function, bless its golden rows |
 | `mfdk-check` | project | run `mfdk check`, read the report, fix what fails |
 | `mfdk-upgrade` | user and project | move a function to another MFDK release or commit |

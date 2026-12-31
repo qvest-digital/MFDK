@@ -182,9 +182,14 @@ fn a_user_sync_writes_its_skills_and_leaves_the_users_own_alone() {
     fs::write(home.join(".agents/skills/mine/SKILL.md"), "mine\n").unwrap();
     let out = sync(&root, &home, &["--user"]);
     exit(&out, 0);
-    for skill in ["mfdk-new", "mfdk-port", "mfdk-upgrade"] {
-        let path = home.join(format!(".agents/skills/{skill}/SKILL.md"));
-        assert!(path.is_file(), "{skill}");
+    for file in [
+        "mfdk-new/SKILL.md",
+        "mfdk-port/SKILL.md",
+        "mfdk-port/references/audit.md",
+        "mfdk-upgrade/SKILL.md",
+    ] {
+        let path = home.join(".agents/skills").join(file);
+        assert!(path.is_file(), "{file}");
         assert!(
             stdout(&out).contains(&format!("wrote {}\n", path.display())),
             "{}",

@@ -41,7 +41,7 @@ pub(crate) const PROJECT: [(&str, &str); 3] = [
 
 /// The user skills: those that start with no function checkout, or with
 /// one whose own skills are older.
-const USER: [(&str, &str); 3] = [
+const USER: [(&str, &str); 4] = [
     (
         "mfdk-new/SKILL.md",
         include_str!("../../../skills/mfdk-new/SKILL.md"),
@@ -49,6 +49,10 @@ const USER: [(&str, &str); 3] = [
     (
         "mfdk-port/SKILL.md",
         include_str!("../../../skills/mfdk-port/SKILL.md"),
+    ),
+    (
+        "mfdk-port/references/audit.md",
+        include_str!("../../../skills/mfdk-port/references/audit.md"),
     ),
     (
         "mfdk-upgrade/SKILL.md",
