@@ -418,9 +418,14 @@ pub fn pending(
     refusal: impl Fn(u16, u64, &str) -> Option<String>,
     told: &mut Vec<(u16, u64)>,
 ) -> Vec<serde_json::Value> {
-    let entered = |input| {
-        let last = observed.flow.get(input).and_then(|f| f.last());
-        last.is_some_and(|(_, f)| f.definition.is_some())
+    // A set's leader enters a refused flow without its definition, a
+    // singleton with it.
+    let entered = |&input: &u16| {
+        let last = observed.flow.get(&input).and_then(|f| f.last());
+        last.is_some_and(|(_, f)| {
+            let def = f.definition.as_deref();
+            def.is_some_and(|def| refusal(input, f.digest, def).is_none())
+        })
     };
     let why = |&input: &u16| {
         let name = &inputs[usize::from(input)].name;
@@ -448,7 +453,7 @@ pub fn pending(
         }
         json!({"name": name, "cause": "refused", "reason": reason})
     };
-    followed.iter().filter(|i| !entered(i)).map(why).collect()
+    followed.iter().filter(|&i| !entered(i)).map(why).collect()
 }
 
 #[cfg(test)]
@@ -495,7 +500,6 @@ mod tests {
         };
         let mut observed = Observed::default();
         observed.flow.insert(0, entered(Some("a")));
-        observed.flow.insert(1, entered(None));
         let seen = |def: Option<&str>| Seen {
             def: def.map(Into::into),
             ..Seen::default()
@@ -512,7 +516,10 @@ mod tests {
         ];
         let refusal = |_, _, d: &str| (d == "wide").then(|| "width".to_owned());
         let mut told = Vec::new();
-        for _ in 0..2 {
+        // A set's leader enters the refused flow without its definition, a
+        // singleton with it.
+        for wide in [None, Some("wide")] {
+            observed.flow.insert(1, entered(wide));
             let held = pending(
                 &observed,
                 (&inputs, &[0, 1, 2, 3, 4]),
