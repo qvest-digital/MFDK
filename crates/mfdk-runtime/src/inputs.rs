@@ -128,7 +128,7 @@ impl Fills {
     }
 
     /// The grain held for input `input`'s flow of `digest`, once.
-    fn take(&self, input: u16, digest: u64) -> Option<Vec<u8>> {
+    pub(crate) fn take(&self, input: u16, digest: u64) -> Option<Vec<u8>> {
         let mut held = self.held();
         held.get(&input).filter(|(d, _)| *d == digest)?;
         held.remove(&input).map(|(_, grain)| grain)
@@ -256,8 +256,15 @@ impl InputChanges {
         self.announcements.pop_front();
     }
 
-    /// Takes the black grains `fills` holds instead of rendering them.
-    pub fn prepared(&mut self, fills: Arc<Fills>) {
+    /// Takes the black grains `fills` holds instead of rendering them, and
+    /// has it hold those of the flows `observed` has in force.
+    pub fn prepared(&mut self, fills: Arc<Fills>, observed: &Observed) {
+        for (input, spec) in (0..).zip(&self.specs) {
+            let flow = observed.flow.get(&input).and_then(|f| f.last());
+            if let Some(def) = flow.and_then(|(_, f)| f.definition.as_deref()) {
+                fills.prepare(input, spec, def);
+            }
+        }
         self.fills = fills;
     }
 
@@ -648,23 +655,28 @@ mod tests {
         changes
     }
 
-    // The black grain rendered before the flow is judged is the very buffer
-    // the lane gets: the reducer neither renders nor copies one. Without one
+    // The black grain of the flow in force, rendered as the lane is built, is
+    // the very buffer the lane gets: the reducer neither renders nor copies one. Without one
     // held, or for another flow, it renders the grain itself.
     #[test]
     fn a_prepared_black_grain_is_handed_over_as_it_is() {
         use mfdk_replica::observe::Flow as Entered;
         let fills = Arc::new(Fills::default());
         let mut inputs = InputChanges::new(vec![spec("in")], tick());
-        inputs.prepared(fills.clone());
-        fills.prepare(0, &spec("in"), &def(48));
-        let held = fills.held()[&0].1.as_ptr();
         let mut observed = Observed::default();
-        for (k, width) in [(1, 48), (2, 96)] {
+        let enter = |observed: &mut Observed, k, width| {
             let definition = Some(def(width));
             let digest = digest(&def(width));
             let entry = (k * 20 * MS, Entered { digest, definition });
             observed.flow.entry(0).or_default().push(entry);
+        };
+        enter(&mut observed, 1, 48);
+        inputs.prepared(fills.clone(), &observed);
+        let held = fills.held()[&0].1.as_ptr();
+        for (k, width) in [(1, 48), (2, 96)] {
+            if k == 2 {
+                enter(&mut observed, k, width);
+            }
             let at = (k, k * 20 * MS);
             inputs.at(&observed, at, &[None], takes, Default::default());
             let Some(Flow::Judged { fill, .. }) = inputs.pop().unwrap().flow else {

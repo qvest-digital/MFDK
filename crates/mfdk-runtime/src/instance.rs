@@ -4,8 +4,7 @@
 
 use std::env;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mfdk_describe::describe::{Component, Ui};
@@ -383,13 +382,7 @@ impl<F: Component> Instance<'_, '_, F> {
                 r.exchange.with(|c, now| c.record_arrival(input, late, now));
             }
         };
-        let (inputs, fills) = (&self.inputs, &self.fills);
         let report = |now: &[arrivals::Seen]| {
-            for ((input, spec), seen) in (0..).zip(inputs).zip(now) {
-                if let Some(def) = &seen.def {
-                    fills.prepare(input, spec, def);
-                }
-            }
             if let Some(r) = replica {
                 let records = arrivals::records(now);
                 let readable = (0..64)
@@ -403,21 +396,15 @@ impl<F: Component> Instance<'_, '_, F> {
             }
             *seen.lock().unwrap_or_else(|e| e.into_inner()) = now.to_vec();
         };
-        // Reported from a thread of its own: a grain rendered between two
-        // polls would add its time to an audio input's lateness.
-        let observed = thread::scope(|s| {
-            let (send, reports) = mpsc::channel::<Vec<arrivals::Seen>>();
-            s.spawn(move || reports.iter().for_each(|now| report(&now)));
-            arrivals::observe(
-                self.libmxl,
-                &self.booking.domain,
-                (&self.inputs, routes),
-                (self.clock.rate, self.clock.block),
-                stop,
-                arrival,
-                |now| drop(send.send(now.to_vec())),
-            )
-        });
+        let observed = arrivals::observe(
+            self.libmxl,
+            &self.booking.domain,
+            (&self.inputs, routes),
+            (self.clock.rate, self.clock.block),
+            stop,
+            arrival,
+            (&self.fills, report),
+        );
         if let Err(e) = observed {
             arrivals::failed(&e);
         }

@@ -370,14 +370,8 @@ where
             )?;
             reducer.inputs = inputs::InputChanges::new(watched.clone(), (rate, block));
             reducer.inputs.follow(essences);
-            let observed = commands.observed();
-            for (input, spec) in (0..).zip(watched.iter()) {
-                let flow = observed.flow.get(&input).and_then(|f| f.last());
-                if let Some(def) = flow.and_then(|(_, f)| f.definition.as_deref()) {
-                    instance.fills.prepare(input, spec, def);
-                }
-            }
-            reducer.inputs.prepared(instance.fills.clone());
+            let fills = instance.fills.clone();
+            reducer.inputs.prepared(fills, commands.observed());
             reducer
         };
         let now = instance.math.now();

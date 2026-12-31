@@ -4,7 +4,7 @@
 use super::*;
 use crate::common::function::{Config, Counter};
 use crate::common::{TIMING, descriptor};
-use crate::inputs::InputChanges;
+use crate::inputs::{Fills, InputChanges};
 use crate::reducer::{self, Reducer};
 use crate::test_support::{Dir, libmxl};
 use crate::verifier::tests::video;
@@ -107,8 +107,16 @@ fn a_flow_that_appears_changes_its_format_and_goes_is_read_so() {
         s.spawn(|| {
             let watched = (&specs[..], |_| vec![None]);
             let see = |now: &[Seen]| *seen.lock().unwrap() = now.to_vec();
-            crate::arrivals::observe(&lib, &dir.0, watched, (rate, 1), &stop, |_, _, _| {}, see)
-                .unwrap();
+            crate::arrivals::observe(
+                &lib,
+                &dir.0,
+                watched,
+                (rate, 1),
+                &stop,
+                |_, _, _| {},
+                (&Fills::default(), see),
+            )
+            .unwrap();
         });
         s.spawn(|| {
             let (ticks, margin) = (schedule(), AtomicU64::new(timing.margin));
