@@ -485,6 +485,10 @@ The tag `urn:x-mfdk:function` holds the function's name. A flow with the same
 id and media that another function writes is refused by it, exit 78; a flow
 without the tag is compared by the other fields.
 
+Releases up to 0.1.0-rc.2 do not know the tag. One that starts while a newer
+release still writes the flow exits 78 with `exists with another definition:
+tags`; once that writer has stopped, it starts.
+
 ## Event envelope
 
 A replicated event output writes one data grain per tick, empty when the

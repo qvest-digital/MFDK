@@ -583,6 +583,14 @@ kubectl get pods -l app.kubernetes.io/instance=NAME,mfdk.qvest-digital.com/role=
 If it stops, go back as in
 [After a refused or stuck upgrade](../reference/chart.md#after-a-refused-or-stuck-upgrade).
 
+**Going back to 0.1.0-rc.2 or older needs the newer writer gone.** The old
+release refuses a flow that a newer one [still writes](../concepts/mxl-io.md#flow-texts)
+and exits 78. `helm rollback` stops each pod before it starts the old one in
+its place, and each engine of a set writes a flow of its own, so nothing has
+to be done there. Where two installations write one flow id, or a pod was
+deleted by force, stop the newer writer first; the old one then starts at its
+next restart.
+
 **A new installation interrupts the output and loses state.** Where the
 table asks for one, uninstall the release first, so that every old
 engine and the witness are gone before the new set starts. The chart
