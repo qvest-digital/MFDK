@@ -3,11 +3,15 @@
   "release-type": "simple",
   "include-component-in-tag": false,
   "include-v-in-tag": true,
-  "initial-version": "0.1.0",
+  "versioning": "prerelease",
+  "prerelease-type": "rc",
+  "prerelease": true,
+  "initial-version": "0.1.0-rc.1",
   "bump-minor-pre-major": true,
   "packages": {
     ".": {
       "extra-files": [
+        { "type": "generic", "path": "docs/guides/install.md" },
         {
           "type": "toml",
           "path": "Cargo.toml",
