@@ -8,7 +8,7 @@ The first release candidate of the MFDK, a Rust library with a C interface for w
 
 * A function declares its inputs, outputs, parameters and commands, and computes one tick at a time. The runtime reads and writes the video, audio and data flows and applies each command at a set tick.
 * The same function runs as one process or as a set of replicas that write the same output.
-* The runtime serves the HTTP API, sign-in, NMOS, metrics and a web page from the declaration.
+* The runtime serves the HTTP API, sign-in, NMOS and metrics from the declaration, and the files of a web UI that the function brings.
 * `mfdk new` scaffolds a function, `mfdk check` and `mfdk bless` verify it and its recorded results, and `mfdk skills sync` installs instructions for coding agents.
 * Signed runtime, witness and builder images for amd64 and arm64, a Helm library chart and a bill of materials.
 
