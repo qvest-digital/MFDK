@@ -145,7 +145,10 @@ docker run --rm -v "$PWD:/w" -w /w -u "$(id -u):$(id -g)" -e HOME=/tmp \
   --library /opt/mfdk/share/mfdk-chart
 ```
 
-The self-check prints nothing and exits 0. The chart in `target/chart`
+The self-check prints nothing and exits 0. To see the function read and write
+flows without a cluster, follow
+[Run a function on this machine](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/local.md).
+The chart in `target/chart`
 takes its values as
 [Rendering a chart](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/chart.md#rendering-a-chart)
 shows. To update a running instance, give each new image a tag of its own in

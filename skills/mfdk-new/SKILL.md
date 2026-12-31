@@ -33,6 +33,9 @@ other arch's rows too, which needs emulation on the host.
 
 - The name: at most 40 characters of `a-z`, `0-9` and `-`, starting with
   a letter, not ending in `-`. Ask the user for it; never invent one.
+  A function that exists already keeps its name unless the user wants a new
+  one: propose the name of its repository. Where the repository, the binary
+  or the image differ, show each and let the user choose.
   A name the runtime's own series or log events take, such as
   `mxl-gain`, `input` or `clock`, is refused.
 - `git config user.name` and `user.email` set: the scaffold is committed
@@ -58,21 +61,17 @@ CI and its `Dockerfile` take the builder image of that MFDK's version,
 
 ## The open decisions
 
-In `./<name>`, by the `docker run` of
-[`mfdk check`](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#in-the-builder-image):
+A default that `mfdk new` chose for the user carries `.provisional()` in
+`describe`. In `./<name>`:
 
 ```
-mfdk check --format json
+grep -n '\.provisional()' src/lib.rs
 ```
 
-With no remote yet, the check compares with the local `main` and says
-so in a `review` finding.
-
-The result of step `decisions` is `skip` with reason `provisional` while
-a default `mfdk new` chose is still marked: its `observed` names each by
-JSON pointer into `mfdk.descriptor.json`. List them to the user as the
-decisions to make. Change none without the user's answer; each is a
-`.provisional()` in `src/lib.rs`'s `describe`, removed once decided.
+List each to the user as a decision to make. Change none without the user's
+answer, or the answer in a port's settled audit; remove the mark once it is
+decided. No full check is needed for this: step `decisions` of `mfdk check`
+reports the marks that are left.
 
 From here on the repository's own skills apply: `mfdk-develop`,
 `mfdk-check` and `mfdk-upgrade` in `.agents/skills/`.
