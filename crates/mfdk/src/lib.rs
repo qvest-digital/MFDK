@@ -37,7 +37,7 @@ pub use mfdk_describe::signal::{self, Snapshot};
 pub use mfdk_describe::telemetry::{Telemetry, Topic};
 use mfdk_describe::tick::Entry;
 pub use mfdk_describe::tick::{
-    Counter, Gauge, Histogram, InputRef, InputState, Inputs, Ins, LogEvent, Metric, Outcome,
+    Counter, Frame, Gauge, Histogram, InputRef, InputState, Inputs, Ins, LogEvent, Metric, Outcome,
     OutputRef, Outputs, Outs, Read, Samples, SamplesMut, Source, Tick,
 };
 pub use mfdk_macros::{Commands, Parameters, Snapshot, State, Telemetry, function, include_ui};

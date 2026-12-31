@@ -23,6 +23,9 @@ the runtime withholds its result.
 | [probe](probe/) | a function that computes nothing: an input family reading other writers' flows, whose commit windows its input metrics show |
 | [tally](tally/) | map cue IDs to tally IDs by command and write one ordered event envelope per tick, including empty ticks; it serves a page of its own at `/` |
 
+[flow.py](flow.py) is no function: it reads or writes one video or data flow,
+to try a function [on this machine](../docs/guides/local.md).
+
 The timecode generator also tests the C application binary interface (ABI):
 [tcgen.c](../crates/mfdk-c/tests/c/tcgen.c), whose descriptor equals the
 Rust one. [C ABI](../docs/reference/c-abi.md) explains it.
@@ -54,7 +57,8 @@ A binary prints its descriptor, the declaration as canonical JSON:
 cargo run -q --locked -p mfdk-example-count -- --mfdk-describe
 ```
 
-Started without an argument, the binary runs as a function, which needs
+Started without an argument, the binary runs as a function
+([Run a function on this machine](../docs/guides/local.md)), which needs
 what its chart gives it: the environment and files
 [Start checks](../docs/concepts/runtime.md#start-checks) lists. Without
 them it exits 78 and names the first that is missing:

@@ -547,6 +547,10 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     io_item["required"] = json!(["direction", "port", "type", "id"]);
     io_item["properties"]["domain"] = json!({"type": "string"});
     io_item["properties"]["mediaType"] = json!({"type": "string"});
+    // The texts of an output flow; the start refuses them on an input.
+    io_item["properties"]["label"] = json!({"type": "string", "pattern": "[^ \\t\\r\\n]"});
+    io_item["properties"]["groupHint"] =
+        json!({"type": "string", "pattern": "^[^:]*[^: \\t\\r\\n][^:]*:[^:]*[^: \\t\\r\\n][^:]*$"});
     mfdk.insert("io".into(), json!([]));
     mfdk_schema.insert("io".into(), json!({"type": "array", "items": io_item}));
     // The Secret each declared secret is read from; the render refuses

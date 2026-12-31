@@ -36,6 +36,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -52,6 +53,8 @@ use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::Libmxl;
 use serde_json::Value;
 
+use crate::inputs::Fills;
+
 /// How long an input waits for the next listing of its flow, in ns: one
 /// whose flow is not open, or whose head stayed still since the last.
 const LIST_NS: u64 = 100_000_000;
@@ -66,7 +69,8 @@ const POLL: Duration = Duration::from_millis(1);
 /// `block`, on a libmxl instance of its own on the domain directory
 /// `path`, until `stop`, and hands `record` each arrival as
 /// `Arrivals::poll` does, and `seen` what it sees of the inputs
-/// ([`Seen`]) each time that changed. `routes` gives what each input reads
+/// ([`Seen`]) each time that changed, once `fills` holds the black grain of
+/// each flow in it. `routes` gives what each input reads
 /// at an instant, where an activation routed it.
 pub fn observe(
     libmxl: &Libmxl,
@@ -75,27 +79,42 @@ pub fn observe(
     (rate, block): (Rate, u64),
     stop: &AtomicBool,
     mut record: impl FnMut(u16, u64, i64),
-    mut seen: impl FnMut(&[Seen]),
+    (fills, mut seen): (&Fills, impl FnMut(&[Seen]) + Send),
 ) -> Result<(), Error> {
     let domain = Domain::open(libmxl, path)?;
     let math = Mxl::new(libmxl);
-    let mut arrivals = Arrivals::new(&domain, inputs, math, (rate, block));
-    let mut last = Vec::new();
-    let mut ask_at = 0;
-    while !stop.load(Ordering::Acquire) {
-        let now = math.now();
-        if now >= ask_at {
-            arrivals.route(routes(now));
-            ask_at = now.saturating_add(ROUTE_NS);
+    // Reported from a thread of its own: a grain rendered between two polls
+    // would add its time to an audio input's lateness.
+    thread::scope(|s| {
+        let (send, reports) = mpsc::channel::<Vec<Seen>>();
+        s.spawn(move || {
+            for now in reports {
+                for ((input, spec), seen) in (0..).zip(inputs).zip(&now) {
+                    if let Some(def) = &seen.def {
+                        fills.prepare(input, spec, def);
+                    }
+                }
+                seen(&now);
+            }
+        });
+        let mut arrivals = Arrivals::new(&domain, inputs, math, (rate, block));
+        let mut last = Vec::new();
+        let mut ask_at = 0;
+        while !stop.load(Ordering::Acquire) {
+            let now = math.now();
+            if now >= ask_at {
+                arrivals.route(routes(now));
+                ask_at = now.saturating_add(ROUTE_NS);
+            }
+            arrivals.poll(|| math.now(), &mut record);
+            let now = arrivals.seen(math.now());
+            if now != last {
+                let _ = send.send(now.clone());
+                last = now;
+            }
+            thread::sleep(POLL);
         }
-        arrivals.poll(|| math.now(), &mut record);
-        let now = arrivals.seen(math.now());
-        if now != last {
-            seen(&now);
-            last = now;
-        }
-        thread::sleep(POLL);
-    }
+    });
     Ok(())
 }
 
@@ -465,7 +484,7 @@ mod tests {
     use std::{fs, ptr};
 
     use mfdk_describe::describe::Fill;
-    use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
+    use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black};
     use mfdk_mxl::member_flow_id;
     use mxl_sys::{MXL_STATUS_OK, mxlFlowWriter, mxlGrainInfo, mxlInstance};
 
@@ -686,6 +705,46 @@ mod tests {
             (before as i64 - end..=after as i64 - end).contains(&late[0].1),
             "{late:?}"
         );
+    }
+
+    // The black grain of a flow is held by the time the flow is reported, so
+    // the reducer, which acts on the report, never renders it.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_flow_is_reported_once_its_black_grain_is_held() {
+        let libmxl = libmxl();
+        let dir = Dir::new("arrivals", "fills");
+        let rate = Rate::new(50, 1).unwrap();
+        let flow = def(0, rate, video());
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let _writer = domain.grain_writer(&flow).unwrap();
+        let input = InputSpec {
+            fill: Fill::Black,
+            ..spec(&flow, Format::Video)
+        };
+        let (fills, stop) = (Fills::default(), AtomicBool::new(false));
+        let mut held = None;
+        let seen = |now: &[Seen]| {
+            if let Some(def) = &now[0].def {
+                held.get_or_insert_with(|| (fills.take(0, digest(def)), black(def)));
+                stop.store(true, Ordering::Release);
+            }
+        };
+        let inputs = (std::slice::from_ref(&input), |_: u64| vec![None]);
+        let ends = (&fills, seen);
+        observe(
+            &libmxl,
+            &dir.0,
+            inputs,
+            (rate, 1),
+            &stop,
+            |_, _, _| {},
+            ends,
+        )
+        .unwrap();
+        let (held, want) = held.expect("the flow is reported");
+        assert!(want.is_some());
+        assert_eq!(held, want);
     }
 
     // An input is seen with the definition and the readable history of
@@ -1066,7 +1125,7 @@ mod tests {
                     (rate, 1),
                     &stop,
                     record,
-                    |_| {},
+                    (&Fills::default(), |_| {}),
                 )
             });
             // A grain is timed once the observer has the flow open.
@@ -1167,7 +1226,15 @@ mod tests {
         // Set, so that a domain that opens all the same ends the observer.
         let stop = AtomicBool::new(true);
         let none = (&[][..], |_: u64| Vec::new());
-        let observed = observe(&libmxl(), path, none, tick, &stop, |_, _, _| {}, |_| {});
+        let observed = observe(
+            &libmxl(),
+            path,
+            none,
+            tick,
+            &stop,
+            |_, _, _| {},
+            (&Fills::default(), |_| {}),
+        );
         failed(&observed.unwrap_err());
     }
 }

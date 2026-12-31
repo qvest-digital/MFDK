@@ -359,6 +359,26 @@ fn an_unknown_verb_is_a_usage_error() {
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: mfdk bless"));
 }
 
+// `--version` names the MFDK version and the commit built from, and `--help`
+// prints the usage on stdout, after a verb too; both exit 0.
+#[test]
+fn the_version_and_the_help_are_no_usage_errors() {
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let rev = option_env!("MFDK_SOURCE_REV").unwrap_or("source revision unknown");
+    let version = format!("mfdk {} ({rev})\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(run(&["--version"]), version);
+    for args in [&["--help"][..], &["new", "--help"]] {
+        assert!(run(args).starts_with("usage: mfdk bless"), "{args:?}");
+    }
+}
+
 // CI's gate rests on the dry run's exit code: 1 on any finding.
 #[test]
 fn a_dry_run_with_a_finding_exits_1_and_writes_nothing() {

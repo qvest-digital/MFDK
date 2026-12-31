@@ -82,6 +82,10 @@ cargo test --locked
 mfdk check
 ```
 
+Cargo can print two `error:` lines about the MFDK's own unfilled templates,
+`missing key for inline table element` and `invalid character` in a package
+name. They fail nothing; go by the exit code.
+
 Both `mfdk check` and `mfdk bless` load libmxl. Run them directly where
 `mfdk` is on `PATH`, is the pinned MFDK's and finds libmxl; else in the
 builder image the CI names, or at a pin between releases in a local one, by
@@ -145,7 +149,10 @@ docker run --rm -v "$PWD:/w" -w /w -u "$(id -u):$(id -g)" -e HOME=/tmp \
   --library /opt/mfdk/share/mfdk-chart
 ```
 
-The self-check prints nothing and exits 0. The chart in `target/chart`
+The self-check prints nothing and exits 0. To see the function read and write
+flows without a cluster, follow
+[Run a function on this machine](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/local.md).
+The chart in `target/chart`
 takes its values as
 [Rendering a chart](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/chart.md#rendering-a-chart)
 shows. To update a running instance, give each new image a tag of its own in

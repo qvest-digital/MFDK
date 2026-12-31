@@ -62,7 +62,7 @@ use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
 use mfdk_describe::family::Families;
 use mfdk_describe::tick::{
-    InputState, Inputs, Outcome, Outputs, Read, Records, Samples, SamplesMut, Source,
+    Frame, InputState, Inputs, Outcome, Outputs, Read, Records, Samples, SamplesMut, Source,
 };
 use mfdk_mxl::ask::Asker;
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
@@ -626,6 +626,8 @@ pub(crate) struct Input<'d, 'l> {
     flow: SetFlow,
     /// The sample rate of an audio input's committed flow.
     committed_rate: Option<Rate>,
+    /// The frame of a video input's committed flow.
+    frame: Option<Frame>,
     /// A request to the opener is unanswered.
     asked: bool,
     /// No request goes to the opener before this instant.
@@ -689,6 +691,7 @@ impl<'d, 'l> Input<'d, 'l> {
             own: None,
             flow: SetFlow::Open,
             committed_rate: None,
+            frame: None,
             asked: false,
             next_ask: 0,
             why: Reopened::Absent,
@@ -1000,9 +1003,16 @@ impl<'d, 'l> Input<'d, 'l> {
             None => Vec::new(),
             Some(Flow::Unjudged) => {
                 (self.flow, self.committed_rate) = (SetFlow::Unjudged, None);
+                self.frame = None;
                 Vec::new()
             }
-            Some(Flow::Judged { digest, rate, fill }) => {
+            Some(Flow::Judged {
+                digest,
+                rate,
+                frame,
+                fill,
+            }) => {
+                self.frame = frame.map(|(width, height)| Frame { width, height });
                 self.repoll |= rate != self.committed_rate;
                 (self.flow, self.committed_rate) = (SetFlow::Digest(digest), rate);
                 match self.spec.fill {
@@ -1350,6 +1360,8 @@ pub(crate) struct Output<'d, 'l> {
     pub(crate) foreign: AtomicU64,
     /// The member flow id.
     flow: String,
+    /// The frame of a video output's flow.
+    frame: Option<Frame>,
     /// An audio output's hold ring: tick k's block is `k % len`.
     blocks: Box<[UnsafeCell<Block>]>,
     cell: UnsafeCell<Writing<'d, 'l>>,
@@ -1674,6 +1686,10 @@ impl Inputs for TickInputs<'_, '_, '_> {
             offset: i.spec.offset,
         })
     }
+
+    fn frame(&self, port: &str) -> Option<Frame> {
+        self.find(port)?.frame
+    }
 }
 
 /// An output's slots for the ticks the runtime already withholds, which
@@ -1734,6 +1750,10 @@ fn lend<'s>(
 }
 
 impl Outputs for TickOutputs<'_, '_, '_> {
+    fn frame(&self, port: &str) -> Option<Frame> {
+        self.outputs[self.find(port)?].frame
+    }
+
     fn grain(&mut self, port: &str) -> &mut [u8] {
         match self.slot(port) {
             Some((bytes, _)) => bytes,
@@ -1931,6 +1951,10 @@ impl Inputs for ReplayInputs<'_, '_> {
             flow: &input.spec.flow,
             offset: input.spec.offset,
         })
+    }
+
+    fn frame(&self, port: &str) -> Option<Frame> {
+        TickInputs(&self.0).frame(port)
     }
 }
 
@@ -3245,6 +3269,10 @@ fn output<'d, 'l>(
         failed: AtomicU64::new(u64::MAX),
         failed_status: AtomicU32::new(0),
         foreign: AtomicU64::new(u64::MAX),
+        frame: match spec.def.essence {
+            Essence::Video { width, height, .. } => Some(Frame { width, height }),
+            _ => None,
+        },
         flow: spec.def.id,
         blocks,
         cell: UnsafeCell::new(Writing {
@@ -4181,6 +4209,7 @@ mod tests {
             Some(Flow::Judged {
                 digest: n as u64,
                 rate: Some(hz(n)),
+                frame: None,
                 fill: zeros((hz(50), 1), hz(n)),
             })
         };
@@ -4249,6 +4278,7 @@ mod tests {
             Some(Flow::Judged {
                 digest: 5,
                 rate: None,
+                frame: None,
                 fill,
             })
         };

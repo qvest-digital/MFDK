@@ -54,8 +54,9 @@ COPY . .
 # one that waited only for cargo's lock on /target would find output newer
 # than its touch and take another checkout's binary, and cargo's lock on
 # the registry lies outside that mount.
-# The witness is static against musl. setcap runs last on the count
-# example, as rewriting a file drops its capabilities.
+# The witness is static against musl. setcap runs last on the examples, as
+# rewriting a file drops its capabilities. The soft-rt timecode example
+# takes them too, as a scaffold's Dockerfile sets them in every mode.
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=mfdk-target,target=/target,sharing=locked \
     find . -type f -exec touch {} + \
@@ -91,7 +92,8 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry,s
  && install -D -m 0755 /target/release/mfdk-example-timecode /out/timecode/usr/bin/timecode \
  && install -D -m 0755 /target/release/mfdk-example-count /out/count/usr/bin/count \
  && install -D -m 0755 -s /tmp/c/run_tcgen /out/c/usr/bin/tcgen \
- && setcap cap_ipc_lock,cap_sys_nice=p /out/count/usr/bin/count
+ && setcap cap_ipc_lock,cap_sys_nice=p /out/count/usr/bin/count \
+ && setcap cap_ipc_lock,cap_sys_nice=p /out/timecode/usr/bin/timecode
 
 
 # The base without the build stage's packages, so the libraries

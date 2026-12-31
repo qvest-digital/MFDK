@@ -91,6 +91,7 @@ fn taking_params_frees_nothing() {
         flow: Some(Flow::Judged {
             digest: 1,
             rate: None,
+            frame: None,
             fill: vec![0; 8],
         }),
         route: None,

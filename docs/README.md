@@ -13,6 +13,9 @@ a part works; reference pages list what it holds.
   build and test them.
 - [Your first function](guides/first-function.md): the function `mfdk
   new` writes, through a change, its tests and its golden rows.
+- [Run a function on this machine](guides/local.md): a function's image in
+  Docker, on an MXL domain without a cluster, its input fed and its output
+  read.
 - [Port a function](guides/port.md): an existing function, in any
   language, to the MFDK, from its audit to the cut-over.
 - [Upgrade the MFDK](guides/upgrade.md) (optional for an older pin): a function from the MFDK

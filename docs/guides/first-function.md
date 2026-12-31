@@ -229,6 +229,38 @@ block. Start from the example of the kind:
 [gain](../../examples/gain/src/lib.rs) writes audio,
 [v210](../../examples/v210/src/lib.rs) video in the geometry of its input.
 
+Code that draws needs the width of the frame, which a grain's length does not
+give: a v210 line is padded to a multiple of 48 pixels. `Outs::frame` and
+`Ins::frame` return it in `process`, from the definition of the flow; read it
+before the grain is borrowed and hand it to the compute crate as numbers:
+
+```rust
+        // in process, with OUT an Out<Video>
+        let Some(Frame { width, height }) = outs.frame(OUT) else {
+            return Outcome::Invalid;
+        };
+        draw(outs.get_mut(OUT), width, height);
+```
+
+An input's fill can be empty or of another size, so check the grain's length
+before indexing by the frame of an input. In `tests/no_alloc.rs`, implement
+`frame` in `Outputs`, and in `Inputs` for a video input: without it both
+return `None`, and the test sees `Outcome::Invalid`:
+
+```rust
+    fn frame(&self, _: &str) -> Option<Frame> {
+        Some(Frame { width: 1920, height: 1080 })
+    }
+```
+
+A function that works at one frame size, or allocates for it, declares that
+size instead: width and height as `breaking` parameters, the output's
+geometry over them, and an `accept` that refuses a flow of another frame.
+`derive` then has both in the configuration. A refused flow is reported with
+the reason in `startHold` of `/status`
+([Waiting for inputs](../concepts/runtime.md#waiting-for-inputs-and-first-writes)).
+
+
 In `tests/no_alloc.rs` the output is what `Outputs` hands out. For video,
 `grain` returns a buffer of the grain's size. For audio, `samples` returns a
 type of your own, built for each block outside `rt`:

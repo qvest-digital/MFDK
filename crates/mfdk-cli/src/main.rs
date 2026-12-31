@@ -15,10 +15,16 @@ const USAGE: &str = "usage: mfdk bless [--arch host|all] [--dry-run] [--prune] \
 [--manifest-path <Cargo.toml>]
        mfdk check --merge <report.json> <report.json>...
        mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]
-       mfdk skills sync [--user]";
+       mfdk skills sync [--user]
+       mfdk --version
+       mfdk --help";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let Some((verb, rest)) = args.split_first() else {
         return usage(USAGE);
     };
@@ -26,6 +32,11 @@ fn main() -> ExitCode {
         "bless" => run(bless::Options::parse(rest), bless::run),
         "check" => run(check::Options::parse(rest), check::run),
         "new" => run(new::Options::parse(rest), new::run),
+        "--version" | "-V" if rest.is_empty() => {
+            let rev = new::SOURCE_REV.unwrap_or("source revision unknown");
+            println!("mfdk {} ({rev})", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         "skills" => run(skills::Options::parse(rest), skills::run),
         _ => usage(USAGE),
     }

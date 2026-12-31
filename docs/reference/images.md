@@ -127,8 +127,8 @@ named by the word `/status` or the descriptor uses for what it checks.
 | `domainRuntime` | libmxl and libmxl-monitoring load, and libmxl's sha256 and the key of its domain runtime are the in-image BOM's |
 | `mfdkVersion` | the binary's MFDK version is the in-image BOM's |
 | `lock` | `/opt/mfdk/share/mfdk/lock.json`, or `MFDK_LOCK`, is the lock of the descriptor the binary builds |
-| `capabilities` | the binary's permitted file capabilities are CAP_SYS_NICE and CAP_IPC_LOCK where `rt.mode` is `capabilities`, and none otherwise |
-| `resolver` | `localhost` and the host name resolve |
+| `capabilities` | the binary's permitted file capabilities hold CAP_SYS_NICE and CAP_IPC_LOCK where `rt.mode` is `capabilities`, and no other one in any mode |
+| `resolver` | `localhost` resolves |
 | `livez` | the ops listener, on a free loopback port, answers `/livez` with 200 |
 
 `mfdk-witness --mfdk-selfcheck` runs `resolver` and `livez`.

@@ -341,7 +341,8 @@ its own slot's id from `MFDK_POD_NAME`.
 | commit | the open grain | the buffer copied into the grain, at the fence's answer |
 
 A data grain is zeroed before the step writes it, since libmxl resets
-only the header of a reused slot, and commits its declared length as its
+only the header of a reused slot, and commits its
+[declared length](../reference/descriptor.md#length-of-a-data-grain) as its
 `grainSize`. A video grain is not: it holds what an earlier tick left
 there, which differs between replicas, so the step writes every byte of
 it. It is the flow's grain size, whatever `grainSize` the slot's last
@@ -420,8 +421,8 @@ channel count. The output's timing record is in its tags:
 
 W and E are decimal integer strings, `-` marking a negative one. A
 writer that finds its flow existing leaves all four out of the
-comparison, so a flow that differs only in them is taken over. A flow
-taken over keeps the definition it was created from, the other
+comparison, and the [flow's texts](#flow-texts), so a flow that differs
+only in them is taken over. A flow taken over keeps the definition it was created from, the other
 writer's W and E included, for as long as it exists.
 
 An output's geometry comes from its descriptor entry: each dimension a
@@ -454,6 +455,43 @@ and Cr 512: `(width + 47) / 48 * 128` bytes a line, one line per frame
 line, or per field line for interlaced video. For `video/v210a` the key
 plane follows, `(width + 2) / 3 * 4` bytes a line, every key value at
 1023.
+
+### Flow texts
+
+An output's entry in [`mfdk.io`](../reference/chart.md#generating-a-chart) may
+set the texts of its flow, each on its own:
+
+```yaml
+mfdk:
+  io:
+    - direction: Output
+      port: count
+      type: MxlFlow
+      id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b
+      label: Studio 1 count
+      groupHint: studio-1:Data
+```
+
+Without them the label is `<function> <port>` and the group hint comes from
+the [declaration](nmos.md#port-groups-and-receiver-capabilities). The
+description is always the label. The NMOS Flow carries all three and the
+Sender the group hint; the labels of the Sender and the Source stay the
+port's name.
+
+A changed text shows once the flow is created anew. A flow taken over from a
+writer that still holds it keeps the old one. Replicas may differ in them
+during an update, and as they restart one by one, the merged flow never ends:
+it can keep the old text while the NMOS Flow already shows the new one, until
+whatever merges the members creates it anew.
+
+The tag `urn:x-mfdk:function` holds `<function> <port>`. By it an output
+refuses a flow of its id and media that another function or port writes, exit
+78. Of a flow without the tag it compares the label with that text, which is
+the label older releases gave it.
+
+Releases up to 0.1.0-rc.2 do not know the tag. One that starts while a newer
+release still writes the flow exits 78 with `exists with another definition:
+tags`; once that writer has stopped, it starts.
 
 ## Event envelope
 

@@ -19,7 +19,7 @@
 //! ```
 
 use mfdk_describe::describe::{Fill, FlowDef, Refuse};
-use mfdk_mxl::flow::{Essence, Mismatch, black, digest, geometry, media, sample_rate};
+use mfdk_mxl::flow::{Essence, Mismatch, black, digest, frame_of, geometry, media, sample_rate};
 use mfdk_time::Rate;
 use serde_json::{Value, json};
 
@@ -77,6 +77,29 @@ pub fn judge(
     followed: &[Essence],
     accept: impl FnOnce(&FlowDef) -> Result<(), Refuse>,
 ) -> Judged {
+    judge_prepared(
+        spec,
+        tick,
+        committed,
+        (carried, own),
+        followed,
+        None,
+        accept,
+    )
+}
+
+/// As [`judge`], of the definition the entry carries or the replica's own,
+/// with the black grain of the flow where `prepared` holds it, which takes
+/// long to render.
+pub fn judge_prepared(
+    spec: &InputSpec,
+    tick: (Rate, u64),
+    committed: u64,
+    (carried, own): (Option<&str>, Option<&str>),
+    followed: &[Essence],
+    prepared: Option<Vec<u8>>,
+    accept: impl FnOnce(&FlowDef) -> Result<(), Refuse>,
+) -> Judged {
     let of_committed = |def: &&str| digest(def) == committed;
     let Some(def) = carried.filter(of_committed).or(own.filter(of_committed)) else {
         return Judged {
@@ -92,8 +115,9 @@ pub fn judge(
     let flow = Flow::Judged {
         digest: committed,
         rate,
+        frame: frame_of(&def),
         fill: match (spec.fill, rate) {
-            (Fill::Black, _) => black(&def).unwrap_or_default(),
+            (Fill::Black, _) => prepared.or_else(|| black(&def)).unwrap_or_default(),
             (Fill::Silence, Some(rate)) => zeros(tick, rate),
             _ => Vec::new(),
         },
@@ -207,6 +231,7 @@ mod tests {
         let black = |d: &str| Flow::Judged {
             digest: digest(&d48),
             rate: None,
+            frame: Some((48, 2)),
             fill: mfdk_mxl::flow::black(d).unwrap(),
         };
         let s = spec(Fill::Black, None);
@@ -231,6 +256,7 @@ mod tests {
         let empty = Flow::Judged {
             digest: d,
             rate: None,
+            frame: Some((48, 2)),
             fill: vec![],
         };
         assert_eq!(
@@ -260,6 +286,7 @@ mod tests {
         let want = Flow::Judged {
             digest: digest(&def),
             rate: Rate::new(48_000, 1),
+            frame: None,
             fill: vec![0; 1602 * 4],
         };
         assert_eq!(judged.flow, want);
@@ -300,6 +327,19 @@ mod tests {
         assert_eq!(capped.reason(), "frame_width");
         let shape = refused(None, &[video(96), video(48)], odd).unwrap();
         assert_eq!(shape.reason(), "shape_change_breaking");
+    }
+
+    // The frame a tick reports is that of a refused flow too.
+    #[test]
+    fn a_refused_flow_keeps_its_frame() {
+        let d = def(96);
+        let spec = spec(Fill::None, Some((48, 2)));
+        let judged = judge(&spec, tick(), digest(&d), Some(&d), None, &[], takes);
+        assert!(judged.refused.is_some());
+        let Flow::Judged { frame, .. } = judged.flow else {
+            panic!("not judged");
+        };
+        assert_eq!(frame, Some((96, 2)));
     }
 
     // Two copies of one flow differ in the label and the lateness tags of

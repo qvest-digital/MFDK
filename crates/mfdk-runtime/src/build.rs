@@ -239,12 +239,13 @@ where
                 let refusal = |input, digest, def: &str| instance.refusal(input, digest, def);
                 let mut pending =
                     |o: &Observed| inputs::pending(o, input_specs, &seen, refusal, &mut told);
-                let pending = match r {
-                    Some((r, _)) => pending(r.commands.get().observed()),
-                    None => pending(&single.as_ref().expect("a singleton has its log").observed()),
-                };
                 obs.hold_start(Some(match failed {
-                    _ if !recorded => obs::Hold::InputsPending(pending),
+                    _ if !recorded => obs::Hold::InputsPending(match r {
+                        Some((r, _)) => pending(r.commands.get().observed()),
+                        None => {
+                            pending(&single.as_ref().expect("a singleton has its log").observed())
+                        }
+                    }),
                     Some((_, _, why, _)) if self.opening => obs::Hold::Opening(why.clone()),
                     failed => obs::Hold::LaneBuilding(failed.as_ref().map(|f| f.2.clone())),
                 }));
@@ -369,6 +370,8 @@ where
             )?;
             reducer.inputs = inputs::InputChanges::new(watched.clone(), (rate, block));
             reducer.inputs.follow(essences);
+            let fills = instance.fills.clone();
+            reducer.inputs.prepared(fills, commands.observed());
             reducer
         };
         let now = instance.math.now();

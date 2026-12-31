@@ -1220,6 +1220,7 @@ mod tests {
                 Some(Flow::Judged {
                     digest: 1,
                     rate: None,
+                    frame: None,
                     fill: vec![],
                 }),
             ),
@@ -1318,6 +1319,7 @@ mod tests {
                 flow: Some(Flow::Judged {
                     digest: 8,
                     rate: None,
+                    frame: None,
                     fill: vec![],
                 }),
                 route: None,

@@ -605,8 +605,11 @@ pub unsafe extern "C" fn mfdk_tick_input(
             Read::Filled(b) => (b, MFDK_FILLED as mfdk_status),
             Read::Missing => (&[][..], MFDK_MISSING as mfdk_status),
         };
+        let (width, height) = t.input_frame(input);
         let view = mfdk_view {
             struct_size: 0,
+            width,
+            height,
             data: if bytes.is_empty() {
                 std::ptr::null()
             } else {
@@ -639,10 +642,13 @@ pub unsafe extern "C" fn mfdk_tick_output(
         let Some((data, len)) = t.output(output) else {
             return MFDK_ERR_PORT;
         };
+        let (width, height) = t.output_frame(output);
         let slot = mfdk_slot {
             struct_size: 0,
             data,
             len,
+            width,
+            height,
         };
         // SAFETY: NULL or the caller's struct.
         if unsafe { decl::write(out, slot) } {
@@ -875,6 +881,8 @@ pub unsafe extern "C" fn mfdk_tick_input_event(
             struct_size: 0,
             data: event.as_ptr(),
             len: event.len(),
+            width: 0,
+            height: 0,
         };
         // SAFETY: NULL or the caller's struct.
         if unsafe { decl::write(out, view) } {

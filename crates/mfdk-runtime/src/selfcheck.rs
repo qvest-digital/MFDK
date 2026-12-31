@@ -8,8 +8,8 @@
 //! | `domainRuntime` | libmxl and libmxl-monitoring load, the second with the snapshot layout of its bindings, and libmxl's sha256 and the key of its domain runtime are the in-image BOM's |
 //! | `mfdkVersion` | the binary's MFDK version is the in-image BOM's |
 //! | `lock` | the image's lock is the lock of the descriptor the binary builds |
-//! | `capabilities` | the binary's permitted file capabilities are those its `rt.mode` needs |
-//! | `resolver` | `localhost` and the host name resolve |
+//! | `capabilities` | the binary's permitted file capabilities hold those its `rt.mode` needs, and none but CAP_SYS_NICE and CAP_IPC_LOCK |
+//! | `resolver` | `localhost` resolves |
 //! | `livez` | the ops listener answers `/livez` with 200 |
 //!
 //! It exits 0, or 78 with `<step>: <why>`.
@@ -144,16 +144,14 @@ fn exe_capabilities() -> Result<Option<Vec<u8>>, Failed> {
     }
 }
 
-/// `capabilities`: the permitted set of `xattr`, a `vfs_cap_data`, is
+/// `capabilities`: the permitted set of `xattr`, a `vfs_cap_data`, holds
 /// CAP_SYS_NICE and CAP_IPC_LOCK where the descriptor's `rt.mode` is
-/// `capabilities`, and empty otherwise.
+/// `capabilities`, and never another one. Under `none` the two may stay, as
+/// nothing raises them there, so one Dockerfile serves every execution.
 fn capabilities(xattr: Option<&[u8]>, descriptor: &Value) -> Result<(), Failed> {
     let mode = &descriptor["components"][0]["rt"]["mode"];
-    let needed = if mode == "capabilities" {
-        1 << CAP_IPC_LOCK | 1 << CAP_SYS_NICE
-    } else {
-        0
-    };
+    let rt = 1 << CAP_IPC_LOCK | 1 << CAP_SYS_NICE;
+    let needed = if mode == "capabilities" { rt } else { 0 };
     let permitted = match xattr {
         None => 0,
         Some(x) => permitted(x).ok_or_else(|| {
@@ -161,7 +159,7 @@ fn capabilities(xattr: Option<&[u8]>, descriptor: &Value) -> Result<(), Failed> 
             ("capabilities", why)
         })?,
     };
-    if permitted != needed {
+    if permitted & needed != needed || permitted & !rt != 0 {
         let why = format!(
             "the binary permits {}, rt.mode {mode} needs {}",
             names(permitted),
@@ -268,7 +266,8 @@ mod tests {
     }
 
     // A binary under rt.mode capabilities permits exactly CAP_SYS_NICE and
-    // CAP_IPC_LOCK, one under none permits nothing; any other set, a
+    // CAP_IPC_LOCK. One under none may permit them, as the scaffold's
+    // Dockerfile sets them for every execution. Any other capability, a
     // missing attribute where one is needed or one no vfs_cap_data fails.
     #[test]
     fn the_file_capabilities_are_those_rt_mode_needs() {
@@ -277,9 +276,7 @@ mod tests {
         for revision in [1, 2, 3] {
             let x = cap_data(revision, both, 0);
             assert_eq!(capabilities(Some(&x), &mode("capabilities")), Ok(()));
-            let (step, why) = capabilities(Some(&x), &mode("none")).unwrap_err();
-            assert_eq!(step, "capabilities");
-            assert!(why.contains("cap_ipc_lock and cap_sys_nice"), "{why}");
+            assert_eq!(capabilities(Some(&x), &mode("none")), Ok(()));
         }
         assert_eq!(capabilities(None, &mode("none")), Ok(()));
         let why = capabilities(None, &mode("capabilities")).unwrap_err().1;
@@ -287,10 +284,11 @@ mod tests {
         let nice = cap_data(2, 1 << CAP_SYS_NICE, 0);
         assert!(capabilities(Some(&nice), &mode("capabilities")).is_err());
         let wide = cap_data(2, both, 1);
-        let why = capabilities(Some(&wide), &mode("capabilities"))
-            .unwrap_err()
-            .1;
-        assert!(why.contains("capability 32"), "{why}");
+        for m in ["capabilities", "none"] {
+            let (step, why) = capabilities(Some(&wide), &mode(m)).unwrap_err();
+            assert_eq!(step, "capabilities");
+            assert!(why.contains("capability 32"), "{why}");
+        }
         assert!(capabilities(Some(&[2, 0, 0]), &mode("none")).is_err());
     }
 }

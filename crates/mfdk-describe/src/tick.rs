@@ -144,6 +144,14 @@ pub trait SamplesMut {
     fn channel(&mut self, channel: usize) -> [&mut [u8]; 2];
 }
 
+/// The width and height of a video flow in pixels, as its definition states
+/// them. A grain of an interlaced flow holds one field, half the lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+}
+
 /// The inputs a host gives a tick, by port name.
 pub trait Inputs {
     /// The grain of a video or data input.
@@ -157,6 +165,10 @@ pub trait Inputs {
     fn state(&self, port: &str) -> InputState;
     /// The input's source; `None` for a port the host reads from no flow.
     fn source(&self, port: &str) -> Option<Source<'_>>;
+    /// The frame of a video input's flow; `None` where the host knows none.
+    fn frame(&self, _port: &str) -> Option<Frame> {
+        None
+    }
 }
 
 /// The outputs a host gives a tick, by port name. Each is the member
@@ -176,6 +188,10 @@ pub trait Outputs {
     /// it, all lent at once: into `out`, in the order of `ports`. A port
     /// the host does not know keeps the slice `out` holds.
     fn grains<'s>(&'s mut self, ports: &[&str], out: &mut [&'s mut [u8]]);
+    /// The frame of a video output's flow; `None` where the host knows none.
+    fn frame(&self, _port: &str) -> Option<Frame> {
+        None
+    }
 }
 
 /// Port kinds whose ticks are whole grains.
@@ -517,6 +533,15 @@ impl<'t> Ins<'t> {
         self.0.source(port.name(self.1)?)
     }
 
+    /// The frame of the flow committed for a video input, also a refused
+    /// one; `None` before one is committed and for a member the instance
+    /// does not have. A fill can be empty or of another size, and is
+    /// [`Read::Ready`] for an input that is down or refused: check the
+    /// grain's length, however it is read, before indexing by the frame.
+    pub fn frame(&self, port: impl InputRef<Video>) -> Option<Frame> {
+        self.0.frame(port.name(self.1)?)
+    }
+
     /// The members the instance gives `family`.
     pub fn len<K: PortKind>(&self, family: InFamily<K>) -> usize {
         family.members(self.1).map_or(0, Vec::len)
@@ -536,6 +561,12 @@ impl Outs<'_> {
             Some(name) => self.0.grain(name),
             None => &mut [],
         }
+    }
+
+    /// The frame of a video output's flow; `None` for a member the
+    /// instance does not have.
+    pub fn frame(&self, port: impl OutputRef<Video>) -> Option<Frame> {
+        self.0.frame(port.name(self.1)?)
     }
 
     /// The grains of several video or data outputs at once, in the order

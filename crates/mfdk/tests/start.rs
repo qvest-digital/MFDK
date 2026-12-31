@@ -283,6 +283,7 @@ fn a_singleton_instance_starts() {
         name: "out".into(),
         id: "out-flow".into(),
         entry: 0,
+        texts: Default::default(),
     };
     assert_eq!(instance.outputs, [out]);
     assert_eq!(instance.domain, Path::new(MXL_DOMAIN));
@@ -491,6 +492,29 @@ fn an_io_json_of_other_ports_is_refused() {
     refused(pod.check::<Singleton>(), "is not an MXL port");
 }
 
+// The texts io.json sets of an output flow reach the instance, each alone;
+// an input takes none, and an empty one is refused rather than generated.
+#[test]
+fn an_output_takes_the_texts_io_json_sets() {
+    let mut pod = Pod::of::<Singleton>();
+    let mut out = port("Output", "out");
+    out["label"] = json!("Studio 1");
+    out["groupHint"] = json!("studio:Data");
+    pod.write("io.json", json!([out]));
+    let texts = &pod.check::<Singleton>().unwrap().outputs[0].texts;
+    assert_eq!(texts.label.as_deref(), Some("Studio 1"));
+    assert_eq!(texts.group_hint.as_deref(), Some("studio:Data"));
+    for text in [json!(" "), json!(1)] {
+        out["label"] = text;
+        pod.write("io.json", json!([out]));
+        refused(pod.check::<Singleton>(), "io.json: label of entry");
+    }
+    let mut input = port("Input", "in");
+    input["label"] = json!("Studio 1");
+    pod.write("io.json", json!([port("Output", "out"), input]));
+    refused(pod.check::<Singleton>(), "io.json: label of entry");
+}
+
 // An input and the members of an output family are configured at the flow
 // ids io.json gives them, in the descriptor's order, members byte-wise; a
 // literal input left out or configured twice is refused.
@@ -500,6 +524,7 @@ fn inputs_and_family_members_are_configured_once() {
         name: name.into(),
         id: format!("{name}-flow"),
         entry,
+        texts: Default::default(),
     };
     let mut pod = Pod::of::<WithInput>();
     refused(

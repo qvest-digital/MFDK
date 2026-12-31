@@ -3,8 +3,8 @@
 //! opened. Its methods read the inputs, start the log and judge a flow.
 
 use std::env;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mfdk_describe::describe::{Component, Ui};
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::exit::Exit;
 use crate::{
     ClockDomain, INPUTS_WAIT, PUBLISH, Threads, ahead_ns, arrivals, auth, bounds, fixed,
-    floor_source, is05_commands, margin, obs, observer, replica, routes, single, start,
+    floor_source, inputs, is05_commands, margin, obs, observer, replica, routes, single, start,
     starting_margin, wait_signal,
 };
 
@@ -57,6 +57,8 @@ pub(crate) struct Instance<'a, 'l, F: Component> {
     pub raise: u64,
     /// What the arrival observer last saw of each input of a singleton.
     pub single_seen: Mutex<Vec<arrivals::Seen>>,
+    /// The black grains of the inputs' flows, from the arrival observer.
+    pub fills: Arc<inputs::Fills>,
     /// What `/delivering` serves until the lane runs: every output pending.
     pub undelivered: Value,
     pub domain_id: String,
@@ -401,7 +403,7 @@ impl<F: Component> Instance<'_, '_, F> {
             (self.clock.rate, self.clock.block),
             stop,
             arrival,
-            report,
+            (&self.fills, report),
         );
         if let Err(e) = observed {
             arrivals::failed(&e);

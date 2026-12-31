@@ -60,6 +60,9 @@ is an output, and the configuration, and writes the content with
 | data output | `max_bytes` bytes, 4096 where that is 0 |
 | input | the bytes `process` reads |
 
+A data output's `max_bytes` is the length every grain commits, not only a
+bound ([Length of a data grain](descriptor.md#length-of-a-data-grain)).
+
 The callback is pure and gives the same bytes on every replica. The
 runtime calls it on the main thread before the first tick, after the
 extensions started, so other threads may exist. It calls it again for an
@@ -155,7 +158,7 @@ kind is `MFDK_ERR_PORT`.
 
 | port kind | input | output |
 |---|---|---|
-| video, data | `mfdk_tick_input`: the grain | `mfdk_tick_output`: the grain |
+| video, data | `mfdk_tick_input`: the grain and, for video, its flow's `width` and `height` | `mfdk_tick_output`: the grain and, for video, its flow's `width` and `height` |
 | audio | `mfdk_tick_input_samples`: one channel, in two parts | `mfdk_tick_output_samples`: one channel, in two parts |
 | event | `mfdk_tick_input_events`, `mfdk_tick_input_event`: the count, then each event | `mfdk_tick_output_event`: appends one event |
 

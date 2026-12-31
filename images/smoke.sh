@@ -1,6 +1,6 @@
 #!/bin/sh
 # The image smoke: starts each image with --mfdk-selfcheck on this host,
-# each of which must exit 0, and checks that RUNTIME starts no shell,
+# without a network, each of which must exit 0, and checks that RUNTIME starts no shell,
 # holds no file beyond its listed paths and has an nsswitch.conf whose
 # hosts line is "files dns".
 # usage: smoke.sh RUNTIME IMAGE...
@@ -15,7 +15,7 @@ shift
 
 for image in "$@"; do
     echo "$image --mfdk-selfcheck"
-    docker run --rm "$image" --mfdk-selfcheck
+    docker run --rm --network none "$image" --mfdk-selfcheck
 done
 
 if docker run --rm --entrypoint /bin/sh "$runtime" -c true 2> /dev/null; then

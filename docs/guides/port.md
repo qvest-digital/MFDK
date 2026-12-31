@@ -40,6 +40,7 @@ evidence for one, and the [marks](../../skills/mfdk-port/references/audit.md#mar
 | media in and out | ports on MXL flows: video as v210 or v210a, audio as 32-bit float, ancillary data, events ([MXL I/O](../concepts/mxl-io.md)) |
 | SRT, RTP, ST 2110, files, a capture card | no port for it. Another function brings the media into MXL, or an [extension](../concepts/extensions.md) with code of your own opens the device |
 | its clock or main loop | one clock domain with a rate and a block. `process` runs once per tick and reads each input at the tick's index |
+| the time it writes into the media | the tick's `time()`, the time of its first index in TAI ns, rounded as libmxl does: `(i * den * 1e9 + num / 2) / num` in integers, the nearest ns ([Time](../reference/time.md#indices-and-times)). At 30000/1001 index 1 is at 33366667 ns. A step added up from a rounded period drifts away from it |
 | inputs of several rates | video and data at the domain's rate, audio at its own. The MFDK converts no rate: a video or data input of another one reads its [fill](../concepts/mxl-io.md#input-state-and-source) |
 | settings fixed at start | [parameters](../reference/declarations.md#attributes) |
 | settings changed on air | [commands](../reference/declarations.md#commands), which `reduce` applies to the state |
@@ -50,9 +51,28 @@ evidence for one, and the [marks](../../skills/mfdk-port/references/audit.md#mar
 | its web page | files the function [serves](../reference/http-api.md#a-functions-own-ui), calling the new routes |
 | its metrics | [declared metrics](../reference/observability.md#a-functions-metrics), named `<function>_<name>`, without labels |
 | its log | JSON records of [declared events](../reference/observability.md#a-functions-log-records) |
-| its NMOS resources | [resources](../concepts/nmos.md#resources) for the MXL transport, with ids derived from the instance, so the old ids are gone |
+| its NMOS resources | [resources](../concepts/nmos.md#resources) for the MXL transport, with ids derived from the instance, so the old ids are gone. The declaration turns them on for every instance; no chart value turns them off |
 | a standby or a second instance | the [modes](../reference/chart.md#modes) lockstep and 2 + W |
 | its deployment | an image on the runtime image and a chart rendered from the declarations ([Chart](../reference/chart.md)) |
+
+### What becomes of a flow's metadata
+
+An old function that wrote an MXL flow gave it a definition. The MFDK writes
+the new one:
+
+| in the old definition | in the new one | set |
+|---|---|---|
+| `id` | the id of the output in `mfdk.io`; a set's engines write flows of [derived ids](../reference/chart.md#merged-outputs) that are merged under it | per instance |
+| `label`, `description` | both the `label` of the output in `mfdk.io`, else `<function> <port>` | per instance, else generated |
+| group hint, `urn:x-nmos:tag:grouphint/v1.0` | the `groupHint` of the output in `mfdk.io`, else `.group()` and `.role()` of the output, else `<port>:Video`, `:Audio` or `:Data` ([Port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities)). A scope after the role, such as `:device` or `:node`, is lost | per instance, else in the declaration |
+| other `tags` | none of the old ones; the MFDK adds tags of its own, `urn:x-mfdk:...`, on the function, timing and merging | generated |
+| `format`, `media_type` | the kind of the output and its `.format()` | in the declaration |
+| rate, frame size, channels, colour | the domain's rate and the output's geometry: a literal, a [parameter](../reference/declarations.md#attributes) or, for a video geometry, that of an input | in the declaration; per instance through a parameter |
+| `DID_SDID` of ancillary data | not written. `.anc()` lists the pairs in the descriptor only | in the declaration |
+| `parents` | empty | generated |
+
+A tag of the old function's own that somebody set, or that a reader selects a
+flow by, is an item of the audit: nothing carries it.
 
 [Known limits](../concepts/limits.md) lists what a running function cannot
 do, such as which updates interrupt its output.
@@ -93,9 +113,100 @@ Recording from a running system, or starting the old function with a
 configuration that connects to one, needs the OK of whoever runs that system.
 
 Cover what the `keep` items say: the start, each command, a missing input and
-the extremes of the content. A few ticks of each are enough. The recordings
-go into the new repository, so use media that may be published there, and
+the extremes of the content. A few ticks of each are enough where the content
+depends on the input and the settings alone.
+
+Content that follows the time or the index needs more: a rounding fault can
+hit a few hundred of the millions of grains of a day, and a port without it
+then looks like the wrong side. Record both sides of every wrap, such as the
+second, the minute, midnight and a dropped label, at each rate, and compare one
+long run, a full day per rate, without committing it. Nobody waits for that
+day:
+
+- call the computation by index, as [below](#a-source-without-inputs), or
+- run the unchanged old program on a clock of your own. A dynamically linked
+  one that takes its time from libmxl can be started with a preloaded library
+  that replaces `mxlGetTime`, `mxlSleepUntil` and the other calls of
+  `mxl/time.h` it uses: the time jumps to where the program would sleep to,
+  and each committed grain is copied out. That also covers how the program
+  picks its indices, but not its real timing.
+
+Where the two sides differ, find out which one is wrong before the audit
+says so. The recordings go into the new repository, so use media that may be published there, and
 commit them only with the user's OK.
+
+### A source without inputs
+
+A source that follows the clock writes what the index says, so its recording
+needs no running system and no waiting: call its computation for chosen
+indices. Record the start of the timeline, both sides of each edge, such as a
+second, a midnight or a dropped label, and recent times, at every rate and
+setting the `keep` items name. Keep the index beside each grain.
+
+The example stands for an old C source at 50 grains a second whose grain is
+its own time. In the directory of the scaffold `demo`, write `record.c`:
+
+```c
+/* Prints the old source's grains at chosen indices: 8 bytes of index, then
+ * the grain, both lowest byte first. */
+#include <mxl/time.h>
+#include <stdint.h>
+#include <stdio.h>
+
+/* The old computation, copied unchanged: the grain's time in ns. */
+static void old_grain(uint8_t grain[8], uint64_t time_ns) {
+    for (int i = 0; i < 8; i++) grain[i] = (uint8_t)(time_ns >> (8 * i));
+}
+
+int main(void) {
+    const mxlRational rate = {50, 1};
+    /* The start of the timeline, across a midnight, a recent time. */
+    const uint64_t starts[] = {0, 20000 * 86400ULL * 50 - 5, 89937063840ULL};
+    for (int s = 0; s < 3; s++) {
+        for (uint64_t index = starts[s]; index < starts[s] + 10; index++) {
+            uint8_t grain[8];
+            old_grain(grain, mxlIndexToTimestamp(&rate, index));
+            fwrite(&index, sizeof index, 1, stdout);
+            fwrite(grain, sizeof grain, 1, stdout);
+        }
+    }
+    return 0;
+}
+```
+
+Run it with the libmxl of the builder image, twice, since a recording that
+differs from run to run depends on something the port has to know:
+
+```sh
+record() {
+  docker run --rm -v "$PWD:/w:ro" -w /w mfdk-builder:host sh -ec '
+    cc -Wall -I/opt/mxl/include record.c \
+      -L/opt/mxl/lib -Wl,-rpath,/opt/mxl/lib -lmxl -o /tmp/record
+    /tmp/record'
+}
+mkdir -p compute/tests/recorded
+record > compute/tests/recorded/clock.bin
+record | cmp - compute/tests/recorded/clock.bin
+```
+
+`cmp` prints nothing. Write into the audit the commit of the old source, the
+rates and settings recorded and the version of libmxl. Section 6
+[compares it](#through-process).
+
+### A start that could touch a shared system
+
+An old executable that connects, registers or writes to a shared system as it
+starts is not started for a recording. Copy or link its computation into a
+small program instead, as `record.c` does: the unchanged lines, called with
+the arguments the old loop gave them.
+
+Such a recording proves the computation only. It does not show what the old
+program did around it: its start, the indices it picked or left out, late and
+repeated grains, how it handled a command or a missing input, or the
+definition of its flow. Read those in the source and mark the evidence as
+read, not run, or record them once the owner of the system agrees. Check by
+hand that nothing the lines depend on was left behind: globals, compile
+flags, the locale, the time zone and the CPU's instructions.
 
 ## 4. Scaffold
 
@@ -114,13 +225,23 @@ which one stays.
    ticks and is `unbounded`: declare what your function
    [needs](../reference/declarations.md#state-class). For audio or video, start
    from [an example](first-function.md#write-audio-or-video).
-3. The scaffold's counter goes, and `src/main.rs`, `tests/no_alloc.rs` and
+3. The scaffold runs on a hard real-time domain. A step that needs no
+   guaranteed CPU, such as one small data grain per tick of 10 ms or more, can
+   run on a pull domain. Two places change, and the image's Dockerfile does
+   not:
+   - `describe` takes `.execution(Exec::SoftRtPull)`. Such a domain has no
+     `unbounded` component, so the [state class](../reference/declarations.md#state-class)
+     is another one.
+   - `src/main.rs` calls `mfdk::run_pull` with the loop of
+     [the timecode example](../../examples/timecode/src/main.rs). The start
+     refuses the entry point of the other kind.
+4. The scaffold's counter goes, and `src/main.rs`, `tests/no_alloc.rs` and
    the scenario change with it, as in
    [Write another function](first-function.md#write-another-function).
-4. The scaffold's [profile](../reference/new.md#the-scaffold) offers every mode
+5. The scaffold's [profile](../reference/new.md#the-scaffold) offers every mode
    as a guess. Choose the [modes](../reference/chart.md#modes) this function
    offers and delete `.provisional()`; until then `mfdk check` lists it as open.
-5. The changed declarations make the test `mfdk_descriptor_is_current` fail.
+6. The changed declarations make the test `mfdk_descriptor_is_current` fail.
    This writes `mfdk.descriptor.json` and `mfdk.lock.json` anew; read their
    diff:
 
@@ -173,6 +294,79 @@ cargo test --locked --workspace
 It passes with the scaffold's `count` and fails, naming the tick, once
 `count` computes something else.
 
+### Through `process`
+
+That test calls `compute` alone. The tick's time, the state, the ports and
+the committed length lie outside it, so compare the whole step as well, with
+the [harness](../concepts/goldens.md#the-harness). It runs without libmxl.
+
+This continues [the source without inputs](#a-source-without-inputs). `demo`
+becomes that source with two changes in `src/lib.rs`. In `describe`, the
+output commits [the eight bytes](../reference/descriptor.md#length-of-a-data-grain)
+the old one did:
+
+```rust
+        d.output(COUNT)
+            .domain(TICK)
+            .format("video/smpte291")
+            .max_bytes(8)
+            .identity(Identity::L3);
+```
+
+`process` writes the tick's time. It no longer reads the state, so its
+parameter `p: &State` becomes `_: &State`:
+
+```rust
+        let time = t.time();
+        let (_, mut outs) = t.split();
+        compute::write(outs.get_mut(COUNT), time);
+```
+
+The harness is a feature of `mfdk`. Add it to `Cargo.toml`, with the `rev` the
+main dependency has:
+
+```toml
+[dev-dependencies]
+mfdk = { git = "https://github.com/qvest-digital/MFDK", rev = "<rev>", features = ["harness"] }
+```
+
+Then `tests/recorded.rs`:
+
+```rust
+//! `process` against recordings of the old function.
+
+use demo::{COUNT, Counter};
+use mfdk::test::Harness;
+
+/// 30 grains of the old source at 50/1: 8 bytes of index, 8 of grain.
+const CLOCK: &[u8] = include_bytes!("../compute/tests/recorded/clock.bin");
+
+// T1: a grain holds its own time.
+#[test]
+fn t1_process_writes_the_recorded_grains() {
+    let records = CLOCK.as_chunks::<16>().0;
+    assert_eq!(records.len(), 30);
+    for record in records {
+        let (index, old) = record.split_at(8);
+        let index = u64::from_le_bytes(index.try_into().unwrap());
+        let run = Harness::<Counter>::new().run(index..index + 1);
+        assert!(run.data(COUNT, index) == old, "index {index}");
+    }
+}
+```
+
+```sh
+cargo test --test recorded
+```
+
+It compares the length too: without `max_bytes(8)` it fails at index 0. A
+function that remembers earlier ticks runs the recorded range in one `run`,
+its commands given with `command_at`. An input is fed from a
+[synth](../concepts/goldens.md#the-harness), not from a recording: record the
+old function on the same content, or compare `compute` alone.
+
+### What may differ
+
 - Integer results are equal byte for byte. Floating point can differ in the
   last bits, as `compute/` takes `sin`, `exp` and the like from the software
   `libm`. Measure the largest difference and have it accepted in the audit
@@ -198,10 +392,18 @@ later changes and do not compare it with the old one.
 ## 7. Cut over
 
 [Build the image](first-function.md#5-build-its-image),
+[run it on this machine](local.md), then
 [render the chart](../reference/chart.md#rendering-a-chart) and try both on a
 local cluster. The runtime image holds no shell and few libraries: link a C
 library statically or add it to the image. To publish both, see
 [Function release](../reference/release.md).
+
+The history of the MXL domain, 200 ms unless set, decides two things. A
+function that writes ahead of the clock does not start where it is too short.
+A reader of the outputs has less than its full margin, at about 30 grains a
+second or fewer on the default. The step `budget` of `mfdk check` gives both
+durations ([History](../reference/check.md#history)). A flow keeps the history
+it was created with, so set it before the function starts.
 
 For the running system set the values for a
 [shared MXL domain](../reference/chart.md#share-a-flow-between-two-functions) and

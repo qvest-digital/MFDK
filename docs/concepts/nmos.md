@@ -622,7 +622,8 @@ A Sender, its Flow and its MXL member share the BCP-002 group hint
 The value is `<group>:<role>`. The group defaults to the individual
 port name, including for a family member. The role defaults to
 `Video`, `Audio` or `Data` (also for events). Set the same group on
-related ports. After expanding families, startup rejects duplicate roles
+related ports. An instance can set the hint of an output's flow
+([Flow texts](mxl-io.md#flow-texts)). After expanding families, startup rejects duplicate roles
 within a group among Senders or among Receivers. A Sender and a Receiver
 can share a role. Leave the group unset for a family with multiple
 members so each gets its own group. Neither part can be blank

@@ -858,7 +858,7 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           set -eu
-          paths='^(images/|domain-runtime/|crates/|alerts/|dashboards/|examples/timecode/|schemas/|skills/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|chart/|\.github/workflows/(ci|function-release)\.yml$)'
+          paths='^(images/|domain-runtime/|crates/|alerts/|dashboards/|examples/timecode/|examples/flow\.py$|docs/guides/local\.md$|schemas/|skills/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|chart/|\.github/workflows/(ci|function-release)\.yml$)'
           release_paths='^(\.github/workflows/release\.yml|\.github/release-please-manifest\.json|images/|domain-runtime/|chart/mfdk-chart/)'
           builder=true release=true
           # A release PR always runs it, so no release is cut on an
@@ -986,6 +986,16 @@ jobs:
           docker buildx build --builder default --load -t mfdk-demo:ci \
             --build-arg BUILDER=mfdk-builder:host --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
           images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
+
+          # The local run guide's commands as the page writes them.
+          mkdir -p ../functions
+          ln -s "$w/demo" ../functions/demo
+          docker tag mfdk-demo:ci demo:local
+          awk '/^```sh$/{f=1; next} /^```$/{f=0} f' docs/guides/local.md > "$RUNNER_TEMP/local.sh"
+          bash -eux "$RUNNER_TEMP/local.sh" > "$RUNNER_TEMP/local.log" || { cat "$RUNNER_TEMP/local.log"; exit 1; }
+          cat "$RUNNER_TEMP/local.log"
+          grep -Eq '^[0-9]+ valid 4096 bytes [0-9a-f]{4}0{60}$' "$RUNNER_TEMP/local.log"
+          grep -Eq '^[0-9]+ valid 5529600 bytes 00020820' "$RUNNER_TEMP/local.log"
 
           mkdir "$RUNNER_TEMP/demo-kind"
           cp "$w/demo/mfdk.descriptor.json" "$RUNNER_TEMP/demo-kind/"

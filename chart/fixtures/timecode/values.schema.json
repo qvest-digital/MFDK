@@ -252,7 +252,15 @@
               "domain": {
                 "type": "string"
               },
+              "groupHint": {
+                "pattern": "^[^:]*[^: \\t\\r\\n][^:]*:[^:]*[^: \\t\\r\\n][^:]*$",
+                "type": "string"
+              },
               "id": {
+                "type": "string"
+              },
+              "label": {
+                "pattern": "[^ \\t\\r\\n]",
                 "type": "string"
               },
               "mediaType": {

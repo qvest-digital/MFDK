@@ -39,6 +39,8 @@ look for.
   and run it on this machine only; anywhere else needs the user's OK. So does
   a run here that connects to a running system, as one with the old
   configuration can: read what it connects to first.
+- Settle the new function's name with the audit: the old one's, unless the
+  user wants another. Its repository, binary and image can differ; name each.
 - Write down no secret value, only where it is read from.
 - Settle each behaviour's origin before its mark, by the template's
   definitions. Never turn "probably" into deliberate: a guess there ports a
@@ -62,7 +64,10 @@ audit lacks comes back to this step.
 
 [Record](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/port.md#3-record-the-old-function)
 its inputs, commands and outputs before anything replaces it, enough to check
-every `keep`. Recording from a running system needs the user's OK, and so
+every `keep`. A source that follows the clock is recorded by index, without
+running it. Where the start of the old function could touch a shared system,
+[take its computation out](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/port.md#a-start-that-could-touch-a-shared-system)
+and note in the audit what that leaves unproven. Recording from a running system needs the user's OK, and so
 does committing a recording. Name in the
 audit which recording or test proves which item.
 
@@ -79,6 +84,7 @@ agreed, `drop` not at all.
 
 [Compare](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/port.md#6-prove-it-equal)
 with the recordings, a test for each `keep` item that names the item's id.
+Compare through `process` with the harness, not `compute` alone.
 Test each agreed `change` for its new behaviour.
 
 - A difference on a `keep` item is a fault in the port. Never adjust a
@@ -93,7 +99,9 @@ Finish with `mfdk check`, as `mfdk-check` says.
 
 ## 6. Cut over
 
-Build the image and the chart as `mfdk-develop` says, then follow the guide's
+Build the image and the chart as `mfdk-develop` says,
+[try the image on this machine](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/local.md),
+then follow the guide's
 [cut-over](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/port.md#7-cut-over).
 Each step that touches a running system needs the user's OK. Never let the
 old and the new function write one flow id.
