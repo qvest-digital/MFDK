@@ -55,6 +55,7 @@ impl Component for Counter {
             .rate(Rate::lit(50, 1))
             .execution(Exec::HardRt)
             .compute_us(100);
+        // Every grain commits 4096 bytes; `.max_bytes(n)` makes it n.
         d.output(COUNT)
             .domain(TICK)
             .format("video/smpte291")

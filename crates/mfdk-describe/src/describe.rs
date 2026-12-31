@@ -1739,8 +1739,10 @@ impl OutputDecl {
         self
     }
 
-    /// The bytes of a data grain the step writes, at most
-    /// [`DATA_GRAIN_BYTES`], which it is unless given.
+    /// The length of every grain of a data or event output, at most
+    /// [`DATA_GRAIN_BYTES`], which it is unless given. It is no mere bound:
+    /// the step gets that many zeroed bytes and all of them are committed as
+    /// the grain's `grainSize`, also where the step writes fewer.
     pub fn max_bytes(&mut self, bytes: u32) -> &mut Self {
         self.max_bytes = Some(bytes);
         self

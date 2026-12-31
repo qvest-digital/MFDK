@@ -341,7 +341,8 @@ its own slot's id from `MFDK_POD_NAME`.
 | commit | the open grain | the buffer copied into the grain, at the fence's answer |
 
 A data grain is zeroed before the step writes it, since libmxl resets
-only the header of a reused slot, and commits its declared length as its
+only the header of a reused slot, and commits its
+[declared length](../reference/descriptor.md#length-of-a-data-grain) as its
 `grainSize`. A video grain is not: it holds what an earlier tick left
 there, which differs between replicas, so the step writes every byte of
 it. It is the flow's grain size, whatever `grainSize` the slot's last

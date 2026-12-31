@@ -183,6 +183,28 @@ Command arguments are written inline.
 `schemas/mfdk-lock-v1.schema.json` are the JSON Schemas (2020-12) of the
 two files.
 
+### Length of a data grain
+
+`max_bytes` is the length of every grain of the output, not only a bound:
+`process` gets that many bytes, zeroed, and all of them are committed as the
+grain's `grainSize`, 4096 where the output declares none. A shorter payload is
+followed by zeros, and no call commits fewer bytes for one tick. A reader that
+takes the payload's length from `grainSize` therefore needs an output that
+declares the exact length:
+
+```rust
+d.output(ANC)
+    .domain(TICK)
+    .format("video/smpte291")
+    .max_bytes(38)
+    .identity(Identity::L3);
+```
+
+Where the length changes from tick to tick, declare the longest one and let
+the content say where it ends, as the packet count and the data counts of
+ancillary packets do. An event output declares the room for its
+[envelope](../concepts/mxl-io.md#event-envelope).
+
 ### Defaults
 
 | Key | Default |
@@ -199,7 +221,7 @@ two files.
 | input caps, offset, margin | the input's formats, 0, `auto` |
 | family cardinality | 1 to 1 |
 | L3 video output verify | `sampled` |
-| data or event output maxBytes | 4096 |
+| data or event output maxBytes | 4096, [all of them committed](#length-of-a-data-grain) |
 | nmos | IS-04, IS-05 and IS-12 off; no `workers`, see [IS-12](../concepts/nmos.md#is-12-device-model) |
 | platforms | linux/amd64, linux/arm64 |
 | telemetry maxHz | 25 |
