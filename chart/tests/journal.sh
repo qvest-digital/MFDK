@@ -11,8 +11,9 @@ cleanup() {
 trap cleanup EXIT
 kind create cluster --name "$name" --image "$NODE_IMAGE" --wait 180s
 kind load docker-image --name "$name" "$1"
-cp -R chart/fixtures/timecode "$work/chart"
-helm package chart/mfdk-chart -d "$work/chart/charts"
+cargo run --locked -p mfdk-chart --bin mfdk-render -- \
+    --descriptor examples/timecode/mfdk.descriptor.json --image "$1" --version 0.1.0 \
+    --out "$work/chart" --library chart/mfdk-chart
 echo '{"args":{"bits":165}}' >"$work/command.json"
 
 state() {
