@@ -43,7 +43,8 @@ evidence for one, and the [marks](../../skills/mfdk-port/references/audit.md#mar
 | inputs of several rates | video and data at the domain's rate, audio at its own. The MFDK converts no rate: a video or data input of another one reads its [fill](../concepts/mxl-io.md#input-state-and-source) |
 | settings fixed at start | [parameters](../reference/declarations.md#attributes) |
 | settings changed on air | [commands](../reference/declarations.md#commands), which `reduce` applies to the state |
-| history, such as a delay line or a filter | the function's own fields, in a component declared `unbounded` with a size limit ([field types](../reference/declarations.md#field-types)) |
+| a phase, a count or a ramp kept from step to step | computed from the tick's index and the index a command applied at; the component stays `stateless` ([State class](../reference/declarations.md#state-class)) |
+| memory of earlier input, such as a delay line or a filter | the function's own fields, in a component declared `unbounded` with a size limit ([State class](../reference/declarations.md#state-class)) |
 | stored state | nothing reads the old store: the function starts on its declared defaults and takes commands |
 | its control API | [fixed routes](../reference/http-api.md#routes) below `/api/v1`, one per command, with [roles](../reference/http-api.md#identity-and-roles). A function adds no route |
 | its web page | files the function [serves](../reference/http-api.md#a-functions-own-ui), calling the new routes |
@@ -108,11 +109,17 @@ which one stays.
 1. The computation goes into `compute/`, as code that depends on its
    arguments alone. Its `clippy.toml` lists what it may not call.
 2. The declarations go into `src/lib.rs`: ports, domain, parameters, commands
-   and state. `process` hands each tick to `compute`.
+   and state. `process` hands each tick to `compute`. The scaffold counts its
+   ticks and is `unbounded`: declare what your function
+   [needs](../reference/declarations.md#state-class). For audio or video, start
+   from [an example](first-function.md#write-audio-or-video).
 3. The scaffold's counter goes, and `src/main.rs`, `tests/no_alloc.rs` and
    the scenario change with it, as in
    [Write another function](first-function.md#write-another-function).
-4. The changed declarations make the test `mfdk_descriptor_is_current` fail.
+4. The scaffold's [profile](../reference/new.md#the-scaffold) offers every mode
+   as a guess. Choose the [modes](../reference/chart.md#modes) this function
+   offers and delete `.provisional()`; until then `mfdk check` lists it as open.
+5. The changed declarations make the test `mfdk_descriptor_is_current` fail.
    This writes `mfdk.descriptor.json` and `mfdk.lock.json` anew; read their
    diff:
 
@@ -169,6 +176,10 @@ It passes with the scaffold's `count` and fails, naming the tick, once
   last bits, as `compute/` takes `sin`, `exp` and the like from the software
   `libm`. Measure the largest difference and have it accepted in the audit
   before a test allows it.
+- A recording that contains an agreed `change` or `drop` stays as it is. The
+  test applies that one difference to the bytes it read, names its item and
+  compares the rest. Where it can be switched off in the old function, record
+  without it instead.
 - What `reduce` and `process` do, such as the tick a command applies at or
   the output while an input is missing, is tested with the
   [harness](../concepts/goldens.md#the-harness).
@@ -188,14 +199,28 @@ later changes and do not compare it with the old one.
 [Build the image](first-function.md#5-build-its-image),
 [render the chart](../reference/chart.md#rendering-a-chart) and try both on a
 local cluster. The runtime image holds no shell and few libraries: link a C
-library statically or add it to the image.
+library statically or add it to the image. To publish both, see
+[Function release](../reference/release.md).
+
+For the running system set the values for a
+[shared MXL domain](../reference/chart.md#share-a-flow-between-two-functions) and
+[`auth.mode`](../reference/http-api.md#identity-and-roles), without which every
+command answers 401.
 
 1. Run the new function beside the old one, on the same inputs, with output
-   flow ids of its own. Compare outputs, latency and load.
+   flow ids of its own. Compare outputs, latency and load. The MFDK has no
+   tool that compares two flows: write a small function that reads both, as
+   [probe](../../examples/probe/) reads several, and counts the differences in a
+   metric. A tick reads both at one index, so where the old function writes the
+   same content later or earlier, give the input that is ahead a content
+   offset. Content that depends on when the old function started cannot be
+   compared this way; there the recordings are the proof.
 2. Move the readers to the new flows. Or stop the old function and install the
    new one with the old output ids, which interrupts the output. The two never
    write one flow id at a time: once the old one commits after the new one,
-   the new one [stops](../concepts/mxl-io.md#flows-of-the-process).
+   the new one [stops](../concepts/mxl-io.md#flows-of-the-process). An old
+   function that wrote no MXL flow has no ids to take over: its readers move to
+   the new flows, or a function that sends them on in the old format comes first.
 3. Move the clients of the control API, the NMOS controllers, dashboards and
    alerts.
 4. Keep the old function installable until the new one has proved itself. To

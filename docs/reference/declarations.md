@@ -186,6 +186,31 @@ emits the test that checks the committed descriptor and lock, see
 and `mfdk_derive`: not generic and never inlined, so every binary that
 runs the function calls the same compiled code.
 
+Tick k of a domain with block B covers the indices `kB` to `(k+1)B - 1` of
+the domain's rate, counted from the TAI epoch, not from the start of the
+process: `t.index()` is the first. A command is in the state from the first
+tick that starts at or after its apply point. In `reduce`, `ctx.index(D)` is the
+first index at or after that point, so with a block above 1 it can lie before
+that tick; `ctx.index(D).next_multiple_of(B)` is the tick's first index.
+
+### State class
+
+`stateless`, the default, is right exactly when `process` needs nothing from
+an earlier tick: each output follows from `t.index()`, the inputs read in this
+tick, the parameters and the replicated state. That covers more than it seems:
+
+- a tone's phase or a running count, computed from `t.index()`;
+- a ramp or a fade, computed from the index `reduce` stored when the command
+  applied, as [gain](../../examples/gain/) does.
+
+A filter's memory, a delay line, a hold or an average over earlier input is
+content from earlier ticks: declare `StateClass::Unbounded` and
+`signal_state_max_bytes`. A running set of such a function cannot take a
+raised compute version
+[by an update](../concepts/limits.md#which-updates-keep-the-output), so do not
+declare it without need. [Join classes](../concepts/joins.md#join-classes) says
+what the set does with either.
+
 An input declared with `InputDecl::caps_from_plan()` gets its
 capabilities from `Component::plan` instead of a fixed list. Both forms
 use a nonempty subset of the input formats. A frame is a maximum. An

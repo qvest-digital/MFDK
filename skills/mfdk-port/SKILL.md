@@ -82,7 +82,8 @@ Test each agreed `change` for its new behaviour.
 
 - A difference on a `keep` item is a fault in the port. Never adjust a
   recording, a test or a tolerance to make it pass; a tolerance is the user's
-  decision.
+  decision. An agreed difference inside a recording is applied in the test, as
+  the guide says.
 - A difference no item covers goes back to step 2.
 - Golden rows take generated inputs and say nothing about the old function.
   Bless them after the comparison passes.

@@ -36,13 +36,17 @@ failing case or a standard shows that the code is wrong.
 
 | mark | when |
 |---|---|
-| keep | it is deliberate, and the MFDK can carry it unchanged |
+| keep | it is deliberate, or the user decided to keep it, and the MFDK can carry it unchanged |
 | change | the port behaves differently, by a fix or because the MFDK does it another way; say who notices |
 | drop | it is not ported; say who loses it |
 | ask | the user has to decide: every unknown that anyone outside the process can notice, and any other item in doubt |
 
 An unknown that nobody outside the process can notice is changed or dropped
 without asking; its row says "not noticeable, because ...".
+
+An answered `ask` gets the mark the user chose, and its row quotes the answer.
+Where the answer says why the behaviour is there, that is evidence and sets the
+origin; where it only decides what to do, the origin stays unknown.
 
 | | |
 |---|---|

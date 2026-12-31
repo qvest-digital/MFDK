@@ -14,9 +14,25 @@ range of indices of the function's clock domain, for the function's own
 tests. It opens no MXL domain, reads no clock and starts no RT thread.
 It writes no row.
 
+```rust
+let mut h = Harness::<Gain>::with_config(config).input(SRC, Synth::IndexStamp);
+h.command_at(96, cmd);
+let run = h.run(0..480);
+run.audio(OUT, 96); // the bytes of the tick that starts at index 96
+```
+
+`new()` takes the default parameters, `members` names a family's ports, and
+`outcome`, `data` and `video` read a tick as `audio` does, whose bytes are
+each channel's 32-bit floats, one channel after the other. In the MFDK
+checkout, `cargo doc --locked --no-deps -p mfdk --features harness` writes the
+full list to `target/doc/mfdk/test/`; without the feature it is missing.
+
 - Commands apply at their index, before the tick whose range holds it;
   commands at one index apply in the order given. A command at or after
-  the range's end is refused.
+  the range's end is refused. A running function applies a command that falls
+  inside a block one tick later, at the first tick that
+  [starts at or after it](../reference/declarations.md#function): put a test's
+  commands at the start of a tick.
 - An input is fed from a synth, or reads `Missing` on every tick. A synth
   never changes under its name; a changed generator gets a new name.
   `index-stamp@1` fills a data grain with the tick's index as
