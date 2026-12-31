@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.0-rc.2](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.1...v0.1.0-rc.2) (2026-12-31)
+
+
+### Features
+
+* **cli:** ship skills to port a function and to upgrade one without a checkout ([d296378](https://github.com/qvest-digital/MFDK/commit/d296378f5a506ce68d0c8877a4176cdc37d89616))
+
+
+### Bug Fixes
+
+* **cli:** move functions from release to release in the upgrade skill ([d296378](https://github.com/qvest-digital/MFDK/commit/d296378f5a506ce68d0c8877a4176cdc37d89616))
+* **golden:** apply a command inside a block at the next tick, as the runtime does ([d296378](https://github.com/qvest-digital/MFDK/commit/d296378f5a506ce68d0c8877a4176cdc37d89616))
+
+
+### Build System
+
+* **deps:** bump golang.org/x/text from 0.9.0 to 0.39.0 in /chart/tests ([#293](https://github.com/qvest-digital/MFDK/issues/293)) ([68aa3eb](https://github.com/qvest-digital/MFDK/commit/68aa3eb3389700faf8754f5f64515a78cad4b443))
+
 ## [0.1.0-rc.1](https://github.com/qvest-digital/MFDK/releases/tag/v0.1.0-rc.1) (2026-12-31)
 
 The first release candidate of the MFDK, a Rust library with a C interface for writing media functions on Media eXchange Layer (MXL) flows.
