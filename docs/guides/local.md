@@ -7,7 +7,8 @@ of its own: a directory in shared memory that also holds the flows it reads.
 It uses the scaffold `demo` and its image `demo:local`, from
 [Your first function](first-function.md#5-build-its-image), and the builder
 image from [Install](install.md#5-start-a-function). It also needs `jq` and
-`curl`. Run every command in one shell, in the MFDK checkout. For another
+`curl`, and step 5 `python3`. `examples/flow.py` is in the releases after
+0.1.0-rc.2. Run every command in one shell, in the MFDK checkout. For another
 function change `fn`, the image and the ports.
 
 ```mermaid
@@ -64,6 +65,9 @@ A function on a pull domain starts the same way.
 
 Where nothing turns ready, `docker logs mfdk-local` says why: a refused start
 ends in an `exit.failed` record ([Start checks](../concepts/runtime.md#start-checks)).
+The container stays: remove it with `docker rm -f mfdk-local` before the next
+try. Where port 8080 or 9090 of this machine is taken, change the number after
+`127.0.0.1:` in `-p`, and in the `curl` commands with it.
 
 ## 3. Read an output
 
