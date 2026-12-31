@@ -49,7 +49,6 @@ fn a_project_sync_writes_the_skills_the_link_and_the_manifest() {
     for file in [
         "mfdk-check/SKILL.md",
         "mfdk-develop/SKILL.md",
-        "mfdk-develop/references/port.md",
         "mfdk-upgrade/SKILL.md",
     ] {
         let path = skills.join(file);
@@ -59,7 +58,9 @@ fn a_project_sync_writes_the_skills_the_link_and_the_manifest() {
             "{printed}"
         );
     }
-    assert!(!skills.join("mfdk-new").exists());
+    for user in ["mfdk-new", "mfdk-port"] {
+        assert!(!skills.join(user).exists(), "{user}");
+    }
     assert!(printed.contains(".mfdk-skills.json\n"), "{printed}");
     assert_eq!(
         fs::read_link(root.join(".claude/skills")).unwrap(),
@@ -141,10 +142,39 @@ fn a_copy_the_sync_wrote_is_replaced_and_a_skill_that_left_is_removed() {
     assert!(skills.join("mfdk-old/SKILL.md").is_file());
 }
 
-// The user scope gets mfdk-new under $HOME, beside skills of the user's
-// own, and refuses one of the user's own in its place.
+// A file that leaves a skill still shipped, as mfdk-develop's port
+// reference did, goes on the next sync with its directory; the skill stays.
 #[test]
-fn a_user_sync_writes_mfdk_new_and_leaves_the_users_skills_alone() {
+fn a_file_that_left_a_shipped_skill_is_removed_from_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    fs::create_dir_all(&root).unwrap();
+    exit(&sync(&root, &home, &[]), 0);
+    let port = root.join(".agents/skills/mfdk-develop/references/port.md");
+    fs::create_dir_all(port.parent().unwrap()).unwrap();
+    fs::write(&port, "older\n").unwrap();
+    let mut m = manifest(&root.join(".mfdk-skills.json"));
+    m["files"]["mfdk-develop/references/port.md"] =
+        mfdk_describe::descriptor::sha256(b"older\n").into();
+    fs::write(root.join(".mfdk-skills.json"), m.to_string()).unwrap();
+
+    let out = sync(&root, &home, &[]);
+    exit(&out, 0);
+    assert!(
+        stdout(&out).contains("mfdk-develop/references/port.md\n"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!port.parent().unwrap().exists());
+    assert!(root.join(".agents/skills/mfdk-develop/SKILL.md").is_file());
+    let out = sync(&root, &home, &[]);
+    assert_eq!(stdout(&out), "the skills are current\n");
+}
+
+// The user scope gets its three skills under $HOME, beside skills of the
+// user's own, and refuses one of the user's own in their place.
+#[test]
+fn a_user_sync_writes_its_skills_and_leaves_the_users_own_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
     fs::create_dir_all(&root).unwrap();
@@ -152,14 +182,22 @@ fn a_user_sync_writes_mfdk_new_and_leaves_the_users_skills_alone() {
     fs::write(home.join(".agents/skills/mine/SKILL.md"), "mine\n").unwrap();
     let out = sync(&root, &home, &["--user"]);
     exit(&out, 0);
-    let path = home.join(".agents/skills/mfdk-new/SKILL.md");
-    assert!(
-        stdout(&out).contains(&format!("wrote {}\n", path.display())),
-        "{}",
-        stdout(&out)
-    );
+    for skill in ["mfdk-new", "mfdk-port", "mfdk-upgrade"] {
+        let path = home.join(format!(".agents/skills/{skill}/SKILL.md"));
+        assert!(path.is_file(), "{skill}");
+        assert!(
+            stdout(&out).contains(&format!("wrote {}\n", path.display())),
+            "{}",
+            stdout(&out)
+        );
+    }
     assert!(home.join(".agents/skills/.mfdk-skills.json").is_file());
-    assert!(!home.join(".agents/skills/mfdk-check").exists());
+    for project in ["mfdk-check", "mfdk-develop"] {
+        assert!(
+            !home.join(".agents/skills").join(project).exists(),
+            "{project}"
+        );
+    }
     assert_eq!(
         fs::read_to_string(home.join(".agents/skills/mine/SKILL.md")).unwrap(),
         "mine\n"

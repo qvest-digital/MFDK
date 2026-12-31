@@ -1,11 +1,13 @@
 ---
 name: mfdk-develop
-description: Change an MFDK media function - its commands, parameters, state, outputs or computation - and bless its golden rows with `mfdk bless`. Use when asked to add, change or remove behaviour of a function built with the MFDK, or to port an existing media function to the MFDK.
+description: Change an MFDK media function - its commands, parameters, state, outputs or computation - and bless its golden rows with `mfdk bless`. Use when asked to add, change or remove behaviour of a function built with the MFDK.
 ---
 
 # mfdk-develop
 
-Porting an existing function: read `references/port.md` first.
+To move a function that is not on the MFDK yet, follow the
+[`mfdk-port`](https://github.com/qvest-digital/MFDK/blob/main/skills/mfdk-port/SKILL.md)
+skill first; `mfdk skills sync --user` installs it.
 
 ## Where things go
 
@@ -77,8 +79,9 @@ cargo test --locked
 mfdk check
 ```
 
-`mfdk check` and `mfdk bless` run in the builder image the CI names,
-or at a pin between releases in a local one, by
+Both `mfdk check` and `mfdk bless` load libmxl. Run them directly where
+`mfdk` is on `PATH`, is the pinned MFDK's and finds libmxl; else in the
+builder image the CI names, or at a pin between releases in a local one, by
 [this `docker run`](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#in-the-builder-image).
 The other arch's tests and goldens skip with reason `ci` on a host;
 its CI cell runs them natively. A `ci` skip is no pass.

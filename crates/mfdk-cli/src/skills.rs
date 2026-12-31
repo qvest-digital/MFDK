@@ -5,7 +5,7 @@
 //! ```text
 //! project   <root>/.agents/skills/<skill>/...   <root>/.mfdk-skills.json
 //!           <root>/.claude/skills -> ../.agents/skills, when absent
-//! --user    $HOME/.agents/skills/mfdk-new/...   $HOME/.agents/skills/.mfdk-skills.json
+//! --user    $HOME/.agents/skills/<skill>/...    $HOME/.agents/skills/.mfdk-skills.json
 //! ```
 //!
 //! A file is replaced or removed only while it holds what the manifest
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::bless::Fail;
 
 /// The project skills, by path below the skills directory.
-pub(crate) const PROJECT: [(&str, &str); 4] = [
+pub(crate) const PROJECT: [(&str, &str); 3] = [
     (
         "mfdk-check/SKILL.md",
         include_str!("../../../skills/mfdk-check/SKILL.md"),
@@ -34,20 +34,27 @@ pub(crate) const PROJECT: [(&str, &str); 4] = [
         include_str!("../../../skills/mfdk-develop/SKILL.md"),
     ),
     (
-        "mfdk-develop/references/port.md",
-        include_str!("../../../skills/mfdk-develop/references/port.md"),
+        "mfdk-upgrade/SKILL.md",
+        include_str!("../../../skills/mfdk-upgrade/SKILL.md"),
+    ),
+];
+
+/// The user skills: those that start with no function checkout, or with
+/// one whose own skills are older.
+const USER: [(&str, &str); 3] = [
+    (
+        "mfdk-new/SKILL.md",
+        include_str!("../../../skills/mfdk-new/SKILL.md"),
+    ),
+    (
+        "mfdk-port/SKILL.md",
+        include_str!("../../../skills/mfdk-port/SKILL.md"),
     ),
     (
         "mfdk-upgrade/SKILL.md",
         include_str!("../../../skills/mfdk-upgrade/SKILL.md"),
     ),
 ];
-
-/// The user skill, for a machine with no function checkout yet.
-const USER: [(&str, &str); 1] = [(
-    "mfdk-new/SKILL.md",
-    include_str!("../../../skills/mfdk-new/SKILL.md"),
-)];
 
 const FORMAT: &str = "mfdk-skills/v1";
 

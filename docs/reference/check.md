@@ -27,7 +27,9 @@ The builder image holds `mfdk`, libmxl and the toolchains the steps need.
 This uses the image under the name step 5 of
 [Install](../guides/install.md#5-start-a-function) gives it. Run it in the
 function's checkout; other `mfdk` commands take the place of
-`mfdk check --format json`.
+`mfdk check --format json`. The published builder of a
+[release](images.md#release), `ghcr.io/qvest-digital/mfdk-builder:<version>`,
+takes the place of `mfdk-builder:host` for a function pinned at it.
 
 ```sh
 docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" mfdk-builder:host sh -euc '

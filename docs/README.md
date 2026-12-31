@@ -18,7 +18,7 @@ a part works; reference pages list what it holds.
   checks and image.
 - [`mfdk new`](reference/new.md): the scaffold of a function, its
   refusals, the MFDK it pins and the files it writes.
-- [Skills and `mfdk skills sync`](reference/skills.md): the four skills
+- [Skills and `mfdk skills sync`](reference/skills.md): the five skills
   the MFDK ships, where a sync writes them, its manifest and what it
   refuses.
 

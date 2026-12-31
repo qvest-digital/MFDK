@@ -1,15 +1,16 @@
 # Skills and `mfdk skills sync`
 
-The MFDK ships four skills for the agents that work on a function, each
+The MFDK ships five skills for the agents that work on a function, each
 a `SKILL.md` with `name` and `description` frontmatter, in `skills/`,
 embedded in the `mfdk` binary:
 
 | skill | scope | job |
 |---|---|---|
 | `mfdk-new` | user | create a function with `mfdk new`, list its provisional decisions |
-| `mfdk-develop` | project | change or port a function, bless its golden rows; `references/port.md` for a port |
+| `mfdk-port` | user | move an existing function, in any language, to the MFDK and compare the two |
+| `mfdk-develop` | project | change a function, bless its golden rows |
 | `mfdk-check` | project | run `mfdk check`, read the report, fix what fails |
-| `mfdk-upgrade` | project | take a bump of the `mfdk` dependency |
+| `mfdk-upgrade` | user and project | move a function to another MFDK release or commit |
 
 ```
 mfdk skills sync [--user]
@@ -17,14 +18,17 @@ mfdk skills sync [--user]
 
 ```
 project, in the current directory      --user
-.agents/skills/<skill>/...              $HOME/.agents/skills/mfdk-new/...
+.agents/skills/<skill>/...              $HOME/.agents/skills/<skill>/...
 .claude/skills -> ../.agents/skills     (no link)
 .mfdk-skills.json                       $HOME/.agents/skills/.mfdk-skills.json
 ```
 
 `mfdk new` writes the project skills into the repository it scaffolds;
-`mfdk skills sync` writes the ones of the `mfdk` that runs it. The
-manifest, `mfdk-skills/v1`, holds the sha256 of each file written, by
+`mfdk skills sync` writes the ones of the `mfdk` that runs it. The user
+skills are for work that starts without a function on the MFDK, or with
+one at an older release. They are the machine's own copy: run
+`mfdk skills sync --user` again with a newer `mfdk` to renew them.
+The manifest, `mfdk-skills/v1`, holds the sha256 of each file written, by
 path below the skills directory:
 
 ```json

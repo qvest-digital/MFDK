@@ -89,7 +89,8 @@ golden rows, [Golden rows](../concepts/goldens.md), `check` runs a
 function's checks in one run, [`mfdk check`](../reference/check.md),
 `new` writes a new function's repository, [`mfdk
 new`](../reference/new.md), and `skills sync` writes the MFDK's agent
-skills, [Skills](../reference/skills.md). `bless` and `new` load libmxl,
+skills, [Skills](../reference/skills.md): with `--user`, the ones a coding
+agent starts, ports or upgrades a function with, into `~/.agents/skills`. `bless` and `new` load libmxl,
 as does the golden step of `check`, so the later steps run both in a
 container without installing libmxl on the host.
 

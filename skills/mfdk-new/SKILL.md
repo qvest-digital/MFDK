@@ -1,14 +1,26 @@
 ---
 name: mfdk-new
-description: Create a media function repository with the MFDK's `mfdk new` and list the decisions it leaves to the user. Use when asked to start, scaffold or create a new media function with the MFDK.
+description: Create a media function repository with the MFDK's `mfdk new` and list the decisions it leaves to the user. Use when asked to start, scaffold, write or create a new media function, such as a video, audio or data processor, generator or analyser on MXL flows.
 ---
 
 # mfdk-new
 
-`mfdk` runs in the MFDK builder image, `ghcr.io/qvest-digital/mfdk-builder`:
-it holds the CLI and the domain runtime that golden mode loads. Step 5 of the
-[install guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/install.md#5-start-a-function)
-pulls the one of a release and has the `docker run` to use. `--arch host`
+To move an existing function to the MFDK, start with the `mfdk-port` skill.
+
+Run `mfdk` directly where it is on `PATH`. Where it is not, or it says that
+it was built without `MFDK_SOURCE_REV` or cannot open libmxl, run it in the
+builder image of a release, `ghcr.io/qvest-digital/mfdk-builder:<version>`,
+by the `docker run` in step 5 of the
+[install guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/install.md#5-start-a-function),
+with that image in place of `mfdk-builder:host`. The newest release, its
+`v` not part of `<version>`:
+
+```
+git -c versionsort.suffix=- ls-remote --refs --sort=-v:refname \
+  https://github.com/qvest-digital/MFDK 'refs/tags/v*' | head -n 1
+```
+
+`--arch host`
 blesses this machine's arch; without it `mfdk new <name>` blesses the
 other arch's rows too, which needs emulation on the host.
 

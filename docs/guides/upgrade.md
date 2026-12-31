@@ -211,7 +211,10 @@ save_images || { echo "Backup failed. Stop before building." >&2; false; }
 ```
 
 Stop on any failure. Step 7 can also clean up a partial backup.
-From the clean checkout, build the new images as in
+Where `$new` is the commit of a [release](../reference/images.md#release),
+take its published images with the commands of
+[Start a function](install.md#5-start-a-function) and skip the build below.
+Else, from the clean checkout, build the new images as in
 [Install](install.md#3-build-the-domain-runtime).
 
 ```sh
