@@ -253,14 +253,14 @@
                 "type": "string"
               },
               "groupHint": {
-                "pattern": "^[^:]+:[^:]+$",
+                "pattern": "^[^:]*[^: \\t\\r\\n][^:]*:[^:]*[^: \\t\\r\\n][^:]*$",
                 "type": "string"
               },
               "id": {
                 "type": "string"
               },
               "label": {
-                "minLength": 1,
+                "pattern": "[^ \\t\\r\\n]",
                 "type": "string"
               },
               "mediaType": {
