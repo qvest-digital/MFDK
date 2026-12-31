@@ -1531,6 +1531,7 @@ fn describe_ports<'a, 'l, F: Entry>(
         guard: replica::guard(&booking.descriptor),
         raise: booking.timing["raiseMs"].as_u64().unwrap_or(0) * 1_000_000,
         single_seen: Mutex::default(),
+        fills: Arc::default(),
         domain_id: nmos::domain_id(&booking.domain).unwrap_or_default(),
     })
 }

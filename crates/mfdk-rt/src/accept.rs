@@ -77,6 +77,29 @@ pub fn judge(
     followed: &[Essence],
     accept: impl FnOnce(&FlowDef) -> Result<(), Refuse>,
 ) -> Judged {
+    judge_prepared(
+        spec,
+        tick,
+        committed,
+        (carried, own),
+        followed,
+        None,
+        accept,
+    )
+}
+
+/// As [`judge`], of the definition the entry carries or the replica's own,
+/// with the black grain of the flow where `prepared` holds it, which takes
+/// long to render.
+pub fn judge_prepared(
+    spec: &InputSpec,
+    tick: (Rate, u64),
+    committed: u64,
+    (carried, own): (Option<&str>, Option<&str>),
+    followed: &[Essence],
+    prepared: Option<Vec<u8>>,
+    accept: impl FnOnce(&FlowDef) -> Result<(), Refuse>,
+) -> Judged {
     let of_committed = |def: &&str| digest(def) == committed;
     let Some(def) = carried.filter(of_committed).or(own.filter(of_committed)) else {
         return Judged {
@@ -93,7 +116,7 @@ pub fn judge(
         digest: committed,
         rate,
         fill: match (spec.fill, rate) {
-            (Fill::Black, _) => black(&def).unwrap_or_default(),
+            (Fill::Black, _) => prepared.or_else(|| black(&def)).unwrap_or_default(),
             (Fill::Silence, Some(rate)) => zeros(tick, rate),
             _ => Vec::new(),
         },

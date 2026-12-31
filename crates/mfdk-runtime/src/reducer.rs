@@ -608,11 +608,8 @@ where
                 self.feeder.enable(o, k, on);
             }
         }
-        while let Some(change) = self.inputs.next() {
-            if self.feeder.change(change.clone()).is_err() {
-                return false;
-            }
-            self.inputs.pushed();
+        if !self.inputs.hand_over(&mut self.feeder) {
+            return false;
         }
         if let Some(change) = self.margin.1 {
             if self.feeder.margin(change).is_err() {

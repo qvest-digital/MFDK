@@ -3,8 +3,9 @@
 //! opened. Its methods read the inputs, start the log and judge a flow.
 
 use std::env;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use mfdk_describe::describe::{Component, Ui};
@@ -27,7 +28,7 @@ use serde_json::{Value, json};
 use crate::exit::Exit;
 use crate::{
     ClockDomain, INPUTS_WAIT, PUBLISH, Threads, ahead_ns, arrivals, auth, bounds, fixed,
-    floor_source, is05_commands, margin, obs, observer, replica, routes, single, start,
+    floor_source, inputs, is05_commands, margin, obs, observer, replica, routes, single, start,
     starting_margin, wait_signal,
 };
 
@@ -57,6 +58,8 @@ pub(crate) struct Instance<'a, 'l, F: Component> {
     pub raise: u64,
     /// What the arrival observer last saw of each input of a singleton.
     pub single_seen: Mutex<Vec<arrivals::Seen>>,
+    /// The black grains of the inputs' flows, from the arrival observer.
+    pub fills: Arc<inputs::Fills>,
     /// What `/delivering` serves until the lane runs: every output pending.
     pub undelivered: Value,
     pub domain_id: String,
@@ -380,7 +383,13 @@ impl<F: Component> Instance<'_, '_, F> {
                 r.exchange.with(|c, now| c.record_arrival(input, late, now));
             }
         };
+        let (inputs, fills) = (&self.inputs, &self.fills);
         let report = |now: &[arrivals::Seen]| {
+            for ((input, spec), seen) in (0..).zip(inputs).zip(now) {
+                if let Some(def) = &seen.def {
+                    fills.prepare(input, spec, def);
+                }
+            }
             if let Some(r) = replica {
                 let records = arrivals::records(now);
                 let readable = (0..64)
@@ -394,15 +403,21 @@ impl<F: Component> Instance<'_, '_, F> {
             }
             *seen.lock().unwrap_or_else(|e| e.into_inner()) = now.to_vec();
         };
-        let observed = arrivals::observe(
-            self.libmxl,
-            &self.booking.domain,
-            (&self.inputs, routes),
-            (self.clock.rate, self.clock.block),
-            stop,
-            arrival,
-            report,
-        );
+        // Reported from a thread of its own: a grain rendered between two
+        // polls would add its time to an audio input's lateness.
+        let observed = thread::scope(|s| {
+            let (send, reports) = mpsc::channel::<Vec<arrivals::Seen>>();
+            s.spawn(move || reports.iter().for_each(|now| report(&now)));
+            arrivals::observe(
+                self.libmxl,
+                &self.booking.domain,
+                (&self.inputs, routes),
+                (self.clock.rate, self.clock.block),
+                stop,
+                arrival,
+                |now| drop(send.send(now.to_vec())),
+            )
+        });
         if let Err(e) = observed {
             arrivals::failed(&e);
         }

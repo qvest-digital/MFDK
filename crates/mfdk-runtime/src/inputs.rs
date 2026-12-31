@@ -14,17 +14,19 @@
 //!   state or judged flow differs from the last pushed -> Change { from: k }
 //! ```
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
-use mfdk_describe::describe::{FlowDef, Refuse};
+use mfdk_describe::describe::{Fill, FlowDef, Refuse};
 use mfdk_describe::tick::InputState;
-use mfdk_mxl::flow::{Essence, lateness};
+use mfdk_mxl::flow::{Essence, black, digest, lateness, media};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::observe::{Observed, RESYNC_NS};
-use mfdk_rt::accept::{Judged, Refusal, judge};
+use mfdk_rt::accept::{Judged, Refusal, judge_prepared};
 use mfdk_rt::lane::InputSpec;
-use mfdk_rt::params::{Change, Flow, Route};
+use mfdk_rt::params::{Change, Feeder, Flow, Route, Unpushed};
 use mfdk_rt::schedule::Schedule;
+use mfdk_rt::setup;
 use mfdk_time::{IndexMath, Rate};
 use serde_json::json;
 
@@ -102,16 +104,53 @@ pub fn history_short(
     Ok(())
 }
 
+/// Per input, the black grain of its newest flow, rendered before the
+/// reducer needs it: rendering one on the reducer's thread can take longer
+/// than the lane waits for a tick's params.
+#[derive(Default)]
+pub struct Fills(Mutex<BTreeMap<u16, (u64, Vec<u8>)>>);
+
+impl Fills {
+    /// Renders the grain of input `input`, of `spec`, for its flow's
+    /// definition `def`, unless it is held.
+    pub fn prepare(&self, input: u16, spec: &InputSpec, def: &str) {
+        let digest = digest(def);
+        let known = |(d, _): &(u64, _)| *d == digest;
+        if spec.fill != Fill::Black || self.held().get(&input).is_some_and(known) {
+            return;
+        }
+        let Some(mut grain) = black(&media(def)) else {
+            return;
+        };
+        // Refused, the lane counts it as it takes the grain.
+        setup::prefault_and_lock(&mut grain);
+        self.held().insert(input, (digest, grain));
+    }
+
+    /// The grain held for input `input`'s flow of `digest`, once.
+    fn take(&self, input: u16, digest: u64) -> Option<Vec<u8>> {
+        let mut held = self.held();
+        held.get(&input).filter(|(d, _)| *d == digest)?;
+        held.remove(&input).map(|(_, grain)| grain)
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<u16, (u64, Vec<u8>)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Per input, the state and judged flow pushed last; the changes to push.
 pub struct InputChanges {
     replaying: bool,
     specs: Vec<InputSpec>,
     /// The domain's rate and the indices a tick holds.
     tick: (Rate, u64),
+    /// The flow without its fill, which goes with the change.
     last: Vec<(InputState, Option<Flow>)>,
     /// Per input, the committed digest and this replica's judgment of it,
     /// kept once judged: the definition of a digest does not change.
     judged: Vec<Option<(u64, Judged)>>,
+    fills: Arc<Fills>,
     /// Per input, the video essences of the outputs that follow it.
     followed: Vec<Vec<Essence>>,
     /// Per input, whether its history in force was below its need.
@@ -142,6 +181,7 @@ impl InputChanges {
             tick,
             last,
             judged: vec![None; specs.len()],
+            fills: Arc::default(),
             followed: vec![Vec::new(); specs.len()],
             short: vec![false; specs.len()],
             commands: specs.iter().map(command).collect(),
@@ -216,6 +256,23 @@ impl InputChanges {
         self.announcements.pop_front();
     }
 
+    /// Takes the black grains `fills` holds instead of rendering them.
+    pub fn prepared(&mut self, fills: Arc<Fills>) {
+        self.fills = fills;
+    }
+
+    /// Pushes the queued changes to `feeder`; false once one is refused,
+    /// which stays queued.
+    pub(crate) fn hand_over<P>(&mut self, feeder: &mut Feeder<P>) -> bool {
+        while let Some(change) = self.pending.pop_front() {
+            if let Err(Unpushed::Busy(c) | Unpushed::Covered(c)) = feeder.change(change) {
+                self.pending.push_front(c);
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn pop(&mut self) -> Option<Change> {
         self.pending.pop_front()
     }
@@ -288,14 +345,25 @@ impl InputChanges {
             let kept = |(d, j): &(u64, Judged)| {
                 committed.is_some_and(|f| f.digest == *d) && j.flow != Flow::Unjudged
             };
+            let mut fill = Vec::new();
             if !self.judged[i].as_ref().is_some_and(kept) {
                 self.judged[i] = committed.map(|f| {
                     let own = own.get(i).and_then(Option::as_deref);
                     let followed = &self.followed[i];
                     let carried = f.definition.as_deref();
-                    let judged = judge(spec, self.tick, f.digest, carried, own, followed, |def| {
-                        accept(spec, def)
-                    });
+                    let prepared = self.fills.take(input, f.digest);
+                    let mut judged = judge_prepared(
+                        spec,
+                        self.tick,
+                        f.digest,
+                        (carried, own),
+                        followed,
+                        prepared,
+                        |def| accept(spec, def),
+                    );
+                    if let Flow::Judged { fill: f, .. } = &mut judged.flow {
+                        fill = std::mem::take(f);
+                    }
                     if let Some(r) = &judged.refused {
                         refusals.push((i, r.clone()));
                     }
@@ -339,11 +407,15 @@ impl InputChanges {
             {
                 o.input_change(i, state, closed, k);
             }
+            let mut change = flow.clone().filter(|f| last_flow.as_ref() != Some(f));
+            if let Some(Flow::Judged { fill: taken, .. }) = &mut change {
+                *taken = fill;
+            }
             self.pending.push_back(Change {
                 from: k,
                 input: i,
                 state,
-                flow: flow.clone().filter(|f| last_flow.as_ref() != Some(f)),
+                flow: change,
                 route,
             });
             (*last_state, *last_flow) = (state, flow);
@@ -351,14 +423,9 @@ impl InputChanges {
         refusals
     }
 
-    /// The change to push next, until [`InputChanges::pushed`].
+    /// The change to push next.
     pub fn next(&self) -> Option<&Change> {
         self.pending.front()
-    }
-
-    /// The change [`InputChanges::next`] gave is pushed.
-    pub fn pushed(&mut self) {
-        self.pending.pop_front();
     }
 }
 
@@ -465,6 +532,7 @@ mod tests {
     use mfdk_replica::entry::Body;
 
     use super::*;
+    use mfdk_rt::accept::judge;
 
     // A followed input holds the lane while it has no committed flow with
     // its definition, and the hold says why from what this replica reads:
@@ -574,11 +642,40 @@ mod tests {
 
     fn changes(inputs: &mut InputChanges) -> Vec<Change> {
         let mut changes = Vec::new();
-        while let Some(c) = inputs.next() {
-            changes.push(c.clone());
-            inputs.pushed();
+        while let Some(c) = inputs.pop() {
+            changes.push(c);
         }
         changes
+    }
+
+    // The black grain rendered before the flow is judged is the very buffer
+    // the lane gets: the reducer neither renders nor copies one. Without one
+    // held, or for another flow, it renders the grain itself.
+    #[test]
+    fn a_prepared_black_grain_is_handed_over_as_it_is() {
+        use mfdk_replica::observe::Flow as Entered;
+        let fills = Arc::new(Fills::default());
+        let mut inputs = InputChanges::new(vec![spec("in")], tick());
+        inputs.prepared(fills.clone());
+        fills.prepare(0, &spec("in"), &def(48));
+        let held = fills.held()[&0].1.as_ptr();
+        let mut observed = Observed::default();
+        for (k, width) in [(1, 48), (2, 96)] {
+            let definition = Some(def(width));
+            let digest = digest(&def(width));
+            let entry = (k * 20 * MS, Entered { digest, definition });
+            observed.flow.entry(0).or_default().push(entry);
+            let at = (k, k * 20 * MS);
+            inputs.at(&observed, at, &[None], takes, Default::default());
+            let Some(Flow::Judged { fill, .. }) = inputs.pop().unwrap().flow else {
+                panic!("not judged");
+            };
+            assert_eq!(fill, black(&def(width)).unwrap());
+            assert!(k > 1 || fill.as_ptr() == held, "rendered or copied");
+            assert_eq!(fills.held().is_empty(), k == 1, "handed over once");
+            // Held again for a lane built anew, and then of another flow.
+            fills.prepare(0, &spec("in"), &def(48));
+        }
     }
 
     // An input committed down is filled from the first tick that starts at

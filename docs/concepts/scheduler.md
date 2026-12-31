@@ -48,6 +48,9 @@ A lane starts at the first tick due at least the build lead, 50 ms, from
 now and starting no earlier than the build point, if any. The process
 chooses it once the lane is built, its memory locked and its inputs
 open, so a slow set-up delays the start and uses up no catch-up budget.
+The black grain of each input that fills with black is rendered before
+that too, and that of a flow the input changes to before the engine
+reports the flow: rendering one takes milliseconds.
 The build point is P of
 [Geometry from an input](runtime.md#geometry-from-an-input). A replica checks
 each candidate at the margin its contact core applies at the tick's
