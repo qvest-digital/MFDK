@@ -23,7 +23,7 @@ use std::{env, fs, process, ptr};
 
 use mfdk_mxl::domain::{Absent, Domain, Error};
 use mfdk_mxl::envelope::{Envelope, EnvelopeWriter};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Scan};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Label, Mismatch, Scan};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::{Failure, Slot, settle};
 use mfdk_mxl::write::WriteError;
@@ -1117,7 +1117,21 @@ fn a_flow_another_process_holds_survives_collection_and_is_taken_over() {
     // Another definition stays a configuration error.
     let other = domain.grain_writer(&def(5, rate(50, 1), video(96))).err();
     assert_eq!(other.map(|e| e.exit_code()), Some(78));
-    let mut w = domain.grain_writer(&d).unwrap();
+    // So does the flow of a writer that is no MFDK output, of equal media:
+    // it holds no tag and its label is not this output's. An older release
+    // of this output labelled it alike.
+    let output = |function: &str| FlowDef {
+        label: Label {
+            text: "Studio 1".into(),
+            function: Some(function.into()),
+        },
+        ..d.clone()
+    };
+    match domain.grain_writer(&output("gain out")).err() {
+        Some(Error::Definition { fields, .. }) => assert_eq!(fields, ["label"]),
+        other => panic!("{other:?}"),
+    }
+    let mut w = domain.grain_writer(&output(&d.label.text)).unwrap();
     let r = domain.reader(&d.id, Format::Video, rate(50, 1)).unwrap();
     let mut grain = w.open(I).unwrap();
     grain.payload().fill(0x5a);

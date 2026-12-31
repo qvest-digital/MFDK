@@ -474,16 +474,20 @@ mfdk:
 
 Without them the label is `<function> <port>` and the group hint comes from
 the [declaration](nmos.md#port-groups-and-receiver-capabilities). The
-description is always the label. The NMOS Flow carries all three and the Sender the group hint; the labels of the Sender and
-the Source stay the port's name.
+description is always the label. The NMOS Flow carries all three and the
+Sender the group hint; the labels of the Sender and the Source stay the
+port's name.
 
 A changed text shows once the flow is created anew. A flow taken over from a
 writer that still holds it keeps the old one. Replicas may differ in them
-during an update.
+during an update, and as they restart one by one, the merged flow never ends:
+it can keep the old text while the NMOS Flow already shows the new one, until
+whatever merges the members creates it anew.
 
-The tag `urn:x-mfdk:function` holds the function's name. A flow with the same
-id and media that another function writes is refused by it, exit 78; a flow
-without the tag is compared by the other fields.
+The tag `urn:x-mfdk:function` holds `<function> <port>`. By it an output
+refuses a flow of its id and media that another function or port writes, exit
+78. Of a flow without the tag it compares the label with that text, which is
+the label older releases gave it.
 
 Releases up to 0.1.0-rc.2 do not know the tag. One that starts while a newer
 release still writes the flow exits 78 with `exists with another definition:

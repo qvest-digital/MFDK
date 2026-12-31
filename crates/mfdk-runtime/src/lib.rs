@@ -1914,7 +1914,12 @@ fn port_hint(
         }
         None => mfdk_nmos::caps::hint(port, name),
     };
-    let hint = hint.ok_or_else(|| Exit::refused(format!("invalid group for {name}")))?;
+    let hint = hint.ok_or_else(|| {
+        Exit::refused(match set {
+            Some(set) => format!("io.json: groupHint {set:?} of {name} is not <group>:<role>"),
+            None => format!("invalid group for {name}"),
+        })
+    })?;
     if !port["nmos"].is_null() && !hints.insert(hint.clone()) {
         return Err(Exit::refused(format!(
             "duplicate {} group hint {hint}",
@@ -1990,7 +1995,7 @@ fn outputs<'c>(
                 id: slot.map_or_else(|| id.clone(), |slot| member_flow_id(id, slot)),
                 label: Label {
                     text: (texts.label.clone()).unwrap_or_else(|| format!("{function} {name}")),
-                    function: Some(function.to_owned()),
+                    function: Some(format!("{function} {name}")),
                 },
                 group_hint: port_hint(out, name, texts.group_hint.as_deref(), &mut hints)?,
                 lateness: None,
@@ -3439,6 +3444,10 @@ mod tests {
             for bad in ["pgm:Video", &first, "pgm", "pgm:", ":Video", "a:b:c"] {
                 assert!(set(bad, &mut senders).is_err(), "{bad}");
             }
+            assert_eq!(
+                set("pgm", &mut senders).unwrap_err().message,
+                "io.json: groupHint \"pgm\" of aux is not <group>:<role>"
+            );
             family["role"] = json!("Audio");
         }
     }
@@ -3492,7 +3501,7 @@ mod tests {
         );
         let label = &specs[2].def.label;
         assert_eq!(label.text, "Studio 1");
-        assert_eq!(label.function.as_deref(), Some("fn"));
+        assert_eq!(label.function.as_deref(), Some("fn aux-1"));
         assert_eq!(specs[2].def.group_hint, "studio:Data");
     }
 
