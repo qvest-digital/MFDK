@@ -36,7 +36,7 @@ use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
 use mfdk_describe::family::{Families, Members, resolve};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
 use mfdk_describe::tick::{
-    Entry, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
+    Entry, Frame, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
 };
 use mfdk_mxl::flow::{Essence, FlowDef, Scan, Unresolved, black_planes, check_scan, geometry};
 use mfdk_rt::fpenv;
@@ -128,7 +128,11 @@ enum Layout {
     /// after the other.
     Audio { channels: usize, samples: usize },
     /// A v210 grain of `bytes`, `stride` bytes a line.
-    Video { stride: usize, bytes: usize },
+    Video {
+        stride: usize,
+        bytes: usize,
+        frame: Frame,
+    },
 }
 
 impl Layout {
@@ -137,6 +141,13 @@ impl Layout {
             Layout::Data | Layout::Events => DATA_GRAIN_BYTES as usize,
             Layout::Audio { channels, samples } => channels * samples * 4,
             Layout::Video { bytes, .. } => bytes,
+        }
+    }
+
+    fn frame(self) -> Option<Frame> {
+        match self {
+            Layout::Video { frame, .. } => Some(frame),
+            _ => None,
         }
     }
 
@@ -150,6 +161,7 @@ impl Layout {
             }),
             Essence::Video {
                 ref media_type,
+                width,
                 height,
                 scan,
                 ..
@@ -161,7 +173,12 @@ impl Layout {
                     height / 2
                 };
                 let stride = bytes / lines.max(1) as usize;
-                Some(Layout::Video { stride, bytes })
+                let frame = Frame { width, height };
+                Some(Layout::Video {
+                    stride,
+                    bytes,
+                    frame,
+                })
             }
             _ => None,
         }
@@ -1008,6 +1025,10 @@ impl Inputs for Synthed {
     fn source(&self, _: &str) -> Option<Source<'_>> {
         None
     }
+
+    fn frame(&self, port: &str) -> Option<Frame> {
+        self.find(port, |l| l.frame().is_some())?.layout.frame()
+    }
 }
 
 /// The output grains of one tick, as [`Grain::lend`] fills them.
@@ -1063,6 +1084,11 @@ impl Slots {
 }
 
 impl Outputs for Slots {
+    fn frame(&self, port: &str) -> Option<Frame> {
+        let i = self.names.iter().position(|name| name == port)?;
+        self.grains[i].layout.frame()
+    }
+
     fn grain(&mut self, port: &str) -> &mut [u8] {
         match self.take(port) {
             Some(i) => {
@@ -1173,6 +1199,10 @@ mod tests {
         let video = Layout::Video {
             stride: 4,
             bytes: 16,
+            frame: Frame {
+                width: 1,
+                height: 4,
+            },
         };
         let audio = Layout::Audio {
             channels: 1,
@@ -1276,6 +1306,10 @@ mod tests {
         let video = Layout::Video {
             stride: 128,
             bytes: 2 * 128,
+            frame: Frame {
+                width: 48,
+                height: 2,
+            },
         };
         let lines = grain(Synth::IndexStamp, 1023, video);
         let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());

@@ -51,7 +51,7 @@ extern "C" {
  * a newer minor than the library's and one older than MFDK_ABI_MINOR_MIN,
  * the last minor that changed a struct in place. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 12
+#define MFDK_ABI_MINOR 13
 #define MFDK_ABI_MINOR_MIN 12
 
 /* Clang's nonblocking function effect where the compiler has it. With
@@ -526,20 +526,28 @@ typedef struct mfdk_tick_info {
     uint64_t tai_ns; /* TAI of the first index */
 } mfdk_tick_info;
 
-/* An input's bytes, valid until process returns. */
+/* An input's bytes, valid until process returns. From minor 13 a video
+ * input's width and height, in pixels, of the flow it takes, else 0. A
+ * grain of an interlaced flow holds one field, half the lines. A repeated
+ * grain can still be of the flow before: check len of MFDK_FILLED. */
 typedef struct mfdk_view {
     uint32_t struct_size;
     const uint8_t* data;
     size_t len;
+    uint32_t width;
+    uint32_t height;
 } mfdk_view;
 
 /* An output's bytes, valid until process returns. A data grain arrives
  * zeroed. A video grain holds what an earlier tick left there: process
- * writes every byte of it. */
+ * writes every byte of it. From minor 13 a video output's width and
+ * height as in mfdk_view, else 0. */
 typedef struct mfdk_slot {
     uint32_t struct_size;
     uint8_t* data;
     size_t len;
+    uint32_t width;
+    uint32_t height;
 } mfdk_slot;
 
 #define MFDK_INPUT_LIVE 0 /* read at the tick's index */

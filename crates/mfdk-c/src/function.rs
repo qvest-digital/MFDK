@@ -10,11 +10,11 @@ use mfdk::signal::{Reader, Undecodable, Writer};
 use mfdk::{
     ApplyCtx, AsValue, Audio, Commands, Component, Data, Describe, EntryPoints, Envelope,
     EnvelopeError, EnvelopeWriter, Event, Function, In, InputFlows, Out, Outcome, Parameters, Plan,
-    Port, Refuse, Reject, Snapshot, State, Tick, Vocabulary,
+    Port, Refuse, Reject, Snapshot, State, Tick, Video, Vocabulary,
 };
 use mfdk_describe::codec::Error;
 use mfdk_describe::declare::Command;
-use mfdk_describe::tick::{Entry, Ins, Outs, Samples, SamplesMut};
+use mfdk_describe::tick::{Entry, Frame, Ins, Outs, Samples, SamplesMut};
 use mfdk_describe::vocab::Type;
 use serde_json::Value;
 
@@ -222,6 +222,10 @@ impl Function for CFn {
 
 /// A fault of the C code: unwinds to the core's catch of reduce and
 /// derive, which records it as a fault and applies nothing.
+fn size(frame: Option<Frame>) -> (u32, u32) {
+    frame.map_or((0, 0), |f| (f.width, f.height))
+}
+
 fn fault(what: &'static str) -> ! {
     resume_unwind(Box::new(what))
 }
@@ -446,6 +450,19 @@ impl CTick<'_, '_> {
     pub fn input(&self, port: u32) -> Option<mfdk::Read<&[u8]>> {
         let name = self.input_of(port, &[MFDK_KIND_VIDEO, MFDK_KIND_DATA])?;
         Some(self.ins.get(In::<Data>::new(name)))
+    }
+
+    /// The width and height of input `port`'s flow, 0 for a data input and
+    /// where the host knows none.
+    pub fn input_frame(&self, port: u32) -> (u32, u32) {
+        let name = self.input_of(port, &[MFDK_KIND_VIDEO]);
+        size(name.and_then(|name| self.ins.frame(In::<Video>::new(name))))
+    }
+
+    /// As [`Self::input_frame`], of output `port`.
+    pub fn output_frame(&self, port: u32) -> (u32, u32) {
+        let name = self.output_of(port, &[MFDK_KIND_VIDEO]);
+        size(name.and_then(|name| self.outs.frame(Out::<Video>::new(name))))
     }
 
     /// The output `port`'s grain: borrowed from the host once per tick.

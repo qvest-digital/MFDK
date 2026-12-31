@@ -1,5 +1,6 @@
 /* What mfdk_harness_input feeds a data, video, audio and event input, read
  * by the rules mfdk_harness.h gives. */
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -71,6 +72,22 @@ static bool holds(mfdk_tick* t, uint64_t k) {
         return true;
     }
     if (mfdk_tick_input(t, IN, &v) != MFDK_OK || v.len == 0) return false;
+    bool video = kind == MFDK_KIND_VIDEO;
+    if (v.width != (video ? 48 : 0) || v.height != (video ? LINES : 0)) return false;
+    /* A view and a slot of the header before width: nothing past their
+     * struct_size is written. */
+    mfdk_view view;
+    mfdk_slot slot;
+    memset(&view, 0xa5, sizeof view);
+    memset(&slot, 0xa5, sizeof slot);
+    view.struct_size = offsetof(mfdk_view, width);
+    slot.struct_size = offsetof(mfdk_slot, width);
+    if (mfdk_tick_input(t, IN, &view) != MFDK_OK || view.data != v.data || view.len != v.len ||
+        mfdk_tick_output(t, OUT, &slot) != MFDK_OK || slot.len == 0)
+        return false;
+    uint32_t kept[] = {view.width, view.height, slot.width, slot.height};
+    for (int i = 0; i < 4; i++)
+        if (kept[i] != 0xa5a5a5a5) return false;
     if (kind == MFDK_KIND_DATA) {
         for (size_t i = 0; i + 8 <= v.len; i += 8)
             if (le(v.data + i, 8) != k) return false;

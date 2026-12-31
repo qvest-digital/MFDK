@@ -19,7 +19,7 @@
 //! ```
 
 use mfdk_describe::describe::{Fill, FlowDef, Refuse};
-use mfdk_mxl::flow::{Essence, Mismatch, black, digest, geometry, media, sample_rate};
+use mfdk_mxl::flow::{Essence, Mismatch, black, digest, frame_of, geometry, media, sample_rate};
 use mfdk_time::Rate;
 use serde_json::{Value, json};
 
@@ -115,6 +115,7 @@ pub fn judge_prepared(
     let flow = Flow::Judged {
         digest: committed,
         rate,
+        frame: frame_of(&def),
         fill: match (spec.fill, rate) {
             (Fill::Black, _) => prepared.or_else(|| black(&def)).unwrap_or_default(),
             (Fill::Silence, Some(rate)) => zeros(tick, rate),
@@ -230,6 +231,7 @@ mod tests {
         let black = |d: &str| Flow::Judged {
             digest: digest(&d48),
             rate: None,
+            frame: Some((48, 2)),
             fill: mfdk_mxl::flow::black(d).unwrap(),
         };
         let s = spec(Fill::Black, None);
@@ -254,6 +256,7 @@ mod tests {
         let empty = Flow::Judged {
             digest: d,
             rate: None,
+            frame: Some((48, 2)),
             fill: vec![],
         };
         assert_eq!(
@@ -283,6 +286,7 @@ mod tests {
         let want = Flow::Judged {
             digest: digest(&def),
             rate: Rate::new(48_000, 1),
+            frame: None,
             fill: vec![0; 1602 * 4],
         };
         assert_eq!(judged.flow, want);

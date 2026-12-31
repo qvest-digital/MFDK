@@ -258,6 +258,8 @@ pub unsafe extern "C" fn mfdk_harness_data(
         struct_size: 0,
         data: bytes.as_ptr(),
         len: bytes.len(),
+        width: 0,
+        height: 0,
     };
     // SAFETY: NULL or the caller's struct.
     if unsafe { decl::write(out, view) } {

@@ -97,6 +97,8 @@ pub enum Flow {
         digest: u64,
         /// The definition's sample rate, for an audio input.
         rate: Option<Rate>,
+        /// The definition's frame width and height, for a video input.
+        frame: Option<(u32, u32)>,
         /// The black grain a black fill renders from the definition, or a
         /// channel's zeros for the longest tick at its rate for a silence;
         /// empty for any other fill.
@@ -292,6 +294,7 @@ impl<P> Feeder<P> {
     /// are pushed in tick order. The fill it carries is written once and
     /// locked, as the tick thread hands it to `process`; a lock refused is
     /// counted.
+    #[expect(clippy::result_large_err, reason = "the caller keeps the change")]
     pub fn change(&mut self, mut change: Change) -> Result<(), Unpushed> {
         // Only this end writes `covered`.
         if change.from < self.shared.covered.0.load(Ordering::Relaxed) {
@@ -482,6 +485,7 @@ mod tests {
             flow: Some(Flow::Judged {
                 digest: 1,
                 rate: None,
+                frame: None,
                 fill,
             }),
             route: None,

@@ -783,6 +783,7 @@ mod tests {
         let judged = Flow::Judged {
             digest: digest(&def),
             rate: Rate::new(48_000, 1),
+            frame: None,
             fill: vec![0; 961 * 4],
         };
         for (definition, want) in [(Some(def.clone()), judged), (None, Flow::Unjudged)] {

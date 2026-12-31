@@ -650,6 +650,12 @@ fn follow(media_type: &str, followed: Option<(&str, (u32, u32))>) -> Result<Esse
     })
 }
 
+/// The frame width and height of the flow definition `def`; `None` where
+/// it states none.
+pub fn frame_of(def: &str) -> Option<(u32, u32)> {
+    frame(&serde_json::from_str(def).ok()?)
+}
+
 /// The frame width and height of a video flow definition, read as libmxl
 /// reads them: numbers, truncated to whole pixels.
 fn frame(def: &Value) -> Option<(u32, u32)> {

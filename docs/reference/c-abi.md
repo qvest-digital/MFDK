@@ -155,7 +155,7 @@ kind is `MFDK_ERR_PORT`.
 
 | port kind | input | output |
 |---|---|---|
-| video, data | `mfdk_tick_input`: the grain | `mfdk_tick_output`: the grain |
+| video, data | `mfdk_tick_input`: the grain and, for video, its flow's `width` and `height` | `mfdk_tick_output`: the grain and, for video, its flow's `width` and `height` |
 | audio | `mfdk_tick_input_samples`: one channel, in two parts | `mfdk_tick_output_samples`: one channel, in two parts |
 | event | `mfdk_tick_input_events`, `mfdk_tick_input_event`: the count, then each event | `mfdk_tick_output_event`: appends one event |
 
