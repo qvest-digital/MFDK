@@ -63,6 +63,8 @@ docker run --rm mfdk-example-timecode:local --mfdk-describe
 `--mfdk-describe` prints the function's descriptor, the JSON of what it
 declares.
 
+[Run a function on this machine](local.md) starts an image without a cluster.
+
 ## Other functions
 
 `images/Dockerfile` has targets for the examples only:
