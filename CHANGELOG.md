@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.0-rc.3](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.2...v0.1.0-rc.3) (2026-12-31)
+
+
+### Features
+
+* **cli:** print the version and the usage of `mfdk` ([92fd793](https://github.com/qvest-digital/MFDK/commit/92fd793e812b5e198ee18c9681ce9f48696f3f08))
+* **describe:** give compute code the frame size of its video ports ([92fd793](https://github.com/qvest-digital/MFDK/commit/92fd793e812b5e198ee18c9681ce9f48696f3f08))
+* **runtime:** set the label and group hint of an output per instance ([92fd793](https://github.com/qvest-digital/MFDK/commit/92fd793e812b5e198ee18c9681ce9f48696f3f08))
+
+
+### Bug Fixes
+
+* **cli:** say what a short MXL history stops and what it only narrows ([92fd793](https://github.com/qvest-digital/MFDK/commit/92fd793e812b5e198ee18c9681ce9f48696f3f08))
+* **runtime:** name the reason when a single instance refuses an input's flow ([92fd793](https://github.com/qvest-digital/MFDK/commit/92fd793e812b5e198ee18c9681ce9f48696f3f08))
+* **runtime:** pass the image self-check without real-time priority and without a network ([92fd793](https://github.com/qvest-digital/MFDK/commit/92fd793e812b5e198ee18c9681ce9f48696f3f08))
+* **runtime:** render an input's black fill before the first tick is chosen ([92fd793](https://github.com/qvest-digital/MFDK/commit/92fd793e812b5e198ee18c9681ce9f48696f3f08))
+
 ## [0.1.0-rc.2](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.1...v0.1.0-rc.2) (2026-12-31)
 
 
