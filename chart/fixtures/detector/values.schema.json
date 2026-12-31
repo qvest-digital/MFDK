@@ -195,7 +195,15 @@
               "domain": {
                 "type": "string"
               },
+              "groupHint": {
+                "pattern": "^[^:]+:[^:]+$",
+                "type": "string"
+              },
               "id": {
+                "type": "string"
+              },
+              "label": {
+                "minLength": 1,
                 "type": "string"
               },
               "mediaType": {

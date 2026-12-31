@@ -48,11 +48,42 @@ const LATENESS_TAGS: [&str; 4] = [
     "urn:x-mfdk:ordered-merge",
 ];
 
+/// The IS-04 group hint of a flow.
+const GROUP_HINT_TAG: &str = "urn:x-nmos:tag:grouphint/v1.0";
+
+/// The function that writes the flow.
+const FUNCTION_TAG: &str = "urn:x-mfdk:function";
+
+/// The text a flow definition holds as label and as description, alone from
+/// a plain string, and the function that writes the flow.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Label {
+    pub text: String,
+    /// Written as a tag, by which a writer tells the flow of another
+    /// function from its own, since the text is free.
+    pub function: Option<String>,
+}
+
+impl From<String> for Label {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for Label {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 /// The definition of a flow a writer creates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowDef {
     pub id: String,
-    pub label: String,
+    pub label: Label,
     /// The IS-04 group hint, `<group>:<role>`.
     pub group_hint: String,
     /// The output's write lateness W and earliest commit E, in
@@ -107,12 +138,15 @@ impl FlowDef {
         let rate = json!({"numerator": n, "denominator": d});
         let mut def = json!({
             "id": self.id,
-            "label": self.label,
-            "description": self.label,
-            "tags": {"urn:x-nmos:tag:grouphint/v1.0": [self.group_hint]},
+            "label": self.label.text,
+            "description": self.label.text,
+            "tags": {GROUP_HINT_TAG: [self.group_hint]},
             "parents": [],
         });
         let tags = &mut def["tags"];
+        if let Some(function) = &self.label.function {
+            tags[FUNCTION_TAG] = json!([function]);
+        }
         if let Some((write, earliest)) = self.lateness {
             for (tag, ns) in LATENESS_TAGS.into_iter().zip([write, earliest]) {
                 tags[tag] = json!([ns.to_string()]);
@@ -227,12 +261,15 @@ pub fn ordered_merge(def: &str) -> bool {
 /// A document that is not a JSON object differs in every field. The write
 /// lateness, earliest commit, shift and merge tags are left out: they
 /// describe the output's timing, not the flow, so a moved value is the
-/// same flow.
+/// same flow. So are the label, the description and the group hint, which
+/// an instance sets. The function's tag is compared where both have it.
 pub fn differing_fields(ours: &str, theirs: &str) -> Vec<String> {
     let parse = |s: &str| match serde_json::from_str(s) {
         Ok(Value::Object(mut map)) => {
+            map.remove("label");
+            map.remove("description");
             if let Some(Value::Object(tags)) = map.get_mut("tags") {
-                for tag in LATENESS_TAGS {
+                for tag in LATENESS_TAGS.into_iter().chain([GROUP_HINT_TAG]) {
                     tags.remove(tag);
                 }
             }
@@ -240,7 +277,17 @@ pub fn differing_fields(ours: &str, theirs: &str) -> Vec<String> {
         }
         _ => serde_json::Map::new(),
     };
-    let (ours, theirs) = (parse(ours), parse(theirs));
+    let (mut ours, mut theirs) = (parse(ours), parse(theirs));
+    let named = |map: &serde_json::Map<String, Value>| {
+        (map.get("tags")).is_some_and(|tags| tags.get(FUNCTION_TAG).is_some())
+    };
+    if named(&ours) != named(&theirs) {
+        for map in [&mut ours, &mut theirs] {
+            if let Some(Value::Object(tags)) = map.get_mut("tags") {
+                tags.remove(FUNCTION_TAG);
+            }
+        }
+    }
     let mut fields: Vec<String> = ours
         .keys()
         .chain(theirs.keys())
@@ -857,7 +904,7 @@ mod tests {
         let b = r#"{"id":"x","frame_width":1280,"interlace_mode":"progressive","label":"a"}"#;
         assert_eq!(differing_fields(a, b), ["frame_width", "interlace_mode"]);
         assert!(differing_fields(a, a).is_empty());
-        assert_eq!(differing_fields(a, "[]"), ["frame_width", "id", "label"]);
+        assert_eq!(differing_fields(a, "[]"), ["frame_width", "id"]);
     }
 
     // The write lateness, earliest commit, shift and merge tags describe
@@ -886,7 +933,41 @@ mod tests {
         let merged = merged.to_string();
         assert!(ordered_merge(&merged));
         assert!(differing_fields(&ours, &merged).is_empty());
-        assert_eq!(differing_fields(&ours, &flow(None, 0, "g:out")), ["tags"]);
+        assert!(differing_fields(&ours, &flow(None, 0, "g:out")).is_empty());
+    }
+
+    // A flow whose texts another release or instance setting gave is the
+    // same flow, so a writer takes it over. One of another function is not,
+    // though its media are equal; a flow written without the tag is judged
+    // by the rest.
+    #[test]
+    fn texts_are_no_difference_but_another_function_is() {
+        let flow = |text: &str, function: Option<&str>| {
+            FlowDef {
+                id: "f".into(),
+                label: Label {
+                    text: text.into(),
+                    function: function.map(str::to_owned),
+                },
+                group_hint: format!("{text}:Data"),
+                lateness: None,
+                its_shift: Vec::new(),
+                ordered_merge: false,
+                rate: rate(50, 1),
+                essence: Essence::Data { max_bytes: 64 },
+            }
+            .to_json()
+        };
+        let ours = flow("a", Some("one"));
+        let v: Value = serde_json::from_str(&ours).unwrap();
+        assert_eq!((&v["label"], &v["description"]), (&json!("a"), &json!("a")));
+        assert_eq!(v["tags"]["urn:x-mfdk:function"], json!(["one"]));
+        let renamed = flow("b", Some("one"));
+        assert!(differing_fields(&ours, &renamed).is_empty());
+        assert_eq!(differing_fields(&ours, &flow("a", Some("two"))), ["tags"]);
+        let untagged = flow("a", None);
+        assert!(differing_fields(&ours, &untagged).is_empty());
+        assert!(differing_fields(&untagged, &ours).is_empty());
     }
 
     // Copies of one flow carry the label, group hint and lateness tags of
@@ -917,7 +998,7 @@ mod tests {
         };
         let a = copy("a", Some((48_000_000, 30_000_000)), 1920);
         let b = copy("b", Some((49_000_000, 31_000_000)), 1920);
-        assert_eq!(differing_fields(&a, &b), ["description", "label", "tags"]);
+        assert_ne!(a, b);
         assert_eq!(media(&a), media(&b));
         assert_eq!(digest(&a), digest(&b));
         assert_eq!(digest(&a), digest(&copy("a", None, 1920)));

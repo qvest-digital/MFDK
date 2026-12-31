@@ -111,7 +111,21 @@ pub struct Booked {
     /// Its entry among the descriptor's ports of its direction: the
     /// literal port, or the family.
     pub entry: usize,
+    /// What io.json sets of an output flow's texts.
+    pub texts: Texts,
 }
+
+/// The texts of an output flow an instance may set; what it leaves out is
+/// generated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Texts {
+    pub label: Option<String>,
+    /// `<group>:<role>`.
+    pub group_hint: Option<String>,
+}
+
+/// A port io.json configures: its name, its flow id and its flow's texts.
+type Entry = (String, String, Texts);
 
 /// Adds this instance's ports, in the order the config hash takes them, to
 /// a refusal over that hash, which alone does not say that a release moved
@@ -218,8 +232,8 @@ pub fn check<F: Component>(
     // Every parameter the instance leaves out at its default.
     let values = config.to_value();
     let (ins, outs) = ports(&json("io.json")?)?;
-    let in_ports: Vec<&str> = ins.iter().map(|(p, _)| p.as_str()).collect();
-    let out_ports: Vec<&str> = outs.iter().map(|(p, _)| p.as_str()).collect();
+    let in_ports: Vec<&str> = ins.iter().map(|(p, ..)| p.as_str()).collect();
+    let out_ports: Vec<&str> = outs.iter().map(|(p, ..)| p.as_str()).collect();
     let families = resolve(&descriptor, &values, &in_ports, &out_ports)
         .map_err(|e| Exit::refused(format!("io.json: {e}")))?;
     let inputs = configured_ports("input", &component["inputs"], &ins, &families.inputs)?;
@@ -406,17 +420,13 @@ pub fn identity(
 fn configured_ports(
     direction: &str,
     declared: &Value,
-    configured: &[(String, String)],
+    configured: &[Entry],
     members: &Members,
 ) -> Result<Vec<Booked>, Exit> {
     let once = |name: &str| {
-        let ids: Vec<&String> = configured
-            .iter()
-            .filter(|(p, _)| p == name)
-            .map(|(_, id)| id)
-            .collect();
+        let ids: Vec<&Entry> = configured.iter().filter(|(p, ..)| p == name).collect();
         match ids[..] {
-            [id] => Ok(id.clone()),
+            [(_, id, texts)] => Ok((id.clone(), texts.clone())),
             _ => Err(Exit::refused(format!(
                 "io.json configures {direction} {name} {} times, not once",
                 ids.len()
@@ -431,10 +441,12 @@ fn configured_ports(
             Some(_) => members.get(name).cloned().unwrap_or_default(),
         };
         for name in names {
+            let (id, texts) = once(&name)?;
             ports.push(Booked {
-                id: once(&name)?,
                 name,
+                id,
                 entry,
+                texts,
             });
         }
     }
@@ -442,18 +454,27 @@ fn configured_ports(
 }
 
 /// The input and the output ports with their flow ids of an `io.json`:
-/// `[{"direction": "Input" | "Output", "port", "type": "MxlFlow", "id"}]`.
-#[expect(
-    clippy::type_complexity,
-    reason = "its one caller takes it apart at once"
-)]
-fn ports(io: &Value) -> Result<(Vec<(String, String)>, Vec<(String, String)>), Exit> {
+/// `[{"direction": "Input" | "Output", "port", "type": "MxlFlow", "id"}]`,
+/// an output with an optional `label` and `groupHint`.
+fn ports(io: &Value) -> Result<(Vec<Entry>, Vec<Entry>), Exit> {
     let Some(entries) = io.as_array() else {
         return Err(Exit::refused("io.json is not a list"));
     };
     let (mut ins, mut outs) = (Vec::new(), Vec::new());
     for entry in entries {
         let field = |k: &str| entry[k].as_str().map(str::to_owned);
+        let texts = Texts {
+            label: field("label"),
+            group_hint: field("groupHint"),
+        };
+        for key in ["label", "groupHint"] {
+            let text = entry[key].as_str().is_some_and(|t| !t.trim().is_empty());
+            if !entry[key].is_null() && (entry["direction"] != "Output" || !text) {
+                return Err(Exit::refused(format!(
+                    "io.json: {key} of entry {entry} is a text of an output, not empty"
+                )));
+            }
+        }
         match (
             field("direction"),
             field("port"),
@@ -461,10 +482,10 @@ fn ports(io: &Value) -> Result<(Vec<(String, String)>, Vec<(String, String)>), E
             field("id"),
         ) {
             (Some(d), Some(port), Some(t), Some(id)) if t == "MxlFlow" && d == "Input" => {
-                ins.push((port, id))
+                ins.push((port, id, texts))
             }
             (Some(d), Some(port), Some(t), Some(id)) if t == "MxlFlow" && d == "Output" => {
-                outs.push((port, id))
+                outs.push((port, id, texts))
             }
             _ => {
                 return Err(Exit::refused(format!(
@@ -489,7 +510,7 @@ mod tests {
         let release = |inputs: [&str; 2]| {
             let ports = inputs.map(|name| json!({"name": name}));
             let descriptor = json!({"components": [{"inputs": ports}]});
-            let ids = ["main", "aux"].map(|p| (p.to_owned(), format!("id-{p}")));
+            let ids = ["main", "aux"].map(|p| (p.to_owned(), format!("id-{p}"), Texts::default()));
             let (none, no) = (Families::default(), json!({}));
             let configured =
                 configured_ports("input", &ports.to_vec().into(), &ids, &none.inputs).unwrap();

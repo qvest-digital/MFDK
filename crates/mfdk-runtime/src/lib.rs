@@ -72,7 +72,7 @@ use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_describe::timing::Latency;
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, check_scan, geometry, lateness};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Label, Unresolved, check_scan, geometry, lateness};
 use mfdk_mxl::member_flow_id;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
@@ -104,6 +104,8 @@ use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::instance::Instance;
 use crate::reducer::Reduction;
 use crate::start::Booked;
+#[cfg(test)]
+use crate::start::Texts;
 use crate::supervisor::{State, Supervisor};
 use crate::verifier::Hashed;
 
@@ -1898,14 +1900,21 @@ fn fill(entry: &Value, constant: impl FnOnce() -> Vec<u8>) -> (Fill, Vec<u8>) {
     }
 }
 
+/// The group hint of a port, the one io.json sets before the declared one.
 /// Each direction has its own set, filled as the expanded ports are read.
 fn port_hint(
     port: &Value,
     name: &str,
+    set: Option<&str>,
     hints: &mut std::collections::BTreeSet<String>,
 ) -> Result<String, Exit> {
-    let hint = mfdk_nmos::caps::hint(port, name)
-        .ok_or_else(|| Exit::refused(format!("invalid group for {name}")))?;
+    let hint = match set.map(|set| set.split_once(':').unwrap_or((set, ""))) {
+        Some((group, role)) => {
+            mfdk_nmos::caps::hint(&json!({"group": group, "role": role, "kind": "data"}), name)
+        }
+        None => mfdk_nmos::caps::hint(port, name),
+    };
+    let hint = hint.ok_or_else(|| Exit::refused(format!("invalid group for {name}")))?;
     if !port["nmos"].is_null() && !hints.insert(hint.clone()) {
         return Err(Exit::refused(format!(
             "duplicate {} group hint {hint}",
@@ -1934,7 +1943,13 @@ fn outputs<'c>(
     let declared = &descriptor["components"][0]["outputs"];
     let mut hints = std::collections::BTreeSet::new();
     let mut specs = Vec::new();
-    for Booked { name, id, entry } in configured {
+    for Booked {
+        name,
+        id,
+        entry,
+        texts,
+    } in configured
+    {
         let out = &declared[entry];
         let refused = |why: String| Exit::refused(format!("output {name}: {why}"));
         let bytes = |k: &str| out[k].as_u64().and_then(|n| u16::try_from(n).ok());
@@ -1973,8 +1988,11 @@ fn outputs<'c>(
             name: name.clone(),
             def: FlowDef {
                 id: slot.map_or_else(|| id.clone(), |slot| member_flow_id(id, slot)),
-                label: format!("{function} {name}"),
-                group_hint: port_hint(out, name, &mut hints)?,
+                label: Label {
+                    text: (texts.label.clone()).unwrap_or_else(|| format!("{function} {name}")),
+                    function: Some(function.to_owned()),
+                },
+                group_hint: port_hint(out, name, texts.group_hint.as_deref(), &mut hints)?,
                 lateness: None,
                 its_shift: Vec::new(),
                 ordered_merge: slot.is_some() && descriptor::preference(out) == "Ordered",
@@ -2019,50 +2037,54 @@ fn inputs(
     let mut hints = std::collections::BTreeSet::new();
     configured
         .iter()
-        .map(|Booked { name, id, entry }| {
-            let input = &declared[entry];
-            if input["nmos"] == "receiver" {
-                port_hint(input, name, &mut hints)?;
-            }
-            let keys = &timing["inputs"][input["name"].as_str().unwrap_or_default()];
-            let caps = match &input["caps"] {
-                Value::String(_) => planned(input["name"].as_str().unwrap_or_default()),
-                caps => Some(caps.clone()),
-            }
-            .unwrap_or_default();
-            let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
-            let kind = input["kind"].as_str().unwrap_or_default();
-            let format = match kind {
-                "video" => Format::Video,
-                "audio" => Format::Audio,
-                _ => Format::Data,
-            };
-            let (fill, constant) = fill(input, || constant(Port::Input(name)));
-            let channels = count(&caps["channels"]).map_or(0, |c| c as usize);
-            if fill == Fill::Silence && channels == 0 {
-                return Err(Exit::refused(format!(
-                    "input {name}: a silence fill without a channel count in its caps"
-                )));
-            }
-            Ok(InputSpec {
-                name: name.clone(),
-                flow: id.clone(),
-                format,
-                events: kind == "event",
-                rate,
-                offset: keys["offset"].as_u64().unwrap_or(0),
-                floor: keys["floorMs"]
-                    .as_u64()
-                    .map(|ms| ms.saturating_mul(1_000_000)),
-                fill,
-                constant,
-                channels,
-                formats: (caps["formats"].as_array().into_iter().flatten())
-                    .filter_map(|f| f.as_str().map(str::to_owned))
-                    .collect(),
-                frame: count(&caps["frame"]["width"]).zip(count(&caps["frame"]["height"])),
-            })
-        })
+        .map(
+            |Booked {
+                 name, id, entry, ..
+             }| {
+                let input = &declared[entry];
+                if input["nmos"] == "receiver" {
+                    port_hint(input, name, None, &mut hints)?;
+                }
+                let keys = &timing["inputs"][input["name"].as_str().unwrap_or_default()];
+                let caps = match &input["caps"] {
+                    Value::String(_) => planned(input["name"].as_str().unwrap_or_default()),
+                    caps => Some(caps.clone()),
+                }
+                .unwrap_or_default();
+                let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+                let kind = input["kind"].as_str().unwrap_or_default();
+                let format = match kind {
+                    "video" => Format::Video,
+                    "audio" => Format::Audio,
+                    _ => Format::Data,
+                };
+                let (fill, constant) = fill(input, || constant(Port::Input(name)));
+                let channels = count(&caps["channels"]).map_or(0, |c| c as usize);
+                if fill == Fill::Silence && channels == 0 {
+                    return Err(Exit::refused(format!(
+                        "input {name}: a silence fill without a channel count in its caps"
+                    )));
+                }
+                Ok(InputSpec {
+                    name: name.clone(),
+                    flow: id.clone(),
+                    format,
+                    events: kind == "event",
+                    rate,
+                    offset: keys["offset"].as_u64().unwrap_or(0),
+                    floor: keys["floorMs"]
+                        .as_u64()
+                        .map(|ms| ms.saturating_mul(1_000_000)),
+                    fill,
+                    constant,
+                    channels,
+                    formats: (caps["formats"].as_array().into_iter().flatten())
+                        .filter_map(|f| f.as_str().map(str::to_owned))
+                        .collect(),
+                    frame: count(&caps["frame"]["width"]).zip(count(&caps["frame"]["height"])),
+                })
+            },
+        )
         .collect()
 }
 
@@ -2628,6 +2650,7 @@ mod tests {
             name: "out".into(),
             id: "f".into(),
             entry: 0,
+            texts: Texts::default(),
         }];
         let mut settled = Settled::default();
         let tick = |tick| Report::Tick {
@@ -2876,6 +2899,7 @@ mod tests {
             name: "out".into(),
             id: "f".into(),
             entry: 0,
+            texts: Texts::default(),
         }];
         let mut settled = Settled::default();
         for tick in [8, 7] {
@@ -3288,6 +3312,7 @@ mod tests {
             name: name.into(),
             id: format!("{name}-flow"),
             entry,
+            texts: Texts::default(),
         }
     }
 
@@ -3400,10 +3425,20 @@ mod tests {
         for names in [["mic-1", "mic-2"], ["mic-2", "mic-1"]] {
             let mut receivers = std::collections::BTreeSet::new();
             let mut senders = std::collections::BTreeSet::new();
-            let first = port_hint(&family, names[0], &mut receivers).unwrap();
-            assert_eq!(port_hint(&sender, "main", &mut senders).unwrap(), first);
-            assert!(port_hint(&family, names[1], &mut receivers).is_err());
-            assert!(port_hint(&sender, "aux", &mut senders).is_err());
+            let first = port_hint(&family, names[0], None, &mut receivers).unwrap();
+            assert_eq!(
+                port_hint(&sender, "main", None, &mut senders).unwrap(),
+                first
+            );
+            assert!(port_hint(&family, names[1], None, &mut receivers).is_err());
+            assert!(port_hint(&sender, "aux", None, &mut senders).is_err());
+            // A hint the instance sets replaces the declared one, under the
+            // same two rules.
+            let set = |hint, senders: &mut _| port_hint(&sender, "aux", Some(hint), senders);
+            assert_eq!(set("pgm:Video", &mut senders).unwrap(), "pgm:Video");
+            for bad in ["pgm:Video", &first, "pgm", "pgm:", ":Video", "a:b:c"] {
+                assert!(set(bad, &mut senders).is_err(), "{bad}");
+            }
             family["role"] = json!("Audio");
         }
     }
@@ -3413,11 +3448,12 @@ mod tests {
     #[test]
     fn output_members_take_their_family_entry() {
         let rate = Rate::new(50, 1).unwrap();
-        let configured = [
-            configured("out", 0),
-            configured("aux-0", 1),
-            configured("aux-1", 1),
-        ];
+        let mut texted = configured("aux-1", 1);
+        texted.texts = Texts {
+            label: Some("Studio 1".into()),
+            group_hint: Some("studio:Data".into()),
+        };
+        let configured = [configured("out", 0), configured("aux-0", 1), texted];
         let specs = outputs(
             &ported(),
             &json!({}),
@@ -3449,11 +3485,15 @@ mod tests {
         assert_eq!(specs[2].def.essence, Essence::Data { max_bytes: 32 });
         assert_eq!(
             (
-                specs[1].def.label.as_str(),
+                specs[1].def.label.text.as_str(),
                 specs[1].def.group_hint.as_str()
             ),
             ("fn aux-0", "aux-0:Data")
         );
+        let label = &specs[2].def.label;
+        assert_eq!(label.text, "Studio 1");
+        assert_eq!(label.function.as_deref(), Some("fn"));
+        assert_eq!(specs[2].def.group_hint, "studio:Data");
     }
 
     // An interlaced output runs at the field rate: a domain at the frame

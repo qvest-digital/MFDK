@@ -63,16 +63,16 @@ the new one:
 | in the old definition | in the new one | set |
 |---|---|---|
 | `id` | the id of the output in `mfdk.io`; a set's engines write flows of [derived ids](../reference/chart.md#merged-outputs) that are merged under it | per instance |
-| `label`, `description` | both `<function> <port>` | generated |
-| group hint, `urn:x-nmos:tag:grouphint/v1.0` | `.group()` and `.role()` of the output, else `<port>:Video`, `:Audio` or `:Data` ([Port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities)) | in the declaration |
-| other `tags` | none of the old ones; the MFDK adds tags of its own, `urn:x-mfdk:...`, on timing and merging | generated |
+| `label`, `description` | both the `label` of the output in `mfdk.io`, else `<function> <port>` | per instance, else generated |
+| group hint, `urn:x-nmos:tag:grouphint/v1.0` | the `groupHint` of the output in `mfdk.io`, else `.group()` and `.role()` of the output, else `<port>:Video`, `:Audio` or `:Data` ([Port groups](../concepts/nmos.md#port-groups-and-receiver-capabilities)) | per instance, else in the declaration |
+| other `tags` | none of the old ones; the MFDK adds tags of its own, `urn:x-mfdk:...`, on the function, timing and merging | generated |
 | `format`, `media_type` | the kind of the output and its `.format()` | in the declaration |
 | rate, frame size, channels, colour | the domain's rate and the output's geometry: a literal, a [parameter](../reference/declarations.md#attributes) or, for a video geometry, that of an input | in the declaration; per instance through a parameter |
 | `DID_SDID` of ancillary data | not written. `.anc()` lists the pairs in the descriptor only | in the declaration |
 | `parents` | empty | generated |
 
-A label, a description or a tag that somebody set per instance, or that a
-reader selects a flow by, is an item of the audit: nothing carries it.
+A tag of the old function's own that somebody set, or that a reader selects a
+flow by, is an item of the audit: nothing carries it.
 
 [Known limits](../concepts/limits.md) lists what a running function cannot
 do, such as which updates interrupt its output.

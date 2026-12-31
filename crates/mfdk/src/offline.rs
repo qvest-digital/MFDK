@@ -38,7 +38,9 @@ use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
 use mfdk_describe::tick::{
     Entry, Frame, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
 };
-use mfdk_mxl::flow::{Essence, FlowDef, Scan, Unresolved, black_planes, check_scan, geometry};
+use mfdk_mxl::flow::{
+    Essence, FlowDef, Label, Scan, Unresolved, black_planes, check_scan, geometry,
+};
 use mfdk_rt::fpenv;
 use mfdk_rt::host::Signal;
 use mfdk_time::{IndexMath, Rate};
@@ -189,7 +191,7 @@ impl Layout {
 fn flow(essence: Essence, rate: Rate) -> String {
     let def = FlowDef {
         id: String::new(),
-        label: String::new(),
+        label: Label::default(),
         group_hint: String::new(),
         lateness: None,
         its_shift: Vec::new(),
