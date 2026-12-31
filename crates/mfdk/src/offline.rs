@@ -7,10 +7,10 @@
 //!
 //! ```text
 //! for each tick k of the range, in order:
-//!   commands at an index before the tick's end -> reduce, derive -> params
-//!   synthesised inputs at k, zeroed outputs      -> process        -> outcome
-//!   k, outcome and output bytes                  -> a digest per output
-//! each command's index, name, effect and state   -> state hash
+//!   commands at an index up to k, not yet applied -> reduce, derive -> params
+//!   synthesised inputs at k, zeroed outputs       -> process        -> outcome
+//!   k, outcome and output bytes                   -> a digest per output
+//! each command's tick, name, effect and state     -> state hash
 //! ```
 //!
 //! A perturbed run computes the same, each tick on a thread of its own:
@@ -198,8 +198,8 @@ pub enum Error {
     /// An empty range, one that does not start on a tick, or one whose
     /// times overflow.
     Range,
-    /// A command at this index, at or after the range's end, where no tick
-    /// would apply it.
+    /// A command at this index, where no tick of the range starts at or
+    /// after it to apply it.
     AfterRange(u64),
     /// A state type outside the vocabulary's rules.
     Codec(String),
@@ -223,7 +223,10 @@ impl std::fmt::Display for Error {
             Error::UnknownInput(port) => write!(f, "no input named {port}"),
             Error::Range => f.write_str("the range is empty, starts off a tick or overflows"),
             Error::AfterRange(at) => {
-                write!(f, "a command at {at}, at or after the range's end")
+                write!(
+                    f,
+                    "a command at {at}, after the start of the range's last tick"
+                )
             }
             Error::Codec(e) => write!(f, "the state does not encode: {e}"),
             Error::Fault(at) => write!(f, "reduce faulted on the command at {at}"),
@@ -339,11 +342,16 @@ where
         if range.is_empty() || !range.start.is_multiple_of(block) {
             return Err(Error::Range);
         }
-        let mut commands: Vec<&(u64, F::Command)> = self.commands.iter().collect();
-        commands.sort_by_key(|(at, _)| *at);
-        if let Some((at, _)) = commands.last().filter(|(at, _)| *at >= range.end) {
-            return Err(Error::AfterRange(*at));
+        // The leader stamps on the grid of ticks: an instant inside a block
+        // applies at the next tick's start.
+        let mut commands = Vec::new();
+        for (at, cmd) in &self.commands {
+            match at.checked_next_multiple_of(block) {
+                Some(start) if start < range.end => commands.push((start, cmd)),
+                _ => return Err(Error::AfterRange(*at)),
+            }
         }
+        commands.sort_by_key(|(at, _)| *at);
         let mut pending = commands.into_iter().peekable();
 
         let state = Box::new(F::State::default());
@@ -375,8 +383,8 @@ where
         let mut k = range.start;
         while k < range.end {
             let end = k.checked_add(block).ok_or(Error::Range)?;
-            let due: Vec<&(u64, F::Command)> =
-                std::iter::from_fn(|| pending.next_if(|(at, _)| *at < end)).collect();
+            let due: Vec<(u64, &F::Command)> =
+                std::iter::from_fn(|| pending.next_if(|(at, _)| *at <= k)).collect();
             let digests = match mode {
                 Mode::Perturb(plain) => {
                     let stale = plain.get(&k) == Some(&Outcome::Write);
@@ -443,7 +451,7 @@ where
         setup: &Setup,
         math: &(dyn IndexMath + Sync),
         range: Range<u64>,
-        due: &[&(u64, F::Command)],
+        due: &[(u64, &F::Command)],
         stale: bool,
     ) -> Result<(Live<F>, Vec<u128>), Error> {
         thread::scope(|s| {
@@ -503,7 +511,7 @@ where
         setup: &Setup,
         math: &(dyn IndexMath + Sync),
         range: Range<u64>,
-        due: &[&(u64, F::Command)],
+        due: &[(u64, &F::Command)],
         rederive: bool,
         ins: &Synthed,
         outs: &mut Slots,

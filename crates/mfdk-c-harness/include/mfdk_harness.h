@@ -35,7 +35,8 @@ void mfdk_harness_free(mfdk_harness* h);
  *   (n * (c + 1) % 65536) / 65536 - 0.5. */
 mfdk_status mfdk_harness_input(mfdk_harness* h, mfdk_port input);
 
-/* Applies the command name with the arguments args_json at index. */
+/* Applies the command name with the arguments args_json at index, or, where
+ * that lies inside a block, at the start of the next tick. */
 mfdk_status mfdk_harness_command_at(mfdk_harness* h, uint64_t index, const char* name,
                                     const char* args_json, mfdk_buf* error);
 

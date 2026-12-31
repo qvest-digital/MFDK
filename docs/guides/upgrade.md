@@ -474,6 +474,16 @@ writes it beside the merged one. A row that differs at the same key is
 an unintended change, which bless refuses there; a raised compute
 version takes the new result:
 [Raise the compute version](first-function.md#4-raise-the-compute-version).
+
+A scenario of a domain with a block above 1 can differ without a change of
+yours: a command `at` an index inside a block, which the harness once applied
+in that block, now applies at the next tick, as a running function always did.
+What the function computes on air is the same, so keep the compute version:
+rename the scenario, delete the old `.json` and run
+`mfdk_bless --base HEAD --prune`. A command inside the range's last block is
+refused; extend the range by a block. A test of your own that expects the
+change inside the block needs the next tick's index.
+
 Both versions enter the compatibility key: see
 [A running set](#a-running-set) before installing the result.
 
