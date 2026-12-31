@@ -138,7 +138,9 @@ pub fn write(
         let packaged = Command::new("helm")
             .arg("package")
             .arg(library)
-            .arg("-d")
+            // The checkout's library is version 0.0.0 and refuses a chart
+            // of another contract.
+            .args(["--version", CONTRACT, "-d"])
             .arg(&charts)
             .output()
             .map_err(|e| Error(format!("helm: {e}")))?;

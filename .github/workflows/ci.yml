@@ -197,8 +197,8 @@ jobs:
           python3 -m unittest discover -s .agents/skills/docs-upkeep/scripts
           python3 .agents/skills/docs-upkeep/scripts/docs_check.py
 
-      # Until a release exists, the base's layout is the one to keep. The
-      # base is HEAD's first parent: the main a pull request's merge ref
+      # Each change keeps its base's layout, so main keeps every release's.
+      # The base is HEAD's first parent: the main a pull request's merge ref
       # was built on, or the main before a push. A main fetched afresh
       # could hold an addition the merge ref lacks.
       - name: The C ABI layout only grows
@@ -760,7 +760,9 @@ jobs:
       - name: Images
         run: |
           gunzip -c "$RUNNER_TEMP/kind-images.tar.gz" | docker load
-          docker tag mfdk-witness:ci ghcr.io/qvest-digital/mfdk-witness:0.0.0
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "WITNESS=ghcr.io/qvest-digital/mfdk-witness:$version" >> "$GITHUB_ENV"
+          docker tag mfdk-witness:ci "ghcr.io/qvest-digital/mfdk-witness:$version"
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/crd.yaml" \
             "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$MXL_K8S_REF/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
 
@@ -780,7 +782,7 @@ jobs:
           --node-image "$NODE_IMAGE"
           --image mfdk-smoke-timecode:ci
           --load mfdk-smoke-timecode:ci
-          --load ghcr.io/qvest-digital/mfdk-witness:0.0.0
+          --load "$WITNESS"
           --crd "$RUNNER_TEMP/crd.yaml"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -799,7 +801,7 @@ jobs:
             --checkout "$demo" --out target/mfdk/kind/demo \
             --node-image "$NODE_IMAGE" \
             --image mfdk-demo:ci --load mfdk-demo:ci \
-            --load ghcr.io/qvest-digital/mfdk-witness:0.0.0
+            --load "$WITNESS"
           jq -e '([.results[] | select(.status == "pass") | .id] |
             contains(["MFDK-KND-001","MFDK-RED-009","MFDK-CFG-004","MFDK-RED-001","MFDK-RED-007"])) and
             any(.results[]; .id == "MFDK-RED-009" and

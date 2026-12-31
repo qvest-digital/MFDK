@@ -196,8 +196,8 @@ runtime` exports for that arch. It holds that arch's sysroot only, so
 it builds and blesses for that arch, and a build for the other arch
 fails at its linker, `<triple>-clang`, which says why; `mfdk bless
 --arch all` there refuses before it compiles.
-[Start a function](../guides/install.md#5-start-a-function) builds it
-and scaffolds a function in it, and
+[Start a function](../guides/install.md#5-start-a-function) builds it at
+a commit without a release and scaffolds a function in it, and
 [Your first function](../guides/first-function.md#5-build-its-image)
 builds that function's image on it with `docker build`, Docker's own
 builder: the `docker` driver, which the `builder` CI job names as
@@ -238,14 +238,15 @@ builds the scaffold's `Dockerfile` in that builder on the runtime image
 of the commit, and runs `images/smoke.sh` on it. It checks first that `images/build.sh` refuses
 the builder from a tree with a change.
 
-The images are built and checked, not published.
+These jobs publish no image; a [release](#release) does.
 
 ## Release
 
-A tag `vX.Y.Z`, which release-please creates when its release pull
-request merges, starts `.github/workflows/release.yml`. It publishes to
-GitHub's container registry, at the version `X.Y.Z` that `Cargo.toml`
-holds at the tag:
+A tag `vX.Y.Z`, or `vX.Y.Z-rc.N` for a candidate, which release-please
+creates when its release pull request merges, starts
+`.github/workflows/release.yml`. It publishes to GitHub's container
+registry, at the version that `Cargo.toml` holds at the tag, `X.Y.Z`
+below:
 
 | artifact | reference |
 |---|---|

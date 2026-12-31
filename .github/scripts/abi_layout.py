@@ -1,7 +1,7 @@
 """Fails unless the C ABI's layout only grows from a base layout.
 
 Both layouts are bindgen's bindings of mfdk.h, crates/mfdk-c/src/bindings.rs:
-the base is the last release's, or main's until a release exists. Every
+the base is that of the main a change is built on. Every
 constant, type alias and function keeps its definition, every struct
 member its type and offset, and a member added later starts at or after
 the struct's base size, so it never lies in an older caller's tail

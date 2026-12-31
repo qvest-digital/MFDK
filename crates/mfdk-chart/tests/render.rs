@@ -109,13 +109,29 @@ fn a_descriptor_it_cannot_read_or_render_fails() {
     assert!(!out.join("Chart.yaml").exists());
 }
 
-// The library chart is not in a repository before the MFDK's first
-// release: with --library the chart carries it and renders offline.
+// With --library the chart carries the library and renders offline. The
+// copy's version stands in for the checkout's 0.0.0 in a released
+// mfdk-render: the library refuses a chart generated for another version.
 #[test]
 #[ignore = "needs helm; the kind job runs it"]
 fn with_the_library_the_chart_renders_offline() {
     let out = out("library");
-    let o = render_to(&out, Some(&root().join("chart/mfdk-chart")));
+    let library = out.join("mfdk-chart");
+    std::fs::create_dir_all(&out).unwrap();
+    let copied = Command::new("cp")
+        .arg("-r")
+        .arg(root().join("chart/mfdk-chart"))
+        .arg(&library)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let meta = library.join("Chart.yaml");
+    let text = std::fs::read_to_string(&meta).unwrap();
+    let other = text.replace("version: 0.0.0", "version: 0.0.1");
+    assert_ne!(other, text);
+    std::fs::write(&meta, other).unwrap();
+    let out = out.join("chart");
+    let o = render_to(&out, Some(&library));
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let packaged: Vec<_> = std::fs::read_dir(out.join("charts")).unwrap().collect();
     assert_eq!(packaged.len(), 1, "{packaged:?}");

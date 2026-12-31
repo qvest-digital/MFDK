@@ -56,9 +56,10 @@ kind delete cluster --name mfdk-demo
 ```
 
 Without `--library` the chart depends on `mfdk-chart` in its OCI
-repository, where no version is published before the MFDK's first
-release; with it, `helm package` puts the library chart from that
-directory into `charts/`, and the chart installs without the repository.
+repository, which holds the version of each
+[release](images.md#release); with it, `helm package` puts the library
+chart from that directory into `charts/` at the version of `mfdk-render`,
+and the chart installs without the repository.
 `mfdk-render` exits 0 when the chart is written, 1 when the descriptor
 cannot be read or has no chart, a file cannot be written or `helm
 package` fails, and 2 on a usage error.
@@ -797,7 +798,9 @@ has no [roll gate](#roll-gate) and does not refuse a changed mode.
 `chart/mfdk-chart/Chart.yaml` carries version 0.0.0. The fixture charts in
 `chart/fixtures` are generated against that version from the declarations
 in `crates/mfdk-chart/tests/fixtures.rs` and from the timecode example;
-`MFDK_BLESS=1 cargo test -p mfdk-chart` rewrites them.
+`MFDK_BLESS=1 cargo test -p mfdk-chart` rewrites them. They serve the
+chart's tests only: a binary of another MFDK version refuses their
+`mfdk.chartContract`.
 
 `chart/tests/check.sh` packages the library beside each fixture, runs its
 helm-unittest suites from `chart/tests/unit`, renders it in each mode in

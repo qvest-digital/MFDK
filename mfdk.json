@@ -6,10 +6,11 @@
       "customType": "regex",
       "managerFilePatterns": ["/^Cargo\\.toml$/"],
       "matchStrings": [
-        "\nmfdk = \\{ git = \"https://github\\.com/qvest-digital/MFDK\", rev = \"(?<currentDigest>[0-9a-f]{40})\" \\} # (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+        "\nmfdk = \\{ git = \"https://github\\.com/qvest-digital/MFDK\", rev = \"(?<currentDigest>[0-9a-f]{40})\" \\} # (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+(?:-rc\\.[0-9]+)?)"
       ],
       "depNameTemplate": "qvest-digital/MFDK",
       "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver",
       "autoReplaceStringTemplate": "\nmfdk = { git = \"https://github.com/qvest-digital/MFDK\", rev = \"{{newDigest}}\" } # {{newValue}}"
     },
     {
@@ -19,7 +20,7 @@
       "matchStringsStrategy": "recursive",
       "matchStrings": [
         "\\n  (?:check|ci):(?:\\n+    [^\\n]*)*",
-        "\\n    container: \\$\\{\\{ vars\\.MFDK_BUILDER \\|\\| '(?<depName>ghcr\\.io/qvest-digital/mfdk-builder):(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)' \\}\\}"
+        "\\n    container: \\$\\{\\{ vars\\.MFDK_BUILDER \\|\\| '(?<depName>ghcr\\.io/qvest-digital/mfdk-builder):(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+(?:-rc\\.[0-9]+)?)' \\}\\}"
       ],
       "datasourceTemplate": "docker"
     }
@@ -38,13 +39,13 @@
       "matchPackageNames": ["ghcr.io/qvest-digital/mfdk-builder", "ghcr.io/qvest-digital/mfdk-runtime"],
       "overrideDatasource": "github-tags",
       "overridePackageName": "qvest-digital/MFDK",
-      "extractVersion": "^v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$",
+      "extractVersion": "^v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+(?:-rc\\.[0-9]+)?)$",
       "versioning": "semver"
     },
     {
       "matchDatasources": ["github-tags"],
       "matchPackageNames": ["qvest-digital/MFDK"],
-      "allowedVersions": "/^v?[0-9]+\\.[0-9]+\\.[0-9]+$/",
+      "allowedVersions": "/^v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-rc\\.[0-9]+)?$/",
       "groupName": "mfdk",
       "groupSlug": "mfdk-{{newMajor}}.{{newMinor}}.{{newPatch}}",
       "minimumGroupSize": 6,

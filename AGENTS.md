@@ -75,7 +75,7 @@ the same change, and tests of removed behaviour are deleted.
 
 - ASCII only, in code, comments, documentation, commit messages and pull
   requests: `-` or `--` for dashes, straight quotes, `->` for arrows, `...`
-  for an ellipsis.
+  for an ellipsis. Only `CHANGELOG.md`, which release-please writes, is not.
 - Plain language: short sentences, concrete words, facts. Say what a
   component does and what it needs, not what it should be used for. Leave
   out behaviour not verified by reading the source, running it, or an
@@ -131,8 +131,10 @@ release-please reads one changelog entry per squash, from that subject:
 Merging a change is not a release. The release-please workflow opens or
 updates a release pull request, and merging that one cuts the tag `vX.Y.Z`
 and the GitHub release. Versions stay below 1.0.0 until the C ABI is
-frozen: the first release is 0.1.0, and a breaking change bumps the minor
-version.
+frozen. Releases are candidates, `0.1.0-rc.N`, which GitHub marks as
+pre-releases; each release pull request raises N, for a breaking change
+too. A `Release-As: 0.1.0` footer cuts the final one. After it a breaking
+change bumps the minor version.
 
 release-please writes `CHANGELOG.md` and the version, in
 `[workspace.package]` of `Cargo.toml` and in every local package of

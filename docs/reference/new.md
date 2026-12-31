@@ -32,7 +32,7 @@ A name the runtime's own series or log events take, such as `mxl-gain`,
 [the names the descriptor refuses](descriptor.md#names-and-limits-across-the-document-including-metrics-and-logevents).
 `--arch` is `bless`'s: `all`, the default, writes rows for both
 triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
-The builder of [Install](../guides/install.md#5-start-a-function) holds
+A builder [Install](../guides/install.md#5-start-a-function) builds holds
 one arch and needs `--arch host`; without it `mfdk new` fails after the
 build.
 
@@ -82,7 +82,8 @@ Renovate they stay as generated.
 
 ### A builder for CI
 
-Local builds and tests end before publication. This optional CI setup
+A scaffold pinned at a [release](images.md#release) commit runs its CI in
+the published builder and skips this. For another pin, this optional setup
 requires native builds on both architectures, registry credentials to
 push tags and create the index, and permission to set Actions variables
 in the function's repository.
@@ -91,8 +92,8 @@ The scaffold's `.github/workflows/ci.yml` runs its `check` cells, one
 on an amd64 runner and one on an arm64 runner, and its `ci` job in
 the same builder image, and passes no registry credentials. So
 that one reference holds amd64 and arm64, and its registry serves it
-without credentials. The builder of
-[Start a function](../guides/install.md#5-start-a-function) step 5
+without credentials. A builder
+[Start a function](../guides/install.md#5-start-a-function) step 5 builds
 holds one arch, so one is built on a machine of each arch, from a
 checkout at the commit the scaffold pins, and pushed under a tag of its
 own. With `registry` naming a repository path in a registry this
