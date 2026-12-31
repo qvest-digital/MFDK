@@ -53,18 +53,20 @@ files[ci] = files[ci].replace(container, "    # " + container + "\n" + container
 
 // Only the feeds are synthetic. Run lookup, grouping and file replacement
 // against the same base twice, as for an unmerged proposal.
-async function plan(tag, image) {
+async function plan(tag, image, from = "0.0.0", tags = undefined) {
   memory.init();
   const git = getDatasourceFor("github-tags");
-  git.getReleases = async () => ({ releases: [
+  git.getReleases = async () => ({ releases: tags ?? [
     { version: "v0.0.0", newDigest: pin.currentDigest },
     { version: "v1.2.2", newDigest: initial },
     // No release tag, yet Renovate reads it as 9.0.0.
     { version: "v9.0", newDigest: "c".repeat(40) },
     ...(tag === "1.2.3" ? [{ version: "v1.2.3", newDigest: sha }] : []),
+    // A candidate reaches no function on a final release.
+    { version: "v1.2.4-rc.1", newDigest: "d".repeat(40) },
   ] });
   getDatasourceFor("docker").getReleases = async () => ({
-    releases: ["0.0.0", image].map(version => ({ version })),
+    releases: [from, image].map(version => ({ version })),
   });
   const packages = {};
   async function extract(manager, packageFile, options = {}) {
@@ -72,7 +74,7 @@ async function plan(tag, image) {
     const file = await extractPackageFile(files[packageFile], packageFile, options);
     for (const dep of file.deps) {
       dep.packageName ??= dep.depName;
-      if (!dep.currentValue?.endsWith("0.0.0")) dep.enabled = false;
+      if (!dep.currentValue?.endsWith(from)) dep.enabled = false;
     }
     (packages[manager.split("/").pop()] ??= []).push({ ...file, packageFile });
   }
@@ -148,6 +150,24 @@ for (const [path, content] of Object.entries(writes)) {
     assert.ok(content.includes(sha) && content.includes("# v1.2.3"));
   }
 }
+
+// A function on a release candidate moves to the next one in all six
+// places, the suffix included.
+const finals = { ...files };
+for (const path of Object.keys(files)) {
+  files[path] = files[path].replace(/(mfdk-(?:builder|runtime):|# v)0\.0\.0/g, (_, at) => at + "0.1.0-rc.1");
+}
+const candidates = await plan("0.1.0-rc.2", "0.1.0-rc.2", "0.1.0-rc.1", [
+  { version: "v0.1.0-rc.1", newDigest: pin.currentDigest },
+  { version: "v0.1.0-rc.2", newDigest: sha },
+]);
+const next = candidates.find(b => b.branchName === "renovate/mfdk-0.1.0");
+assert.equal(next.upgrades.length, next.minimumGroupSize);
+const moved = Object.values(await rebuild(next)).join("");
+assert.equal(moved.split("0.1.0-rc.2").length - 1, 6);
+assert.equal(moved.split(sha).length - 1, 2);
+assert.ok(!moved.includes("rc.2-rc"));
+Object.assign(files, finals);
 
 // The scaffold pins every action by commit; an update moves the commit
 // and the version beside it.
