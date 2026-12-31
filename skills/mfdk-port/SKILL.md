@@ -41,6 +41,8 @@ look for.
   configuration can: read what it connects to first.
 - Settle the new function's name with the audit: the old one's, unless the
   user wants another. Its repository, binary and image can differ; name each.
+  The MFDK refuses a name that starts with `mxl-`, `mfdk-` or `otlp-`, or is
+  one of its own, such as `input` or `clock`. The user then picks another.
 - Write down no secret value, only where it is read from.
 - Settle each behaviour's origin before its mark, by the template's
   definitions. Never turn "probably" into deliberate: a guess there ports a

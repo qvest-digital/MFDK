@@ -420,12 +420,11 @@ where
                     if mode == Mode::Keep {
                         for (i, port) in setup.outputs.iter().enumerate() {
                             if let Some(bytes) = outs.written(i) {
-                                run.grains
-                                    .insert((port.name.clone(), k), bytes[..port.hashed].to_vec());
+                                run.grains.insert((port.name.clone(), k), bytes.to_vec());
                             }
                         }
                     }
-                    outs.digests(k, outcome, &setup.outputs)
+                    outs.digests(k, outcome)
                 }
             };
             for (port, digest) in setup.outputs.iter().zip(digests) {
@@ -504,7 +503,7 @@ where
                 let k = range.start;
                 let outcome = live.tick(self, setup, math, range, due, true, &ins, &mut outs)?;
                 drop(shift);
-                let digests = outs.digests(k, outcome, &setup.outputs);
+                let digests = outs.digests(k, outcome);
                 Ok((live, digests))
             })
             .join()
@@ -655,9 +654,9 @@ struct OutPort {
     layout: Layout,
     /// An event output's capacity and longest event.
     events: Option<(u16, u16)>,
-    /// The bytes of the grain the hash covers: a data output's
+    /// The bytes of the grain lent and hashed: a data output's
     /// `maxBytes`, an audio or video output's whole grain.
-    hashed: usize,
+    bytes: usize,
 }
 
 struct InPort {
@@ -836,7 +835,7 @@ impl Setup {
                 }
                 kind => return Err(unsupported(&name, kind.unwrap_or_default())),
             };
-            let hashed = match layout {
+            let bytes = match layout {
                 Layout::Data | Layout::Events => port["maxBytes"]
                     .as_u64()
                     .map_or(DATA_GRAIN_BYTES as usize, |b| b as usize),
@@ -846,7 +845,7 @@ impl Setup {
                 name,
                 layout,
                 events,
-                hashed,
+                bytes,
             });
         }
         if let Some(unknown) = synths
@@ -876,6 +875,9 @@ struct Grain {
     block: Vec<u8>,
     start: usize,
     layout: Layout,
+    /// The bytes lent: the layout's, or fewer for a data output that
+    /// declares its length.
+    len: usize,
     /// The bytes of each audio channel lent as its first fragment, the
     /// rest as its second, as a ring that wraps lends them.
     split: usize,
@@ -900,16 +902,17 @@ impl Grain {
             block,
             start,
             layout,
+            len: layout.bytes(),
             split,
         }
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.block[self.start..][..self.layout.bytes()]
+        &self.block[self.start..][..self.len]
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.block[self.start..][..self.layout.bytes()]
+        &mut self.block[self.start..][..self.len]
     }
 
     /// The grain as `process` is lent it, `taken` whether it took it
@@ -1053,7 +1056,10 @@ impl Slots {
             events: outputs.iter().map(|o| o.events).collect(),
             grains: outputs
                 .iter()
-                .map(|o| Grain::new(off, o.layout, cut))
+                .map(|o| Grain {
+                    len: o.bytes,
+                    ..Grain::new(off, o.layout, cut)
+                })
                 .collect(),
             taken: vec![false; outputs.len()],
             stale: 0,
@@ -1072,11 +1078,9 @@ impl Slots {
     }
 
     /// Each output's digest of the tick at `k`.
-    fn digests(&self, k: u64, outcome: Outcome, outputs: &[OutPort]) -> Vec<u128> {
-        outputs
-            .iter()
-            .enumerate()
-            .map(|(i, port)| digest(k, outcome, self.written(i).map(|b| &b[..port.hashed])))
+    fn digests(&self, k: u64, outcome: Outcome) -> Vec<u128> {
+        (0..self.grains.len())
+            .map(|i| digest(k, outcome, self.written(i)))
             .collect()
     }
 
@@ -1215,7 +1219,7 @@ mod tests {
             name: name.into(),
             layout,
             events: None,
-            hashed: layout.bytes(),
+            bytes: layout.bytes(),
         });
         let mut outs = Slots::new(&outputs, 0, None);
         outs.stale = 9;
@@ -1263,7 +1267,7 @@ mod tests {
             name: name.into(),
             layout,
             events,
-            hashed: 4,
+            bytes: 38,
         };
         let outputs = [
             port("a", Layout::Data, None),
@@ -1276,7 +1280,9 @@ mod tests {
         slots.grains(&["cues", "b"], &mut out);
         let [cues, b] = out;
         assert_eq!(Envelope::read(cues).unwrap().events().count(), 0);
-        assert!(b.iter().all(|&x| x == 0));
+        // As many bytes as the output declares, as the runtime lends: code
+        // that writes past them fails here, not on air.
+        assert_eq!(b, [0; 38]);
         b[0] = 7;
         assert_eq!(slots.taken, [false, true, true]);
         assert_eq!(slots.written(1).map(|g| g[0]), Some(7));
@@ -1339,7 +1345,7 @@ mod tests {
             name: "out".into(),
             layout: audio,
             events: None,
-            hashed: audio.bytes(),
+            bytes: audio.bytes(),
         }];
         let mut slots = Slots::new(&outputs, 0, None);
         slots.grains[0].bytes_mut().fill(9);
