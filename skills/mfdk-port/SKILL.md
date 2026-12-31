@@ -52,8 +52,8 @@ and each `change` or `drop` that someone can notice. For each, one line on
 what happens today, the evidence, the choices and the one you advise.
 
 Write every answer into the audit with its date; it is evidence from then on.
-Once settled, the audit goes into the new function's repository, without what
-may not be read there; ask the user if in doubt.
+Commit the settled audit to the new function's repository only with the user's
+OK, and without what may not be read there.
 Go on only when no `ask` is left and each noticeable change is agreed. Without
 an answer stop here: the audit is the result. Something found later that the
 audit lacks comes back to this step.
@@ -62,7 +62,8 @@ audit lacks comes back to this step.
 
 [Record](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/port.md#3-record-the-old-function)
 its inputs, commands and outputs before anything replaces it, enough to check
-every `keep`. Recording from a running system needs the user's OK. Name in the
+every `keep`. Recording from a running system needs the user's OK, and so
+does committing a recording. Name in the
 audit which recording or test proves which item.
 
 ## 4. Scaffold and move

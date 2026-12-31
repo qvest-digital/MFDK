@@ -94,8 +94,8 @@ retire none of these.
 ## Stamping
 
 The leader stamps each envelope (`stamp::Lead`). Times are TAI ns on the
-grid of the reference rate, and every conversion goes through libmxl's
-index math.
+grid of the reference rate, one index per tick: the domain's `rate / block`.
+Every conversion goes through libmxl's index math.
 
 ```text
 E  most advanced processed end of the counted engines, the leader included,

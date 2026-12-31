@@ -78,9 +78,9 @@ each `ask` and agrees to each `change` and `drop` that somebody can notice.
 Write the answers into the audit. Do not port the function where the MFDK
 does not carry what it is for.
 
-The port starts when no `ask` is left. Keep the settled audit in the new
-function's repository, since its tests cite the item ids; leave out what may
-not be read there.
+The port starts when no `ask` is left. With the user's OK, commit the settled
+audit to the new function's repository, since its tests cite the item ids;
+leave out what may not be read there.
 
 ## 3. Record the old function
 
@@ -94,7 +94,8 @@ configuration that connects to one, needs the OK of whoever runs that system.
 
 Cover what the `keep` items say: the start, each command, a missing input and
 the extremes of the content. A few ticks of each are enough. The recordings
-are committed, so use media you may publish there.
+go into the new repository, so use media that may be published there, and
+commit them only with the user's OK.
 
 ## 4. Scaffold
 
@@ -213,7 +214,7 @@ command answers 401.
    [probe](../../examples/probe/) reads several, and counts the differences in a
    metric. A tick reads both at one index, so where the old function writes the
    same content later or earlier, give the input that is ahead a content
-   offset. Content that depends on when the old function started cannot be
+   offset in grains with `InputDecl::offset`. Content that depends on when the old function started cannot be
    compared this way; there the recordings are the proof.
 2. Move the readers to the new flows. Or stop the old function and install the
    new one with the old output ids, which interrupts the output. The two never

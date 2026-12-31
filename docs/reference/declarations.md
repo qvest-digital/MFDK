@@ -188,10 +188,9 @@ runs the function calls the same compiled code.
 
 Tick k of a domain with block B covers the indices `kB` to `(k+1)B - 1` of
 the domain's rate, counted from the TAI epoch, not from the start of the
-process: `t.index()` is the first. A command is in the state from the first
-tick that starts at or after its apply point. In `reduce`, `ctx.index(D)` is the
-first index at or after that point, so with a block above 1 it can lie before
-that tick; `ctx.index(D).next_multiple_of(B)` is the tick's first index.
+process: `t.index()` is the first. A command's apply point is always a tick's
+start: an instant inside a block moves to the next one. The command is in the
+state from that tick on, and in `reduce`, `ctx.index(D)` is its first index.
 
 ### State class
 
