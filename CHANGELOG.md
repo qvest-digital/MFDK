@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-rc.5](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.4...v0.1.0-rc.5) (2027-01-01)
+
+
+### Features
+
+* **cli:** add the source template to mfdk new ([#302](https://github.com/qvest-digital/MFDK/issues/302)) ([37bf43e](https://github.com/qvest-digital/MFDK/commit/37bf43ea90f9dbd24601b304bdb0ce936e27cb79))
+* **cli:** let a scaffold's image build limit its compile jobs ([#300](https://github.com/qvest-digital/MFDK/issues/300)) ([a680653](https://github.com/qvest-digital/MFDK/commit/a6806536734b3562e858ce61610a3ae1d4317661))
+
 ## [0.1.0-rc.4](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.3...v0.1.0-rc.4) (2027-01-01)
 
 
