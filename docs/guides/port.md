@@ -107,7 +107,8 @@ leave out what may not be read there.
 Save what the old function reads and writes while it still runs: raw grains
 or samples with their indices, and each command with the index it took effect
 at. The MFDK has no recorder. Write the buffers out from a build of the old
-function, or read its flows with a small MXL reader.
+function, read its flows with a small MXL reader, or start the unchanged
+program [on a clock of your own](#the-old-program-on-a-clock-of-your-own).
 
 Recording from a running system, or starting the old function with a
 configuration that connects to one, needs the OK of whoever runs that system.
@@ -124,12 +125,9 @@ long run, a full day per rate, without committing it. Nobody waits for that
 day:
 
 - call the computation by index, as [below](#a-source-without-inputs), or
-- run the unchanged old program on a clock of your own. A dynamically linked
-  one that takes its time from libmxl can be started with a preloaded library
-  that replaces `mxlGetTime`, `mxlSleepUntil` and the other calls of
-  `mxl/time.h` it uses: the time jumps to where the program would sleep to,
-  and each committed grain is copied out. That also covers how the program
-  picks its indices, but not its real timing.
+- run the unchanged old program
+  [on a clock of your own](#the-old-program-on-a-clock-of-your-own). That also
+  covers how the program picks its indices, but not its real timing.
 
 Where the two sides differ, find out which one is wrong before the audit
 says so. The recordings go into the new repository, so use media that may be published there, and
@@ -193,6 +191,182 @@ record | cmp - compute/tests/recorded/clock.bin
 rates and settings recorded and the version of libmxl. Section 6
 [compares it](#through-process).
 
+### The old program on a clock of your own
+
+A program that links libmxl dynamically and takes its time from it can be
+recorded unchanged. A preloaded library answers the calls of `mxl/time.h`:
+the time jumps to where the program would sleep to, and each grain it
+commits is copied out. Write `clock.c`:
+
+```c
+/* Preloaded into the old program: starts it at REC_START, in ns of TAI, skips
+ * its sleeps and appends REC_COUNT committed grains to REC_OUT: 8 bytes of
+ * index, lowest byte first, then the grain, all of one grainSize. */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <mxl/flow.h>
+#include <mxl/time.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static uint64_t now, left, open_index;
+static uint32_t size;
+static uint8_t *open_grain;
+static FILE *out;
+
+static void stop(const char *why) {
+    fprintf(stderr, "clock.c: %s\n", why);
+    _Exit(3);
+}
+
+static const char *setting(const char *name) {
+    const char *value = getenv(name);
+    if (!value) stop(name);
+    return value;
+}
+
+__attribute__((constructor)) static void start(void) {
+    now = strtoull(setting("REC_START"), NULL, 10);
+    left = strtoull(setting("REC_COUNT"), NULL, 10);
+    out = fopen(setting("REC_OUT"), "ab");
+    if (!out) stop("cannot open REC_OUT");
+}
+
+uint64_t mxlGetTime(void) { return now; }
+
+/* A real sleep ends a little late as well. */
+void mxlSleepUntil(uint64_t time) { if (time > now) now = time + 1000; }
+
+void mxlSleepForNs(uint64_t ns) { now += ns; }
+
+uint64_t mxlGetCurrentIndex(const mxlRational *rate) {
+    return mxlTimestampToIndex(rate, now);
+}
+
+uint64_t mxlGetNsUntilIndex(uint64_t index, const mxlRational *rate) {
+    uint64_t time = mxlIndexToTimestamp(rate, index);
+    if (time == MXL_UNDEFINED_INDEX) return time;
+    return time > now ? time - now : 0;
+}
+
+mxlStatus mxlFlowWriterOpenGrain(mxlFlowWriter writer, uint64_t index,
+                                 mxlGrainInfo *info, uint8_t **payload) {
+    mxlStatus (*next)(mxlFlowWriter, uint64_t, mxlGrainInfo *, uint8_t **) =
+        dlsym(RTLD_NEXT, "mxlFlowWriterOpenGrain");
+    mxlStatus status = next(writer, index, info, payload);
+    if (status == MXL_STATUS_OK) {
+        open_index = index;
+        open_grain = *payload;
+    }
+    return status;
+}
+
+mxlStatus mxlFlowWriterCommitGrain(mxlFlowWriter writer,
+                                   const mxlGrainInfo *info) {
+    mxlStatus (*next)(mxlFlowWriter, const mxlGrainInfo *) =
+        dlsym(RTLD_NEXT, "mxlFlowWriterCommitGrain");
+    mxlStatus status = next(writer, info);
+    if (!left || status != MXL_STATUS_OK) return status;
+    if (info->validSlices != info->totalSlices) stop("a partial grain");
+    if (info->flags & MXL_GRAIN_FLAG_INVALID) stop("an invalid grain");
+    if (size && size != info->grainSize) stop("another grainSize");
+    size = info->grainSize;
+    if (fwrite(&open_index, sizeof open_index, 1, out) != 1 ||
+        fwrite(open_grain, size, 1, out) != 1) stop("cannot write");
+    if (--left == 0) {
+        if (fclose(out)) stop("cannot write");
+        kill(getpid(), SIGTERM);
+    }
+    return status;
+}
+```
+
+It records a program without inputs that writes the grains of one flow from
+one thread. Extend it for samples, for several flows, for grains of changing
+size, or where a `keep` item needs partial or invalid grains. Bytes the
+program leaves unwritten hold an older grain. To find them, record the same
+indices from two starts; compare only what the program writes.
+
+A program that sleeps or reads the time in another way, such as
+`clock_gettime` or `std::this_thread::sleep_for`, needs those calls replaced
+too: with a clock that stands still it may never end.
+
+Build the old program with the libmxl of the builder image and start it in
+there, in a container without a network and with an MXL domain of its own.
+Use your program's own build and settings. This `old.c` stands for one, a
+source at 50 grains a second whose grain is its own time:
+
+```c
+#include <mxl/flow.h>
+#include <mxl/mxl.h>
+#include <mxl/time.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *flow =
+    "{\"id\": \"5fbec3b1-1b0f-417d-9059-8b94a47197ed\","
+    " \"label\": \"old\", \"description\": \"old\", \"parents\": [],"
+    " \"format\": \"urn:x-nmos:format:data\","
+    " \"media_type\": \"video/smpte291\","
+    " \"tags\": {\"urn:x-nmos:tag:grouphint/v1.0\": [\"old:data\"]},"
+    " \"grain_rate\": {\"numerator\": 50, \"denominator\": 1}}";
+
+int main(void) {
+    const mxlRational rate = {50, 1};
+    mxlInstance mxl = mxlCreateInstance(getenv("MXL_DOMAIN"), "");
+    mxlFlowWriter writer;
+    mxlFlowConfigInfo config;
+    bool created;
+    if (!mxl || mxlCreateFlowWriter(mxl, flow, "", &writer, &config, &created))
+        return 1;
+    for (uint64_t index = mxlGetCurrentIndex(&rate);; index++) {
+        uint64_t time = mxlIndexToTimestamp(&rate, index);
+        mxlGrainInfo info;
+        uint8_t *grain;
+        if (mxlFlowWriterOpenGrain(writer, index, &info, &grain)) return 2;
+        memcpy(grain, &time, sizeof time);
+        info.grainSize = sizeof time;
+        info.validSlices = info.totalSlices;
+        mxlFlowWriterCommitGrain(writer, &info);
+        mxlSleepForNs(mxlGetNsUntilIndex(index + 1, &rate));
+    }
+}
+```
+
+This records it across the midnight 20000 days after the start of the
+timeline:
+
+```sh
+record() {
+  docker run --rm --network none -v "$PWD:/w:ro" -w /w \
+    -e REC_START="$1" -e REC_COUNT="$2" mfdk-builder:host sh -euc '
+    cc -I/opt/mxl/include old.c \
+      -L/opt/mxl/lib -Wl,-rpath,/opt/mxl/lib -lmxl -o /tmp/old
+    cc -Wall -shared -fPIC -I/opt/mxl/include clock.c -o /tmp/clock.so
+    mkdir /tmp/domain
+    MXL_DOMAIN=/tmp/domain REC_OUT=/tmp/grains LD_PRELOAD=/tmp/clock.so \
+      timeout 60 /tmp/old >&2 || s=$?
+    case ${s:-0} in
+      0 | 143) cat /tmp/grains ;;
+      *) echo "the old program ended with $s" >&2; exit 1 ;;
+    esac'
+}
+mkdir -p compute/tests/recorded
+record 1727999999000000000 100 > compute/tests/recorded/midnight.bin
+record 1727999999000000000 100 | cmp - compute/tests/recorded/midnight.bin
+```
+
+143 is the end by the signal `clock.c` sends after the last grain, which the
+shell reports as `Terminated`. 124 is the limit of 60 seconds: the program
+waits in a way `clock.c` does not replace, or the recording takes longer.
+`cmp` prints nothing. Check the size as well, since a program that ends early
+leaves a short file: 100 x (8 + the grain's size) bytes, here 1600.
+
+`record.c`, `old.c` and `clock.c` are no part of the new function. Keep them
+beside the audit, or delete them once the recordings are settled.
+
 ### A start that could touch a shared system
 
 An old executable that connects, registers or writes to a shared system as it
@@ -255,9 +429,13 @@ Put the recordings into `compute/tests/recorded/` and compare in a test. The
 lint denies file access in `compute/`, its tests included, so
 `include_bytes!` reads them. Each `keep` item gets a test that names it.
 
-This one checks the scaffold `demo`, as if an old function had written the
-counts 8 to 57 with the offset 7. In the function's directory, make the
-recording:
+This one checks a fresh scaffold `demo`, as if an old function had written the
+counts 8 to 57 with the offset 7. The `demo` changed in
+[Your first function](first-function.md) counts every tick twice and fails it
+at tick 1: write another one with the
+[install guide's command](install.md#5-start-a-function), with
+another directory in place of both `../functions`. In the function's
+directory, make the recording:
 
 ```sh
 mkdir -p compute/tests/recorded

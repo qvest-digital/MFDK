@@ -39,6 +39,11 @@ docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" mfdk-builder:hos
   exit $s' sh mfdk check --format json
 ```
 
+A check leaves [several GB](../guides/install.md#5-start-a-function) in
+`target/`. The container writes as root and hands the files over at its end.
+After one that was killed, run the command again with `true` in place of
+`mfdk check --format json`.
+
 ## Steps
 
 | step | what it runs | ids |

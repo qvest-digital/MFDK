@@ -246,6 +246,8 @@ ARG RUNTIME=ghcr.io/qvest-digital/mfdk-runtime:0.0.0
 
 FROM --platform=$BUILDPLATFORM ${BUILDER} AS build
 ARG TARGETARCH
+# Every CPU compiles unless `--build-arg CARGO_BUILD_JOBS=<n>` says how many.
+ARG CARGO_BUILD_JOBS
 WORKDIR /src
 COPY . .
 # cargo-auditable puts the crate list into the binary, as in the MFDK's
