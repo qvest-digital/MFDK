@@ -26,8 +26,8 @@ flowchart LR
 The builder image holds `mfdk`, libmxl and the toolchains the steps need.
 This uses the image under the name step 5 of
 [Install](../guides/install.md#5-start-a-function) gives it. Run it in the
-function's checkout; other `mfdk` commands take the place of
-`mfdk check --format json`. The published builder of a
+function's checkout; other `mfdk` and `cargo` commands take the place of
+`mfdk check --format json`, such as `env MFDK_BLESS=1 cargo test --locked`. The published builder of a
 [release](images.md#release), `ghcr.io/qvest-digital/mfdk-builder:<version>`,
 takes the place of `mfdk-builder:host` for a function pinned at it.
 

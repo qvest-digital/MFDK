@@ -22,6 +22,9 @@ For an older scaffold, append `"github>qvest-digital/MFDK:mfdk"` to
 `extends` in `renovate.json`. Use this exact spacing and key order,
 substituting the current release commit and version. Keep both comments
 in sync with the commits, including in customized release workflows.
+The bot moves only an `mfdk` entry of this form: on its branch, set the
+`rev` of another one, such as a dev-dependency with `features`, by hand,
+with its version comment if it has one, and commit it.
 
 ```toml
 mfdk = { git = "https://github.com/qvest-digital/MFDK", rev = "<40 hex digits>" } # v1.2.3
@@ -42,16 +45,16 @@ original=$(git branch --show-current)
 fn=../functions/demo
 pin() {
   git -C "$fn" show "$1:Cargo.toml" |
-    sed -n 's/^mfdk = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p'
+    sed -n 's/^mfdk = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' | sort -u
 }
 git -C "$fn" fetch origin refs/heads/main:refs/remotes/origin/main &&
   base=$(git -C "$fn" merge-base HEAD refs/remotes/origin/main) &&
   old=$(pin "$base") && new=$(pin HEAD)
-version=$(sed -n 's/^mfdk = .* # v\([0-9a-z.-]*\)$/\1/p' "$fn/Cargo.toml")
+version=$(sed -n 's/^mfdk = .* # v\([0-9a-z.-]*\)$/\1/p' "$fn/Cargo.toml" | sort -u)
 ```
 
-Stop on any error, empty value or unchanged pin. Fetch the proposed
-release tag in the MFDK checkout. Require its commit on both lines and
+Stop on any error, empty value, value of two lines or unchanged pin.
+Fetch the proposed release tag in the MFDK checkout. Require its commit on both lines and
 its version in both image arguments and both CI jobs.
 
 ```sh
@@ -129,7 +132,7 @@ Cargo needs the target commit on GitHub.
 ```sh
 checkout=$PWD
 original=$(git branch --show-current)
-old=$(sed -n 's/^mfdk = .*rev = "\([0-9a-f]*\)".*/\1/p' ../functions/demo/Cargo.toml)
+old=$(sed -n 's/^mfdk = .*rev = "\([0-9a-f]*\)".*/\1/p' ../functions/demo/Cargo.toml | sort -u)
 new=
 git fetch origin 'refs/tags/v*:refs/tags/v*' &&
   release=$(git -c versionsort.suffix=- tag -l 'v[0-9]*' --sort=-v:refname | head -n 1) &&

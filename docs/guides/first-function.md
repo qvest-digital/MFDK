@@ -249,7 +249,7 @@ before the grain is borrowed and hand it to the compute crate as numbers:
         draw(outs.get_mut(OUT), width, height);
 ```
 
-An input's fill can be empty or of another size, so check the grain's length
+An input's fill, a black one too, can be empty or of another size, so check the grain's length
 before indexing by the frame of an input. In `tests/no_alloc.rs`, implement
 `frame` in `Outputs`, and in `Inputs` for a video input: without it both
 return `None`, and the test sees `Outcome::Invalid`:
@@ -267,6 +267,18 @@ geometry over them, and an `accept` that refuses a flow of another frame.
 the reason in `startHold` of `/status`
 ([Waiting for inputs](../concepts/runtime.md#waiting-for-inputs-and-first-writes)).
 
+`Caps` has no option for the scan. An input takes interlaced video too, where
+its field rate is the domain's rate, and each grain is then one field. A
+function for progressive video refuses the other in `accept`:
+
+```rust
+    fn accept(_: &str, flow: &FlowDef, _: &Config) -> Result<(), Refuse> {
+        match flow.0["interlace_mode"].as_str() {
+            None | Some("progressive") => Ok(()),
+            Some(_) => Err(Refuse::new("interlaced")),
+        }
+    }
+```
 
 In `tests/no_alloc.rs` the output is what `Outputs` hands out. For video,
 `grain` returns a buffer of the grain's size. For audio, `samples` returns a

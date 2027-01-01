@@ -94,7 +94,8 @@ computes content and which only moves it. -->
 ### Timing
 
 <!-- What starts a step: a clock, an input, a timer, a loop. Rates and block
-sizes, latency from input to output and what it consists of, buffers, how
+sizes, when a grain is written against its own time, ahead, at or after it,
+latency from input to output and what it consists of, buffers, how
 inputs are aligned with each other. What happens on a late, missing, repeated
 or out-of-order input, on overload, and at a clock step. Measured load. -->
 
