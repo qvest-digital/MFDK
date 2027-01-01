@@ -397,6 +397,10 @@ grains flagged INVALID.
 
 Only commits by another writer after this process's first commit trigger
 `foreign_writer`. The flow stays open when the other writer releases it.
+Two singletons of one function given one flow id in one MXL domain therefore
+stop each other in turn: the later one takes the flow over, one of the two
+exits 73 and, restarted, takes it over again. The alert
+[`MfdkForeignWriter`](../reference/observability.md) reports that.
 
 libmxl opens each flow's data file with `O_NOATIME` to test whether a
 process holds it. That open fails on another uid's file without

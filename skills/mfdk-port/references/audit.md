@@ -123,7 +123,12 @@ from run to run, whether both architectures have it. -->
 ### Deployment
 
 <!-- Image, chart or unit files, resources, privileges, placement, number of
-instances, how it is updated and what an update interrupts. -->
+instances, how it is updated and what an update interrupts. What the MFDK
+asks for instead belongs to the open decisions. CPU: with hard-rt
+capabilities whole cores, 2 per hard-rt domain (1 without SMT) and 2 more;
+without them 1, or what the chart value `resources.cpu` says. MXL history: a tick period of
+33 ms or more needs above libmxl's default 200 ms for a reader's full
+margin. -->
 
 ### Tests
 

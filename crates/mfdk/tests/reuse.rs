@@ -154,7 +154,8 @@ impl Component for Addresses {
             return Outcome::Invalid;
         };
         let at = src.as_ptr() as u64;
-        outs.get_mut(DST)[..8].copy_from_slice(&at.to_le_bytes());
+        // Panics unless the grain is lent at its `max_bytes`.
+        outs.get_mut(DST).copy_from_slice(&at.to_le_bytes());
         Outcome::Write
     }
 }
