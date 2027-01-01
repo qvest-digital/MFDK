@@ -385,7 +385,9 @@ flags, the locale, the time zone and the CPU's instructions.
 ## 4. Scaffold
 
 Write a new function as in [Start a function](install.md#5-start-a-function),
-with its name in place of `demo`. It either becomes a repository of its own,
+with its name in place of `demo`.
+[The templates](../reference/new.md#the-templates) says which functions start
+with `--template source`. The scaffold either becomes a repository of its own,
 or moves into the old function's one: copy the files that `git ls-files`
 lists in the scaffold onto a branch there, and decide for each file both have
 which one stays.
@@ -395,24 +397,24 @@ which one stays.
 1. The computation goes into `compute/`, as code that depends on its
    arguments alone. Its `clippy.toml` lists what it may not call.
 2. The declarations go into `src/lib.rs`: ports, domain, parameters, commands
-   and state. `process` hands each tick to `compute`. The scaffold counts its
-   ticks and is `unbounded`: declare what your function
+   and state. `process` hands each tick to `compute`. The default scaffold
+   counts its ticks and is `unbounded`: declare what your function
    [needs](../reference/declarations.md#state-class). For audio or video, start
    from [an example](first-function.md#write-audio-or-video).
-3. The scaffold runs on a hard real-time domain. A step that needs no
-   guaranteed CPU, such as one small data grain per tick of 10 ms or more, can
-   run on a pull domain. Two places change, and the image's Dockerfile does
-   not:
+3. The default scaffold runs on a hard real-time domain. A step that needs no
+   guaranteed CPU can run on a pull domain, as `--template source` does. To
+   move a `count` scaffold to one, two places change, and the image's
+   Dockerfile does not:
    - `describe` takes `.execution(Exec::SoftRtPull)`. Such a domain has no
      `unbounded` component, so the [state class](../reference/declarations.md#state-class)
      is another one.
    - `src/main.rs` calls `mfdk::run_pull` with the loop of
      [the timecode example](../../examples/timecode/src/main.rs). The start
      refuses the entry point of the other kind.
-4. The scaffold's counter goes, and `src/main.rs`, `tests/no_alloc.rs` and
+4. The scaffold's own content goes, and `src/main.rs`, `tests/no_alloc.rs` and
    the scenario change with it, as in
    [Write another function](first-function.md#write-another-function).
-5. The scaffold's [profile](../reference/new.md#the-scaffold) offers every mode
+5. The scaffold's [profile](../reference/new.md#the-profile) offers every mode
    as a guess. Choose the [modes](../reference/chart.md#modes) this function
    offers and delete `.provisional()`; until then `mfdk check` lists it as open.
 6. The changed declarations make the test `mfdk_descriptor_is_current` fail.

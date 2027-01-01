@@ -34,7 +34,8 @@ const REPOSITORY: &str = "https://github.com/qvest-digital/MFDK";
 /// chart appends to the release name.
 const MAX_NAME: usize = 40;
 
-/// The files a scaffold starts from, by path in the repository.
+/// The files a scaffold starts from, by path in the repository: those of
+/// the default template, `count`.
 const TEMPLATES: &[(&str, &str)] = &[
     (
         ".github/release-please-config.json",
@@ -97,10 +98,37 @@ const TEMPLATES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The files of [`TEMPLATES`] the template `source` has its own text of.
+const SOURCE: &[(&str, &str)] = &[
+    (
+        "compute/src/lib.rs",
+        include_str!("../templates/source/compute/src/lib.rs"),
+    ),
+    ("src/lib.rs", include_str!("../templates/source/src/lib.rs")),
+    (
+        "src/main.rs",
+        include_str!("../templates/source/src/main.rs"),
+    ),
+    (
+        "tests/golden/count.json",
+        include_str!("../templates/source/tests/golden/count.json"),
+    ),
+    (
+        "tests/no_alloc.rs",
+        include_str!("../templates/source/tests/no_alloc.rs"),
+    ),
+];
+
+/// What the `Cargo.toml` of a `source` scaffold ends with, so that an
+/// upgrade knows its template. One without it is a `count`.
+const SOURCE_RECORD: &str = "\n[package.metadata.mfdk]\ntemplate = \"source\"\n";
+
 /// The parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     name: String,
+    /// The template `source`; else `count`.
+    source: bool,
     /// Golden rows for every declared triple, the others under emulation;
     /// else the host's.
     all: bool,
@@ -111,12 +139,22 @@ pub struct Options {
 impl Options {
     pub fn parse(args: &[String]) -> Result<Options, String> {
         let mut name = None;
+        let mut source = false;
         let mut all = true;
         let mut mfdk_path = None;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let mut value = || crate::option_value(arg, &mut args);
             match arg.as_str() {
+                "--template" => {
+                    source = match value()?.as_str() {
+                        "count" => false,
+                        "source" => true,
+                        other => {
+                            return Err(format!("--template is count or source, not {other}"));
+                        }
+                    }
+                }
                 "--arch" => all = crate::all_arches(&value()?)?,
                 "--mfdk-path" => mfdk_path = Some(value()?.into()),
                 flag if flag.starts_with('-') => return Err(format!("unknown argument {flag}")),
@@ -128,6 +166,7 @@ impl Options {
         valid(&name)?;
         Ok(Options {
             name,
+            source,
             all,
             mfdk_path,
         })
@@ -198,18 +237,24 @@ fn pin(options: &Options, source_rev: Option<&str>) -> Result<Pin, Fail> {
     }
 }
 
-/// The scaffold's files for `name` on the MFDK at `pin`, by path.
-pub fn render(name: &str, pin: &Pin) -> Vec<(&'static str, String)> {
+/// The scaffold's files for `name` on the MFDK at `pin`, by path, of the
+/// template `source` or else `count`.
+pub fn render(name: &str, pin: &Pin, source: bool) -> Vec<(&'static str, String)> {
     let krate = name.replace('-', "_");
     TEMPLATES
         .iter()
         .map(|(path, text)| {
-            let text = text
+            let own = SOURCE.iter().find(|(p, _)| source && p == path);
+            let mut text = own
+                .map_or(*text, |(_, text)| text)
                 .replace("{{name}}", name)
                 .replace("{{crate}}", &krate)
                 .replace("{{mfdk}}", &pin.dependency)
                 .replace("{{rev}}", &pin.rev)
                 .replace("{{version}}", &pin.version);
+            if source && *path == "Cargo.toml" {
+                text += SOURCE_RECORD;
+            }
             (*path, text)
         })
         .collect()
@@ -284,7 +329,7 @@ fn new(options: &Options) -> Result<(), Fail> {
 
 /// Writes, blesses and commits the scaffold in `dir`.
 fn scaffold(options: &Options, dir: &Path, pin: &Pin) -> Result<(), Fail> {
-    for (path, text) in render(&options.name, pin) {
+    for (path, text) in render(&options.name, pin, options.source) {
         let path = dir.join(path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -366,8 +411,23 @@ mod tests {
     // `MFDK_BLESS=1 cargo test` rewrites it.
     #[test]
     fn the_scaffold_is_the_committed_one() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/new-demo.txt");
-        let rendered = listing(&render("demo-fn", &pin()));
+        committed("new-demo.txt", &render("demo-fn", &pin(), false));
+    }
+
+    // Of the source, only what differs from the scaffold above.
+    #[test]
+    fn the_source_scaffold_differs_as_committed() {
+        let count = render("demo-fn", &pin(), false);
+        let mut files = render("demo-fn", &pin(), true);
+        files.retain(|file| !count.contains(file));
+        committed("new-demo-source.txt", &files);
+    }
+
+    fn committed(fixture: &str, files: &[(&str, String)]) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        let rendered = listing(files);
         if std::env::var_os("MFDK_BLESS").is_some_and(|v| v == "1") {
             fs::write(&path, &rendered).unwrap();
         }
@@ -396,7 +456,7 @@ mod tests {
             version: "0.0.0".into(),
         };
         let dir = tmp.join("demo");
-        for (path, text) in render("demo", &pin) {
+        for (path, text) in render("demo", &pin, false) {
             let path = dir.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
@@ -466,22 +526,24 @@ mod tests {
 
     #[test]
     fn the_same_name_and_pin_render_the_same_bytes_with_nothing_left_to_fill() {
-        let files = render("demo-fn", &pin());
-        assert_eq!(files, render("demo-fn", &pin()));
-        for (path, text) in &files {
-            for placeholder in PLACEHOLDERS {
-                assert!(!text.contains(placeholder), "{path} keeps {placeholder}");
+        for (source, function) in [(false, "demo_fn::Counter"), (true, "demo_fn::Generator")] {
+            let files = render("demo-fn", &pin(), source);
+            assert_eq!(files, render("demo-fn", &pin(), source));
+            for (path, text) in &files {
+                for placeholder in PLACEHOLDERS {
+                    assert!(!text.contains(placeholder), "{path} keeps {placeholder}");
+                }
             }
+            let main = &files.iter().find(|(p, _)| *p == "src/main.rs").unwrap().1;
+            assert!(main.contains(function), "{main}");
         }
-        let main = &files.iter().find(|(p, _)| *p == "src/main.rs").unwrap().1;
-        assert!(main.contains("demo_fn::Counter"), "{main}");
     }
 
     #[test]
     fn release_updates_keep_both_commit_pins_and_their_version_hints() {
         let mut pin = pin();
         pin.version = "1.2.3".into();
-        let files = render("demo", &pin);
+        let files = render("demo", &pin, false);
         let text = |path: &str| &files.iter().find(|(p, _)| *p == path).unwrap().1;
         let config: serde_json::Value = serde_json::from_str(text("renovate.json")).unwrap();
         assert_eq!(
@@ -505,7 +567,7 @@ mod tests {
         let Ok(pin) = super::pin(&options, Some(rev)) else {
             panic!("a pin by the commit built in");
         };
-        let files = render("demo", &pin);
+        let files = render("demo", &pin, false);
         let text = |path: &str| &files.iter().find(|(p, _)| *p == path).unwrap().1;
         assert!(
             text("Cargo.toml").contains(&format!(
@@ -535,7 +597,7 @@ mod tests {
             panic!("a pin by the commit built in");
         };
         assert_eq!(pin.version, env!("CARGO_PKG_VERSION"));
-        let files = render("demo", &pin);
+        let files = render("demo", &pin, false);
         let text = |path: &str| &files.iter().find(|(p, _)| *p == path).unwrap().1;
         let v = env!("CARGO_PKG_VERSION");
         assert!(
@@ -591,6 +653,12 @@ mod tests {
         assert_eq!((o.name.as_str(), o.all), ("demo", false));
         assert_eq!(o.mfdk_path, Some(PathBuf::from("/m")));
         assert!(parse(&["demo"]).unwrap().all);
+        let source = |args: &[&str]| parse(args).map(|o| o.source);
+        assert_eq!(source(&["demo"]), Ok(false));
+        assert_eq!(source(&["demo", "--template", "count"]), Ok(false));
+        assert_eq!(source(&["demo", "--template", "source"]), Ok(true));
+        assert!(source(&["demo", "--template", "gain"]).is_err());
+        assert!(source(&["demo", "--template"]).is_err());
         assert!(parse(&[]).is_err());
         assert!(parse(&["a", "b"]).is_err());
         assert!(parse(&["demo", "--lang", "rust"]).is_err());

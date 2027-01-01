@@ -48,6 +48,13 @@ other arch's rows too, which needs emulation on the host.
 mfdk new <name> --arch host
 ```
 
+Add `--template source` for a function without inputs whose grains need nothing
+from an earlier tick, and whose tick needs no guaranteed CPU, such as a small
+data grain every 10 ms or more. A count or a phase computed from the index needs
+no earlier tick. One that takes commands starts there too: add
+them and their state to it. Any other function starts from the default, a hard
+real-time counter with a command and state.
+
 | exit | meaning |
 |---|---|
 | 0 | `./<name>` is written and committed once |
@@ -62,10 +69,10 @@ CI and its `Dockerfile` take the builder image of that MFDK's version,
 ## The open decisions
 
 A default that `mfdk new` chose for the user carries `.provisional()` in
-`describe`. In `./<name>`:
+`describe`, or `provisional` on a parameter. In `./<name>`:
 
 ```
-grep -n '\.provisional()' src/lib.rs
+grep -n '^ .*provisional' src/lib.rs
 ```
 
 List each to the user as a decision to make. Change none without the user's

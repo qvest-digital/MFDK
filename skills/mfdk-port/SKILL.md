@@ -77,6 +77,7 @@ audit which recording or test proves which item.
 
 Run `mfdk new` as the `mfdk-new` skill says, in the place the user chose
 ([either is possible](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/port.md#4-scaffold)).
+That skill also says when to start with `--template source`.
 The scaffold brings the skills `mfdk-develop`, which says where each part
 goes, and `mfdk-check`: read both from `.agents/skills/` in it and follow
 them. Port from the audit, not line by line: `keep` as it is, `change` as

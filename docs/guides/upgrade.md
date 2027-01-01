@@ -285,7 +285,16 @@ gains a job that merges the two cells' reports.
 
 `git diff` with the same arguments shows each change. A template's path
 below `crates/mfdk-cli/templates/rust/` is the path of the function's
-file. `rust-toolchain.toml` is the function's `rust-toolchain.toml`,
+file. `crates/mfdk-cli/templates/source/` holds the files that differ in a
+function written with `--template source`, whose `Cargo.toml` says
+`template = "source"` below `[package.metadata.mfdk]`:
+
+- with that record, a file below `source/` takes the place of the one at
+  the same path below `rust/`, whose changes are left out. Keep the
+  record in `Cargo.toml`;
+- without it, leave out the changes below `source/`.
+
+`rust-toolchain.toml` is the function's `rust-toolchain.toml`,
 and `crates/mfdk-lint/compute/clippy.toml` its `compute/clippy.toml`.
 In a template `{{name}}` stands for the function's name, `{{crate}}`
 for its crate's name, the name with `_` for `-`, `{{version}}` for the

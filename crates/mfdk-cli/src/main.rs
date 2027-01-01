@@ -14,7 +14,7 @@ const USAGE: &str = "usage: mfdk bless [--arch host|all] [--dry-run] [--prune] \
        mfdk check [--kind] [--builder <image>] [--runtime <image>] [--require <step>]... [--format json] [--base <ref>] [--breaking] \
 [--manifest-path <Cargo.toml>]
        mfdk check --merge <report.json> <report.json>...
-       mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]
+       mfdk new <name> [--template count|source] [--arch host|all] [--mfdk-path <checkout>]
        mfdk skills sync [--user]
        mfdk --version
        mfdk --help";

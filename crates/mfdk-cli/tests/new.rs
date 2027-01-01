@@ -51,8 +51,13 @@ fn gitconfig(dir: &Path, identity: bool) -> PathBuf {
 }
 
 fn new(dir: &Path, gitconfig: &Path, name: &str) -> Output {
+    new_from(dir, gitconfig, name, "count")
+}
+
+fn new_from(dir: &Path, gitconfig: &Path, name: &str, template: &str) -> Output {
     mfdk(dir, gitconfig)
-        .args(["new", name, "--arch", "host", "--mfdk-path"])
+        .args(["new", name, "--template", template])
+        .args(["--arch", "host", "--mfdk-path"])
         .arg(workspace())
         .output()
         .unwrap()
@@ -372,9 +377,33 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     );
     fs::rename(&moved, &dir).unwrap();
 
+    passes_its_checks_and_runs(&dir, &config, None);
+}
+
+// A fresh source passes the same checks unedited, and its pull binary
+// turns ready and exits 0 on SIGTERM.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl and ACTIONLINT"]
+fn a_source_scaffold_passes_its_checks_and_runs_as_a_singleton() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    let out = new_from(tmp.path(), &config, "demo-source", "source");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dir = tmp.path().join("demo-source");
+    passes_its_checks_and_runs(&dir, &config, Some("not_hard_rt"));
+}
+
+/// Runs what the CI of the scaffold in `dir` runs, and its binary. A check
+/// may also skip for the reason `skip`.
+fn passes_its_checks_and_runs(dir: &Path, config: &Path, skip: Option<&str>) {
+    let name = dir.file_name().unwrap().to_str().unwrap();
     let cargo = |args: &[&str]| {
         let mut c = Command::new("cargo");
-        c.current_dir(&dir)
+        c.current_dir(dir)
             .env("CARGO_TARGET_DIR", target())
             .env_remove("RUSTFLAGS")
             .args(args);
@@ -384,7 +413,7 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     // checked by actionlint, with actionlint's own checks. Every result
     // passes, or skips for a reason a fresh scaffold has.
     let actionlint = std::env::var_os("ACTIONLINT").expect("ACTIONLINT names actionlint");
-    ok(Command::new(actionlint).current_dir(&dir).args([
+    ok(Command::new(actionlint).current_dir(dir).args([
         "-shellcheck=",
         "-pyflakes=",
         ".github/workflows/ci.yml",
@@ -396,8 +425,11 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     let out = cargo(&["test", "--locked"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
-    assert!(stderr.contains("/demo_compute-"), "{stderr}");
-    let out = mfdk(&dir, &config)
+    assert!(
+        stderr.contains(&format!("/{}_compute-", name.replace('-', "_"))),
+        "{stderr}"
+    );
+    let out = mfdk(dir, config)
         .args(["check", "--format", "json"])
         .output()
         .unwrap();
@@ -418,7 +450,7 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
                     Some("ci" | "first_release" | "provisional" | "no_toolchain" | "not_requested")
                 )
         );
-        assert!(fine, "{r:#}");
+        assert!(fine || skip.is_some_and(|s| r["reason"] == s), "{r:#}");
     }
     // Off the builder the other arch's build skips with reason ci, so a
     // first run where everything else passes exits 0.
@@ -439,9 +471,9 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     );
     // So does the golden dry run, with no --base: the scaffold has no
     // remote, and its rows are the local main's.
-    ok(mfdk(&dir, &config).args(["bless", "--dry-run", "--arch", "host"]));
+    ok(mfdk(dir, config).args(["bless", "--dry-run", "--arch", "host"]));
 
-    run_singleton(&dir);
+    run_singleton(dir);
 }
 
 /// The rt results of `mfdk check` in `dir` on the host, each status and
@@ -523,11 +555,12 @@ fn a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process() {
 }
 
 fn run_singleton(dir: &Path) {
+    let name = dir.file_name().unwrap().to_str().unwrap();
     let bin = target()
         .join(Platform::host().triple)
         .join("release")
-        .join("demo");
-    let instance = PathBuf::from(format!("/dev/shm/mfdk-cli-new-{}", std::process::id()));
+        .join(name);
+    let instance = PathBuf::from(format!("/dev/shm/mfdk-cli-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&instance);
     fs::create_dir_all(instance.join("config")).unwrap();
     fs::create_dir_all(instance.join("mxl")).unwrap();

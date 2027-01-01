@@ -65,8 +65,8 @@ Some changes cannot reach a running set by an update. It stops, and a new
 installation interrupts the output and loses the commands
 ([Known limits](https://github.com/qvest-digital/MFDK/blob/main/docs/concepts/limits.md#which-updates-keep-the-output)):
 
-- in an `unbounded` function, the class `mfdk new` writes: a raised
-  compute or state version, or another value of a `key` parameter;
+- in an `unbounded` function, the class of `mfdk new`'s default template:
+  a raised compute or state version, or another value of a `key` parameter;
 - in any function: a command removed or changed, an input or output added,
   removed, renamed or reordered, another rate, block or depth, or another
   value of a `breaking` parameter.

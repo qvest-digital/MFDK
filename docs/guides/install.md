@@ -162,7 +162,8 @@ without the container.
 
 ## 5. Start a function
 
-`mfdk new` writes a new function's repository, a counter, and blesses
+`mfdk new` writes a new function's repository, a counter unless
+[another template](../reference/new.md#the-templates) is named, and blesses
 its golden rows, so it needs libmxl like `mfdk bless`. It runs in the
 builder image, which carries `mfdk` built from this checkout's commit
 and libmxl at `/opt/mxl`, and the new function depends on the MFDK by
