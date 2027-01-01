@@ -82,9 +82,8 @@ cargo test --locked
 mfdk check
 ```
 
-Cargo can print two `error:` lines about the MFDK's own unfilled templates,
-`missing key for inline table element` and `invalid character` in a package
-name. They fail nothing; go by the exit code.
+`mfdk check` runs the same clippy, and for a hard-rt domain one with the RT
+deny list too.
 
 Both `mfdk check` and `mfdk bless` load libmxl. Run them directly where
 `mfdk` is on `PATH`, is the pinned MFDK's and finds libmxl; else in the

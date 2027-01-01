@@ -400,24 +400,11 @@ fn tail(bytes: &[u8]) -> String {
     lines[lines.len().saturating_sub(TAIL)..].join("\n")
 }
 
-/// The first error line of clippy's output `text`. Cargo also reports
-/// manifests it cannot read in a git dependency's checkout, such as the
-/// scaffold's templates in the MFDK's, and goes on: an error at a
-/// `Cargo.toml` counts only where there is no other.
+/// The first error line of clippy's output `text`.
 fn first_error(text: &str) -> &str {
-    let mut lines = text.lines().peekable();
-    let mut manifest = None;
-    while let Some(line) = lines.next() {
-        if !line.starts_with("error") {
-            continue;
-        }
-        let at = lines.peek().map_or("", |l| l.trim_start());
-        if !(at.starts_with("--> ") && at.contains("Cargo.toml:")) {
-            return line;
-        }
-        manifest.get_or_insert(line);
-    }
-    manifest.unwrap_or("clippy failed")
+    text.lines()
+        .find(|l| l.starts_with("error"))
+        .unwrap_or("clippy failed")
 }
 
 // --- environment ---
@@ -1423,19 +1410,10 @@ dependencies = [
         assert_eq!(build_outcome(t, true, true, || Ok(())).status, Status::Pass);
     }
 
-    // What cargo clippy prints for a function that takes the MFDK by git:
-    // first the templates' manifests in the checkout, then the finding.
     #[test]
-    fn a_lint_names_the_finding_before_a_manifest_cargo_passed_over() {
-        let templates = "error: missing key for inline table element, expected key\n  \
-             --> ../git/checkouts/MFDK/0b82ed8/templates/rust/Cargo.toml:19:10\n   |\n\
-             error: invalid character `{` in package name\n \
-             --> ../git/checkouts/MFDK/0b82ed8/templates/rust/compute/Cargo.toml:5:8\n";
-        let finding = "error: unused variable: `x`\n --> src/main.rs:1:17\n";
-        let first = first_error(templates);
-        assert!(first.contains("missing key"), "{first}");
-        let text = format!("{templates}{finding}error: could not compile `toy`\n");
-        assert_eq!(first_error(&text), "error: unused variable: `x`");
+    fn a_lint_names_the_first_error() {
+        let text = "warning: x\nerror: unused variable: `x`\nerror: could not compile\n";
+        assert_eq!(first_error(text), "error: unused variable: `x`");
         assert_eq!(first_error("warning: x\n"), "clippy failed");
     }
 

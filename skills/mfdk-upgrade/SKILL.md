@@ -85,7 +85,8 @@ commit `<new>` below in place of `main`. A page that is not there yet, read at
    Apply it, keeping the function's own edits. Where the function's
    `Cargo.toml` says `template = "source"` below `[package.metadata.mfdk]`, a
    file below `templates/source/` replaces the one at the same path below
-   `templates/rust/`; without that record leave out `templates/source/`. The
+   `templates/rust/`; without that record leave out `templates/source/`.
+   `Cargo.toml.in` is `Cargo.toml`, its name up to 0.1.0-rc.5. The
    [upgrade guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/upgrade.md#3-carry-the-template-changes)
    says which file each one is and what the placeholders stand for.
 

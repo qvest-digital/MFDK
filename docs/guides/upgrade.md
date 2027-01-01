@@ -285,7 +285,9 @@ gains a job that merges the two cells' reports.
 
 `git diff` with the same arguments shows each change. A template's path
 below `crates/mfdk-cli/templates/rust/` is the path of the function's
-file. `crates/mfdk-cli/templates/source/` holds the files that differ in a
+file, without the `.in` of `Cargo.toml.in`, which releases up to
+0.1.0-rc.5 named `Cargo.toml`: a diff across the two shows a rename.
+`crates/mfdk-cli/templates/source/` holds the files that differ in a
 function written with `--template source`, whose `Cargo.toml` says
 `template = "source"` below `[package.metadata.mfdk]`:
 
@@ -361,9 +363,8 @@ sed -i "/^mfdk = /{ s/$old/$new/g; s/ # v.*$/ # v$version/; }" Cargo.toml
 cargo update -p mfdk
 ```
 
-cargo prints the two `error:` blocks of
-[Test on the host](first-function.md#1-test-on-the-host), from the
-templates in its copy of the MFDK, and goes on past them. It moves
+At a pin up to 0.1.0-rc.5 cargo prints two `error:` blocks for the
+templates in its copy of the MFDK, which fail nothing. It moves
 `mfdk` and every other package from the MFDK's repository to the new
 commit, with a `Removing` and an `Adding` line for each, in either
 order, and adds the packages the new commit brings in:

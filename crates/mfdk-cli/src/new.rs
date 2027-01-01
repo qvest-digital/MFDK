@@ -62,11 +62,15 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/rust/.dockerignore"),
     ),
     (".gitignore", include_str!("../templates/rust/.gitignore")),
-    ("Cargo.toml", include_str!("../templates/rust/Cargo.toml")),
+    // `.in`: cargo reads every Cargo.toml of a git dependency's checkout.
+    (
+        "Cargo.toml",
+        include_str!("../templates/rust/Cargo.toml.in"),
+    ),
     ("Dockerfile", include_str!("../templates/rust/Dockerfile")),
     (
         "compute/Cargo.toml",
-        include_str!("../templates/rust/compute/Cargo.toml"),
+        include_str!("../templates/rust/compute/Cargo.toml.in"),
     ),
     // The compute crate's deny list is the MFDK's own.
     (
@@ -404,6 +408,26 @@ mod tests {
             .iter()
             .map(|(path, text)| format!("==> {path} <==\n{text}"))
             .collect()
+    }
+
+    // Cargo reads every Cargo.toml in the checkout of a git dependency and
+    // prints an error for one with placeholders, in each function's build.
+    #[test]
+    fn no_template_is_a_manifest_cargo_reads() {
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("templates")];
+        let mut files = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                assert!(!path.ends_with("Cargo.toml"), "{}", path.display());
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files += 1;
+                }
+            }
+        }
+        assert!(files > 0);
     }
 
     // The scaffold of one name and pin, file by file, as committed beside
