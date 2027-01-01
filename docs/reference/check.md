@@ -106,8 +106,11 @@ fresh scaffold's, on one machine:
 process at block 1 over 100000 ticks: p50 30 ns, p99.99 260 ns, against computeUs scaled to the block, 100000 ns
 ```
 
-The finding never fails the step; a time above the scaled figure ends
-in `, above it`. The budget step reads only the declared figures.
+The finding never fails the step; a time above the scaled figure is said
+to be `above it`. The times are wall clock, so a tick that waited for a CPU
+counts the wait, and a busy or stalling host raises p99.99 while the code
+is no slower. Measure again on an idle host: what the code takes stays. The
+budget step reads only the declared figures.
 
 ### History
 

@@ -494,8 +494,13 @@ fn pin_failures(bom: &str, lock: &str, source_rev: Option<&str>) -> Vec<String> 
         found.sort();
         let want = format!("{version} {checksum}");
         if found != [want.clone()] {
+            let absent = if found.is_empty() {
+                ": depend on it also where nothing uses it, as the compute/Cargo.toml of mfdk new does"
+            } else {
+                ""
+            };
             bad.push(format!(
-                "the BOM pins {name} {want}, Cargo.lock holds [{}]",
+                "the BOM pins {name} {want}, Cargo.lock holds [{}]{absent}",
                 found.join(", ")
             ));
         }
@@ -1307,6 +1312,8 @@ dependencies = [
         assert!(pin_failures(BOM, &moved, None)[0].contains("Cargo.lock holds [0.2.15 "));
         let twice = format!("{LOCK}\n[[package]]\nname = \"libm\"\nversion = \"0.2.11\"\n");
         assert_eq!(pin_failures(BOM, &twice, None).len(), 1);
+        let unused = LOCK.replace("name = \"libm\"", "name = \"other\"");
+        assert!(pin_failures(BOM, &unused, None)[0].contains("also where nothing uses it"));
         let path = LOCK.replace(
             "source = \"git+https://github.com/qvest-digital/MFDK?rev=0123abc#0123abc\"\n",
             "",

@@ -364,7 +364,8 @@ fn a_hard_rt_function_runs_the_rt_gates() {
             "process at block 4 over 3 ticks: p50 2000 ns, p99.99 3000 ns, against \
              computeUs scaled to the block, 4000 ns",
             "process at block 2 over 3 ticks: p50 2000 ns, p99.99 3000 ns, against \
-             computeUs scaled to the block, 2000 ns, above it",
+             computeUs scaled to the block, 2000 ns, above it; \
+             a tick that waited for a CPU counts the wait, so measure again on an idle host",
         ]
     );
 
