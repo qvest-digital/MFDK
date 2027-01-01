@@ -18,6 +18,7 @@ Links show `main`: read the page at the MFDK in use, the `rev` of `mfdk` in
 |---|---|
 | the computation | `compute/`: deterministic, its dependencies the allowlist, `compute/clippy.toml` what it may not call |
 | the declaration: inputs, outputs, domains, profile | `describe` in `src/lib.rs` |
+| the compute budget | `compute_us` in `describe`: the p99.99 per tick at the largest block, measured, as the soak of `mfdk check` does for a hard-rt domain; never an example's value |
 | parameters | the `#[derive(mfdk::Parameters)]` struct |
 | commands | the `#[derive(mfdk::Commands)]` enum; `reduce` applies them to the state |
 | state | the `#[derive(mfdk::State)]` struct |
