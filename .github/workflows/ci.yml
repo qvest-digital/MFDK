@@ -40,9 +40,9 @@ jobs:
       # The caches of one branch share the repository's 10 GB with main's,
       # and a full set is most of it. So only main saves Rust dependencies
       # and the builder's layers, and jobs whose dependencies one entry
-      # holds share it: this one with the kind jobs, golden's with c-abi
-      # and nmos. The images job's layers are saved by every run, for the
-      # scaffold job of the same run.
+      # holds share it: this one with rust-runtime and the kind jobs,
+      # golden's with c-abi and nmos. The images job's layers are saved by
+      # every run, for the scaffold job of the same run.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust
@@ -72,7 +72,7 @@ jobs:
       - name: Test
         run: |
           sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
-          cargo test --workspace --locked
+          cargo test --workspace --exclude mfdk-runtime --exclude mfdk-sim --locked
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -123,6 +123,36 @@ jobs:
           RUSTFLAGS: --cfg loom
           CARGO_TARGET_DIR: target/loom
         run: cargo test -p mfdk-rt --lib --release --locked loom
+
+  # The crates with the longest tests, which the rust job leaves out. The
+  # repository job fails on a crate that neither job tests.
+  rust-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: false
+
+      # With the limits of the rust job's tests.
+      - name: Test
+        run: |
+          sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
+          cargo test -p mfdk-runtime -p mfdk-sim --locked
 
   # RealtimeSanitizer over the RT entry points the no-allocation tests
   # drive, the hard-rt host's loop and the pull host's clock thread on
@@ -199,6 +229,9 @@ jobs:
         run: |
           python3 -m unittest discover -s .github/scripts
           python3 .github/scripts/crate_versions.py
+
+      - name: The rust jobs test every crate
+        run: python3 .github/scripts/rust_jobs.py
 
       # The mechanical part of the docs review: indexes, links, ASCII and
       # skill frontmatter. The review itself is the docs-upkeep skill's.
@@ -1618,7 +1651,7 @@ jobs:
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, load-test, chart, golden, witness, alerts, c-abi, images, kind, kind-function, changes, builder, scaffold, release, release-input, release-test, release-kind, release-refusals, nmos]
+    needs: [rust, rust-runtime, rtsan, repository, domain-runtime, load-test, chart, golden, witness, alerts, c-abi, images, kind, kind-function, changes, builder, scaffold, release, release-input, release-test, release-kind, release-refusals, nmos]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
