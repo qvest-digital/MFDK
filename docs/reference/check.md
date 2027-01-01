@@ -212,6 +212,10 @@ the machine, such as no libmxl at `/opt/mxl/lib/libmxl.so.1` or a kernel
 with no TAI offset; `review`, such as a merged golden row this branch
 pruned, or the soak's time per tick.
 
+Each step is named on stderr as it starts, after the seconds since the
+first, such as `[412 s] unit`; the golden step with the triple. stdout
+holds the results alone, at the end.
+
 The report is written to `target/mfdk/check/report.json`, and printed
 instead of the result lines with `--format json`.
 `schemas/mfdk-check-report-v1.schema.json` is its JSON Schema.

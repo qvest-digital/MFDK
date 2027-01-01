@@ -227,8 +227,8 @@ docker run --rm -v "$(cd ../functions && pwd):/w" -w /w \
     chown -R "$OWNER" demo' "$(git config user.name)" "$(git config user.email)"
 ```
 
-It builds and tests the scaffold before it prints anything, for minutes
-on a first run, and ends with two lines:
+It builds and tests the scaffold for minutes on a first run, says on
+stderr when it starts on the golden rows, and ends with two lines:
 
 ```text
 wrote: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1)

@@ -443,7 +443,8 @@ docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" \
   exit $s'
 ```
 
-It builds and tests the function, prints a line per result and exits 0.
+It builds and tests the function, names each step on stderr as it
+starts, prints a line per result at the end and exits 0.
 The output is the earlier upgrade's, with the `skills` line first that
 its target, older than the skills, did not print:
 

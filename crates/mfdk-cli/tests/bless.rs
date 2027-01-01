@@ -115,6 +115,10 @@ fn native_artifact(dir: &Path) -> Row {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Each triple is named.
+    let started = format!("[0 s] golden {}\n", Platform::host().triple);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with(&started), "{stderr}");
     let path = dir
         .join("target/mfdk/golden")
         .join(Platform::host().triple)

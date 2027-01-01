@@ -107,7 +107,8 @@ mfdk_bless() {
 ```
 
 It runs the builder's `mfdk bless --arch host` with the arguments given
-and hands the files bless writes back to this machine's user.
+and hands the files bless writes back to this machine's user. Bless says
+on stderr when it starts on a triple, which the outputs below leave out.
 
 ```sh
 mfdk_bless --base HEAD --dry-run

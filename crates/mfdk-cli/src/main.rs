@@ -3,6 +3,8 @@
 //! Exit codes: 0 done, 1 a check failed, 2 an error, 3 refused.
 
 use std::process::ExitCode;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 mod bless;
 mod check;
@@ -52,6 +54,14 @@ fn run<O>(options: Result<O, String>, verb: fn(&O) -> ExitCode) -> ExitCode {
 fn usage(text: &str) -> ExitCode {
     eprintln!("{text}");
     ExitCode::from(2)
+}
+
+/// Says on stderr that `what` starts, after the seconds since the first
+/// such line.
+fn started(what: &str) {
+    static FIRST: OnceLock<Instant> = OnceLock::new();
+    let seconds = FIRST.get_or_init(Instant::now).elapsed().as_secs();
+    eprintln!("[{seconds} s] {what}");
 }
 
 fn option_value(arg: &str, args: &mut std::slice::Iter<'_, String>) -> Result<String, String> {

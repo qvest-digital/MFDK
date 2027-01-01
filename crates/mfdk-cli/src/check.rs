@@ -358,10 +358,14 @@ fn check(function: &Function, options: &Options) -> Report {
         ..Report::default()
     };
     let host = Platform::host().triple;
+    let start = |step: Step| crate::started(step.name());
+    start(Step::Skills);
     if !skills(function, &mut report) {
         return report;
     }
+    start(Step::Environment);
     environment(function, &mut report);
+    start(Step::Build);
     let triples = match function.triples() {
         Ok(triples) => triples,
         Err(Fail(_, message)) => {
@@ -371,8 +375,10 @@ fn check(function: &Function, options: &Options) -> Report {
     };
     let built = build(function, &triples, &mut report);
     if built {
+        start(Step::Unit);
         unit(function, &triples, &mut report);
         let rows = golden_step(function, options.base.as_deref(), &mut report);
+        start(Step::Keys);
         keys(function, rows.as_deref(), options.breaking, &mut report);
     } else {
         let why = format!("{host} did not build");
@@ -380,9 +386,15 @@ fn check(function: &Function, options: &Options) -> Report {
             report.push(Outcome::new(step, None, Status::Skip, "build").saw("", &why));
         }
     }
+    start(Step::Rt);
     rt::rt(function, built, &triples, &mut report);
+    start(Step::Budget);
     rt::budget(function, &mut report);
+    start(Step::Decisions);
     decisions(function, &mut report);
+    if options.kind {
+        start(Step::Kind);
+    }
     kind::check(function, options, built, &triples, &mut report);
     report
 }

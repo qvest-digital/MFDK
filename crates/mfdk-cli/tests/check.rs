@@ -178,6 +178,31 @@ fn a_function_that_meets_every_check_exits_0() {
     let dir = tmp.path();
     let (out, report) = check(dir, &[]);
     exit(&out, 0);
+    // Each step is named as it starts, on stderr beside the report.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let golden = format!("golden {}", Platform::host().triple);
+    let steps: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix('[')?.split_once(" s] "))
+        .map(|(seconds, step)| {
+            seconds.parse::<u64>().unwrap();
+            step
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "skills",
+            "environment",
+            "build",
+            "unit",
+            &golden,
+            "keys",
+            "rt",
+            "budget",
+            "decisions"
+        ]
+    );
     assert_eq!(report["function"], "f");
     for (step, id) in [
         ("skills", Some("MFDK-SKL-001")),
@@ -880,6 +905,8 @@ exit "$CODE"
             .output()
             .unwrap();
         exit(&out, expected);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(" s] kind\n"), "{stderr}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let report = run(&["--require", "kind"], "skip", 1, "ok", 1);
