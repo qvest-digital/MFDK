@@ -26,8 +26,9 @@ default `~/.docker`). On a shared machine, choose unused image tags.
 while another one compiles on the same Docker daemon.
 
 A host Cargo job limit stops at the container boundary. To cap builds,
-pass `-e CARGO_BUILD_JOBS=2` to `docker run` before the image. For builds
-inside Dockerfiles, set `ENV CARGO_BUILD_JOBS=2` in each stage that runs
+pass `-e CARGO_BUILD_JOBS=2` to `docker run` before the image, and
+`--build-arg CARGO_BUILD_JOBS=2` to the `docker build` of a scaffold. For the
+MFDK's own Dockerfiles, set `ENV CARGO_BUILD_JOBS=2` in each stage that runs
 Cargo, before the first build. The builder requires a clean checkout.
 For a local limit, use a copy outside the checkout and pass its path
 as the final `--file PATH` option to `images/build.sh`.
