@@ -81,8 +81,8 @@ A [release](../reference/images.md#release) publishes both images.
 release, or builds them at another commit, and
 [Your first function](first-function.md#5-build-its-image) a scaffold's
 image on them. The
-`builder` job of [CI](../../.github/workflows/ci.yml) builds the builder
-of both arches and starts a scaffold's image with `images/smoke.sh`.
+`scaffold` job of [CI](../../.github/workflows/ci.yml) builds the host
+builder and starts a scaffold's image with `images/smoke.sh`.
 
 ## Next
 

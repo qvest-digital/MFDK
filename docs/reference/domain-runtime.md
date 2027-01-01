@@ -114,11 +114,17 @@ The `domain-runtime` job runs on amd64 and arm64:
 1. tests `key.sh`;
 2. builds the `runtime` target, uploads it as the artifact
    `domain-runtime-<arch>`, from which the golden job loads libmxl
-   ([Golden rows](../concepts/goldens.md)), and prints the key;
-3. builds the `bindings` target and fails if either
+   ([Golden rows](../concepts/goldens.md)), and as the tarball
+   `domain-runtime-tar-<arch>`, which keeps its symbolic links, and
+   prints the key.
+
+The `load-test` job runs on both after it:
+
+1. builds the `bindings` target and fails if either
    bindings file differs;
-4. sets the runner kernel's TAI offset to 37 ([Time](time.md));
-5. runs the tests of `mxl-sys`, `mfdk-time`, `mfdk-mxl`, `mfdk-rt` and
+2. unpacks the tarball;
+3. sets the runner kernel's TAI offset to 37 ([Time](time.md));
+4. runs the tests of `mxl-sys`, `mfdk-time`, `mfdk-mxl`, `mfdk-rt` and
    `mfdk-runtime`, the ignored ones included, in a Debian trixie
    container, the distribution libmxl was built on, with
    `MFDK_DOMAIN_RUNTIME` naming the runtime. `mxl-sys`'s ignored test
