@@ -497,9 +497,9 @@ jobs:
           done
           exit $status
 
-      # A fresh `mfdk new` scaffold on this checkout: its workflow through
-      # actionlint, the commands that workflow runs, unedited, and its
-      # hard-rt binary run as a singleton, with the capabilities this
+      # A fresh `mfdk new` scaffold of each template on this checkout: its
+      # workflow through actionlint, the commands that workflow runs,
+      # unedited, and its binary run as a singleton, with the capabilities this
       # container's root holds. actionlint reads this repository's own
       # workflows first: GitHub does not start one that does not parse.
       - name: Scaffold

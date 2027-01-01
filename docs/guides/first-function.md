@@ -215,6 +215,9 @@ To test the generated function in every offered mode:
 
 ## Write another function
 
+A source without inputs may have a closer start than the counter:
+[The templates](../reference/new.md#the-templates) says when.
+
 `describe` declares ports, domains and the profile, and `process` reads and
 writes the ports through the tick. The crate's documentation lists the
 methods: in the MFDK checkout run

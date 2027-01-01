@@ -6,7 +6,7 @@ Blessing loads libmxl, so it runs where the domain runtime is at
 `/opt/mxl`: [Start a function](../guides/install.md#5-start-a-function).
 
 ```
-mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]
+mfdk new <name> [--template count|source] [--arch host|all] [--mfdk-path <checkout>]
 ```
 
 ```
@@ -35,6 +35,8 @@ triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
 A builder [Install](../guides/install.md#5-start-a-function) builds holds
 one arch and needs `--arch host`; without it `mfdk new` fails after the
 build.
+
+`--template` is `count`, the default, or `source`: [The templates](#the-templates).
 
 For [release](release.md#golden-replay), start with `--arch host` and
 import native rows from CI before merging.
@@ -147,7 +149,36 @@ the variable, which both cells and the `ci` job then run in.
 | `rust-toolchain.toml` | the MFDK's toolchain |
 | `.agents/skills/`, `.claude/skills`, `.mfdk-skills.json` | the project [skills](skills.md) of the `mfdk` that ran |
 
-The profile offers the singleton, lockstep N and 2 + W by the instance's
+### The templates
+
+Take `source` for a function without inputs whose grains need
+[nothing from an earlier tick](declarations.md#state-class), and whose tick
+needs no guaranteed CPU, such as one small data grain per tick of 10 ms or
+more. A count or a phase computed from the index needs no earlier tick. A command and its state can be
+[added to it](../guides/port.md#5-move-the-function). Every other function
+starts from `count`, a hard real-time counter with a command and state.
+
+The table describes `count`. With `--template source` these files differ:
+
+| path | what |
+|---|---|
+| `src/lib.rs`, `src/main.rs` | a source without inputs, commands or state: one data output on a soft-rt pull domain at the parameter `grain_rate`, each grain its own index in 8 bytes; the pull loop |
+| `compute/src/lib.rs` | the bytes of a grain from its index |
+| `tests/golden/count.json` | one scenario, a range of indices |
+| `tests/no_alloc.rs` | `process` neither allocates nor frees, and writes the index; without the `soak`, as `mfdk check` times hard-rt domains only |
+| `Cargo.toml` | ends with the record of the template, which an [upgrade](../guides/upgrade.md#3-carry-the-template-changes) reads |
+
+```toml
+[package.metadata.mfdk]
+template = "source"
+```
+
+A function without this record is a `count`.
+
+### The profile
+
+In both templates the profile offers the singleton, lockstep N and 2 + W by the instance's
 `redundancy` keys, with the singleton as default and N = 3, and is
 marked provisional: `Profile::per_booking(Mode::Lockstep).provisional()
-.witness()`.
+.witness()`. In `source` the default of `grain_rate`, 50/1, is marked
+[`provisional`](declarations.md#attributes) too.
