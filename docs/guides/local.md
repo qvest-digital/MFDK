@@ -84,8 +84,8 @@ flow read 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b 3
 ```
 
 It prints each grain's index, whether it is valid, its size and its first 32
-bytes. `demo` writes its count as eight bytes, lowest first, and commits the
-4096 bytes an output has [unless it declares fewer](../reference/descriptor.md#length-of-a-data-grain):
+bytes. `demo` writes its count as eight bytes, lowest first, here rising by 1
+as in a fresh scaffold, and commits the 4096 bytes an output has [unless it declares fewer](../reference/descriptor.md#length-of-a-data-grain):
 
 ```text
 89936986101 valid 4096 bytes 5b01000000000000000000000000000000000000000000000000000000000000

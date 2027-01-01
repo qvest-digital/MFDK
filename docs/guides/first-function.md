@@ -198,15 +198,18 @@ The self-check prints nothing and exits 0. The image is for this
 machine's arch; [Builder](../reference/images.md#builder) says what the
 other arch's needs.
 
-To test the generated function in every offered mode, follow
-[Kind](../reference/check.md#kind) on a host with libmxl. With the
-local images from the install guide and the matching
-[witness image](../reference/kind.md#running-it),
-run `mfdk check --require kind --builder mfdk-builder:host --runtime mfdk-runtime:host`
-in the function directory. Each case appears in the check report.
+To test the generated function in every offered mode:
 
-To render and install the [demo chart](../reference/chart.md#rendering-a-chart),
-return to the MFDK checkout (`cd ../../MFDK` for the default clone name).
+- On a host with libmxl, whose
+  [installation](install.md#4-run-what-needs-libmxl) takes root, follow
+  [Kind](../reference/check.md#kind). With the local images from the install
+  guide and the matching [witness image](../reference/kind.md#running-it), run
+  `mfdk check --require kind --builder mfdk-builder:host --runtime mfdk-runtime:host`
+  in the function directory. Each case appears in the check report.
+- Without libmxl on the host, install the
+  [demo chart](../reference/chart.md#rendering-a-chart) from the MFDK checkout
+  (`cd ../../MFDK` for the default clone name) and try the
+  [modes](customize.md#mode-and-replicas) by hand.
 
 [Deploy](deploy.md) installs the timecode example's chart on kind.
 
@@ -312,7 +315,8 @@ pub const SRC: In<Data> = In::new("src");
         };
 ```
 
-`grain` is the grain's bytes. The fill is what a failed read gives:
+The first line replaces the scaffold's `t.split()`, and `read` is yours to
+use. `grain` is the grain's bytes. The fill is what a failed read gives:
 [Input state and source](../concepts/mxl-io.md#input-state-and-source).
 [v210](../../examples/v210/) reads video and [gain](../../examples/gain/)
 a family of audio inputs.
