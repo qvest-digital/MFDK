@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-rc.4](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.3...v0.1.0-rc.4) (2027-01-01)
+
+
+### Bug Fixes
+
+* **harness:** lend a data output its declared length ([#298](https://github.com/qvest-digital/MFDK/issues/298)) ([8f3a6f8](https://github.com/qvest-digital/MFDK/commit/8f3a6f880bdd50b0f86a8189b2a6bbca9fe78399))
+
 ## [0.1.0-rc.3](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.2...v0.1.0-rc.3) (2026-12-31)
 
 
