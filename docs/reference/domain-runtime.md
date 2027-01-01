@@ -107,21 +107,28 @@ not start without it; no other engine loads it.
 The `repository` job checks that the BOM matches its schema and that
 `libmxl.tag` still resolves to `libmxl.commit`, and the same for
 `libmxlMonitoring`. The runtime build checks
-the tag as well, but a cached build skips that check.
+the tag as well, but a restored or cached build skips that check.
 
 The `domain-runtime` job runs on amd64 and arm64:
 
 1. tests `key.sh`;
-2. builds the `runtime` target, uploads it as the artifact
+2. restores the `runtime` target's output from the Actions cache, or builds
+   it where there is no entry. The entry's name holds the arch and the git
+   hashes of `domain-runtime/` and `bom/bom.yaml`, so a change to either
+   builds anew. A newer Debian package the build would install does not;
+3. fails unless the key in the tree is the one `key.sh` gives for its
+   libmxl, and prints it;
+4. uploads the tree as the artifact
    `domain-runtime-<arch>`, from which the golden job loads libmxl
    ([Golden rows](../concepts/goldens.md)), and as the tarball
-   `domain-runtime-tar-<arch>`, which keeps its symbolic links, and
-   prints the key.
+   `domain-runtime-tar-<arch>`, which keeps its symbolic links.
+
+A release builds the runtime from source and reads no cache entry of it.
 
 The `load-test` job runs on both after it:
 
-1. builds the `bindings` target and fails if either
-   bindings file differs;
+1. restores or builds the `bindings` target in the same way and fails if
+   either bindings file differs;
 2. unpacks the tarball;
 3. sets the runner kernel's TAI offset to 37 ([Time](time.md));
 4. runs the tests of `mxl-sys`, `mfdk-time`, `mfdk-mxl`, `mfdk-rt` and

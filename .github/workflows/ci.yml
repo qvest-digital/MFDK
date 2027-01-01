@@ -37,7 +37,16 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install
 
+      # The caches of one branch share the repository's 10 GB with main's,
+      # and a full set is most of it. So only main saves Rust dependencies
+      # and the builder's layers, and jobs whose dependencies one entry
+      # holds share it: this one with the kind jobs, golden's with c-abi
+      # and nmos. The images job's layers are saved by every run, for the
+      # scaffold job of the same run.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all --check
@@ -150,6 +159,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rtsan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: RTSan
         env:
@@ -286,6 +296,25 @@ jobs:
         with:
           persist-credentials: false
 
+      # Every input of the build: the scripts and the Dockerfile, which pins
+      # the image and vcpkg, as git's tree with names and modes, and the BOM
+      # with the sources and the CPU baseline. A change to any of them is a
+      # new key, and no other entry is restored in its place.
+      - &runtime-inputs
+        name: Build inputs
+        id: inputs
+        run: |
+          scripts=$(git rev-parse HEAD:domain-runtime)
+          bom=$(git rev-parse HEAD:bom/bom.yaml)
+          echo "key=${{ runner.arch }}-$scripts-$bom" >> "$GITHUB_OUTPUT"
+
+      # Saved only when the whole job passed.
+      - id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/domain-runtime
+          key: domain-runtime-${{ steps.inputs.outputs.key }}
+
       - name: Key test
         run: domain-runtime/key_test.sh
 
@@ -294,19 +323,30 @@ jobs:
       - name: Runner CPU
         run: grep -m1 -E '^(flags|Features)' /proc/cpuinfo
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      # Gives buildx in build.sh the cache service.
-      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: SBOM fragment test
         run: python3 -I domain-runtime/sbom_test.py
 
       - name: Build
-        run: >-
-          domain-runtime/build.sh runtime target/domain-runtime
-          --cache-from type=gha,scope=domain-runtime-${{ runner.arch }}
-          --cache-to type=gha,mode=max,ignore-error=true,scope=domain-runtime-${{ runner.arch }}
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: domain-runtime/build.sh runtime target/domain-runtime
+
+      # The key the tree carries is the one its libmxl and the BOM's commit
+      # give, for a restored tree as for a built one.
+      - name: Key
+        run: |
+          tree=target/domain-runtime/opt/mxl
+          key=$(cat "$tree/share/mfdk/domain-runtime-key")
+          commit=$(yq -e .libmxl.commit bom/bom.yaml)
+          got=$(domain-runtime/key.sh "$commit" "$tree/lib")
+          if [ "$key" != "$got" ]; then
+            echo "::error::the tree carries the key $key, its libmxl gives $got"
+            exit 1
+          fi
+          echo "$key"
+          echo "Domain runtime key on ${{ runner.arch }}: \`$key\`" >> "$GITHUB_STEP_SUMMARY"
 
       # The golden job loads this arch's libmxl from it.
       - name: Runtime artifact
@@ -324,12 +364,6 @@ jobs:
           name: domain-runtime-tar-${{ runner.arch }}
           path: ${{ runner.temp }}/domain-runtime.tar
           if-no-files-found: error
-
-      - name: Key
-        run: |
-          key=$(cat target/domain-runtime/opt/mxl/share/mfdk/domain-runtime-key)
-          echo "$key"
-          echo "Domain runtime key on ${{ runner.arch }}: \`$key\`" >> "$GITHUB_STEP_SUMMARY"
 
   # The tests that need libmxl, on the runtime the domain-runtime job built.
   load-test:
@@ -349,16 +383,23 @@ jobs:
       - name: Runner CPU
         run: grep -m1 -E '^(flags|Features)' /proc/cpuinfo
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - *runtime-inputs
 
-      # Gives buildx in build.sh the cache service.
-      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
+      - id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/bindings
+          key: bindings-${{ steps.inputs.outputs.key }}
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build bindings
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: domain-runtime/build.sh bindings target/bindings
 
       - name: Bindings are current
         run: |
-          domain-runtime/build.sh bindings target/bindings \
-            --cache-from type=gha,scope=bindings-${{ runner.arch }} \
-            --cache-to type=gha,mode=max,ignore-error=true,scope=bindings-${{ runner.arch }}
           diff -u crates/mxl-sys/src/bindings.rs target/bindings/bindings.rs
           diff -u crates/mxl-sys/src/monitoring_bindings.rs target/bindings/monitoring_bindings.rs
 
@@ -505,7 +546,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: golden
+          shared-key: golden
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The examples' binaries run as a pod runs them, on this libmxl. One
       # test at a time: each runs a set of engines with real-time threads,
@@ -588,6 +630,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: witness-musl
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         run: cargo build -p mfdk-witness --release --locked --target "$TARGET"
@@ -754,6 +797,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env: &kind-env
+      # As in the rust job: rust-cache's key covers it.
+      CARGO_TERM_COLOR: always
       KIND_VERSION: v0.33.0
       NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
       # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
@@ -767,6 +812,9 @@ jobs:
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: false
 
       - &install-kind
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
@@ -874,8 +922,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The kind job's cache, which that job alone writes.
-          shared-key: kind
+          shared-key: rust
           save-if: false
 
       - *install-kind
@@ -997,9 +1044,12 @@ jobs:
           grep -q 'build it from a clean tree' "$RUNNER_TEMP/dirty.err"
           rm dirty
 
-      # The only writer of this cache scope: the scaffold job and the release
-      # workflow build beside it and read what an earlier run wrote.
+      # The only writer of this cache scope, on main alone: the scaffold job
+      # and the release workflow build beside it and read what an earlier
+      # run wrote.
       - name: Build
+        env:
+          CACHE_TO: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope=builder-{0}', runner.arch) || '' }}
         run: |
           for arch in X64 ARM64; do
             mkdir -p "target/dr/$arch"
@@ -1009,7 +1059,7 @@ jobs:
             --build-context domain-runtime-x86_64=target/dr/X64/mxl \
             --build-context domain-runtime-aarch64=target/dr/ARM64/mxl \
             --cache-from type=gha,scope=builder-${{ runner.arch }} \
-            --cache-to type=gha,mode=max,ignore-error=true,scope=builder-${{ runner.arch }}
+            ${CACHE_TO:+--cache-to "$CACHE_TO"}
 
       # A tree older than the output in a shared /target cache mount is
       # rebuilt, not handed that output.
@@ -1475,7 +1525,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: c-abi
+          shared-key: golden
+          save-if: false
 
       - name: Build
         run: cargo build --locked --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
@@ -1549,7 +1600,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: nmos
+          shared-key: golden
+          save-if: false
 
       # One case at a time: each runs a set of debug-built engines.
       - name: Process tests
