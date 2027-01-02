@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.0-rc.7](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.6...v0.1.0-rc.7) (2027-01-02)
+
+
+### Features
+
+* **cli:** name a soak above computeUs in the check's summary ([fa088b4](https://github.com/qvest-digital/MFDK/commit/fa088b4cd4195cc5424fb7818a927190abc81ff0))
+
+
+### Bug Fixes
+
+* **examples:** read whole video grains without falling behind ([#309](https://github.com/qvest-digital/MFDK/issues/309)) ([95c4d33](https://github.com/qvest-digital/MFDK/commit/95c4d33df0f518569327128776a1b7e2110eb8f5))
+* **skills:** follow the new release's upgrade steps ([fa088b4](https://github.com/qvest-digital/MFDK/commit/fa088b4cd4195cc5424fb7818a927190abc81ff0))
+
+
+### Continuous Integration
+
+* start the short jobs after the images job ([#307](https://github.com/qvest-digital/MFDK/issues/307)) ([1fc09ef](https://github.com/qvest-digital/MFDK/commit/1fc09ef2798233f0c76813d52f8cc08083250889))
+
 ## [0.1.0-rc.6](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.5...v0.1.0-rc.6) (2027-01-02)
 
 
