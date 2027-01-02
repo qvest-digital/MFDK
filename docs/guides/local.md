@@ -8,7 +8,8 @@ It uses the scaffold `demo` and its image `demo:local`, from
 [Your first function](first-function.md#5-build-its-image), and the builder
 image from [Install](install.md#5-start-a-function). It also needs `jq` and
 `curl`, and step 5 `python3`. `examples/flow.py` is in the releases after
-0.1.0-rc.2. Run every command in one shell, in the MFDK checkout. For another
+0.1.0-rc.2; `record`, `compare` and files of several grains in those after
+0.1.0-rc.6. Run every command in one shell, in the MFDK checkout. For another
 function change `fn`, the image and the ports.
 
 ```mermaid
@@ -16,7 +17,7 @@ flowchart LR
   write["flow.py write"] -- input flow --> domain[("$run/mxl")]
   domain --> function["the function's container"]
   function -- output flow --> domain
-  domain --> read["flow.py read"]
+  domain --> read["flow.py read, record, compare"]
   curl -- "commands :8080, metrics :9090" --> function
 ```
 
@@ -119,8 +120,9 @@ The metrics count the ticks by outcome. On a loaded machine some are `late` or
 An input reads a flow another process writes into the same domain. That can
 be a second function, started the same way with a `--name`, ports and a
 `config` of its own and the same `$run/mxl`. For video and data `flow.py`
-writes one grain's content again and again, from the flow's definition and a
-file. This writes grey 1920x1080 v210 at 50 frames a second:
+writes a file again and again as a new flow, from the flow's definition. The
+file holds one grain or several, one after the other. This writes 1920x1080
+v210 at 50 frames a second, ten greys from dark to light:
 
 ```sh
 cat > "$run/source.json" <<'EOF'
@@ -138,20 +140,29 @@ cat > "$run/source.json" <<'EOF'
 EOF
 python3 -c '
 import sys
-grey = 512 | 512 << 10 | 512 << 20
-sys.stdout.buffer.write(grey.to_bytes(4, "little") * (5120 // 4 * 1080))
-' > "$run/grey.v210"
-flow write /w/source.json /w/grey.v210 &
-sleep 3
-flow read 8f7e9be3-e818-4a43-92ff-e945410ed730 1
+for grey in range(100, 1000, 90):
+    word = grey | grey << 10 | grey << 20
+    sys.stdout.buffer.write(word.to_bytes(4, "little") * (5120 // 4 * 1080))
+' > "$run/greys.v210"
+ready() {
+  for try in $(seq 30); do
+    flow read "$1" 1 > /dev/null 2>&1 && return
+    sleep 1
+  done
+  echo "flow $1 cannot be read"
+  return 1
+}
+flow write /w/source.json /w/greys.v210 &
+ready 8f7e9be3-e818-4a43-92ff-e945410ed730
+flow read 8f7e9be3-e818-4a43-92ff-e945410ed730 3
 ```
 
-This keeps ten whole grains in a file in `$run`, which is memory, 11 MB of text
-each. `flow.py` holds the grains until it has read the last one:
+`ready` waits until the new flow can be read, for 30 tries at most.
 
-```sh
-flow read 8f7e9be3-e818-4a43-92ff-e945410ed730 10 5529600 > "$run/grains.txt"
-```
+The flow's grain `index` is number `index % 10` of the file, counted from 0,
+so a test knows which picture a tick read. A file is cut into full grains of
+the flow. Where the data grains in it are shorter, give their length:
+`flow write DEF.json FILE 38`.
 
 A line of v210 takes 128 bytes for each 48 pixels begun, 5120 for 1920. For
 ancillary data the definition has the format `urn:x-nmos:format:data`, the
@@ -162,7 +173,69 @@ Give the input this id in `io.json`, and start the source before the function:
 without a flow a function waits up to 120 s for it at its first start. Its
 state is `mfdk_input_state` in the metrics.
 
-## 6. Remove it
+## 6. Record and compare flows
+
+`record` keeps whole grains of any video or data flow in a file, one after
+the other, and prints how many, their length and the first one's index:
+
+```sh
+flow record 8f7e9be3-e818-4a43-92ff-e945410ed730 20 /w/recorded.v210
+```
+
+`$run` is memory, 5.5 MB for each grain here. Record there and copy the file
+afterwards: a disk can stall for longer than the flow's history, and the
+grains overwritten meanwhile are lost. `record` prints each one it lost or
+that is invalid, leaves zeros in its place and ends with exit status 1. It
+stops at a grain of another length than those before it.
+`write` plays the file back; for data give it the length `record` printed.
+
+`compare` reads two running flows at the same indices, such as an old and a
+new function's outputs. Here the second flow plays the same file:
+
+```sh
+sed 's/8f7e9be3-e818-4a43-92ff-e945410ed730/2c1b7d52-93a6-4f0e-8d47-6b5a4c3d2e1f/' \
+  "$run/source.json" > "$run/second.json"
+flow write /w/second.json /w/greys.v210 &
+ready 2c1b7d52-93a6-4f0e-8d47-6b5a4c3d2e1f
+flow compare 8f7e9be3-e818-4a43-92ff-e945410ed730 2c1b7d52-93a6-4f0e-8d47-6b5a4c3d2e1f 50
+```
+
+It ends with exit status 0, as every grain was valid and equal:
+
+```text
+50 equal, 0 different, 0 invalid, 0 missing
+```
+
+A number after the count is an offset: grain `index` of the first flow is
+compared with grain `index + offset` of the second, for a function that
+writes the same content later, or earlier with a negative one. It has to stay
+well below the grains the history holds, 15 here. One grain apart these two
+flows differ, which ends with exit status 1:
+
+```sh
+flow compare 8f7e9be3-e818-4a43-92ff-e945410ed730 2c1b7d52-93a6-4f0e-8d47-6b5a4c3d2e1f 2 1 ||
+  echo "exit status $?"
+```
+
+```text
+89937063840 different from byte 0
+89937063841 different from byte 0
+0 equal, 2 different, 0 invalid, 0 missing
+exit status 1
+```
+
+Each line starts with the first flow's index:
+
+- **different**: both grains are valid, and the line names the first byte
+  that differs. Where one grain is shorter, that is at the latest its length.
+- **invalid**: a grain is marked so, as one its writer filled or skipped is.
+  Its content is not compared.
+- **missing**: a grain was `overwritten` before it was read, because the
+  reader or the other flow was late, or `not written`: its flow stopped for
+  1 s or is gone. That ends the comparison, and the grains left count as
+  missing.
+
+## 7. Remove it
 
 ```sh
 docker stop mfdk-local && docker rm mfdk-local
@@ -186,8 +259,8 @@ rm -r "$run"
   periods, is near or above `computeUs` in tick periods, look at `process`
   first. It is wall clock, so a wait for a CPU counts too: measure with nothing
   else running.
-- **Audio through `flow.py`**, which reads and writes whole grains. Take a
-  second function as the source or the reader.
+- **Audio through `flow.py`**, which handles whole grains only. Take a second
+  function as the source or the reader.
 - **Commands after a removal.** They lie in the container's memory.
 - **Secrets and devices.** A function that declares one needs `MFDK_SECRETS`
   and its files, or the device, passed to `docker run`.

@@ -108,9 +108,12 @@ leave out what may not be read there.
 
 Save what the old function reads and writes while it still runs: raw grains
 or samples with their indices, and each command with the index it took effect
-at. The MFDK has no recorder. Write the buffers out from a build of the old
-function, read its flows with a small MXL reader, or start the unchanged
-program [on a clock of your own](#the-old-program-on-a-clock-of-your-own).
+at. A running function's video and data flows are recorded with
+[`flow.py record`](local.md#6-record-and-compare-flows), which prints the index
+of the first grain; the others follow it one by one. For audio write a small MXL
+reader. Or write the buffers out from a build of the old function, or start the
+unchanged program
+[on a clock of your own](#the-old-program-on-a-clock-of-your-own).
 
 Recording from a running system, or starting the old function with a
 configuration that connects to one, needs the OK of whoever runs that system.
@@ -593,12 +596,14 @@ For the running system set the values for a
 command answers 401.
 
 1. Run the new function beside the old one, on the same inputs, with output
-   flow ids of its own. Compare outputs, latency and load. The MFDK has no
-   tool that compares two flows: write a small function that reads both, as
+   flow ids of its own. Compare outputs, latency and load.
+   [`flow.py compare`](local.md#6-record-and-compare-flows) compares two video or
+   data flows of one domain byte for byte, also a fixed number of grains apart
+   where the old function writes the same content later or earlier. For audio, or
+   to let a difference pass, write a small function that reads both, as
    [probe](../../examples/probe/) reads several, and counts the differences in a
-   metric. A tick reads both at one index, so where the old function writes the
-   same content later or earlier, give the input that is ahead a content
-   offset in grains with `InputDecl::offset`. Content that depends on when the old function started cannot be
+   metric; there `InputDecl::offset` gives the input that is ahead a content
+   offset. Content that depends on when the old function started cannot be
    compared this way; there the recordings are the proof.
 2. Move the readers to the new flows. Or stop the old function and install the
    new one with the old output ids, which interrupts the output. The two never
