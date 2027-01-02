@@ -26,8 +26,8 @@ flowchart LR
 The builder image holds `mfdk`, libmxl and the toolchains the steps need.
 This uses the image under the name step 5 of
 [Install](../guides/install.md#5-start-a-function) gives it. Run it in the
-function's checkout; other `mfdk` commands take the place of
-`mfdk check --format json`. The published builder of a
+function's checkout; other `mfdk` and `cargo` commands take the place of
+`mfdk check --format json`, such as `env MFDK_BLESS=1 cargo test --locked`. The published builder of a
 [release](images.md#release), `ghcr.io/qvest-digital/mfdk-builder:<version>`,
 takes the place of `mfdk-builder:host` for a function pinned at it.
 
@@ -106,8 +106,11 @@ fresh scaffold's, on one machine:
 process at block 1 over 100000 ticks: p50 30 ns, p99.99 260 ns, against computeUs scaled to the block, 100000 ns
 ```
 
-The finding never fails the step; a time above the scaled figure ends
-in `, above it`. The budget step reads only the declared figures.
+The finding never fails the step; a time above the scaled figure is said
+to be `above it`. The times are wall clock, so a tick that waited for a CPU
+counts the wait, and a busy or stalling host raises p99.99 while the code
+is no slower. Measure again on an idle host: what the code takes stays. The
+budget step reads only the declared figures.
 
 ### History
 
@@ -211,6 +214,10 @@ Findings fail nothing. Each names who acts on it: `host`, a change to
 the machine, such as no libmxl at `/opt/mxl/lib/libmxl.so.1` or a kernel
 with no TAI offset; `review`, such as a merged golden row this branch
 pruned, or the soak's time per tick.
+
+Each step is named on stderr as it starts, after the seconds since the
+first, such as `[412 s] unit`; the golden step with the triple. stdout
+holds the results alone, at the end.
 
 The report is written to `target/mfdk/check/report.json`, and printed
 instead of the result lines with `--format json`.

@@ -178,6 +178,31 @@ fn a_function_that_meets_every_check_exits_0() {
     let dir = tmp.path();
     let (out, report) = check(dir, &[]);
     exit(&out, 0);
+    // Each step is named as it starts, on stderr beside the report.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let golden = format!("golden {}", Platform::host().triple);
+    let steps: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix('[')?.split_once(" s] "))
+        .map(|(seconds, step)| {
+            seconds.parse::<u64>().unwrap();
+            step
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "skills",
+            "environment",
+            "build",
+            "unit",
+            &golden,
+            "keys",
+            "rt",
+            "budget",
+            "decisions"
+        ]
+    );
     assert_eq!(report["function"], "f");
     for (step, id) in [
         ("skills", Some("MFDK-SKL-001")),
@@ -339,7 +364,8 @@ fn a_hard_rt_function_runs_the_rt_gates() {
             "process at block 4 over 3 ticks: p50 2000 ns, p99.99 3000 ns, against \
              computeUs scaled to the block, 4000 ns",
             "process at block 2 over 3 ticks: p50 2000 ns, p99.99 3000 ns, against \
-             computeUs scaled to the block, 2000 ns, above it",
+             computeUs scaled to the block, 2000 ns, above it; \
+             a tick that waited for a CPU counts the wait, so measure again on an idle host",
         ]
     );
 
@@ -880,6 +906,8 @@ exit "$CODE"
             .output()
             .unwrap();
         exit(&out, expected);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(" s] kind\n"), "{stderr}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let report = run(&["--require", "kind"], "skip", 1, "ok", 1);

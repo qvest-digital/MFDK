@@ -43,7 +43,10 @@ flowchart LR
 | a type deriving `State` | `struct` or `enum` | |
 
 A 64-bit integer holds values up to 2^53 - 1 in magnitude, as the
-vocabulary does; a larger value does not encode. Floats, `HashMap`,
+vocabulary does; a larger value does not encode. An index since the epoch,
+about 9e10 at 50/1 and 9e13 at 48000/1, times a step in fractions of a
+pixel or a sample can exceed that, which a test that starts at index 0
+does not show. Floats, `HashMap`,
 `HashSet`, `usize` and tuples are refused at compile time. The declared
 type cannot have generic parameters. Its fields can use the containers
 in the table, such as `Vec<T>` and `Option<T>`.

@@ -994,7 +994,8 @@ jobs:
           awk '/^```sh$/{f=1; next} /^```$/{f=0} f' docs/guides/local.md > "$RUNNER_TEMP/local.sh"
           bash -eux "$RUNNER_TEMP/local.sh" > "$RUNNER_TEMP/local.log" || { cat "$RUNNER_TEMP/local.log"; exit 1; }
           cat "$RUNNER_TEMP/local.log"
-          grep -Eq '^[0-9]+ valid 4096 bytes [0-9a-f]{4}0{60}$' "$RUNNER_TEMP/local.log"
+          grep -Eq '^[0-9]+ valid 4096 bytes [0-9a-f]{4}0{60}\.\.\.$' "$RUNNER_TEMP/local.log"
+          grep -Eq '^[0-9]+ valid 4096 bytes [0-9a-f]{4}0{12}\.\.\.$' "$RUNNER_TEMP/local.log"
           grep -Eq '^[0-9]+ valid 5529600 bytes 00020820' "$RUNNER_TEMP/local.log"
 
           mkdir "$RUNNER_TEMP/demo-kind"

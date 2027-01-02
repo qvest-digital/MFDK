@@ -358,10 +358,14 @@ fn check(function: &Function, options: &Options) -> Report {
         ..Report::default()
     };
     let host = Platform::host().triple;
+    let start = |step: Step| crate::started(step.name());
+    start(Step::Skills);
     if !skills(function, &mut report) {
         return report;
     }
+    start(Step::Environment);
     environment(function, &mut report);
+    start(Step::Build);
     let triples = match function.triples() {
         Ok(triples) => triples,
         Err(Fail(_, message)) => {
@@ -371,8 +375,10 @@ fn check(function: &Function, options: &Options) -> Report {
     };
     let built = build(function, &triples, &mut report);
     if built {
+        start(Step::Unit);
         unit(function, &triples, &mut report);
         let rows = golden_step(function, options.base.as_deref(), &mut report);
+        start(Step::Keys);
         keys(function, rows.as_deref(), options.breaking, &mut report);
     } else {
         let why = format!("{host} did not build");
@@ -380,9 +386,15 @@ fn check(function: &Function, options: &Options) -> Report {
             report.push(Outcome::new(step, None, Status::Skip, "build").saw("", &why));
         }
     }
+    start(Step::Rt);
     rt::rt(function, built, &triples, &mut report);
+    start(Step::Budget);
     rt::budget(function, &mut report);
+    start(Step::Decisions);
     decisions(function, &mut report);
+    if options.kind {
+        start(Step::Kind);
+    }
     kind::check(function, options, built, &triples, &mut report);
     report
 }
@@ -400,24 +412,11 @@ fn tail(bytes: &[u8]) -> String {
     lines[lines.len().saturating_sub(TAIL)..].join("\n")
 }
 
-/// The first error line of clippy's output `text`. Cargo also reports
-/// manifests it cannot read in a git dependency's checkout, such as the
-/// scaffold's templates in the MFDK's, and goes on: an error at a
-/// `Cargo.toml` counts only where there is no other.
+/// The first error line of clippy's output `text`.
 fn first_error(text: &str) -> &str {
-    let mut lines = text.lines().peekable();
-    let mut manifest = None;
-    while let Some(line) = lines.next() {
-        if !line.starts_with("error") {
-            continue;
-        }
-        let at = lines.peek().map_or("", |l| l.trim_start());
-        if !(at.starts_with("--> ") && at.contains("Cargo.toml:")) {
-            return line;
-        }
-        manifest.get_or_insert(line);
-    }
-    manifest.unwrap_or("clippy failed")
+    text.lines()
+        .find(|l| l.starts_with("error"))
+        .unwrap_or("clippy failed")
 }
 
 // --- environment ---
@@ -495,8 +494,13 @@ fn pin_failures(bom: &str, lock: &str, source_rev: Option<&str>) -> Vec<String> 
         found.sort();
         let want = format!("{version} {checksum}");
         if found != [want.clone()] {
+            let absent = if found.is_empty() {
+                ": depend on it also where nothing uses it, as the compute/Cargo.toml of mfdk new does"
+            } else {
+                ""
+            };
             bad.push(format!(
-                "the BOM pins {name} {want}, Cargo.lock holds [{}]",
+                "the BOM pins {name} {want}, Cargo.lock holds [{}]{absent}",
                 found.join(", ")
             ));
         }
@@ -1308,6 +1312,8 @@ dependencies = [
         assert!(pin_failures(BOM, &moved, None)[0].contains("Cargo.lock holds [0.2.15 "));
         let twice = format!("{LOCK}\n[[package]]\nname = \"libm\"\nversion = \"0.2.11\"\n");
         assert_eq!(pin_failures(BOM, &twice, None).len(), 1);
+        let unused = LOCK.replace("name = \"libm\"", "name = \"other\"");
+        assert!(pin_failures(BOM, &unused, None)[0].contains("also where nothing uses it"));
         let path = LOCK.replace(
             "source = \"git+https://github.com/qvest-digital/MFDK?rev=0123abc#0123abc\"\n",
             "",
@@ -1423,19 +1429,10 @@ dependencies = [
         assert_eq!(build_outcome(t, true, true, || Ok(())).status, Status::Pass);
     }
 
-    // What cargo clippy prints for a function that takes the MFDK by git:
-    // first the templates' manifests in the checkout, then the finding.
     #[test]
-    fn a_lint_names_the_finding_before_a_manifest_cargo_passed_over() {
-        let templates = "error: missing key for inline table element, expected key\n  \
-             --> ../git/checkouts/MFDK/0b82ed8/templates/rust/Cargo.toml:19:10\n   |\n\
-             error: invalid character `{` in package name\n \
-             --> ../git/checkouts/MFDK/0b82ed8/templates/rust/compute/Cargo.toml:5:8\n";
-        let finding = "error: unused variable: `x`\n --> src/main.rs:1:17\n";
-        let first = first_error(templates);
-        assert!(first.contains("missing key"), "{first}");
-        let text = format!("{templates}{finding}error: could not compile `toy`\n");
-        assert_eq!(first_error(&text), "error: unused variable: `x`");
+    fn a_lint_names_the_first_error() {
+        let text = "warning: x\nerror: unused variable: `x`\nerror: could not compile\n";
+        assert_eq!(first_error(text), "error: unused variable: `x`");
         assert_eq!(first_error("warning: x\n"), "clippy failed");
     }
 

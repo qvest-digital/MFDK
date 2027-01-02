@@ -238,6 +238,7 @@ pub(crate) fn compute(function: &Function, inputs: &Golden, all: bool) -> Result
         if emulate && !all {
             continue;
         }
+        crate::started(&format!("golden {triple}"));
         let runner = function.build_runner(triple)?;
         for scenario in &inputs.scenarios {
             match function.golden(&runner, platform, emulate, scenario, &source)? {

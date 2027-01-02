@@ -51,6 +51,7 @@ impl Component for Pass {
         d.domain(VIDEO)
             .rate(Rate::param(Config::RATE))
             .execution(Exec::HardRt)
+            // For this copy. Declare the p99.99 mfdk check reports for yours.
             .compute_us(2_000);
         d.input(SRC)
             .formats(["video/v210"])

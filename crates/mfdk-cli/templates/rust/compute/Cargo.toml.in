@@ -9,5 +9,6 @@ publish.workspace = true
 
 [dependencies]
 # Transcendentals come from this software libm, the same bits on every
-# platform.
+# platform. Keep it where nothing uses it too: mfdk check, MFDK-PIN-001,
+# requires it at this version in Cargo.lock.
 libm = { version = "=0.2.16", default-features = false, features = ["force-soft-floats"] }

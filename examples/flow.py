@@ -1,7 +1,8 @@
 """Reads or writes a video or data flow in the MXL domain at /run/mxl.
 
-usage: flow.py read ID COUNT        print the next COUNT grains
-       flow.py write DEF.json FILE  write FILE as every grain of a new flow
+usage: flow.py read ID COUNT [BYTES]  print the next COUNT grains, of each the
+                                      first BYTES bytes, 32 unless given
+       flow.py write DEF.json FILE    write FILE as every grain of a new flow
 
 It loads libmxl from /opt/mxl, as the builder image holds it.
 docs/guides/local.md runs it beside a function.
@@ -41,7 +42,7 @@ def call(name, *args):
         sys.exit(f"{name}: status {status}")
 
 
-def read(domain, flow_id, count):
+def read(domain, flow_id, count, shown=32):
     flow, grain, data = c.c_void_p(), Grain(), c.POINTER(c.c_uint8)()
     call("mxlCreateFlowReader", domain, flow_id.encode(), b"", c.byref(flow))
     call("mxlFlowReaderGetConfigInfo", flow, config)
@@ -49,7 +50,9 @@ def read(domain, flow_id, count):
     for index in range(first, first + int(count)):
         call("mxlFlowReaderGetGrain", flow, c.c_uint64(index), SECOND, c.byref(grain), c.byref(data))
         valid = "invalid" if grain.flags & GRAIN_INVALID else "valid"
-        print(index, valid, grain.size, "bytes", bytes(data[: min(grain.size, 32)]).hex())
+        size = min(grain.size, int(shown))
+        cut = "..." if size < grain.size else ""
+        print(index, valid, grain.size, "bytes", bytes(data[:size]).hex() + cut)
 
 
 def write(domain, definition, content):
@@ -75,12 +78,14 @@ def write(domain, definition, content):
         mxl.mxlReleaseFlowWriter(domain, flow)
 
 
-verbs = {"read": read, "write": write}
-if len(sys.argv) != 4 or sys.argv[1] not in verbs:
+# Each verb and the argument counts it takes.
+verbs = {"read": (read, (4, 5)), "write": (write, (4,))}
+verb, counts = verbs.get("".join(sys.argv[1:2]), (None, ()))
+if len(sys.argv) not in counts:
     sys.exit(__doc__)
 config = (c.c_uint8 * 192)()  # mxlFlowConfigInfo
 rate = c.byref(config, 24)  # its common.grainRate
 domain = c.c_void_p(mxl.mxlCreateInstance(b"/run/mxl", b""))
 if not domain:
     sys.exit("no MXL domain at /run/mxl")
-verbs[sys.argv[1]](domain, *sys.argv[2:])
+verb(domain, *sys.argv[2:])

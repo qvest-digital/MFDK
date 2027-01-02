@@ -327,7 +327,7 @@ fn soak_findings(samples: &str, a: &Admission) -> Vec<String> {
         let (p50, p9999) = (percentile(&ns, 5_000), percentile(&ns, 9_999));
         let scaled = compute_at(a.compute_us, block, a.block_max);
         let over = if u128::from(p9999) > scaled {
-            ", above it"
+            ", above it; a tick that waited for a CPU counts the wait, so measure again on an idle host"
         } else {
             ""
         };
@@ -795,7 +795,8 @@ mod tests {
                 "process at block 960 over 2 ticks: p50 900000 ns, p99.99 950000 ns, \
                  against computeUs scaled to the block, 960000 ns",
                 "process at block 48 over 2 ticks: p50 30000 ns, p99.99 49000 ns, \
-                 against computeUs scaled to the block, 48000 ns, above it",
+                 against computeUs scaled to the block, 48000 ns, above it; \
+                 a tick that waited for a CPU counts the wait, so measure again on an idle host",
             ]
         );
         assert_eq!(

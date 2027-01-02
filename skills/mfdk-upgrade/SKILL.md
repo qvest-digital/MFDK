@@ -64,8 +64,9 @@ commit `<new>` below in place of `main`. A page that is not there yet, read at
 
 3. Move the pin, unless the pull request already has:
 
-   - `Cargo.toml`: the `rev` of `mfdk` and the version in the comment behind
-     it, then `cargo update -p mfdk`;
+   - `Cargo.toml`: the `rev` of each `mfdk` entry, one in
+     `[dev-dependencies]` too, and the version in the comment behind it, then
+     `cargo update -p mfdk`;
    - `Dockerfile`: the tags of `BUILDER` and `RUNTIME`;
    - `.github/workflows/ci.yml`: the builder's tag, in both jobs;
    - `.github/workflows/release.yml`: the commit and the version comment of
@@ -85,7 +86,8 @@ commit `<new>` below in place of `main`. A page that is not there yet, read at
    Apply it, keeping the function's own edits. Where the function's
    `Cargo.toml` says `template = "source"` below `[package.metadata.mfdk]`, a
    file below `templates/source/` replaces the one at the same path below
-   `templates/rust/`; without that record leave out `templates/source/`. The
+   `templates/rust/`; without that record leave out `templates/source/`.
+   `Cargo.toml.in` is `Cargo.toml`, its name up to 0.1.0-rc.5. The
    [upgrade guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/upgrade.md#3-carry-the-template-changes)
    says which file each one is and what the placeholders stand for.
 
@@ -103,9 +105,13 @@ commit `<new>` below in place of `main`. A page that is not there yet, read at
    `.agents/skills/` says:
 
    ```
+   cargo fmt --check
    cargo test --locked
    mfdk check --format json
    ```
+
+   Where the host has no toolchain, the `docker run` above takes the cargo
+   commands too, in place of its `mfdk check --format json`.
 
    A failing `mfdk_descriptor_is_current` means that the new MFDK writes the
    descriptor or the lock otherwise: `MFDK_BLESS=1 cargo test --locked`
@@ -117,5 +123,16 @@ commit `<new>` below in place of `main`. A page that is not there yet, read at
    versions. Tell the user what a running set then
    [needs](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/upgrade.md#a-running-set).
 
-8. Commit the pin, `Cargo.lock`, the synced skills, `.mfdk-skills.json`, the
+8. Build the image and let it check itself, which prints nothing and exits 0:
+
+   ```
+   docker build -t <name>:local .
+   docker run --rm <name>:local --mfdk-selfcheck
+   ```
+
+   For a commit that is no release, name its images with `--build-arg`, as the
+   [upgrade guide](https://github.com/qvest-digital/MFDK/blob/main/docs/guides/upgrade.md#7-commit-and-build-the-image)
+   does.
+
+9. Commit the pin, `Cargo.lock`, the synced skills, `.mfdk-skills.json`, the
    template changes, the descriptor, the lock and the blessed rows.

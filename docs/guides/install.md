@@ -227,8 +227,8 @@ docker run --rm -v "$(cd ../functions && pwd):/w" -w /w \
     chown -R "$OWNER" demo' "$(git config user.name)" "$(git config user.email)"
 ```
 
-It builds and tests the scaffold before it prints anything, for minutes
-on a first run, and ends with two lines:
+It builds and tests the scaffold for minutes on a first run, says on
+stderr when it starts on the golden rows, and ends with two lines:
 
 ```text
 wrote: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1)
@@ -256,16 +256,7 @@ Test without libmxl on the host. The first run fetches MFDK at the pin.
 echo "exit $?"
 ```
 
-Expect passing tests and `exit 0`. Cargo can also print these errors for
-the unfilled templates `crates/mfdk-cli/templates/rust/Cargo.toml` and
-`crates/mfdk-cli/templates/rust/compute/Cargo.toml`, respectively.
-
-```text
-error: missing key for inline table element, expected key
-error: invalid character `{` in package name: `{{name}}-compute`, the first character must be a Unicode XID start character (most letters or `_`)
-```
-
-Investigate any other error or nonzero exit.
+Expect passing tests and `exit 0`.
 
 `mfdk new` leaves the build it blessed with in
 `demo/target`, about 2 GB and up to 6 GB after `mfdk check`, which git

@@ -457,7 +457,9 @@ A set withholds a tick rather than write it differently. These cases remain.
   their CPU reserved. On a virtual machine its host can also stop a CPU, which
   neither a reserved CPU nor real-time priority prevents. Measured on one type
   of machine: about 30 ms once a minute, longer than the budget at 1 ms ticks.
-  The node's steal time shows it. In a set a function too slow for its tick
+  An overcommitted host stops them more often and for longer, up to seconds: a
+  singleton then writes runs of invalid grains, where a program without a
+  deadline writes them late. The node's steal time shows such stalls. In a set a function too slow for its tick
   leaves the same way, with `mfdk_tick_load_ratio` near 1; a singleton stays
   and writes its fill.
 - **Lateness past the allowance.** Inputs and contact get at most

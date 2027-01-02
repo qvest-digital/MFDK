@@ -84,13 +84,21 @@ flow read 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b 3
 ```
 
 It prints each grain's index, whether it is valid, its size and its first 32
-bytes. `demo` writes its count as eight bytes, lowest first, here rising by 1
-as in a fresh scaffold, and commits the 4096 bytes an output has [unless it declares fewer](../reference/descriptor.md#length-of-a-data-grain):
+bytes, with `...` where the grain goes on. `demo` writes its count as
+eight bytes, lowest first, here rising by 1 as in a fresh scaffold, and
+commits the 4096 bytes an output has [unless it declares fewer](../reference/descriptor.md#length-of-a-data-grain):
 
 ```text
-89936986101 valid 4096 bytes 5b01000000000000000000000000000000000000000000000000000000000000
-89936986102 valid 4096 bytes 5c01000000000000000000000000000000000000000000000000000000000000
-89936986103 valid 4096 bytes 5d01000000000000000000000000000000000000000000000000000000000000
+89936986101 valid 4096 bytes 5b01000000000000000000000000000000000000000000000000000000000000...
+89936986102 valid 4096 bytes 5c01000000000000000000000000000000000000000000000000000000000000...
+89936986103 valid 4096 bytes 5d01000000000000000000000000000000000000000000000000000000000000...
+```
+
+A number after the count sets how many bytes it prints, up to the whole
+grain. This prints the eight of the count:
+
+```sh
+flow read 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b 1 8
 ```
 
 ## 4. Send a command

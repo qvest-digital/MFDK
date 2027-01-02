@@ -107,7 +107,8 @@ mfdk_bless() {
 ```
 
 It runs the builder's `mfdk bless --arch host` with the arguments given
-and hands the files bless writes back to this machine's user.
+and hands the files bless writes back to this machine's user. Bless says
+on stderr when it starts on a triple, which the outputs below leave out.
 
 ```sh
 mfdk_bless --base HEAD --dry-run
@@ -234,6 +235,9 @@ An audio or video output also declares a geometry, and an audio domain a
 block. Start from the example of the kind:
 [gain](../../examples/gain/src/lib.rs) writes audio,
 [v210](../../examples/v210/src/lib.rs) video in the geometry of its input.
+The example's `compute_us` is for its own copy. Declare the p99.99 of your `process`, which
+`mfdk check` [reports](../reference/check.md#rt-gates-and-budget) for a
+hard-rt domain, at the [largest block](../reference/descriptor.md#admission).
 
 Code that draws needs the width of the frame, which a grain's length does not
 give: a v210 line is padded to a multiple of 48 pixels. `Outs::frame` and
@@ -248,8 +252,8 @@ before the grain is borrowed and hand it to the compute crate as numbers:
         draw(outs.get_mut(OUT), width, height);
 ```
 
-An input's fill can be empty or of another size, so check the grain's length
-before indexing by the frame of an input. In `tests/no_alloc.rs`, implement
+An input's fill, a black one too, can be empty or of another size, so check
+the grain's length before indexing by the frame of an input. In `tests/no_alloc.rs`, implement
 `frame` in `Outputs`, and in `Inputs` for a video input: without it both
 return `None`, and the test sees `Outcome::Invalid`:
 
@@ -266,6 +270,22 @@ geometry over them, and an `accept` that refuses a flow of another frame.
 the reason in `startHold` of `/status`
 ([Waiting for inputs](../concepts/runtime.md#waiting-for-inputs-and-first-writes)).
 
+`Caps` has no option for the scan. An input takes interlaced video too, where
+its field rate is the domain's rate, and each grain is then one field. A
+function for progressive video refuses the other in `accept`, with `FlowDef`
+and `Refuse` from `mfdk`:
+
+```rust
+    fn accept(_: &str, flow: &FlowDef, _: &Config) -> Result<(), Refuse> {
+        match flow.0["interlace_mode"].as_str() {
+            None | Some("progressive") => Ok(()),
+            Some(_) => Err(Refuse::new("interlaced")),
+        }
+    }
+```
+
+Leave the rate out of `accept`: the MFDK compares it with the domain's when it
+opens the flow, and takes 100/2 for 50/1.
 
 In `tests/no_alloc.rs` the output is what `Outputs` hands out. For video,
 `grain` returns a buffer of the grain's size. For audio, `samples` returns a

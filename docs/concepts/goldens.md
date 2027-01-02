@@ -212,7 +212,8 @@ flowchart TD
   Rust target, a linker in `CARGO_TARGET_<TRIPLE>_LINKER`, a qemu-user
   registered with binfmt_misc, and `QEMU_LD_PREFIX` naming a sysroot of
   that arch with its glibc and libstdc++ and the domain runtime's libmxl
-  under `opt/mxl/lib`;
+  under `opt/mxl/lib`. A line on stderr, `[<seconds> s] golden <triple>`,
+  says when each triple starts;
 - writes new rows and replaces this branch's own rows, and removes this
   branch's rows of a computed scenario and triple at versions the build
   no longer computes. Outside a determinism fault, a native result
