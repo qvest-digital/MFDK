@@ -146,6 +146,13 @@ sleep 3
 flow read 8f7e9be3-e818-4a43-92ff-e945410ed730 1
 ```
 
+This keeps ten whole grains in a file in `$run`, which is memory, 11 MB of text
+each. `flow.py` holds the grains until it has read the last one:
+
+```sh
+flow read 8f7e9be3-e818-4a43-92ff-e945410ed730 10 5529600 > "$run/grains.txt"
+```
+
 A line of v210 takes 128 bytes for each 48 pixels begun, 5120 for 1920. For
 ancillary data the definition has the format `urn:x-nmos:format:data`, the
 media type `video/smpte291`, an id, label, description, tags, parents and
@@ -173,7 +180,12 @@ rm -r "$run"
 - **NMOS.** It stays off without `MFDK_NMOS_INSTANCE`
   ([Configuration](../concepts/nmos.md#configuration)).
 - **Timing.** Nothing keeps other load off the function's CPUs, so its late
-  ticks say little about a node set up for it.
+  ticks say little about a node set up for it, unless its own compute is slow.
+  Put `mfdk_tick_load_ratio` in the `grep` of step 4: where its `_sum` over its
+  `_count`, the mean time from a tick's wake to the end of `process` in tick
+  periods, is near or above `computeUs` in tick periods, look at `process`
+  first. It is wall clock, so a wait for a CPU counts too: measure with nothing
+  else running.
 - **Audio through `flow.py`**, which reads and writes whole grains. Take a
   second function as the source or the reader.
 - **Commands after a removal.** They lie in the container's memory.

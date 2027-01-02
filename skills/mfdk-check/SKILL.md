@@ -18,6 +18,9 @@ one), by
 mfdk check --format json
 ```
 
+Run no other build beside it: one can raise the p99.99 of the
+[soak](https://github.com/qvest-digital/MFDK/blob/main/docs/reference/check.md#rt-gates-and-budget).
+
 The report is printed and written to `target/mfdk/check/report.json`.
 
 | exit | meaning | next |
