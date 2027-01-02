@@ -146,6 +146,13 @@ sleep 3
 flow read 8f7e9be3-e818-4a43-92ff-e945410ed730 1
 ```
 
+This keeps ten whole grains in a file, 11 MB of text each. `flow.py` holds the
+grains in memory until it has read the last one:
+
+```sh
+flow read 8f7e9be3-e818-4a43-92ff-e945410ed730 10 5529600 > "$run/grains.txt"
+```
+
 A line of v210 takes 128 bytes for each 48 pixels begun, 5120 for 1920. For
 ancillary data the definition has the format `urn:x-nmos:format:data`, the
 media type `video/smpte291`, an id, label, description, tags, parents and

@@ -1,7 +1,7 @@
 """Reads or writes a video or data flow in the MXL domain at /run/mxl.
 
-usage: flow.py read ID COUNT [BYTES]  print the next COUNT grains, of each the
-                                      first BYTES bytes, 32 unless given
+usage: flow.py read ID COUNT [BYTES]  read the next COUNT grains, then print of
+                                      each the first BYTES bytes, 32 unless given
        flow.py write DEF.json FILE    write FILE as every grain of a new flow
 
 It loads libmxl from /opt/mxl, as the builder image holds it.
@@ -47,12 +47,19 @@ def read(domain, flow_id, count, shown=32):
     call("mxlCreateFlowReader", domain, flow_id.encode(), b"", c.byref(flow))
     call("mxlFlowReaderGetConfigInfo", flow, config)
     first = mxl.mxlGetCurrentIndex(rate)
-    for index in range(first, first + int(count)):
-        call("mxlFlowReaderGetGrain", flow, c.c_uint64(index), SECOND, c.byref(grain), c.byref(data))
-        valid = "invalid" if grain.flags & GRAIN_INVALID else "valid"
-        size = min(grain.size, int(shown))
-        cut = "..." if size < grain.size else ""
-        print(index, valid, grain.size, "bytes", bytes(data[:size]).hex() + cut)
+    grains = []
+    try:
+        for index in range(first, first + int(count)):
+            call("mxlFlowReaderGetGrain", flow, c.c_uint64(index), SECOND, c.byref(grain), c.byref(data))
+            content = c.string_at(data, min(grain.size, int(shown)))
+            grains.append((index, grain.flags, grain.size, content))
+    finally:
+        # Not between two reads: printing a video grain can take longer than a
+        # grain lasts, and the reader falls behind the flow's history.
+        for index, flags, size, content in grains:
+            valid = "invalid" if flags & GRAIN_INVALID else "valid"
+            cut = "..." if len(content) < size else ""
+            print(index, valid, size, "bytes", content.hex() + cut)
 
 
 def write(domain, definition, content):
