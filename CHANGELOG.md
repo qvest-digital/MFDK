@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.0-rc.6](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.5...v0.1.0-rc.6) (2027-01-02)
+
+
+### Features
+
+* **cli:** name each step of a check as it starts ([4194684](https://github.com/qvest-digital/MFDK/commit/4194684585a62e18ce68de64faa810bdb3f4f290))
+
+
+### Bug Fixes
+
+* **cli:** print no cargo errors for the scaffold's templates ([4194684](https://github.com/qvest-digital/MFDK/commit/4194684585a62e18ce68de64faa810bdb3f4f290))
+* **cli:** say what to do about the libm pin and a slow soak ([4194684](https://github.com/qvest-digital/MFDK/commit/4194684585a62e18ce68de64faa810bdb3f4f290))
+* **examples:** let flow.py print whole grains ([4194684](https://github.com/qvest-digital/MFDK/commit/4194684585a62e18ce68de64faa810bdb3f4f290))
+
+
+### Continuous Integration
+
+* cache the libmxl build and split the long jobs ([#306](https://github.com/qvest-digital/MFDK/issues/306)) ([2ae2f99](https://github.com/qvest-digital/MFDK/commit/2ae2f99d3f86d33e40e7d9c55bf496b92080beb3))
+* start jobs as soon as their inputs are built ([#304](https://github.com/qvest-digital/MFDK/issues/304)) ([2c48485](https://github.com/qvest-digital/MFDK/commit/2c484850e6c96daffb2d4faafa6186d702cf9777))
+
 ## [0.1.0-rc.5](https://github.com/qvest-digital/MFDK/compare/v0.1.0-rc.4...v0.1.0-rc.5) (2027-01-01)
 
 
