@@ -175,6 +175,17 @@ template = "source"
 
 A function without this record is a `count`.
 
+### A README badge
+
+`mfdk new` writes no `README.md`. The one you write can show that the
+function is built with the MFDK:
+
+[![built with MFDK](../assets/built-with-mfdk.svg)](https://github.com/qvest-digital/MFDK)
+
+```markdown
+[![built with MFDK](https://raw.githubusercontent.com/qvest-digital/MFDK/main/docs/assets/built-with-mfdk.svg)](https://github.com/qvest-digital/MFDK)
+```
+
 ### The profile
 
 In both templates the profile offers the singleton, lockstep N and 2 + W by the instance's

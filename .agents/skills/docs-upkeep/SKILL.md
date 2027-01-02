@@ -17,6 +17,7 @@ true to the code on `main`, say each fact once, and stay short.
 | `docs/guides/` | step-by-step walks, each through one stage of building a function |
 | `docs/concepts/` | how a part works and why |
 | `docs/reference/` | lists: keys, routes, flags, codes, the ABI |
+| `docs/assets/` | images: the badge a function's README links to at `main`, so its path stays |
 | `examples/` | runnable functions, built and tested by CI, listed in `examples/README.md` |
 | `.agents/skills/` | skills for agents changing this repository; the `mfdk-` prefix is reserved and not used here |
 | `skills/` | the `mfdk-` skills the MFDK ships for agents working on a function, embedded in `mfdk`: [Skills](../../../docs/reference/skills.md) |
