@@ -229,11 +229,14 @@ case on `examples/timecode`'s descriptor. Before that, `cargo test -p
 mfdk-kind --test readiness -- --ignored`, which needs helm, renders the
 timecode chart in each mode and checks each rendered StatefulSet's engine count and that its
 `ready-min` is at most that.
-When the builder succeeds, the job also runs the generated counter
-with `--function` and checks the cases, domain path and RT setting.
 
-The job uploads `target/mfdk/kind/` as `kind-<arch>`, after a step that
-fails the job, and skips the upload, if any file there is named like a
+The `kind-function` job runs the generated counter of the `scaffold` job
+with `--function` and checks the cases, domain path and RT setting. It is
+skipped where the `scaffold` job is.
+
+The jobs upload `target/mfdk/kind/` as `kind-<arch>` and
+`kind-function-<arch>`. A step before each upload fails the job, and
+skips the upload, if any file there is named like a
 kubeconfig or holds `client-key-data`, `PRIVATE KEY`, or `token:`
 with a value of 16 or more characters, quoted or not. The chart's own
 `token: false` is not one.

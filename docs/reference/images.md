@@ -200,7 +200,7 @@ fails at its linker, `<triple>-clang`, which says why; `mfdk bless
 a commit without a release and scaffolds a function in it, and
 [Your first function](../guides/first-function.md#5-build-its-image)
 builds that function's image on it with `docker build`, Docker's own
-builder: the `docker` driver, which the `builder` CI job names as
+builder: the `docker` driver, which the `scaffold` CI job names as
 `docker buildx build --builder default`.
 
 ## Image smoke
@@ -220,23 +220,23 @@ file outside the paths listed above.
 | `smoke-timecode` | the Rust timecode example |
 | `smoke-count` | the Rust hard-rt count example, permitting CAP_SYS_NICE and CAP_IPC_LOCK |
 | `smoke-c` | the C timecode generator on `libmfdk.so` |
-| `mfdk-demo` | a function `mfdk new` scaffolds, built by its own `Dockerfile`; the `builder` job builds and starts it |
+| `mfdk-demo` | a function `mfdk new` scaffolds, built by its own `Dockerfile`; the `scaffold` job builds and starts it |
 
-The `builder` CI job, which runs where the images, the domain runtime,
-the crates, the alerts, the dashboards, the chart, the timecode example,
-the schemas, the skills, the BOM, the toolchain or CI changed, builds
-the builder on each arch and runs
+The `builder` and `scaffold` CI jobs run where the images, the domain
+runtime, the crates, the alerts, the dashboards, the chart, the timecode
+example, the schemas, the skills, the BOM, the toolchain or CI changed,
+both on each arch. `builder` checks first that `images/build.sh` refuses the
+builder from a tree with a change, then builds the builder and runs
 `images/builder_test.sh` in it: a check that its `mfdk` names the
 commit, `mfdk new --arch all` on the checkout, which blesses the
 scaffold's rows for both triples, `mfdk check` on that scaffold, which
 builds both triples, `mfdk bless --dry-run --arch all` on
 the timecode example, whose other-arch rows run under qemu-user, and
 the C timecode generator built for both triples, whose descriptors
-must be the same bytes. It then builds the `builder-host` builder,
+must be the same bytes. `scaffold` builds the `builder-host` builder,
 scaffolds a function with its `mfdk`, pinned by git at the commit,
 builds the scaffold's `Dockerfile` in that builder on the runtime image
-of the commit, and runs `images/smoke.sh` on it. It checks first that `images/build.sh` refuses
-the builder from a tree with a change.
+of the commit, and runs `images/smoke.sh` on it.
 
 These jobs publish no image; a [release](#release) does.
 

@@ -271,7 +271,8 @@ jobs:
           docker run --rm --pull never --network none -v "$PWD:/w:ro" -w /w --entrypoint node \
             "$RENOVATE_IMAGE" crates/mfdk-cli/tests/preset.mjs /usr/local/renovate
 
-  # libmxl built natively on each arch, never under emulation.
+  # libmxl built natively on each arch, never under emulation. Most other
+  # jobs wait for its artifacts, so what only tests it is in load-test.
   domain-runtime:
     strategy:
       fail-fast: false
@@ -288,8 +289,8 @@ jobs:
       - name: Key test
         run: domain-runtime/key_test.sh
 
-      # libmxl is built for the BOM's baseline; a runner CPU below it fails
-      # the load test with SIGILL.
+      # libmxl is built for the BOM's baseline, and an uncached build runs
+      # tests on it, which a runner CPU below the baseline ends with SIGILL.
       - name: Runner CPU
         run: grep -m1 -E '^(flags|Features)' /proc/cpuinfo
 
@@ -314,8 +315,8 @@ jobs:
           name: domain-runtime-${{ runner.arch }}
           path: target/domain-runtime/opt/mxl/
           if-no-files-found: error
-      # The images and builder jobs take the tree with libmxl's symbolic
-      # links, which the artifact above drops.
+      # The load-test, images, builder and scaffold jobs take the tree with
+      # libmxl's symbolic links, which the artifact above drops.
       - name: Runtime tarball
         run: tar -C target/domain-runtime/opt -cf "$RUNNER_TEMP/domain-runtime.tar" mxl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -330,6 +331,29 @@ jobs:
           echo "$key"
           echo "Domain runtime key on ${{ runner.arch }}: \`$key\`" >> "$GITHUB_STEP_SUMMARY"
 
+  # The tests that need libmxl, on the runtime the domain-runtime job built.
+  load-test:
+    needs: domain-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A runner CPU below libmxl's baseline fails the load test with SIGILL.
+      - name: Runner CPU
+        run: grep -m1 -E '^(flags|Features)' /proc/cpuinfo
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Gives buildx in build.sh the cache service.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
+
       - name: Bindings are current
         run: |
           domain-runtime/build.sh bindings target/bindings \
@@ -337,6 +361,16 @@ jobs:
             --cache-to type=gha,mode=max,ignore-error=true,scope=bindings-${{ runner.arch }}
           diff -u crates/mxl-sys/src/bindings.rs target/bindings/bindings.rs
           diff -u crates/mxl-sys/src/monitoring_bindings.rs target/bindings/monitoring_bindings.rs
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: domain-runtime-tar-${{ runner.arch }}
+          path: target/domain-runtime
+
+      - name: Unpack
+        run: |
+          mkdir target/domain-runtime/opt
+          tar -C target/domain-runtime/opt -xf target/domain-runtime/domain-runtime.tar
 
       # A kernel holds TAI - UTC only where a time daemon sets it; at 0
       # CLOCK_TAI equals CLOCK_REALTIME and the clock tests cannot tell
@@ -682,7 +716,7 @@ jobs:
           images/cve_gate.sh "$RUNNER_TEMP/runtime.cdx.json" "$RUNNER_TEMP/witness.cdx.json" \
             "$RUNNER_TEMP/flavour.cdx.json"
 
-      # The function and witness images, for the kind job of this arch.
+      # The function and witness images, for the kind jobs of this arch.
       - name: Save kind images
         run: docker save mfdk-smoke-timecode:ci mfdk-witness:ci | gzip > "$RUNNER_TEMP/kind-images.tar.gz"
 
@@ -712,33 +746,36 @@ jobs:
 
   # The kind cases against this arch's images from the images job.
   kind:
-    needs: [images, builder]
-    if: ${{ !cancelled() && needs.images.result == 'success' }}
+    needs: images
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    env:
+    env: &kind-env
       KIND_VERSION: v0.33.0
       NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
       # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
       MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Toolchain
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+      - &install-kind
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
 
-      - name: Helm
+      - &install-helm
+        name: Helm
         run: |
           set -eu
           case "$RUNNER_ARCH" in
@@ -751,13 +788,15 @@ jobs:
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP/bin" --strip-components 1 "linux-$arch/helm"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - &kind-images
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: kind-images-${{ runner.arch }}
           path: ${{ runner.temp }}
 
       # The chart names the witness image by its contract version.
-      - name: Images
+      - &load-images
+        name: Images
         run: |
           gunzip -c "$RUNNER_TEMP/kind-images.tar.gz" | docker load
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
@@ -785,29 +824,6 @@ jobs:
           --load "$WITNESS"
           --crd "$RUNNER_TEMP/crd.yaml"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: needs.builder.result == 'success'
-        with:
-          name: demo-kind-${{ runner.arch }}
-          path: ${{ runner.temp }}/demo-kind
-
-      - name: Generated function
-        if: needs.builder.result == 'success'
-        run: |
-          demo="$RUNNER_TEMP/demo-kind"
-          docker load -i "$demo/image.tar"
-          cargo run --locked -p mfdk-kind -- --function \
-            --descriptor "$demo/mfdk.descriptor.json" --library chart/mfdk-chart \
-            --checkout "$demo" --out target/mfdk/kind/demo \
-            --node-image "$NODE_IMAGE" \
-            --image mfdk-demo:ci --load mfdk-demo:ci \
-            --load "$WITNESS"
-          jq -e '([.results[] | select(.status == "pass") | .id] |
-            contains(["MFDK-KND-001","MFDK-RED-009","MFDK-CFG-004","MFDK-RED-001","MFDK-RED-007"])) and
-            any(.results[]; .id == "MFDK-RED-009" and
-              (.observed | contains("/run/mxl/domain") and contains("rt.mode=none")))' \
-            target/mfdk/kind/demo/report.json
-
       - name: MXL video and audio by index
         run: chart/tests/media.sh mfdk-smoke-timecode:ci "$RUNNER_TEMP/crd.yaml"
 
@@ -816,7 +832,8 @@ jobs:
 
       # The artifact is public: a kubeconfig or a client key in it fails
       # the job and is not uploaded.
-      - name: Check the evidence for credentials
+      - &credentials
+        name: Check the evidence for credentials
         id: credentials
         if: always()
         run: |
@@ -836,9 +853,69 @@ jobs:
             !target/mfdk/kind/cluster/kubeconfig
           if-no-files-found: ignore
 
+  # The kind cases of a generated function: the scaffold job's image of it
+  # with the witness image from the images job.
+  kind-function:
+    needs: [images, scaffold]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env: *kind-env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The kind job's cache, which that job alone writes.
+          shared-key: kind
+          save-if: false
+
+      - *install-kind
+      - *install-helm
+      - *kind-images
+      - *load-images
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: demo-kind-${{ runner.arch }}
+          path: ${{ runner.temp }}/demo-kind
+
+      - name: Generated function
+        run: |
+          demo="$RUNNER_TEMP/demo-kind"
+          docker load -i "$demo/image.tar"
+          cargo run --locked -p mfdk-kind -- --function \
+            --descriptor "$demo/mfdk.descriptor.json" --library chart/mfdk-chart \
+            --checkout "$demo" --out target/mfdk/kind/demo \
+            --node-image "$NODE_IMAGE" \
+            --image mfdk-demo:ci --load mfdk-demo:ci \
+            --load "$WITNESS"
+          jq -e '([.results[] | select(.status == "pass") | .id] |
+            contains(["MFDK-KND-001","MFDK-RED-009","MFDK-CFG-004","MFDK-RED-001","MFDK-RED-007"])) and
+            any(.results[]; .id == "MFDK-RED-009" and
+              (.observed | contains("/run/mxl/domain") and contains("rt.mode=none")))' \
+            target/mfdk/kind/demo/report.json
+
+      - *credentials
+
+      - if: always() && steps.credentials.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kind-function-${{ runner.arch }}
+          path: target/mfdk/kind/
+          if-no-files-found: ignore
+
   # Whether the builder's image or what its test builds changed, and
-  # whether what the release workflow builds changed: the builder and
-  # release jobs run only then.
+  # whether what the release workflow builds changed: the builder,
+  # scaffold and release jobs, and those after them, run only then.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -875,9 +952,9 @@ jobs:
       - id: pins
         run: echo "nmos-registry=$(cat crates/mfdk-kind/nmos-registry)" | tee -a "$GITHUB_OUTPUT"
 
-  # The builder on each arch: it checks the timecode example's golden rows
-  # for both triples, the other arch's under qemu-user, and cross-builds
-  # the C timecode generator.
+  # The builder of both triples on each arch: it checks the timecode
+  # example's golden rows for both, the other arch's under qemu-user, and
+  # cross-builds the C timecode generator.
   builder:
     needs: [domain-runtime, changes]
     if: needs.changes.outputs.builder == 'true'
@@ -894,7 +971,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - &builder-buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.39.1
           driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -919,6 +997,8 @@ jobs:
           grep -q 'build it from a clean tree' "$RUNNER_TEMP/dirty.err"
           rm dirty
 
+      # The only writer of this cache scope: the scaffold job and the release
+      # workflow build beside it and read what an earlier run wrote.
       - name: Build
         run: |
           for arch in X64 ARM64; do
@@ -960,6 +1040,34 @@ jobs:
             images/builder_test.sh 2>&1 | tee "$RUNNER_TEMP/builder.log"
           grep '^note: ' "$RUNNER_TEMP/builder.log" >> "$GITHUB_STEP_SUMMARY" || true
 
+  # The builder of the host's arch alone, and a function scaffolded with it.
+  scaffold:
+    needs: [domain-runtime, changes]
+    if: needs.changes.outputs.builder == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *builder-buildx
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: domain-runtime-tar-${{ runner.arch }}
+          path: target/dr/${{ runner.arch }}
+
+      - name: Unpack
+        run: tar -C target/dr/${{ runner.arch }} -xf target/dr/${{ runner.arch }}/domain-runtime.tar
+
+      # Gives buildx in build.sh the cache service.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
+
       # A function the mfdk of the builder for this host's arch alone
       # scaffolds at this commit, built by its own Dockerfile in that
       # builder on this commit's runtime image, and started as the image
@@ -975,14 +1083,16 @@ jobs:
             exit 1
           fi
           grep -q "holds the $(uname -m) domain runtime only" "$RUNNER_TEMP/other.err"
-          images/build.sh runtime target/dr/${{ runner.arch }}/mxl --load -t mfdk-runtime:ci \
-            --cache-from type=gha,scope=images-${{ runner.arch }}
           w=$RUNNER_TEMP/scaffold
           mkdir -p "$w"
           docker run --rm -v "$w:/w" -w /w mfdk-builder:host sh -euc '
             git config --global user.name ci
             git config --global user.email ci@example.com
             mfdk new demo --arch host'
+          # Not earlier: the images job, which started with this one, writes
+          # the cache this reads. Without it this compiles the runtime.
+          images/build.sh runtime target/dr/${{ runner.arch }}/mxl --load -t mfdk-runtime:ci \
+            --cache-from type=gha,scope=images-${{ runner.arch }}
           docker buildx build --builder default --load -t mfdk-demo:ci \
             --build-arg BUILDER=mfdk-builder:host --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
           images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
@@ -1062,9 +1172,10 @@ jobs:
           include-hidden-files: true
           retention-days: 1
 
-  # Each host builder blesses only its own triple.
+  # Each host builder blesses only its own triple. release-test attests on a
+  # release PR, for good, so it waits for the load test as well.
   release-input:
-    needs: [changes, builder]
+    needs: [changes, scaffold, load-test]
     if: needs.changes.outputs.builder == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1087,7 +1198,7 @@ jobs:
           include-hidden-files: true
           retention-days: 1
 
-  # The function-release workflow on the scaffold, built with the builder
+  # The function-release workflow on the scaffold, built with the scaffold
   # job's images and pushed to a registry of its own.
   release-test:
     needs: [changes, release-input]
@@ -1115,7 +1226,7 @@ jobs:
   # an image of another platform. None tags anything.
   # Also check a dropped command against the builder.
   release-refusals:
-    needs: [changes, builder]
+    needs: [changes, scaffold]
     if: needs.changes.outputs.builder == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1450,7 +1561,7 @@ jobs:
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-input, release-test, release-kind, release-refusals, nmos]
+    needs: [rust, rtsan, repository, domain-runtime, load-test, chart, golden, witness, alerts, c-abi, images, kind, kind-function, changes, builder, scaffold, release, release-input, release-test, release-kind, release-refusals, nmos]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -1461,11 +1572,12 @@ jobs:
         run: |
           set -eu
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          # The builder job and the release test are skipped where nothing
-          # they cover changed.
+          # The builder and scaffold jobs, the generated function's kind
+          # cases and the release test are skipped where nothing they cover
+          # changed.
           bad=$(echo "$NEEDS" | jq '[to_entries[]
             | select(.value.result != "success")
-            | select((.key | IN("builder", "release", "release-input", "release-test", "release-kind", "release-refusals")) and .value.result == "skipped" | not)] | length')
+            | select((.key | IN("builder", "scaffold", "kind-function", "release", "release-input", "release-test", "release-kind", "release-refusals")) and .value.result == "skipped" | not)] | length')
           if [ "$bad" -ne 0 ]; then
             echo "::error::$bad required job(s) did not succeed"
             exit 1

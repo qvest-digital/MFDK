@@ -182,8 +182,10 @@ needs the witness image at the chart contract version.
 
 ## The MFDK's test
 
-Each native builder checks that a changed executable passes self-check
-but fails replay. `release-input` combines both builders' native rows.
+The `scaffold` job checks on each arch that a changed executable passes
+self-check but fails replay. `release-input` combines both arches'
+native rows, once the `scaffold` and `load-test` jobs have passed. The
+release test does not wait for the `builder` job's test; the merge does.
 `release-test` calls the workflow on that scaffold with `local-registry`.
 It pushes the images, index and chart to `localhost:5000` and uploads
 the registry storage.
@@ -213,5 +215,5 @@ version publish one after the other. The builder's `mfdk-compare` skips
 comparison on a first release and refuses a dropped command without a major
 version.
 
-These jobs run where the `builder` job runs, and on every release-please
+These jobs run where the `scaffold` job runs, and on every release-please
 PR.

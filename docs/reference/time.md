@@ -135,7 +135,7 @@ difference to whole seconds, and both checks.
 
 The integration tests in `tests/libmxl.rs` need a domain runtime and are
 ignored unless run with `--ignored` and `MFDK_DOMAIN_RUNTIME` set. CI
-runs them in the `domain-runtime` job on both arches. They regenerate the
+runs them in the `load-test` job on both arches. They regenerate the
 table, compare `Harness` and the composed operations with libmxl, check
 that libmxl's clock lies between two `CLOCK_TAI` reads, and check that
 `ClockStatus` reports the kernel's offset, `CLOCK_TAI` minus
