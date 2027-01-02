@@ -22,7 +22,8 @@ a part works; reference pages list what it holds.
   commit it pins to a newer one, its descriptor, lock, golden rows,
   checks and image.
 - [`mfdk new`](reference/new.md): the scaffold of a function, its
-  refusals, the MFDK it pins and the files it writes.
+  refusals, the MFDK it pins, the files it writes and a badge for the
+  function's README.
 - [Skills and `mfdk skills sync`](reference/skills.md): the five skills
   the MFDK ships, where a sync writes them, its manifest and what it
   refuses.
