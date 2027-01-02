@@ -161,7 +161,10 @@ jobs:
   # here, and --target so the proc macros are built without it; libmxl
   # comes from the domain-runtime job, in the distribution it was built on.
   rtsan:
-    needs: domain-runtime
+    # The images are no input of it: it starts after them, as c-abi, nmos
+    # and release do, so that none of these takes a runner the images job
+    # waits for. kind, one of the longest jobs, waits for the images.
+    needs: [domain-runtime, images]
     strategy:
       fail-fast: false
       matrix:
@@ -1057,8 +1060,8 @@ jobs:
           rm dirty
 
       # The only writer of this cache scope, on main alone: the scaffold job
-      # and the release workflow build beside it and read what an earlier
-      # run wrote.
+      # builds beside it and reads what an earlier run wrote. The release
+      # job starts later and can read this run's.
       - name: Build
         env:
           CACHE_TO: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope=builder-{0}', runner.arch) || '' }}
@@ -1458,7 +1461,7 @@ jobs:
   # against registries inside its jobs. Its jobs hold the permissions a
   # tag run needs, which this job grants; it publishes nothing.
   release:
-    needs: [changes, domain-runtime]
+    needs: [changes, domain-runtime, images]
     if: needs.changes.outputs.release == 'true'
     permissions:
       contents: write
@@ -1505,7 +1508,7 @@ jobs:
           "$RUNNER_TEMP/promtool" test rules mfdk.rules.test.yaml
 
   c-abi:
-    needs: domain-runtime
+    needs: [domain-runtime, images]
     strategy:
       fail-fast: false
       matrix:
@@ -1608,7 +1611,7 @@ jobs:
   # The timecode example registered in NMOS IS-04, on both arches against
   # a registry in the test and against an open-source NMOS registry image.
   nmos:
-    needs: [domain-runtime, changes]
+    needs: [domain-runtime, changes, images]
     strategy:
       fail-fast: false
       matrix:
