@@ -132,10 +132,11 @@ runtime of both arches.
 
 `cargo build`, `cargo test` and a function binary's `--mfdk-describe`
 run on this machine without libmxl: the tests that need it are marked
-ignored, and CI's `rust` job runs `cargo test --workspace --locked` on a
-runner that has none. Running a function, its `--mfdk-selfcheck`, the
-tests that start one with `--include-ignored`, and `mfdk bless` load
-libmxl from `/opt/mxl/lib/libmxl.so.1`.
+ignored, and CI's `rust` and `rust-runtime` jobs share
+`cargo test --workspace --locked` between runners that have none.
+Running a function, its `--mfdk-selfcheck`, the tests that start one
+with `--include-ignored`, and `mfdk bless` load libmxl from
+`/opt/mxl/lib/libmxl.so.1`.
 
 Run those in the image of CI's `golden` job, read from
 `.github/workflows/ci.yml`, with the domain runtime mounted at

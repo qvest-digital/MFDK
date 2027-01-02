@@ -48,8 +48,8 @@ in addition to the images and demo. Build sizes vary.
 Each test binary prints a line starting `test result: ok.` Tests that need
 libmxl count as ignored.
 Everything in this section runs on the host without libmxl, as CI's
-`rust` job runs `cargo test --workspace --locked` on a runner that has
-none.
+`rust` and `rust-runtime` jobs do with `cargo test --workspace --locked`
+on runners that have none.
 
 A binary prints its descriptor, the declaration as canonical JSON:
 
