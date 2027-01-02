@@ -251,6 +251,9 @@ struct Report {
     required: Vec<Step>,
     outcomes: Vec<Outcome>,
     findings: Vec<Finding>,
+    /// The blocks whose soak measured above `computeUs`, in words, or empty.
+    /// It stands in the soak's reason and in the last line.
+    above: String,
 }
 
 impl Report {
@@ -302,6 +305,17 @@ impl Report {
         })
     }
 
+    /// The exit code in words, with a soak above `computeUs`, which does
+    /// not change it.
+    fn verdict(&self) -> String {
+        let exit = format!("exit {}", self.exit());
+        if self.above.is_empty() {
+            exit
+        } else {
+            format!("{exit}; finding: {}", self.above)
+        }
+    }
+
     fn print(&self) {
         for o in &self.outcomes {
             let mut line = format!("{:<5} {}", o.status.name(), o.step.name());
@@ -338,7 +352,7 @@ pub fn run(options: &Options) -> ExitCode {
             println!("{text}");
         } else {
             report.print();
-            println!("exit {}; report {}", report.exit(), path.display());
+            println!("{}; report {}", report.verdict(), path.display());
         }
         Ok(report.exit())
     });
@@ -1237,6 +1251,19 @@ mod tests {
             let skip = outcome(Step::Keys, Status::Skip, reason);
             assert_eq!(report(&[Step::Keys], &[skip]).exit(), 0, "{reason}");
         }
+    }
+
+    // Whoever reads only the last line sees a soak above computeUs, which
+    // still leaves the exit at 0.
+    #[test]
+    fn the_last_line_names_a_soak_above_compute() {
+        let mut r = report(&[], &[outcome(Step::Rt, Status::Pass, "")]);
+        assert_eq!(r.verdict(), "exit 0");
+        r.above = "p99.99 above computeUs at block 2".into();
+        assert_eq!(
+            r.verdict(),
+            "exit 0; finding: p99.99 above computeUs at block 2"
+        );
     }
 
     #[test]

@@ -350,7 +350,10 @@ fn a_hard_rt_function_runs_the_rt_gates() {
         .contains(&rt[1]),
         "{rt:?}"
     );
-    assert_eq!(rt[2], ("pass", "the soak"));
+    // The reason alone says that block 2 is over, and the step passes.
+    let over = "p99.99 above computeUs at block 2";
+    let soak = format!("the soak; finding: {over}");
+    assert_eq!(rt[2], ("pass", soak.as_str()));
     let findings: Vec<&str> = report["findings"]
         .as_array()
         .unwrap()
