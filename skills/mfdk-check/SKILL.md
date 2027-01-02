@@ -35,7 +35,8 @@ The report is printed and written to `target/mfdk/check/report.json`.
 Each result has a `step`, an `id`, a `triple`, a `status`, a one-line
 `reason` and what was `expected` and `observed`.
 
-- `pass`: done.
+- `pass`: done. The soak's can carry `finding: p99.99 above computeUs`: tell
+  the user, and measure again on an idle host.
 - `fail`: a change to the function. See the table below.
 - `error`: the machine, a tool or the repository could not run the
   check. Never change the function's code for it. `no_baseline` is a

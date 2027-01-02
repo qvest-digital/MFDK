@@ -9,7 +9,8 @@
 //! rt      hard-rt only; clippy with the RT deny list     MFDK-LNT-002
 //!         cargo test --test no_alloc
 //!         the same on the pinned nightly with RealtimeSanitizer
-//!         --release soak: p50 and p99.99 per block, findings only
+//!         --release soak: p50 and p99.99 per block, findings only; a
+//!         p99.99 above computeUs is named in the result's reason too
 //! ```
 
 use std::ops::RangeInclusive;
@@ -301,9 +302,9 @@ fn percentile(sorted: &[u64], per_10k: u64) -> u64 {
 
 /// The soak's findings from what the harness wrote: a line per block, the
 /// block and the nanoseconds each tick's `process` took, against
-/// `computeUs` scaled to that block.
-fn soak_findings(samples: &str, a: &Admission) -> Vec<String> {
-    let mut out = Vec::new();
+/// `computeUs` scaled to that block; and the blocks whose p99.99 is above it.
+fn soak_findings(samples: &str, a: &Admission) -> (Vec<String>, Vec<String>) {
+    let (mut out, mut above) = (Vec::new(), Vec::new());
     for line in samples.lines() {
         let mut words = line.split_whitespace().map(str::parse::<u64>);
         let block = match words.next() {
@@ -327,6 +328,7 @@ fn soak_findings(samples: &str, a: &Admission) -> Vec<String> {
         let (p50, p9999) = (percentile(&ns, 5_000), percentile(&ns, 9_999));
         let scaled = compute_at(a.compute_us, block, a.block_max);
         let over = if u128::from(p9999) > scaled {
+            above.push(block.to_string());
             ", above it; a tick that waited for a CPU counts the wait, so measure again on an idle host"
         } else {
             ""
@@ -337,7 +339,7 @@ fn soak_findings(samples: &str, a: &Admission) -> Vec<String> {
             ns.len()
         ));
     }
-    out
+    (out, above)
 }
 
 /// `cargo`, a cargo command, running the harness of `function`.
@@ -434,14 +436,19 @@ fn soak(function: &Function, d: &Domain, report: &mut Report) -> Option<Outcome>
         .args(["--", "--ignored", "--exact", "soak"])
         .env("MFDK_SOAK", &samples)
         .env("MFDK_SOAK_BLOCKS", blocks.join(","));
-    let outcome = ran(step, None, "the soak", output(&mut c));
+    let mut outcome = ran(step, None, "the soak", output(&mut c));
     if outcome.status != Status::Pass {
         return Some(outcome);
     }
     match fs::read_to_string(&samples) {
         Ok(text) => {
-            for message in soak_findings(&text, &d.admission) {
+            let (messages, above) = soak_findings(&text, &d.admission);
+            for message in messages {
                 report.find(step, "review", message);
+            }
+            if !above.is_empty() {
+                report.above = format!("p99.99 above computeUs at block {}", above.join(" and "));
+                outcome.reason += &format!("; finding: {}", report.above);
             }
             Some(outcome)
         }
@@ -788,7 +795,8 @@ mod tests {
             discrete: false,
             half_tick: false,
         };
-        let found = soak_findings("960 900000 950000\n48 30000 49000\n\n", &audio);
+        let (found, above) = soak_findings("960 900000 950000\n48 30000 49000\n\n", &audio);
+        assert_eq!(above, ["48"]);
         assert_eq!(
             found,
             [
@@ -800,7 +808,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            soak_findings("48 1 x\nx 1\n", &audio),
+            soak_findings("48 1 x\nx 1\n", &audio).0,
             [
                 "the soak wrote an unreadable line for block 48",
                 "the soak wrote an unreadable line: x 1"

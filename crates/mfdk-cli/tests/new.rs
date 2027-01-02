@@ -518,14 +518,19 @@ fn a_scaffolds_rt_probes_run_and_fail_an_allocation_in_process() {
     let dir = tmp.path().join("demo");
     let pair = |s: &str, r: &str| (s.to_owned(), r.to_owned());
     let (rt, found) = rt_check(&dir, &config);
+    assert_eq!(rt.len(), 4, "{rt:?}");
     assert_eq!(
-        rt,
+        rt[..3],
         [
             pair("pass", ""),
             pair("pass", "the no-allocation test"),
             pair("pass", "the no-allocation test under RealtimeSanitizer"),
-            pair("pass", "the soak"),
         ]
+    );
+    // A stalled host adds a finding to the soak's reason.
+    assert!(
+        rt[3].0 == "pass" && rt[3].1.starts_with("the soak"),
+        "{rt:?}"
     );
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(

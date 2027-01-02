@@ -51,6 +51,16 @@ commit `<new>` below in place of `main`. A page that is not there yet, read at
    docker buildx imagetools inspect ghcr.io/qvest-digital/mfdk-runtime:<version>
    ```
 
+   Before going on, read this skill as the new release ships it. The copy in
+   the function is the old release's until step 5:
+
+   ```
+   git -C <mfdk> show <new>:skills/mfdk-upgrade/SKILL.md
+   ```
+
+   Where it differs from this text, follow it from here on, with the clone,
+   `<old>` and `<new>` already found. Where it is the same, go on.
+
 2. Read what changed. The first command prints the notes of every release
    in between, the second the breaking commits, oldest first;
    `git -C <mfdk> show -s <commit>` prints what one says:

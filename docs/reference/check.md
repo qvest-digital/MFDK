@@ -106,10 +106,18 @@ fresh scaffold's, on one machine:
 process at block 1 over 100000 ticks: p50 30 ns, p99.99 260 ns, against computeUs scaled to the block, 100000 ns
 ```
 
-The finding never fails the step; a time above the scaled figure is said
-to be `above it`. The times are wall clock, so a tick that waited for a CPU
-counts the wait, and a busy or stalling host raises p99.99 while the code
-is no slower. Measure again on an idle host: what the code takes stays. The
+The finding never fails the step. Of a p99.99 above the scaled figure it
+says `above it`, and the soak's `pass` and the last line of the text output
+name the block:
+
+```
+pass  rt x86_64-unknown-linux-gnu: the soak; finding: p99.99 above computeUs at block 1
+exit 0; finding: p99.99 above computeUs at block 1; report /w/target/mfdk/check/report.json
+```
+
+In the JSON report the same words are in that result's `reason`. The times
+are wall clock, so a tick that waited for a CPU counts the wait, and a busy
+or stalling host raises p99.99 while the code is no slower. Measure again on an idle host: what the code takes stays. The
 budget step reads only the declared figures.
 
 ### History
