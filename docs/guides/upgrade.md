@@ -178,6 +178,9 @@ Check out the verified commit.
 git checkout --detach "$new"
 ```
 
+`docs/guides/upgrade.md` in this checkout is now the target's own version of
+this guide. Where it differs from the page you read, follow it from here on.
+
 List the commits between the two, then the breaking ones, whose
 subjects carry `!`:
 
