@@ -997,7 +997,7 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           set -eu
-          paths='^(images/|domain-runtime/|crates/|alerts/|dashboards/|examples/timecode/|examples/flow\.py$|docs/guides/local\.md$|schemas/|skills/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|chart/|\.github/workflows/(ci|function-release)\.yml$)'
+          paths='^(images/|domain-runtime/|crates/|alerts/|dashboards/|examples/timecode/|examples/flow\.py$|docs/guides/(local|port)\.md$|schemas/|skills/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|chart/|\.github/workflows/(ci|function-release)\.yml$)'
           release_paths='^(\.github/workflows/release\.yml|\.github/release-please-manifest\.json|images/|domain-runtime/|chart/mfdk-chart/)'
           builder=true release=true
           # A release PR always runs it, so no release is cut on an
@@ -1167,11 +1167,47 @@ jobs:
           ln -s "$w/demo" ../functions/demo
           docker tag mfdk-demo:ci demo:local
           awk '/^```sh$/{f=1; next} /^```$/{f=0} f' docs/guides/local.md > "$RUNNER_TEMP/local.sh"
+          # Keeps the recording the page's last step removes.
+          sed -i '/^docker stop mfdk-local/i cp "$run/recorded.v210" "$RUNNER_TEMP/"' "$RUNNER_TEMP/local.sh"
+          # A history of 2 s instead of 300 ms outlasts a stall of the runner.
+          sed -i 's/300000000/2000000000/' "$RUNNER_TEMP/local.sh"
+          grep -q 'history_duration/v1.0": 2000000000}' "$RUNNER_TEMP/local.sh"
           bash -eux "$RUNNER_TEMP/local.sh" > "$RUNNER_TEMP/local.log" || { cat "$RUNNER_TEMP/local.log"; exit 1; }
           cat "$RUNNER_TEMP/local.log"
           grep -Eq '^[0-9]+ valid 4096 bytes [0-9a-f]{4}0{60}\.\.\.$' "$RUNNER_TEMP/local.log"
           grep -Eq '^[0-9]+ valid 4096 bytes [0-9a-f]{4}0{12}\.\.\.$' "$RUNNER_TEMP/local.log"
-          grep -Eq '^[0-9]+ valid 5529600 bytes 00020820' "$RUNNER_TEMP/local.log"
+          grep -qx '50 equal, 0 different, 0 invalid, 0 missing' "$RUNNER_TEMP/local.log"
+          grep -qx '0 equal, 2 different, 0 invalid, 0 missing' "$RUNNER_TEMP/local.log"
+          grep -qx 'exit status 1' "$RUNNER_TEMP/local.log"
+          # Each grain played and recorded is the grey its index names.
+          python3 - "$RUNNER_TEMP/local.log" "$RUNNER_TEMP/recorded.v210" <<'EOF'
+          import re, sys
+          log, recorded = open(sys.argv[1]).read(), open(sys.argv[2], "rb").read()
+          def line(index):
+              grey = 100 + 90 * (index % 10)
+              return (grey | grey << 10 | grey << 20).to_bytes(4, "little") * 1280
+          played = re.findall(r"^(\d+) valid 5529600 bytes (\w+)", log, re.M)
+          assert len(played) == 3, played
+          for index, start in played:
+              assert line(int(index)).hex().startswith(start), index
+          first = int(re.search(r"^20 grains of 5529600 bytes from index (\d+)$", log, re.M)[1])
+          assert recorded == b"".join(line(first + n) * 1080 for n in range(20))
+          EOF
+          rm "$RUNNER_TEMP/recorded.v210"
+
+          # The port guide's recorders, as the page writes them: each C block
+          # goes into the file named last before it.
+          mkdir "$RUNNER_TEMP/port"
+          (
+            cd "$RUNNER_TEMP/port"
+            awk '/^## /{s=/^## 3\. /} !s{next}
+              match($0, /`[a-z]+\.c`/){name=substr($0, RSTART + 1, RLENGTH - 2)}
+              /^```/{out=""; if (/^```c$/) out=name; if (/^```sh$/) out="port.sh"; next}
+              out{print > out}' "$GITHUB_WORKSPACE/docs/guides/port.md"
+            bash -eux port.sh
+            test "$(stat -c %s compute/tests/recorded/clock.bin)" = 480
+            test "$(stat -c %s compute/tests/recorded/midnight.bin)" = 1600
+          )
 
           mkdir "$RUNNER_TEMP/demo-kind"
           cp "$w/demo/mfdk.descriptor.json" "$RUNNER_TEMP/demo-kind/"

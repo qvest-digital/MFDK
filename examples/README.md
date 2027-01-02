@@ -23,8 +23,9 @@ the runtime withholds its result.
 | [probe](probe/) | a function that computes nothing: an input family reading other writers' flows, whose commit windows its input metrics show |
 | [tally](tally/) | map cue IDs to tally IDs by command and write one ordered event envelope per tick, including empty ticks; it serves a page of its own at `/` |
 
-[flow.py](flow.py) is no function: it reads or writes one video or data flow,
-to try a function [on this machine](../docs/guides/local.md).
+[flow.py](flow.py) is no function: it reads, records or writes a video or data
+flow or compares two, to try a function
+[on this machine](../docs/guides/local.md).
 
 The timecode generator also tests the C application binary interface (ABI):
 [tcgen.c](../crates/mfdk-c/tests/c/tcgen.c), whose descriptor equals the
